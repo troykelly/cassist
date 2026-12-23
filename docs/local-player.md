@@ -804,10 +804,10 @@ Any other codec fails with `decoder_failed`, even if the installed `ffmpeg`
 supports it.
 
 Pause sends silence and keeps the device open; stop releases it. A pause takes effect after
-audio already queued for the device. A seek discards that audio by starting the output again,
-like `next`. So the sound card is closed and opened again; whether a real card clicks then has
-not been tried. Once the last audio of a
-track has been rendered, pause no longer holds it and the track ends.
+audio already queued for the device. A seek and another `play` discard that audio by starting
+the output again, like `next`. So the sound card is closed and opened again; whether a real
+card clicks then has not been tried. Once the last audio of a track has been rendered, pause
+no longer holds it and the track ends.
 
 A seek past the end counts as a normal end of track: the state becomes `stopped`,
 not `failed`. A seek beyond 7 days is refused with `invalid_position`. Seeking in

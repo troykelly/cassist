@@ -372,14 +372,6 @@ impl Block {
         self.end = 0;
     }
 
-    /// Content rendered before another `play` but not yet written becomes silence. It
-    /// keeps its length: those programme frames already passed.
-    fn silence_pending(&mut self) {
-        const OUTPUT_FRAME_BYTES: usize = CHANNELS * size_of::<i16>();
-        let whole = self.written.next_multiple_of(OUTPUT_FRAME_BYTES);
-        self.bytes[whole.min(self.end)..self.end].fill(0);
-    }
-
     fn encode(&mut self, samples: usize) {
         let (raw, _) = self.bytes.as_chunks_mut::<{ size_of::<i16>() }>();
         for (sample, raw) in self.rendered[..samples].iter().zip(raw) {
@@ -612,9 +604,9 @@ impl Owner {
     fn play(&mut self, track: Track) {
         self.forget_queue();
         self.show(&track.label, None);
-        let output = self.active.take().map(|active| (active.output, active.fed));
+        let old = self.active.take();
         if let Err(error) = self
-            .begin_output(false, output)
+            .begin_output(false, old)
             .and_then(|()| self.begin(track, 0))
         {
             self.fail(error);
@@ -626,8 +618,8 @@ impl Owner {
         let queue = Queue::new(folder);
         self.show(&queue.label(0), Some(queue.status()));
         self.queue = Some(queue);
-        let output = self.active.take().map(|active| (active.output, active.fed));
-        if let Err(error) = self.begin_output(false, output) {
+        let old = self.active.take();
+        if let Err(error) = self.begin_output(false, old) {
             self.fail(error);
         }
     }
@@ -762,14 +754,8 @@ impl Owner {
             // It may have been heard already, which `reached` still tells.
             queue.go_on();
         }
-        // As in `replace_output`, and the old output is gone before the next one needs
-        // the device. One that was given nothing yet has nothing to discard. It is kept,
-        // so that a burst of seeks does not start one each. While paused, each does,
-        // because silence is sent at once.
-        let fed = active.fed;
-        let output = (!fed).then_some((active.output, fed));
         if let Err(error) = self
-            .begin_output(active.paused, output)
+            .begin_output(active.paused, Some(active))
             .and_then(|()| self.begin(track, position_ms))
         {
             self.fail(error);
@@ -777,30 +763,22 @@ impl Owner {
         Ok(())
     }
 
-    /// Keeps a live output; one already draining to its end must be replaced.
-    /// With it comes whether it has been given something to play.
-    fn begin_output(&mut self, paused: bool, output: Option<(Output, bool)>) -> Result<(), Error> {
+    /// Discards what the old output still holds, which would otherwise be heard first. It
+    /// is gone before the next one needs the device. One that was given nothing yet has
+    /// nothing to discard. It is kept, so that a burst of commands does not start one each.
+    /// While paused, each does, because silence is sent at once.
+    fn begin_output(&mut self, paused: bool, old: Option<Active>) -> Result<(), Error> {
         self.decoded.clear();
-        let (output, fed) = match output.filter(|(output, _)| !output.is_draining()) {
-            Some((output, true)) => {
-                self.block.silence_pending();
-                (output, true)
-            }
-            // What was rendered for it was never written, so nobody misses it.
-            Some((output, false)) => {
-                self.block.clear();
-                (output, false)
-            }
-            None => {
-                self.block.clear();
-                let speakers = self.speakers.as_ref();
-                (Output::spawn(&self.epoll, &self.config, speakers)?, false)
-            }
+        self.block.clear();
+        let unused = old.filter(|active| !active.fed);
+        let output = match unused {
+            Some(active) => active.output,
+            None => Output::spawn(&self.epoll, &self.config, self.speakers.as_ref())?,
         };
         self.active = Some(Active {
             paused,
             output,
-            fed,
+            fed: false,
             draining: None,
             blocked: None,
             source: None,

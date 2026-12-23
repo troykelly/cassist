@@ -550,10 +550,6 @@ impl Output {
             .write(bytes)
     }
 
-    pub(super) fn is_draining(&self) -> bool {
-        self.stdin.is_none()
-    }
-
     pub(super) fn finish_input(&mut self) {
         if let Some(stdin) = self.stdin.take() {
             let _ = self.epoll.delete(&stdin);
