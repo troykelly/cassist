@@ -403,8 +403,12 @@ impl Service<'_> {
             Err(refusal) if is_away(refusal) => {
                 let labels = self.cache.labels().await;
                 let mut labels = labels.iter();
-                let found = labels.find(|(_, label)| label.is_for(&target));
-                return self.copy_of(found.ok_or(refusal)?, file, None);
+                return match labels.find(|(_, label)| label.is_for(&target)) {
+                    Some(found) => self.copy_of(found, file, None),
+                    // Whoever can wait for a copy can wait for its turn, too.
+                    None if !begin && refusal == shelf::BUSY => Ok(Answer::Missing {}),
+                    None => Err(refusal),
+                };
             }
             Err(refusal) => return Err(refusal),
         };

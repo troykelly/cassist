@@ -26,8 +26,9 @@ const MAX_BYTES: usize = 200 * 1024;
 /// Name and title together, as for a file.
 const MAX_NAME: usize = 255;
 const PAGE: u32 = 100;
-/// For all pages of one list. A device waits for 5 seconds at most.
-const LIST_LIMIT: Duration = Duration::from_secs(2);
+/// No further page is asked for after this. The last one still needs a part of the time
+/// that the service has for all of them.
+const LIST_LIMIT: Duration = Duration::from_millis(900);
 
 /// Names that the player and the contract for devices know.
 pub(super) type Refusal = &'static str;
