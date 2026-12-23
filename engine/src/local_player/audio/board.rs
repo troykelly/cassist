@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What the owner thread shows to everyone else, and the signal that it changed.
 
-use super::{Error, Percent, QueueStatus, State, Status, Tags};
+use super::{Error, Modes, Percent, QueueStatus, Repeat, State, Status, Tags};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
@@ -18,6 +18,8 @@ pub(super) struct View {
     pub(super) seeks: u64,
     /// Kept from one playback to the next.
     pub(super) volume: Percent,
+    /// The same.
+    pub(super) modes: Modes,
     /// See [`Status`]. Together with `seeks`, all that breaks an extrapolation.
     pub(super) clock_breaks: u64,
     pub(super) error: Option<Error>,
@@ -35,6 +37,10 @@ impl View {
         tags: Tags::NONE,
         seeks: 0,
         volume: Percent::FULL,
+        modes: Modes {
+            repeat: Repeat::Off,
+            shuffle: false,
+        },
         clock_breaks: 0,
         error: None,
         queue: None,
@@ -125,6 +131,7 @@ impl Board {
             tags: view.tags,
             seeks: view.seeks,
             volume: view.volume,
+            modes: view.modes,
             clock_breaks: view.clock_breaks,
             rendered_position_ms: shown.frame / frames_per_ms,
             error: view.error.map(|error| error.category()),

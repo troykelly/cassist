@@ -54,6 +54,11 @@ _FAILURE = {
     "output_failed": "failed_output",
     "unsupported_kernel": "failed_system",
 }
+_COPY = {
+    "source_unavailable": "copy_failed_server",
+    "source_no_space": "copy_failed_space",
+    "library_io": "copy_failed_disk",
+}
 _SKIPPED = {
     "not_found": "missing",
     "path_refused": "missing",
@@ -76,10 +81,15 @@ def error(key: str) -> HomeAssistantError:
     )
 
 
-def command_error(reply: Reply) -> HomeAssistantError | None:
-    """Return the error for a reply to a command, or None if it was accepted."""
+def command_error(reply: Reply, *, copies_first: bool = False) -> HomeAssistantError | None:
+    """Return the error for a reply to a command, or None if it was accepted.
+
+    With ``copies_first``, a busy library has nothing to do with copying.
+    """
     if reply.outcome == "accepted":
         return None
+    if reply == Reply("rejected", "library_busy") and copies_first:
+        return error("storage_slow")
     if reply.outcome == "rejected":
         return error(_REJECTED.get(reply.code, _UNCONFIRMED))
     if reply.outcome == "error":
@@ -113,6 +123,11 @@ def browse_refused(refusal: Refused) -> BrowseError:
 def failure(name: str | None) -> str:
     """Return the state of Status for a failed player."""
     return _FAILURE.get(name, "failed_unexpected")
+
+
+def copy_failure(name: str | None) -> str:
+    """Return the state of Status for an item that could not be copied."""
+    return _COPY.get(name, "copy_failed_item")
 
 
 def skip_reason(name: str) -> str:

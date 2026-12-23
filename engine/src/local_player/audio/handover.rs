@@ -7,7 +7,7 @@
 //! stops always have another command between them, and with at most
 //! [`MAX_WAITING`] of those, there are never more than nine places in all.
 
-use super::{Error, Folder, Percent, Track};
+use super::{Error, Folder, Percent, Repeat, Track};
 use nix::sys::eventfd::EventFd;
 use std::{
     collections::VecDeque,
@@ -37,6 +37,10 @@ pub(in crate::local_player) enum Command {
     },
     /// Also with nothing playing. Lasts until the player ends.
     Volume(Percent),
+    /// The same.
+    Repeat(Repeat),
+    /// The same.
+    Shuffle(bool),
     /// Keeps the owner busy until `release` has a message or no sender.
     #[cfg(test)]
     Hold {
@@ -76,9 +80,15 @@ type Answer = Option<Result<(), Error>>;
 
 /// Tells one caller when its command is finished. Dropping this frees it and
 /// does not cancel the command.
+#[derive(Clone)]
 pub(in crate::local_player) struct Completion(watch::Receiver<Answer>);
 
 impl Completion {
+    /// Whether nothing more will come of the command: it was carried out, or never will be.
+    pub(in crate::local_player) fn is_settled(&self) -> bool {
+        self.0.borrow().is_some() || self.0.has_changed().is_err()
+    }
+
     /// Waits for as long as it takes. The status already shows the result then.
     /// `None` means that the owner thread ended first, so the outcome is
     /// unknown. A wait can be cancelled and begun again without loss.

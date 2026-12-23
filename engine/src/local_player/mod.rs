@@ -115,6 +115,21 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
         ("seek", Some(position)) => Request::Seek {
             milliseconds: position.parse().map_err(|_| USAGE)?,
         },
+        ("repeat", Some(mode)) => Request::Repeat {
+            mode: match mode.as_str() {
+                "off" => audio::Repeat::Off,
+                "all" => audio::Repeat::All,
+                "one" => audio::Repeat::One,
+                _ => return Err(USAGE.into()),
+            },
+        },
+        ("shuffle", Some(mode)) => Request::Shuffle {
+            on: match mode.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err(USAGE.into()),
+            },
+        },
         ("volume", Some(percent)) => Request::Volume {
             percent: percent
                 .parse::<u8>()

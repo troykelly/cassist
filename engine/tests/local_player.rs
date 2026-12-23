@@ -804,6 +804,15 @@ fn plays_pauses_resumes_seeks_and_stops() {
     let starts: Vec<_> = fixture.runs(0).iter().map(|run| run.start).collect();
     assert_eq!(starts, [0, 90_000 * 48, 5_000 * 48]);
 
+    for (command, value) in [("repeat", "one"), ("shuffle", "on")] {
+        fixture.accept(&[command, value]);
+        fixture.accept(&["stop"]);
+        assert_eq!(fixture.status()["repeat"], "one");
+    }
+    assert_eq!(fixture.status()["shuffle"], true);
+    for command in ["repeat", "shuffle"] {
+        fixture.accept(&[command, "off"]);
+    }
     fixture.accept(&["volume", "40"]);
     assert_eq!(fixture.status()["volume"], 40);
     fixture.accept(&["stop"]);
@@ -927,6 +936,59 @@ fn plays_a_folder_in_natural_order() {
     fixture.accept(&["previous"]);
     fixture.accept(&["stop"]);
     assert_eq!(fixture.status(), stopped());
+    assert!(fixture.children_gone());
+}
+
+/// It can be opened, and its decoder then fails. The next one is open by then.
+#[test]
+fn a_damaged_file_does_not_end_what_repeats() {
+    let fixture = Fixture::started();
+    for (name, text) in [
+        ("some/1.flac", "damaged"),
+        ("some/2.flac", LONG),
+        ("none/1.flac", "damaged"),
+        ("none/2.flac", "damaged"),
+    ] {
+        fixture.track(name, text);
+    }
+    for mode in ["one", "all"] {
+        fixture.accept(&["repeat", mode]);
+        let before = fixture.heard_frames();
+        fixture.accept(&["play", "some"]);
+        fixture.wait("the good file", |fixture| {
+            fixture.heard(before).iter().any(Option::is_some)
+        });
+        let status = fixture.status();
+        assert_eq!(
+            (&status["track"], &status["skippedTracks"]),
+            (&json!("some/2.flac"), &json!(1))
+        );
+        fixture.accept(&["play", "none"]);
+        fixture.wait("the failure", |fixture| {
+            fixture.status()["state"] == "failed"
+        });
+        assert_eq!(fixture.status()["error"], "decoder_failed");
+        assert_eq!(fixture.status()["skippedTracks"], 2);
+    }
+}
+
+/// Twenty milliseconds of sound must not start decoders without a pause.
+#[test]
+fn a_very_short_file_repeats_at_most_once_a_second() {
+    let fixture = Fixture::started();
+    fixture.track("short/1.flac", "960");
+    fixture.accept(&["repeat", "all"]);
+    for path in ["short", "short/1.flac"] {
+        let before = fixture.lines("ffmpeg.log").len();
+        let begun = Instant::now();
+        fixture.accept(&["play", path]);
+        fixture.wait("four rounds", |fixture| {
+            fixture.lines("ffmpeg.log").len() >= before + 4
+        });
+        assert!(begun.elapsed() >= Duration::from_millis(2_500));
+        assert_eq!(fixture.status()["state"], "playing");
+    }
+    fixture.accept(&["stop"]);
     assert!(fixture.children_gone());
 }
 
@@ -1122,6 +1184,9 @@ fn refuses_bad_requests_without_disturbing_playback() {
         &["volume"],
         &["volume", "101"],
         &["volume", "-1"],
+        &["repeat"],
+        &["repeat", "on"],
+        &["shuffle", "all"],
         &["pause", "now"],
         &["play"],
         &["play", "a.flac", "b.flac"],

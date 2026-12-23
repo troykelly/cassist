@@ -236,6 +236,7 @@ With a view-only pairing there are no buttons and no slider. The position bar is
 | --- | --- |
 | Media player | What is playing, the buttons, and your folders under Browse media |
 | Status | In words, how the player is and, if something is wrong, what to do |
+| Cancel copy | A button that cancels the copy of a book or an episode from a music server |
 | Approval ends | The day the approval ends, in the time zone of Home Assistant |
 
 If you remove the pairing on the player, Status can first say that there is no connection. It says "No access. Pair again" as soon as the player has refused Home Assistant once. That usually takes a few seconds, and up to about a minute and a half if the connection was lost several times just before.
@@ -248,9 +249,18 @@ If Status says there is no answer and asks you to reload, check the player first
 
 Everyone who uses this Home Assistant can see the names of your folders and files. For what plays, it shows the title, artist and album that the file itself names, or else the name of the file, and keeps them in its history. An older player shows only file names. View only hides the buttons and Browse media on the screen, but it does not keep names secret: Home Assistant's action `media_player.browse_media` can still read them, also in automations.
 
-If you connect the player to an [Audiobookshelf server](local-player.md#audiobookshelf), the same is true for the titles of your books and podcasts. Everyone who uses this Home Assistant can see them, and the one that plays stays in its history.
+If you connect the player to an [Audiobookshelf server](local-player.md#audiobookshelf), the same is true for the titles of your books and podcasts. Everyone who uses this Home Assistant can see them, and the one that plays stays in its history. So does one that you chose and that was copied while nothing else played, even if it never played.
 
-A book or an episode from the server is copied when somebody plays it for the first time. Home Assistant then says that the player is busy. Play it again later: it does not start by itself, and nothing shows when the copy is ready. For a long book that can take minutes. Meanwhile you can play your own files, and books that were copied before.
+A book or an episode from the server is copied when somebody plays it for the first time. For a long book that can take minutes. **It starts by itself when the copy is ready.** What plays now goes on until then. If nothing plays, the player shows "Buffering" and the title meanwhile. Status says how it stands.
+
+- **A pause stops it from starting by itself,** also one from an automation, for example at the doorbell. So does a copy that takes longer than 15 minutes. Status then says "Copy ready" once it is done: choose the book again, or select Play if nothing else is playing or paused.
+- **Automations cannot start the book.** If one runs Play for this player, or for a whole area, while a copy is waiting and nothing else is playing or paused, it gets an error and its script stops there. To go on anyway, add `continue_on_error: true` to that step.
+- Home Assistant's own voice command for pause works only while something plays. While a book is copied and nothing plays, use Pause in an automation, or select **Cancel copy**.
+- **Tapped the wrong book?** Choose something else, or select **Cancel copy** on the player's page. That button is only available while there is a copy to cancel. It leaves other music alone, and you can add it to a dashboard. Stop ends the copy too, and the music with it.
+- If the copy fails, Status says why. "No room" means that the disk of the music computer or the player's limit for copies is too small, or that the book is larger than 32 GiB.
+- An older player does not do this: Home Assistant then says that the player is busy, and you have to play the book again later.
+
+**Already copied** in the folder Audiobookshelf holds what was copied before. It also works while the server is away, but a book then begins at its start.
 
 Playing a whole book or episode begins where the owner of the server account stopped, or at the start if it is finished. Home Assistant does not change that place. To begin elsewhere, open the book and play one of its files.
 
