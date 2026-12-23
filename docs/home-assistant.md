@@ -2,7 +2,7 @@
 
 > **Home Assistant is part of Cassist.** This guide describes today's integration, which controls
 > only the local development player. Control of Google Cast, multicast and the [other
-> outputs](README.md#binding-scope) is being built.
+> outputs](README.md#binding-scope) is planned.
 
 The Cassist integration shows one [local music player](local-player.md) as a
 media player: title, position, buttons and Browse media. It talks to the player

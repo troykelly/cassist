@@ -1,8 +1,12 @@
 # Cassist
 
-Cassist is an audio server for your own network. Its purpose is to play audio in perfect
+Cassist is an audio router for your own network. Its purpose is to play audio in perfect
 sync across devices that have nothing in common: Google Cast speakers, multicast receivers
-and professional audio equipment. The mix changes, not the stream that a device plays.
+and professional audio equipment.
+
+The plan: there are inputs, for example a book, a radio stream or a microphone in the network,
+and there are outputs. Routes connect them: one input to many outputs, or to none. Home
+Assistant, the Cassist app and AI agents manage all of it through the same interface.
 
 **It is under development. No protocol works end to end yet, and there is no release.**
 
@@ -14,6 +18,7 @@ own, never tried against a program or device of others.
 | Protocol | Today |
 | --- | --- |
 | **Now (MVP)** | |
+| API and MCP server | API: parts, for one player and for sessions of an earlier design. Inputs, outputs and routes as separate things: not started. MCP server: not started |
 | Google Cast, in and out | Parts: code that can keep a list of discovered devices, a decoder used only in tests, and a receiver's screens as a web page, not yet a Cast app. Nothing is found in a network, and nothing is cast |
 | RTP / RTSP | Parts: sending and receiving RTP by multicast between our own programs. No RTSP |
 | AES67 | Parts: packets, session descriptions and clock calculation |

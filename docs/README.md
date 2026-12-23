@@ -2,8 +2,24 @@
 
 ## Binding scope
 
-**Cassist plays audio in perfect sync across disparate devices.** It casts to
-speakers and sends multicast. The sound card of its own computer is not an output.
+> Cassist is a router. We create "inputs" (or route established inputs like AES67
+> etc) - and then they can be routed to ouputs, or nowhere. The idea is that the
+> API / MCP is used by things like home assistant, our Cassit app, or AI Agents to
+> manage audio (and later video).
+
+The owner, 24 December 2026, word for word. In our words:
+
+- **Inputs, outputs and routes are separate things.** Each is made, changed and
+  removed on its own.
+- **An input exists whether or not it is routed.** Routed to nowhere is a normal
+  state, not a fault. No input needs a default output, and no output needs an input.
+- We create an input, for example a player for files, Audiobookshelf or a URL, or
+  an announcement; or it is an established stream from outside, such as AES67,
+  VBAN or a cast to us.
+- **One input can go to many outputs at once,** of different kinds, **in perfect
+  sync across disparate devices.** That is the purpose of Cassist.
+- It casts to speakers and sends multicast. The sound card of its own computer is
+  not an output.
 
 The items below are the owner's list of 24 December 2026, word for word, in his
 two groups. On what to build, it wins over every other text in this repository.
@@ -51,6 +67,10 @@ for versioning, deployment and publication rules.
 
 ## Audio MVP
 
+- **The API and an MCP server are the front door.** Home Assistant, the Cassist
+  app and AI agents are clients of the same API, with the same rights for the
+  same permission: none has a private way in, and each does only what a person
+  allowed it. Whatever one can do with inputs, outputs and routes, the others can.
 - **Mandatory [app transport](ws-routing.md): secure WebSockets, local first.**
   Browse, search, thumbnails, control and live updates go directly to the
   verified local engine whenever available, even for paid users. Off-network,
@@ -108,6 +128,9 @@ for versioning, deployment and publication rules.
   local playground. No account required does not mean anonymous network control.
 
 ## Hosted scope
+
+**Still required, but resting until the MVP protocols work:** the portal, payments
+and remote browse. Keep what exists safe and building; start nothing new here.
 
 Use [event-driven cloud updates](ws-routing.md#cloud-idle-cost-gate) instead of
 polling wherever applicable. An idle app socket must not trigger periodic wakes,

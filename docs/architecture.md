@@ -5,6 +5,30 @@ perfect sync across disparate devices, through Google Cast, multicast and the
 other listed protocols, each as input and output. Local sound-card playback is
 not one of its outputs. The [local player](local-player.md) is a development tool.
 
+## Router: inputs, outputs and routes
+
+Cassist is a router. Inputs, outputs and routes are separate, each with its own
+identity, lifetime and state.
+
+- An **input** exists whether or not it is routed. We create it (a player for files,
+  a library or a URL, an announcement), or it is an established stream from outside.
+  Routed to nowhere is a normal state.
+- An **output** is a device, a group or a stream that we send. It exists without an
+  input too, and is then silent or stopped as its protocol wants.
+- A **route** connects one input to one output, with its gain, channels and delay. One
+  input can have many routes. Adding or removing one never restarts the input or
+  disturbs its other routes. Outputs that belong together share one timeline.
+
+Say for each kind of input what happens while it has no route: an outside stream goes
+on without us, and a player either goes on or waits, as its owner chose. Do not decode
+or encode what nobody hears unless the input must keep its time.
+
+The API and the MCP server are the front door. Home Assistant, the Cassist app and AI
+agents use the same operations under the same authority. An MCP tool is a thin call of
+the API, never a second way to change state. Today's session, which ties a queue to its
+targets, and the local player, which ties a player to one device, are older forms. New
+work follows this model.
+
 ## One timeline, shared work
 
 The engine owns a monotonic sample timeline per synchronisation domain. Its
