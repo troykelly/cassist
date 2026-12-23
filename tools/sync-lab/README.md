@@ -164,15 +164,16 @@ cards that run fast or slow. Without the last one, `off-speed.json` tests nothin
 It needs Linux with Python 3.13, `ffmpeg`, `alsa-utils` and `iproute2`, and a user who
 may use sound devices (`id -nG` shows the group `audio`).
 
-Loading three kernel modules needs root, and so does [unloading them](#how-to-undo-it).
+Loading four kernel modules needs root, and so does [unloading them](#how-to-undo-it).
 Nothing else does, so do not start the scripts as root. First save which modules are
 loaded already. You need that list to undo this safely:
 
 ```sh
 lsmod > lsmod-before.txt
 sudo modprobe snd-aloop   # the loopback card
-sudo modprobe veth        # the virtual cable to the second speaker
-sudo modprobe sch_netem   # lost packets, only for full.json
+sudo modprobe veth        # the virtual cables
+sudo modprobe bridge      # the virtual switch between them
+sudo modprobe sch_netem   # delay and loss
 ```
 
 Then run this as the ordinary user:
@@ -189,11 +190,12 @@ python3 -B tools/sync-lab/compare.py /path/to/new-folder
 | `start.json` | Cold start | 30 s | 25 MB |
 | `short.json` | Cold start, two quiet minutes, restart of one speaker | 5 min | 0.2 GB |
 | `full.json` | Cold start, one hour, two busy processes, restart of one speaker, lost packets, network away and back | 77 min | 2.7 GB |
+| `network.json` | [A harder network](#a-harder-network): unequal delay, jitter, loss, bursts, reordering, slow Wi-Fi | 10 min | 0.4 GB |
 | `off-speed.json` | One card runs 0.01 % slow | 21 min | 0.8 GB |
 
-Nothing else may use the loopback card. The programs run in a private network that ends
-with the run, so other computers hear nothing. The second speaker is behind a virtual
-cable, and only this one loses packets. The new folder keeps the recording, the plan and
+Nothing else may use the loopback card. The player and each speaker run in a private
+network of their own. A virtual switch joins the three. They end with the run, and other
+computers hear nothing. The new folder keeps the recording, the plan and
 what each program printed: read these logs too.
 
 Ctrl+C ends everything. Further signals are ignored until that is done, which can take
@@ -212,9 +214,9 @@ for card in 0 1; do
 done
 ```
 
-**Never unload `veth`.** That deletes every virtual network cable of the whole computer,
-so containers and virtual machines would lose their network. It can stay loaded until the
-next restart.
+**Never unload `veth` or `bridge`.** That deletes every virtual cable or switch of the
+whole computer, so containers and virtual machines would lose their network. They can stay
+loaded until the next restart.
 
 The other two can stay loaded too. Unload one only if it is **not** in
 `lsmod-before.txt`, and nothing else uses it now. This shows both:
@@ -232,7 +234,8 @@ sudo rmmod sch_netem
 ```
 
 
-**The tolerance is fixed before the run.** It is `tolerance_ms` in the plan, is copied
+**The tolerance is fixed before the run.** It is `tolerance_ms` in the plan, for all phases
+or for one, is copied
 into the recording, and `compare.py` has no option to change it. To use another one,
 change the plan and record again. The plans say 15 ms, fixed before the first run. That
 is a choice and not a measurement: a speaker may be 5 ms off before it jumps to the
@@ -310,12 +313,88 @@ tolerance, undecided or not measured.
 Each click carries its number. So a speaker that is late by one or more whole intervals
 is reported as that late, and not as in sync.
 
+### A harder network
+
+`network.json` disturbs each way of each speaker differently. "To" is from the player to
+the speaker: music and answers about the time. "From" is the other way: only questions.
+
+**These predictions were made before any run.** They are in the plan as `expect`, and
+`compare.py` says for each phase whether they came true (`as_expected`, and `warnings`).
+They come from `predict.py`, which follows the rules of the engine at 695270de through
+1,000 made-up runs. It adds 0.5 ms for what it does not know, such as the sound card,
+and 2 clicks because a phase begins at a slightly unknown moment.
+
+| Phase | Speaker 0: from / to | Speaker 1: from / to | Difference foretold, ms | Clicks lost | Tolerance, ms |
+| --- | --- | --- | --- | --- | --- |
+| `cold_start` | clean | clean | -0.6 to 0.6 | 0 to 2 | 5 |
+| `unequal_delay` | 8 / 1 ms | 1 / 8 ms | -0.5 to 8.2, soon near 7 | 0 to 2 | 13 |
+| `after_unequal_delay` | clean | clean | -1.1 to 7.6 | 0 to 2 | 12 |
+| `clean_1` | clean | clean | -1.1 to 0.5 | 0 to 2 | 6 |
+| `jitter` | 2 ± 1 / 3 ± 2 ms | 3 ± 2 / 8 ± 6 ms | -1.0 to 3.2 | 0 to 2 | 8 |
+| `after_jitter` | clean | clean | -0.8 to 2.1 | 0 to 2 | 7 |
+| `clean_2` | clean | clean | -0.7 to 0.5 | 0 to 2 | 5 |
+| `loss` | 0.2 / 1 % lost | 1 / 5 % lost | -0.6 to 0.5 | 4 to 34 | 5 |
+| `loss_in_bursts` | 0.2 / about 2 %, 4 in a row | 1 / about 9 %, 10 in a row | -0.6 to 0.5 | 4 to 31 | 5 |
+| `reordering` | 1 / 5 ms, 5 % overtake | 2 / 10 ms, 25 % overtake | -3.8 to 1.2 | 0 to 3 | 8 |
+| `after_reordering` | clean | clean | -3.7 to 0.9 | 0 to 2 | 8 |
+| `slow_wifi` | 2 / 2 ms | 4 / 20 ms | -0.5 to 6.2 | **86 to 92** | 11 |
+| `clean_end` | clean | clean | -0.5 to 0.9 | 0 to 3 | 5 |
+
+The reasons:
+
+- A speaker cannot see how a delay divides between both ways, and takes the middle. So it
+  is wrong by half the difference of the two ways: 3.5 ms for 8 and 1 ms. The other
+  speaker is wrong by as much the opposite way, which makes 7 ms.
+- What was learned on a good network stays in use, but loosens by 0.5 ms a second. So
+  errors appear and vanish over seconds. Small ones are corrected by 1 ms a second at most.
+  Above 5 ms a speaker jumps.
+- Lost music is silence. A click fails if any of its 2 or 3 packets is lost.
+- Above 10 ms of possible error a speaker is silent. That is half the time there and back,
+  and some loosening. In `slow_wifi` that is 12 ms, so it falls silent after about 28 s.
+
+The tolerance of each phase is the largest difference foretold, plus the 4.1 ms that this
+method cannot tell, rounded up, and at least 5 ms. **So "within tolerance" here means "as
+the design works", and not "good".**
+
+**What the present design must fail, known before the run:**
+
+- **`slow_wifi`: the second speaker falls silent** for more than half of the phase.
+- **`unequal_delay`: about 7 ms apart**, for as long as the delay lasts. No speaker notices.
+- `loss` and `loss_in_bursts`: gaps in the music, because nothing is sent again.
+- Not in the plan: at 19 ms in one way only, opposite for both speakers, they play 19 ms
+  apart and still take their time to be good enough. That is beyond the 15 ms of the other
+  plans.
+
+Where the values come from:
+
+- 5 % loss: [RFC 9119, section 3.1.1](https://www.rfc-editor.org/rfc/rfc9119.html#section-3.1.1)
+  calls 5 % or more "not uncommon" for multicast over Wi-Fi.
+- 24 ms there and back in `slow_wifi`: in
+  [a study of 47 access points on a campus](https://1989chenguo.github.io/Publications/WiLy-INFOCOM16.pdf)
+  more than half of the packets needed over 20 ms for the Wi-Fi part alone. A home can be better.
+- **Everything else is an assumption:** how delay divides between both ways, the jitter, the
+  length of bursts, the share of packets that overtake, and 1 % loss for good Wi-Fi. They
+  are chosen to be hard but possible, not measured in a home.
+
+`network.jsonl` in the folder of the run holds what the kernel counted before each phase:
+packets, `drops`, and `requeues` for those that overtook. Check there that the network
+really did what the plan says.
+
+To foretell another plan, or after a change of the engine:
+
+```sh
+python3 -B tools/sync-lab/predict.py tools/sync-lab/plans/network.json --times 1000
+```
+
 ### What it cannot show
 
 - **Anything about real sound.** There is no real card, amplifier, loudspeaker or room.
 - **Differences below about 4 ms.** This test cannot tell 0 from 4 ms.
-- **Two computers.** Both speakers use the same clock. So errors in learning the clock of
-  another computer are hardly tested. A made-up loss of packets is not a real network.
+- **Two computers.** The player and both speakers use one clock and one kernel, also when
+  each has a network of its own. So `network.json` tests delay and loss, but not clocks
+  that run at different speeds or stand still.
+- **A real network.** Delays and losses are made up. They hit music and answers about the
+  time alike, but Wi-Fi treats multicast and other packets differently.
 - **Cards that drift like real ones.** A shifted card is off by a fixed amount.
 - **Sound lost between two clicks.** Only the clicks are compared, about 8 ms in every
   half second. A gap elsewhere is not seen.

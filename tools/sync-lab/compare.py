@@ -44,6 +44,21 @@ def strictest(tolerance_ms, unsure):
     return frames
 
 
+def tolerances(plan):
+    """The tolerance of each phase, all fixed in the plan."""
+    return {step['phase']: step.get('tolerance_ms', plan['tolerance_ms']) for step in plan['steps']}
+
+
+def as_expected(expect, phase):
+    """Whether what the plan foretold came true. None if there is nothing to compare."""
+    def between(low, high, value):
+        return low <= value <= high
+
+    signed = phase['signed_ms']
+    return {'signed_ms': signed and all(between(*expect['signed_ms'], value) for value in signed),
+            'not_measured': between(*expect['not_measured'], phase['not_measured'])}
+
+
 def arrivals(stream, card, count):
     """What one card played: a result for each number, and when it was damaged.
 
@@ -93,6 +108,10 @@ def warnings(phases, damaged):
         elif lost:
             result.append(f'{name}: {lost} of {due} clicks NOT MEASURED. '
                           f'The differences are only about the other {due - lost}')
+    for name, phase in phases.items():
+        for key, came_true in phase.get('as_expected', {}).items():
+            if came_true is False:
+                result.append(f'{name}: {key} is not as the plan foretold')
     for speaker, count in damaged.items():
         if count:
             result.append(f'{speaker}: {count} damaged clicks at an unknown time, in no phase')
@@ -106,8 +125,9 @@ def milliseconds(frames):
 def compare(run, readings, streams):
     step, cards = loopback.time_base(readings)
     unsure = uncertainty(step, cards)
-    strict = strictest(run['plan']['tolerance_ms'], unsure)
-    loose = int(run['plan']['tolerance_ms'] * clicks.RATE / 1000) + unsure
+    allowed = tolerances(run['plan'])
+    strict = {name: strictest(tolerance, unsure) for name, tolerance in allowed.items()}
+    expected = {step['phase']: step['expect'] for step in run['plan']['steps'] if 'expect' in step}
     found = [arrivals(stream, card, run['clicks']) for stream, card in zip(streams, cards)]
     names = [phase['phase'] for phase in run['phases']]
     begins = [phase['tick'] * step for phase in run['phases']]
@@ -126,8 +146,14 @@ def compare(run, readings, streams):
     markers.sort(key=lambda marker: marker['frame'])
     config = {'recovery_streak': run['plan']['recovery_clicks'],
               'events': [{'frame': begin, 'label': name} for begin, name in zip(begins, names)]}
-    pair = {'a': SPEAKERS[0], 'b': SPEAKERS[1], 'target_frames': 0, 'tolerance_frames': strict}
+    pair = {'a': SPEAKERS[0], 'b': SPEAKERS[1], 'target_frames': 0, 'tolerance_frames': 0}
     result = analyze.pair_report(pair, markers, NoGaps, config, clicks.RATE)
+    # `analyze` knows one tolerance for all. Here each phase has its own.
+    for row in result['markers']:
+        if row['within_tolerance'] is not None:
+            row['within_tolerance'] = abs(row['skew_frames']) <= strict[row['phase']]
+    recovered = analyze.recovery(result['markers'], config['events'], config['recovery_streak'],
+                                 clicks.RATE, NoGaps)
 
     phases = {}
     for name in names:
@@ -140,11 +166,12 @@ def compare(run, readings, streams):
                 for speaker, output in marker['outputs'].items():
                     status = output['status']
                     counts[speaker][status] = counts[speaker].get(status, 0) + 1
-        within = sum(abs(skew) <= strict for skew in skews)
+        within = sum(abs(skew) <= strict[name] for skew in skews)
+        loose = int(allowed[name] * clicks.RATE / 1000) + unsure
         outside = sum(abs(skew) > loose for skew in skews)
         sizes = analyze.percentiles(skews, clicks.RATE)
         phases[name] = {
-            'clicks': len(rows),
+            'tolerance_ms': allowed[name], 'clicks': len(rows),
             'surely_within_tolerance': within, 'surely_outside_tolerance': outside,
             'undecided': len(skews) - within - outside, 'not_measured': len(rows) - len(skews),
             'difference_ms': sizes and {key: round(value, 1) for key, value in sizes.items()
@@ -152,6 +179,8 @@ def compare(run, readings, streams):
             'signed_ms': [milliseconds(min(skews)), milliseconds(max(skews))] if skews else None,
             'speakers': counts,
         }
+        if name in expected:
+            phases[name].update(expected=expected[name], as_expected=as_expected(expected[name], phases[name]))
     # The longest stretch of each phase without a missing click.
     longest = {}
     for stretch in result['drift']:
@@ -167,7 +196,7 @@ def compare(run, readings, streams):
             'uncertainty_ppm': ceil(3 * unsure / length * 1e7) / 10,
         })
     recovery = []
-    for entry in result['recovery']:
+    for entry in recovered:
         # A later click can be off again, so "recovered" alone could mislead.
         late = [marker for marker, row in zip(markers, result['markers'])
                 if row['phase'] == entry['label'] and not row['within_tolerance']]

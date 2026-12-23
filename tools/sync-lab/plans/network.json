@@ -1,0 +1,51 @@
+{
+  "tolerance_ms": 5,
+  "recovery_clicks": 4,
+  "rate_shift": [100000, 100000],
+  "steps": [
+    {"phase": "cold_start", "seconds": 40, "tolerance_ms": 5,
+      "expect": {"signed_ms": [-0.6, 0.6], "not_measured": [0, 2]}},
+    {"phase": "unequal_delay", "seconds": 60, "tolerance_ms": 13,
+      "expect": {"signed_ms": [-0.5, 8.2], "not_measured": [0, 2]},
+      "network": {
+      "speaker_0": {"from": {"delay_ms": 8}, "to": {"delay_ms": 1}},
+      "speaker_1": {"from": {"delay_ms": 1}, "to": {"delay_ms": 8}}}},
+    {"phase": "after_unequal_delay", "seconds": 10, "tolerance_ms": 12,
+      "expect": {"signed_ms": [-1.1, 7.6], "not_measured": [0, 2]}},
+    {"phase": "clean_1", "seconds": 20, "tolerance_ms": 6,
+      "expect": {"signed_ms": [-1.1, 0.5], "not_measured": [0, 2]}},
+    {"phase": "jitter", "seconds": 90, "tolerance_ms": 8,
+      "expect": {"signed_ms": [-1.0, 3.2], "not_measured": [0, 2]},
+      "network": {
+      "speaker_0": {"from": {"delay_ms": 2, "jitter_ms": 1}, "to": {"delay_ms": 3, "jitter_ms": 2}},
+      "speaker_1": {"from": {"delay_ms": 3, "jitter_ms": 2}, "to": {"delay_ms": 8, "jitter_ms": 6}}}},
+    {"phase": "after_jitter", "seconds": 10, "tolerance_ms": 7,
+      "expect": {"signed_ms": [-0.8, 2.1], "not_measured": [0, 2]}},
+    {"phase": "clean_2", "seconds": 20, "tolerance_ms": 5,
+      "expect": {"signed_ms": [-0.7, 0.5], "not_measured": [0, 2]}},
+    {"phase": "loss", "seconds": 60, "tolerance_ms": 5,
+      "expect": {"signed_ms": [-0.6, 0.5], "not_measured": [4, 34]},
+      "network": {
+      "speaker_0": {"from": {"loss_percent": 0.2}, "to": {"loss_percent": 1}},
+      "speaker_1": {"from": {"loss_percent": 1}, "to": {"loss_percent": 5}}}},
+    {"phase": "loss_in_bursts", "seconds": 60, "tolerance_ms": 5,
+      "expect": {"signed_ms": [-0.6, 0.5], "not_measured": [4, 31]},
+      "network": {
+      "speaker_0": {"from": {"loss_percent": 0.2}, "to": {"burst_percent": [0.5, 25]}},
+      "speaker_1": {"from": {"loss_percent": 1}, "to": {"burst_percent": [1, 10]}}}},
+    {"phase": "reordering", "seconds": 60, "tolerance_ms": 8,
+      "expect": {"signed_ms": [-3.8, 1.2], "not_measured": [0, 3]},
+      "network": {
+      "speaker_0": {"from": {"delay_ms": 1}, "to": {"delay_ms": 5, "reorder_percent": 5}},
+      "speaker_1": {"from": {"delay_ms": 2}, "to": {"delay_ms": 10, "reorder_percent": 25}}}},
+    {"phase": "after_reordering", "seconds": 10, "tolerance_ms": 8,
+      "expect": {"signed_ms": [-3.7, 0.9], "not_measured": [0, 2]}},
+    {"phase": "slow_wifi", "seconds": 75, "tolerance_ms": 11,
+      "expect": {"signed_ms": [-0.5, 6.2], "not_measured": [86, 92]},
+      "network": {
+      "speaker_0": {"from": {"delay_ms": 2}, "to": {"delay_ms": 2}},
+      "speaker_1": {"from": {"delay_ms": 4}, "to": {"delay_ms": 20}}}},
+    {"phase": "clean_end", "seconds": 60, "tolerance_ms": 5,
+      "expect": {"signed_ms": [-0.5, 0.9], "not_measured": [0, 3]}}
+  ]
+}

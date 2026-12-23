@@ -26,8 +26,8 @@ import compare
 import loopback
 
 # Everything about the programs under test and their options is here.
-ADDRESS, OTHER_ADDRESS = '10.83.67.1', '10.83.67.2'
-STREAM = f'{ADDRESS}:5004'
+ADDRESSES = ('10.83.67.1', '10.83.67.2', '10.83.67.3')  # The player and both speakers.
+STREAM = f'{ADDRESSES[0]}:5004'
 FFMPEG, APLAY, ARECORD = '/usr/bin/ffmpeg', '/usr/bin/aplay', '/usr/bin/arecord'
 AMIXER, IP, TC = '/usr/bin/amixer', '/usr/sbin/ip', '/usr/sbin/tc'
 SUBDEVICES = (0, 1)
@@ -61,7 +61,9 @@ def speed_command(subdevice, shift):
 READ_EVERY = 0.1
 PATIENCE = 5  # Seconds that a program gets to end by itself.
 SPARE = 300  # Seconds a recorder may run beyond the steps of the plan.
-ACTIONS = {'load', 'restart', 'loss_percent'}
+ACTIONS = {'load', 'restart', 'network'}
+# From the player to a speaker go music and answers, the other way only questions.
+WAYS = ('to', 'from')
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -129,6 +131,34 @@ def number(value, low, high, whole=False):
     return type(value) in kinds and low <= value <= high
 
 
+def check_way(values, need):
+    """One way of the network of one speaker. All values are optional."""
+    known = {'delay_ms', 'jitter_ms', 'loss_percent', 'burst_percent', 'reorder_percent'}
+    need(isinstance(values, dict) and set(values) <= known, 'unknown network value')
+    need(number(values.get('delay_ms', 0), 0, 1000), 'bad delay_ms')
+    need(number(values.get('jitter_ms', 0), 0, values.get('delay_ms', 0)), 'jitter_ms above delay_ms')
+    need(number(values.get('loss_percent', 0), 0, 100), 'bad loss_percent')
+    need(number(values.get('reorder_percent', 0), 0, 100), 'bad reorder_percent')
+    # Some packets overtake those that wait. So the others must wait.
+    need('reorder_percent' not in values or values.get('delay_ms', 0) > 0, 'reorder_percent needs delay_ms')
+    if 'burst_percent' in values:
+        burst = values['burst_percent']
+        need(isinstance(burst, list) and len(burst) == 2 and all(number(one, 0.01, 100) for one in burst),
+             'burst_percent needs the chances that a burst begins and that it ends')
+        need('loss_percent' not in values, 'loss_percent and burst_percent exclude each other')
+
+
+def netem_options(values):
+    options = ['delay', f"{values.get('delay_ms', 0)}ms", f"{values.get('jitter_ms', 0)}ms"]
+    if 'burst_percent' in values:
+        options += ['loss', 'gemodel', *(f'{one}%' for one in values['burst_percent'])]
+    elif 'loss_percent' in values:
+        options += ['loss', f"{values['loss_percent']}%"]
+    if 'reorder_percent' in values:
+        options += ['reorder', f"{values['reorder_percent']}%"]
+    return options
+
+
 def check_plan(plan):
     def need(condition, message):
         if not condition:
@@ -146,13 +176,25 @@ def check_plan(plan):
     need(isinstance(plan['steps'], list) and plan['steps'], 'needs steps')
     names = []
     for step in plan['steps']:
-        need(isinstance(step, dict) and {'phase', 'seconds'} <= set(step) <= {'phase', 'seconds'} | ACTIONS,
-             'a step has phase, seconds and at most load, restart and loss_percent')
+        need(isinstance(step, dict) and {'phase', 'seconds'} <= set(step)
+             <= {'phase', 'seconds', 'tolerance_ms', 'expect'} | ACTIONS, 'unknown or missing part of a step')
         need(isinstance(step['phase'], str) and step['phase'], 'bad phase')
         need(number(step['seconds'], 0.1, 86400), 'bad seconds')
         need(number(step.get('load', 1), 1, 256, True), 'bad load')
         need(number(step.get('restart', 0), 0, 1, True), 'bad restart')
-        need(number(step.get('loss_percent', 1), 0.1, 100), 'bad loss_percent')
+        need(number(step.get('tolerance_ms', 1), 0, 1000), 'bad tolerance_ms')
+        networks = step.get('network', {})
+        need(isinstance(networks, dict) and set(networks) <= set(compare.SPEAKERS), 'unknown speaker')
+        for ways in networks.values():
+            need(isinstance(ways, dict) and set(ways) <= set(WAYS), 'a network has the ways to and from')
+            for values in ways.values():
+                check_way(values, need)
+        if 'expect' in step:
+            expect = step['expect']
+            need(isinstance(expect, dict) and set(expect) == {'signed_ms', 'not_measured'}
+                 and all(isinstance(pair, list) and len(pair) == 2 and all(number(one, -1e6, 1e6) for one in pair)
+                         and pair[0] <= pair[1] for pair in expect.values()),
+                 'expect needs signed_ms and not_measured, each with a lowest and a highest value')
         # A card at another speed can lose its place by some frames when a program
         # opens it again. That looks like lost sound, so a good run may be refused.
         need('restart' not in step or set(shifts) == {loopback.NO_SHIFT},
@@ -162,7 +204,7 @@ def check_plan(plan):
 
 
 class Network:
-    """The second speaker gets a network of its own, joined by a virtual cable."""
+    """The player and each speaker get a network of their own, joined by a switch."""
 
     def __init__(self):
         user, group = os.getuid(), os.getgid()
@@ -170,30 +212,65 @@ class Network:
         Path('/proc/self/setgroups').write_text('deny')
         Path('/proc/self/uid_map').write_text(f'0 {user} 1')
         Path('/proc/self/gid_map').write_text(f'0 {group} 1')
-        self.home = os.open('/proc/self/ns/net', os.O_RDONLY)
-        os.unshare(os.CLONE_NEWNET)
-        self.other = os.open('/proc/self/ns/net', os.O_RDONLY)
-        os.setns(self.home, os.CLONE_NEWNET)
-        self.run(IP, 'link', 'add', 'lab-a', 'type', 'veth', 'peer', 'name', 'lab-b')
-        self.run(IP, 'link', 'set', 'lab-b', 'netns', f'/proc/{os.getpid()}/fd/{self.other}')
-        for device, address, enter in (('lab-a', ADDRESS, None), ('lab-b', OTHER_ADDRESS, self.enter)):
-            self.run(IP, 'link', 'set', 'lo', 'up', enter=enter)
-            self.run(IP, 'address', 'add', f'{address}/30', 'dev', device, enter=enter)
-            self.run(IP, 'link', 'set', device, 'up', enter=enter)
+        self.switch = os.open('/proc/self/ns/net', os.O_RDONLY)
+        # Without snooping it passes multicast to everyone, like a simple switch.
+        self.run(IP, 'link', 'add', 'switch', 'type', 'bridge', 'mcast_snooping', '0')
+        self.run(IP, 'link', 'set', 'switch', 'up')
+        self.enter_player, *self.enter_speaker = (
+            self.connect(name, address) for name, address in zip(('player', *compare.SPEAKERS), ADDRESSES))
+        # Always there, also while it does nothing. Taking it away would lose what
+        # waits in it. And a kernel without it is noticed now, not after an hour.
+        for index, way in self.ways():
+            self.shape('add', index, way, {})
 
-    def enter(self):
-        os.setns(self.other, os.CLONE_NEWNET)
+    def connect(self, name, address):
+        """Make a network with one cable to the switch. Return what enters it."""
+        os.unshare(os.CLONE_NEWNET)
+        own = os.open('/proc/self/ns/net', os.O_RDONLY)
+        os.setns(self.switch, os.CLONE_NEWNET)
+        enter = partial(os.setns, own, os.CLONE_NEWNET)
+        self.run(IP, 'link', 'add', name, 'type', 'veth', 'peer', 'name', 'cable',
+                 'netns', f'/proc/{os.getpid()}/fd/{own}')
+        self.run(IP, 'link', 'set', name, 'master', 'switch', 'up')
+        self.run(IP, 'link', 'set', 'lo', 'up', enter=enter)
+        self.run(IP, 'address', 'add', f'{address}/29', 'dev', 'cable', enter=enter)
+        self.run(IP, 'link', 'set', 'cable', 'up', enter=enter)
+        return enter
 
     @staticmethod
     def run(*command, enter=None):
-        subprocess.run(command, check=True, preexec_fn=enter)
+        return subprocess.run(command, check=True, preexec_fn=enter, stdout=subprocess.PIPE).stdout
 
-    def lose(self, percent):
-        """Lose packets on the way to the second speaker only."""
-        self.run(TC, 'qdisc', 'replace', 'dev', 'lab-a', 'root', 'netem', 'loss', f'{percent}%')
+    @staticmethod
+    def ways():
+        return [(index, way) for index in range(len(SUBDEVICES)) for way in WAYS]
+
+    def place(self, index, way):
+        """Netem acts on what a device sends: the switch, or the speaker itself."""
+        return (compare.SPEAKERS[index], None) if way == 'to' else ('cable', self.enter_speaker[index])
+
+    def shape(self, verb, index, way, values):
+        device, enter = self.place(index, way)
+        self.run(TC, 'qdisc', verb, 'dev', device, 'root', 'netem', *netem_options(values), enter=enter)
+
+    def set(self, networks):
+        """Set all ways. What a plan does not name is perfect."""
+        for index, way in self.ways():
+            self.shape('change', index, way, networks.get(compare.SPEAKERS[index], {}).get(way, {}))
 
     def mend(self):
-        self.run(TC, 'qdisc', 'delete', 'dev', 'lab-a', 'root')
+        self.set({})
+
+    def counts(self):
+        """What the kernel counted since the start, for each way."""
+        result = {}
+        for index, way in self.ways():
+            device, enter = self.place(index, way)
+            text = self.run(TC, '-s', '-j', 'qdisc', 'show', 'dev', device, 'root', enter=enter)
+            result[f'{way} {compare.SPEAKERS[index]}'] = {
+                key: value for key, value in json.loads(text)[0].items()
+                if key in ('packets', 'drops', 'requeues', 'options')}
+        return result
 
 
 class Lab:
@@ -202,6 +279,7 @@ class Lab:
         self.watched, self.load, self.undo = {}, [], []
         self.environment = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
         self.readings = (folder / 'readings.jsonl').open('x', encoding='utf-8')
+        self.counts = (folder / 'network.jsonl').open('x', encoding='utf-8')
 
     def start(self, name, command, enter=None):
         """Start a program that must run until this lab ends it."""
@@ -241,8 +319,8 @@ class Lab:
             time.sleep(0.02)
 
     def speaker(self, index):
-        enter = self.network.enter if index else None
-        self.start(f'speaker-{index}', speaker_command(self.engine, SUBDEVICES[index]), enter)
+        self.start(f'speaker-{index}', speaker_command(self.engine, SUBDEVICES[index]),
+                   self.network.enter_speaker[index])
 
     def read(self):
         """Note where the captures are. Return the tick, or None."""
@@ -295,9 +373,13 @@ class Lab:
             # The new speaker needs the card that the old `aplay` holds.
             self.end_orphans()
             self.speaker(step['restart'])
-        if 'loss_percent' in step:
-            self.network.lose(step['loss_percent'])
+        if 'network' in step:
             self.undo.append(self.network.mend)
+            self.network.set(step['network'])
+
+    def count(self, phase):
+        """Note what the network did before this phase, as proof that it did it."""
+        self.counts.write(json.dumps({'before': phase, **self.network.counts()}) + '\n')
 
     def end_load(self):
         while self.load:
@@ -322,9 +404,10 @@ class Lab:
         lines = (self.folder / 'readings.jsonl').read_text(encoding='utf-8').splitlines()
         step, cards = loopback.time_base([json.loads(line) for line in lines])
         # Refuse a tolerance that cannot be shown before anything is played.
-        compare.strictest(self.plan['tolerance_ms'], compare.uncertainty(step, cards))
+        for tolerance in compare.tolerances(self.plan).values():
+            compare.strictest(tolerance, compare.uncertainty(step, cards))
 
-        self.start('player', player_command(self.engine, library))
+        self.start('player', player_command(self.engine, library), self.network.enter_player)
         deadline = time.monotonic() + 15
         while not self.control('status'):
             if time.monotonic() > deadline:
@@ -339,9 +422,11 @@ class Lab:
                     self.speaker(index)
                 if not self.control('play', TRACK):
                     raise RuntimeError('the player did not take the track')
+            self.count(step['phase'])
             self.begin(step)
             self.watch(step['seconds'])
         end = self.tick()
+        self.count('end')
         # The recorders write what they have only now and then.
         self.watch(1)
         self.tick()
@@ -358,6 +443,7 @@ class Lab:
         steps += [
             ('end what the engine left', self.end_orphans),
             ('close readings.jsonl', self.readings.close),
+            ('close network.jsonl', self.counts.close),
             ('set the normal speed', partial(self.set_speeds, [loopback.NO_SHIFT] * len(SUBDEVICES))),
             ('write run.json', write),  # Last, because it says how the others went.
         ]
@@ -400,10 +486,6 @@ def main():
         folder.mkdir(mode=0o700)
         prctl(PR_SET_CHILD_SUBREAPER, 1)
         network = Network()
-        if any('loss_percent' in step for step in plan['steps']):
-            # Find out now, not after an hour, whether the kernel can do it.
-            network.lose(1)
-            network.mend()
         record = {'plan': plan, 'phases': [], 'end_tick': None, 'machine': {
             'kernel': platform.release(), 'cpus': os.cpu_count(),
             'engine_sha256': hashlib.sha256(engine.read_bytes()).hexdigest()}}

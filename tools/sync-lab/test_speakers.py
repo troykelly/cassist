@@ -3,6 +3,8 @@
 
 import io
 import json
+import math
+import random
 import signal
 import subprocess
 import sys
@@ -17,6 +19,7 @@ from unittest import mock
 import clicks
 import compare
 import loopback
+import predict
 import run_speakers
 
 HZ = 250
@@ -106,7 +109,7 @@ class Run:
                 self.readings.append({'tick': tick, 'cards': [
                     [card.frames, card.tick, card.shift] for card in self.cards]})
         self.record = {
-            'plan': {'tolerance_ms': tolerance, 'recovery_clicks': 3}, 'machine': {},
+            'plan': {'tolerance_ms': tolerance, 'recovery_clicks': 3, 'steps': [{'phase': 'steady'}]}, 'machine': {},
             'clicks': (seconds * clicks.RATE - clicks.RATE) // clicks.SPACING,
             'phases': [{'phase': 'steady', 'tick': FIRST_TICK + max(starts) + 1}],
             'end_tick': self.end, 'finished': True, 'clean_up_complete': True}
@@ -383,6 +386,7 @@ class CompareTests(unittest.TestCase):
         run = Run(seconds=16)
         begin = FIRST_TICK + 8 * HZ
         run.record['phases'].append({'phase': 'restart', 'tick': begin})
+        run.record['plan']['steps'].append({'phase': 'restart'})
 
         def late(speaker, number):
             since = run.due(number) - begin * STEP
@@ -407,6 +411,34 @@ class CompareTests(unittest.TestCase):
         [_, restart] = run.compare()['recovery']
         self.assertEqual(restart['status'], 'recovered')
         self.assertEqual(restart['last_click_not_surely_in_sync']['number'], off)
+
+    def test_each_phase_has_its_own_tolerance(self):
+        run = Run(seconds=16).play(lambda speaker, _: speaker * 300)
+        run.record['phases'].append({'phase': 'hard', 'tick': FIRST_TICK + 8 * HZ})
+        run.record['plan'].update(tolerance_ms=5, steps=[
+            {'phase': 'steady'}, {'phase': 'hard', 'tolerance_ms': 11}])
+        report = run.compare()
+        steady, hard = report['phases'].values()
+        self.assertEqual((steady['tolerance_ms'], hard['tolerance_ms']), (5, 11))
+        self.assertEqual(steady['undecided'], steady['clicks'])
+        self.assertEqual(hard['surely_within_tolerance'], hard['clicks'])
+        self.assertEqual([entry['status'] for entry in report['recovery']], ['not_observed', 'recovered'])
+        run.record['plan']['steps'][1]['tolerance_ms'] = 4
+        with self.assertRaisesRegex(ValueError, 'smaller than the uncertainty'):
+            run.compare()
+
+    def test_says_whether_a_prediction_came_true(self):
+        for signed, lost, came_true in (([6, 7], [0, 0], (True, True)), ([6.3, 7], [0, 0], (False, True)),
+                                        ([5, 6], [0, 0], (False, True)), ([6, 7], [1, 9], (True, False))):
+            run = Run().play(lambda speaker, _: speaker * 300)  # 6.25 ms, shown as 6.2.
+            run.record['plan']['steps'][0]['expect'] = {'signed_ms': signed, 'not_measured': lost}
+            report = run.compare()
+            self.assertEqual(tuple(report['phases']['steady']['as_expected'].values()), came_true)
+            self.assertEqual(len(report['warnings']), came_true.count(False))
+        silent = Run().play(lambda speaker, _: None if speaker else 0)
+        silent.record['plan']['steps'][0]['expect'] = {'signed_ms': [0, 1], 'not_measured': [0, 99]}
+        self.assertEqual(silent.compare()['phases']['steady']['as_expected'],
+                         {'signed_ms': None, 'not_measured': True})
 
     def test_silence_gives_no_result(self):
         with self.assertRaisesRegex(ValueError, 'no click'):
@@ -447,7 +479,7 @@ class CompareTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     def test_plans_in_the_repository_are_valid(self):
         plans = sorted(Path(__file__).with_name('plans').glob('*.json'))
-        self.assertEqual([plan.stem for plan in plans], ['full', 'off-speed', 'short', 'start'])
+        self.assertEqual([plan.stem for plan in plans], ['full', 'network', 'off-speed', 'short', 'start'])
         for path in plans:
             plan = json.loads(path.read_text(encoding='utf-8'))
             run_speakers.check_plan(plan)
@@ -463,11 +495,96 @@ class PlanTests(unittest.TestCase):
                     {**good, 'rate_shift': [100010, 100010]}, {**good, 'steps': []},
                     {**good, 'steps': [step, step]}, {**good, 'steps': [{**step, 'loss': 5}]},
                     {**good, 'steps': [{**step, 'restart': 2}]},
+                    {**good, 'steps': [{**step, 'tolerance_ms': -1}]},
+                    {**good, 'steps': [{**step, 'expect': {'signed_ms': [1, 0], 'not_measured': [0, 0]}}]},
+                    {**good, 'steps': [{**step, 'expect': {'signed_ms': [0, 1]}}]},
                     {**good, 'steps': [{**step, 'restart': 1}]}):
             with self.assertRaisesRegex(ValueError, 'plan'):
                 run_speakers.check_plan(bad)
 
         run_speakers.check_plan({**good, 'rate_shift': [100000, 100000], 'steps': [{**step, 'restart': 1}]})
+
+
+    def test_a_network_must_make_sense(self):
+        def plan(network):
+            return {'tolerance_ms': 15, 'recovery_clicks': 4, 'rate_shift': [100000, 100000],
+                    'steps': [{'phase': 'a', 'seconds': 1, 'network': network}]}
+
+        run_speakers.check_plan(plan({'speaker_1': {'to': {'delay_ms': 9, 'jitter_ms': 9}}}))
+        for bad in ({'speaker_2': {}}, {'speaker_0': {'away': {}}}, [],
+                    *({'speaker_0': {'to': way}} for way in (
+                        {'delay': 1}, {'delay_ms': -1}, {'jitter_ms': 1}, {'delay_ms': 1, 'jitter_ms': 2},
+                        {'loss_percent': 101}, {'reorder_percent': 5}, {'burst_percent': [1]},
+                        {'burst_percent': [1, 0]}, {'burst_percent': [1, 20], 'loss_percent': 1}))):
+            with self.assertRaisesRegex(ValueError, 'plan'):
+                run_speakers.check_plan(plan(bad))
+
+    def test_netem_gets_every_value(self):
+        for values, options in (
+                ({}, 'delay 0ms 0ms'), ({'loss_percent': 5}, 'delay 0ms 0ms loss 5%'),
+                ({'delay_ms': 8, 'jitter_ms': 6}, 'delay 8ms 6ms'),
+                ({'burst_percent': [0.5, 25]}, 'delay 0ms 0ms loss gemodel 0.5% 25%'),
+                ({'delay_ms': 10, 'reorder_percent': 25}, 'delay 10ms 0ms reorder 25%')):
+            self.assertEqual(' '.join(run_speakers.netem_options(values)), options)
+
+    def test_each_way_is_set_and_what_a_plan_leaves_out_becomes_perfect(self):
+        network = run_speakers.Network.__new__(run_speakers.Network)
+        network.enter_speaker = ['first', 'second']
+        with mock.patch.object(network, 'run') as run:
+            network.set({'speaker_1': {'to': {'delay_ms': 8}, 'from': {'loss_percent': 1}}})
+        self.assertEqual([(call.args[4], call.kwargs['enter'], ' '.join(call.args[7:])) for call in run.mock_calls], [
+            ('speaker_0', None, 'delay 0ms 0ms'), ('cable', 'first', 'delay 0ms 0ms'),
+            ('speaker_1', None, 'delay 8ms 0ms'), ('cable', 'second', 'delay 0ms 0ms loss 1%')])
+
+
+class PredictionTests(unittest.TestCase):
+    """The model must agree with what follows on paper from the rules of the engine."""
+
+    @staticmethod
+    def run_once(seconds=60, **network):
+        [(differences, missed)] = predict.once([{'seconds': seconds, 'network': network}], 1)
+        return differences, missed
+
+    def test_an_unequal_delay_moves_a_speaker_by_half_the_difference(self):
+        # The first one asks slowly and is answered fast, so it plays 3.5 ms early.
+        differences, missed = self.run_once(
+            speaker_0={'from': {'delay_ms': 8}, 'to': {'delay_ms': 1}},
+            speaker_1={'from': {'delay_ms': 1}, 'to': {'delay_ms': 8}})
+        self.assertAlmostEqual(max(differences), 7, delta=0.1)
+        self.assertAlmostEqual(min(differences), 7, delta=0.1)
+        self.assertEqual(missed, 0)
+
+    def test_an_equal_delay_moves_nothing_and_a_long_one_silences(self):
+        # Silent above 10 ms: half the way there and back, and 0.25 ms of ageing.
+        for delay, silent in ((9.6, False), (9.8, True)):
+            differences, missed = self.run_once(speaker_1={'from': {'delay_ms': delay}, 'to': {'delay_ms': delay}})
+            self.assertEqual(bool(differences), not silent, delay)
+            self.assertLess(max(map(abs, differences), default=0), 0.1)
+
+    def test_the_design_allows_19_ms_without_noticing(self):
+        # Each speaker knows its time to 10 ms only, and both can be wrong the opposite way.
+        differences, missed = self.run_once(speaker_0={'from': {'delay_ms': 19}}, speaker_1={'to': {'delay_ms': 19}})
+        self.assertAlmostEqual(max(differences), 19, delta=0.1)
+        self.assertEqual(missed, 0)
+
+    def test_loss_and_bursts_have_the_stated_size(self):
+        for values, share in (({'loss_percent': 5}, 0.05), ({'burst_percent': [1, 10]}, 1 / 11)):
+            way = predict.Way(random.Random(1))
+            lost = [way.lost(values) for _ in range(200_000)]
+            self.assertAlmostEqual(sum(lost) / len(lost), share, delta=0.005)
+        bursts = sum(later and not before for before, later in zip(lost, lost[1:]))
+        self.assertAlmostEqual(sum(lost) / bursts, 10, delta=0.5)
+
+    def test_the_plan_holds_these_predictions_and_tolerances(self):
+        path = Path(__file__).with_name('plans') / 'network.json'
+        plan = json.loads(path.read_text(encoding='utf-8'))
+        for step, (phase, now) in zip(plan['steps'], predict.predict(plan, 8).items(), strict=True):
+            self.assertEqual(step['phase'], phase)
+            for key, (low, high) in step['expect'].items():
+                self.assertTrue(low <= now[key][0] and now[key][1] <= high, (phase, key, now[key]))
+            # Fixed before any run: what the design allows, and what the method cannot tell.
+            worst = max(map(abs, step['expect']['signed_ms'])) + 4.1
+            self.assertEqual(step['tolerance_ms'], max(5, math.ceil(worst)), phase)
 
 
 def gone(pid, seconds=10):
@@ -496,6 +613,7 @@ class RunnerTests(unittest.TestCase):
         self.folder = Path(folder.name)
         self.lab = run_speakers.Lab('/none', self.folder, {}, mock.Mock())
         self.addCleanup(self.lab.readings.close)
+        self.addCleanup(self.lab.counts.close)
 
     def script(self, text):
         """Another Python program, which may be hit by signals."""
@@ -520,10 +638,11 @@ class RunnerTests(unittest.TestCase):
 
     def test_packet_loss_and_load_end_with_their_step(self):
         network = self.lab.network
-        self.lab.begin({'loss_percent': 5})
+        some, all_ = ({'speaker_1': {'to': {'loss_percent': percent}}} for percent in (5, 100))
+        self.lab.begin({'network': some})
         network.mend.assert_not_called()
-        self.lab.begin({'loss_percent': 100})
-        self.assertEqual(network.mock_calls, [mock.call.lose(5), mock.call.mend(), mock.call.lose(100)])
+        self.lab.begin({'network': all_})
+        self.assertEqual(network.mock_calls, [mock.call.set(some), mock.call.mend(), mock.call.set(all_)])
         self.lab.begin({})
         self.assertEqual(network.mock_calls[3:], [mock.call.mend()])
         self.lab.begin({'load': 2})
@@ -531,7 +650,22 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(busy), 2)
         self.lab.begin({})
         self.assertTrue(all(gone(pid, 0.1) for pid in busy))
-        network.lose.assert_called_with(100)
+
+    def test_the_player_and_each_speaker_enter_their_own_network(self):
+        network = self.lab.network
+        network.enter_speaker = ['first', 'second']
+        with mock.patch.object(self.lab, 'start') as start:
+            self.lab.speaker(0)
+            self.lab.speaker(1)
+        self.assertEqual([call.args[2] for call in start.mock_calls], ['first', 'second'])
+        self.lab.plan = {'tolerance_ms': 15, 'rate_shift': [], 'steps': [{'phase': 'a', 'seconds': 1}]}
+        with mock.patch.multiple(self.lab, start=mock.DEFAULT, tick=mock.DEFAULT, watch=mock.DEFAULT,
+                                 control=mock.Mock(side_effect=KeyboardInterrupt)) as lab, \
+                mock.patch.object(loopback, 'time_base', return_value=(STEP, [])), \
+                self.assertRaises(KeyboardInterrupt):
+            self.lab.run({})
+        self.assertEqual(lab['start'].mock_calls[-1].args[0], 'player')
+        self.assertIs(lab['start'].mock_calls[-1].args[2], network.enter_player)
 
     def test_a_signal_while_the_load_starts_leaves_nothing_behind(self):
         started = [run_speakers.spawn(SLEEP) for _ in range(2)]
