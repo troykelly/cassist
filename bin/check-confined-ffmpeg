@@ -29,9 +29,10 @@ run() {
     fail "$name did not run exactly once"
 }
 
-# Everything that needs no ffmpeg. These attacks must be among it, and have passed.
+# Everything that needs no ffmpeg. These attacks must be among it, and have passed. Only the
+# test with ffmpeg may be left out here: it comes below.
 refuses() {
-  local output rc=0 name
+  local output rc=0 name summary=$'\n''test result: ok\. ([0-9]+) passed; 0 failed; 1 ignored;'
   output=$(timeout --kill-after=10s 5m cargo test --locked --package cassist-engine \
     --test confined_helper 2>&1) || rc=$?
   printf '%s\n' "$output"
@@ -40,6 +41,8 @@ refuses() {
     an_output_writes_only_messages_and_keeps_their_numbers a_probe_recognises_only_its_own_limits; do
     [[ $'\n'"$output"$'\n' == *$'\n'"test $name ... ok"$'\n'* ]] || fail "$name did not run"
   done
+  [[ $output =~ $summary ]] || fail 'the tests of the limits gave no clean result'
+  ((BASH_REMATCH[1] >= 13)) || fail "only ${BASH_REMATCH[1]} tests of the limits ran"
 }
 
 cargo test --locked --package cassist-engine --test confined_helper --test local_player --no-run
