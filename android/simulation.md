@@ -18,7 +18,8 @@ player, network, account or permission, and makes no sound.
 
 It differs from the [approved boards](design/simulation/README.md) in these points. They show
 sessions and a queue that can be edited, which the app does not offer, and no
-play, pause or seek, which it does. They put the entry under "More options". And leaving and restarting ask no
+play, pause or seek, which it does. The app has a newer mark, and its label says "Simulated player"
+and stands above the first line. They put the entry under "More options". And leaving and restarting ask no
 question, because nothing of value is lost. The options are on the player screen only: from a
 folder, **Back to the player** leads there.
 

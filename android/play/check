@@ -2,6 +2,7 @@
 """Check the texts, images and records for Google Play. Needs no Android SDK and no network."""
 
 import json
+import os
 import re
 import struct
 import subprocess
@@ -38,6 +39,9 @@ for folder in sorted((HERE / "listing").iterdir()):
     for name, limit in (("title", 30), ("short", 80), ("full", 4000)):
         text = (folder / f"{name}.txt").read_text(encoding="utf-8").strip()
         require(0 < len(text) <= limit, f"{folder.name}/{name}.txt has {len(text)} characters, the limit is {limit}")
+    graphics = json.loads((folder / "graphics.json").read_text(encoding="utf-8"))
+    require(set(graphics) == {"icon.png", "feature.png"} and all(0 < len(text) <= 140 for text in graphics.values()),
+            "The icon and the wide picture need a description of at most 140 characters")
     pictures = sorted((folder / "phone").glob("*.png"))
     require(2 <= len(pictures) <= 8, "Google Play wants 2 to 8 screenshots")
     captions = json.loads((folder / "phone/captions.json").read_text(encoding="utf-8"))
@@ -69,10 +73,11 @@ for upload in uploads["uploads"]:
 with tempfile.TemporaryDirectory() as folder:
     key = Path(folder, "key")
     key.touch()
-    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "ANDROID_HOME": folder, "CASSIST_UPLOAD_KEYSTORE": str(key), "CASSIST_UPLOAD_PASSWORD": "x"}
+    env = {"PATH": os.environ["PATH"], "ANDROID_HOME": folder, "CASSIST_UPLOAD_KEYSTORE": str(key), "CASSIST_UPLOAD_PASSWORD": "x"}
     good = ["2026.12.23.1", "1", f"{folder}/out"]
     for args, name, answer in (
             (good[:2], "example.synthetic.release", "usage"),
+            ([*good[:2], str(HERE / "out")], "example.synthetic.release", "outside of every Git|has changes"),
             (good, "", "Give the package name"),
             (good, "Not a name", "not a package name"),
             (["1.0", *good[1:]], "example.synthetic.release", "CalVer|YYYY"),
@@ -84,5 +89,5 @@ with tempfile.TemporaryDirectory() as folder:
                              capture_output=True, timeout=60)
         require(run.returncode and re.search(answer, run.stderr), f"build-release did not refuse {args} {name!r}: {run.stderr}")
         require(not name or name not in run.stdout + run.stderr, "build-release printed the package name")
-        require(not Path(folder, "out").exists(), "build-release left a folder")
+        require(not Path(folder, "out").exists() and not (HERE / "out").exists(), "build-release left a folder")
 print("CASSIST_ANDROID_PLAY_OK")

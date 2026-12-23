@@ -246,9 +246,9 @@ final class Home {
             leftoverLater = false; // This one is new.
             undone = null;
         }
-        // Keep the code only if it was certainly not sent.
+        // Keep the code only if it was not sent and can still work. The field shows dots, so nobody would see an old rest.
         switch (outcome) {
-            case INVALID_ADDRESS, INVALID_CODE, ADDRESS_MISMATCH, OTHER_PLAYER, NO_LOCAL_NETWORK, CANNOT_REACH,
+            case INVALID_ADDRESS, ADDRESS_MISMATCH, NO_LOCAL_NETWORK, CANNOT_REACH,
                  NOT_CONFIRMED, CANCELLED, NOT_SAVED, STORE_UNAVAILABLE -> { }
             default -> code = "";
         }

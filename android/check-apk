@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # Look at a finished APK: its permissions, and what other apps can open. Any difference is an error.
-# usage: check-apk APK. Needs ANDROID_HOME or CASSIST_AAPT2, as check-app does.
+# usage: check-apk APK [NAME]. With a name, the APK must have it. Needs ANDROID_HOME or CASSIST_AAPT2, as check-app does.
 set -euo pipefail
 apk=$1
 aapt2=${CASSIST_AAPT2:-"${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK}/build-tools/36.0.0/aapt2"}
 
 # Compare all of the output: there is more than one kind of permission element.
-permissions=$("$aapt2" dump permissions "$apk" | sed 1d) # Without the line with the name.
+permissions=$("$aapt2" dump permissions "$apk")
+if [[ -n ${2-} && ${permissions%%$'\n'*} != "package: $2" ]]; then
+    echo 'The APK has a different package name' >&2 # It may be the private one.
+    exit 1
+fi
+permissions=${permissions#*$'\n'}
 expected="uses-permission: name='android.permission.INTERNET'
 uses-permission: name='android.permission.ACCESS_NETWORK_STATE'"
 if [[ $permissions != "$expected" ]]; then

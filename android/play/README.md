@@ -13,7 +13,7 @@ It builds the release from a clean checkout, signs it, looks at the result and w
 commit, version, SDK levels, and the SHA-256 of the certificate.
 
 - **Package name:** private. It comes on standard input. The script does not print it. The new folder holds it: in the
-  bundle, the APK and `private.log`. So never publish that folder, and never let a public CI job build the real app.
+  bundle, the APK and `private.log`. It must be outside of every Git checkout. Never publish it, and never let a public CI job build the real app.
 - **Version:** `versionName` is the CalVer of the release. `versionCode` comes from the release, and is never made up here.
 - **Used codes:** Google Play never takes a `versionCode` twice, also not after an internal test. So
   every upload is written into [`uploads.json`](uploads.json): `versionCode`, `versionName`, `commit`, `sha256`, `track`.
@@ -52,5 +52,6 @@ These are drafts from the source code and Google's help pages of December 2026. 
 the choice of folders and tracks to the player of the user. Google makes an
 [exception](https://support.google.com/googleplay/android-developer/answer/10787469?hl=en) for data that only the sender and the
 recipient can read. That fits: the encrypted connection ends in the player itself, the app checks the key of
-the player, and neither we nor a server are between them. The same page says that data on its way only to a place that the user chose is not "shared".
+the player, and neither we nor a server are between them. Data is also not "shared" there if it goes out
+after an action of the user, who can expect it. That fits too: the user pairs the player, and then chooses music or presses a button.
 This is our reading. Google has not confirmed it. Check it again if the app ever talks to anything but the player.

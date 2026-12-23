@@ -221,8 +221,8 @@ The app has its sources in two places. `android/app/src/main/java` holds plain J
 compiles without Android resources, because the packaging probe below compiles every file
 there. `android/app/src/player` holds the manifest, the resources and all new code.
 The app pairs with the [local player](local-player.md#pairing-devices), shows what plays, controls
-it and browses its folders. There is only a debug build so far. Its name in the repository,
-`example.synthetic.cassist`, is made up.
+it and browses its folders. Its name in the repository, `example.synthetic.cassist`, is
+made up. [`android/build-release`](../android/play/README.md) builds the bundle for Google Play.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
 packaging probe on a preprovisioned x86-64 runner. It is not an app build, a

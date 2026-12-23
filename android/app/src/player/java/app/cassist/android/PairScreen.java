@@ -4,6 +4,7 @@ import android.graphics.Rect;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.TextView;
@@ -43,6 +44,13 @@ final class PairScreen {
             keyboard = v.getPaddingBottom();
             reveal(code.hasFocus() ? code : address);
         });
+        // While the keyboard stays open, only the focus moves.
+        View.OnFocusChangeListener moved = (field, has) -> {
+            var insets = field.getRootWindowInsets();
+            if (has && insets != null && insets.isVisible(WindowInsets.Type.ime())) reveal(field);
+        };
+        address.setOnFocusChangeListener(moved);
+        code.setOnFocusChangeListener(moved);
         code.setOnEditorActionListener((v, action, event) -> { if (submit.isEnabled()) home.pair(); return true; });
     }
 
@@ -69,7 +77,7 @@ final class PairScreen {
         for (var view : new View[]{address, code, submit}) view.setEnabled(!busy);
         submit.setAlpha(busy ? 0.55f : 1f);
         progress.setVisibility(busy ? View.VISIBLE : View.GONE);
-        // A used code is gone; a code that was not sent stays.
+        // A code that can still work stays; any other is gone.
         if (!home.code.contentEquals(code.getText())) code.setText(home.code);
         var now = busy ? null : home.problem;
         int where = now == null ? 0 : Texts.pairing(now);

@@ -17,7 +17,7 @@ Try it without a player
 The app has a simulated player with made-up music. It shows how Cassist works. It makes no sound and needs no network.
 
 Privacy
-No account, no advertising, no tracking. The app connects only to your own player and sends nothing to us.
+No account, no advertising, no tracking. The app sends your data only to your own player, and nothing to us.
 
 Good to know
 • The sound comes from the computer, not from the phone.

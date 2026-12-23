@@ -3,7 +3,7 @@
     <string name="app_name">Cassist</string>
     <string name="local_only">LAN ONLY</string>
     <string name="connection_title">Connection</string>
-    <string name="connection_text">Control the music player on your local network. No account needed.</string>
+    <string name="connection_text">Control the Cassist player on your local network. No account needed.</string>
     <string name="playing_title">Now playing</string>
     <string name="queue_place">Track %1$d of %2$d in this folder</string>
     <string name="queue_place_cut">Track %1$d of %2$d. The folder holds more.</string>

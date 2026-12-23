@@ -80,7 +80,8 @@
             android:imeOptions="actionDone|flagNoPersonalizedLearning"
             android:importantForAutofill="no"
             android:inputType="textPassword"
-            android:saveEnabled="false" />
+            android:saveEnabled="false"
+            android:selectAllOnFocus="true" />
 
         <TextView
             android:id="@+id/code_error"

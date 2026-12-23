@@ -273,6 +273,20 @@ public final class HomeTest extends PlayerFixture {
         assertEquals("then it goes on", 2, net.starts);
     }
 
+    @Test public void onlyACodeThatCanStillWorkStaysInItsField() throws Exception {
+        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener());
+        for (var outcome : PairingFlow.Outcome.values()) {
+            home.code = "synthetic";
+            home.paired(outcome);
+            boolean stays = switch (outcome) {
+                case INVALID_ADDRESS, ADDRESS_MISMATCH, NO_LOCAL_NETWORK, CANNOT_REACH, NOT_CONFIRMED, CANCELLED,
+                     NOT_SAVED, STORE_UNAVAILABLE -> true;
+                default -> false;
+            };
+            assertEquals(outcome.name(), stays, !home.code.isEmpty());
+        }
+    }
+
     @Test public void aNewUnknownPairingIsSaidAlsoAfterLater() throws Exception {
         file.beginAttempt("a".repeat(64));
         home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener());

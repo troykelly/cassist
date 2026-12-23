@@ -1,1 +1,1 @@
-Control the music player on your own computer, in your local network.
+Remote control for the Cassist music player on your Linux computer at home
