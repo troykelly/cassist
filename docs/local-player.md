@@ -431,8 +431,8 @@ limits. Other programs may rely on exactly these keys: any change gets another `
 
 **To keep the limits without network control,** start the player with `--state` and
 `--lan-listener none`, and without `--lan-address`. It opens no port, makes no key, and keeps a
-state folder with a key closed. The installer's `lan off` does this. `status` mentions network
-control then only if the key may be in reach, with the state `off` and the reason.
+state folder with a key closed. The installer's `lan off` does this if it can. `status` mentions
+network control then only if the key may be in reach, with the state `off` and the reason.
 
 In two cases music plays without all limits although `--state` is given. Network control is off
 in both, and `status` names them:

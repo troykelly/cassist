@@ -824,11 +824,11 @@ To stay with this device, change nothing. To use network control:
    Choose a name that begins with plughw:. Other programs cannot use that card
    at the same time.
 2. With the installer: run its commands \"lan off\", then
-   \"install --library MUSIC --device NAME\" with your music folder and that name,
-   then \"lan on --address ADDRESS\".
+   \"install --library MUSIC --device NAME\" with your music folder and that name.
+3. If you had paired devices before, make a new key now: see the player's guide.
+4. With the installer: run its command \"lan on --address ADDRESS\".
    Otherwise start the player with that name as --device. If it has
-   --lan-listener none, use --lan-address instead.
-If you had paired devices before, make a new key: see the player's guide.",
+   --lan-listener none, use --lan-address instead.",
             ),
         ),
         "lan_unavailable" => ("The cause is not known.", Check),
