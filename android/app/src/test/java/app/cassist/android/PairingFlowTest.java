@@ -82,7 +82,7 @@ public final class PairingFlowTest {
     }
 
     @Test public void refusesBadInputWithoutANetwork() {
-        assertEquals(Outcome.INVALID_ADDRESS, now(flow.pair("no address", code(8443, 'p', 'g'))));
+        assertEquals(Outcome.INVALID_ADDRESS, now(flow.pair("http://127.0.0.1:8443", code(8443, 'p', 'g'))));
         assertEquals(Outcome.INVALID_CODE, now(flow.pair("127.0.0.1:8443", "short")));
         assertEquals(Outcome.ADDRESS_MISMATCH, now(flow.pair("127.0.0.1:8444", code(8443, 'p', 'g'))));
         assertEquals(null, network);
