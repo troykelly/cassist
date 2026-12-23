@@ -99,7 +99,9 @@ Cancelling does not always give `CANCELLED`. After the code was sent it gives
   there is no second try.
 - `429` and `503` need a valid `Retry-After`, and the app waits that long. `429` means
   that the player did nothing. `503` can mean that it is still saving. So a refusal, a
-  cancellation or the time limit after a `503` is `UNCERTAIN`.
+  cancellation or the time limit after a `503` is `UNCERTAIN`. A run that only ever got
+  `429` also ends as `UNCERTAIN`: the code has left the phone, so the app does not call
+  it unsent.
 - The player gives a pairing only once. If it cannot be stored, the app tries three more
   times within about 4 seconds, plus the time that the disk and the key store take. Then
   it reads the file: if the new pairing is there, the result is `PAIRED`.
