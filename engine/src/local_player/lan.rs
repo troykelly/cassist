@@ -356,7 +356,8 @@ pub(super) struct Off {
 }
 
 impl Off {
-    /// `None` only if it is known that the key is out of reach of the helpers.
+    /// `None` only if this start showed that the key is out of reach of the helpers of this
+    /// player. Nobody looks again later, or for one that an earlier player left over.
     pub(super) fn report(&self) -> Option<LanReport> {
         // The worst first: every program could get into an open folder.
         let reason = if let Some(category) = self.open {

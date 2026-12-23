@@ -458,7 +458,9 @@ state folder with a key shut. `aplay` needs a `plughw:` device for its limits he
 better than a start without `--state` for as long as there is a key. `status` mentions network
 control then only if the key may be in reach. It says `off` and the worst reason:
 `state_directory_not_closed` if the folder could not be shut, `state_directory_not_ready` or
-`lan_unavailable` if the player does not know, or else one of those below.
+`lan_unavailable` if the player does not know, or else one of those below. It tells how it was
+at the start, and only about the programs of this player: so restart the computer after a start
+without limits here too.
 
 In two cases music plays without limits although `--state` is given. Network control is off in
 both, and `status` names them:
@@ -539,7 +541,9 @@ file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the stat
    network control (without `--state`, `--lan-address` and `--lan-listener`), only remove the player on each
    device, and stop here: skip steps 4 and 5.
 4. Start the player, for the installer's service with
-   `systemctl --user start cassist-player`. It makes a new key, and no device is paired.
+   `systemctl --user start cassist-player`. It makes a new key, and no device is paired. If you
+   start it by hand with `--lan-listener none`, use `--lan-address` instead: it makes no key
+   otherwise.
 5. On each device, remove the player first, then pair it as a new one. This matters:
    until you remove it, the device still trusts the old key. In Home Assistant, check your
    automations and dashboards afterwards.
