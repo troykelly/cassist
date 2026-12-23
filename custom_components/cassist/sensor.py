@@ -68,19 +68,20 @@ def status(runtime: PlayerRuntime) -> str:
     if runtime.unconfirmed:
         return "unconfirmed"
     copy = snapshot.preparing
-    # Somebody chose it later than what failed. A copy that waits can be older.
+    failed = snapshot.state is PlayerState.FAILED
+    # The player will soon try again, with the copy.
     if copy is not None and copy.state == "copying":
         return "copying"
-    if copy is not None and copy.state == "failed":
+    if copy is not None and copy.state == "failed" and (runtime.copy_failed_last or not failed):
         return copy_failure(copy.error)
-    if snapshot.state is PlayerState.FAILED:
+    if failed:
         return failure(snapshot.error)
     if copy is not None:
         if copy.state == "held":
             return "copy_held"
-        # While other music plays or is paused, Play belongs to that.
-        idle = snapshot.state in (PlayerState.STOPPED, PlayerState.FAILED)
-        return "copy_ready" if idle else "copy_ready_browse"
+        if snapshot.control_allowed:
+            # While other music plays or is paused, Play belongs to that.
+            return "copy_ready" if snapshot.state is PlayerState.STOPPED else "copy_ready_browse"
     if snapshot.skipped is not None:
         return "skipped"
     return "working" if snapshot.control_allowed else "view_only"

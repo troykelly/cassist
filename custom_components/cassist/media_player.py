@@ -121,14 +121,14 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         """Send once. Nothing is kept or sent again."""
         await self._done(self._runtime.command(command, person=person))
 
-    async def _done(self, sending: Awaitable[Reply]) -> None:
-        """Wait for the reply, and raise unless it was accepted."""
+    async def _done(self, sending: Awaitable[Reply], fine: Reply | None = None) -> None:
+        """Wait for the reply, and raise unless it was accepted or is ``fine``."""
         try:
             reply = await sending
         except Refused as err:
             failed = refused(err)
         else:
-            failed = command_error(reply, copies_first=self._runtime.copies_first)
+            failed = None if reply == fine else command_error(reply, copies_first=self._runtime.copies_first)
         if failed is not None:
             raise failed from None
 
@@ -146,8 +146,16 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
             await self._send(Command("play", id=waiting), True)
 
     async def async_media_pause(self) -> None:
-        """Pause."""
-        await self._press(Command("pause"))
+        """Pause, or keep a book that is copied from starting by itself.
+
+        If nothing plays, the player rejects the pause and still heeds it.
+        """
+        person = await is_person(self.hass, self._context)
+        waits = self._attr_state is MediaPlayerState.BUFFERING
+        await self._done(
+            self._runtime.command(Command("pause"), person=person),
+            fine=Reply("rejected", "not_active") if waits else None,
+        )
 
     async def async_media_stop(self) -> None:
         """Stop. Waits for no other call."""
@@ -253,7 +261,10 @@ def _features(snapshot: Snapshot | None) -> Feature:
 
 def _playback_features(snapshot: Snapshot) -> Feature:
     if snapshot.state not in (PlayerState.PLAYING, PlayerState.PAUSED):
-        return _IDLE if _waiting(snapshot) is None else _IDLE | Feature.PLAY
+        if _waiting(snapshot) is not None:
+            return _IDLE | Feature.PLAY
+        # Without Pause, Core would drop that of a doorbell automation, and the book would start.
+        return _IDLE if snapshot.preparing is None else _IDLE | Feature.PAUSE
     if snapshot.track is None or snapshot.track.duration_ms is None:
         return _ACTIVE
     return _ACTIVE | Feature.SEEK

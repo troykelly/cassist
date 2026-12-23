@@ -638,7 +638,11 @@ class PreparingTest(WholeCase):
         await self.shows("copying")
         self.assertEqual(self.state(), "buffering")
         self.assertEqual(self.hass.states.get(PLAYER).attributes["media_title"], "Synthetic book")
-        # Somebody paused, for example a doorbell automation.
+        # A doorbell automation pauses. Core must pass it on, although nothing plays.
+        self.engine.answer({"outcome": "rejected", "reason": "not_active"})
+        await self.call("media_pause", person=False)
+        self.assertEqual(self.sent(), ["pause"])
+        self.engine.commands.clear()
         await self.copy("held", 60)
         await self.shows("copy_held")
         self.assertEqual(self.state(), "idle")

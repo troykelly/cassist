@@ -155,6 +155,7 @@ class PlayerRuntime:
     ) -> None:
         self.access = Access.CONNECTING
         self.snapshot: Snapshot | None = None
+        self.copy_failed_last = False  # after the player itself failed, if that did too
         self.expires = datetime.fromtimestamp(min(stored.expires, LAST_DATE), UTC)
         self.instance: str | None = None
         self._hass = hass
@@ -462,7 +463,7 @@ class PlayerRuntime:
         if self.access is not Access.LIVE:
             _LOGGER.info("Connected to %s", self._entry.title)
         self.access = Access.LIVE
-        self.snapshot = snapshot
+        self._take(snapshot)
         self._set_timer("live", LIVE_SECONDS, self._lived)
         self._arm_quiet()
         if not self._watched:
@@ -587,8 +588,19 @@ class PlayerRuntime:
         if self._trying:
             events.latest = snapshot
         elif self.access is Access.LIVE:
-            self.snapshot = snapshot
+            self._take(snapshot)
             self._notify()
+
+    def _take(self, snapshot: Snapshot) -> None:
+        """Keep it, and note which of two failures came last: it does not say."""
+        old, self.snapshot = self.snapshot, snapshot
+        copy = snapshot.preparing
+        if copy is None or copy.state != "failed" or old is None:
+            self.copy_failed_last = False
+        elif copy != old.preparing:
+            self.copy_failed_last = True
+        elif (snapshot.state, snapshot.error) != (old.state, old.error):
+            self.copy_failed_last = False
 
     def _on_watch_ended(self, events: _Events, code: str) -> None:
         if events is not self._events or self._stopped:

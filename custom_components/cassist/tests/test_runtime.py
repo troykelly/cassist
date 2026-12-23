@@ -1412,6 +1412,33 @@ class VolumeTest(RuntimeCase):
         self.assertEqual(self.sent(), [10, 20])
 
 
+class CopyTest(RuntimeCase):
+    async def test_which_of_two_failures_came_last(self):
+        self.engine.preparing_known = True
+        player = await self.live()
+        playing = self.engine.example("watchEvent", "A bad file was skipped")["snapshot"]
+        broken = self.engine.example("watchEvent", "Playback failed; track and queue stay")["snapshot"]
+        failed = {"id": "T" * 21 + "A", "title": "Synthetic book", "state": "failed", "percent": None,
+                  "error": "source_unavailable"}
+
+        async def shows(shown, copy):
+            self.engine.preparing = copy
+            await self.engine.publish(shown)
+            await self.engine.settled()
+            return player.copy_failed_last
+
+        self.assertFalse(await shows(playing, None))
+        self.assertTrue(await shows(playing, failed))
+        self.assertFalse(await shows(broken, failed))  # then the player itself
+        self.assertFalse(await shows(broken, None))
+        self.assertFalse(await shows(broken, failed | {"state": "copying", "error": None}))
+        self.assertTrue(await shows(broken, failed))  # somebody chose a book after that
+        await self.engine.drop()
+        self.time.advance(2)
+        await self.until(lambda: player.access is Access.LIVE)
+        self.assertFalse(player.copy_failed_last)  # nobody knows any more
+
+
 class BrowseTest(RuntimeCase):
     async def test_all_pages_are_joined(self):
         player = await self.live()

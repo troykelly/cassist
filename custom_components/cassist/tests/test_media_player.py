@@ -236,11 +236,11 @@ class MediaPlayerTest(PlayerCase):
         stopped, playing, paused = PlayerState.STOPPED, PlayerState.PLAYING, PlayerState.PAUSED
         play = Feature.PLAY
         for player, copy, state, title, features in (
-            (stopped, preparing(), "buffering", BOOK, IDLE),
+            (stopped, preparing(), "buffering", BOOK, IDLE | Feature.PAUSE),
             (stopped, preparing("held"), "idle", None, IDLE | play),
             (stopped, preparing("ready"), "idle", None, IDLE | play),
             (stopped, preparing("failed", error="library_io"), "idle", None, IDLE | play),
-            (PlayerState.FAILED, preparing(), "buffering", BOOK, IDLE),
+            (PlayerState.FAILED, preparing(), "buffering", BOOK, IDLE | Feature.PAUSE),
             (playing, preparing(), "playing", TITLE, ACTIVE | Feature.SEEK),
             (paused, preparing("held"), "paused", TITLE, ACTIVE | Feature.SEEK),
         ):
@@ -273,6 +273,33 @@ class MediaPlayerTest(PlayerCase):
             await self.call("media_play")
             self.assertEqual(self.runtime.commands.pop(), (Command("resume"), True))
         self.assertEqual(self.runtime.commands, [])
+
+    async def test_a_pause_keeps_a_book_from_starting(self):
+        self.runtime.snapshot = snapshot(PlayerState.STOPPED, preparing=preparing())
+        await self.add_player()
+        # The player heeds a pause while nothing plays, and rejects it all the same.
+        self.runtime.reply = Reply("rejected", "not_active")
+        for context, person in ((Context(), False), (None, True)):
+            await self.call("media_pause", context)
+            self.assertEqual(self.runtime.commands.pop(), (Command("pause"), person))
+        for reply, key in ((Reply("unknown"), "command_unconfirmed"), (Refused("automation_refused"), "automation_refused")):
+            self.runtime.reply = reply
+            await self.assert_refused(key, self.call("media_pause"))
+        # The news can come before the reply. What counts is the moment of the call.
+        self.runtime.reply = Reply("rejected", "not_active")
+        self.runtime.waiting["pause"] = release = asyncio.Event()
+        self.runtime.commands.clear()
+        pause = self.hass.async_create_task(self.call("media_pause"))
+        while not self.runtime.commands:
+            await asyncio.sleep(0)
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, preparing=preparing("held")))
+        self.assertEqual(self.state().state, "idle")
+        release.set()
+        await pause
+        # Without a copy it is an ordinary error.
+        self.runtime.reply = Reply("rejected", "not_active")
+        self.runtime.publish(snapshot=snapshot())
+        await self.assert_refused("nothing_playing", self.call("media_pause"))
 
     async def press(self, context=None):
         await self.hass.services.async_call(
