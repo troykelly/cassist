@@ -15,7 +15,8 @@
     "Recommended: Debian 12 or 13.",
     "Raspberry Pi OS, 64-bit: it should work, but nobody has tested it.",
     "Ubuntu 24.04 or newer: the installer refuses until an administrator has changed one system setting. That removes a protection from every program on that computer, and nobody has tried a complete installation there. The installer's guide explains it.",
-    "The integration needs Home Assistant 2026.10.4 or newer."
+    "The integration needs Home Assistant 2026.10.4 or newer.",
+    "How to install and use it: https://github.com/troykelly/cassist/blob/main/docs/private-install.md for the player, https://github.com/troykelly/cassist/blob/main/docs/home-assistant.md for Home Assistant."
   ],
   "tested": [
     "Every build plays a sound on Debian 12, for ARM and for x86-64, and compares every sample.",
@@ -24,6 +25,7 @@
   ],
   "not_tested": [
     "Real sound cards.",
+    "Home Assistant and the player on two separate computers.",
     "Raspberry Pi and other small computers.",
     "Home Assistant Operating System and Home Assistant Container.",
     "Several speakers in real rooms.",
@@ -33,7 +35,8 @@
     "Play only music from sources that you trust, above all with network control on. The guide of the player explains why.",
     "Titles are file names. Everyone who uses your Home Assistant can see them.",
     "Automations can pause, stop and change tracks, but they cannot start chosen music.",
-    "Never forward the player's port in your router."
+    "Never forward the player's port in your router.",
+    "Several speakers: the sound is not encrypted. Everyone in your local network can listen or send false sound to the speakers."
   ],
   "licences": [
     "Cassist's player, its installer and the Home Assistant integration are under the Apache License 2.0. Each download contains the licence.",
