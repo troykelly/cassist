@@ -204,7 +204,7 @@ The fixed reasons are:
 | `permission_denied` | The engine's own user may not read it |
 | `not_a_regular_file`, `unsupported_type` | It is no longer something the player plays |
 | `nothing_playable` | The folder has no playable file |
-| `library_busy` | Too many calls are waiting for storage, or the item must first be copied from a music server. That copy goes on after this reply. Nothing plays by itself later |
+| `library_busy` | Too many calls are waiting for storage, or the item must first be copied from a music server. The engine then copies it after this reply, unless it is already copying another item. Nothing plays by itself later: the user has to ask again |
 | `library_io` | Storage failed |
 | `unsupported_kernel` | The engine's host lacks a needed kernel feature |
 
