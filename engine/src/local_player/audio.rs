@@ -240,6 +240,11 @@ impl Error {
     }
 }
 
+pub(super) use board::Changes;
+pub(super) use handover::{Command, Completion, Refusal};
+pub(super) use linux::{Player, MAX_POSITION_MS};
+pub(super) use process::{have_limits, output_error, try_limits};
+
 #[cfg(test)]
 mod sink_tests {
     use super::*;
@@ -261,8 +266,3 @@ mod sink_tests {
         assert!(!config(card("default")).is_direct());
     }
 }
-
-pub(super) use board::Changes;
-pub(super) use handover::{Command, Completion, Refusal};
-pub(super) use linux::{Player, MAX_POSITION_MS};
-pub(super) use process::{have_limits, output_error, try_limits};
