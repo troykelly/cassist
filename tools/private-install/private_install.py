@@ -115,6 +115,12 @@ SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'P
 # ffmpeg; systemd before 257 does not count it to @system-service.
 HOMES = ('/home', '/root')
 LAN_SANDBOX = ('ProtectHome=tmpfs', 'SystemCallFilter=seccomp')
+# 'ProtectHome=tmpfs' alone leaves the empty folders writable before systemd 257. Read in
+# its source: append_static_mounts() drops "read-only" in 252.39, 253, 254, 255 and 256,
+# and keeps it in 257.13 (since systemd commit 0cc496b2d2). Two settings for one folder are merged, and "ro" counts from
+# either. Tried with 257 only, also with the older behaviour imitated.
+LAN_HOMES = ('TemporaryFileSystem=/home:mode=0755,ro', 'TemporaryFileSystem=/root:mode=0700,ro',
+             'TemporaryFileSystem=/run/user:mode=0755,ro')
 # What a sound device leads to, with what the service then sees besides: lines for
 # the unit, and names in %t. A sound server takes requests to load modules from every
 # client, so through it a program could get out; 'pulse' and 'pipewire' need the
@@ -135,6 +141,7 @@ RELIED_ON = {
     'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
     'LimitCORE': ('0',), 'RestrictAddressFamilies': ('AF_UNIX',), 'KillMode': ('control-group', 'mixed')}
 HIDDEN = ('/tmp', '/var/tmp', '/run', '/dev', '/dev/shm')  # With %t, the folders that are empty for the service.
+WRITABLE_HIDDEN = ('/tmp', '/var/tmp', '/dev/shm')  # Of these, the ones it may write to.
 # Settings in other files that cannot weaken the protection. Anything not known
 # here is reported as unconfirmed, never as safe.
 HARMLESS = {'Description', 'Documentation', 'StartLimitIntervalSec', 'StartLimitInterval', 'StartLimitBurst',
@@ -211,6 +218,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[2:]])'''
 # the folder of the file system that a mount shows. On a machine whose own /home is a
 # tmpfs, an empty home folder that is not hidden goes unnoticed here; running_weakness()
 # compares it from outside.
+WRITABLE = '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70'
 CHECK = '; '.join((
     'PATH=/usr/bin:/bin',
     '[ -c /dev/null ] && [ -c /dev/urandom ] || exit 90',
@@ -228,7 +236,7 @@ CHECK = '; '.join((
     'case "$HOME/" in "$f"/*) continue ;; esac; case "$1/" in "$f"/*) continue ;; esac; '
     'case "$2/" in "$f"/*) continue ;; esac; case "$8/" in "$f"/*) continue ;; esac; exit 92; done; '
     'd=${d%/*}; done; done; fi',
-    '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70',
+    WRITABLE,
     # Shown below /run is whatever folder has the drive's name, perhaps an empty leftover.
     'case "$3" in /run/*) [ "$(stat -f -c %T "$3")" != tmpfs ] || exit 72 ;; esac',
     '[ ! -w "$2" ] || exit 76',
@@ -256,7 +264,14 @@ CHECK_NAME = 'cassist-check'
 # The port for network control, if any, is open file 3. The shell closes it for all that
 # the check runs, and gets it back for the player: a program that ffmpeg left behind could
 # otherwise answer there. Numbers up to 9, in case another file adds a second port.
+# With network control, each case has a code of its own, and all three empty folders are
+# tested; $HOME is in /home, and so in the same empty one.
+# The unit without network control keeps its text, so that this does not restart the player.
+LAN_CHECK = CHECK.replace(WRITABLE, (
+    '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w /root ] && [ ! -w /run/user ] || exit 96; '
+    '[ ! -w "$1" ] || exit 97'))
 START = '{ ' + CHECK + '; } ' + ' '.join(f'{number}<&-' for number in range(3, 10)) + '; shift 9; exec "$@"'
+LAN_START = START.replace(CHECK, LAN_CHECK)
 CHOICES = ('The install is not possible on this machine as it is. The owner can choose a machine that allows it, such '
            'as one with Debian or Raspberry Pi OS, or have an administrator allow user namespaces here, which this '
            'tool never does. See "Where the install is not possible" in docs/private-install.md')
@@ -294,6 +309,8 @@ CHECK_FAILURES = {
          'busy: try again'),
     95: ('ffmpeg could reach the key or the private socket of the player in spite of its limits, so network control is '
          'not possible'),
+    96: 'the service could write to an empty folder that takes the place of the home folders, which must be read-only',
+    97: 'the service could write to the install folder, so its file protection is not in force',
     126: 'the player or another program of the service cannot be run (exit {})',
     127: 'the player or another program of the service is missing (exit {})',
     203: 'the service could not run its program (exit {})',
@@ -305,8 +322,9 @@ CHECK_FAILURES = {
     230: 'systemd could not lock the execution domain of the service (exit {})',
     232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
-NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 93), 217, 225, 226, 227, 228, 230, 232}
-NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 217, 225, 226}  # Perhaps user namespaces are not allowed.
+NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 93), 96, 97, 217, 225, 226, 227, 228, 230, 232}
+# Perhaps user namespaces are not allowed.
+NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 96, 97, 217, 225, 226}
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
 
@@ -397,9 +415,14 @@ def in_place(name, value, run):
 
 
 def check_words(root, entry):
-    return [CHECK, CHECK_NAME, str(root), entry['library'], entry['mount'], entry['ffmpeg'], entry['aplay'],
+    return [LAN_CHECK if recorded_lan(entry) else CHECK, CHECK_NAME, str(root), entry['library'], entry['mount'],
+            entry['ffmpeg'], entry['aplay'],
             ' '.join((RUNTIME, *SOUND[entry['sound']][1])), PROBE,
             *((recorded_lan(entry)['state'], entry['place']) if recorded_lan(entry) else ('', ''))]
+
+
+def start_command(entry):
+    return LAN_START if recorded_lan(entry) else START
 
 
 def sandbox_lines(root, entry, specifiers=True):
@@ -409,6 +432,7 @@ def sandbox_lines(root, entry, specifiers=True):
     if lan:
         lines[lines.index('ProtectHome=read-only')] = LAN_SANDBOX[0]
         lines.insert(lines.index('SystemCallFilter=@system-service') + 1, LAN_SANDBOX[1])
+        lines += LAN_HOMES
         lines += [f'BindReadOnlyPaths={quote("-" + path, specifiers)}' for path in (str(root), entry['library'])]
         lines += [f'BindPaths={quote("-" + lan["state"], specifiers)}']
     return [*lines, *SOUND[entry['sound']][0], *drive_lines(entry, specifiers)]
@@ -443,7 +467,7 @@ FileDescriptorName=cassist-lan
 
 
 def unit_text(binary, entry):
-    words = [START, *check_words(binary.parents[1], entry)[1:], str(binary), 'player', 'serve']
+    words = [start_command(entry), *check_words(binary.parents[1], entry)[1:], str(binary), 'player', 'serve']
     for name in SETTINGS:
         words += ['--' + name, entry[name]]
     lan = recorded_lan(entry)
@@ -1815,7 +1839,7 @@ class Installer:
             engine = self.versions / entry['commit'] / BINARY
             if engine.is_file():  # A new version is tried again once it is built: see renew().
                 limits = ('-I', '-S', '-c', LIMITS, str(engine))
-        code, err = self.sandboxed(place, entry, '/bin/sh', '-c', START, *check_words(place, entry)[1:],
+        code, err = self.sandboxed(place, entry, '/bin/sh', '-c', start_command(entry), *check_words(place, entry)[1:],
                                    sys.executable, *limits, *probe)
         if code != 0 and self.runtime_full():
             raise Refused(f'Your runtime folder {shown(self.run_folder)} is full, so systemd cannot start a service. '
@@ -2255,6 +2279,7 @@ class Installer:
         # Each as given and without links: systemd mounts at the one or the other.
         hidden = {path for name in (*HIDDEN, self.run_folder) for path in (Path(name), real(name))}
         hidden |= {*homes, Path('/run/user')} if lan else set()
+        scratch = {path for name in WRITABLE_HIDDEN for path in (Path(name), real(name))}
         own = {name: Path(words[words.index(name) + 1]) for name in ('--library', '--state') if name in words}
         shown_folders = [*(Path('/dev') / name for name in ('null', 'zero', 'full', 'random', 'urandom', 'snd')),
                          *(run / name for name in (RUNTIME, 'pulse', 'pipewire-0'))]
@@ -2281,7 +2306,8 @@ class Installer:
                 continue  # Covered by a later one.
             if place in hidden:
                 # A new empty one, not one that the machine has, such as /run in the place of /tmp.
-                expected = mount.kind == b'tmpfs' and mount.device not in devices
+                expected = (mount.kind == b'tmpfs' and mount.device not in devices
+                            and (b'ro' in mount.options or place in scratch))
             elif place in shown_folders:
                 here = real(place)
                 device, base = original(here)
@@ -2401,7 +2427,7 @@ class Installer:
         wanted = [*SANDBOX]
         if self.for_lan():
             wanted[wanted.index('ProtectHome=read-only')] = LAN_SANDBOX[0]
-            wanted.append(LAN_SANDBOX[1])
+            wanted += [LAN_SANDBOX[1], *LAN_HOMES]
         missing = [line for line in wanted if line not in lines]
         if lines and not any(line.startswith('ExecStart=') and f'"{CHECK_NAME}"' in line for line in lines):
             missing.append('the check and the player as one command, without which the player gets no separate network')

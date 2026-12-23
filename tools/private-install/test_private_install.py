@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import select
 import shlex
 import shutil
@@ -251,6 +252,18 @@ class Manager:
 
 class Interrupted(KeyboardInterrupt):
     pass
+
+
+def needs_core_files(test):
+    """Core files must be possible for a case that forbids them. A hard limit of 0 cannot be raised again."""
+    if resource.getrlimit(resource.RLIMIT_CORE)[1] != 0:
+        return True
+    reason = 'COULD NOT TEST that core files are noticed: the hard limit is already 0 here'
+    if os.environ.get('GITHUB_ACTIONS'):
+        test.fail(reason)  # There it must run.
+    with test.subTest('core files'):  # Shown as skipped, while the other cases go on.
+        test.skipTest(reason)
+    return False
 
 
 class PrivateInstallTest(unittest.TestCase):
@@ -1886,8 +1899,16 @@ class PrivateInstallTest(unittest.TestCase):
         linked = (*words[:2], str(link), *words[3:])
         self.assertEqual(weakness(bound(link, self.music), words=linked, drop=(str(self.music),)), [])
         self.assertEqual(weakness(bound(link, home / '.ssh'), words=linked, drop=(str(self.music),)), ['ProtectHome'])
+        # The empty folders themselves: read-only, but for those that the player may write to.
+        for place in (*private_install.HIDDEN, str(run), '/run/user', str(home)):
+            with self.subTest(writable=place):
+                name = 'ProtectHome' if place == str(home) else 'TemporaryFileSystem'
+                self.assertEqual(weakness((place, '/', 'rw', 'tmpfs')),
+                                 [] if place in private_install.WRITABLE_HIDDEN else [name])
         # So can /dev/shm be.
-        with unittest.mock.patch.object(private_install, 'HIDDEN', (*private_install.HIDDEN, str(self.world / 'shm'))):
+        shm = str(self.world / 'shm')
+        with unittest.mock.patch.multiple(
+                private_install, HIDDEN=(*private_install.HIDDEN, shm), WRITABLE_HIDDEN=(shm,)):
             (self.world / 'shm').symlink_to('/run/for shared memory')
             self.assertEqual(weakness(('/run/for shared memory', '/', 'rw', 'tmpfs')), [])
             self.assertEqual(weakness((str(self.world / 'shm'), '/', 'rw', 'tmpfs')), [])
@@ -1953,6 +1974,30 @@ class PrivateInstallTest(unittest.TestCase):
         folder.rmdir()
         self.assertNotIn('Nothing to do', self.turn_on().output[-1])
         self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+
+    def test_a_unit_without_the_read_only_lines_is_renewed(self):
+        """As an earlier version of this tool would have written it for network control."""
+        self.with_lan()
+        self.healthy_output()
+        text = self.unit.read_text()
+        for line in private_install.LAN_HOMES:
+            self.assertIn(line + '\n', text)
+            text = text.replace(line + '\n', '')
+        self.unit.write_text(text)
+        said = self.status_output()
+        self.assertIn('without some protection that this version of the tool adds '
+                      f'({", ".join(private_install.LAN_HOMES)}). Run upgrade to add it.', said)
+        self.assertIn('will be restarted, so the music stops', self.install().output[0])
+        self.assertIn(private_install.LAN_HOMES[0], self.unit.read_text())
+        self.healthy_output()
+
+    def test_a_home_folder_or_install_folder_that_is_writable_is_named(self):
+        for code, text in ((96, 'an empty folder that takes the place of the home folders'),
+                           (97, 'the install folder,')):
+            said = self.installer().explain(code)
+            self.assertIn(text, said)
+            self.assertIn('The protections were not weakened', said)
+            self.assertNotIn(str(self.home), said)  # These texts reach public logs.
 
     def test_a_restart_is_announced(self):
         self.assertNotIn('will be restarted', '\n'.join(self.install().output))
@@ -2851,7 +2896,8 @@ class PrivateInstallTest(unittest.TestCase):
         sockets.write_text('Num RefCount Protocol Flags Type St Inode Path\n')
         self.assertEqual(check(ffmpeg=bad), 73)
         self.assertEqual(check(aplay=bad), 74)
-        self.assertEqual(check(core='-S 0'), 91)  # The hard limit counts: the player could raise the other.
+        if needs_core_files(self):
+            self.assertEqual(check(core='-S 0'), 91)  # The hard limit counts: the player could raise the other.
         self.assertEqual(check(sound='pulse'), 77)  # What this device does not need must not be there.
         for name in ('pulse', 'pipewire-0'):
             (self.world / 'run' / name).rmdir()
@@ -2920,7 +2966,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertEqual(codes, {'71', '75', '79', '85', '86', '87', '88'})
         codes |= set(re.findall(r'sys\.exit\((\d+)\)', private_install.LIMITS))
         self.assertLessEqual(set(map(int, codes)), set(private_install.CHECK_FAILURES))
-        exits = set(map(int, re.findall(r'exit (\d+)', private_install.CHECK)))
+        exits = set(map(int, re.findall(r'exit (\d+)', private_install.CHECK + private_install.LAN_CHECK)))
         self.assertEqual(exits | set(map(int, codes)), {code for code in private_install.CHECK_FAILURES if code < 100})
 
     def test_the_service_waits_for_a_late_drive_without_giving_up(self):
@@ -4931,7 +4977,7 @@ class RealProtectionTest(unittest.TestCase):
                 ('TemporaryFileSystem', '/run', 82), ('TemporaryFileSystem', '/dev:', 81),
                 ('RestrictAddressFamilies', '', 86), ('RestrictNamespaces', '', 87),
                 ('LockPersonality', '', 71), ('RestrictSUIDSGID', '', 85),
-                ('LimitCORE', '', 91),
+                *([('LimitCORE', '', 91)] if needs_core_files(self) else ()),
                 ('SystemCallFilter', '~io_uring', 75), ('SystemCallFilter', '~shmget', 88)):
             with self.subTest(name=name, start=start):
                 self.ends(code, change=without_line(name, start))
@@ -4969,6 +5015,58 @@ class RealProtectionTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('.ssh', output)  # Without network control, as before: it can read, but not write.
         self.assertNotIn('writes', output)
+
+    PLACES = ('/home', '/root', '/run/user')
+
+    def before_257(self, settings):
+        """What systemd up to 256 makes of ProtectHome=tmpfs, by its source: empty folders that are writable."""
+        found = [item for line in settings for item in (
+            [('TemporaryFileSystem', f'{place}:mode=1777') for place in self.PLACES]
+            if line == ('ProtectHome', 'tmpfs') else [line])]
+        self.assertNotEqual(found, settings)
+        return found
+
+    def test_the_empty_home_folders_are_read_only_with_older_systemd(self):
+        """An imitation with 257. Only a run on those versions can prove it."""
+        def less(place):
+            return lambda settings: self.before_257([
+                item for item in settings if not item[1].startswith(f'{place}:mode=07')])
+        for change in (lambda settings: settings, self.before_257):
+            self.ends(0, lan=True, change=change)
+            code, output = self.start(sys.executable, '-I', '-S', '-c', (
+                'import os\nhome, run = os.environ["HOME"], os.environ["XDG_RUNTIME_DIR"]\n'
+                'for folder in (home, "/home", "/root", "/run/user", run, home + "/.local"):\n'
+                '    try: open(folder + "/new", "x")\n'
+                '    except OSError as error: print(os.strerror(error.errno))\n'
+                '    else: print("wrote in", folder)'), lan=True, change=change)
+            self.assertEqual((code, set(output.splitlines())), (0, {'Read-only file system'}))
+            # The player's private socket is in its own folder, which stays writable.
+            code, output = self.start(sys.executable, '-I', '-S', '-c', (
+                'import os, socket; path = os.environ["XDG_RUNTIME_DIR"] + "/cassist/player.sock"\n'
+                'server = socket.socket(socket.AF_UNIX); server.bind(path); server.listen()\n'
+                'socket.socket(socket.AF_UNIX).connect(path); print("answers")'), lan=True, change=change)
+            self.assertEqual((code, output), (0, 'answers\n'))
+        for place in self.PLACES:  # Without its own line, each of them is noticed.
+            with self.subTest(place):
+                self.ends(96, lan=True, change=less(place))
+        self.ends(0, lan=True, change=lambda settings: [
+            item for item in settings if not item[1].startswith(tuple(f'{place}:mode=07' for place in self.PLACES))])
+        self.ends(97, lan=True, change=lambda settings: [
+            ('BindPaths', value) if name == 'BindReadOnlyPaths' and 'cassist-private-player' in value else (name, value)
+            for name, value in settings])
+
+    def test_writable_empty_folders_are_seen_from_outside(self):
+        wait = 'import time; print("up", flush=True); time.sleep(60)'
+        words = ('--library', '/home/player/Music', '--state', '/home/player/.local/state/cassist-player',
+                 '--lan-listener')
+        for place, weak in (('/home', ['ProtectHome']), ('/root', ['ProtectHome']),
+                            ('/run/user', ['TemporaryFileSystem']), ('/nothing', [])):
+            _, output = self.start(
+                sys.executable, '-I', '-S', '-c', wait, *words, watch=WATCH, lan=True, check=False,
+                change=lambda settings, place=place: self.before_257([
+                    item for item in settings if not item[1].startswith(f'{place}:mode=07')]))
+            with self.subTest(place):
+                self.assertEqual(json.loads(output.split('\n')[1])[0], weak)
 
     def test_the_check_notices_a_home_folder_that_is_not_hidden(self):
         def instead(old, *new):

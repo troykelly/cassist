@@ -143,7 +143,7 @@ this machine. It needs all of these, or it refuses:
   your router.
 
 Your home folder is then hidden from the player, except for its own folders and the
-music. For that,
+music. What is left of it is empty and read-only. For that,
 
 - the home folder must be below `/home`, and `HOME` must not be a link;
 - the music folder must not be your whole home folder, and must not have a quote or a

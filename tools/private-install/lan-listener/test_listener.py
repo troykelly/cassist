@@ -168,7 +168,7 @@ class Service(unittest.TestCase):
         for network_control in (False, True):
             refusal = installer_check(network_control)
             if refusal:
-                raise AssertionError(refusal)
+                raise AssertionError(f'Network control {"on" if network_control else "off"}: {refusal}')
 
     def setUp(self):
         self.outside = tempfile.TemporaryDirectory(dir='/tmp')  # Must not be visible in the service.
