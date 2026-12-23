@@ -1,0 +1,60 @@
+#!PYTHON -IS
+# SPDX-License-Identifier: Apache-2.0
+# For the tests: stands in for the engine's launcher, engine/src/local_player/confine.rs.
+# The same words, list of allowed calls and exit codes, so it shows what the installer
+# makes of them. It proves nothing about the engine itself.
+import ctypes
+import os
+import sys
+
+CALLS = '''brk clock_getres clock_gettime clock_nanosleep dup execve exit exit_group faccessat fstat futex
+getegid geteuid getgid getpid getrandom getrusage gettid getuid lseek madvise mmap mprotect mremap munmap newfstatat
+ppoll pread64 read readlinkat readv restart_syscall rseq rt_sigaction rt_sigprocmask rt_sigreturn sched_getaffinity
+sched_yield set_robust_list set_tid_address sigaltstack statfs uname write writev close
+access arch_prctl poll readlink stat'''.split()  # The last line: older calls, on x86-64 only.
+if sys.argv[1:4] != ['player', 'confined-helper', 'decoder'] or sys.argv[5] != 'no-lifeline':
+    os._exit(125)
+if os.getppid() != int(sys.argv[4]):
+    os._exit(125)
+for n in os.listdir('/proc/self/fd'):
+    try:
+        if int(n) > 2:
+            os.close(int(n))
+    except OSError:
+        pass
+
+
+class Arg(ctypes.Structure):
+    _fields_ = [('number', ctypes.c_uint), ('compare', ctypes.c_int), ('a', ctypes.c_uint64), ('b', ctypes.c_uint64)]
+
+
+EQUAL, MASKED = 4, 7
+s = ctypes.CDLL('libseccomp.so.2')
+s.seccomp_init.restype = ctypes.c_void_p
+c = ctypes.c_void_p(s.seccomp_init(0x00050000 | 38))  # Everything else: ENOSYS.
+
+
+def rule(name, *args):
+    number = s.seccomp_syscall_resolve_name(name.encode())
+    s.seccomp_rule_add_array(c, ctypes.c_uint(0x7fff0000), number, len(args), (Arg * max(1, len(args)))(*args))
+
+
+for name in CALLS:
+    rule(name)
+writing = os.O_ACCMODE | os.O_CREAT | os.O_TRUNC | os.O_TMPFILE & ~os.O_DIRECTORY
+rule('openat', Arg(2, MASKED, writing, 0))
+rule('clone', Arg(0, MASKED, 0x7e020080 | 0x10000, 0x10000))  # Threads, no processes or namespaces.
+rule('prlimit64', Arg(0, EQUAL, 0, 0))
+rule('tgkill', Arg(0, EQUAL, os.getpid(), 0))
+for n in (23, 16, 15):
+    rule('prctl', Arg(0, EQUAL, n, 0))
+rule('ioctl', Arg(1, EQUAL, 0x5401, 0))
+for n in (0, 1030, 1, 3, 2, 4):
+    rule('fcntl', Arg(1, EQUAL, n, 0))
+# more
+if s.seccomp_load(c):
+    os._exit(124)
+try:
+    os.execv(sys.argv[6], sys.argv[6:])
+except OSError:
+    os._exit(126)

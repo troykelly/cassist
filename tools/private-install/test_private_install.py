@@ -967,6 +967,10 @@ class PrivateInstallTest(unittest.TestCase):
                       unittest.mock.patch.object(Installer, 'port_state', lambda _, lan: test.port_as_held(lan))):
             patch.start()
             self.addCleanup(patch.stop)
+        # The stub player closes neither its memory nor its folder.
+        self.key = unittest.mock.patch.object(Installer, 'key_is_open', return_value=[])
+        self.key.start()
+        self.addCleanup(self.key.stop)
 
     def with_lan(self):
         """An install with network control, made by editing the record."""
@@ -1588,6 +1592,79 @@ class PrivateInstallTest(unittest.TestCase):
                 with self.subTest(users), unittest.mock.patch.object(Installer, 'port_users', return_value=users):
                     self.assertIn(text, tool.port_doubt(lan))
                     self.assertEqual(bool(tool.port_doubt(lan)), users != [])
+
+    def test_the_limits_are_tried_before_the_player_is_changed(self):
+        """With the program that will run: for a new version only after it was built."""
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+
+        def tried():
+            words = (self.state / 'rehearsal').read_text().replace('$$', '$').split('\0')
+            (self.state / 'rehearsal').unlink()
+            return [words[number + 1] for number, word in enumerate(words) if word == private_install.LIMITS]
+
+        def engine(label):
+            return str(self.root / 'versions' / self.commits[label] / 'cassist-engine')
+        self.assertEqual(tried(), [])  # Not without network control.
+        self.turn_on()
+        self.assertEqual(tried(), [engine('one')])
+        self.use('two')
+        tool, pid = self.installer(), (self.state / 'pid').read_text()
+        real = tool.sandboxed
+
+        def refuses(place, entry, *words):
+            return (95, '') if private_install.LIMITS in words else real(place, entry, *words)
+        tool.sandboxed, tool.knows_lan = refuses, lambda commit: True
+        with self.assertRaisesRegex(Failed, 'ffmpeg could reach the key.*run lan off first'):
+            tool.upgrade()
+        self.assertEqual((self.state / 'pid').read_text(), pid)  # The music did not even stop.
+        self.assertEqual(self.record()['active']['commit'], self.commits['one'])
+        self.assertFalse((self.root / 'versions' / self.commits['two']).exists())
+        (self.state / 'rehearsal').unlink(missing_ok=True)
+        tool = self.installer()
+        tool.knows_lan = lambda commit: True
+        tool.upgrade()
+        self.assertEqual(tried(), [engine('two')])
+
+    def test_limits_that_do_not_work_are_explained(self):
+        tool = self.installer()
+        for code, text in ((93, 'can never limit ffmpeg'), (94, 'busy: try again'), (95, 'in spite of its limits')):
+            self.assertIn(text, tool.explain(code))
+            self.assertNotIn('The cause is not known', tool.explain(code))  # The service itself is protected.
+
+    def test_a_key_that_other_programs_can_reach(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        for unshut, text in ((['the memory of the player'], 'not closed to other programs .the memory of the player'),
+                             (None, 'not closed to other programs .no answer')):
+            with unittest.mock.patch.object(Installer, 'key_is_open', return_value=unshut):
+                with self.assertRaisesRegex(Failed, text):
+                    self.turn_on()
+            self.assertIsNone(self.record()['active']['lan'])
+        self.turn_on()
+        with unittest.mock.patch.object(Installer, 'key_is_open', return_value=['the folder with its key']):
+            self.assertIn('not closed to other programs (the folder with its key). Run lan off.', self.status_output())
+        self.healthy_output()
+
+    def test_what_closes_the_key_is_seen_from_outside(self):
+        folder, lan = self.with_lan()
+        tool = self.installer()
+        tool.service = lambda: {'MainPID': '7'}
+        process = self.state / 'proc/7'
+        self.key.stop()
+        self.assertIsNone(tool.key_is_open(lan))
+        process.mkdir(parents=True)
+        (process / 'environ').touch()
+        for mode, mine, expected in (
+                (0o700, True, ['the memory of the player', 'the folder with its key']),
+                (0o400, True, ['the memory of the player']), (0o400, False, []),
+                (0o700, False, ['the folder with its key']), (0o100, False, ['the folder with its key'])):
+            folder.chmod(mode)
+            tool.uid = os.geteuid() if mine else os.geteuid() + 1  # As if it belonged to root.
+            self.assertEqual(tool.key_is_open(lan), expected)
+        folder.chmod(0o700)
 
     def test_lan_off_says_what_it_has_really_seen(self):
         self.with_lan()
@@ -2614,7 +2691,8 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_every_answer_of_the_probe_counts(self):
         codes = set(re.findall(r'sys\.exit\((\d+)\)', private_install.PROBE))
-        self.assertEqual(codes, {'71', '75', '79', '85', '86', '87', '88', '93'})
+        self.assertEqual(codes, {'71', '75', '79', '85', '86', '87', '88'})
+        codes |= set(re.findall(r'sys\.exit\((\d+)\)', private_install.LIMITS))
         self.assertLessEqual(set(map(int, codes)), set(private_install.CHECK_FAILURES))
         exits = set(map(int, re.findall(r'exit (\d+)', private_install.CHECK)))
         self.assertEqual(exits | set(map(int, codes)), {code for code in private_install.CHECK_FAILURES if code < 100})
@@ -4348,6 +4426,7 @@ os.dup2(ours.fileno(), 3)
 os.set_inheritable(3, True)
 os.execv(sys.argv[1], sys.argv[1:])
 '''
+LAUNCHER = Path(__file__).with_name('launcher_stand_in.py').read_text()
 # Asks the tool, from outside, what the running service lacks and what it still sees.
 WATCH = '''
 import json, shutil, time
@@ -4672,16 +4751,60 @@ class RealProtectionTest(unittest.TestCase):
         with unittest.mock.patch.object(sys.modules[__name__], 'START', bare):
             self.ends(0, lan=True, disk=True)
             self.ends(92, lan=True, disk=True, change=instead(hidden, ('ProtectHome', 'read-only')))
-        self.ends(93, lan=True, change=lambda settings: [*settings, ('SystemCallFilter', '~seccomp')])
-        self.ends(0, change=lambda settings: [*settings, ('SystemCallFilter', '~seccomp')])  # Only needed with it.
+
+    def tries_limits(self, launcher=None, change=lambda settings: settings):
+        """What the tool runs before a change with network control, with a stand-in of the engine's launcher."""
+        path = '/home/player/launcher'
+        text = (launcher or LAUNCHER).replace('PYTHON', sys.executable)
+        begin = START.replace('others = []\n', f'others = []\nopen({path!r}, "w").write({text!r})\n'
+                              f'os.chmod({path!r}, 0o755)\n', 1)
+        with unittest.mock.patch.object(sys.modules[__name__], 'START', begin):
+            # Without the check, which would rightly notice one more file in the home folder.
+            return self.start(sys.executable, '-I', '-S', '-c', private_install.LIMITS, path, '-c', 'print("probe")',
+                              lan=True, check=False,
+                              change=lambda settings: [*change(settings), ('BindReadOnlyPaths', path)])
+
+    def test_the_limits_for_ffmpeg_are_tried_inside_the_service(self):
+        self.assertEqual(self.tries_limits(), (0, 'probe\n'), self.said)
+        load = 'if s.seccomp_load(c)'
+        sockets = ('socket', 'connect', 'sendto', 'sendmsg', 'setsockopt', 'getsockopt')
+        for name, text, code in (
+                ('never possible', LAUNCHER.replace(load, 'if True'), 93),
+                ('not this time', LAUNCHER.replace('for n in os.listdir', 'os._exit(125)\nfor n in os.listdir'), 94),
+                ('another program', '#!/bin/sh\nexit 1\n', 94), ('no program', '', 94),
+                ('runs nothing', LAUNCHER.replace('os.execv(sys.argv[6], sys.argv[6:])', 'os._exit(126)'), 94),
+                ('no limits', LAUNCHER.replace(load, 'if False'), 95),
+                ('changes modes', LAUNCHER.replace('# more\n', "rule('fchmodat'); rule('fchmodat2')\n"), 95),
+                ('uses sockets', LAUNCHER.replace('# more\n', f'for name in {sockets}: rule(name)\n'), 95)):
+            with self.subTest(name):
+                self.assertEqual(self.tries_limits(text or ' ')[0], code, self.said)
+
+    def test_an_attempt_that_never_works_is_no_answer(self):
+        for word in ('/usr/bin/logger', '/bin/chmod'):
+            with unittest.mock.patch.object(private_install, 'LIMITS',
+                                            private_install.LIMITS.replace(word, '/usr/bin/missing')):
+                self.assertEqual(self.tries_limits()[0], 94, self.said)
+
+    def test_a_launcher_that_hangs_is_no_answer(self):
+        """Its own 124 means never. That of a time limit must not look like it."""
+        short = private_install.LIMITS.replace('timeout=15', 'timeout=1')
+        self.assertNotEqual(short, private_install.LIMITS)
+        with unittest.mock.patch.object(private_install, 'LIMITS', short):
+            self.assertEqual(self.tries_limits('#!/bin/sh\nexec sleep 30\n')[0], 94, self.said)
 
     def test_systemd_that_does_not_count_seccomp_to_its_group(self):
         """As the list of systemd 252 and 255. This shows the effect of the list, not those versions."""
         older = {name: [call for call in calls if call != 'seccomp'] for name, calls in self.groups.items()}
+        direct = LAUNCHER.replace('if s.seccomp_load(c)', (
+            'if ctypes.CDLL(None).syscall(s.seccomp_syscall_resolve_name(b"seccomp"), 2, 0, ctypes.byref('
+            'ctypes.c_uint(0x7fff0000))): os._exit(124)\nif s.seccomp_load(c)'))  # As the engine: seccomp() only.
         with unittest.mock.patch.object(type(self), 'groups', older):
-            self.ends(0, lan=True)
-            self.ends(93, lan=True, change=lambda settings: [
-                item for item in settings if item != ('SystemCallFilter', 'seccomp')])
+            self.assertEqual(self.tries_limits(direct)[0], 0, self.said)
+            self.assertEqual(self.tries_limits(direct, lambda settings: [
+                item for item in settings if item != ('SystemCallFilter', 'seccomp')])[0], 93, self.said)
+
+    def test_the_music_starts_also_where_nothing_can_be_limited(self):
+        self.ends(0, lan=True, change=lambda settings: [*settings, ('SystemCallFilter', '~seccomp')])
 
     def test_a_missing_drive_is_noticed(self):
         """Also in a hidden home folder, where the plain folder that is left is a mount of its own."""

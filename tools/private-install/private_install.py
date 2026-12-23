@@ -168,13 +168,29 @@ if c.personality(0x40000) >= 0: sys.exit(71)
 m = os.memfd_create("x")
 try: os.fchmod(m, 0o4700)
 except OSError: pass
-else: sys.exit(85)
-if "limits" in sys.argv[1:]:
-    import struct  # A filter of one line, which allows everything.
-    line = ctypes.create_string_buffer(struct.pack("=HBBI", 6, 0, 0, 0x7fff0000))
-    lines = ctypes.create_string_buffer(struct.pack("@HP", 1, ctypes.addressof(line)))
-    number = {"aarch64": 277, "x86_64": 317}.get(os.uname().machine)
-    if number is None or c.syscall(number, 1, 0, lines): sys.exit(93)'''
+else: sys.exit(85)'''
+# Takes the player's place when a change with network control is tried. $1 is the player's
+# program. It starts a program with the player's own limits for ffmpeg, as the player
+# does, and tries what a taken-over one would. Each attempt must work without the limits,
+# or a refusal would prove nothing. Not part of the check at each start: there the player
+# itself keeps network control off, and the music goes on.
+LIMITS = '''import os, socket, subprocess, sys, tempfile
+def run(*words, limited=True):
+    first = (sys.argv[1], "player", "confined-helper", "decoder", str(os.getpid()), "no-lifeline") if limited else ()
+    try: return subprocess.run([*first, *words], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=15).returncode
+    except (OSError, subprocess.SubprocessError): return None
+if run("/") == 124: sys.exit(93)  # Without a program, so that no other exit code can look like this.
+if run("/bin/cat", "/dev/null") != 0: sys.exit(94)
+with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as server:
+    server.bind(folder + "/socket")
+    server.listen()
+    os.mkdir(folder + "/shut", 0o400)
+    for words in (("/bin/chmod", "0700", folder + "/shut"),
+                  ("/usr/bin/logger", "--socket-errors=on", "-u", folder + "/socket", "x")):
+        if run(*words, limited=False) != 0: sys.exit(94)
+        if run(*words) == 0: sys.exit(95)
+os.execv(sys.executable, [sys.executable, *sys.argv[2:]])'''
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there. The
 # user can normally write to the first two folders tested, so a failed write test
@@ -225,8 +241,8 @@ CHECK = '; '.join((
     '[ "$(ulimit -Hc)" = 0 ] || exit 91',
     'grep -q "^NoNewPrivs:.*1$" /proc/self/status || exit 85',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
-    'timeout -k 1 15 python3 -I -S -c "$7" ${8:+limits} >/dev/null 2>&1; c=$?; '
-    'case $c in 0) ;; 71|75|8[5678]|93) exit $c ;; *) exit 89 ;; esac',
+    'timeout -k 1 15 python3 -I -S -c "$7" >/dev/null 2>&1; c=$?; '
+    'case $c in 0) ;; 71|75|8[5678]) exit $c ;; *) exit 89 ;; esac',
     'timeout -k 1 15 "$4" -version </dev/null >/dev/null 2>&1 || exit 73',
     'timeout -k 1 15 "$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
 CHECK_NAME = 'cassist-check'
@@ -268,7 +284,11 @@ CHECK_FAILURES = {
     91: 'a crash of the player could write its memory to disk',
     92: ('the service sees more of the home folders than its own, although network control is on: whoever takes over '
          'the player could send that out'),
-    93: ('a program in the service cannot limit itself, which the player needs for ffmpeg when network control is on'),
+    93: 'this system can never limit ffmpeg, which network control needs. Without network control the player works',
+    94: ('it could not be tested whether the player can limit ffmpeg, which network control needs. The computer may be '
+         'busy: try again'),
+    95: ('ffmpeg could reach the key or the private socket of the player in spite of its limits, so network control is '
+         'not possible'),
     126: 'the player or another program of the service cannot be run (exit {})',
     127: 'the player or another program of the service is missing (exit {})',
     203: 'the service could not run its program (exit {})',
@@ -280,7 +300,7 @@ CHECK_FAILURES = {
     230: 'systemd could not lock the execution domain of the service (exit {})',
     232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
-NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 94), 217, 225, 226, 227, 228, 230, 232}
+NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 93), 217, 225, 226, 227, 228, 230, 232}
 NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 217, 225, 226}  # Perhaps user namespaces are not allowed.
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
@@ -1760,8 +1780,11 @@ class Installer:
                               'service\'s protection could not be tested on it.')
         # As in the unit: one command, in which the check becomes the player. Here a probe
         # takes the player's place.
+        probe = ('-I', '-S', '-c', PROBE, str(os.stat('/proc/self/ns/net').st_ino))
+        engine = self.versions / entry['commit'] / BINARY if 'commit' in entry else None
+        limits = ('-I', '-S', '-c', LIMITS, str(engine)) if recorded_lan(entry) and engine.is_file() else ()
         code, err = self.sandboxed(place, entry, '/bin/sh', '-c', START, *check_words(place, entry)[1:],
-                                   sys.executable, '-I', '-S', '-c', PROBE, str(os.stat('/proc/self/ns/net').st_ino))
+                                   sys.executable, *limits, *probe)
         if code != 0 and self.runtime_full():
             raise Refused(f'Your runtime folder {shown(self.run_folder)} is full, so systemd cannot start a service. '
                           'Free some space there, or log out and in again. The new version was not installed.')
@@ -2152,6 +2175,21 @@ class Installer:
             return os.stat(process / 'root' / path.relative_to('/')).st_dev == outside
         except (FileNotFoundError, NotADirectoryError):
             return False
+
+    def key_is_open(self, lan):
+        """What would let another program of this user reach the key of the running player: a list, None if unknown.
+
+        Both are made by the player itself once it runs, so no check before the start can see them.
+        """
+        pid = self.service().get('MainPID', '0')
+        try:
+            # The kernel gives these files to root as long as the player keeps its memory closed.
+            memory = os.stat(self.processes / pid / 'environ').st_uid == self.uid
+            folder = stat.S_IMODE(os.lstat(lan['state']).st_mode)
+        except OSError:
+            return None
+        return [what for what, is_open in (('the memory of the player', memory),
+                                           ('the folder with its key', folder & 0o300)) if is_open]
 
     def running_weakness(self):
         """Protection that the running player visibly lacks; None if that cannot be told.
@@ -2637,6 +2675,11 @@ class Installer:
             if recorded_lan(entry) and not self.knows_lan(entry['commit']):
                 raise Failed('This version has no network control, which is on now. Run lan off first. '
                              'The installed version was not changed.')
+            if recorded_lan(entry) and new:  # Its own limits for ffmpeg could not be tried before it was built.
+                try:
+                    self.rehearse(entry)
+                except Refused as error:
+                    raise Failed(f'{error} To install it without network control, run lan off first.') from error
             self.activate(entry)
         except Failed:
             state = self.load()
@@ -3011,6 +3054,10 @@ class Installer:
             return []
         report = player.get('lan')
         report = report if isinstance(report, dict) else {}
+        unshut = self.key_is_open(lan) if report.get('state') == 'running' else []
+        if unshut:
+            return [f'The key of the running player is not closed to other programs ({", ".join(unshut)}). '
+                    'Run lan off.']
         if report.get('state') == 'running' and port == 'open':
             self.say('Network control runs. This does not show whether other devices get through a firewall.')
             return []
@@ -3101,8 +3148,12 @@ class Installer:
             if shown_lan.get('state') == 'running':
                 # The check at the start has passed, or the player would not run. Look from outside too.
                 weak = self.running_weakness()
-                return ('' if weak == [] else 'the protection of the running player could not be confirmed '
-                        f'({", ".join(weak or ["no answer"])})')
+                if weak != []:
+                    return ('the protection of the running player could not be confirmed '
+                            f'({", ".join(weak or ["no answer"])})')
+                unshut = self.key_is_open(recorded_lan(entry))
+                return ('' if unshut == [] else 'the key of the running player is not closed to other programs '
+                        f'({", ".join(unshut or ["no answer"])})')
             reason = f'network control does not run ({shown(str(shown_lan.get("reason") or "no answer yet"))})'
             if shown_lan.get('state') == 'failed' or self.clock() >= deadline:
                 return reason

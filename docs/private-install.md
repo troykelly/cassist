@@ -152,6 +152,13 @@ music. For that,
 - a sound device that only your `~/.asoundrc` defines does not work. Use a `plughw:`
   device.
 
+Before `lan on`, and before a new version while it is on, the tool starts programs with
+the player's own limits for `ffmpeg` and tries what a hostile music file would. If the
+limits do not work or cannot be tried, nothing changes. Later starts do not depend on
+this: the player itself then keeps network control off, and the music goes on. Once the
+player runs, the tool also looks whether its memory and the folder with its key are
+closed to your other programs. It does not test limits for `aplay`: there are none yet.
+
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the
 port, then starts it again without it, so the music stops. It then really tries to
