@@ -32,7 +32,8 @@ read sees all three.
 
 `localplayer.command` also takes `{kind: "repeat", mode}`, with `off`, `all` or `one`, and
 `{kind: "shuffle", on}`, with `true` or `false`. Both need the right to control: with only the right to read,
-they get `forbidden`. They are accepted also while nothing plays. Without this addition, and with any other value, they are an `invalid_request`.
+they get `forbidden`. They are accepted also while nothing plays. Without this addition, and with any
+other value, they are an `invalid_request`.
 
 - What plays goes on, and `trackInstance` stays the same when either is set. It is no jump.
 - Every new round of a track is a new playback, with a higher `trackInstance`, also with `one`. So a `seek`

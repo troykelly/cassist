@@ -7,7 +7,7 @@ use crate::{
     lan_service::{
         player::{
             flight::{Browsing, Call, Handover, Listing, NotTaken, Player, Prepared, Preparing},
-            watch,
+            watch::{self, Modes},
         },
         LocalService, SessionCatalog,
     },
