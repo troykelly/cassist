@@ -4,9 +4,9 @@
 closed. Anything that breaks the contract raises ``ProtocolFailure``, which
 never holds a part of the message.
 
-``volume`` and ``tags`` say whether the connection negotiated ``player-volume.md``
-and ``player-tags.md``, in ``api/app-wire`` too. Without that, a snapshot that has
-such a field breaks the contract, as before.
+``extras`` names what the connection negotiated beyond that: ``volume``, ``tags`` and
+``preparing``, each with a file of its own in ``api/app-wire``. A snapshot then has
+exactly these fields more. Any other field breaks the contract, as before.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from ._player_types import (
     Item,
     Page,
     PlayerState,
+    Preparing,
     Queue,
     Reply,
     Skipped,
@@ -47,6 +48,9 @@ _PLAYBACK_ERRORS = frozenset({
     "decoder_failed", "decoder_unavailable", "output_failed", "output_unavailable",
     "library_io", "not_found", "path_refused", "permission_denied",
     "not_a_regular_file", "unsupported_type", "unsupported_kernel", "internal",
+})
+_COPY_ERRORS = frozenset({
+    "source_unavailable", "source_no_space", "not_found", "unsupported_type", "nothing_playable", "library_io",
 })
 _REASONS = frozenset({
     "not_active", "stale_track", "invalid_position", "not_found", "permission_denied",
@@ -157,7 +161,7 @@ def browse_body(identifier: str | None, cursor: str | None) -> dict | str:
 
 
 def message(
-    raw: bytes, received: float, *, volume: bool = False, tags: bool = False,
+    raw: bytes, received: float, extras: frozenset[str] = frozenset(),
 ) -> Result | Failure | WatchEvent | WatchEnd:
     """Check one complete message. ``received`` is the loop time of its arrival."""
     try:
@@ -189,7 +193,7 @@ def message(
             len(raw) <= SNAPSHOT_LIMIT and _is_id(body["watchId"])
             and _is_int(body["sequence"], 1, 2**32 - 1)
         )
-        return WatchEvent(body["watchId"], body["sequence"], _snapshot(body["snapshot"], received, volume, tags))
+        return WatchEvent(body["watchId"], body["sequence"], _snapshot(body["snapshot"], received, extras))
     if kind == "watchEnd":
         _closed(body, {"type", "watchId", "code"})
         _need(_is_id(body["watchId"]) and _one_of(body["code"], _END_CODES))
@@ -197,10 +201,10 @@ def message(
     raise client.ProtocolFailure
 
 
-def watch_result(body: object, received: float, *, volume: bool = False, tags: bool = False) -> WatchStart:
+def watch_result(body: object, received: float, extras: frozenset[str] = frozenset()) -> WatchStart:
     _closed(body, {"watchId", "sequence", "snapshot"})
     _need(_is_id(body["watchId"]) and _is_int(body["sequence"], 0, 0))
-    return WatchStart(body["watchId"], _snapshot(body["snapshot"], received, volume, tags))
+    return WatchStart(body["watchId"], _snapshot(body["snapshot"], received, extras))
 
 
 def command_result(body: object) -> Reply:
@@ -241,10 +245,9 @@ def page(body: object, asked: str | None) -> Page:
     return Page(body["id"], title, tuple(result), cursor, body["truncated"])
 
 
-def _snapshot(value: object, received: float, volume: bool, tags: bool) -> Snapshot:
-    extras = {name for name, wanted in (("volume", volume), ("tags", tags)) if wanted}
+def _snapshot(value: object, received: float, extras: frozenset[str]) -> Snapshot:
     _closed(value, {"state", "controlAllowed", "track", "queue", "skipped", "error"} | extras)
-    _need(not volume or _is_int(value["volume"], 0, 100))
+    _need("volume" not in extras or _is_int(value["volume"], 0, 100))
     state, error = value["state"], value["error"]
     _need(
         _one_of(state, frozenset(PlayerState)) and type(value["controlAllowed"]) is bool
@@ -280,12 +283,23 @@ def _snapshot(value: object, received: float, volume: bool, tags: bool) -> Snaps
         _closed(raw, {"title", "artist", "album"})
         _need(track is not None and all(name is None or _is_name(name, _TAG) for name in raw.values()))
         names = Tags(raw["title"], raw["artist"], raw["album"])
+    preparing = None
+    if (raw := value.get("preparing")) is not None:
+        _closed(raw, {"id", "title", "state", "percent", "error"})
+        doing = raw["state"]
+        _need(
+            _is_id(raw["id"]) and _is_title(raw["title"])
+            and _one_of(doing, frozenset({"copying", "held", "ready", "failed"}))
+            and (raw["percent"] is None or (doing in ("copying", "held") and _is_int(raw["percent"], 0, 100)))
+            and (_one_of(raw["error"], _COPY_ERRORS) if doing == "failed" else raw["error"] is None)
+        )
+        preparing = Preparing(raw["id"], raw["title"], doing, raw["percent"], raw["error"])
     _need(track is not None or queue is None)
     if state != "failed":
         _need((track is None) == (state == "stopped"))
     return Snapshot(
         PlayerState(state), value["controlAllowed"], track, queue, skipped, error, received, value.get("volume"),
-        names,
+        names, preparing,
     )
 
 

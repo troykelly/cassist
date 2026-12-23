@@ -106,8 +106,9 @@ _PROTOCOL = "cassist.app.v1"
 _PLAYER_HEADER = b"cassist-local-player"
 _VOLUME_HEADER = b"cassist-player-volume"
 _TAGS_HEADER = b"cassist-player-tags"
+_PREPARING_HEADER = b"cassist-player-preparing"
 # Offered together. Each echo stands on its own, but none means anything without the first.
-_PLAYER_OFFERS = (_PLAYER_HEADER, _VOLUME_HEADER, _TAGS_HEADER)
+_PLAYER_OFFERS = (_PLAYER_HEADER, _VOLUME_HEADER, _TAGS_HEADER, _PREPARING_HEADER)
 _IO_TIMEOUT = 5
 _UPGRADE_LIMIT = 8192
 _REFUSAL_LIMIT = 1024

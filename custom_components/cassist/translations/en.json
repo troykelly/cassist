@@ -225,6 +225,12 @@
               "storage": "The music storage did not answer",
               "unexpected": "Unexpected problem"
             }
+          },
+          "copy_title": {
+            "name": "Copy: title"
+          },
+          "copy_percent": {
+            "name": "Copy: percent done"
           }
         }
       }
@@ -237,6 +243,13 @@
           "view_only": "Working, view only",
           "skipped": "Some files were skipped",
           "unconfirmed": "Not confirmed. Check what is playing",
+          "copying": "Copying first. It starts by itself",
+          "copy_held": "Copying, but will not start by itself",
+          "copy_ready": "Copy is ready. Press Play or choose it again",
+          "copy_failed_server": "Copy failed. Check the music server",
+          "copy_failed_space": "Copy failed. Free space on the music computer",
+          "copy_failed_disk": "Copy failed. Check the music computer's disk",
+          "copy_failed_item": "Copy failed. Choose something else",
           "reconnecting": "No connection. Check that the player is on",
           "pair_again": "No access. Pair again",
           "not_confirmed": "Not connected. See Repairs",
@@ -306,6 +319,9 @@
     },
     "storage_busy": {
       "message": "Not started. The player is busy reading or copying files, which can take minutes. Try again later: it does not start by itself."
+    },
+    "storage_slow": {
+      "message": "Not started. The player is busy reading files. Try again in a moment."
     },
     "storage_failed": {
       "message": "The player could not read its music. Check its disk or network storage. If this came from a music server, check that the server is on and can be reached."

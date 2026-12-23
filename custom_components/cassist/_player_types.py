@@ -38,6 +38,17 @@ class Tags:
 
 
 @dataclass(frozen=True, slots=True)
+class Preparing:
+    """An item of a music server that is copied before it plays."""
+
+    id: str = field(repr=False)
+    title: str = field(repr=False)
+    state: Literal["copying", "held", "ready", "failed"]
+    percent: int | None
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class Queue:
     position: int
     length: int
@@ -62,6 +73,7 @@ class Snapshot:
     received: float  # loop.time() when the message arrived
     volume: int | None = None  # 0 to 100; None if the player has no volume for us
     tags: Tags | None = None
+    preparing: Preparing | None = None
 
 
 @dataclass(frozen=True, slots=True)

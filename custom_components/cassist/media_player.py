@@ -67,7 +67,7 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
     _attr_name = None
     _attr_media_content_type = MediaType.MUSIC
     # Core records the title of the current track like that of any player.
-    _unrecorded_attributes = frozenset({"last_skipped_title"})
+    _unrecorded_attributes = frozenset({"last_skipped_title", "copy_title", "copy_percent"})
 
     def __init__(self, entry: PlayerEntry) -> None:
         self._snapshot: Snapshot | None = None
@@ -79,6 +79,10 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         self._snapshot = snapshot
         self._attr_available = snapshot is not None
         self._attr_state = _STATES[snapshot.state] if snapshot else None
+        copy = snapshot.preparing if snapshot else None
+        coming = self._attr_state is MediaPlayerState.IDLE and copy is not None and copy.state == "copying"
+        if coming:
+            self._attr_state = MediaPlayerState.BUFFERING
         self._attr_supported_features = _features(snapshot)
         self._attr_extra_state_attributes = _attributes(snapshot)
         self._attr_volume_level = (
@@ -92,7 +96,10 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         self._attr_media_duration = None
         self._attr_media_position = None
         self._attr_media_position_updated_at = None
-        if track is None or self._attr_state is MediaPlayerState.IDLE:
+        if coming:
+            self._attr_media_title = copy.title
+            self._attr_media_artist = self._attr_media_album_name = None
+        if track is None or self._attr_state in (MediaPlayerState.IDLE, MediaPlayerState.BUFFERING):
             return _still(snapshot)
 
         playing = snapshot.state is PlayerState.PLAYING
@@ -121,7 +128,7 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         except Refused as err:
             failed = refused(err)
         else:
-            failed = command_error(reply)
+            failed = command_error(reply, copies_first=self._runtime.copies_first)
         if failed is not None:
             raise failed from None
 
@@ -130,8 +137,13 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         await self._send(command, await is_person(self.hass, self._context))
 
     async def async_media_play(self) -> None:
-        """Resume."""
-        await self._press(Command("resume"))
+        """Resume, or start what was copied and waits."""
+        if (waiting := _waiting(self._snapshot)) is None:
+            await self._press(Command("resume"))
+        elif not await is_person(self.hass, self._context):
+            raise error("automation_cannot_choose")
+        else:
+            await self._send(Command("play", id=waiting), True)
 
     async def async_media_pause(self) -> None:
         """Pause."""
@@ -241,10 +253,18 @@ def _features(snapshot: Snapshot | None) -> Feature:
 
 def _playback_features(snapshot: Snapshot) -> Feature:
     if snapshot.state not in (PlayerState.PLAYING, PlayerState.PAUSED):
-        return _IDLE
+        return _IDLE if _waiting(snapshot) is None else _IDLE | Feature.PLAY
     if snapshot.track is None or snapshot.track.duration_ms is None:
         return _ACTIVE
     return _ACTIVE | Feature.SEEK
+
+
+def _waiting(snapshot: Snapshot | None) -> str | None:
+    """The item that Play starts, or copies again, while nothing else is there to resume."""
+    if snapshot is None or snapshot.state in (PlayerState.PLAYING, PlayerState.PAUSED):
+        return None
+    copy = snapshot.preparing
+    return None if copy is None or copy.state == "copying" else copy.id
 
 
 def _attributes(snapshot: Snapshot | None) -> dict[str, Any]:
@@ -257,4 +277,7 @@ def _attributes(snapshot: Snapshot | None) -> dict[str, Any]:
         attributes["skipped_count"] = skipped.count
         attributes["last_skipped_title"] = skipped.last_title
         attributes["last_skipped_reason"] = skip_reason(skipped.last_error)
+    if snapshot and (copy := snapshot.preparing):
+        attributes["copy_title"] = copy.title
+        attributes["copy_percent"] = copy.percent
     return attributes

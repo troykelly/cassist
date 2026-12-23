@@ -166,13 +166,13 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_volume_is_an_extra(self):
         link = await self.link(watching=True)  # an engine that does not know it
-        self.assertFalse(link.volume)
+        self.assertNotIn("volume", link.extras)
         self.assertEqual(await link.command(Command("volume", percent=40)), Reply("not_sent"))
         self.assertEqual(self.engine.commands, [])
         await link.close()
         self.engine.volume = 30
         link = await self.link()
-        self.assertTrue(link.volume)
+        self.assertIn("volume", link.extras)
         self.assertEqual((await link.watch()).volume, 30)
         self.assertEqual(await link.command(Command("volume", percent=40)), ACCEPTED)
         self.assertEqual(self.engine.commands, [{"kind": "volume", "percent": 40}])
@@ -184,23 +184,26 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         # Doubled, it does not count; the player itself still does.
         self.engine.volume_echoes = 2
         link = await self.link(watching=True)
-        self.assertFalse(link.volume)
+        self.assertNotIn("volume", link.extras)
         await link.close()
         # And without the player it means nothing.
         self.engine.volume_echoes, self.engine.upgrade = 1, "no_echo"
         await self.refused(NotNegotiated)
 
-    async def test_tags_and_volume_do_not_need_each_other(self):
-        names = {"title": "Synthetic title", "artist": None, "album": "Synthetic album"}
-        for tags, volume in ((True, None), (True, 40), (False, 40), (False, None)):
-            with self.subTest(tags=tags, volume=volume):
-                self.engine.tags_known, self.engine.tags, self.engine.volume = tags, names, volume
-                self.engine.snapshot = self.snapshot()
+    async def test_no_extra_needs_another(self):
+        copying = {"id": FOLDER, "title": "Synthetic book", "state": "copying", "percent": 1, "error": None}
+        self.engine.tags, self.engine.preparing = {"title": None, "artist": None, "album": "Synthetic album"}, copying
+        self.engine.snapshot = self.snapshot()
+        for number in range(8):
+            wanted = {name for bit, name in enumerate(("volume", "tags", "preparing")) if number >> bit & 1}
+            with self.subTest(wanted=wanted):
+                self.engine.volume = 40 if "volume" in wanted else None
+                self.engine.tags_known, self.engine.preparing_known = "tags" in wanted, "preparing" in wanted
                 link = await self.link()
-                self.assertEqual((link.tags, link.volume), (tags, volume is not None))
+                self.assertEqual(link.extras, wanted)
                 shown = await link.watch()
-                self.assertEqual(shown.tags and shown.tags.album, "Synthetic album" if tags else None)
-                self.assertEqual(shown.volume, volume)
+                self.assertEqual(
+                    {name for name in ("volume", "tags", "preparing") if getattr(shown, name) is not None}, wanted)
                 await link.close()
 
     async def test_refusals(self):

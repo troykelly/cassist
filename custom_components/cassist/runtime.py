@@ -207,6 +207,11 @@ class PlayerRuntime:
         """The quiet minute has not ended."""
         return self._guard.blocked
 
+    @property
+    def copies_first(self) -> bool:
+        """The player copies an item of a music server and then starts it by itself."""
+        return self._link is not None and "preparing" in self._link.extras
+
     def subscribe(self, changed: Callable[[], None]) -> Callable[[], None]:
         """Call `changed` on the event loop whenever something may differ."""
         self._subscribers.append(changed)
@@ -260,7 +265,7 @@ class PlayerRuntime:
         Everybody who waited gets the reply to the value that was sent.
         """
         link = self._link
-        if self._gone(link) or not link.volume:
+        if self._gone(link) or "volume" not in link.extras:
             return Reply("not_sent")
         self._quiet_over()
         if (key := self._guard.refusal("volume", person=person)) is not None:

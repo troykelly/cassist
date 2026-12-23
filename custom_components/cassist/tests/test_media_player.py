@@ -29,6 +29,7 @@ from custom_components.cassist._player_types import (
 )
 from custom_components.cassist.entity import is_person
 from custom_components.cassist.tests.player_fixture import (
+    BOOK,
     DOMAIN,
     FOLDER_ID,
     FORMER,
@@ -46,6 +47,7 @@ from custom_components.cassist.tests.player_fixture import (
     file,
     folder,
     page,
+    preparing,
     snapshot,
     track,
 )
@@ -227,6 +229,56 @@ class MediaPlayerTest(PlayerCase):
         # They never stay for the next track.
         self.runtime.publish(snapshot=snapshot())
         self.assertNotIn("media_artist", self.state().attributes)
+
+    async def test_a_book_that_is_copied_first(self):
+        await self.add_player()
+        stopped, playing, paused = PlayerState.STOPPED, PlayerState.PLAYING, PlayerState.PAUSED
+        play = Feature.PLAY
+        for player, copy, state, title, features in (
+            (stopped, preparing(), "buffering", BOOK, IDLE),
+            (stopped, preparing("held"), "idle", None, IDLE | play),
+            (stopped, preparing("ready"), "idle", None, IDLE | play),
+            (stopped, preparing("failed", error="library_io"), "idle", None, IDLE | play),
+            (PlayerState.FAILED, preparing(), "buffering", BOOK, IDLE),
+            (playing, preparing(), "playing", TITLE, ACTIVE | Feature.SEEK),
+            (paused, preparing("held"), "paused", TITLE, ACTIVE | Feature.SEEK),
+        ):
+            with self.subTest(player=player, copy=copy.state):
+                error = "library_io" if player is PlayerState.FAILED else None
+                self.runtime.publish(snapshot=snapshot(player, preparing=copy, error=error))
+                shown = self.state()
+                self.assertEqual((shown.state, shown.attributes.get("media_title")), (state, title))
+                self.assertEqual(shown.attributes["supported_features"], features)
+                self.assertEqual(shown.attributes["copy_title"], BOOK)
+                self.assertEqual(shown.attributes["copy_percent"], copy.percent)
+                self.assertEqual("media_position" in shown.attributes, player in (playing, paused))
+        self.runtime.publish(snapshot=snapshot(preparing=preparing("ready"), control_allowed=False))
+        self.assertEqual(self.state().attributes["supported_features"], Feature(0))
+        self.runtime.publish(snapshot=snapshot())
+        self.assertNotIn("copy_title", self.state().attributes)
+        self.assertLessEqual({"copy_title", "copy_percent"}, type(self.entity())._unrecorded_attributes)
+
+    async def test_play_starts_the_copy_only_if_nothing_can_be_resumed(self):
+        await self.add_player()
+        for state in ("held", "ready", "failed"):
+            copy = preparing(state, error="library_io" if state == "failed" else None)
+            self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, preparing=copy))
+            await self.call("media_play")
+            self.assertEqual(self.runtime.commands.pop(), (Command("play", id=FOLDER_ID), True))
+            # Which book is a choice, so an automation cannot make it.
+            await self.assert_refused("automation_cannot_choose", self.call("media_play", Context()))
+        for shown in (snapshot(PlayerState.PAUSED, preparing=preparing("ready")), snapshot(PlayerState.PAUSED)):
+            self.runtime.publish(snapshot=shown)
+            await self.call("media_play")
+            self.assertEqual(self.runtime.commands.pop(), (Command("resume"), True))
+        self.assertEqual(self.runtime.commands, [])
+
+    async def test_busy_does_not_speak_of_copying_if_the_player_copies_by_itself(self):
+        await self.add_player()
+        self.runtime.reply = Reply("rejected", "library_busy")
+        for copies_first, key in ((False, "storage_busy"), (True, "storage_slow")):
+            self.runtime.copies_first = copies_first
+            await self.assert_refused(key, self.play())
 
     async def test_quick_volume_steps_add_up(self):
         self.runtime.snapshot = snapshot(volume=75)

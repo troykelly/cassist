@@ -48,6 +48,7 @@ def _player(snapshot: Snapshot | None) -> dict[str, Any] | None:
         "queue_position": queue.position if queue else None,
         "queue_length": queue.length if queue else None,
         "queue_cut": queue.truncated if queue else None,
+        "copy": snapshot.preparing.state if snapshot.preparing else None,
         "skipped_count": skipped.count if skipped else 0,
         "last_skipped_reason": skip_reason(skipped.last_error) if skipped else None,
     }

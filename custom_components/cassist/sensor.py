@@ -13,7 +13,7 @@ from homeassistant.util import dt as dt_util
 
 from ._player_types import PlayerState
 from .entity import CassistEntity, PlayerEntry
-from .errors import failure
+from .errors import copy_failure, failure
 from .runtime import Access
 
 if TYPE_CHECKING:
@@ -26,6 +26,13 @@ STATUSES = [
     "view_only",
     "skipped",
     "unconfirmed",
+    "copying",
+    "copy_held",
+    "copy_ready",
+    "copy_failed_server",
+    "copy_failed_space",
+    "copy_failed_disk",
+    "copy_failed_item",
     "reconnecting",
     "pair_again",
     "not_confirmed",
@@ -59,8 +66,16 @@ def status(runtime: PlayerRuntime) -> str:
         return "reconnecting"
     if runtime.unconfirmed:
         return "unconfirmed"
+    copy = snapshot.preparing
+    # Somebody chose it later than what failed. A copy that waits can be older.
+    if copy is not None and copy.state == "copying":
+        return "copying"
+    if copy is not None and copy.state == "failed":
+        return copy_failure(copy.error)
     if snapshot.state is PlayerState.FAILED:
         return failure(snapshot.error)
+    if copy is not None:
+        return "copy_ready" if copy.state == "ready" else "copy_held"
     if snapshot.skipped is not None:
         return "skipped"
     return "working" if snapshot.control_allowed else "view_only"

@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -25,6 +26,7 @@ from custom_components.cassist.tests.player_fixture import (
     UNIQUE_ID,
     Access,
     PlayerCase,
+    preparing,
     snapshot,
 )
 
@@ -47,6 +49,15 @@ class SensorTest(PlayerCase):
             ({"access": Access.LIVE}, "reconnecting"),
             ({"snapshot": failed}, "unconfirmed"),
             ({"unconfirmed": False}, "failed_program"),
+            ({"snapshot": replace(failed, preparing=preparing("ready"))}, "failed_program"),
+            ({"snapshot": replace(failed, preparing=preparing())}, "copying"),
+            ({"snapshot": snapshot(preparing=preparing(), **worst)}, "copying"),
+            ({"snapshot": snapshot(preparing=preparing("held"), **worst)}, "copy_held"),
+            ({"snapshot": snapshot(preparing=preparing("ready"), **worst)}, "copy_ready"),
+            ({"snapshot": snapshot(preparing=preparing("failed", error="source_unavailable"))}, "copy_failed_server"),
+            ({"snapshot": snapshot(preparing=preparing("failed", error="source_no_space"))}, "copy_failed_space"),
+            ({"snapshot": snapshot(preparing=preparing("failed", error="library_io"))}, "copy_failed_disk"),
+            ({"snapshot": snapshot(preparing=preparing("failed", error="not_found"))}, "copy_failed_item"),
             ({"snapshot": snapshot(**worst)}, "skipped"),
             ({"snapshot": snapshot(control_allowed=False)}, "view_only"),
             ({"snapshot": snapshot()}, "working"),
@@ -104,7 +115,7 @@ class SensorTest(PlayerCase):
             "player": {
                 "state": "failed", "control_allowed": True, "volume": None, "failure": "failed_storage",
                 "has_track": True, "length_known": True, "sample_age_ms": 1500,
-                "queue_position": 3, "queue_length": 12, "queue_cut": False,
+                "queue_position": 3, "queue_length": 12, "queue_cut": False, "copy": None,
                 "skipped_count": 2, "last_skipped_reason": "damaged",
             },
         })

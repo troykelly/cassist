@@ -26,6 +26,7 @@ from custom_components.cassist._player_types import (
     Item,
     Page,
     PlayerState,
+    Preparing,
     Queue,
     Reply,
     Skipped,
@@ -44,6 +45,7 @@ APPROVAL = "sensor.cassist_player_approval_ends"
 UNIQUE_ID = "p" * 43
 TITLE = "Synthetic title"
 SKIPPED_TITLE = "Synthetic skipped title"
+BOOK = "Synthetic book"
 PERSON = "synthetic-person"
 MACHINE = "synthetic-machine"
 FORMER = "synthetic-former-person"
@@ -64,6 +66,11 @@ def snapshot(state=PlayerState.PLAYING, **changes):
         "track": None if state is PlayerState.STOPPED else track(),
     }
     return Snapshot(state=state, **(values | changes))
+
+
+def preparing(state="copying", **changes):
+    values = {"id": FOLDER_ID, "title": BOOK, "percent": 40 if state in ("copying", "held") else None, "error": None}
+    return Preparing(state=state, **(values | changes))
 
 
 SKIPS = Skipped(2, SKIPPED_TITLE, "decoder_failed")
@@ -93,6 +100,7 @@ class SyntheticRuntime:
         self.commands = []
         self.volumes = []
         self.browsed = []
+        self.copies_first = False
         self.reply = Reply("accepted")
         self.waiting = {}  # command kind: an event to wait for
         self.listing = page()
