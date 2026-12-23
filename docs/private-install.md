@@ -17,22 +17,16 @@ There are two ways:
 1. From the [releases](https://github.com/troykelly/cassist/releases), download the
    archive for your computer and `SHA256SUMS` into one folder. `uname -m` says which one:
    `aarch64` needs `arm64`, `x86_64` needs `amd64`.
-2. In that folder, check and unpack it. Put in the version that you downloaded:
+2. In that folder, check that the download is undamaged. It must say `OK`:
 
    ```sh
    sha256sum --check --ignore-missing SHA256SUMS
-   tar -xf cassist-engine-VERSION-linux-arm64.tar
-   cd cassist-engine-VERSION-linux-arm64
    ```
 
-   The first command must say `OK`. In the new folder, `./install check` tests that all
-   files are there, that the player and the installer are undamaged, and that the player
-   starts on this computer. It installs nothing. Both find a damaged download,
-   **not a forged one**.
-
-   To check that this project built and approved it, you need
-   [GitHub CLI](https://cli.github.com), signed in to any GitHub account. Run this beside
-   the archive, before you unpack it, and keep every option:
+   This does **not** find a forged download. To check that this project built and approved
+   it, you need [GitHub CLI](https://cli.github.com), signed in to any GitHub account. Do
+   this before you unpack or run anything from it. Here and below, put in the version and
+   the kind of computer that you downloaded, and keep every option:
 
    ```sh
    gh attestation verify cassist-engine-VERSION-linux-arm64.tar --repo troykelly/cassist \
@@ -41,7 +35,17 @@ There are two ways:
    ```
 
    There is no release yet, so nobody has tried this command on one.
-3. Install, with your music folder and sound card from `aplay -l`:
+3. Unpack it, and check that it fits this computer:
+
+   ```sh
+   tar -xf cassist-engine-VERSION-linux-arm64.tar
+   cd cassist-engine-VERSION-linux-arm64
+   ./install check
+   ```
+
+   The last command tests that all files are there, that the player and the installer are
+   undamaged, and that the player starts on this computer. It installs nothing.
+4. Install, with your music folder and sound card from `aplay -l`:
 
    ```sh
    ./install install --library "/path/to/music" --device plughw:CARD=Device

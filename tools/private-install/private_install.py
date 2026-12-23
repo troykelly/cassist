@@ -941,7 +941,7 @@ class Installer:
     # Durable files. All temporary names are fixed; the lock makes that safe.
 
     def write(self, path, data, mode=0o600, expected=None):
-        """Replace path in one step. expected: the digest that must have arrived on the disk before that."""
+        """Replace path in one step. expected: what was written must have this digest."""
         self.step(f'write {path.name}')
         temporary = path.with_name(f'.{path.name}.tmp')
         self.unlink(temporary)
@@ -1233,10 +1233,10 @@ class Installer:
         """One release never exists with two different players. The stored one works, so it is not replaced."""
         if self.from_release and self.intact(stored_name(entry)) and self.other_bytes(entry):
             raise Refused(f'Version {label(entry)} is already stored, with another player than the one in this folder. '
-                          'That never happens with genuine releases, so one of the two is damaged or forged. Nothing '
-                          f'was changed. Download the release again from {REPOSITORY}/releases and check it as the '
-                          'guide says. If that one is refused too, do not trust the stored one: run uninstall, then '
-                          'install from the new download.')
+                          'That never happens with genuine releases, so one of the two is damaged or forged. The '
+                          'installed version was not replaced. Download the release again from '
+                          f'{REPOSITORY}/releases and check it as the guide says. If that one is refused too, do not '
+                          'trust the stored one: run uninstall, then install from the new download.')
 
     def guide(self):
         """Where the guide for this very tool is, or the newest one if this release does not say which it is."""

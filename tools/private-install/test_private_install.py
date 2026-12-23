@@ -4769,7 +4769,7 @@ os.{0} = broken
                 for command in (lambda: self.install(self.from_release(other)),
                                 lambda: self.install(self.from_release(other), device='plughw:CARD=Other'),
                                 lambda: self.from_release(other).upgrade()):
-                    self.refuse('with another player than the one in this folder.*Nothing was changed', command)
+                    self.refuse('with another player than the one in this folder.*The installed version was not replaced', command)
                 self.assertEqual((self.record(), self.tree(), (self.state / 'pid').read_text()), (state, tree, pid))
                 self.assertNotIn('restart', (self.state / 'calls').read_text()[len(calls):])
                 self.healthy_output()
