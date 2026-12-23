@@ -170,9 +170,11 @@ impl Queue {
         }
     }
 
-    /// The current track is damaged. Whether it repeats or not, another one follows.
-    pub(super) fn give_up(&mut self) -> bool {
-        let again = self.modes.repeat == Repeat::One;
+    /// The current track is damaged. Whether it repeats or not, another one follows. If that
+    /// is what is `open` already, or waits to be, the search has gone on.
+    pub(super) fn give_up(&mut self, open: Option<usize>) -> bool {
+        let next = open.or(self.candidate);
+        let again = self.modes.repeat == Repeat::One && next == Some(self.current);
         if again {
             self.step(self.current);
         }
@@ -277,8 +279,14 @@ mod tests {
         assert_eq!(queue.candidate, Some(1));
         // The next one plays, and then turns out to be damaged.
         assert_eq!(play(&mut queue, 1), ["album/1.flac"]);
-        assert!(queue.give_up());
+        assert!(queue.give_up(None));
         assert_eq!(queue.candidate, Some(2));
+        // That one is missing. The first one waits for its round, and stays the next.
+        assert_eq!(queue.take(), Some(2));
+        queue.step(2);
+        assert_eq!(queue.candidate, Some(0));
+        assert!(!queue.give_up(None));
+        assert_eq!(queue.candidate, Some(0));
         assert_eq!((queue.after(1), queue.after(2)), (Some(2), Some(0)));
     }
 
