@@ -16,7 +16,7 @@ from release.inventory.preflight import Invalid, require
 from release.versions import Version
 
 ROOT = Path(__file__).resolve().parents[2]
-RECORD, TEXT, CROSS_FILE = "release-record.json", "pull-request.md", "cross-version.json"
+RECORD, TEXT = "release-record.json", "pull-request.md"
 BY_WORKFLOW = "Do not publish this draft by hand. The workflow publishes it after the owner's approval."
 NOT_IMMUTABLE = """THE RELEASE IS PUBLIC, BUT GITHUB HAS NOT LOCKED IT. Its files could still be changed.
 Do this now:
@@ -102,10 +102,6 @@ def check_past(api, git, entry):
     previous, released = github.past(on_main, Version.parse(entry["version"]))
     require(entry["previous"] == records.summary_of(previous), "another release came between. Prepare a new version")
     require(released <= set(entry["targets"]), "a target of an earlier release is missing")
-    records.check_cross_version(
-        entry["cross_version"], version=entry["version"], commit=entry["commit"], protocol=entry["player_protocol"],
-        files=records.tried_files(entry), previous=entry["previous"],
-        previous_files=previous and records.tried_files(previous))
 
 
 def read_expected_tests(git, commit):
@@ -118,7 +114,7 @@ def read_notes(git, commit, version):
     return notes
 
 
-def make_record(state, git, version, commit, files, run, cross, jobs, blockers):
+def make_record(state, git, version, commit, files, run, jobs, blockers):
     """Check the built files and write the record of exactly these bytes."""
     blockers.attempt(records.check_built, files, version, jobs.get("build", {}).get("outputs"))
     for blocker in records.check_files(files, version, commit, state["targets"]):
@@ -131,13 +127,10 @@ def make_record(state, git, version, commit, files, run, cross, jobs, blockers):
         "previous": records.summary_of(previous),
         "targets": state["targets"], "not_included": state["not_included"], "player_protocol": state["player_protocol"],
         "pairing_format": state["pairing_format"],
-        "cross_version": cross, "hosted_tests": hosted, "run": run,
+        "hosted_tests": hosted, "run": run,
         "main_ahead": {"commit": git.main(), "commits": git.ahead(commit)},
         "checks": sorted(name for name, _ in github.CHECKS), "notes": state["notes"],
         "files": {name: {"sha256": records.sha256(data), "size": len(data)} for name, data in files.items()}}
-    blockers.attempt(records.check_cross_version, cross, version=str(version), commit=commit,
-                     protocol=state["player_protocol"], files=records.tried_files(entry), previous=previous,
-                     previous_files=previous and records.tried_files(previous))
     if not blockers:  # Otherwise it only repeats what is known.
         blockers.attempt(records.parse, records.encode(entry))
         blockers.attempt(records.check_texts, entry)
@@ -363,10 +356,8 @@ def main(argv=None):
             state = source_state(api, git, version, commit, blockers)
             if args.step == "assemble":
                 files = read_files(args.files)
-                cross = files.pop(CROSS_FILE, None)
                 files[records.SUMS] = records.sums(files)
                 entry = make_record(state, git, version, commit, files, int(environment["GITHUB_RUN_ID"]),
-                                    cross and gate.decode(cross, "cross-version evidence"),
                                     gate.decode(environment["JOBS"].encode(), "job results"), blockers)
                 text = records.pull_request(entry)
                 if blockers.rehearsal:

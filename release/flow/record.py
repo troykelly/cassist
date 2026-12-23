@@ -29,10 +29,9 @@ CHECKS = {"check": "player, libraries, licences of the source code and tools, on
           "macos": "player on a Mac", "receiver": "screens of the Cast receiver, in Chrome"}
 EXPECTED_TESTS = "release/flow/hosted-tests.json"
 PREVIOUS = ("version", "commit", "player_protocol", "pairing_format")
-CROSS = ("new_integration_previous_player", "previous_integration_new_player")
 NOTES = ("summary", "audience", "tested", "not_tested", "limits", "licences")
 RECORD = ("version", "channel", "commit", "previous", "targets", "not_included", "player_protocol",
-          "pairing_format", "cross_version", "hosted_tests", "main_ahead", "run", "checks", "notes", "files")
+          "pairing_format", "hosted_tests", "main_ahead", "run", "checks", "notes", "files")
 MAX_FILE = 256 * 1024**2
 MAX_JSON = 1024**2
 MAX_TEXT = 60_000  # GitHub is said to accept 65,536 characters in a pull request.
@@ -162,36 +161,12 @@ def _protocol(value, label):
             f"{label}: invalid")
 
 
-def _digests(value, label):
-    require(isinstance(value, dict) and bool(value) and all(match(HEX, digest) for digest in value.values()),
-            f"{label}: invalid checksums")
-
-
 def _commit(value, label):
     require(match(COMMIT, value), f"{label}: the full commit is needed")
 
 
 def _number(value, least, label):
     require(type(value) is int and value >= least, f"{label}: invalid number")
-
-
-def check_cross_version(evidence, *, version, commit, protocol, files, previous, previous_files=None):
-    """The promise that an older partner keeps working needs both directions, tried with these files."""
-    if previous is None or previous["player_protocol"] != protocol:
-        require(evidence is None, "cross-version evidence without an unchanged protocol")
-        return
-    require(evidence is not None, "the player protocol is the same as in the previous release, "
-                                  "but nothing shows that both versions work together")
-    schema(evidence, ("version", "commit", "previous_version", "previous_commit", "player_protocol", "files",
-                      "previous_files", "results"), "cross-version evidence")
-    require((evidence["version"], evidence["commit"], evidence["player_protocol"], evidence["previous_version"],
-             evidence["previous_commit"]) == (version, commit, protocol, previous["version"], previous["commit"]),
-            "the cross-version evidence is for other versions")
-    require(evidence["results"] == dict.fromkeys(CROSS, "pass"), "the cross-version check did not pass in both directions")
-    require(evidence["files"] == files, "the cross-version check used other files")
-    _digests(evidence["previous_files"], "cross-version evidence")
-    require(previous_files is None or evidence["previous_files"] == previous_files,
-            "the cross-version check used other previous files")
 
 
 # The two test jobs that must run on the released commit
@@ -274,10 +249,6 @@ def summary_of(record):
     return record and {key: record[key] for key in PREVIOUS}
 
 
-def tried_files(record):
-    return {name: row["sha256"] for name, row in record["files"].items() if name != SUMS}
-
-
 # The record
 
 def check_notes(notes, version):
@@ -338,8 +309,6 @@ def parse(data):
         object_keys(row, ("sha256", "size"), name)
         require(match(HEX, row["sha256"]), f"{name}: invalid checksum")
         _number(row["size"], 1, name)
-    check_cross_version(record["cross_version"], version=record["version"], commit=record["commit"],
-                        protocol=record["player_protocol"], files=tried_files(record), previous=previous)
     require(encode(record) == data, "the release record is not in its written form")
     return record
 
@@ -347,7 +316,7 @@ def parse(data):
 def parse_old(data):
     """Only what a later release needs. The rules for new records may have changed since."""
     record = decode(data, "earlier release record")
-    object_keys(record, ("version", "commit", "targets", "player_protocol", "pairing_format", "files"),
+    object_keys(record, ("version", "commit", "targets", "player_protocol", "pairing_format"),
                 "earlier release record", extra=True)
     return record
 
@@ -398,11 +367,9 @@ def _kind(record):
 def _together(record):
     now, previous = record["player_protocol"], record["previous"]
     if previous is None:
-        return ("This is the first release. Different versions are meant to work together while the protocol "
-                "is the same. That is not tested yet, because there is no earlier release.")
+        return "This is the first release."
     if previous["player_protocol"] == now:
-        return (f"Unchanged since {previous['version']}. The new integration was tried with the previous "
-                "player, and the previous integration with the new player. Both worked.")
+        return f"Unchanged since {previous['version']}."
     return (f"**Changed since {previous['version']}.** Update the player and the integration together: "
             "a new one does not work with an old one.")
 
@@ -450,7 +417,13 @@ def release_notes(record, repository=REPOSITORY):
     notes = record["notes"]
     hacs = ("\n\nHACS cannot order the names of our previews. It may offer an older stable release as an update. "
             "Look at the version before you accept.") if record["channel"] == "preview" else ""
-    return f"""{_version_text(record)}
+    # HACS shows this text before an update, so the order comes first.
+    order = ("Update the player on the music computer first, then the integration in Home Assistant. Install"
+             if record["previous"] else
+             "Install the player on the music computer first, then the integration in Home Assistant. Use")
+    return f"""**{order} the same version of both.** Other combinations are not tested.
+
+{_version_text(record)}
 
 {_list(notes['summary'])}
 
@@ -468,7 +441,7 @@ def release_notes(record, repository=REPOSITORY):
 
 ## Player and integration together
 
-Install the same version of both. Protocol: {_protocol_text(record)}{_going_back(record)}{hacs}
+Protocol: {_protocol_text(record)}{_going_back(record)}{hacs}
 
 ## Files
 

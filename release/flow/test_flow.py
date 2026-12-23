@@ -267,7 +267,7 @@ class FlowCase(unittest.TestCase):
         self.do("commit", "--quiet", "--allow-empty", "-m", "synthetic")
         return self.do("rev-parse", "HEAD")
 
-    def prepare(self, version=VERSION, *, rehearsal=False, cross=None, jobs=None, **options):
+    def prepare(self, version=VERSION, *, rehearsal=False, jobs=None, **options):
         blockers = run.Blockers(rehearsal)
         parsed = Version.parse(version)
         state = run.source_state(self.api, self.git, parsed, self.source, blockers)
@@ -276,7 +276,7 @@ class FlowCase(unittest.TestCase):
         jobs = with_build(hosted(self.source), version, files) if jobs is None else jobs
         if "build" in jobs and not jobs["build"]["outputs"]:
             with_build(jobs, version, files)
-        entry = run.make_record(state, self.git, parsed, self.source, files, 77, cross, jobs, blockers)
+        entry = run.make_record(state, self.git, parsed, self.source, files, 77, jobs, blockers)
         return entry, files, blockers
 
     def approve(self, entry, extra=None, number=7):
@@ -712,34 +712,20 @@ class LaterReleaseTest(FlowCase):
         self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1"))})
         self.api.green(self.source)
 
-    def cross(self, version="2026.12.24.1", **change):
-        files = {name: records.sha256(data) for name, data in built(version, self.source).items()}
-        return {"schema": 1, "version": version, "commit": self.source, "previous_version": VERSION,
-                "previous_commit": self.old, "player_protocol": self.first["player_protocol"], "files": files,
-                "previous_files": records.tried_files(self.first), "results": dict.fromkeys(records.CROSS, "pass"), **change}
+    def test_unchanged_protocol(self):
+        entry, _, _ = self.prepare("2026.12.24.1")
+        self.assertIn(f"Unchanged since {VERSION}.", records.release_notes(entry))
+        self.assertTrue(records.release_notes(entry).startswith(
+            "**Update the player on the music computer first, then the integration in Home Assistant. "
+            "Install the same version of both.** Other combinations are not tested.\n\nThis is version"))
 
-    def test_second_release_needs_the_cross_version_check(self):
-        with self.assertRaisesRegex(Invalid, "nothing shows that both versions work together"):
-            self.prepare("2026.12.24.1")
-        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
-        self.assertIn(f"Unchanged since {VERSION}", records.release_notes(entry))
-        for change, reason in (
-                ({"results": {**dict.fromkeys(records.CROSS, "pass"), records.CROSS[1]: "fail"}}, "both directions"),
-                ({"results": {records.CROSS[0]: "pass"}}, "both directions"), ({"files": {}}, "other files"),
-                ({"previous_files": {"x": "0" * 64}}, "other previous files"), ({"commit": self.old}, "other versions"),
-                ({"previous_files": {}}, "invalid checksums"), ({"previous_version": "2026.12.23.1"}, "other versions")):
-            with self.subTest(change=change), self.assertRaisesRegex(Invalid, reason):
-                self.prepare("2026.12.24.1", cross=self.cross(**change))
-
-    def test_changed_protocol_needs_no_cross_version_check_but_says_so(self):
+    def test_changed_protocol(self):
         self.source = self.commit({
             WS: (ROOT / WS).read_text().replace("cassist.app.v1", "cassist.app.v2"),
             CLIENT: (ROOT / CLIENT).read_text().replace("cassist.app.v1", "cassist.app.v2")})
         self.api.green(self.source)
         entry, _, _ = self.prepare("2026.12.24.1")
         self.assertIn(f"**Changed since {VERSION}.**", records.release_notes(entry))
-        with self.assertRaisesRegex(Invalid, "without an unchanged protocol"):
-            self.prepare("2026.12.24.1", cross=self.cross())
 
     def test_released_target_cannot_be_left_out(self):
         state = run.source_state(self.api, self.git, Version.parse("2026.12.24.1"), self.source, run.Blockers(False))
@@ -750,7 +736,7 @@ class LaterReleaseTest(FlowCase):
         self.source = self.commit({"release/inventory/targets.json": json.dumps(inventory)})
         self.api.green(self.source)
         with self.assertRaisesRegex(Invalid, "engine-linux-arm64.*released before"):
-            self.prepare("2026.12.24.1", cross=self.cross())
+            self.prepare("2026.12.24.1")
 
     def test_reused_and_older_versions(self):
         self.commit({})
@@ -764,7 +750,7 @@ class LaterReleaseTest(FlowCase):
         self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.2"))})
         self.api.green(self.source)
         self.do("checkout", "--quiet", "main")
-        entry, files, _ = self.prepare("2026.12.24.2", cross=self.cross("2026.12.24.2"))
+        entry, files, _ = self.prepare("2026.12.24.2")
         run.make_draft(self.api, entry, files)
         self.publish(self.approve(entry, number=9))
         self.source = second
@@ -778,33 +764,26 @@ class LaterReleaseTest(FlowCase):
         old.update(checks=["renamed"], hosted_tests={}, notes={}, extra=1)
         self.commit({path: json.dumps(old)})
         self.draft_row().update(body="Corrected.", name="Corrected")
-        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        entry, _, _ = self.prepare("2026.12.24.1")
         self.assertEqual(entry["previous"]["version"], VERSION)
         del old["targets"]
         self.commit({path: json.dumps(old)})
         with self.assertRaisesRegex(Invalid, "earlier release record: missing targets"):
-            self.prepare("2026.12.24.1", cross=self.cross())
+            self.prepare("2026.12.24.1")
 
     def test_public_release_on_another_commit_than_its_record(self):
         with patch.dict(self.api.tags, {VERSION: ("commit", self.source)}), \
                 self.assertRaisesRegex(Invalid, "no matching record on main"):
-            self.prepare("2026.12.24.1", cross=self.cross())
+            self.prepare("2026.12.24.1")
 
     def test_target_of_an_earlier_release_is_missing_at_publication(self):
-        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        entry, _, _ = self.prepare("2026.12.24.1")
         run.check_past(self.api, self.git, entry)
         with self.assertRaisesRegex(Invalid, "target of an earlier release is missing"):
             run.check_past(self.api, self.git, {**entry, "targets": sorted(gate.ALWAYS - {"release-assets"})})
 
-    def test_cross_version_evidence_is_checked_again_at_publication(self):
-        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
-        for evidence, reason in ((None, "nothing shows that both versions work together"),
-                                 (self.cross(previous_files={"x": "0" * 64}), "other previous files")):
-            with self.subTest(reason=reason), self.assertRaisesRegex(Invalid, reason):
-                run.check_past(self.api, self.git, {**entry, "cross_version": evidence})
-
     def test_pairing_format(self):
-        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        entry, _, _ = self.prepare("2026.12.24.1")
         self.assertEqual((self.first["pairing_format"], entry["pairing_format"]), (1, 1))
         for text in (records.release_notes(entry), records.pull_request(entry)):
             self.assertIn("Going back to the previous integration keeps the pairing.", text)
@@ -813,7 +792,7 @@ class LaterReleaseTest(FlowCase):
             self.assertNotIn("Going back", text)
         self.source = self.commit({STORAGE: "_VERSION = 2\n"})
         self.api.green(self.source)
-        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        entry, _, _ = self.prepare("2026.12.24.1")
         for text in (records.release_notes(entry), records.pull_request(entry)):
             self.assertIn("After this update, the previous integration no longer loads. Update again, or restore a backup "
                           "from before the update.", text)
@@ -823,10 +802,10 @@ class LaterReleaseTest(FlowCase):
         self.api.releases[500] = row
         self.api.tags[row["tag_name"]] = ("commit", self.old)
         with self.assertRaisesRegex(Invalid, "no matching record on main"):
-            self.prepare("2026.12.24.1", cross=self.cross())
+            self.prepare("2026.12.24.1")
         row["tag_name"] = "v1"
         with self.assertRaisesRegex(Invalid, "unknown kind of version"):
-            self.prepare("2026.12.24.1", cross=self.cross())
+            self.prepare("2026.12.24.1")
 
 
 class ApprovedOnlyTest(FlowCase):

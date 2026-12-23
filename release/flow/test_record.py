@@ -28,7 +28,7 @@ def example(files=None):
     return {
         "schema": 1, "version": VERSION, "channel": "preview", "commit": COMMIT, "previous": None,
         "targets": sorted(gate.ALWAYS), "not_included": sorted(gate.REQUIRED.keys() - gate.ALWAYS),
-        "player_protocol": PROTOCOL, "pairing_format": 1, "cross_version": None,
+        "player_protocol": PROTOCOL, "pairing_format": 1,
         "hosted_tests": {job: {"commit": COMMIT, "runs": {
             suffix: {**row, "tests_run": 12, "tests_skipped": 0} for suffix, row in runs.items()}}
                          for job, runs in EXPECTED.items()}, "main_ahead": {"commit": "b" * 64, "commits": 3}, "run": 77,
@@ -53,7 +53,7 @@ class RecordTest(unittest.TestCase):
                 records.parse(records.encode({name: value for name, value in example().items() if name != key}))
         cases = {
             "schema": 2, "version": "v1", "channel": "stable", "commit": "a" * 12, "targets": ["release-assets"],
-            "not_included": ["release-assets"], "player_protocol": {"subprotocol": "x"}, "cross_version": {}, "hosted_tests": {},
+            "not_included": ["release-assets"], "player_protocol": {"subprotocol": "x"}, "hosted_tests": {},
             "main_ahead": {"commit": "b" * 64, "commits": -1}, "run": True, "checks": [], "notes": {}, "files": {},
             "extra": 1}
         for key, value in cases.items():
@@ -277,8 +277,9 @@ class TextTest(unittest.TestCase):
         stable["files"] = {name.replace("-preview.1", ""): row for name, row in stable["files"].items()}
         self.assertIn(words, records.release_notes(example()))
         self.assertNotIn(words, records.release_notes(stable))
-        self.assertIn("Install the same version of both.", records.release_notes(stable))
-        self.assertIn("not tested yet, because there is no earlier release", records.release_notes(stable))
+        self.assertTrue(records.release_notes(stable).startswith(
+            "**Install the player on the music computer first, then the integration in Home Assistant. "
+            "Use the same version of both.** Other combinations are not tested.\n\nThis is version"))
 
     def test_rehearsal_claims_no_checks(self):
         text = records.pull_request(example(), rehearsal=True)
@@ -362,7 +363,7 @@ class WorkflowTest(unittest.TestCase):
     def test_files_are_collected_by_exact_name(self):
         head, jobs = self.jobs(records.PREPARE)
         self.assertIn("pattern: '{cassist-engine-${{ inputs.version }}-linux-{amd64,arm64}.tar,"
-                      "cassist-home-assistant.zip,cross-version.json}'\n", jobs["record"])
+                      "cassist-home-assistant.zip}'\n", jobs["record"])
         self.assertIn("      rehearsal:\n        description: Only try it. Signs nothing and creates no draft.\n"
                       "        type: boolean\n        default: true\n", head)
 

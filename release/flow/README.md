@@ -142,11 +142,9 @@ up. The record and the owner's text state the numbers of each run.
 
 ## Later releases
 
-The record names the protocol between player and integration, read from the source of
-both. If it is unchanged since the previous release, preparation needs a build artifact
-`cross-version.json`: the new integration with the previous player and the reverse, both
-passed, with the checksums of the files that were tried. Nothing makes that file yet, so
-**a second release with the same protocol is refused** until the check exists.
+Install the same version of both. Other combinations are not tested. The record names the
+protocol between player and integration, read from the source of both, and the public notes
+say whether it changed since the previous release.
 
 ## Check a download
 
