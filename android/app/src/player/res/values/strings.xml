@@ -134,4 +134,14 @@
     <string name="remove_failed_title">Not removed completely</string>
     <string name="searching_title">Looking for your home network…</string>
     <string name="searching_text">If Wi-Fi is off, turn it on.</string>
+    <string name="simulation_label">Simulated player. No sound.</string>
+    <string name="simulation_open">Try it without a player</string>
+    <string name="simulation_title">Try a simulated player</string>
+    <string name="simulation_text">See how Cassist works, with made-up music. No sound is played.\n\nIt needs no player, network or account. It changes nothing outside this simulation.</string>
+    <string name="simulation_start">Start simulation</string>
+    <string name="simulation_options">Simulation options</string>
+    <string name="simulation_options_text">This player exists only in this app. If you leave the simulation, its state is gone.</string>
+    <string name="simulation_reset">Start from the beginning</string>
+    <string name="simulation_exit">Leave the simulation</string>
+    <string name="back">Back</string>
 </resources>

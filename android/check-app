@@ -25,8 +25,9 @@ if [[ $permissions != "$expected" ]]; then
 fi
 manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
 components=$(grep -cE '^ *E: (activity|activity-alias|service|receiver|provider) ' <<< "$manifest" || true)
-if [[ $components != 1 ]]; then
-    echo "Expected one component in the app, found $components" >&2
+exported=$(grep -c 'exported.*=true' <<< "$manifest" || true)
+if [[ $components != 2 || $exported != 1 ]]; then
+    echo "Expected two components in the app, one of them for others, found $components and $exported" >&2
     exit 1
 fi
 # A run without any test must not look like a good one.
