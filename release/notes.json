@@ -7,7 +7,7 @@
     "The player: folders and files in FLAC, MP3, M4A, AAC and WAV, with pause, seek, next and previous.",
     "Home Assistant: title, position, buttons and Browse media. You pair it with a code, for viewing only or for control.",
     "The installer: it is in the Linux archive, needs no administrator rights, and can go back to the previous version.",
-    "New and experimental: fetch and play books and podcasts from an Audiobookshelf server with HTTPS.",
+    "New and experimental: fetch and play books and podcasts from an Audiobookshelf server. Without encryption only in your own network, and only if you allow it: then anyone in that network can read the key and what you play.",
     "New and experimental: play on several speakers together. This was never tried with real speakers in real rooms."
   ],
   "audience": [
