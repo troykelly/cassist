@@ -46,6 +46,14 @@ jobs:
       # this folder, so an empty one is enough. No sound is played.
       - name: Stand in for a sound card
         run: sudo mkdir -p /dev/snd
+      # A small file system of its own. A folder would not do: the installer treats drives differently.
+      - name: Stand in for a stick with music
+        run: |
+          truncate -s 16M "$RUNNER_TEMP/drive"
+          mkfs.ext4 -q "$RUNNER_TEMP/drive"
+          sudo mkdir -p /run/media/cassist-test
+          sudo mount -o loop "$RUNNER_TEMP/drive" /run/media/cassist-test
+          sudo chown "$(id -u)" /run/media/cassist-test
       # Ubuntu 24.04 and later do not let a user service have PrivateUsers=yes. This shows it, and
       # that the installer refuses with the reason, before the next step changes the machine.
       - name: Show what the installer says on the stock system
