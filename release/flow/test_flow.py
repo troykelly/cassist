@@ -1225,6 +1225,7 @@ class CommandTest(FlowCase):
                                                        RECORD_SHA256="0" * 64))
         self.assertEqual(self.api.writes, [])
         self.call("draft", self.source, "--files", self.output)
+        self.assertIn(run.BY_WORKFLOW, (self.root.parent / "summary.md").read_text())
         entry = records.parse((self.output / run.RECORD).read_bytes())
         merge = self.approve(entry)
         self.assertEqual(self.api.pulls[7]["body"].replace("\r\n", "\n"), (self.output / run.TEXT).read_text())

@@ -395,17 +395,21 @@ def _kind(record):
     return "preview" if record["channel"] == "preview" else "stable release"
 
 
-def _protocol_text(record):
+def _together(record):
     now, previous = record["player_protocol"], record["previous"]
-    text = f"`{now['subprotocol']}` with `Cassist-Local-Player: {now['local_player']}`"
     if previous is None:
-        return (f"{text}. This is the first release. Different versions are meant to work together while the protocol "
+        return ("This is the first release. Different versions are meant to work together while the protocol "
                 "is the same. That is not tested yet, because there is no earlier release.")
     if previous["player_protocol"] == now:
-        return (f"{text}. Unchanged since {previous['version']}. The new integration was tried with the previous "
+        return (f"Unchanged since {previous['version']}. The new integration was tried with the previous "
                 "player, and the previous integration with the new player. Both worked.")
-    return (f"{text}. **Changed since {previous['version']}.** Update the player and the integration together: "
+    return (f"**Changed since {previous['version']}.** Update the player and the integration together: "
             "a new one does not work with an old one.")
+
+
+def _protocol_text(record):
+    now = record["player_protocol"]
+    return f"`{now['subprotocol']}` with `Cassist-Local-Player: {now['local_player']}`. {_together(record)}"
 
 
 def _going_back(record):
@@ -508,7 +512,7 @@ def _checked(record, repository):
 - The build succeeded: [see its log](https://github.com/{repository}/actions/runs/{record['run']}). The three files that it made have not changed since.
 - Both player files carry this version and this commit, offer network control and contain the installer.
 - The integration carries this version. `{SUMS}` has the checksums of the other three files.
-- Player and integration use the same protocol to talk to each other: {_protocol_text(record)}"""
+- Player and integration use the same protocol. {_together(record)}"""
 
 
 def pull_request(record, repository=REPOSITORY, *, rehearsal=False):

@@ -266,7 +266,8 @@ class TextTest(unittest.TestCase):
         self.assertEqual(records.CHECKS.keys(), {name for name, _ in github.CHECKS})
         for words in ("player on a Mac", "screens of the Cast receiver", "The integration carries this version. `SHA256SUMS` has"):
             self.assertIn(words, text)
-        for words in ("check, macos, receiver", "Each file has the version", "Installed player"):
+        self.assertIn("- Player and integration use the same protocol. This is the first release.", text)
+        for words in ("cassist.app.v1", "check, macos, receiver", "Each file has the version", "Installed player"):
             self.assertNotIn(words, text)
         self.assertLess(len(text), 20_000)
 

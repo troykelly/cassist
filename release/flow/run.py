@@ -17,6 +17,7 @@ from release.versions import Version
 
 ROOT = Path(__file__).resolve().parents[2]
 RECORD, TEXT, CROSS_FILE = "release-record.json", "pull-request.md", "cross-version.json"
+BY_WORKFLOW = "Do not publish this draft by hand. The workflow publishes it after the owner's approval."
 NOT_IMMUTABLE = """THE RELEASE IS PUBLIC, BUT GITHUB HAS NOT LOCKED IT. Its files could still be changed.
 Do this now:
 1. Tell the owner. Do not edit or delete the release.
@@ -386,6 +387,7 @@ def main(argv=None):
             git.fetch_main()
             check_workflows(git, commit)
             make_draft(api, entry, files)
+            summary(f"**{BY_WORKFLOW}**\n")
         elif args.step == "approved":
             path, entry = github.merged_record(git, commit)
             authority.verify_approval(github.POLICY, github.evidence(api, git, commit))

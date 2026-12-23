@@ -17,7 +17,8 @@ and the repository settings are missing.
 3. **Prepare.** Start it again with `rehearsal` off. It waits for the commit's checks on
    `main`, builds, and stops at the first problem. It signs only the record. The artifact
    `prepared-release` then has the files, `release-record.json` and `pull-request.md`. The
-   files are in a draft too.
+   files are in a draft too. **Do not publish this draft by hand. The workflow publishes it
+   after the owner's approval.**
 4. **Release PR.** An agent opens a pull request of a branch in this repository. It only
    adds the record as `release/releases/<version>.json`, unchanged. Its title is
    `Publish Cassist <version>` and its text exactly `pull-request.md`. Publication
@@ -56,13 +57,13 @@ approves every change to them, and `.github/CODEOWNERS` must name exactly the sa
 - To add a file, change the list, `CODEOWNERS`, and the folder's list in `start.py` together.
 
 **Limits.** These checks are part of the code that they guard. Only the ruleset, which demands
-the owner's approval, protects them. **Do not release until a real pull request has shown that
-GitHub blocks an unapproved change to a listed file.**
+the owner's approval, protects them. Before the owner approves the
+release pull request, GitHub must show it as `REVIEW_REQUIRED` and `BLOCKED`.
 
-**Still open: the build does not use this loader.** It starts its programs from the checkout with
+**The build does not use this loader.** It starts its programs from the checkout with
 ordinary Python, which looks in the top folder first. A file there with the name of a standard
 module could change what is built, and so what the owner is asked to approve. It cannot publish or
-sign, because the build can only read. This must be closed before the first release.
+sign, because the build can only read.
 
 The build also runs the whole engine source of the approved commit, which is not on this list.
 

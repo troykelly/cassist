@@ -34,11 +34,11 @@ changes. [`release/flow/start.py`](../release/flow/start.py) has the one list of
 file is missing, if other release code would be loaded, or if a listed file changed between
 the source commit and the record's merge. These checks are part of that code. Someone who
 could change it without the owner could remove them. Only the ruleset for `main` prevents
-that. **Do not release until GitHub has been seen to block an unapproved change to a listed file.**
+that. So GitHub must show the release pull request as blocked before he approves it.
 
 **What GitHub cannot prevent:** GitHub locks only the files and the tag of a public release.
-Its title, notes and mark as a preview stay editable. And an account with write access can publish a release by
-hand, without this approval. No tag rule stops it reliably, because such an account can
+Its title, notes and mark as a preview stay editable. And an account with write access can
+publish a release by hand, without this approval. No tag rule stops it reliably, because such an account can
 also change what the workflows do. Such a release has no attestation from the publishing
 workflow on `main`, so [the check for users](../release/flow/README.md#check-a-download)
 refuses it, and the next release stops until someone has looked at it.
