@@ -7,7 +7,7 @@ use super::{
 use crate::{
     rtp::{Packet, Packetizer, RtpStart},
     shared_time::{Answered, Responder, Timeline},
-    speaker_stream::{format, LEAD_NS, PACKET_FRAMES},
+    speaker_stream::{format, LEAD_NS},
 };
 use std::{net::Ipv4Addr, thread, time::Duration};
 
@@ -306,6 +306,13 @@ fn silence_while_anything_is_unknown() {
     // The position of the card is unknown.
     speaker.stream.fill(None, 500 * MS, &mut block);
     assert_eq!(block, [0; BLOCK_BYTES]);
+    // The player has stopped sending. That is not playing either.
+    let after = 1_100 * MS;
+    speaker
+        .stream
+        .fill(Some(after as i64), 500 * MS, &mut block);
+    assert_eq!(block, [0; BLOCK_BYTES]);
+    assert_eq!(speaker.stream.cursor, None);
     // The latest answer is too old to be right about.
     let later = 40_000 * MS;
     speaker.stream.fill(Some(later as i64), later, &mut block);

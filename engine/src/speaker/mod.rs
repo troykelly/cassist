@@ -14,7 +14,7 @@ mod speed;
 use crate::{
     rtp::MulticastReceiver,
     shared_time::{Follower, Heard, RawClock, SAMPLE_RATE},
-    speaker_stream::Address,
+    speaker_stream::{Address, PACKET_FRAMES},
 };
 use buffer::Buffer;
 use card::Position;
@@ -152,7 +152,12 @@ impl Stream {
         for (index, frame) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *frame = self.sound(start.plus(index as f64 * step));
         }
-        self.cursor = Some(start.plus(BLOCK_FRAMES as f64 * step));
+        let end = start.plus(BLOCK_FRAMES as f64 * step);
+        // Nothing at all came for this time, so there is nothing to continue.
+        let any = (0..=BLOCK_FRAMES)
+            .step_by(PACKET_FRAMES)
+            .any(|index| self.buffer.frame(start.plus(index as f64).frame).is_some());
+        self.cursor = any.then_some(end);
     }
 
     /// One frame of S16LE stereo. What is missing is silence.
