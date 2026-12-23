@@ -366,7 +366,7 @@ impl Block {
         self.end = 0;
     }
 
-    /// Content rendered before a seek but not yet written becomes silence. It
+    /// Content rendered before another `play` but not yet written becomes silence. It
     /// keeps its length: those programme frames already passed.
     fn silence_pending(&mut self) {
         const OUTPUT_FRAME_BYTES: usize = CHANNELS * size_of::<i16>();
@@ -753,8 +753,13 @@ impl Owner {
             // It may have been heard already, which `reached` still tells.
             queue.go_on();
         }
+        // As in `replace_output`, and the old output is gone before the next one needs
+        // the device. One that was given nothing yet has nothing to discard. It is kept,
+        // so that a burst of seeks does not start one each.
+        let fed = active.fed;
+        let output = Some((active.output, fed)).filter(|_| !fed);
         if let Err(error) = self
-            .begin_output(active.paused, Some((active.output, active.fed)))
+            .begin_output(active.paused, output)
             .and_then(|()| self.begin(track, position_ms))
         {
             self.fail(error);

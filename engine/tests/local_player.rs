@@ -774,7 +774,7 @@ fn plays_pauses_resumes_seeks_and_stops() {
     let decoders = fixture.lines("ffmpeg.log");
     assert_eq!(decoders.len(), 2);
     assert!(decoders[1].contains("-ss 90.000 "));
-    // The next seek silences what the output has not taken yet.
+    // The next seek discards what the output has not played yet.
     fixture.wait("sound after the seek", |fixture| {
         let runs = fixture.runs(0);
         runs.last().is_some_and(|run| run.start == 90_000 * 48)
@@ -901,7 +901,8 @@ fn plays_a_folder_in_natural_order() {
     assert_eq!(runs[0].start, 0);
     let end: u64 = LONG.parse().unwrap();
     assert_eq!(runs[1..], [end - 48_000..end, 0..30_000, 0..24_000]);
-    assert_eq!(fixture.lines("aplay.log").len(), 1);
+    // Only the seek started it again.
+    assert_eq!(fixture.lines("aplay.log").len(), 2);
 
     // Too long to be over before the next command comes.
     fixture.track("album/2.MP3", LONG);

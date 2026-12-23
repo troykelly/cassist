@@ -609,8 +609,9 @@ only when its turn comes or shortly before, so files may change until then.
   always restarts.
 - Both discard audio already queued for the device, by starting the output again.
   Both keep a paused player paused, at the start of the chosen file.
-- `pause`, `resume` and `seek` act on the current file. A seek past its end moves on
-  to the next file. `stop` clears the queue.
+- `pause`, `resume` and `seek` act on the current file. A seek also discards audio already
+  queued for the device. Past the end of the file, it moves on to the next one. `stop` clears
+  the queue.
 - With nothing playing, `next` and `previous` are refused with `not_active`.
 
 A file that cannot be opened or decoded is skipped and noted in `status`. If it fails
@@ -661,8 +662,10 @@ file's extension:
 Any other codec fails with `decoder_failed`, even if the installed `ffmpeg`
 supports it.
 
-Pause sends silence and keeps the device open; stop releases it. Pause and seek
-take effect after audio already queued for the device. Once the last audio of a
+Pause sends silence and keeps the device open; stop releases it. A pause takes effect after
+audio already queued for the device. A seek discards that audio by starting the output again,
+like `next`. So the sound card is closed and opened again; whether a real card clicks then has
+not been tried. Once the last audio of a
 track has been rendered, pause no longer holds it and the track ends.
 
 A seek past the end counts as a normal end of track: the state becomes `stopped`,
