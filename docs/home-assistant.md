@@ -95,7 +95,9 @@ integration cannot prevent this.
 
 Backups of Home Assistant contain the key that controls your player. Keep them private. If you pair again, Home Assistant deletes the old key once the new one has worked for about a minute. If you remove the integration, Home Assistant normally deletes its own copy of the key. Older backups still contain it.
 
-Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant can only clean it up after you have removed all Cassist players. Then it normally deletes the copy soon, but keeps a file from a newer version for at least 30 more days of running. If Home Assistant restarts before that, it goes on when a Cassist player is set up or someone opens the window to add one.
+There is one exception. If Home Assistant found its list of integrations damaged, it keeps a copy in its `.storage` folder. The name begins with `core.config_entries.corrupt`. While that copy is there, Cassist keeps the keys that you replaced by pairing again, so that your players still work if you restore the list. Once the copy is gone, restart Home Assistant: Cassist deletes those keys about a minute after it has connected. Removing a player normally still deletes its keys at once.
+
+Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant can only clean it up after you have removed all Cassist players. Then it normally deletes the copy soon, but keeps a file from a newer version for at least 30 more days of running. That file is deleted only while Cassist stays installed. If Home Assistant restarts before that, it goes on when a Cassist player is set up or someone opens the window to add one.
 
 The sure way to make a key useless is to remove its pairing on the player. The player lists an old pairing until it ends, which can take 30 days. To remove it at once, run this on the music computer, as the user who runs the player:
 
@@ -212,10 +214,10 @@ If you deleted the files first, Home Assistant reports "Integration cassist not 
   the window to add a Cassist player. You can close it without pairing. If no Cassist
   player is listed in Home Assistant, Cassist then normally deletes all its old keys, and a
   repair tells you what to check on the music computer. It keeps a file from a newer
-  version for at least 30 more days of running; the repair then names that file. Do what
-  the repair says and select **Done** first: without Cassist's files, Home Assistant cannot
-  show its text. Then delete the folder `custom_components/cassist` again, and restart Home
-  Assistant.
+  version for at least 30 more days of running, and deletes it only while Cassist stays
+  installed; the repair then names that file. Do what the repair says and select **Done**
+  first: without Cassist's files, Home Assistant cannot show its text. Then delete the
+  folder `custom_components/cassist` again, and restart Home Assistant.
 
   If no repair appears, the key may still be there. That happens, for example, while a
   damaged copy of Home Assistant's list of integrations is in `.storage`. Its name begins
