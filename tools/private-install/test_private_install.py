@@ -392,6 +392,7 @@ class PrivateInstallTest(unittest.TestCase):
         active = self.state / 'active'
         tool.process_start = lambda _pid: active.stat().st_mtime if active.exists() else None
         tool.processes, tool.card_folder = self.state / 'proc', self.state / 'snd'
+        tool.home_folders = (self.home,)
         tool.kernel, tool.cards = self.state / 'kernel', self.state / 'cards'
         tool.hidden_folders = (self.world / 'hidden',)  # The tests themselves live in /tmp.
         tool.meminfo, tool.build_disk = self.state / 'meminfo', 0  # Ignore this machine's own room.
@@ -999,8 +1000,11 @@ class PrivateInstallTest(unittest.TestCase):
             self.root, {**lan, 'address': 'fd12::5'}).splitlines())
         service = self.unit.read_text().splitlines()
         self.assertIn(f'Wants={private_install.SOCKET}', service)
-        self.assertEqual([line for line in service if line.startswith('ReadWritePaths')],
-                         [f'ReadWritePaths={quote(f"-{folder}")}'])
+        self.assertIn(f'BindPaths={quote(f"-{folder}")}', service)
+        for path in (self.root, self.music):
+            self.assertIn(f'BindReadOnlyPaths={quote(f"-{path}")}', service)
+        self.assertIn('ProtectHome=tmpfs', service)
+        self.assertNotIn('ProtectHome=read-only', service)
         words = command_words(self.unit.read_text())
         self.assertEqual(words[-4:], ['--state', str(folder), '--lan-listener', 'systemd'])
         self.healthy_output()
@@ -1585,6 +1589,14 @@ class PrivateInstallTest(unittest.TestCase):
                     self.assertIn(text, tool.port_doubt(lan))
                     self.assertEqual(bool(tool.port_doubt(lan)), users != [])
 
+    def test_lan_off_says_what_it_has_really_seen(self):
+        self.with_lan()
+        with unittest.mock.patch.object(Installer, 'port_state', return_value='no address'), \
+                unittest.mock.patch.object(Installer, 'port_users', return_value=[]):
+            text = self.off_output()
+        self.assertIn('does not have that address now, and nothing waits for connections there', text)
+        self.assertNotIn('refused', text)
+
     def test_no_lan_on_before_the_old_port_is_closed(self):
         self.install()
         self.allow_lan()
@@ -1600,6 +1612,80 @@ class PrivateInstallTest(unittest.TestCase):
         self.turn_on()  # At once.
         self.assertIsNone(self.record()['lan_off'])
         self.healthy_output()
+
+    def test_what_a_hidden_home_folder_does_not_allow(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        self.turn_on()
+        before = self.record()
+        inside = self.home / 'bin/ffmpeg'
+        inside.parent.mkdir()
+        shutil.copy(self.stubs / 'ffmpeg', inside)
+        link = self.world / 'link to ffmpeg'
+        link.symlink_to(inside)
+        quoted = self.world / 'my "music"'
+        quoted.mkdir()
+        (quoted / 'song.flac').touch()
+        for settings, text in (({'ffmpeg': str(inside)},
+                                'ffmpeg at .* is in a home folder, .*--ffmpeg /usr/bin/ffmpeg'),
+                               ({'ffmpeg': str(link)}, 'ffmpeg at .* is in a home folder'),
+                               ({'library': str(quoted)}, 'has a quote or a backslash in its name')):
+            with self.subTest(text):
+                self.refuse(text, lambda: self.install(**settings))
+                self.assertEqual(self.record(), before)
+        tool = self.installer()
+        self.assertIn('contains your whole home folder', tool.home_problems(
+            {**before['active'], 'library': str(self.home)})[0])
+        tool.home_folders = (Path('/home'),)
+        self.assertIn('is not below /home', tool.home_problems(before['active'])[0])
+        self.installer().lan('off')
+        self.install(ffmpeg=str(inside))  # Without network control it works as before.
+
+    def test_the_place_of_the_music_on_its_drive(self):
+        tool = self.installer()
+        music = self.music / 'a b\\c'
+        music.mkdir()
+        def escaped(path):
+            return str(path).replace('\\', '\\134').replace(' ', '\\040')
+        entry = {'library': str(music), 'mount': str(self.music)}
+        for base, place in (('/', '/a\\040b\\134c'), ('/@music', '/@music/a\\040b\\134c')):  # As with btrfs.
+            (self.state / 'mountinfo').write_text(
+                f'1 0 0:1 / / rw - synthetic none rw\n2 1 0:2 {base} {escaped(self.music)} rw - synthetic none rw\n')
+            self.assertEqual(tool.music_place(entry), place)
+        self.assertEqual(tool.music_place({**entry, 'mount': ''}), '')
+
+    def test_other_files_that_show_the_home_folder(self):
+        self.with_lan()
+        for value, line, doubt in (('read-only', 'ProtectHome=read-only', 'removed'),
+                                   ('yes', 'ProtectHome=yes', 'removed'),
+                                   ('tmpfs', f'BindReadOnlyPaths={self.home}/.ssh', 'removed'),
+                                   ('tmpfs', 'BindPaths=/home', 'removed'), ('tmpfs', 'Nice=5', '')):
+            self.in_force(ProtectHome=value)
+            self.drop_in(line)
+            with self.subTest(line), unittest.mock.patch.object(private_install, 'HOMES', (str(self.home), '/home')):
+                self.assertEqual(self.installer().drop_ins()[1], doubt)
+        self.installer().lan('off')
+        self.in_force(ProtectHome='read-only')
+        self.drop_in('ProtectHome=read-only')
+        self.assertEqual(self.installer().drop_ins()[1], '')  # As before, without network control.
+
+    def test_going_back_finds_the_place_on_the_drive(self):
+        """A version from before this was recorded has none, and with network control it would not start."""
+        self.with_lan()
+        self.both_know_lan()
+        with unittest.mock.patch.object(Installer, 'music_place', return_value='/found'):
+            self.installer().rollback()
+        self.assertEqual(self.record()['active']['place'], '/found')
+        self.assertIn('"/found"', self.unit.read_text())
+
+    def test_a_running_player_that_sees_the_home_folder(self):
+        self.with_lan()
+        home = private_install.real(self.home)
+        with unittest.mock.patch.object(Installer, 'sees', lambda _, process, path: path == home):
+            for words, weak in ((('player', '--lan-listener', 'systemd'), ['ProtectHome']), (('player',), [])):
+                self.player_runs(words=words)
+                self.assertEqual(self.installer().running_weakness(), weak)
 
     def commit_all(self):
         self.git('add', '-A', '.')
@@ -2403,7 +2489,7 @@ class PrivateInstallTest(unittest.TestCase):
             script = f'ulimit -c {core}; {private_install.CHECK}'
             for real, stand_in, times in (
                     ('/proc/self/status', status, 2), ('/proc/self/net/unix', sockets, 2),
-                    ('/proc/self/mountinfo', mounts, 1), ('/proc/self/uid_map', users, 1),
+                    ('/proc/self/mountinfo', mounts, 2), ('/proc/self/uid_map', users, 1),
                     ('/tmp /var/tmp /dev/shm', ' '.join(map(str, empty)), 1), ('-w /tmp', f'-w {empty[0]}', 1),
                     ('/run/* /run/.[!.]*', f'{system}/* {system}/.[!.]*', 1), (' /run/user)', f' {system}/user)', 1),
                     ('/dev/*', f'{devices}/*', 1), ('/dev/snd', f'{devices}/snd', 1),
@@ -2528,7 +2614,7 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_every_answer_of_the_probe_counts(self):
         codes = set(re.findall(r'sys\.exit\((\d+)\)', private_install.PROBE))
-        self.assertEqual(codes, {'71', '75', '79', '85', '86', '87', '88'})
+        self.assertEqual(codes, {'71', '75', '79', '85', '86', '87', '88', '93'})
         self.assertLessEqual(set(map(int, codes)), set(private_install.CHECK_FAILURES))
         exits = set(map(int, re.findall(r'exit (\d+)', private_install.CHECK)))
         self.assertEqual(exits | set(map(int, codes)), {code for code in private_install.CHECK_FAILURES if code < 100})
@@ -2788,13 +2874,14 @@ class PrivateInstallTest(unittest.TestCase):
                 self.assertIn('Nothing to do', '\n'.join(self.install(allow_sound_server=True).output))
 
     def player_runs(self, status='NoNewPrivs:\t1\nSeccomp:\t2\n', users='1000 1000 1\n', network='own', root='ro',
-                    bare=(), core='0                    0                    bytes'):
+                    bare=(), words=('player',), core='0                    0                    bytes'):
         """What /proc says of the running stub player."""
         process = self.state / 'proc' / (self.state / 'pid').read_text().strip()
         shutil.rmtree(process, ignore_errors=True)
         (process / 'ns').mkdir(parents=True)
         (process / 'status').write_text(status)
         (process / 'uid_map').write_text(users)
+        (process / 'cmdline').write_text('\0'.join(words) + '\0')
         (process / 'limits').write_text(f'Limit  Soft Limit  Hard Limit  Units\nMax core file size        {core}\n')
         if network == 'own':
             (process / 'ns/net').touch()
@@ -4214,8 +4301,9 @@ START = '''
 import os, socket, subprocess, sys
 here, home, run = sys.argv[1], os.environ["HOME"], os.environ["XDG_RUNTIME_DIR"]
 root = home + "/.local/share/cassist-private-player"
-for path in (root, home + "/Music", home + "/state", run + "/pulse"):
-    os.makedirs(path)
+for path in (root, home + "/Music/sub", home + "/state", home + "/.ssh", home + "/Other", run + "/pulse",
+             "/home/other"):
+    os.makedirs(path, exist_ok=True)
 with open(home + "/shows-open-files", "w") as stream:
     stream.write('#!/bin/sh\\nls -l /proc/self/fd > "$XDG_RUNTIME_DIR/cassist/seen-$1"\\n')
 os.chmod(home + "/shows-open-files", 0o755)
@@ -4420,15 +4508,17 @@ class RealProtectionTest(unittest.TestCase):
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
     def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any', watch='', check=True,
-              lan=False, port=False, name=''):
+              lan=False, port=False, name='', drive='', music='', mount='', place='', home='/home/player',
+              disk=False):
         """Run the unit's own command with other words in place of the player. Returns the last exit code and output.
 
         If systemd's program was not run to its end, that is a failure, never an exit code. It shows no more than
         that: a failure of that program itself, such as 226, looks like one of the service.
         """
-        home, run = '/home/player', f'/run/user/{os.getuid()}'
+        run = f'/run/user/{os.getuid()}'
         root = Path(home, '.local/share/cassist-private-player')
-        entry = {'commit': 'a' * 40, 'library': f'{home}/Music', 'mount': '', 'device': 'default',
+        entry = {'commit': 'a' * 40, 'library': music or f'{home}/Music', 'mount': mount, 'place': place,
+                 'device': 'default',
                  'sound': sound, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
         entry['lan'] = {'address': '192.168.1.20', 'port': 8443, 'state': f'{home}/state'} if lan else None
         if port:
@@ -4448,6 +4538,7 @@ class RealProtectionTest(unittest.TestCase):
             words = [word.replace('cassist-test', name) for word in words]
             output = Path(here, 'output')
             output.touch()
+            Path(here, 'disk').mkdir()
             if lan == 'missing':
                 Path(here, 'no-state').touch()
             if watch:
@@ -4469,8 +4560,11 @@ class RealProtectionTest(unittest.TestCase):
             with open(Path(here, 'said'), 'w+b') as said:
                 try:
                     code = subprocess.run(
-                        ['bwrap', '--ro-bind', '/', '/', '--tmpfs', '/home', '--tmpfs', '/run', '--dir', '/run/systemd',
-                         '--tmpfs', '/tmp', '--tmpfs', '/var/tmp', '--bind', here, here, '--dev', '/dev',
+                        ['bwrap', '--ro-bind', '/', '/',
+                         *(('--bind', f'{here}/disk', '/home') if disk else ('--tmpfs', '/home')),
+                         '--tmpfs', '/run', '--dir', '/run/systemd', '--tmpfs', '/tmp', '--tmpfs', '/var/tmp',
+                         '--bind', here, here, '--dev', '/dev',
+                         *(('--dir', drive, '--tmpfs', drive) if drive else ()),
                          '--dev-bind', '/dev/zero', '/dev/snd/pcmC0D0p', '--bind', '/proc', '/proc',
                          '--unshare-user', '--die-with-parent', '--clearenv',
                          *(word for key, value in env.items() for word in ('--setenv', key, value)),
@@ -4554,10 +4648,54 @@ class RealProtectionTest(unittest.TestCase):
         self.ends(0, *probe, str(os.stat('/proc/self/ns/net').st_ino))
         self.assertNotEqual(int(inside), os.stat('/proc/self/ns/net').st_ino)
 
-    def test_only_the_state_folder_is_writable_with_network_control(self):
-        code, output = self.start('/bin/sh', '-c', 'for f in "$HOME/state" "$HOME" "$HOME/Music" "$HOME/.local/share"; do '
-                                  '[ -w "$f" ] && echo "${f#$HOME}"; done; true', lan=True)
-        self.assertEqual((code, output), (0, '/state\n'))
+    def test_with_network_control_the_home_folder_is_hidden(self):
+        show = ('cd "$HOME"; ls -A . /home | tr "\\n" " "; '
+                'for f in state Music .local/share/cassist-private-player .; do '
+                '[ -r "$f" ] || echo "no $f"; [ -w "$f" ] && echo "writes $f"; done; true')
+        self.assertEqual(self.start('/bin/sh', '-c', show, lan=True),
+                         (0, '.: .local Music state  /home: player writes state\n'))
+        code, output = self.start('/bin/sh', '-c', show)
+        self.assertEqual(code, 0)
+        self.assertIn('.ssh', output)  # Without network control, as before: it can read, but not write.
+        self.assertNotIn('writes', output)
+
+    def test_the_check_notices_a_home_folder_that_is_not_hidden(self):
+        def instead(old, *new):
+            return lambda settings: [item for line in settings for item in (new if line == old else (line,))]
+        hidden = ('ProtectHome', 'tmpfs')
+        self.ends(92, lan=True, change=instead(hidden, ('ProtectHome', 'read-only')))
+        for shown in ('/home/player/.ssh', '/home/other'):
+            self.ends(92, lan=True, change=lambda settings, shown=shown: [*settings, ('BindReadOnlyPaths', shown)])
+        # Also while there is nothing else in it: files that come later would be seen.
+        bare = START.replace('home + "/.ssh", home + "/Other", ', '').replace(
+            '"/home/other"', 'run').replace('home + "/shows-open-files"', 'run + "/pulse/x"')
+        with unittest.mock.patch.object(sys.modules[__name__], 'START', bare):
+            self.ends(0, lan=True, disk=True)
+            self.ends(92, lan=True, disk=True, change=instead(hidden, ('ProtectHome', 'read-only')))
+        self.ends(93, lan=True, change=lambda settings: [*settings, ('SystemCallFilter', '~seccomp')])
+        self.ends(0, change=lambda settings: [*settings, ('SystemCallFilter', '~seccomp')])  # Only needed with it.
+
+    def test_systemd_that_does_not_count_seccomp_to_its_group(self):
+        """As the list of systemd 252 and 255. This shows the effect of the list, not those versions."""
+        older = {name: [call for call in calls if call != 'seccomp'] for name, calls in self.groups.items()}
+        with unittest.mock.patch.object(type(self), 'groups', older):
+            self.ends(0, lan=True)
+            self.ends(93, lan=True, change=lambda settings: [
+                item for item in settings if item != ('SystemCallFilter', 'seccomp')])
+
+    def test_a_missing_drive_is_noticed(self):
+        """Also in a hidden home folder, where the plain folder that is left is a mount of its own."""
+        music = '/home/player/Music'
+        for lan in (False, True):
+            for folder, place in ((music, '/'), (f'{music}/sub', '/sub')):
+                with self.subTest(folder, lan=lan):
+                    self.ends(0, lan=lan, drive=music, music=folder, mount=music, place=place)
+                    self.ends(72, lan=lan, music=folder, mount=music, place=place)
+        self.ends(72, lan=True, drive=music, music=f'{music}/sub', mount=music, place='/')  # Another folder of it.
+        self.ends(72, lan=True, drive=music, mount=music, place='')  # Not known: no answer is no yes.
+        for lan in (False, True):  # Outside the home folders.
+            with self.subTest('/mnt', lan=lan):
+                self.ends(0, lan=lan, drive='/mnt', music='/mnt', mount='/mnt', place='/')
 
     def test_only_the_player_gets_the_open_port(self):
         """What ffmpeg or aplay leaves behind during the check must not be able to answer there."""

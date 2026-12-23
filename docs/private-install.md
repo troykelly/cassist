@@ -142,6 +142,16 @@ this machine. It needs all of these, or it refuses:
   (169.254.x.x, fe80::). Keep the address the same, for example with a reservation in
   your router.
 
+Your home folder is then hidden from the player, except for its own folders and the
+music. For that,
+
+- the home folder must be below `/home`;
+- the music folder must not be your whole home folder, and must not have a quote or a
+  backslash in its name;
+- `ffmpeg` and `aplay` must be outside the home folders, as those of the system are;
+- a sound device that only your `~/.asoundrc` defines does not work. Use a `plughw:`
+  device.
+
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the
 port, then starts it again without it, so the music stops. It then really tries to
@@ -309,8 +319,10 @@ the player. Such a program can
 It does **not** protect against
 
 - reading: it can read what you can read. Without network control it has no network
-  to send it. **With network control on, that is weaker:** whoever takes over the
-  player itself can send what it reads to a connected device;
+  to send it. With network control on, whoever takes over the player itself could send
+  it to a connected device. So the home folders are hidden then, except for the
+  player's own folders and the music. Everything outside them stays readable, such as
+  `/etc` and other drives in `/mnt` or `/media`;
 - sockets that a program keeps in your home folder. If such a program starts
   others on request, that is a way out;
 - a sound server, if you allow one: see [Sound](#sound);
