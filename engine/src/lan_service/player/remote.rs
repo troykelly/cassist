@@ -93,6 +93,12 @@ impl Player for Connected {
             Control::Previous => remote::RemoteCommand::Previous,
             Control::Stop => remote::RemoteCommand::Stop,
             Control::Volume(percent) => remote::RemoteCommand::Volume(percent),
+            Control::Repeat(repeat) => remote::RemoteCommand::Repeat(match repeat {
+                flight::Repeat::Off => remote::Repeat::Off,
+                flight::Repeat::All => remote::Repeat::All,
+                flight::Repeat::One => remote::Repeat::One,
+            }),
+            Control::Shuffle(on) => remote::RemoteCommand::Shuffle(on),
             Control::CancelPreparing => {
                 return given(&self.runtime, Ok(self.player.stop_waiting()), call);
             }
@@ -133,6 +139,7 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
         skipped,
         error,
         volume,
+        modes,
         tags,
         jumps,
         preparing,
@@ -164,6 +171,11 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
             }),
             error: error.map(playback_error),
             volume: Some(volume),
+            modes: Some(watch::Modes {
+                repeat: modes.repeat,
+                shuffle: modes.shuffle,
+                applies: modes.applies,
+            }),
             tags: tags.map(|tags| watch::Tags {
                 title: tags.title,
                 artist: tags.artist,

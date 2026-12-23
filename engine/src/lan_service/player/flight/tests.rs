@@ -150,6 +150,16 @@ fn bodies_are_closed() {
             r#"{"kind":"volume","percent":100}"#,
             Operation::Control(Control::Volume(100)),
         ),
+        (
+            "command",
+            r#"{"kind":"repeat","mode":"one"}"#,
+            Operation::Control(Control::Repeat(Repeat::One)),
+        ),
+        (
+            "command",
+            r#"{"kind":"shuffle","on":false}"#,
+            Operation::Control(Control::Shuffle(false)),
+        ),
     ] {
         assert_eq!(parse(op, body), Some(expected), "{body}");
     }
@@ -181,6 +191,11 @@ fn bodies_are_closed() {
             "command",
             r#"{"kind":"seek","positionMs":1,"trackInstance":9007199254740992}"#,
         ),
+        ("command", r#"{"kind":"repeat"}"#),
+        ("command", r#"{"kind":"repeat","mode":"on"}"#),
+        ("command", r#"{"kind":"repeat","mode":"One"}"#),
+        ("command", r#"{"kind":"shuffle","on":1}"#),
+        ("command", r#"{"kind":"shuffle","on":true,"mode":"all"}"#),
         ("command", r#"{"kind":"volume"}"#),
         ("command", r#"{"kind":"volume","percent":101}"#),
         ("command", r#"{"kind":"volume","percent":-1}"#),

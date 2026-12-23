@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, Weak,
     },
 };
 
@@ -25,7 +25,8 @@ const MAX_FILE: u64 = 16;
 
 pub(super) struct Memory {
     runtime: PathBuf,
-    state: Option<Arc<Folder>>,
+    /// Network control has it, and can give it up.
+    state: Option<Weak<Folder>>,
     /// The value that was found or chosen last, or `NONE`. Whoever writes takes this one, so
     /// that a late write brings nothing old back.
     latest: AtomicU8,
@@ -35,14 +36,18 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    pub(super) fn new(runtime: PathBuf, state: Option<Arc<Folder>>) -> Self {
+    pub(super) fn new(runtime: PathBuf, state: Option<&Arc<Folder>>) -> Self {
         Self {
             runtime,
-            state,
+            state: state.map(Arc::downgrade),
             latest: AtomicU8::new(NONE),
             noting: Mutex::new(()),
             keeping: Mutex::new(()),
         }
+    }
+
+    fn state(&self) -> Option<Arc<Folder>> {
+        self.state.as_ref()?.upgrade()
     }
 
     /// `None` if nothing usable is there. What is in the runtime directory is never older.
@@ -56,7 +61,7 @@ impl Memory {
         };
         runtime()
             .and_then(usable)
-            .or_else(|| self.state.as_ref()?.volume().and_then(usable))
+            .or_else(|| self.state()?.volume().and_then(usable))
     }
 
     /// What `load` found is really used. If it answered too late, it is not.
@@ -93,7 +98,7 @@ impl Memory {
     /// Puts what was noted last on the disk, and waits for it. Writes nothing if it is there
     /// already.
     pub(super) fn keep(&self) {
-        let Some(state) = &self.state else {
+        let Some(state) = self.state() else {
             return;
         };
         let _keeping = self.keeping.lock().unwrap_or_else(PoisonError::into_inner);
@@ -137,7 +142,7 @@ mod tests {
         let owner = current_user().unwrap();
         let folder = Folder::open(&state.0, owner, Access::Open, || true);
         let folder = Arc::new(folder.unwrap().settle().unwrap());
-        let memory = Memory::new(runtime.0.clone(), Some(folder));
+        let memory = Memory::new(runtime.0.clone(), Some(&folder));
         assert_eq!(memory.load(), None);
         memory.note(percent(20));
         memory.keep();
@@ -179,10 +184,10 @@ mod tests {
         without.end(Percent::FULL);
         assert!(!runtime.0.join(NAME).exists());
         // Its disk answered too late, so this start played at 100 too.
-        let late = Memory::new(runtime.0.clone(), Some(Arc::clone(&folder)));
+        let late = Memory::new(runtime.0.clone(), Some(&folder));
         assert_eq!(late.load(), Some(percent(30)));
         late.end(Percent::FULL);
-        let memory = Memory::new(runtime.0.clone(), Some(folder));
+        let memory = Memory::new(runtime.0.clone(), Some(&folder));
         assert_eq!(memory.load(), Some(percent(30)));
         // But what somebody chose counts, 100 as well.
         memory.found(percent(30));

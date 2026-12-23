@@ -194,17 +194,31 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         copying = {"id": FOLDER, "title": "Synthetic book", "state": "copying", "percent": 1, "error": None}
         self.engine.tags, self.engine.preparing = {"title": None, "artist": None, "album": "Synthetic album"}, copying
         self.engine.snapshot = self.snapshot()
-        for number in range(8):
-            wanted = {name for bit, name in enumerate(("volume", "tags", "preparing")) if number >> bit & 1}
+        for number in range(16):
+            wanted = {name for bit, name in enumerate(("volume", "tags", "preparing", "modes")) if number >> bit & 1}
             with self.subTest(wanted=wanted):
                 self.engine.volume = 40 if "volume" in wanted else None
                 self.engine.tags_known, self.engine.preparing_known = "tags" in wanted, "preparing" in wanted
+                self.engine.modes = {"repeat": "all", "shuffle": False, "applies": True} if "modes" in wanted else None
                 link = await self.link()
                 self.assertEqual(link.extras, wanted)
                 shown = await link.watch()
                 self.assertEqual(
-                    {name for name in ("volume", "tags", "preparing") if getattr(shown, name) is not None}, wanted)
+                    {name for name in ("volume", "tags", "preparing", "modes") if getattr(shown, name) is not None}, wanted)
                 await link.close()
+
+    async def test_repeat_and_shuffle_need_a_player_that_knows_them(self):
+        commands = [Command("repeat", mode="one"), Command("shuffle", on=True), Command("shuffle", on=False)]
+        link = await self.link()
+        for command in commands:
+            self.assertEqual(await link.command(command), Reply("not_sent"))
+        await link.close()
+        self.engine.modes = {"repeat": "off", "shuffle": False, "applies": True}
+        link = await self.link()
+        for command in commands:
+            self.assertEqual(await link.command(command), ACCEPTED)
+        self.assertEqual(self.engine.commands, [
+            {"kind": "repeat", "mode": "one"}, {"kind": "shuffle", "on": True}, {"kind": "shuffle", "on": False}])
 
     async def test_cancel_needs_a_player_that_copies_first(self):
         link = await self.link()

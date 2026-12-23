@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.cassist.invalid/api/app-wire/player-modes.schema.json",
+  "title": "Cassist optional repeat and shuffle of the local player",
+  "$defs": {
+    "repeat": {
+      "enum": [
+        "off",
+        "all",
+        "one"
+      ]
+    },
+    "modes": {
+      "type": "object",
+      "properties": {
+        "repeat": {
+          "$ref": "#/$defs/repeat"
+        },
+        "shuffle": {
+          "type": "boolean"
+        },
+        "applies": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repeat",
+        "shuffle",
+        "applies"
+      ],
+      "additionalProperties": false
+    },
+    "commandRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "repeat"
+            },
+            "mode": {
+              "$ref": "#/$defs/repeat"
+            }
+          },
+          "required": [
+            "kind",
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "shuffle"
+            },
+            "on": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "on"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

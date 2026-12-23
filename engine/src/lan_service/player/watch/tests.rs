@@ -29,6 +29,11 @@ fn event() -> Event {
         }),
         error: None,
         volume: Some(40),
+        modes: Some(Modes {
+            repeat: "all",
+            shuffle: true,
+            applies: true,
+        }),
         tags: None,
         jumps: 3,
         preparing: None,
@@ -55,6 +60,7 @@ fn a_snapshot_has_all_fields_of_the_contract_and_an_honest_age() {
             "skipped": {"count": 1, "lastTitle": "damaged", "lastError": "decoder_failed"},
             "error": null,
             "volume": 40,
+            "modes": {"repeat": "all", "shuffle": true, "applies": true},
         }))
     );
     let age = |nanos| Some(snapshot.json(true, after(nanos))?["track"]["sampleAgeMs"].clone());
@@ -91,7 +97,7 @@ fn the_largest_event_stays_below_4_kib() {
 
 #[test]
 fn a_change_of_any_field_is_an_event() {
-    let changes: [fn(&mut Event); 11] = [
+    let changes: [fn(&mut Event); 12] = [
         |event| event.state = "paused",
         |event| event.track = None,
         |event| event.track.as_mut().unwrap().instance += 1,
@@ -101,6 +107,7 @@ fn a_change_of_any_field_is_an_event() {
         |event| event.skipped.as_mut().unwrap().count += 1,
         |event| event.error = Some("internal"),
         |event| event.volume = Some(41),
+        |event| event.modes.as_mut().unwrap().applies = false,
         |event| {
             event.tags = Some(Tags {
                 title: None,

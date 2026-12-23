@@ -152,6 +152,16 @@ impl From<Held> for Call {
     }
 }
 
+/// How a folder repeats.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+#[serde(rename_all = "lowercase")]
+pub(in crate::lan_service) enum Repeat {
+    Off,
+    All,
+    One,
+}
+
 /// Every command but `play`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -169,6 +179,8 @@ pub(in crate::lan_service) enum Control {
     },
     /// From 0 to 100.
     Volume(u8),
+    Repeat(Repeat),
+    Shuffle(bool),
 }
 
 /// A negotiated `localplayer` request with a valid body.
@@ -225,6 +237,12 @@ enum CommandBody {
     Volume {
         percent: u8,
     },
+    Repeat {
+        mode: Repeat,
+    },
+    Shuffle {
+        on: bool,
+    },
 }
 
 impl Operation {
@@ -267,6 +285,8 @@ impl Operation {
                     }
                     CommandBody::Volume { percent } if percent <= 100 => Control::Volume(percent),
                     CommandBody::Volume { .. } => return None,
+                    CommandBody::Repeat { mode } => Control::Repeat(mode),
+                    CommandBody::Shuffle { on } => Control::Shuffle(on),
                 };
                 Some(Self::Control(control))
             }

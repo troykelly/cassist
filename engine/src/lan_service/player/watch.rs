@@ -47,6 +47,8 @@ pub(in crate::lan_service) struct Event {
     pub(in crate::lan_service) error: Option<&'static str>,
     /// From 0 to 100. `None` for a client that did not negotiate it.
     pub(in crate::lan_service) volume: Option<u8>,
+    /// `None` for a client that did not negotiate it.
+    pub(in crate::lan_service) modes: Option<Modes>,
     /// `None` if the file says nothing, and for a client that did not negotiate it.
     pub(in crate::lan_service) tags: Option<Tags>,
     /// Rises when the position differs from what a client would estimate. A
@@ -72,6 +74,13 @@ pub(in crate::lan_service) struct Track {
     pub(in crate::lan_service) instance: u64,
     pub(in crate::lan_service) title: String,
     pub(in crate::lan_service) duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::lan_service) struct Modes {
+    pub(in crate::lan_service) repeat: &'static str,
+    pub(in crate::lan_service) shuffle: bool,
+    pub(in crate::lan_service) applies: bool,
 }
 
 /// What the file says about itself. At least one of them is there.
@@ -125,6 +134,7 @@ impl Snapshot {
             skipped,
             error,
             volume,
+            modes,
             tags: _,
             jumps: _,
             preparing: _,
@@ -153,6 +163,13 @@ impl Snapshot {
         });
         if let Some(volume) = volume {
             json["volume"] = (*volume).into();
+        }
+        if let Some(modes) = modes {
+            json["modes"] = json!({
+                "repeat": modes.repeat,
+                "shuffle": modes.shuffle,
+                "applies": modes.applies,
+            });
         }
         Some(json)
     }

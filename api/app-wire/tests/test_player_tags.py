@@ -40,6 +40,7 @@ class PlayerTags(unittest.TestCase):
         event['snapshot']['skipped']['lastTitle'] = longest
         event['snapshot'] |= {
             'tags': dict.fromkeys(TAGS, longest), 'volume': 100,
+            'modes': {'repeat': 'off', 'shuffle': False, 'applies': False},
             'preparing': {'id': 'R' * 21 + 'A', 'title': longest, 'state': 'failed', 'percent': None,
                           'error': 'source_unavailable'}}
         validate(event['snapshot']['tags'])

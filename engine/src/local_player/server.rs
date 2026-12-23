@@ -382,7 +382,7 @@ async fn serve(
     // Before anything can be played.
     let memory = Arc::new(Memory::new(
         runtime.clone(),
-        lan.as_ref().and_then(|lan| lan.folder()),
+        lan.as_ref().and_then(|lan| lan.folder()).as_ref(),
     ));
     let remembered = {
         let memory = Arc::clone(&memory);

@@ -569,7 +569,7 @@ client, the private socket or startup, and must not reach the wire.
 | `storage_slow`, `unsaved_removal`, `owner_not_confirmed`, `state_directory_not_closed`, `lan_helpers_not_protected` | never | never | never |
 | `state_directory_entered`, `state_directory_not_ready`, `state_directory_opened`, `lan_sound_not_direct` | never | never | never |
 | `confirmation_unavailable`, `lan_lock_unavailable` | never | never | never |
-| `decoder_limits`, `lan_helpers_unclear`, `lan_key_unprotected` | never | never | never |
+| `decoder_limits`, `lan_helpers_slow`, `lan_helpers_unclear`, `lan_key_unprotected` | never | never | never |
 | `backup_file_damaged`, `backup_file_newer`, `backup_file_unknown`, `restore_key_exists`, `restore_other_begun`, `restore_pairings_present`, `restore_unfinished` | never | never | never |
 | `backup_disk_failed`, `backup_disk_full`, `backup_disk_without_modes`, `backup_file_exists`, `backup_folder_missing` | never | never | never |
 | `backup_folder_refused`, `backup_not_made`, `backup_pairings_not_saved`, `backup_spool_failed`, `backup_spool_not_in_memory` | never | never | never |
@@ -827,7 +827,8 @@ These do not block the contract, but clients should know them:
 - **An automation cannot start a chosen folder yet.** Identifiers cannot be stored, and
   version 1 has no lasting reference to a folder or favourite. A user has to browse.
 - There is no artwork, and lists have only the names of files. The [volume](player-volume.md), and the
-  [title, artist and album](player-tags.md) of what plays, are additions that a client negotiates.
+  [title, artist and album](player-tags.md) of what plays, are additions that a client negotiates, and so are
+  [repeat and shuffle](player-modes.md).
 - `durationMs` stays null for files that state no length, such as raw AAC.
 - A wait for storage or decoding is not shown while it lasts, and neither are names left
   out of a listing.

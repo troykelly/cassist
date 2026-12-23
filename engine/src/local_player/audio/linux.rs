@@ -595,7 +595,24 @@ impl Owner {
                     self.active.is_some().then_some(Duration::ZERO)
                 }
             };
+            let limits = &self.config.helpers.limits;
+            let is_opening = self.is_opening();
+            limits
+                .opening
+                .store(is_opening, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Whether music is wanted, but its decoder has given nothing yet, or the next track of a
+    /// folder is being opened. A pause can last, so then only the opening of a file counts.
+    fn is_opening(&self) -> bool {
+        let is_waiting = |source: &Source| source.decoder_ended.is_none();
+        let waits = self.active.as_ref().is_some_and(|active| {
+            let is_empty = self.decoded.frames() == 0;
+            let waits = is_empty && active.source.as_ref().is_none_or(is_waiting);
+            !active.paused && (waits || self.prepared.is_some())
+        });
+        waits || self.opening.is_some()
     }
 
     fn handle(&mut self, command: Command) -> Result<(), Error> {

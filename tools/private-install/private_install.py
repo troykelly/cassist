@@ -3817,7 +3817,9 @@ class Installer:
                 return ('' if unshut == [] else 'the key of the running player is not closed to programs in the '
                         f'service ({", ".join(unshut or ["no answer"])})')
             failed = opened.get('ActiveState') == 'failed'
-            if failed or shown_lan.get('state') == 'failed' or self.clock() >= deadline:
+            # On a busy computer, the player tries again by itself.
+            final = shown_lan.get('state') == 'failed' and shown_lan.get('reason') != 'lan_helpers_slow'
+            if failed or final or self.clock() >= deadline:
                 reason = (f'{SOCKET} failed. For details: journalctl --user -u {SOCKET}' if failed else
                           'network control does not run '
                           f'({shown(str(shown_lan.get("reason") or "no answer yet"))})')

@@ -230,6 +230,8 @@ The volume slider sets the volume of the player, not of the sound card. 100% lea
 
 The player keeps its volume over updates and restarts, also of the music computer. **In rare cases it is 100% again, or an older value, and the next music is loud:** after you go back to an older version of the player, after you give it a new key or restore a backup of its key, or when network control was off while the computer restarted. Set the volume before you play music then. The slider alone does not protect your ears or speakers: turn down the amplifier too.
 
+The buttons for **repeat** and **shuffle** are in the player's own window while something plays or is paused. Repeat goes from off to the whole folder, then to one track. Shuffle plays each file of the folder once, in any order. Shuffle and Repeat do nothing to a whole book or episode from a music server: it plays once, in order. The player keeps what you set and uses it for the folders and files you play afterwards, also after Stop, until you turn it off or the player restarts. Automations can set both. An older player does not have these buttons.
+
 With a view-only pairing there are no buttons and no slider. The position bar is still shown, but you cannot move it.
 
 | Entity | Shows |

@@ -4,8 +4,8 @@
 closed. Anything that breaks the contract raises ``ProtocolFailure``, which
 never holds a part of the message.
 
-``extras`` names what the connection negotiated beyond that: ``volume``, ``tags`` and
-``preparing``, each with a file of its own in ``api/app-wire``. A snapshot then has
+``extras`` names what the connection negotiated beyond that: ``volume``, ``tags``,
+``preparing`` and ``modes``, each with a file of its own in ``api/app-wire``. A snapshot then has
 exactly these fields more. Any other field breaks the contract, as before.
 """
 
@@ -18,6 +18,7 @@ from . import client
 from ._player_types import (
     Command,
     Item,
+    Modes,
     Page,
     PlayerState,
     Preparing,
@@ -52,6 +53,7 @@ _PLAYBACK_ERRORS = frozenset({
 _COPY_ERRORS = frozenset({
     "source_unavailable", "source_no_space", "not_found", "unsupported_type", "nothing_playable", "library_io",
 })
+_REPEAT = frozenset({"off", "all", "one"})
 _REASONS = frozenset({
     "not_active", "stale_track", "invalid_position", "not_found", "permission_denied",
     "not_a_regular_file", "unsupported_type", "nothing_playable", "library_busy",
@@ -129,7 +131,11 @@ def command_body(command: Command) -> dict | Reply:
     given = (identifier is not None, position is not None, instance is not None)
     if kind == "volume" and not any(given) and _is_int(command.percent, 0, 100):
         return {"kind": kind, "percent": command.percent}
-    if command.percent is not None:
+    if kind == "repeat" and not any(given) and _one_of(command.mode, _REPEAT):
+        return {"kind": kind, "mode": command.mode}
+    if kind == "shuffle" and not any(given) and type(command.on) is bool:
+        return {"kind": kind, "on": command.on}
+    if (command.percent, command.mode, command.on) != (None, None, None):
         raise ValueError
     if kind == "play" and given == (True, False, False):
         return {"kind": kind, "id": identifier} if _is_id(identifier) else Reply("rejected", "not_found")
@@ -294,12 +300,17 @@ def _snapshot(value: object, received: float, extras: frozenset[str]) -> Snapsho
             and (_one_of(raw["error"], _COPY_ERRORS) if doing == "failed" else raw["error"] is None)
         )
         preparing = Preparing(raw["id"], raw["title"], doing, raw["percent"], raw["error"])
+    modes = None
+    if "modes" in extras:
+        _closed(raw := value["modes"], {"repeat", "shuffle", "applies"})
+        _need(_one_of(raw["repeat"], _REPEAT) and type(raw["shuffle"]) is bool and type(raw["applies"]) is bool)
+        modes = Modes(raw["repeat"], raw["shuffle"], raw["applies"])
     _need(track is not None or queue is None)
     if state != "failed":
         _need((track is None) == (state == "stopped"))
     return Snapshot(
         PlayerState(state), value["controlAllowed"], track, queue, skipped, error, received, value.get("volume"),
-        names, preparing,
+        names, preparing, modes,
     )
 
 

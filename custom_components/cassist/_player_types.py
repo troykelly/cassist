@@ -49,6 +49,13 @@ class Preparing:
 
 
 @dataclass(frozen=True, slots=True)
+class Modes:
+    repeat: Literal["off", "all", "one"]
+    shuffle: bool
+    applies: bool  # not to a whole book
+
+
+@dataclass(frozen=True, slots=True)
 class Queue:
     position: int
     length: int
@@ -74,6 +81,7 @@ class Snapshot:
     volume: int | None = None  # 0 to 100; None if the player has no volume for us
     tags: Tags | None = None
     preparing: Preparing | None = None
+    modes: Modes | None = None  # None if the player has none for us
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,11 +102,13 @@ class Page:
 
 @dataclass(frozen=True, slots=True)
 class Command:
-    kind: Literal["play", "pause", "resume", "next", "previous", "stop", "seek", "volume", "cancelPreparing"]
+    kind: Literal["play", "pause", "resume", "next", "previous", "stop", "seek", "volume", "cancelPreparing", "repeat", "shuffle"]
     id: str | None = field(default=None, repr=False)  # play
     position_ms: int | None = None  # seek
     track_instance: int | None = None  # seek
     percent: int | None = None  # volume
+    mode: str | None = None  # repeat
+    on: bool | None = None  # shuffle
 
 
 @dataclass(frozen=True, slots=True)

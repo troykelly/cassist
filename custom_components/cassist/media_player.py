@@ -17,6 +17,7 @@ from homeassistant.components.media_player import (
     MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
+    RepeatMode,
 )
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
@@ -90,6 +91,9 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         self._attr_volume_level = (
             snapshot.volume / 100 if snapshot and snapshot.volume is not None else None
         )
+        modes = snapshot.modes if snapshot else None
+        self._attr_repeat = RepeatMode(modes.repeat) if modes else None
+        self._attr_shuffle = modes.shuffle if modes else None
         track = snapshot.track if snapshot else None
         tags = snapshot.tags if snapshot else None
         self._attr_media_title = (tags and tags.title) or (track.title if track else None)
@@ -174,6 +178,14 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
     async def async_media_previous_track(self) -> None:
         """Go to the previous track."""
         await self._press(Command("previous"))
+
+    async def async_set_repeat(self, repeat: RepeatMode) -> None:
+        """Repeat the folder, one track or nothing."""
+        await self._press(Command("repeat", mode=repeat.value))
+
+    async def async_set_shuffle(self, shuffle: bool) -> None:
+        """Play the files of the folder in any order, or in their own."""
+        await self._press(Command("shuffle", on=shuffle))
 
     async def async_set_volume_level(self, volume: float) -> None:
         """Set the volume, from 0 to 1. Many calls in a row are fine."""
@@ -260,9 +272,15 @@ def _still(snapshot: Snapshot | None) -> Snapshot | None:
 def _features(snapshot: Snapshot | None, copies_first: bool) -> Feature:
     if snapshot is None or not snapshot.control_allowed:
         return Feature(0)
-    if snapshot.volume is None:  # an older player
-        return _playback_features(snapshot, copies_first)
-    return _playback_features(snapshot, copies_first) | Feature.VOLUME_SET
+    features = _playback_features(snapshot, copies_first)
+    # An older player has neither.
+    if snapshot.volume is not None:
+        features |= Feature.VOLUME_SET
+    # Also during a book, to which they do not apply: without the feature, Core would
+    # refuse an automation. The player keeps both for the next folder.
+    if snapshot.modes is not None:
+        features |= Feature.REPEAT_SET | Feature.SHUFFLE_SET
+    return features
 
 
 def _playback_features(snapshot: Snapshot, copies_first: bool) -> Feature:

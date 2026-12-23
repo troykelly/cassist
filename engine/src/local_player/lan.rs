@@ -7,7 +7,7 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
-    audio::{self, try_limits, Helpers, Limits, Trial},
+    audio::{self, try_limits, try_limits_again, Helpers, Limits, Trial},
     backup::{spool, Archive},
     identity::{self, Access, Folder},
     protocol::{LanAnswer, LanReport, LastBackup, PairCode, PairingEntry, RemovalSave, Response},
@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     sync::{
-        atomic::{AtomicU32, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
         mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::Duration,
@@ -56,8 +56,10 @@ const NOT_PROTECTED: &str = "lan_process_not_protected";
 const HELPERS_NOT_PROTECTED: &str = "lan_helpers_not_protected";
 /// The same, but a key lies open, so `ffmpeg` keeps them and no music plays.
 const KEY_OPEN: &str = "lan_key_unprotected";
-/// Nothing showed in time whether `ffmpeg` works with its limits.
+/// `ffmpeg` failed when it was tried out with its limits.
 const HELPERS_UNCLEAR: &str = "lan_helpers_unclear";
+/// That took too long. It is tried again while the music plays.
+const HELPERS_SLOW: &str = "lan_helpers_slow";
 const SOUND_NOT_DIRECT: &str = "lan_sound_not_direct";
 const SERVICE_ENDED: &str = "lan_service_ended";
 const STORAGE_SLOW: &str = "lan_storage_slow";
@@ -78,6 +80,10 @@ const NO_LOCK: &str = "lan_lock_unavailable";
 const CLAIM_PAUSE: Duration = Duration::from_millis(50);
 /// How long `ffmpeg` may take for a moment of silence in every format.
 const CHECK_LIMIT: Duration = Duration::from_secs(4);
+/// The same with the lowest priority, once the music no longer waits for it.
+const LATER_CHECK_LIMIT: Duration = Duration::from_secs(60);
+/// How often to see whether a track is still being opened.
+const QUIET_PAUSE: Duration = Duration::from_millis(100);
 /// A device could not use the player, so nobody is paired. The player always lends
 /// itself to the service, so this protects only against a fault here.
 const NOT_OFFERED: &str = "lan_player_not_offered";
@@ -148,6 +154,8 @@ struct System {
     protect: fn() -> nix::Result<()>,
     /// Whether `ffmpeg` works with its limits.
     try_limits: fn(&Path) -> Trial,
+    /// The same beside the music, until it is done or the function says to give up.
+    try_again: fn(&Path, &dyn Fn() -> bool) -> Trial,
     /// The clock, in Unix seconds. `None` if it is before 1970.
     now: fn() -> Option<u64>,
 }
@@ -155,6 +163,7 @@ struct System {
 const SYSTEM: System = System {
     protect: || nix::sys::prctl::set_dumpable(false),
     try_limits: |ffmpeg| try_limits(ffmpeg, CHECK_LIMIT),
+    try_again: |ffmpeg, give_up| try_limits_again(ffmpeg, LATER_CHECK_LIMIT, give_up),
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
 };
 
@@ -235,13 +244,17 @@ pub(super) struct Lan {
     /// Locked exclusively while the state folder is opened, and then shared with
     /// every helper. `None` if it could not be made.
     barrier: Option<File>,
-    /// The state folder, for as long as the player runs, or why there is none.
-    claimed: OnceLock<Result<Arc<Folder>, &'static str>>,
+    /// The state folder, or why there is none. Set by `claim`, and after that only given up.
+    claimed: Mutex<Option<Claimed>>,
     /// How `ffmpeg` runs since `claim`.
     limits: OnceLock<Arc<Limits>>,
+    /// For another trial.
+    ffmpeg: OnceLock<PathBuf>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
 }
+
+type Claimed = Result<Arc<Folder>, &'static str>;
 
 struct HandedOver {
     time: u64,
@@ -298,6 +311,16 @@ impl Running {
         if parts.directory_in_use {
             log.say("pairing_directory_in_use");
         }
+    }
+}
+
+/// Tells a trial to end once nobody waits for it any more.
+#[derive(Default)]
+struct GiveUp(Arc<AtomicBool>);
+
+impl Drop for GiveUp {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -424,8 +447,9 @@ impl Lan {
             exported: Mutex::default(),
             looks: Arc::new(Semaphore::new(1)),
             barrier: None,
-            claimed: OnceLock::new(),
+            claimed: Mutex::default(),
             limits: OnceLock::new(),
+            ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
         }
     }
@@ -484,7 +508,9 @@ impl Lan {
             let opened = || {
                 protected.map_err(|_| NOT_PROTECTED)?;
                 match trial {
-                    Trial::Work => {}
+                    // Every helper of this run has its limits or does not start, so the
+                    // folder can be opened now. Later, it cannot. `run` tries again.
+                    Trial::Work | Trial::Slow => {}
                     Trial::NotPossible => return Err(HELPERS_NOT_PROTECTED),
                     Trial::Unclear => return Err(HELPERS_UNCLEAR),
                 }
@@ -556,8 +582,9 @@ impl Lan {
             }
             Err(category) => result.and(Err(category)),
         };
-        let _ = self.claimed.set(result);
+        *lock(&self.claimed) = Some(result);
         let _ = self.limits.set(Arc::clone(&limits));
+        let _ = self.ffmpeg.set(audio.ffmpeg.clone());
         Helpers { limits, lifelines }
     }
 
@@ -567,9 +594,13 @@ impl Lan {
     }
 
     /// The state folder, once `claim` has taken it. It stays open for this process, although
-    /// it is shut for every other.
+    /// it is shut for every other. Do not keep it: network control can still give it up.
     pub(super) fn folder(&self) -> Option<Arc<Folder>> {
-        self.claimed.get()?.as_ref().ok().cloned()
+        self.claimed()?.ok()
+    }
+
+    fn claimed(&self) -> Option<Claimed> {
+        lock(&self.claimed).clone()
     }
 
     /// Call this after `claim`. `Some` if that was all that was wanted: then nothing else
@@ -578,11 +609,8 @@ impl Lan {
         // With these, `claim` has seen that no key lies open. Any other failure can mean
         // that it does, or that nobody knows.
         let shut = [OFF, HELPERS_NOT_PROTECTED, HELPERS_UNCLEAR, NOT_PROTECTED];
-        let failure = self
-            .claimed
-            .get()
-            .and_then(|claimed| claimed.as_ref().err());
-        let open = failure.copied().filter(|category| !shut.contains(category));
+        let failure = self.claimed().and_then(Result::err);
+        let open = failure.filter(|category| !shut.contains(category));
         self.is_off().then(|| Off {
             limits: Arc::clone(&audio.helpers.limits),
             is_direct: audio.is_direct(),
@@ -623,6 +651,13 @@ impl Lan {
     /// Keeps the service running. Never returns: abort it, and then call `stop`.
     /// `player` is the only link of this process, and lent to each service here.
     pub(super) async fn run(self: Arc<Self>, player: Arc<PlayerLink>) {
+        if let Err(category) = self.wait_for_helpers().await {
+            // Nothing was read from it but the volume and the time of the last backup. The
+            // locks for the helpers are others, and stay.
+            *lock(&self.claimed) = Some(Err(category));
+            self.fail(category);
+            self.turn_away().await;
+        }
         let mut pause = self.timing.first_pause;
         loop {
             let begun = Instant::now();
@@ -641,6 +676,49 @@ impl Lan {
             let _ = timeout(pause, self.turn_away()).await;
             pause = (pause * 2).min(self.timing.longest_pause);
         }
+    }
+
+    /// If the trial at the start took too long, repeats it until it does not. Until then,
+    /// nothing uses the key or the port. The limits stay whatever it shows.
+    async fn wait_for_helpers(&self) -> Result<(), &'static str> {
+        // Without the folder, that is the reason to show.
+        let (Some(limits), Some(ffmpeg), Some(_)) =
+            (self.limits.get(), self.ffmpeg.get(), self.folder())
+        else {
+            return Ok(());
+        };
+        let mut pause = self.timing.first_pause;
+        while !limits.work.load(Ordering::SeqCst) {
+            self.fail(HELPERS_SLOW);
+            // The timeout is the usual end.
+            let _ = timeout(pause, self.turn_away()).await;
+            pause = (pause * 2).min(self.timing.longest_pause);
+            while limits.opening.load(Ordering::Relaxed) {
+                let _ = timeout(QUIET_PAUSE, self.turn_away()).await;
+            }
+            // Also if this is aborted, so that the trial ends with the player.
+            let guard = GiveUp::default();
+            let (ffmpeg, try_again) = (ffmpeg.clone(), self.system.try_again);
+            let (over, limits) = (Arc::clone(&guard.0), Arc::clone(limits));
+            let trial = on_a_thread(move || {
+                try_again(&ffmpeg, &|| {
+                    over.load(Ordering::Relaxed) || limits.opening.load(Ordering::Relaxed)
+                })
+            });
+            let trial = tokio::select! {
+                trial = trial => trial,
+                () = self.turn_away() => return Err(UNAVAILABLE),
+            };
+            match trial {
+                Ok(Trial::Work) => break,
+                Ok(Trial::Slow) | Err(NoAnswer::NotStarted) => {}
+                // Too late to do without limits, whatever the reason is.
+                Ok(Trial::Unclear | Trial::NotPossible) => return Err(HELPERS_UNCLEAR),
+                Err(NoAnswer::Panicked) => return Err(UNAVAILABLE),
+            }
+        }
+        limits.work.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Always call this at the end: the running service has the link to the player,
@@ -683,7 +761,7 @@ impl Lan {
             given.recv().map_err(|_| gone())?
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
-        let claimed = self.claimed.get().cloned();
+        let claimed = self.claimed();
         let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
@@ -758,7 +836,7 @@ impl Lan {
     /// Waits until somebody opens the closed state folder. Closing it again would
     /// not undo that a helper may have been inside.
     async fn opened_again(&self) {
-        let Some(Ok(folder)) = self.claimed.get() else {
+        let Some(folder) = self.folder() else {
             return std::future::pending().await;
         };
         let mut search = None;
@@ -768,7 +846,7 @@ impl Lan {
             // cannot be told now, it was told at the start. One search at a time,
             // as it can hang, and the look above must not wait for it.
             let running = search.get_or_insert_with(|| {
-                let folder = Arc::clone(folder);
+                let folder = Arc::clone(&folder);
                 Box::pin(on_a_thread(move || folder.is_entered()))
             });
             let answer = timeout(SETTLE_WAIT, running.as_mut()).await;
@@ -966,8 +1044,7 @@ impl Lan {
     /// slow, as `status` must always answer.
     pub(super) async fn full_report(&self) -> Option<LanReport> {
         let mut report = self.report()?;
-        if let Some(Ok(folder)) = self.claimed.get() {
-            let folder = Arc::clone(folder);
+        if let Some(folder) = self.folder() {
             // One look at a time, or they would pile up on a disk that hangs.
             let look = Arc::clone(&self.looks)
                 .try_acquire_owned()

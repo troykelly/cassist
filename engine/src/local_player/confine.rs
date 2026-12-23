@@ -42,8 +42,8 @@ const LIMITED: i32 = 42;
 /// Even if its file was replaced or removed since the player started.
 pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
 
-/// Instead of the numbers of lifelines. For the trial before any music, and if the
-/// player has no lock at all.
+/// Instead of the numbers of lifelines. For a trial, which reads only the player's own
+/// samples, and if the player has no lock at all.
 const NO_LIFELINE: &str = "no-lifeline";
 
 /// The limits for `ffmpeg`.
