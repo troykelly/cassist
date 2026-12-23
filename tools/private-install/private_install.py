@@ -220,9 +220,10 @@ CHECK = '; '.join((
     'while read -r a b c r d; do [ "$a" != "$m" ] || p=$r; done < /proc/self/mountinfo; '
     '[ -n "$p" ] && [ "$p" = "$9" ] || exit 72; fi',
     # Every folder on the way to a shown one must be an empty one of ours, with only the next step in it.
+    # One that does not exist shows nothing: before the first "lan on", that is so for the state folder.
     'if [ -n "$8" ]; then for t in /root/x "$HOME/x" "$1" "$2" "$8"; do d=${t%/*}; '
     'while case "$d" in /home|/home/*|/root|/root/*) ;; *) false ;; esac; do '
-    '[ "$(stat -f -c %T "$d" 2>/dev/null)" = tmpfs ] || exit 92; '
+    '[ ! -e "$d" ] || [ "$(stat -f -c %T "$d" 2>/dev/null)" = tmpfs ] || exit 92; '
     'for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$f" ] || continue; '
     'case "$HOME/" in "$f"/*) continue ;; esac; case "$1/" in "$f"/*) continue ;; esac; '
     'case "$2/" in "$f"/*) continue ;; esac; case "$8/" in "$f"/*) continue ;; esac; exit 92; done; '
@@ -647,6 +648,20 @@ class Mount(NamedTuple):
     point: Path
     options: tuple
     kind: bytes  # The type of the filesystem.
+
+
+class Mounts(list):
+    """Mounts in the kernel's order, with what is needed to find the one that shows at a place."""
+
+    def __init__(self, mounts):
+        super().__init__(mounts)
+        self.top = None  # The last one shows.
+        self.over = {}  # What was mounted last on a mount at a place.
+        for mount in self:
+            if mount.point == Path('/'):
+                self.top = mount
+            if mount.parent != mount.number:
+                self.over[mount.parent, mount.point] = mount
 
 
 class Installer:
@@ -1445,23 +1460,21 @@ class Installer:
             result = []
         if not result:
             raise Refused('The list of mounted drives could not be read, so folders cannot be compared safely.')
-        return result
+        return Mounts(result)
 
     def visible(self, path, mounts):
         """The mount that path is really on, following mounts stacked on or over each other."""
-        numbers = {mount.number for mount in mounts}
-        tops = [mount for mount in mounts if mount.point == Path('/') and mount.parent not in numbers - {mount.number}]
-        if not tops:
+        table = mounts if isinstance(mounts, Mounts) else Mounts(mounts)
+        if not table.top:
             raise Refused('The list of mounted drives has no root, so folders cannot be compared safely.')
-        current, seen = tops[-1], set()
+        current, seen = table.top, set()
         for folder in reversed((path, *path.parents)):
             while current.number not in seen:
-                over = [mount for mount in mounts if mount.parent == current.number and mount.point == folder
-                        and mount.number != current.number]
+                over = table.over.get((current.number, folder))
                 if not over:
                     break
                 seen.add(current.number)
-                current = over[-1]
+                current = over
         return current
 
     def within(self, inner, outer, mounts):
@@ -2230,7 +2243,9 @@ class Installer:
         def below(path, folders):
             return any(folder in (path, *path.parents) for folder in folders)
         outside, inside = self.mounts(), self.mounts(process / 'mountinfo')
-        there = {(mount.point, mount.device, mount.base) for mount in outside}
+        mounts_here, mounts_there = ([(mount.point, mount.device, mount.base) for mount in table]
+                                     for table in (inside, outside))
+        there = set(mounts_there)
         devices = {mount.device for mount in outside}
         run, lan = real(self.run_folder), '--lan-listener' in words
         homes = {real(path) for path in self.home_folders}
@@ -2248,8 +2263,12 @@ class Installer:
             shown_folders += [self.root, *own.values()]
         shown_folders = {real(path) for path in shown_folders}
         library = real(own['--library']) if '--library' in own else None
+        # The kernel lists what was mounted later, and so reached the service from outside, after
+        # all that systemd prepared before the start. The empty folders are the last of that.
+        last = max((position for position, mount in enumerate(inside)
+                    if mount.point in hidden and mount.device not in devices), default=len(inside))
         missing = set()
-        for mount in inside:
+        for position, mount in enumerate(inside):
             place = mount.point
             at_home = below(place, homes)
             special = not at_home and below(place, hidden)
@@ -2270,8 +2289,12 @@ class Installer:
             elif mount.device not in devices:
                 expected = True  # A new empty folder, or a drive that was removed: nothing that the machine has now.
             else:  # Everywhere else: the same as the machine has there, and read-only unless it was mounted later.
-                expected = ((mount.device, mount.base) == original(place)
-                            and (b'ro' in mount.options or any(place == point for point, _, _ in there)))
+                same = place, mount.device, mount.base
+                later = position > last and mounts_here.count(same) <= mounts_there.count(same)
+                # systemd itself leaves the kernel's own folders and unused automounts writable.
+                kernel = below(place, (Path('/proc'), Path('/sys'))) or mount.kind == b'autofs'
+                expected = (mount.device, mount.base) == original(place) and (
+                    b'ro' in mount.options or later or kernel)
             if not expected:
                 missing.add('ProtectHome' if at_home else 'TemporaryFileSystem' if special else 'ProtectSystem')
         return missing
