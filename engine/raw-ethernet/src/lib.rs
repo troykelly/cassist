@@ -21,6 +21,8 @@ pub type Mac = [u8; 6];
 
 /// Destination, source and protocol.
 const HEADER: usize = 14;
+/// Not in `libc` 0.2.191 by this name. Linux 4.20 and later.
+const IGNORE_OUTGOING: c_int = 23;
 
 pub struct Socket {
     fd: OwnedFd,
@@ -47,6 +49,49 @@ fn check(result: c_int) -> io::Result<c_int> {
     }
 }
 
+fn set<T: Plain>(fd: &OwnedFd, level: c_int, name: c_int, value: &T) -> io::Result<()> {
+    // SAFETY: the pointer and the size describe `value`, which outlives the call. The kernel
+    // only reads it, and `Plain` allows only C values that own nothing.
+    check(unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            level,
+            name,
+            std::ptr::from_ref(value).cast(),
+            size_of::<T>() as libc::socklen_t,
+        )
+    })
+    .map(|_| ())
+}
+
+/// The kernel drops frames of other protocols before it copies them. The tag is out of the
+/// frame by then, so the protocol is always at byte 12.
+fn only(fd: &OwnedFd, protocol: u16) -> io::Result<()> {
+    let step = |code: u32, jt, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let mut steps = [
+        step(libc::BPF_LD | libc::BPF_H | libc::BPF_ABS, 0, 0, 12),
+        step(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            1,
+            protocol.into(),
+        ),
+        step(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX),
+        step(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
+    ];
+    let program = libc::sock_fprog {
+        len: steps.len() as u16,
+        filter: steps.as_mut_ptr(),
+    };
+    // The kernel copies the steps during the call, and they live until its end.
+    set(fd, libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &program)
+}
+
 impl Socket {
     /// Gets only frames of this protocol, and only from this interface.
     pub fn open(interface: &str, protocol: u16) -> io::Result<Self> {
@@ -64,10 +109,16 @@ impl Socket {
         })?;
         // SAFETY: `fd` is open, new, and owned by nobody else.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        only(&fd, protocol)?;
+        set(&fd, libc::SOL_PACKET, IGNORE_OUTGOING, &1)?;
+        // Linux takes the tag out of the frame. This gives it back beside the frame.
+        set(&fd, libc::SOL_PACKET, libc::PACKET_AUXDATA, &1)?;
         // SAFETY: a plain C struct of integers, for which all zeroes is a value.
         let mut address: libc::sockaddr_ll = unsafe { zeroed() };
         address.sll_family = libc::AF_PACKET as u16;
-        address.sll_protocol = protocol.to_be();
+        // All protocols, and `only` picks ours. For a socket of one protocol, Linux drops the
+        // tag of a VLAN that the interface does not have.
+        address.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
         address.sll_ifindex = index;
         let mut size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
         // SAFETY: the pointer and the size describe `address`, which outlives the call.
@@ -80,34 +131,16 @@ impl Socket {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let [a, b, c, d, e, f, ..] = address.sll_addr;
-        let socket = Self {
+        Ok(Self {
             fd,
             index,
             mac: [a, b, c, d, e, f],
-        };
-        // Linux takes the tag out of the frame. This gives it back beside the frame.
-        socket.option(libc::SOL_PACKET, libc::PACKET_AUXDATA, &1)?;
-        Ok(socket)
+        })
     }
 
     /// The address of the interface.
     pub fn mac(&self) -> Mac {
         self.mac
-    }
-
-    fn option<T: Plain>(&self, level: c_int, name: c_int, value: &T) -> io::Result<()> {
-        // SAFETY: the pointer and the size describe `value`, which outlives the call. The
-        // kernel only reads it, and `Plain` allows only plain C values.
-        check(unsafe {
-            libc::setsockopt(
-                self.fd.as_raw_fd(),
-                level,
-                name,
-                std::ptr::from_ref(value).cast(),
-                size_of::<T>() as libc::socklen_t,
-            )
-        })
-        .map(|_| ())
     }
 
     /// Also gets frames to this group. The kernel ends that when the socket closes.
@@ -120,12 +153,22 @@ impl Socket {
             mr_alen: 6,
             mr_address: address,
         };
-        self.option(libc::SOL_PACKET, libc::PACKET_ADD_MEMBERSHIP, &request)
+        set(
+            &self.fd,
+            libc::SOL_PACKET,
+            libc::PACKET_ADD_MEMBERSHIP,
+            &request,
+        )
     }
 
     /// For the queues of the kernel. Not the priority in the tag, which is in the frame.
     pub fn set_priority(&self, priority: u8) -> io::Result<()> {
-        self.option(libc::SOL_SOCKET, libc::SO_PRIORITY, &c_int::from(priority))
+        set(
+            &self.fd,
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            &c_int::from(priority),
+        )
     }
 
     /// How long `receive` waits. Zero means for ever.
@@ -134,7 +177,7 @@ impl Socket {
             tv_sec: wait.as_secs().try_into().unwrap_or(libc::time_t::MAX),
             tv_usec: wait.subsec_micros().into(),
         };
-        self.option(libc::SOL_SOCKET, libc::SO_RCVTIMEO, &value)
+        set(&self.fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &value)
     }
 
     /// Sends a whole frame that begins with its Ethernet header.
@@ -238,3 +281,7 @@ trait Plain {}
 impl Plain for c_int {}
 impl Plain for libc::timeval {}
 impl Plain for libc::packet_mreq {}
+impl Plain for libc::sock_fprog {}
+
+#[cfg(test)]
+mod tests;
