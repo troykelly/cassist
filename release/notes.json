@@ -4,7 +4,7 @@
   "summary": [
     "This is a preview. Try it if you like to test new things, and keep a backup of Home Assistant.",
     "Cassist plays the music of a Linux computer through its sound card. You control it on that computer or from Home Assistant, without an account or a cloud.",
-    "The player: folders and files in FLAC, MP3, AAC and WAV, with pause, seek, next and previous.",
+    "The player: folders and files in FLAC, MP3, M4A, AAC and WAV, with pause, seek, next and previous.",
     "Home Assistant: title, position, buttons and Browse media. You pair it with a code, for viewing only or for control.",
     "The installer: it is in the Linux archive, needs no administrator rights, and can go back to the previous version.",
     "New and experimental: fetch and play books and podcasts from an Audiobookshelf server with HTTPS.",
@@ -14,7 +14,7 @@
     "For people who are comfortable with a terminal and have a 64-bit Linux computer (ARM or x86-64) with a sound card.",
     "Recommended: Debian 12 or 13.",
     "Raspberry Pi OS, 64-bit: it should work, but nobody has tested it.",
-    "Ubuntu 24.04 or newer: the installer refuses until an administrator has changed one system setting. The change removes a protection from every program on that computer. The guide of the installer explains it.",
+    "Ubuntu 24.04 or newer: the installer refuses until an administrator has changed one system setting. That removes a protection from every program on that computer, and nobody has tried a complete installation there. The installer's guide explains it.",
     "The integration needs Home Assistant 2026.10.4 or newer."
   ],
   "tested": [
@@ -23,7 +23,7 @@
     "The integration was tested with the real player on Home Assistant 2026.12.2 and 2026.10.4."
   ],
   "not_tested": [
-    "Real sound cards. [REPLACE after the owner's listening test]",
+    "Real sound cards.",
     "Raspberry Pi and other small computers.",
     "Home Assistant Operating System and Home Assistant Container.",
     "Several speakers in real rooms.",
