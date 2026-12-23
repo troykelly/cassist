@@ -56,9 +56,10 @@ def _stand_in(*names):
 
 def _decoder():
     """The one that works with the limits of network control; it also fails on our broken file."""
-    text, first = _stand_in("CONFINED_FFMPEG"), "$end = 1 if"
-    assert text.count(first) == 1
-    return text.replace(first, f'exit 1 if $end eq "{_BROKEN}";\n{first}')
+    text, reads = _stand_in("CONFINED_FFMPEG"), "my $end = <$track> =~ s/^fLaC //r;\n"
+    if text.count(reads) != 1:
+        raise ValueError("engine/tests/local_player.rs: the stand-in for ffmpeg reads its file in another way")
+    return text.replace(reads, f'{reads}exit 1 if $end eq "{_BROKEN}";\n')
 
 
 # Numbers of the kernel's calls, which Perl cannot look up: x86-64 and ARM64.
