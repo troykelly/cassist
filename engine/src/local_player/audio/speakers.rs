@@ -53,8 +53,9 @@ const MAX_QUESTIONS: u32 = 8;
 /// Packets kept to be sent again: 640 ms, longer than any of them is of use.
 const KEPT: usize = 128;
 /// Packets sent again, for all speakers together: so many at once, and one more in each
-/// [`PERIOD_NS`]. That is at most about as much as the music itself.
-const MAX_REPEATS: u64 = 32;
+/// [`PERIOD_NS`]. That is at most about as much as the music itself. Several speakers
+/// often lose the same packets, so fewer at once would leave most of them without.
+const MAX_REPEATS: u64 = 64;
 
 const WAKE: u64 = 0;
 const TIMER: u64 = 1;

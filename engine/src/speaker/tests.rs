@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     rtp::{Packet, Packetizer, RtpStart},
-    shared_time::{Answered, Responder, Timeline},
+    shared_time::{Answered, Responder, Timeline, Wanted},
     speaker_stream::{format, LEAD_NS},
 };
 use std::{net::Ipv4Addr, thread, time::Duration};
@@ -612,6 +612,99 @@ fn a_packet_that_waited_beside_an_answer_is_not_lost() {
             counted += 1;
         }
     }
+}
+
+/// One lost packet, asked for and answered through the real loop. `false` if the player
+/// was not asked, or the packet did not come back.
+fn is_repaired() -> bool {
+    let (from, responder) = loop {
+        let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = responder.local_addr().unwrap().port() - 1;
+        if let Some(from) = Address::new((Ipv4Addr::LOCALHOST, port).into()) {
+            break (from, responder);
+        }
+    };
+    let options = Options {
+        from,
+        aplay: "/nonexistent".into(),
+        device: "plughw:none".into(),
+    };
+    let mut speaker = Speaker::new(options).unwrap();
+    speaker.start_at = u64::MAX;
+    let clock = RawClock::new().unwrap();
+    let timeline = Timeline {
+        starts: 0,
+        ..TIMELINE
+    };
+    // Long enough on a busy machine, and the whole test ends all the same.
+    let soon = |ready: &mut dyn FnMut() -> bool| {
+        (0..400).any(|_| {
+            thread::sleep(Duration::from_millis(1));
+            ready()
+        })
+    };
+    let answered = |answered: &mut Option<Answered>| {
+        let answer = responder.answer(Some(&timeline), || clock.now()).unwrap();
+        *answered = Some(answer).filter(|answer| *answer != Answered::Nothing);
+        answered.is_some()
+    };
+
+    speaker.turn().unwrap();
+    speaker.ask_at = u64::MAX;
+    let mut answer = None;
+    if !soon(&mut || answered(&mut answer)) || answer != Some(Answered::Sent) {
+        return false;
+    }
+    if !soon(&mut || {
+        speaker.turn().unwrap();
+        speaker.stream.follower.ssrc().is_some()
+    }) {
+        return false;
+    }
+
+    // The music from 100 to 400 ms ahead, but for one packet.
+    let first = clock.now().unwrap() / (5 * MS) + 20;
+    let lost = first + 40;
+    for index in (first..first + 60).filter(|index| *index != lost) {
+        let bytes = packet_at(index);
+        speaker
+            .stream
+            .buffer
+            .insert(&Packet::parse(&bytes).unwrap());
+    }
+    let timestamp = |index: u64| {
+        let frames = index * PACKET_FRAMES as u64;
+        TIMELINE.timestamp.wrapping_add(frames as u32)
+    };
+    speaker.stream.cursor = Some(Place {
+        frame: timestamp(first),
+        part: 0.0,
+    });
+    speaker.turn().unwrap();
+    if !soon(&mut || answered(&mut answer)) {
+        return false;
+    }
+    let Some(Answered::Wanted(wanted, to)) = answer else {
+        return false;
+    };
+    let expected = Wanted {
+        ssrc: TIMELINE.ssrc,
+        first: 7_u16.wrapping_add(lost as u16),
+        missing: 1,
+    };
+    assert_eq!(wanted, expected);
+    assert!(speaker.stream.buffer.frame(timestamp(lost)).is_none());
+    responder.repeat(&packet_at(lost), to);
+    soon(&mut || {
+        speaker.turn().unwrap();
+        speaker.stream.buffer.frame(timestamp(lost)).is_some()
+    })
+}
+
+#[test]
+fn a_lost_packet_is_asked_for_and_taken() {
+    // A machine that is held up for long can miss the time for it.
+    assert!((0..20).any(|_| is_repaired()));
 }
 
 #[test]

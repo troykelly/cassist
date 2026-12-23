@@ -360,9 +360,13 @@ fn lost_music_is_sent_again_to_a_speaker_within_limits() {
     assert!(drain(&stranger).is_empty());
 
     // However much is asked for, it stays below the music itself. The music goes on.
+    // Counted all the time, or a full buffer of the kernel would look like a limit.
     let from = fixture.heard_frames();
-    let began = Instant::now();
     ask(&mut follower, &clock);
+    let began = Instant::now();
+    let mut count = 0;
+    let mut bytes = [0; MAX_DATAGRAM + 1];
+    near.set_nonblocking(true).unwrap();
     while began.elapsed() < Duration::from_secs(2) {
         let (sequence, _, ssrc) = latest();
         let all = Wanted {
@@ -372,9 +376,13 @@ fn lost_music_is_sent_again_to_a_speaker_within_limits() {
         };
         let _ = near.send(&all.write());
         std::thread::sleep(Duration::from_millis(1));
+        while near.recv(&mut bytes).is_ok() {
+            count += 1;
+        }
     }
-    let count = drain(&near).len() as f64;
-    let most = 32.0 + 200.0 * began.elapsed().as_secs_f64();
+    near.set_nonblocking(false).unwrap();
+    let count = (count + drain(&near).len()) as f64;
+    let most = 64.0 + 200.0 * began.elapsed().as_secs_f64();
     assert!(count > 100.0 && count <= most, "{count} of {most}");
     assert_eq!(fixture.runs(from).len(), 1);
     recorder.assert_one_stream();

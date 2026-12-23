@@ -71,7 +71,7 @@ A speaker can ask on the same port for packets that it did not get:
 
 The sender sends each of them again to that address, as it was. It answers only a computer
 that asked for the time within the last 5 seconds, and remembers the last 32 of them. For
-all speakers together it sends at most 32 packets at once and 200 a second, about as much as
+all speakers together it sends at most 64 packets at once and 200 a second, about as much as
 the music itself. It sends none while the music is late.
 
 ## Decisions
@@ -101,7 +101,8 @@ the thread that plays and limit how many it takes at once. The sender keeps
 only the addresses of those who asked in the last seconds. Its answer about the time is as
 long as the question. Lost music is much longer than what asks for it. Someone who forges
 the address of another computer in the local network could so send that computer up to 1.6
-Mbit/s, the limit for all repeats together.
+Mbit/s, the limit for all repeats together. Whoever uses up that limit leaves the speakers
+without repairs.
 
 ## Cost and evidence
 

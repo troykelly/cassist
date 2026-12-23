@@ -18,8 +18,8 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// parts per billion of local time.
 /// The limits of an [`Offset`] hold only while this is true.
 pub const MAX_RATE_PPB: u32 = 500_000;
-/// Questions and answers have this one size, so a forged question cannot make
-/// the sender send more than was sent to it.
+/// Questions about the time and their answers have this one size, so a forged one cannot
+/// make the sender send more than was sent to it. For lost music, see [`Wanted`].
 pub const MESSAGE_BYTES: usize = 56;
 
 const SECOND: u64 = 1_000_000_000;
