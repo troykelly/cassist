@@ -26,7 +26,8 @@ pub(super) fn save(directory: &Path, percent: Percent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::Scratch, *};
+    use super::super::Scratch;
+    use super::*;
 
     #[test]
     fn remembers_the_volume_and_ignores_anything_else() {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What the owner thread shows to everyone else, and the signal that it changed.
 
-use super::{Error, QueueStatus, State, Status};
+use super::{Error, Percent, QueueStatus, State, Status};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 

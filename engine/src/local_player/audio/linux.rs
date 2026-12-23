@@ -387,7 +387,8 @@ impl Block {
         if self.gain != 1.0 || self.wanted != 1.0 {
             // Evenly over the block, or a change would click.
             let step = (self.wanted - self.gain) / (samples / CHANNELS) as f32;
-            for frame in self.rendered[..samples].chunks_exact_mut(CHANNELS) {
+            let (frames, _) = self.rendered[..samples].as_chunks_mut::<CHANNELS>();
+            for frame in frames {
                 self.gain += step;
                 frame.iter_mut().for_each(|sample| *sample *= self.gain);
             }
@@ -1537,8 +1538,8 @@ mod block_tests {
         assert!(falling[0] > HALF - 20);
         let (frames, _) = falling.as_chunks::<CHANNELS>();
         assert!(frames.iter().all(|frame| frame[0] == frame[1]));
-        let steps = frames.windows(2).map(|pair| pair[0][0] - pair[1][0]);
-        assert!(steps.into_iter().all(|step| (0..=15).contains(&step)));
+        let mut steps = frames.windows(2).map(|pair| pair[0][0] - pair[1][0]);
+        assert!(steps.all(|step| (0..=15).contains(&step)));
         assert!(encoded(&mut block).iter().all(|sample| *sample == HALF / 8));
         block.set_volume(Percent::FULL);
         encoded(&mut block);
