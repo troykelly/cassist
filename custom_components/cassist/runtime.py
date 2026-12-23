@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
+PLATFORMS = (Platform.BUTTON, Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
 STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400

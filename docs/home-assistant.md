@@ -228,13 +228,7 @@ To open the player, go to **Settings > Devices & services > Cassist**, select **
 
 The volume slider sets the volume of the player, not of the sound card. 100% leaves the music as it is. If there is no slider, the player is unavailable or too old, or the pairing is view only. There is no button to mute.
 
-**The volume can jump back to 100%.** Then the next music is loud. This happens:
-
-- after a restart of the music computer;
-- after the user who runs the player has logged out, unless that user's services go on without a login; and
-- if you go back to an older version of the player that has no volume.
-
-So set the volume before you play music again, and do not rely on the slider alone to protect your ears or speakers: turn down the amplifier too. The player keeps the volume when only the player or Home Assistant restarts, and after an update of either.
+The player keeps its volume over updates and restarts, also of the music computer. **In rare cases it is 100% again, and the next music is loud:** after you go back to an older version of the player, after you give it a new key, or when network control was off while the computer restarted. Set the volume before you play music then. The slider alone does not protect your ears or speakers: turn down the amplifier too.
 
 With a view-only pairing there are no buttons and no slider. The position bar is still shown, but you cannot move it.
 
@@ -242,6 +236,7 @@ With a view-only pairing there are no buttons and no slider. The position bar is
 | --- | --- |
 | Media player | What is playing, the buttons, and your folders under Browse media |
 | Status | In words, how the player is and, if something is wrong, what to do |
+| Cancel copy | Only while a book is copied from a music server: a button to stop waiting for it |
 | Approval ends | The day the approval ends, in the time zone of Home Assistant |
 
 If you remove the pairing on the player, Status can first say that there is no connection. It says "No access. Pair again" as soon as the player has refused Home Assistant once. That usually takes a few seconds, and up to about a minute and a half if the connection was lost several times just before.
@@ -256,7 +251,14 @@ Everyone who uses this Home Assistant can see the names of your folders and file
 
 If you connect the player to an [Audiobookshelf server](local-player.md#audiobookshelf), the same is true for the titles of your books and podcasts. Everyone who uses this Home Assistant can see them, and the one that plays stays in its history.
 
-A book or an episode from the server is copied when somebody plays it for the first time. Home Assistant then says that the player is busy. Play it again later: it does not start by itself, and nothing shows when the copy is ready. For a long book that can take minutes. Meanwhile you can play your own files, and books that were copied before.
+A book or an episode from the server is copied when somebody plays it for the first time. For a long book that can take minutes. **It starts by itself when the copy is ready.** What plays now goes on until then. If nothing plays, the player shows "Buffering" and the title meanwhile. Status says how it stands.
+
+- **A pause stops it from starting by itself,** also one from an automation, for example at the doorbell. So does waiting for more than 15 minutes. Status then says when the copy is ready: choose the book again, or select Play if nothing else is playing or paused.
+- **Tapped the wrong book?** Choose something else, or select **Cancel copy** on the player's page. That button is only available while there is a copy to cancel. It leaves other music alone, and you can add it to a dashboard. Stop ends the copy too, and the music with it.
+- If the copy fails, Status says why.
+- An older player does not do this: Home Assistant then says that the player is busy, and you have to play the book again later.
+
+**Already copied** in the folder Audiobookshelf holds what was copied before. It also works while the server is away, but a book then begins at its start.
 
 Playing a whole book or episode begins where the owner of the server account stopped, or at the start if it is finished. Home Assistant does not change that place. To begin elsewhere, open the book and play one of its files.
 

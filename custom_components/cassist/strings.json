@@ -193,6 +193,11 @@
     }
   },
   "entity": {
+    "button": {
+      "cancel_copy": {
+        "name": "Cancel copy"
+      }
+    },
     "media_player": {
       "player": {
         "state_attributes": {
@@ -243,11 +248,12 @@
           "view_only": "Working, view only",
           "skipped": "Some files were skipped",
           "unconfirmed": "Not confirmed. Check what is playing",
-          "copying": "Copying first. It starts by itself",
-          "copy_held": "Copying, but will not start by itself",
-          "copy_ready": "Copy is ready. Press Play or choose it again",
+          "copying": "Copying first. It will start by itself",
+          "copy_held": "Copying. It will not start by itself",
+          "copy_ready": "Copy ready. Select Play or choose it again",
+          "copy_ready_browse": "Copy ready. Choose it in Browse media",
           "copy_failed_server": "Copy failed. Check the music server",
-          "copy_failed_space": "Copy failed. Free space on the music computer",
+          "copy_failed_space": "Copy failed. No room for it on the player",
           "copy_failed_disk": "Copy failed. Check the music computer's disk",
           "copy_failed_item": "Copy failed. Choose something else",
           "reconnecting": "No connection. Check that the player is on",

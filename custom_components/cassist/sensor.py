@@ -29,6 +29,7 @@ STATUSES = [
     "copying",
     "copy_held",
     "copy_ready",
+    "copy_ready_browse",
     "copy_failed_server",
     "copy_failed_space",
     "copy_failed_disk",
@@ -75,7 +76,11 @@ def status(runtime: PlayerRuntime) -> str:
     if snapshot.state is PlayerState.FAILED:
         return failure(snapshot.error)
     if copy is not None:
-        return "copy_ready" if copy.state == "ready" else "copy_held"
+        if copy.state == "held":
+            return "copy_held"
+        # While other music plays or is paused, Play belongs to that.
+        idle = snapshot.state in (PlayerState.STOPPED, PlayerState.FAILED)
+        return "copy_ready" if idle else "copy_ready_browse"
     if snapshot.skipped is not None:
         return "skipped"
     return "working" if snapshot.control_allowed else "view_only"

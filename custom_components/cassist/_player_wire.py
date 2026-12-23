@@ -139,7 +139,7 @@ def command_body(command: Command) -> dict | Reply:
         if not 0 <= position <= _WEEK_MS:
             return Reply("rejected", "invalid_position")
         return {"kind": kind, "positionMs": position, "trackInstance": instance}
-    if kind in ("pause", "resume", "next", "previous", "stop") and not any(given):
+    if kind in ("pause", "resume", "next", "previous", "stop", "cancelPreparing") and not any(given):
         return {"kind": kind}
     raise ValueError
 

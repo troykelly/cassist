@@ -1,5 +1,10 @@
 {
   "entity": {
+    "button": {
+      "cancel_copy": {
+        "default": "mdi:close-circle-outline"
+      }
+    },
     "sensor": {
       "approval_ends": {
         "default": "mdi:calendar-clock"
@@ -18,7 +23,8 @@
           "no_answer": "mdi:lan-disconnect",
           "copying": "mdi:progress-download",
           "copy_held": "mdi:pause-circle-outline",
-          "copy_ready": "mdi:play-circle-outline"
+          "copy_ready": "mdi:play-circle-outline",
+          "copy_ready_browse": "mdi:play-circle-outline"
         }
       }
     }

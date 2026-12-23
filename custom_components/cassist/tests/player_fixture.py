@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock
 
 from homeassistant import loader
 from homeassistant.auth.models import User
-from homeassistant.components import media_player, sensor
+from homeassistant.components import button, media_player, sensor
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -41,6 +41,7 @@ FOLDER_ID = "F" * 21 + "A"
 TRACK_ID = "T" * 21 + "A"
 PLAYER = "media_player.cassist_player"
 STATUS = "sensor.cassist_player_status"
+CANCEL = "button.cassist_player_cancel_copy"
 APPROVAL = "sensor.cassist_player_approval_ends"
 UNIQUE_ID = "p" * 43
 TITLE = "Synthetic title"
@@ -193,6 +194,9 @@ class PlayerCase(unittest.IsolatedAsyncioTestCase):
     async def add_player(self):
         await self.add(media_player)
         return self.hass.states.get(PLAYER)
+
+    async def add_button(self):
+        await self.add(button)
 
     async def add_sensors(self):
         await self.add(sensor)

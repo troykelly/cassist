@@ -23,7 +23,7 @@ from custom_components.cassist.tests.player_fixture import (
     snapshot,
 )
 
-PLATFORMS = [Platform.MEDIA_PLAYER, Platform.SENSOR]
+PLATFORMS = [Platform.BUTTON, Platform.MEDIA_PLAYER, Platform.SENSOR]
 
 
 async def test_entry_device_entities_and_unload(

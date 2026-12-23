@@ -206,6 +206,15 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                     {name for name in ("volume", "tags", "preparing") if getattr(shown, name) is not None}, wanted)
                 await link.close()
 
+    async def test_cancel_needs_a_player_that_copies_first(self):
+        link = await self.link()
+        self.assertEqual(await link.command(Command("cancelPreparing")), Reply("not_sent"))
+        await link.close()
+        self.engine.preparing_known = True
+        link = await self.link()
+        self.assertEqual(await link.command(Command("cancelPreparing")), ACCEPTED)
+        self.assertEqual(self.engine.commands, [{"kind": "cancelPreparing"}])
+
     async def test_refusals(self):
         self.engine.upgrade = "401"
         await self.refused(client.ReauthenticationRequired)

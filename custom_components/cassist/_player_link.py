@@ -31,6 +31,7 @@ from .const import REQUEST_SECONDS
 
 _LOGGER = logging.getLogger(__name__)
 _EXTRAS = {"volume": client._VOLUME_HEADER, "tags": client._TAGS_HEADER, "preparing": client._PREPARING_HEADER}
+_NEEDS = {"volume": "volume", "cancelPreparing": "preparing"}  # these commands belong to an extra
 _CHUNK = 8192
 _CLOSE_SECONDS = 2
 _MAX_FRAGMENTS = 512  # the engine needs one; more would only cost time
@@ -311,7 +312,7 @@ class PlayerLink:
         body = wire.command_body(command)
         if isinstance(body, Reply):
             return body
-        if command.kind == "volume" and "volume" not in self.extras:
+        if command.kind in _NEEDS and _NEEDS[command.kind] not in self.extras:
             return Reply("not_sent")
         slot = "stop" if command.kind == "stop" else "command"
         if self._check_slot(slot, raising=False):

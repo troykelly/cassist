@@ -30,6 +30,7 @@ from custom_components.cassist._player_types import (
 from custom_components.cassist.entity import is_person
 from custom_components.cassist.tests.player_fixture import (
     BOOK,
+    CANCEL,
     DOMAIN,
     FOLDER_ID,
     FORMER,
@@ -272,6 +273,35 @@ class MediaPlayerTest(PlayerCase):
             await self.call("media_play")
             self.assertEqual(self.runtime.commands.pop(), (Command("resume"), True))
         self.assertEqual(self.runtime.commands, [])
+
+    async def press(self, context=None):
+        await self.hass.services.async_call(
+            "button", "press", {"entity_id": CANCEL}, blocking=True, context=context or Context(user_id=PERSON))
+
+    async def test_cancel_copy(self):
+        self.runtime.snapshot = snapshot(PlayerState.STOPPED)
+        await self.add_button()
+        self.assertEqual(self.state(CANCEL).state, "unavailable")
+        await self.press()
+        self.assertEqual(self.runtime.commands, [])
+        for state in ("copying", "held", "ready", "failed"):
+            copy = preparing(state, error="library_io" if state == "failed" else None)
+            for player in (PlayerState.STOPPED, PlayerState.PLAYING):
+                self.runtime.publish(snapshot=snapshot(player, preparing=copy))
+                self.assertNotEqual(self.state(CANCEL).state, "unavailable")
+                await self.press()
+                self.assertEqual(self.runtime.commands.pop(), (Command("cancelPreparing"), True))
+        await self.press(Context())
+        self.assertEqual(self.runtime.commands.pop(), (Command("cancelPreparing"), False))
+        self.runtime.reply = Reply("rejected", "not_active")
+        await self.press()  # it is gone already, as wanted
+        for reply, key in ((Reply("unknown"), "command_unconfirmed"), (Refused("still_checking"), "still_checking")):
+            self.runtime.reply = reply
+            await self.assert_refused(key, self.press())
+        for changes in ({"snapshot": snapshot(preparing=copy, control_allowed=False)},
+                        {"snapshot": snapshot(preparing=copy), "access": Access.WAITING}):
+            self.runtime.publish(**changes)
+            self.assertEqual(self.state(CANCEL).state, "unavailable")
 
     async def test_busy_does_not_speak_of_copying_if_the_player_copies_by_itself(self):
         await self.add_player()

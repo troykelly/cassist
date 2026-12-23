@@ -126,6 +126,12 @@ def _sets_volume(value) -> bool:
     return type(percent) is int and 0 <= percent <= 100 and client_frame(value | {"body": {"kind": "stop"}}) == "commandRequest"
 
 
+def _cancels(value) -> bool:
+    """Whether this is a valid command of ``player-preparing.md``."""
+    stop = value | {"body": {"kind": "stop"}}
+    return value.get("body") == {"kind": "cancelPreparing"} and client_frame(stop) == "commandRequest"
+
+
 class _Fault(Exception):
     """The client broke the contract."""
 
@@ -494,7 +500,8 @@ class FakeEngine:
     # Messages
 
     async def _message(self, connection: _Connection, value: dict) -> None:
-        name = "commandRequest" if connection.volume and _sets_volume(value) else client_frame(value)
+        extra = (connection.volume and _sets_volume(value)) or (connection.preparing and _cancels(value))
+        name = "commandRequest" if extra else client_frame(value)
         self._need(name is not None, "not a valid client message")
         self._need(connection.player, "the player was not negotiated")
         if name == "watchAck":

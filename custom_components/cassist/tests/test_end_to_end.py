@@ -618,5 +618,55 @@ class VolumeTest(WholeCase):
             await self.call("media_stop")
 
 
+class PreparingTest(WholeCase):
+    """A book that must be copied first. Not against the real player: that needs a music server."""
+
+    def make_engine(self):
+        engine = FakeEngine()
+        engine.preparing_known = True
+        return engine
+
+    async def copy(self, state, percent=None, error=None):
+        self.engine.preparing = state and {
+            "id": "T" * 21 + "A", "title": "Synthetic book", "state": state, "percent": percent, "error": error}
+        await self.engine.publish(self.engine.snapshot)
+        await self.engine.settled()
+
+    async def test_a_book_starts_by_itself_or_waits_for_a_person(self):
+        await self.pair()
+        await self.copy("copying", 0)
+        await self.shows("copying")
+        self.assertEqual(self.state(), "buffering")
+        self.assertEqual(self.hass.states.get(PLAYER).attributes["media_title"], "Synthetic book")
+        # Somebody paused, for example a doorbell automation.
+        await self.copy("held", 60)
+        await self.shows("copy_held")
+        self.assertEqual(self.state(), "idle")
+        await self.copy("ready")
+        await self.shows("copy_ready")
+        await self.refused("automation_cannot_choose", "media_play", person=False)
+        await self.call("media_play")
+        self.assertEqual(self.engine.commands, [{"kind": "play", "id": "T" * 21 + "A"}])
+        self.engine.preparing = None
+        await self.play()
+        await self.shows("skipped")
+        self.assertEqual(self.state(), "playing")
+        for secret in ("Synthetic book", "T" * 21 + "A"):
+            self.assertNotIn(secret, "\n".join(self.logged))
+
+    async def test_a_person_changes_their_mind(self):
+        await self.pair()
+        button = "button.cassist_player_cancel_copy"
+        self.assertEqual(self.state(button), "unavailable")
+        await self.copy("copying", 5)
+        await self.until(lambda: self.state(button) != "unavailable")
+        await self.hass.services.async_call(
+            "button", "press", {"entity_id": button}, blocking=True, context=Context(user_id=self.person.id))
+        await self.copy(None)
+        await self.shows("working")
+        self.assertEqual((self.state(), self.state(button)), ("idle", "unavailable"))
+        self.assertEqual(self.sent(), ["cancelPreparing"])
+
+
 if __name__ == "__main__":
     unittest.main()

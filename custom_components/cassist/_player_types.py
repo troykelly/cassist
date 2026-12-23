@@ -94,7 +94,7 @@ class Page:
 
 @dataclass(frozen=True, slots=True)
 class Command:
-    kind: Literal["play", "pause", "resume", "next", "previous", "stop", "seek", "volume"]
+    kind: Literal["play", "pause", "resume", "next", "previous", "stop", "seek", "volume", "cancelPreparing"]
     id: str | None = field(default=None, repr=False)  # play
     position_ms: int | None = None  # seek
     track_instance: int | None = None  # seek
