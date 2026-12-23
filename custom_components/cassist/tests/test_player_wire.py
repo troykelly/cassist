@@ -64,6 +64,37 @@ class PlayerWireTest(unittest.TestCase):
         self.assertGreaterEqual(seen["valid"], 15)
         self.assertGreaterEqual(seen["invalid"], 45)
 
+    def test_a_new_field_in_any_object_is_refused(self):
+        def places(value, path=()):
+            if isinstance(value, dict):
+                yield path
+            for key, item in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+                yield from places(item, (*path, key))
+
+        seen = set()
+        for name, group in EXAMPLES.items():
+            for case in group["valid"] if group["sender"] == "engine" else ():
+                for path in places(case["frame"]):
+                    changed = target = copy.deepcopy(case["frame"])
+                    for key in path:
+                        target = target[key]
+                    target["fromTheFuture"] = 1
+                    with self.subTest(name=name, note=case["note"], path=path):
+                        self.refuse(name, changed)
+                    seen.add((name, *("item" if isinstance(key, int) else key for key in path)))
+        # The examples hold no error, and none has "skipped" in the first snapshot.
+        for error in ({"code": "not_found"}, {"code": "unavailable", "retryAfterMs": 1000}):
+            valid = {"type": "error", "id": 1, **error}
+            parse("error", valid)
+            self.refuse("error", valid | {"fromTheFuture": 1})
+        snapshot = {("snapshot", *inner) for inner in ((), ("track",), ("queue",), ("skipped",))}
+        self.assertEqual(seen, {
+            ("watchResult",), ("watchResult", "body"), *(("watchResult", "body", *inner) for inner in snapshot if inner[-1] != "skipped"),
+            ("watchEvent",), *(("watchEvent", *inner) for inner in snapshot), ("watchEnd",),
+            ("commandResult",), ("commandResult", "body"),
+            ("browseResult",), ("browseResult", "body"), ("browseResult", "body", "items", "item"),
+        })
+
     def test_every_client_example_is_built_exactly(self):
         def body(value):
             if value["op"] == wire.WATCH:

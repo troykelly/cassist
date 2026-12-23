@@ -26,7 +26,7 @@ use super::{
     board::{Board, Changes, View},
     handover::{Command, Completion, Handover, Place, Refused, Taken},
     length,
-    process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
+    process::{output_error, Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
     Config, Error, Folder, Format, Opener, QueueStatus, State, Status, Track,
 };
@@ -70,6 +70,9 @@ const MAX_OPENERS: usize = 4;
 const MAX_MEASURERS: usize = 4;
 /// Only while a child is known to be finishing, never while playing or idle.
 const EXIT_POLL: Duration = Duration::from_millis(5);
+/// How often to look at time limits before an output gets its first sound. The sound
+/// itself, a file that was opened and every command wake the owner at once.
+const FIRST_SOUND_POLL: Duration = Duration::from_millis(50);
 
 /// Limits that tests shorten, or lengthen to rule out scheduling effects.
 #[derive(Clone, Copy)]
@@ -600,7 +603,7 @@ impl Owner {
     fn play(&mut self, track: Track) {
         self.forget_queue();
         self.show(&track.label, None);
-        let output = self.active.take().map(|active| active.output);
+        let output = self.active.take().map(|active| (active.output, active.fed));
         if let Err(error) = self
             .begin_output(false, output)
             .and_then(|()| self.begin(track, 0))
@@ -614,7 +617,7 @@ impl Owner {
         let queue = Queue::new(folder);
         self.show(&queue.label(0), Some(queue.status()));
         self.queue = Some(queue);
-        let output = self.active.take().map(|active| active.output);
+        let output = self.active.take().map(|active| (active.output, active.fed));
         if let Err(error) = self.begin_output(false, output) {
             self.fail(error);
         }
@@ -751,7 +754,7 @@ impl Owner {
             queue.go_on();
         }
         if let Err(error) = self
-            .begin_output(active.paused, Some(active.output))
+            .begin_output(active.paused, Some((active.output, active.fed)))
             .and_then(|()| self.begin(track, position_ms))
         {
             self.fail(error);
@@ -760,18 +763,22 @@ impl Owner {
     }
 
     /// Keeps a live output; one already draining to its end must be replaced.
-    fn begin_output(&mut self, paused: bool, output: Option<Output>) -> Result<(), Error> {
+    /// With it comes whether it has been given something to play.
+    fn begin_output(&mut self, paused: bool, output: Option<(Output, bool)>) -> Result<(), Error> {
         self.decoded.clear();
-        let output = output.filter(|output| !output.is_draining());
-        let fed = output.is_some();
-        let output = match output {
-            Some(output) => {
+        let (output, fed) = match output.filter(|(output, _)| !output.is_draining()) {
+            Some((output, true)) => {
                 self.block.silence_pending();
-                output
+                (output, true)
+            }
+            // What was rendered for it was never written, so nobody misses it.
+            Some((output, false)) => {
+                self.block.clear();
+                (output, false)
             }
             None => {
                 self.block.clear();
-                Output::spawn(&self.epoll, &self.config)?
+                (Output::spawn(&self.epoll, &self.config)?, false)
             }
         };
         self.active = Some(Active {
@@ -1190,8 +1197,9 @@ impl Owner {
 
     fn output_event(&mut self, flags: EpollFlags) {
         let lost = flags.intersects(EpollFlags::EPOLLERR | EpollFlags::EPOLLHUP);
-        if lost && self.active.is_some() {
-            self.fail(Error::OutputFailed);
+        if let Some(active) = self.active.as_mut().filter(|_| lost) {
+            let error = active.output.failure();
+            self.fail(error);
         }
     }
 
@@ -1289,7 +1297,7 @@ impl Owner {
                     };
                     return self.wait(true, left);
                 }
-                Err(_) => return Err(Error::OutputFailed),
+                Err(_) => return Err(active.output.failure()),
             }
         }
         // More can be written; let commands and decoder events in first.
@@ -1328,7 +1336,7 @@ impl Owner {
                 Ok(None)
             }
             Ok(None) if since.elapsed() < DRAIN_LIMIT => Ok(Some(EXIT_POLL)),
-            _ => Err(Error::OutputFailed),
+            status => Err(output_error(status.ok().flatten())),
         }
     }
 
@@ -1409,6 +1417,12 @@ impl Owner {
                     return Ok(next);
                 }
             }
+        }
+        // Nothing has been heard from this output yet, so there is no gap to fill. Silence
+        // would only fill its buffers, and the first sound would have to wait behind it. A
+        // pause still sends it, which keeps the device.
+        if playing && frames == 0 && self.active.as_ref().is_some_and(|active| !active.fed) {
+            return Ok(Next::Wait(FIRST_SOUND_POLL));
         }
         let samples = if frames == 0 {
             BLOCK_SAMPLES

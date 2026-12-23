@@ -36,6 +36,14 @@ pub(super) struct Config {
     pub(super) helpers: Helpers,
 }
 
+impl Config {
+    /// Without a sound server or anything else that can load modules for its clients.
+    /// Those would run without any limits.
+    pub(super) fn is_direct(&self) -> bool {
+        self.device.starts_with("plughw:")
+    }
+}
+
 /// How helper programs run. By default as without network control.
 #[derive(Default)]
 pub(super) struct Helpers {
@@ -57,7 +65,8 @@ pub(super) enum Trial {
     NotPossible,
 }
 
-/// Whether `ffmpeg` runs with limits, and what is known about that. See `confine`.
+/// Whether `ffmpeg` and `aplay` run with limits, and what is known about that. See
+/// `confine`. Only `ffmpeg` is tried out: for `aplay`, that would open the sound card.
 /// Each of these only ever turns true.
 #[derive(Default)]
 pub(super) struct Limits {
@@ -184,6 +193,8 @@ pub(super) enum Error {
     /// No audio in time. Reported as a failure, but it may be the storage.
     DecoderStalled,
     OutputUnavailable,
+    /// Its limits could not be set, so it was not started.
+    OutputLimits,
     OutputFailed,
     /// A track of a folder could not be opened, for this reason.
     Library(&'static str),
@@ -204,6 +215,7 @@ impl Error {
             Self::DecoderLimits => "decoder_limits",
             Self::DecoderFailed | Self::DecoderStalled => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",
+            Self::OutputLimits => "output_limits",
             Self::OutputFailed => "output_failed",
             Self::Library(category) => category,
             Self::Internal => "internal",
@@ -214,4 +226,4 @@ impl Error {
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use linux::{Player, MAX_POSITION_MS};
-pub(super) use process::try_limits;
+pub(super) use process::{have_limits, try_limits};
