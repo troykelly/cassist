@@ -9,6 +9,8 @@ import java.util.function.LongSupplier;
 final class PairingFlow {
     enum Outcome {
         PAIRED,
+        /** Paired, in place of an earlier pairing with this player. That one is still in the player's list. */
+        PAIRED_AGAIN,
         /** Nothing was sent. The input has to be corrected. */
         INVALID_ADDRESS, INVALID_CODE, ADDRESS_MISMATCH,
         /** Nothing was sent. Another player is paired: remove that one first. */
@@ -137,7 +139,10 @@ final class PairingFlow {
                 case NOT_SAVED -> unsent(code, leftover, Outcome.NOT_SAVED);
             };
         }
-        try { return exchange(run, code, client, leftover); }
+        try {
+            var outcome = exchange(run, code, client, leftover);
+            return outcome == Outcome.PAIRED && stored.pairing() != null ? Outcome.PAIRED_AGAIN : outcome;
+        }
         catch (RuntimeException unexpected) {
             return client.sent() ? Outcome.UNCERTAIN : unsent(code, leftover, Outcome.CANNOT_REACH);
         }

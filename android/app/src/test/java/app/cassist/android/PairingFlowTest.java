@@ -278,6 +278,14 @@ public final class PairingFlowTest {
         return outcome;
     }
 
+    @Test public void saysThatTheOldPairingIsStillOnThePlayer() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            file.save(new PairingFile.Pairing("https://" + player.address(), identity.pin, secret('o'), "read", 1_900_000_000L, 0, true), false);
+            assertEquals(Outcome.PAIRED_AGAIN, pair(player, PairingPlayer.receipt()));
+            assertEquals(received(player), file.load().pairing());
+        }
+    }
+
     @Test public void savesAgainAfterAFailure() throws Exception {
         try (var player = new PairingPlayer(identity)) {
             failing = PairingFile.Step.WRITE;
