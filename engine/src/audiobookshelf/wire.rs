@@ -636,6 +636,8 @@ struct ChapterWire {
 pub(super) fn originals(body: &[u8], target: &Target) -> Result<Vec<super::Track>, Error> {
     #[derive(Deserialize)]
     struct Files {
+        // Absent for a podcast, whose kind is checked below.
+        #[serde(default)]
         tracks: Vec<File>,
     }
     #[derive(Deserialize)]
@@ -647,6 +649,7 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Vec<super::Track
     }
     #[derive(Deserialize)]
     struct Podcast {
+        #[serde(default)]
         episodes: Vec<Row>,
     }
     #[derive(Deserialize)]

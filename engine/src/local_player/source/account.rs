@@ -200,6 +200,7 @@ impl Account {
         result
     }
 
+    /// Not inside a runtime: see `current_user`.
     pub(super) fn open(path: &Path) -> Result<Self, Problem> {
         let owner = current_user().map_err(|_| INTERNAL)?;
         let _alone = Alone::new()?;
@@ -276,12 +277,10 @@ fn read_shut(path: &Path, owner: u32) -> Result<(Zeroizing<Vec<u8>>, u32), Probl
         return Err(MISSING);
     }
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FILE + 2));
+    // Cut off if it is too long, and then not understood.
     let read = file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes);
-    match read {
-        // Cut off if it is too long, and then not understood.
-        Ok(_) => Ok((bytes, before)),
-        Err(_) => Err(MISSING),
-    }
+    read.map_err(|_| MISSING)?;
+    Ok((bytes, before))
 }
 
 /// One line. Its form is checked again by the client.

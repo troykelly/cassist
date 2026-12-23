@@ -7,7 +7,7 @@
 //! neither the key nor a connection, only complete files.
 
 use super::owner::is_plain;
-use crate::audiobookshelf::{Error, Id, MediaType, Target};
+use crate::audiobookshelf::{Client, Error, Id, MediaType, Target};
 use account::Account;
 use std::{
     collections::HashMap,
@@ -103,26 +103,25 @@ fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Problem
     // From here on this process holds the key. A helper of the player has the same
     // user and could otherwise read its memory.
     nix::sys::prctl::set_dumpable(false).map_err(|_| INTERNAL)?;
-    // Before the signals are handled below: this can wait for input or for a name.
-    let new = match (command, args.names.len()) {
-        ("add", 0) => Some(new_account(&args)?),
-        ("add", _) => return Err(USAGE),
-        _ => None,
+    // Before there is a runtime: finding the user makes one of its own, and this can
+    // wait for input, a name or a lock. An early signal then simply ends it.
+    let account = match (command, args.names.len()) {
+        ("add", 0) => new_account(&args)?,
+        ("list", _) | ("episodes", 1) | ("fetch", 1 | 2) => Account::open(&file)?,
+        _ => return Err(USAGE),
     };
+    let client = account.client()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| INTERNAL)?;
     let work = async {
-        if let Some(account) = new {
-            return add(account, &file).await;
-        }
         match (command, args.names.len()) {
-            ("list", 0) => libraries(&file).await,
-            ("list", _) => items(&args, &file).await,
-            ("episodes", 1) => episodes(&args, &file).await,
-            ("fetch", 1 | 2) => copy(&args, &file).await,
-            _ => Err(USAGE),
+            ("add", _) => add(&client, &account, &file).await,
+            ("list", 0) => libraries(&client).await,
+            ("list", _) => items(&client, &args).await,
+            ("episodes", _) => episodes(&client, &args).await,
+            _ => copy(&client, &args).await,
         }
     };
     runtime.block_on(async {
@@ -152,9 +151,9 @@ fn new_account(args: &Args) -> Result<Account, Problem> {
     Account::new(url, address, args.path("--ca").as_deref())
 }
 
-async fn add(account: Account, file: &Path) -> Result<String, Problem> {
+async fn add(client: &Client, account: &Account, file: &Path) -> Result<String, Problem> {
     // Before anything is saved, so that a wrong key is noticed now.
-    let found = account.client()?.libraries().await.map_err(explain)?;
+    let found = client.libraries().await.map_err(explain)?;
     account.save(file)?;
     Ok(format!(
         "\
@@ -169,8 +168,7 @@ To see the libraries, run \"player source list\" with the same --account.
     ))
 }
 
-async fn libraries(file: &Path) -> Result<String, Problem> {
-    let client = Account::open(file)?.client()?;
+async fn libraries(client: &Client) -> Result<String, Problem> {
     let mut text = String::new();
     for library in client.libraries().await.map_err(explain)? {
         let kind = match library.media_type {
@@ -184,13 +182,12 @@ async fn libraries(file: &Path) -> Result<String, Problem> {
     Ok(text)
 }
 
-async fn items(args: &Args, file: &Path) -> Result<String, Problem> {
+async fn items(client: &Client, args: &Args) -> Result<String, Problem> {
     let library = args.id(0)?.ok_or(USAGE)?;
     let page: u32 = match args.names.get(1) {
         Some(page) => page.parse().ok().filter(|page| *page > 0).ok_or(USAGE)?,
         None => 1,
     };
-    let client = Account::open(file)?.client()?;
     let found = client.items(&library, page - 1, PAGE).await;
     let found = found.map_err(explain)?;
     let mut text = String::new();
@@ -203,9 +200,8 @@ async fn items(args: &Args, file: &Path) -> Result<String, Problem> {
     Ok(text)
 }
 
-async fn episodes(args: &Args, file: &Path) -> Result<String, Problem> {
+async fn episodes(client: &Client, args: &Args) -> Result<String, Problem> {
     let podcast = args.id(0)?.ok_or(USAGE)?;
-    let client = Account::open(file)?.client()?;
     let found = client.episodes(&podcast).await.map_err(explain)?;
     let rows = found.iter();
     Ok(rows
@@ -213,15 +209,14 @@ async fn episodes(args: &Args, file: &Path) -> Result<String, Problem> {
         .collect())
 }
 
-async fn copy(args: &Args, file: &Path) -> Result<String, Problem> {
+async fn copy(client: &Client, args: &Args) -> Result<String, Problem> {
     let folder = args.path("--into").ok_or(USAGE)?;
     let item = args.id(0)?.ok_or(USAGE)?;
     let target = match args.id(1)? {
         Some(episode) => Target::episode(item, episode),
         None => Target::book(item),
     };
-    let client = Account::open(file)?.client()?;
-    let count = fetch::fetch(&client, target, &folder).await?;
+    let count = fetch::fetch(client, target, &folder).await?;
     Ok(format!(
         "\
 Files copied: {count}. The folder is complete.

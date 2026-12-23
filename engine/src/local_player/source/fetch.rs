@@ -193,7 +193,7 @@ fn file_name(index: usize, count: usize, title: Option<&str>, extension: &str) -
         {
             stem
         }
-        _ => &title,
+        _ => title.as_str(),
     };
     let title = title[..title.floor_char_boundary(MAX_TITLE)].trim();
     let width = count.to_string().len();
@@ -212,8 +212,8 @@ mod tests {
     #[test]
     fn a_file_is_known_by_its_content() {
         const MPEG: Option<&str> = Some("audio/mpeg");
-        for (head, mime, expected) in [
-            (&b"fLaC\0\0\0\x22\0\0\0\0"[..], MPEG, Some("flac")),
+        let cases: [(&[u8], Option<&str>, Option<&str>); 14] = [
+            (b"fLaC\0\0\0\x22\0\0\0\0", MPEG, Some("flac")),
             (b"RIFF\0\0\0\0WAVE", MPEG, Some("wav")),
             (b"RIFF\0\0\0\0AVI ", MPEG, None),
             (b"\0\0\0\x20ftypM4B ", Some("audio/mp4"), Some("m4a")),
@@ -228,7 +228,8 @@ mod tests {
             (b"\xff\xfd\x90\x64", MPEG, None),
             (b"<!DOCTYPE html>", MPEG, None),
             (b"", MPEG, None),
-        ] {
+        ];
+        for (head, mime, expected) in cases {
             assert_eq!(extension(head, mime), expected, "{head:?} {mime:?}");
         }
         assert!(may_play(None) && may_play(MPEG));

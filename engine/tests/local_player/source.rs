@@ -260,8 +260,9 @@ fn copies_one_episode() {
     );
     // A podcast is not a book.
     fs::remove_dir_all(&folder).unwrap();
-    let (copied, _, _) = source(&fixture, "fetch", &into);
-    assert!(!copied && !folder.exists());
+    let (copied, _, stderr) = source(&fixture, "fetch", &into);
+    assert!(!copied && stderr.contains("not a book"), "{stderr}");
+    assert!(!folder.exists());
 }
 
 #[test]
