@@ -69,9 +69,10 @@ jobs:
           timeout --kill-after=10s 10m cargo build --locked --release --package cassist-engine --bin cassist-engine
           sum=$(sha256sum target/release/cassist-engine)
           printf 'commit=%s\nsha256=%s\n' "$(git rev-parse HEAD)" "${sum%% *}" >> "$GITHUB_OUTPUT"
+      # Not named cassist-*: in a called run, the release would take it for one of its files.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cassist-engine-for-tests
+          name: ha-test-engine
           path: target/release/cassist-engine
           if-no-files-found: error
           retention-days: 1
@@ -117,7 +118,7 @@ jobs:
           test -x /usr/bin/ffmpeg
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: cassist-engine-for-tests
+          name: ha-test-engine
           path: ${{ runner.temp }}/engine
       - name: Test with the real player
         env:
@@ -176,7 +177,7 @@ jobs:
           test -x /usr/bin/ffmpeg
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: cassist-engine-for-tests
+          name: ha-test-engine
           path: ${{ runner.temp }}/engine
       - name: Test with the real player
         env:
