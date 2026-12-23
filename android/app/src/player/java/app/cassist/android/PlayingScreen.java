@@ -111,7 +111,8 @@ final class PlayingScreen {
                 : latest.stale() ? R.string.state_last_paused : R.string.state_paused));
         boolean bar = active && song.durationMs() != null && song.durationMs() > 0;
         shown(times, active);
-        shown(seek, bar);
+        // The length comes a moment after the track. The place stays, or a second tap on Next could hit Stop.
+        seek.setVisibility(bar ? View.VISIBLE : active ? View.INVISIBLE : View.GONE);
         if (bar) {
             int length = song.durationMs().intValue();
             seek.setMax(length);
