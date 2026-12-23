@@ -223,6 +223,7 @@ impl Imitation {
                 cursor: None,
                 error_ns: 0,
                 speed: Speed::default(),
+                filter: Filter::new(),
                 fade: Fade::default(),
             },
             ahead,
@@ -327,6 +328,25 @@ fn speakers_with_cards_of_different_speed_stay_together() {
             let limit = if at < 30e9 { 24.0 } else { 1.5 };
             assert!(late.abs() <= limit, "{name}: {late} frames at {at}");
         }
+    }
+}
+
+#[test]
+fn at_the_exact_time_each_sample_is_the_one_of_the_file() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    speaker.ask(&responder, 0);
+    for bytes in packets(100) {
+        speaker.insert(&bytes);
+    }
+    let mut block = [0; BLOCK_BYTES];
+    // The eleventh packet begins with frame 2,400, whose value is one more.
+    let heard = (LEAD_NS + 50 * MS) as i64;
+    speaker.stream.fill(Some(heard), 0, &mut block);
+    // After the fade at the start.
+    for (index, frame) in block.as_chunks::<4>().0.iter().enumerate().skip(70) {
+        let [a, b] = (2_401 + index as i16).to_le_bytes();
+        assert_eq!(*frame, [a, b, a, b], "{index}");
     }
 }
 
@@ -753,6 +773,33 @@ fn is_repaired() -> bool {
 fn a_lost_packet_is_asked_for_and_taken() {
     // A machine that is held up for long can miss the time for it.
     assert!((0..20).any(|_| is_repaired()));
+}
+
+/// Calculation only: no card, no network, and no other work beside it.
+#[test]
+#[ignore = "cost probe; run optimized"]
+fn measure_what_a_block_costs() {
+    const BLOCKS: u32 = 2_000;
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    speaker.ask(&responder, 0);
+    for bytes in packets(100) {
+        speaker.insert(&bytes);
+    }
+    let mut block = [0; BLOCK_BYTES];
+    for _ in 0..5 {
+        let began = std::time::Instant::now();
+        for index in 0..BLOCKS {
+            // Between two samples, and always where there is music.
+            let heard = (LEAD_NS + 100 * MS) as i64 + i64::from(index % 1_000) * 7_919;
+            speaker.stream.cursor = None;
+            speaker.stream.fill(Some(heard), 0, &mut block);
+            std::hint::black_box(&block);
+        }
+        let each = began.elapsed() / BLOCKS;
+        let share = each.as_secs_f64() * 48_000.0 / BLOCK_FRAMES as f64 * 100.0;
+        println!("{each:?} for each block, {share:.3} % of one processor");
+    }
 }
 
 #[test]

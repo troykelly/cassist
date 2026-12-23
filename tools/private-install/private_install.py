@@ -24,6 +24,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -370,6 +371,8 @@ CHECK_FAILURES = {
 NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 93), 96, 97, 217, 225, 226, 227, 228, 230, 232}
 # Perhaps user namespaces are not allowed.
 NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 96, 97, 217, 225, 226}
+CARD_IS_NEW = ('Your account may use the sound card only since a short time, and the player cannot use it yet: '
+               'systemd still runs with the rights that your account had before.')
 # The player never starts a program without the limits that it should have, so it plays nothing then.
 LIMIT_ERRORS = {error: (f'The player could not limit what {program} may do, so it did not start it. Play again. If '
                         f'this stays, restart the player: systemctl --user restart {UNIT}')
@@ -1911,6 +1914,8 @@ class Installer:
         elif error:
             return [f'The audio device {shown(device)} could not be opened: {shown(error)}']
         entry['sound'] = kind
+        if kind == 'direct' and self.card_is_new():
+            return [f'{CARD_IS_NEW} Restart the computer, then run this again.']
         if kind == 'direct' or kind in SOUND and (self.allow_sound_server or kind == before):
             return []
         if kind in SOUND:
@@ -3291,6 +3296,41 @@ class Installer:
             with shielded():
                 self.tidy()
 
+    def card_is_new(self):
+        """Whether this shell may use the sound card through a group that the player's service does not have.
+
+        The user's systemd gives its own groups to the player. It keeps those from its start, and goes on while any
+        login of the user is open. False also if that cannot be told.
+        """
+        code, out, _ = self.run(['systemctl', 'show', '--property=MainPID', '--value', f'user@{self.uid}.service'], 10)
+        try:
+            status = (self.processes / str(int(out)) / 'status').read_text() if code == 0 else ''
+            theirs = {int(number) for line in status.splitlines() if line.startswith(('Gid:', 'Groups:'))
+                      for number in line.split()[1:]}
+        except (OSError, ValueError):
+            return False
+        if not theirs:
+            return False
+        for card in self.card_folder.glob('pcm*p'):
+            try:
+                info = os.stat(card)
+                by_group = info.st_mode & 0o060 == 0o060 and info.st_gid in {os.getegid(), *os.getgroups()} - theirs
+                otherwise = info.st_mode & 0o006 == 0o006 or info.st_uid == self.uid or self.allowed_by_name(card)
+                if by_group and not otherwise:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def allowed_by_name(self, path):
+        """Whether the system lets this user open a device as a person, as for whoever sits at the computer."""
+        try:
+            entries = os.getxattr(path, 'system.posix_acl_access')[4:]
+        except OSError:
+            return False
+        return any(tag == 2 and rights & 6 == 6 and who == self.uid  # 2: a user by number. 6: read and write.
+                   for tag, rights, who in struct.iter_unpack('<HHI', entries))
+
     def sound_users(self):
         """Which programs hold a sound output now, as far as the system says, and what to do about it."""
         names = set()
@@ -3994,7 +4034,8 @@ class Installer:
                 if player.get('error') in LIMIT_ERRORS:
                     problems.append(LIMIT_ERRORS[player['error']])
                 elif player.get('error') in ('output_unavailable', 'output_failed'):
-                    problems += [self.sound_users(), self.sound_help(active)]
+                    problems += ([f'{CARD_IS_NEW} Restart the computer.'] if active['sound'] == 'direct'
+                                 and self.card_is_new() else [self.sound_users(), self.sound_help(active)])
             self.say(self.command_help())
             self.explain_linger()
         if raw and why or last and not last['proven']:

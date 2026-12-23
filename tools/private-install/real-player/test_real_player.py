@@ -8,19 +8,21 @@ No stand-in anywhere: the installer builds the engine, systemd runs it, and the 
 into ALSA's loopback card. Its other end is recorded and compared with the source, sample by sample. Synthetic
 sound only. Runs only in a throwaway machine that debian-13-vm starts: it installs a service for this user.
 """
-import array, json, math, os, re, signal, subprocess, sys, tempfile, time, unittest
+import array, contextlib, json, math, os, re, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 INSTALLER = Path(sys.argv[1]).resolve() / 'tools/private-install/private_install.py'
 CLIENT = Path.home() / '.local/bin/cassist-engine'
 SERVICE = 'cassist-player.service'
+ADDRESS = '127.0.0.1:18443'
 CARD = 'plughw:CARD=Loopback'
 RATE, FRAME = 48000, 4  # 16 bits, two channels.
 SECONDS = 5
 # The loopback card loses the end of a stream that is not a whole number of periods: aplay alone does too.
 CARD_LOSES = 2400
-# After a jump, sound that was already queued may still be heard for a moment, but not for longer than this.
-QUEUED = RATE // 2
+# After resume and a jump right behind it, a moment of the old place may be heard. Older players went on for up to
+# 0.34 s, and this one was silent at once in every recording.
+QUEUED = RATE // 10
 # Up to so long after the end, it also repeats a little of what is still in the recorder's buffer: aplay alone does too.
 RECORDER_BUFFER = 24000
 CODECS = {'1 one.flac': ['flac'], '2 two.mp3': ['libmp3lame', '-b:a', '256k'],
@@ -144,6 +146,12 @@ class RealPlayer(unittest.TestCase):
         self.assertEqual((ended['state'], ended['error'], recorder.said), ('stopped', None, ''))
         return recorder.sound
 
+    def wait_for_service(self):
+        end = time.monotonic() + 30
+        while run(CLIENT, 'player', 'status').returncode:
+            self.assertLess(time.monotonic(), end, 'The service does not answer after a start.')
+            time.sleep(.2)
+
     def assert_heard(self, recorded, name, start=0, may_lose=CARD_LOSES):
         """The whole file, every sample. Returns where it ends."""
         sound = self.sounds[name]
@@ -190,7 +198,10 @@ class RealPlayer(unittest.TestCase):
                 self.assert_heard_alone(self.record(f'Album/{name}'), name)
 
     def test_a_folder_is_heard_in_order_without_a_gap(self):
-        recorded, end = self.record('Album'), None
+        self.assert_album(self.record('Album'))
+
+    def assert_album(self, recorded):
+        end = None
         for name in CODECS:  # By number: 2 before 10.
             began = place(recorded, self.sounds[name], end or 0)
             if end is None:
@@ -230,11 +241,73 @@ class RealPlayer(unittest.TestCase):
 
     def test_it_plays_again_after_a_restart(self):
         output('systemctl', '--user', 'restart', SERVICE)
-        end = time.monotonic() + 30
-        while run(CLIENT, 'player', 'status').returncode:
-            self.assertLess(time.monotonic(), end, 'It does not answer after a restart.')
-            time.sleep(.2)
+        self.wait_for_service()
         self.assert_heard_alone(self.record('Album/11 four.wav'), '11 four.wav')
+
+    @contextlib.contextmanager
+    def network_control(self, *before):
+        """The same player, started by hand: the installer does not offer network control yet."""
+        output('systemctl', '--user', 'stop', SERVICE)
+        with tempfile.TemporaryDirectory(dir=Path.home()) as folder, tempfile.TemporaryFile() as errors:
+            state = Path(folder, 'state')
+            state.mkdir(0o700)
+            server = subprocess.Popen(
+                [*before, CLIENT, 'player', 'serve', '--library', self.music, '--device', CARD, '--ffmpeg',
+                 '/usr/bin/ffmpeg', '--aplay', '/usr/bin/aplay', '--state', state, '--lan-address', ADDRESS],
+                stdout=subprocess.DEVNULL, stderr=errors)
+            try:
+                end = time.monotonic() + 30
+                while run(CLIENT, 'player', 'status').returncode:
+                    self.assertIsNone(server.poll(), 'The player with network control ended.')
+                    self.assertLess(time.monotonic(), end, 'The player with network control does not answer.')
+                    time.sleep(.2)
+                until(lambda now: (now.get('lan') or {}).get('state') == 'running')
+                yield
+                self.assertEqual(status()['lan']['state'], 'running')
+            finally:
+                server.send_signal(signal.SIGINT)
+                try:
+                    server.wait(30)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(30)
+                    raise
+                finally:  # The next test needs the service, whatever happened here.
+                    state.chmod(0o700)  # The player closes it, and then it could not be removed.
+                    output('systemctl', '--user', 'start', SERVICE)
+                    self.wait_for_service()
+
+    def test_network_control_plays_with_limits_on_both_programs(self):
+        with self.network_control():
+            with Recorder() as recorder:
+                player('play', 'Album')
+                until(lambda now: now['renderedPositionMs'] > 500)
+                for name in ('ffmpeg', 'aplay'):
+                    found = output('pgrep', '-u', os.getuid(), '-x', name).decode().split()
+                    self.assertTrue(found, f'{name} does not run.')
+                    for process in found:
+                        limits = Path(f'/proc/{process}/status').read_text()
+                        self.assertIn('NoNewPrivs:\t1\n', limits, name)
+                        self.assertIn('Seccomp:\t2\n', limits, name)
+                ended = until(lambda now: now['state'] in ('stopped', 'failed'), 60)
+            self.assertEqual((ended['state'], ended['error'], recorder.said), ('stopped', None, ''))
+            self.assert_album(recorder.sound)
+
+    def test_network_control_refuses_aplay_nothing_that_it_needs(self):
+        """Every call is written down, from the first one of each program."""
+        # -D: otherwise this would have to end strace, which ignores that, and not the player.
+        with tempfile.NamedTemporaryFile() as trace:
+            with self.network_control('strace', '-D', '-f', '-Y', '-qq', '-e', 'signal=none', '-o', trace.name):
+                player('play', 'Album/11 four.wav')
+                until(lambda now: now['renderedPositionMs'] > 2000)
+                player('stop')
+            end = time.monotonic() + 30
+            while not run('pgrep', '-u', os.getuid(), '-x', 'strace').returncode:  # It writes the rest.
+                self.assertLess(time.monotonic(), end, 'strace does not end.')
+                time.sleep(.1)
+            calls = [line for line in trace.read().decode(errors='replace').splitlines() if '<aplay>' in line]
+        self.assertGreater(len(calls), 100, 'aplay was not watched.')
+        self.assertEqual([line for line in calls if 'ENOSYS' in line], [])
 
 
 if __name__ == '__main__':

@@ -4,17 +4,202 @@ The Cassist integration shows one [local music player](local-player.md) as a
 media player: title, position, buttons and Browse media. It talks to the player
 directly on your network. It needs no account and no cloud.
 
-**Not released yet.** The integration needs Home Assistant 2026.10.4 or newer and
-a player that can be paired. This page describes what it does once both exist.
-Install it only from a published release, or earlier if the owner of this project has
-explicitly allowed it for your Home Assistant. For that case, see
-[a private trial by hand](#a-private-trial-by-hand).
+You need Home Assistant 2026.10.4 or newer, and the player of the same version on the
+computer that plays the music. [Install Cassist](#install) says how to get both. Until the
+first version is on the [releases page](https://github.com/troykelly/cassist/releases),
+there is only [a trial of one commit](#a-trial-of-one-commit).
 
 **Pairing needs a player version that supports network control, with network control
 switched on.** If `cassist-engine player pair` gives no code, it says why: follow what it
 says. A player that does not know the command is too old.
-The [player's guide](local-player.md#pairing-devices) says how to switch network control
-on.
+With the installer, `./install lan on --address ADDRESS` in the release folder
+[switches it on](private-install.md#network-control).
+
+## Install
+
+### Before you start
+
+- Make a backup of Home Assistant, and keep a copy of it somewhere else.
+- Home Assistant must reach the address and port that you give to `lan on`, or to the player
+  with `--lan-address`. If the music computer has a firewall, allow that TCP port from your
+  home network only. **Never forward the port in your router**, and never open it to the
+  internet.
+- **Turn network control on with the installer.** Starting the player by hand instead is not
+  recommended: a harmful music file could then do more. Play only files from sources that you
+  trust, and read [what network control risks](#what-network-control-risks) first.
+- Home Assistant needs the internet when you first add Cassist, because it then downloads
+  the Python packages that Cassist needs. It needs them again in a new container, and
+  after an update of Home Assistant on Operating System.
+
+### From a release
+
+First install the player: see the [installer's guide](private-install.md#from-a-release).
+
+Then switch network control on, in the folder of the release:
+
+```sh
+./install lan on --address 192.168.1.20
+```
+
+Use the address of the music computer in your home network: `ip -4 address` lists them. The
+player must use a sound card directly, with a device that begins with `plughw:`.
+
+Then install the integration, with HACS or by hand.
+
+**Install the same version of both.** Other combinations are not tested. Update the player
+first, then the integration. In between, they may not connect. If Home Assistant says that
+the versions do not match, update both.
+
+Home Assistant writes the version in another form: it shows release `2026.12.24.1` as
+`2026.1224.1`, and preview 1 of it as `2026.1224.1-preview.1`. HACS and GitHub show the
+release's own name.
+
+#### With HACS
+
+If HACS is not installed yet, install [by hand](#by-hand).
+
+1. In HACS, open the three-dot menu and select **Custom repositories**.
+2. Under **Add custom repository URL**, enter `https://github.com/troykelly/cassist`. Under
+   **Type**, choose **Integration**. Then add it.
+3. Open Cassist in HACS and select **Download**. **Is there only a preview so far,** with
+   `-preview` in its name on the
+   [releases page](https://github.com/troykelly/cassist/releases)? Then first open
+   **Need a different version?** in the download window, select **Show beta versions**, and
+   choose it. Without that, HACS reports an error.
+4. Restart Home Assistant.
+5. [Pair your player](#pair-your-player).
+
+HACS offers new releases as updates. **Update the player first,** then accept the update, and
+restart Home Assistant. Your pairing stays.
+
+HACS does not offer previews by default: choose each one as in step 3. **If you use a
+preview, look at the version before you accept an update from HACS:** it can offer an older
+release as an update.
+
+#### By hand
+
+1. Download `cassist-home-assistant.zip` and `SHA256SUMS` from the
+   [releases](https://github.com/troykelly/cassist/releases) into one folder, and
+   [check the download](#check-the-download).
+2. In the configuration folder of Home Assistant, the one with `configuration.yaml`,
+   delete the folder `custom_components/cassist` if there is one. **Do not unpack over it**:
+   files that the new version no longer has would stay.
+3. Make a new, empty folder `custom_components/cassist` and unpack the ZIP into it. The
+   file `manifest.json` must then be directly in that folder.
+4. Restart Home Assistant. An update keeps your pairing. The first time,
+   [pair your player](#pair-your-player).
+
+There are no automatic updates if you install by hand.
+
+| Home Assistant | Configuration folder | Restart |
+| --- | --- | --- |
+| Operating System | `/config`, for example in the app Terminal & SSH | In the settings of Home Assistant |
+| Container | The folder on your computer that the container sees as `/config` | Restart the container. A new container downloads the Python packages again |
+| Core in a Python environment | Usually `.homeassistant` in the home folder of its user | Restart its service |
+
+The files must be readable for the user that runs Home Assistant.
+
+### Check the download
+
+On Linux, run this in the folder with both files. It shows whether the ZIP was damaged on
+the way:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+It does not notice a forged file. To see whether the file really comes from this project,
+you need the [GitHub CLI](https://cli.github.com), signed in to any GitHub account. Keep
+every option:
+
+```sh
+gh attestation verify cassist-home-assistant.zip --repo troykelly/cassist \
+  --cert-identity https://github.com/troykelly/cassist/.github/workflows/release-publish.yml@refs/heads/main \
+  --source-ref refs/heads/main --deny-self-hosted-runners
+```
+
+If the first command reports an error, download the files again. If the second one does,
+check that you are signed in to GitHub. If you are, do not install the file.
+
+### If a new version causes trouble
+
+If a newer version is already out, install that one first: faults are fixed by a new version,
+and a published one is never changed.
+
+Otherwise you can go back, unless this was your first version. Do both, so that they have the
+same version again: first the player, then the integration.
+
+1. In the folder of the newest release that you installed, run `./install status`. It has two
+   lines such as
+
+   ```text
+   Active version: 2026.12.24.1, commit ...
+   Rollback version: 2026.12.24.1-preview.1, commit ...
+   ```
+
+   The player would go back to the second one. `none` means that there is nothing to go back
+   to. If both name the same version, you changed a setting since the update, and going back
+   would only bring back that setting. Then
+   [ask](https://github.com/troykelly/cassist/issues) before you go on.
+2. In the same folder, run `./install rollback` once. A second time would undo it. Then run
+   `./install status` again: "Active version" is what you have now.
+3. Put the same version of the integration back, with HACS or by hand as above, and restart
+   Home Assistant. HACS shows a general warning there. Home Assistant writes the version in
+   its other form, here `2026.1224.1-preview.1`.
+
+Your pairing normally still works. If Cassist then says that it could not read its pairings,
+the older version does not know the newer file. Install the newer version again: Cassist has
+kept the file. From the second release on, the release notes say whether going back keeps the
+pairing.
+
+**Or restore your backup of Home Assistant,** and take the player back as above. If you have
+paired again since then, the backup brings back the older pairing. It works until it ends, or
+until you remove it on the player. After that, Home Assistant asks you to pair again.
+
+### A trial of one commit
+
+**This is not a release.** You can try a commit on your own Home Assistant, but **make a
+backup first**, and keep a copy of it somewhere else. There are no automatic updates.
+
+The player must come from the same commit. If you use the installer, update it from that
+commit first. In a checkout, the installer is `tools/private-install/private_install.py`:
+write that where this page says `./install`. If you start the player by hand instead, stop
+the service after the update, because an update starts it again.
+
+Run this in the configuration folder of Home Assistant, the one with
+`configuration.yaml`. Put the whole number of the commit in the first line:
+
+```sh
+COMMIT=PUT-THE-COMMIT-HERE
+test -f configuration.yaml &&
+echo "$COMMIT" | grep -Eqx '[0-9a-f]{64}' &&
+mkdir cassist-new &&
+curl -fL -o cassist-new/cassist.tar.gz "https://github.com/troykelly/cassist/archive/$COMMIT.tar.gz" &&
+tar -xzf cassist-new/cassist.tar.gz -C cassist-new &&
+rm -r "cassist-new/cassist-$COMMIT/custom_components/cassist/tests" &&
+echo "$COMMIT" > "cassist-new/cassist-$COMMIT/custom_components/cassist/installed-commit.txt" &&
+mkdir -p custom_components &&
+{ test ! -e custom_components/cassist || mv custom_components/cassist cassist-new/old; } &&
+mv "cassist-new/cassist-$COMMIT/custom_components/cassist" custom_components/ &&
+rm -r cassist-new && echo "Installed $COMMIT"
+```
+
+It replaces the old files only after the new ones have arrived. If it does not end with
+`Installed`, do not restart Home Assistant:
+
+1. Check that you are in the right folder, and that `COMMIT` is the whole number, 64
+   digits and letters from a to f.
+2. If there is a folder `cassist-new/old` and no `custom_components/cassist`, put the old
+   files back: `mv cassist-new/old custom_components/cassist`
+3. Delete the folder `cassist-new`, and run all the lines again.
+
+After `Installed`, restart Home Assistant completely. An update keeps your pairing.
+
+To see which commit is installed, run `cat custom_components/cassist/installed-commit.txt`
+in the same folder. Home Assistant shows version 0.0.0 for every commit.
+
+**Begin with a view-only pairing**, with `cassist-engine player pair --view-only`. When
+the title and status look right, [pair again](#pair-again) with control.
 
 ## Pair your player
 
@@ -132,106 +317,34 @@ What Cassist adds to the diagnostics file is the state of the connection and the
 counts and delays: no titles, addresses, codes or keys. Home Assistant adds facts about
 itself and its open repairs. Those can contain the name that you gave the player.
 
-## A private trial by hand
+## Remove Cassist
 
-**This is not a release.** Do it only if the owner of this project has allowed it for your
-Home Assistant, in writing and for one exact commit. There are no automatic updates.
-
-### Before you start
-
-- Make a backup of Home Assistant, and keep a copy of it somewhere else.
-- Home Assistant must reach the address and port that you give to `lan on`, or to the player
-  with `--lan-address`. If the music computer has a firewall, allow that TCP port from your
-  home network only. **Never forward the port in your router**, and never open it to the
-  internet.
-- **Use the [private installer](private-install.md#network-control) and its command
-  `lan on`.** Starting the player by hand with network control is possible, but **not
-  recommended**, because it then runs without the protection of that service. The program
-  that decodes your music has limits, so a damaged or hostile music file that takes it over
-  cannot reach the player's secret key or pair a device. It could still read your other
-  files. The program that plays the sound has limits too, if you use a `plughw:` device. But
-  if that one is taken over, it could change other files of your user, and what it leaves
-  there may later run without limits and reach the secret key. Read the security limit in
-  the [player's guide](local-player.md#pairing-devices) first.
-- If you start it by hand anyway: only one player can run for your user. So stop the service
-  with `systemctl --user stop cassist-player`, and start the player by hand as that guide
-  shows. It ends with its terminal. After the trial, press Ctrl+C there and run
-  `systemctl --user start cassist-player`. The service also starts by itself at your next
-  login or restart.
-- The player must come from the same commit. If you use the installer, update it from that
-  commit first. If you start the player by hand instead, stop the service after that,
-  because an update starts it again.
-- Home Assistant needs the internet when you first add Cassist, because it then downloads
-  the Python packages that Cassist needs. It needs them again in a new container, and
-  after an update of Home Assistant on Operating System.
-
-### Install or update
-
-Run this in the configuration folder of Home Assistant, the one with
-`configuration.yaml`. Put the whole number of the allowed commit in the first line:
-
-```sh
-COMMIT=PUT-THE-COMMIT-HERE
-test -f configuration.yaml &&
-echo "$COMMIT" | grep -Eqx '[0-9a-f]{64}' &&
-mkdir cassist-new &&
-curl -fL -o cassist-new/cassist.tar.gz "https://github.com/troykelly/cassist/archive/$COMMIT.tar.gz" &&
-tar -xzf cassist-new/cassist.tar.gz -C cassist-new &&
-rm -r "cassist-new/cassist-$COMMIT/custom_components/cassist/tests" &&
-echo "$COMMIT" > "cassist-new/cassist-$COMMIT/custom_components/cassist/installed-commit.txt" &&
-mkdir -p custom_components &&
-{ test ! -e custom_components/cassist || mv custom_components/cassist cassist-new/old; } &&
-mv "cassist-new/cassist-$COMMIT/custom_components/cassist" custom_components/ &&
-rm -r cassist-new && echo "Installed $COMMIT"
-```
-
-It replaces the old files only after the new ones have arrived. If it does not end with
-`Installed`, do not restart Home Assistant:
-
-1. Check that you are in the right folder, and that `COMMIT` is the whole number, 64
-   digits and letters from a to f.
-2. If there is a folder `cassist-new/old` and no `custom_components/cassist`, put the old
-   files back: `mv cassist-new/old custom_components/cassist`
-3. Delete the folder `cassist-new`, and run all the lines again.
-
-After `Installed`, restart Home Assistant completely. An update keeps your pairing.
-
-To see which commit is installed, run `cat custom_components/cassist/installed-commit.txt`
-in the same folder. Home Assistant shows version 0.0.0 for every commit.
-
-| Home Assistant | Configuration folder | Restart |
-| --- | --- | --- |
-| Operating System | `/config`, for example in the app Terminal & SSH | In the settings of Home Assistant |
-| Container | The folder on your computer that the container sees as `/config` | Restart the container. A new container downloads the Python packages again |
-| Core in a Python environment | Usually `.homeassistant` in the home folder of its user | Restart its service |
-
-The files must be readable for the user that runs Home Assistant.
-
-**Begin with a view-only pairing**, with `cassist-engine player pair --view-only`. When
-the title and status look right, [pair again](#pair-again) with control.
-
-### Remove
-
-**Remove the player first, then the files.** Home Assistant deletes the key only while
-Cassist is installed.
+**Remove the player in Home Assistant first, then the files, also with HACS.** Home
+Assistant deletes the key only while Cassist is installed.
 
 1. Go to **Settings > Devices & services > Cassist**, open the upper three dots beside
    the player's name and select **Delete**. Do this for every Cassist player.
 2. Look under **Settings > System > Repairs** and do what any Cassist repair says. Then
-   delete the folder `custom_components/cassist`, and restart Home Assistant.
+   remove Cassist in HACS (its three dots, **Remove**), or delete the folder `custom_components/cassist`, and restart
+   Home Assistant.
 3. On the music computer, remove the pairing, as shown under
    [Old pairings stay on the player](#old-pairings-stay-on-the-player).
 
-If you deleted the files first, Home Assistant reports "Integration cassist not found":
+If HACS warns that Cassist is still configured, do not select **Ignore**. Select **Go to
+integrations** and begin with step 1.
+
+### If you deleted the files first
+
+Home Assistant then reports "Integration cassist not found":
 
 - **The player is still listed in Home Assistant:** do not select "Remove previous
-  configurations". Install the same commit again, restart, and then follow the three steps
-  above.
+  configurations". Install the same version again, restart, and then follow the three steps
+  under [Remove Cassist](#remove-cassist).
 - **You have removed it already:** the key is still in the file `cassist.pairings` in the
   folder `.storage`. Remove the pairing on the music computer. The key is useless then,
   also in backups, so you do not have to do anything else.
 
-  If you also want to delete the key, install the allowed commit again, restart, and open
+  If you also want to delete the key, install the same version again, restart, and open
   the window to add a Cassist player. You can close it without pairing. If no Cassist
   player is listed in Home Assistant, Cassist then normally deletes all its old keys, and a
   repair tells you what to check on the music computer. It keeps a file from a newer
@@ -247,7 +360,25 @@ If you deleted the files first, Home Assistant reports "Integration cassist not 
   with `core.config_entries.corrupt`. Change nothing in `.storage` by hand, and rely on
   removing the pairing on the music computer.
 
-### What was tried
+## What network control risks
+
+**Use the [private installer](private-install.md#network-control) and its command
+`lan on`.** Starting the player by hand with network control is possible, but **not
+recommended**, because it then runs without the protection of that service. The program that
+decodes your music has limits, so a damaged or hostile music file that takes it over cannot
+reach the player's secret key or pair a device. It could still read your other files. The
+program that plays the sound has limits too, if you use a `plughw:` device. But if that one
+is taken over, it could change other files of your user, and what it leaves there may later
+run without limits and reach the secret key. Read the security limit in the [player's
+guide](local-player.md#pairing-devices) first.
+
+If you start it by hand anyway: only one player can run for your user. So stop the service
+with `systemctl --user stop cassist-player`, and start the player by hand as that guide
+shows. It ends with its terminal. Afterwards, press Ctrl+C there and run
+`systemctl --user start cassist-player`. The service also starts by itself at your next login or
+restart.
+
+## What was tried
 
 Installing, updating and both orders of removal were tried with Home Assistant Core
 2026.12.2 and 2026.10.4, in a Python environment and with a test player.
@@ -262,5 +393,12 @@ Once more in a browser, with player and Home Assistant in two separate networks 
 computer, and with a virtual sound card: the buttons, with the sound compared to the files,
 and a connection that breaks and comes back.
 
-Not tried: Operating System, Container, the download of the Python packages, two separate
-computers, a real phone, and real sound.
+Once more with the player that the installer had set up, on Debian 13: `lan on`, pairing,
+the buttons, a restart of the player, `lan off`, and removal.
+
+Going back to an older version was tried with a player that a test program imitates: a
+restored backup with 2026.12.2 and 2026.10.4, an older integration only with 2026.12.2.
+
+Not tried: HACS, the commands that check a download with a release of ours, a player and an
+integration of different versions, Operating System, Container, the download of the Python
+packages, two separate computers, a real phone, and real sound.

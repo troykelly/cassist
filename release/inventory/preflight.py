@@ -136,7 +136,7 @@ def scope(targets, released, exists):
     """
     object_keys(targets, REQUIRED, "inventory targets", extra=True)
     require(isinstance(released, (set, frozenset)), "released targets: expected a set")
-    included = set()
+    included, not_ready = set(), []
     for name, row in sorted(targets.items()):
         require(match(IDENTIFIER, name), "inventory: invalid target identifier")
         object_keys(row, ("status", *STEPS, *MANIFEST_FIELDS), name)
@@ -150,13 +150,16 @@ def scope(targets, released, exists):
         for step in STEPS:
             unique_list(row[step], relative_path, f"{name} {step}")
         if status != "ready":
-            require(name not in released, f"{name}: status {status} is not ready, but it was released before")
-            require(name not in ALWAYS, f"{name}: status {status} is not ready, but every release needs it")
+            if name in released:
+                not_ready.append(f"{name}: status {status} is not ready, but it was released before")
+            elif name in ALWAYS:
+                not_ready.append(f"{name}: status {status} is not ready, but every release needs it")
             continue
         for step in STEPS:
             require(row[step], f"{name} {step}: missing path")
             require(all(exists(path) for path in row[step]), f"{name} {step}: missing candidate file")
         included.add(name)
+    require(not not_ready, "; ".join(not_ready))
     require(released <= included, "a released target is missing from the inventory")
     return frozenset(included)
 
