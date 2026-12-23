@@ -240,6 +240,22 @@ class OrphanedKeyTest(InterruptedCase):
         await self.settled()
         self.assertEqual(self.stored()["pairings"].keys(), {old, entry.data["pairing"]})
 
+        # What it is kept for: a restored older list still names the old key.
+        await self.stop()
+        path = Path(self.config, ".storage", "core.config_entries")
+        newer = path.read_text(encoding="utf-8")
+        path.write_text(newer.replace(entry.data["pairing"], old), encoding="utf-8")
+        await self.boot()
+        await self.shows("working")
+        await self.settled()
+        await self.call("media_stop")
+        self.assertEqual(self.sent(), ["stop"])
+        self.assertEqual(len(self.tokens()), 2)
+        await self.stop()
+        path.write_text(newer, encoding="utf-8")
+        await self.boot()
+        await self.shows("working")
+
         # Once the copy is gone, a minute after the next start is enough.
         await self.stop()
         copy.unlink()
