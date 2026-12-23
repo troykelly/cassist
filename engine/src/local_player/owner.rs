@@ -178,7 +178,7 @@ fn carry_out(
     Ok(Zeroizing::new(text))
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
@@ -633,6 +633,16 @@ Wait a few seconds. Then run this again."
     text
 }
 
+/// What is wrong with the state folder, for commands that need no player.
+pub(super) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
+    let (cause, step) = lan_reason(reason)?;
+    let step = match step {
+        Step::Restart(text) | Step::Follow(text) | Step::Retries(text) => text,
+        Step::Check => "Wait a few seconds. Then run this again.",
+    };
+    Some(format!("{cause}\n{step}").into())
+}
+
 /// Why network control does not run, and what to do.
 pub(super) fn lan_failed(reason: &str) -> String {
     let (cause, step) = lan_reason(reason).unwrap_or_else(|| {
@@ -873,7 +883,7 @@ damaged music file could reach the player's key until this is solved.",
         ),
         "identity_key_damaged" => ("The player's key is damaged.", Restart(BACKUP)),
         "restore_unfinished" => (
-            "A backup was not restored completely into the player's state folder.",
+            "The music plays. A backup was not restored completely into the state folder.",
             Follow(
                 "\
 1. Stop the player itself.
@@ -881,9 +891,9 @@ damaged music file could reach the player's key until this is solved.",
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
 2. Run the same \"player restore\" command again, with the same backup file and
-   the same choice. It goes on where it stopped. If it refuses each time, run
-   chmod 700 FOLDER, where FOLDER is what the option --state names, and try again.
-3. Start the player.
+   the same options. It goes on where it stopped. If it refuses, follow the
+   reason that it gives.
+3. Start the player only once the restore says that everything is back.
    With the installer's service: systemctl --user start cassist-player",
             ),
         ),

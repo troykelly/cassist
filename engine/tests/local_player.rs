@@ -1331,6 +1331,87 @@ fn a_running_player_makes_a_backup() {
     assert!(content.windows(key.len()).any(|part| part == key));
 }
 
+/// The disk is lost, and the player gets its key back.
+#[test]
+fn a_stopped_player_is_backed_up_and_restored() {
+    let (mut fixture, address) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let [state, file, second] = ["state", "one.backup", "two.backup"].map(|name| {
+        let path = fixture.path(name);
+        path.to_str().unwrap().to_owned()
+    });
+    // While it runs, the other form is the right one, and nothing can be restored.
+    let (made, _, stderr) = fixture.client(&["backup", "--state", &state, &file]);
+    assert!(!made && stderr.contains("The player runs."), "{stderr}");
+    assert!(fixture.client(&["backup", &file]).0);
+    let restore = ["restore", "--state", &state, "--with-pairings", &file];
+    let (restored, _, stderr) = fixture.client(&restore);
+    assert!(!restored && stderr.contains("The player runs."), "{stderr}");
+    fixture.signal_server(Signal::SIGTERM);
+
+    let (made, _, stderr) = fixture.client(&["backup", "--state", &state, &second]);
+    assert!(made, "{stderr}");
+    let mode = |path: &str| fs::metadata(path).unwrap().mode() & 0o7777;
+    assert_eq!((mode(&state), mode(&second)), (0o400, 0));
+    let key = |fixture: &Fixture| {
+        let state = fixture.path("state");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::read(state.join("identity/key.der")).unwrap()
+    };
+    let before = key(&fixture);
+
+    // Without a choice, it only explains.
+    let (restored, _, stderr) = fixture.client(&["restore", &file]);
+    assert!(!restored && stderr.contains("Nothing was changed yet."));
+    for (file, choice) in [(&file, "--with-pairings"), (&second, "--without-pairings")] {
+        // An existing key is never replaced, and another folder never touched.
+        let (restored, _, stderr) = fixture.client(&["restore", "--state", &state, choice, file]);
+        // It is the same key, so nothing is left to do, or the pairings would stay.
+        assert_eq!(restored, choice == "--with-pairings", "{stderr}");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&state).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let (restored, stdout, stderr) =
+            fixture.client(&["restore", "--state", &state, choice, file]);
+        assert!(restored, "{stderr}");
+        assert!(stdout.starts_with("The key"), "{stdout}");
+        assert_eq!((mode(&state), mode(file)), (0o400, 0));
+        assert!(key(&fixture) == before);
+    }
+    fixture.start();
+    let expected = json!({"state": "running", "address": address});
+    fixture.wait("network control again", |fixture| {
+        fixture.status()["lan"] == expected
+    });
+    let (_, log) = fixture.signal_server(Signal::SIGTERM);
+    assert_eq!(log, "", "no new key");
+}
+
+/// A name by mistake must not close or change an ordinary folder.
+#[test]
+fn an_ordinary_folder_is_left_alone() {
+    let fixture = Fixture::idle();
+    let folder = fixture.path("library");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = fixture.path("player.backup");
+    let args = [
+        "backup",
+        "--state",
+        folder.to_str().unwrap(),
+        file.to_str().unwrap(),
+    ];
+    let (made, _, stderr) = fixture.client(&args);
+    assert!(
+        !made && stderr.contains("There is no key of a player"),
+        "{stderr}"
+    );
+    assert!(!file.exists());
+    assert_eq!(fs::metadata(&folder).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+}
+
 #[test]
 fn a_backup_that_is_refused_leaves_no_file() {
     let fixture = Fixture::started();

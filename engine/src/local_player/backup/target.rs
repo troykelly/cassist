@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The file that the owner named.
 
-use super::{Archive, MAX_FILE};
+use super::{spool::in_memory, Archive, MAX_FILE};
 use std::{
     fs::{File, OpenOptions, Permissions},
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -33,7 +33,7 @@ impl Target {
             .read(true)
             .write(true)
             .create_new(true)
-            .mode(0)
+            .mode(0o0)
             .open(path)
             .map_err(failed)?;
         let target = Self {
@@ -41,7 +41,11 @@ impl Target {
             path: path.to_owned(),
             is_finished: false,
         };
-        let set = target.file.set_permissions(Permissions::from_mode(0));
+        // It would be gone after a restart.
+        if in_memory(&target.file) {
+            return Err("backup_disk_in_memory");
+        }
+        let set = target.file.set_permissions(Permissions::from_mode(0o0));
         let mode = target.file.metadata().map(|file| file.permissions().mode());
         // Some disks accept a mode and forget it, and nothing stops root.
         let holds = set.is_ok()
@@ -54,6 +58,17 @@ impl Target {
         }
     }
 
+    /// For a stopped player, whose key this process has read itself.
+    pub(in crate::local_player) fn write(
+        mut self,
+        content: &[u8],
+    ) -> Result<Archive, &'static str> {
+        self.file
+            .write_all(content)
+            .map_err(|error| category(&error))?;
+        self.check()
+    }
+
     /// Copies the content, checks all of it, and returns once it would survive a
     /// power cut. Between two files, Linux copies inside the kernel.
     pub(in crate::local_player) fn fill(
@@ -63,6 +78,10 @@ impl Target {
         source.rewind().map_err(|_| "client_io")?;
         let mut source = source.take(MAX_FILE as u64 + 1);
         io::copy(&mut source, &mut self.file).map_err(|error| category(&error))?;
+        self.check()
+    }
+
+    fn check(mut self) -> Result<Archive, &'static str> {
         self.file.sync_all().map_err(|error| category(&error))?;
         self.file.rewind().map_err(|error| category(&error))?;
         // Never grows, which would leave a copy of the key behind.
@@ -102,7 +121,7 @@ fn category(error: &io::Error) -> &'static str {
 mod tests {
     use super::*;
     use crate::local_player::{identity::Exported, Scratch};
-    use std::{fs, io::Write, os::unix::fs::MetadataExt};
+    use std::{fs, os::unix::fs::MetadataExt};
 
     #[test]
     fn a_finished_file_is_whole_and_shut() {
@@ -142,6 +161,10 @@ mod tests {
         let filled = Target::new(&path).unwrap().fill(&mut cut);
         assert_eq!(filled.err(), Some("invalid_response"));
         assert!(!path.exists());
+        let memory = Scratch::in_memory();
+        let gone = Target::new(&memory.0.join("player.backup"));
+        assert_eq!(gone.err(), Some("backup_disk_in_memory"));
+        assert_eq!(fs::read_dir(&memory.0).unwrap().count(), 0);
         let missing = Target::new(&scratch.0.join("missing/player.backup"));
         assert_eq!(missing.err(), Some("backup_folder_missing"));
     }

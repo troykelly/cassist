@@ -82,7 +82,7 @@ pub(in crate::local_player) fn take(directory: &Path, name: &str, owner: u32) ->
     if !expected {
         return Err(refused());
     }
-    file.set_permissions(Permissions::from_mode(0))?;
+    file.set_permissions(Permissions::from_mode(0o0))?;
     std::fs::remove_file(&path)?;
     // Not another file that was put there, and no second name.
     let left = file.metadata()?;
@@ -92,7 +92,7 @@ pub(in crate::local_player) fn take(directory: &Path, name: &str, owner: u32) ->
     Ok(file)
 }
 
-fn in_memory(file: &File) -> bool {
+pub(super) fn in_memory(file: &File) -> bool {
     fstatfs(file).is_ok_and(|found| found.filesystem_type() == TMPFS_MAGIC)
 }
 

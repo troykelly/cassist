@@ -330,6 +330,33 @@ fn a_mark_that_is_left_beside_the_key_changes_nothing_else() {
     assert!(!state.path("pairings/restore.mark").exists());
 }
 
+/// Its owner would be shut out of a folder that was named by mistake.
+#[test]
+fn an_ordinary_folder_is_neither_used_nor_shut() {
+    let state = Synthetic::new();
+    fs::write(state.path("letter"), "").unwrap();
+    assert_eq!(Backup::new().run(&state, true), Err(Error::NotEmpty));
+    assert_eq!(mode(&state), 0o700);
+    assert_eq!(fs::read_dir(state.path("")).unwrap().count(), 1);
+}
+
+/// Also after an error once the key was written.
+#[test]
+fn a_failure_with_the_key_in_place_closes_the_folder() {
+    let backup = Backup::new();
+    fault::start(None);
+    backup.run(&Synthetic::new(), true).unwrap();
+    let steps = fault::finish();
+    let renamed = steps.iter().rposition(|&step| step == Step::Rename);
+    let state = Synthetic::new();
+    fault::start(Some((renamed.unwrap() + 1, Fault::Fail(Errno::EIO))));
+    let failed = backup.run(&state, true);
+    fault::finish();
+    assert_eq!(failed, Err(Error::Unavailable(Errno::EIO)));
+    assert_eq!(mode(&state), 0o400);
+    assert_eq!(backup.run(&state, true), Ok(Restored::Finished));
+}
+
 #[test]
 fn refuses_what_does_not_fit_and_touches_nothing() {
     let backup = Backup::new();

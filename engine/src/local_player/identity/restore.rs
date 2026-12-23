@@ -134,26 +134,41 @@ impl Restore<'_> {
             return Err(Error::NotClosed);
         }
 
+        if is_other_folder(&state)? {
+            return Err(Error::NotEmpty);
+        }
+        let restored = self.put_back(&state, before, owner);
+        // Also after a failure, a helper must not find a key.
+        if restored.is_err() && holds_key(&state) {
+            let _ = set_mode(&state, CLOSED);
+        }
+        restored
+    }
+
+    fn put_back(&self, state: &File, before: u32, owner: u32) -> Result<Restored, Error> {
         // With a key in it, it must not look like an unfinished restore.
-        let look = match has_identity(&state)? && before != RESTORING {
+        let look = match has_identity(state)? && before != RESTORING {
             true => OPEN,
             false => RESTORING,
         };
-        set_mode(&state, look)?;
-        let found = match self.look(&state, owner) {
+        set_mode(state, look)?;
+        let found = match self.look(state, owner) {
             Ok(found) => found,
             Err(error) => {
-                // With a key in it, a helper must not find it open, and nothing
-                // is left to restore.
-                let after = if holds_key(&state) { CLOSED } else { before };
-                let _ = set_mode(&state, after);
+                let _ = set_mode(state, before);
                 return Err(error);
             }
         };
         if found.is_finished {
-            set_mode(&state, CLOSED)?;
-            sync_state(&state)?;
-            if let Some(pairings) = found.pairings {
+            set_mode(state, CLOSED)?;
+            sync_state(state)?;
+            if let (true, Some(pairings), Some(identity)) =
+                (found.is_marked, found.pairings, found.identity)
+            {
+                // A disk can report only once that it lost something, and that may
+                // have been to an earlier attempt. So write the key again.
+                let identity = lock(identity)?;
+                replace_private(&identity, TEMPORARY, KEY, owner, self.key)?;
                 unmark(&pairings, owner)?;
             }
             return Ok(match self.with_pairings && !found.has_stored {
@@ -163,14 +178,14 @@ impl Restore<'_> {
         }
 
         // From here on until the end, no player makes a key.
-        set_mode(&state, RESTORING)?;
-        sync_state(&state)?;
-        let pairings = make_folder(&state, "pairings", owner)?;
+        set_mode(state, RESTORING)?;
+        sync_state(state)?;
+        let pairings = make_folder(state, "pairings", owner)?;
         remove_private(&pairings, NEW_MARK, owner)?;
         if !found.is_marked {
             replace_private(&pairings, NEW_MARK, MARK, owner, &self.mark())?;
         }
-        sync_state(&state)?;
+        sync_state(state)?;
         if let Some(stored) = self
             .pairings
             .filter(|_| self.with_pairings && !found.has_stored)
@@ -178,10 +193,10 @@ impl Restore<'_> {
             replace_private(&pairings, NEW_PAIRINGS, PAIRINGS, owner, stored)?;
         }
 
-        let identity = lock(make_folder(&state, "identity", owner)?)?;
-        sync_state(&state)?;
+        let identity = lock(make_folder(state, "identity", owner)?)?;
+        sync_state(state)?;
         // Before the key is there. Whoever is inside would see it.
-        let mount = mount_of(&state)?;
+        let mount = mount_of(state)?;
         let mut inside = HashSet::new();
         for folder in [&*identity, &pairings] {
             if mount_of(folder)? != mount {
@@ -198,8 +213,8 @@ impl Restore<'_> {
             replace_private(&identity, TEMPORARY, CERTIFICATE, owner, self.certificate)?;
         }
         replace_private(&identity, TEMPORARY, KEY, owner, self.key)?;
-        set_mode(&state, CLOSED)?;
-        sync_state(&state)?;
+        set_mode(state, CLOSED)?;
+        sync_state(state)?;
         unmark(&pairings, owner)?;
         Ok(match found.is_other {
             true => Restored::Kept,
@@ -225,7 +240,7 @@ impl Restore<'_> {
             if key != *self.key {
                 return Err(Error::KeyExists);
             }
-            if mark.is_some_and(|mark| **mark != *self.mark()) {
+            if mark.as_ref().is_some_and(|mark| ***mark != *self.mark()) {
                 return Err(Error::OtherRestore);
             }
             // They would stay, so this choice would not do what it says.
@@ -236,9 +251,10 @@ impl Restore<'_> {
             }
             return Ok(Found {
                 is_finished: true,
-                is_marked: true,
+                is_marked: mark.is_some(),
                 has_stored,
                 is_other: false,
+                identity,
                 pairings,
             });
         }
@@ -261,9 +277,24 @@ impl Restore<'_> {
             has_stored: stored.is_some(),
             // Those of an earlier attempt are the same.
             is_other: stored.is_some_and(|stored| Some(stored.as_slice()) != self.pairings),
+            identity,
             pairings,
         })
     }
+}
+
+/// Whether there is something in it, but nothing that a player makes.
+fn is_other_folder(state: &File) -> Result<bool, Error> {
+    let mut is_empty = true;
+    let entries = std::fs::read_dir(format!("/proc/self/fd/{}", state.as_raw_fd()));
+    for entry in entries.map_err(|error| errno(&error))? {
+        let name = entry.map_err(|error| errno(&error))?.file_name();
+        if name == "identity" || name == "pairings" {
+            return Ok(false);
+        }
+        is_empty = false;
+    }
+    Ok(!is_empty)
 }
 
 struct Found {
@@ -273,6 +304,7 @@ struct Found {
     has_stored: bool,
     /// There are pairings that are not those of the backup.
     is_other: bool,
+    identity: Option<OwnedFd>,
     pairings: Option<OwnedFd>,
 }
 

@@ -5,7 +5,10 @@
 //! is wiped after use. The checksum finds damage, not a change on purpose.
 
 pub(super) mod command;
+pub(super) mod restore;
+mod source;
 pub(super) mod spool;
+mod stopped;
 pub(super) mod target;
 
 use super::identity::Exported;

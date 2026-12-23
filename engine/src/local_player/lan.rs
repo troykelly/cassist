@@ -891,6 +891,8 @@ impl Lan {
     async fn save_and_export(&self, file: String) -> Result<LanAnswer, Refusal> {
         const NOT_MADE: &str = "backup_not_made";
         let end = Instant::now() + REMOVAL_WAIT;
+        // Before the save: whatever is removed after this can be in it.
+        let time = (self.system.now)().ok_or(CLOCK_WRONG)?;
         // A device that was removed must not be in it.
         let (save, folder) = self.with_service(|running| {
             let save = running.service.save_pairings(Self::reopen(running));
@@ -899,10 +901,10 @@ impl Lan {
         if !matches!(saved_by(save, end).await, RemovalSave::Saved) {
             return Err("backup_pairings_not_saved".into());
         }
-        let (runtime, owner, now) = (self.runtime.clone(), self.owner, self.system.now);
+        let (runtime, owner) = (self.runtime.clone(), self.owner);
         let written = on_a_thread(move || {
             let archive = Archive {
-                time: now().ok_or(CLOCK_WRONG)?,
+                time,
                 content: folder.export().map_err(identity::Error::category)?,
             };
             let content = archive.encode()?;
@@ -912,8 +914,9 @@ impl Lan {
         let left = end.saturating_duration_since(Instant::now()) + SETTLE_WAIT;
         match timeout(left, written).await {
             Ok(Ok(Ok(()))) => Ok(LanAnswer::Backup {}),
-            Ok(Ok(Err(NOT_MADE))) | Ok(Err(_)) | Err(_) => Err(NOT_MADE.into()),
-            Ok(Ok(Err(category))) => Err(Refusal::failed(category)),
+            // Network control itself still runs.
+            Ok(Ok(Err(category))) => Err(category.into()),
+            Ok(Err(_)) | Err(_) => Err(NOT_MADE.into()),
         }
     }
 

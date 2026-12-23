@@ -37,8 +37,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if command == Some(confine::MODE) {
         confine::run(args.skip(1));
     }
-    if command == Some("backup") {
-        return backup::command::run(args.skip(1));
+    match command {
+        Some("backup") => return backup::command::run(args.skip(1)),
+        Some("restore") => return backup::restore::run(args.skip(1)),
+        _ => {}
     }
     if let Some(command) = command.and_then(owner::Command::named) {
         args.next();

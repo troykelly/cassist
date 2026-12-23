@@ -56,7 +56,6 @@ use std::{
 use x509_parser::{parse_x509_certificate, time::ASN1Time};
 use zeroize::Zeroizing;
 
-#[allow(dead_code, reason = "`player restore` comes with the next commit")]
 pub(super) mod restore;
 #[cfg(test)]
 mod tests;
@@ -112,6 +111,8 @@ pub(super) enum Error {
     PairingsPresent,
     /// An unfinished restore of another file, or with the other choice.
     OtherRestore,
+    /// Not a folder of a player. A restore would shut its owner out.
+    NotEmpty,
     /// The pairings cannot be used, for this reason.
     Pairings(&'static str),
 }
@@ -135,6 +136,7 @@ impl Error {
             Self::KeyExists => "restore_key_exists",
             Self::PairingsPresent => "restore_pairings_present",
             Self::OtherRestore => "restore_other_begun",
+            Self::NotEmpty => "restore_folder_not_empty",
             Self::Pairings(category) => category,
         }
     }
@@ -540,6 +542,24 @@ impl Folder {
             pairings: restore::read_pairings(&self.pairings, self.owner)?,
         })
     }
+}
+
+/// What a backup holds, of a folder that no player uses. Makes nothing, and does not
+/// touch a folder without a key: it may be another one, named by mistake.
+pub(super) fn export_stopped(state: &Path, owner: u32) -> Result<Exported, Error> {
+    let path: PathBuf = state.components().collect();
+    let found = open(&path, FOLDER, Mode::empty()).map_err(|error| match error {
+        Errno::ENOENT => Error::StateMissing,
+        other => folder_error(other),
+    })?;
+    let found = File::from(found);
+    let mode = fstat(&found)?.st_mode & 0o7777;
+    if mode == OPEN && !holds_key(&found) {
+        return Err(Error::KeyMissing);
+    }
+    drop(found);
+    let folder = Folder::open(state, owner, Access::Closed, || true)?.settle()?;
+    folder.export()
 }
 
 /// The content of the files, each as it is stored.
