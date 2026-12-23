@@ -8,6 +8,8 @@ use std::{collections::HashMap, sync::Arc};
 const KEY: &str = "synthetic-key-for-tests";
 /// Keeps the connection open after the answer.
 const HOLD: &str = "X-Hold: yes\r\n";
+/// Waits before the answer, long enough for a pause to come first.
+const SLOW: &str = "X-Slow: yes\r\n";
 const BOOK: &str = "/shelf/api/items/book-1?expanded=1";
 
 #[derive(Clone)]
@@ -181,6 +183,9 @@ fn serve(
         false => refused,
     };
     asked.lock().unwrap().push(path);
+    if answer.head.contains(SLOW) {
+        std::thread::sleep(Duration::from_millis(1_500));
+    }
     stream.write_all(answer.head.as_bytes())?;
     stream.write_all(&answer.body)?;
     if answer.head.contains(HOLD) {
@@ -993,6 +998,84 @@ fn a_book_starts_by_itself_when_its_copy_is_ready() {
             && shown["preparing"].is_null()
     });
     assert_eq!(device.shown["queue"]["length"], 1);
+}
+
+/// Nobody may take the moment before the music for the end of it. The device keeps every
+/// snapshot that it gets. On a fast computer the moment is mostly too short to be seen: run
+/// this with `taskset -c 0` to see it fail without what `preparing::Starting` does.
+#[test]
+fn a_book_that_starts_never_looks_stopped_in_between() {
+    let shelf = Shelf::open();
+    let (mut fixture, address) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.track("own.flac", LONG);
+    fixture.start();
+    shelf.book(&[("10", "0.flac", "audio/flac")]);
+
+    let offer = "Cassist-Player-Preparing: 1\r\n";
+    let mut device = network::paired_with(&fixture, &address, offer);
+    let mut items = |id: Option<&Value>| {
+        let body = id.map_or(json!({}), |id| json!({ "id": id }));
+        device.ask("localplayer.browse", &body)["items"].take()
+    };
+    let root = items(None);
+    let libraries = items(Some(&root[0]["id"]));
+    let books = items(Some(&libraries[0]["id"]));
+    let play = |id: &Value| json!({"kind": "play", "id": id});
+    let (own, book) = (play(&root[1]["id"]), play(&books[0]["id"]));
+    let kind = |kind: &str| json!({ "kind": kind });
+    let accepted = json!({"outcome": "accepted"});
+    let state = |state: &'static str| move |shown: &Value| shown["preparing"]["state"] == state;
+    let body = format!("fLaC {LONG}");
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{SLOW}\r\n",
+        body.len()
+    );
+    for round in 0..6 {
+        // Other files each time, so there is no copy yet.
+        let (ino, title) = (format!("1{round}"), format!("{round}.flac"));
+        shelf.book(&[(&ino, &title, "audio/flac")]);
+        let (head, body) = (head.clone(), body.clone().into_bytes());
+        shelf.file(&ino, Answer { head, body });
+        let title = title.trim_end_matches(".flac").to_owned();
+        let (by_itself, beside_music) = (round % 2 == 0, round >= 4);
+        let mut command = |body: &Value| {
+            assert_eq!(device.ask("localplayer.command", body), accepted, "{body}");
+        };
+        command(&kind("stop"));
+        if beside_music {
+            command(&own);
+        }
+        command(&book);
+        device.until("a copy", state("copying"));
+        if !by_itself {
+            let _ = device.ask("localplayer.command", &kind("pause"));
+            device.until("a copy that starts nothing", state("ready"));
+            // At most one event comes in a second. The next one must not have to wait, or
+            // it leaves out what was in between.
+            std::thread::sleep(Duration::from_millis(1_200));
+        }
+        let from = device.seen.len() - 1;
+        if !by_itself {
+            assert_eq!(device.ask("localplayer.command", &book), accepted);
+        }
+        device.until("the book", |shown| shown["track"]["title"] == title);
+        assert_eq!(device.shown["state"], "playing");
+        assert_eq!(device.shown["preparing"], Value::Null);
+        for shown in &device.seen[from..] {
+            let idle = shown["state"] == "stopped" && shown["preparing"].is_null();
+            assert!(!idle, "round {round}: {shown}");
+        }
+        // A real end is told, too.
+        assert_eq!(device.ask("localplayer.command", &kind("stop")), accepted);
+        device.until("the end", |shown| {
+            shown["state"] == "stopped" && shown["preparing"].is_null()
+        });
+    }
 }
 
 /// The server is there first, and then away.
