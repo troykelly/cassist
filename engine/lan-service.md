@@ -129,23 +129,25 @@ The service does not protect the key and the store from other processes of its u
 starts `ffmpeg`, which parses files that nobody has checked, with a filter for system calls.
 A taken-over `ffmpeg` can then see the names in that directory, but reaches nothing inside.
 It cannot use a socket or start a process, also not through systemd or D-Bus, and it cannot
-change a file. `aplay` never gets such a file. It has a filter too, but can change existing files
-of its user, because it must open the sound card for writing. The commands for pairing ask for something that it cannot do. On a system that
+change a file. The commands for pairing ask for something that it cannot do. On a system that
 has no such filters, the service does not start, and `ffmpeg` runs without one, unless a key
 lies open: then no music plays.
 
-`aplay` has no such filter yet. It gets only decoded sound, but if it is taken over, it can
-open the directory again, read or change the key and `controllers.json`, and use the private
-socket. Indirect ways count too: it could ask the user's systemd or D-Bus to start a process
-(not tested), or change a file that this user runs later. So can every other program of this
-user. The checksum does not help, as [the store's limits](lan.md#stored-controller-records)
-say. Switching core dumps off protects only the memory of the player.
+`aplay` gets only decoded sound. It has a filter too, and the same holds for it, with one gap:
+it must open the sound card for reading and writing and map it, and a filter cannot see which
+file is meant. So a taken-over `aplay` can change existing files that its user can read and
+write, and memory that running programs share. What it leaves there may later run without a
+filter, open the directory again, and read or change the key and `controllers.json`. The
+installer's service makes the home read-only against that. It can also record from a microphone.
 
-Until `aplay` has a filter too, the owner must be told to turn this on only with files from
-trusted sources, and the installer must not offer it. After a suspicion, only a new key
-helps, and every client must drop the old pin: the
+With a device that does not begin with `plughw:`, `aplay` has no filter, and the service does
+not start. Every other program of this user can reach the key at any time. The checksum does not
+help, as [the store's limits](lan.md#stored-controller-records) say. Switching core dumps off
+protects only the memory of the player.
+
+So the owner must be told to turn this on only with files from trusted sources. After a
+suspicion, only a new key helps, and every client must drop the old pin: the
 [owner's guide](../docs/local-player.md#if-the-key-may-be-known-to-others) has the steps.
-Rewrite this section and the owner's warning together with the change that limits `aplay`.
 
 ### What the owner should see
 
