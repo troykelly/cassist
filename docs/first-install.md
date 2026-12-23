@@ -1,8 +1,12 @@
 # First install on Debian 13 or Raspberry Pi OS 13
 
 This puts cassist's player on one computer. It plays the music files in one folder through
-one sound card. It is an unreleased preview, built from the source, and nothing updates by
-itself. It does not change your music, open a port or need an account.
+one sound card. It does not change your music, open a port or need an account.
+
+This way builds the player from the source, for people who want to try the newest state. Once
+a version is on the [releases page](https://github.com/troykelly/cassist/releases),
+[installing a release](private-install.md#from-a-release) is easier. Nothing updates by
+itself.
 
 **So far tried only on Debian 13 with a PC processor, in a virtual machine with a virtual
 sound card.** Not with a real sound card, and not on a Raspberry Pi.
@@ -21,7 +25,8 @@ sudo usermod -aG audio "$USER"
 If you already have `rustup`, leave that word out. If `apt` wants to **remove** something,
 answer no and stop. The last line lets your account use the sound cards, microphones too.
 
-**Log out completely and in again.** Then get Rust and the source:
+**Restart the computer.** Logging out is not always enough for the last line. Then get Rust
+and the source:
 
 ```sh
 rustup toolchain install 1.100.0 --profile minimal
@@ -44,6 +49,9 @@ CARD="DAC"
 cd ~/cassist && tools/private-install/private_install.py install --library "$MUSIC" --device "plughw:CARD=$CARD"
 ```
 
+If a name has `$`, `` ` ``, `"` or `\` in it, here or below, put a `\` in front of it. If it
+has `!`, run `set +H` first.
+
 It checks everything first, then builds the player. That took about a minute on a virtual
 machine with 4 processors, and can take much longer on a small computer. It is done when it
 says `is installed and healthy`.
@@ -51,7 +59,8 @@ says `is installed and healthy`.
 ## 3. Listen
 
 **Turn the volume down first.** A sound card can start at full volume, and the player does
-not change it.
+not change it. No volume knob on the speaker? Turn it down with `alsamixer -c DAC`, with your
+card's name. If that shows no control either, do not play through this speaker.
 
 ```sh
 ~/.local/bin/cassist-engine player list
@@ -99,20 +108,22 @@ cd ~/cassist && tools/private-install/private_install.py status
 | You see | Do |
 | --- | --- |
 | `Not done:` and a list | Nothing was installed. The list says what is wrong |
-| `no soundcards found` | Log out completely and in again. If it stays, the system sees no sound card |
+| `no soundcards found` | Restart the computer. If it stays, the system sees no sound card |
 | `is in use, so it was not tested` | Close the other program that uses the card, and install again |
 | `plays through a sound server` | Use a `plughw:` device that it suggests |
 | No sound, but no error | Check the volume, the cables and the name of the card |
 
-**The service does not start, or cannot play.** The player runs shut in, so that a bad music
-file can do no harm. This tests whether that works on your computer. It takes about a
+**The service does not start, or cannot play.** The player runs shut in, to
+[limit what a bad music file can do](private-install.md#what-the-service-may-do-and-what-it-may-not).
+This tests whether that works on your computer. It takes about a
 minute, plays nothing and removes itself:
 
 ```sh
 cd ~/cassist && python3 -I -B tools/private-install/check_computer.py run
 ```
 
-`RESULT: PASS` means that this is not the cause. Otherwise it says what failed. If it was
+`RESULT: PASS` means that the protection works here. It does not test your sound card or your
+music folder. Otherwise it says what failed. If it was
 cut off, run it again with `undo` instead of `run`.
 
 ## Remove it
