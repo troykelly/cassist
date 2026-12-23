@@ -38,6 +38,20 @@ and to run `cassist-engine` and `aplay`. It must not be `root`.
 because the position of the card would then not be known. No other program can use the
 card meanwhile. The speaker runs until it is ended, for example with Ctrl+C.
 
+**If one speaker is always too late or too early,** correct it by ear. Amplifiers, televisions
+and wireless boxes add delays that no clock can see. Add one of these to its command, with
+0 to 200 milliseconds, and start it again:
+
+- `--earlier 40` for a speaker that is heard 40 ms too late
+- `--later 40` for one that is heard 40 ms too early
+
+To find the number, play something with sharp drums, stand equally far from both speakers, and
+change it in steps of 10 until they sound like one.
+
+`--earlier` leaves less time for the network and for lost music. If a speaker needs more than
+100, or gets gaps, use `--later` on all the other speakers instead. For a wireless box that
+needs more than 200, use both.
+
 It prints one word on standard error whenever this changes. A better word about the time
 comes only after it has been true for 10 seconds, a worse one at once:
 
@@ -54,8 +68,9 @@ comes only after it has been true for 10 seconds, a worse one at once:
 | `card_position_unknown` | The kernel does not say where the card is |
 | `card_rate_unsupported` | The card does not run at 48 kHz |
 
-After the last six, it tries again every second. `speaker_unavailable` ends the program:
-the network to the player is not there.
+After the last six, it tries again every second. Two others end the program:
+`speaker_unavailable` if the network to the player is not there, and `shift_refused` if
+`--earlier` or `--later` is not a whole number from 0 to 200.
 
 The speaker never starts `aplay` without its limits. If this system can never set them, it
 stays silent and says `output_limits`. The advice for the player, to leave out `--state`,
@@ -94,7 +109,7 @@ does not apply here.
   this computer gets another address, the speaker looks for the player again after about
   10 seconds without music.
 - The position in `/proc/asound` ends at the card's driver. Delays after it, in the card,
-  an amplifier or a wireless speaker, are unknown and not corrected.
+  an amplifier or a wireless speaker, are unknown. [Correct them by ear](#use).
 - The words about the time are a limit and not a guess: how far this speaker can be from
   the right moment. The few milliseconds by which a card can tell its position wrongly come
   on top. Two speakers can be as far apart as both of their limits together.

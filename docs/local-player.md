@@ -534,7 +534,8 @@ The player then plays nothing itself. It sends:
   speakers together.
 
 While the player runs, it is one stream: `pause`, `seek`, `next` and the next file change
-only its content. Up to half a second that was already sent is still heard after a command,
+only its content. Up to half a second that was already sent is still heard after a command
+(with `--later` on a speaker, by that much longer),
 and `status` runs ahead of the sound by as much. Two seconds after the music ends, the
 player sends nothing until it plays again.
 
