@@ -22,7 +22,7 @@ final class Home {
     /** A change of the stored pairing that did not work, and that the user must hear about. */
     enum Undone { DONE, REMOVE }
 
-    private static final int NETWORK_MS = 5000, ANSWER_MS = 10_000;
+    private static final int NETWORK_MS = 5000;
 
     private final Executor lane, worker;
     private final PlayerRuntime.Around around;
@@ -38,7 +38,7 @@ final class Home {
     private PlayerView.Access access;
     private DirectLocalSession.Binding binding;
     private Runnable patience = () -> { }, answerEnd = () -> { };
-    private boolean visible, running, withoutNetwork, wantsRetry;
+    private boolean visible, running, withoutNetwork, wantsRetry, goingBack;
 
     // What the screens show and keep over a rotation. The code never goes into saved state.
     Page page = Page.PLAYER;
@@ -47,6 +47,10 @@ final class Home {
     /** Counts the attempts to pair, so that the same problem is told again. */
     int tries;
     CommandResult answer;
+    /** How long an answer stays. A reader who needs more time can ask Android for it. */
+    int answerMillis = 10_000;
+    /** The track that was shown when the last command was sent. */
+    long trackBefore;
     /** An old pairing of this phone may still be in the list of the player. */
     boolean pairedAgain;
     boolean leftoverLater;
@@ -102,6 +106,7 @@ final class Home {
         if (old != window) return;
         listener = () -> { };
         if (turning) return;
+        window = null;
         visible = false;
         disconnect();
     }
@@ -114,6 +119,11 @@ final class Home {
     boolean pairing() { return flow.running(); }
     /** The phone is in no network that leads to the player. */
     boolean withoutNetwork() { return withoutNetwork && binding == null; }
+    Shown.Network network() {
+        return withoutNetwork() ? Shown.Network.NONE : running && binding == null ? Shown.Network.SEARCHING : Shown.Network.FOUND;
+    }
+    /** The user has asked for a new attempt, and the search for the network comes first. */
+    boolean retrying() { return wantsRetry; }
 
     void go(Page next) {
         page = next;
@@ -147,6 +157,8 @@ final class Home {
                     runtime = new PlayerRuntime(openers.apply(pairing, () -> binding), around, () -> markLive(pairing),
                             pairing.expiresAtUnixSeconds() * 1000, pairing.wasLive());
                     access = null;
+                    goingBack = false;
+                    above.clear();
                     runtime.observe(this::seen);
                 }
                 connect();
@@ -171,11 +183,11 @@ final class Home {
         running = true;
         withoutNetwork = false;
         patience = around.later().call(NETWORK_MS, () -> { withoutNetwork = true; changed(); });
-        try { network.start(origin(stored.pairing()), this::network); }
+        try { network.start(origin(stored.pairing()), this::found); }
         catch (RuntimeException refused) { withoutNetwork = true; }
     }
 
-    private void network(DirectLocalSession.Binding next) {
+    private void found(DirectLocalSession.Binding next) {
         if (!running) return;
         binding = next;
         patience.run();
@@ -217,20 +229,27 @@ final class Home {
         problem = null;
         tries++;
         String once = code;
-        flow.pair(address, once).thenAccept(outcome -> {
-            boolean paired = outcome == PairingFlow.Outcome.PAIRED || outcome == PairingFlow.Outcome.PAIRED_AGAIN;
-            pairedAgain = outcome == PairingFlow.Outcome.PAIRED_AGAIN;
-            problem = paired ? null : outcome;
-            // Keep the code only if it was certainly not sent.
-            switch (outcome) {
-                case INVALID_ADDRESS, INVALID_CODE, ADDRESS_MISMATCH, OTHER_PLAYER, NO_LOCAL_NETWORK, CANNOT_REACH,
-                     NOT_CONFIRMED, CANCELLED, NOT_SAVED, STORE_UNAVAILABLE -> { }
-                default -> code = "";
-            }
-            if (paired) { page = Page.PLAYER; address = ""; }
-            load();
-        });
+        flow.pair(address, once).thenAccept(this::paired);
         changed();
+    }
+
+    /** The end of an attempt to pair, whatever it was. */
+    void paired(PairingFlow.Outcome outcome) {
+        boolean paired = outcome == PairingFlow.Outcome.PAIRED || outcome == PairingFlow.Outcome.PAIRED_AGAIN;
+        pairedAgain = outcome == PairingFlow.Outcome.PAIRED_AGAIN;
+        problem = paired ? null : outcome;
+        if (outcome == PairingFlow.Outcome.UNCERTAIN) {
+            leftoverLater = false; // This one is new.
+            undone = null;
+        }
+        // Keep the code only if it was certainly not sent.
+        switch (outcome) {
+            case INVALID_ADDRESS, INVALID_CODE, ADDRESS_MISMATCH, OTHER_PLAYER, NO_LOCAL_NETWORK, CANNOT_REACH,
+                 NOT_CONFIRMED, CANCELLED, NOT_SAVED, STORE_UNAVAILABLE -> { }
+            default -> code = "";
+        }
+        if (paired) { page = Page.PLAYER; address = ""; }
+        load();
     }
 
     void cancelPairing() { flow.cancel(); }
@@ -264,13 +283,14 @@ final class Home {
     private void answer(CommandResult next) {
         answerEnd.run();
         answer = next;
-        answerEnd = next == null ? () -> { } : around.later().call(ANSWER_MS, () -> { answer = null; changed(); });
+        answerEnd = next == null ? () -> { } : around.later().call(answerMillis, () -> { answer = null; changed(); });
     }
 
     void command(Player.Command command) {
         var asked = runtime;
         if (asked == null) return;
         answer(null);
+        trackBefore = Shown.instance(asked.view());
         asked.command(command).thenAccept(result -> {
             if (asked != runtime) return;
             answer(result);
@@ -288,8 +308,14 @@ final class Home {
         var asked = runtime;
         if (asked == null) return;
         listProblem = null;
+        goingBack = move == Move.BACK;
         asked.openFolder(id.isEmpty() ? null : id).thenAccept(result -> {
             if (asked != runtime || result == BrowseResult.REPLACED) return;
+            goingBack = false;
+            if (result == BrowseResult.BROWSE_GONE && move == Move.BACK) {
+                open("", Move.TOP); // The player has forgotten the way back.
+                return;
+            }
             if (result == BrowseResult.LOADED) {
                 var place = new Level(id, 0, 0);
                 if (move == Move.DOWN) above.addLast(new Level(folder, row, offset));
@@ -324,7 +350,7 @@ final class Home {
 
     void back() {
         if (pairing()) cancelPairing();
-        else if (page == Page.BROWSE && !above.isEmpty() && view() != null && !view().stale() && view().folder() != null)
+        else if (page == Page.BROWSE && !goingBack && !above.isEmpty() && view() != null && !view().stale() && view().folder() != null)
             open(above.getLast().id(), Move.BACK);
         else go(page == Page.REMOVE ? Page.OPTIONS : Page.PLAYER);
     }

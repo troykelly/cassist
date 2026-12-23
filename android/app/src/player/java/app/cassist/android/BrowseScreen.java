@@ -20,7 +20,7 @@ final class BrowseScreen {
     private Shown.Press press = Shown.Press.HIDDEN;
     private int opened, newRow = -1;
     private final ListView list;
-    private final View stop, reconnect;
+    private final View top, stop, reconnect;
 
     private final BaseAdapter adapter = new BaseAdapter() {
         @Override public int getCount() { return items.size(); }
@@ -47,7 +47,7 @@ final class BrowseScreen {
         stop = root.findViewById(R.id.cancel_play);
         reconnect = root.findViewById(R.id.reconnect);
         var inflater = LayoutInflater.from(root.getContext());
-        var top = inflater.inflate(R.layout.browse_top, list, false);
+        top = inflater.inflate(R.layout.browse_top, list, false);
         var end = inflater.inflate(R.layout.browse_end, list, false);
         list.addHeaderView(top, null, false);
         list.addFooterView(end, null, false);
@@ -100,7 +100,9 @@ final class BrowseScreen {
         if (!same) adapter.notifyDataSetChanged();
         if (opened != home.opened) {
             opened = home.opened;
-            list.setSelectionFromTop(home.row, home.offset);
+            // Without touch, a list goes to its first row that can be chosen: keep the heading above it.
+            if (home.row > 0 || list.isInTouchMode()) list.setSelectionFromTop(home.row, home.offset);
+            else if (top.getHeight() > 0) list.setSelectionFromTop(list.getHeaderViewsCount(), top.getHeight() + home.offset);
         } else if (newRow >= 0 && items.size() > newRow) {
             // "Show more" is gone, so a keyboard goes on with the first new row.
             if (!list.isInTouchMode()) list.setSelection(newRow + list.getHeaderViewsCount());
@@ -109,7 +111,8 @@ final class BrowseScreen {
         var context = title.getContext();
         title.setText(folder == null || folder.title() == null ? context.getString(R.string.library) : folder.title());
         PlayingScreen.press(play, folder != null && (folder.more() || Shown.tracks(items)) ? press : Shown.Press.HIDDEN);
-        int text = now.folderText(view, home.answer, home.listProblem);
+        int text = now.folderText(view, home.answer, home.trackBefore, home.listProblem);
+        top.<TextView>findViewById(R.id.reach).setText(now.offline() ? R.string.offline : R.string.local_only);
         PlayingScreen.text(message, text == 0 ? null : context.getString(text));
         PlayingScreen.shown(stop, now.cancel());
         PlayingScreen.shown(reconnect, now.reconnect());

@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import app.cassist.android.PlayerView.Access;
+import app.cassist.android.Shown.Network;
 import app.cassist.android.Shown.Press;
 import java.util.List;
 import org.junit.Test;
@@ -26,7 +27,7 @@ public final class ShownTest {
     }
 
     private static PlayerView live(Player.Snapshot snapshot) { return view(Access.LIVE, snapshot, false, false, false); }
-    private static Shown shown(PlayerView view) { return Shown.of(view, null, false); }
+    private static Shown shown(PlayerView view) { return Shown.of(view, null, Network.FOUND); }
 
     @Test public void theNoticeFollowsTheConnectionFirst() {
         for (var last : new Player.Snapshot[]{null, PLAYING, STOPPED, FAILED}) {
@@ -36,7 +37,7 @@ public final class ShownTest {
             var connecting = shown(view(Access.CONNECTING, last, false, false, false));
             assertEquals(R.string.checking_title, connecting.title());
             assertFalse(connecting.problem() || connecting.offline() || connecting.reconnect());
-            var lost = Shown.of(view(Access.CONNECTING, last, false, false, false), null, true);
+            var lost = Shown.of(view(Access.CONNECTING, last, false, false, false), null, Network.NONE);
             assertEquals(R.string.no_network_title, lost.title());
             assertTrue(lost.offline() && lost.reconnect());
         }
@@ -81,11 +82,11 @@ public final class ShownTest {
     }
 
     @Test public void onlyTheRulesSayWhetherAnActionIsUnconfirmed() {
-        assertEquals("settled meanwhile", 0, Shown.of(live(PLAYING), CommandResult.COMMAND_UNCONFIRMED, false).answer());
-        assertEquals("the notice says it", 0, Shown.of(view(Access.LIVE, PLAYING, true, false, false), null, false).answer());
+        assertEquals("settled meanwhile", 0, Shown.of(live(PLAYING), CommandResult.COMMAND_UNCONFIRMED, Network.FOUND).answer());
+        assertEquals("the notice says it", 0, Shown.of(view(Access.LIVE, PLAYING, true, false, false), null, Network.FOUND).answer());
         assertEquals("the notice says something else", R.string.unconfirmed_text,
-                Shown.of(view(Access.WAITING, PLAYING, true, false, false), null, false).answer());
-        assertEquals(R.string.answer_track_changed, Shown.of(live(PLAYING), CommandResult.TRACK_CHANGED, false).answer());
+                Shown.of(view(Access.WAITING, PLAYING, true, false, false), null, Network.FOUND).answer());
+        assertEquals(R.string.answer_track_changed, Shown.of(live(PLAYING), CommandResult.TRACK_CHANGED, Network.FOUND).answer());
     }
 
     private static PlayerView folder(Access access, boolean loading, boolean viewOnly, boolean truncated, Player.Item... items) {
@@ -107,10 +108,30 @@ public final class ShownTest {
         assertEquals(R.string.view_only_text, line(folder(Access.LIVE, false, true, false, track), null, null));
         assertEquals("only folders", 0, line(folder(Access.LIVE, false, true, false, new Player.Item("f", true, "Made up")), null, null));
         var failed = new PlayerView(Access.LIVE, FAILED, plain.folder(), false, false, false, true, true, false);
-        assertEquals("accepted, and failed since", R.string.failed_output, line(failed, CommandResult.ACCEPTED, null));
+        var now = shown(failed);
+        assertEquals("accepted, and failed since", R.string.failed_output, now.folderText(failed, CommandResult.ACCEPTED, 6, null));
+        assertEquals("the failure of the track before", R.string.answer_started, now.folderText(failed, CommandResult.ACCEPTED, 7, null));
     }
 
     private static int line(PlayerView view, CommandResult result, BrowseResult problem) {
-        return Shown.of(view, result, false).folderText(view, result, problem);
+        return Shown.of(view, result, Network.FOUND).folderText(view, result, 7, problem);
+    }
+
+    @Test public void aNewAnswerCountsMoreThanAnOldUnknownOne() {
+        var open = view(Access.LIVE, PLAYING, true, false, false);
+        var busy = Shown.of(open, CommandResult.COMMAND_BUSY, Network.FOUND);
+        assertEquals(R.string.unconfirmed_title, busy.title());
+        assertEquals(R.string.answer_busy, busy.answer());
+        assertEquals(R.string.answer_busy, line(open, CommandResult.COMMAND_BUSY, null));
+        assertEquals(R.string.browse_gone, line(open, null, BrowseResult.BROWSE_GONE));
+        assertEquals(R.string.unconfirmed_text, line(open, null, null));
+    }
+
+    @Test public void searchingForTheNetworkIsNoConnectionProblemYet() {
+        for (var access : new Access[]{Access.CONNECTING, Access.WAITING, Access.NO_ANSWER}) {
+            var searching = Shown.of(view(access, PLAYING, false, false, false), null, Network.SEARCHING);
+            assertEquals(R.string.searching_title, searching.title());
+            assertFalse(searching.problem() || searching.offline() || searching.reconnect());
+        }
     }
 }

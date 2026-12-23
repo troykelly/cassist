@@ -66,7 +66,11 @@ final class PlayingScreen {
                 info.setStateDescription(times.getText());
             }
         });
-        seek.setOnTouchListener((bar, event) -> move.ignores(event.getDownTime()));
+        seek.setOnTouchListener((bar, event) -> {
+            if (move.ignores(event.getDownTime(), seekable())) return true;
+            if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) move.drop();
+            return false;
+        });
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onStartTrackingTouch(SeekBar bar) {
                 root.removeCallbacks(settled);
@@ -227,9 +231,18 @@ final class PlayingScreen {
 
     private void tap(Shown.Press press, Player.Kind kind) { if (press == Shown.Press.READY) home.command(Player.Command.of(kind)); }
 
+    private static final View.AccessibilityDelegate DIMMED = new View.AccessibilityDelegate() {
+        @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(host, info);
+            info.setEnabled(false);
+        }
+    };
+
     static void press(View view, Shown.Press press) {
         shown(view, press != Shown.Press.HIDDEN);
-        view.setEnabled(press != Shown.Press.DISABLED);
+        // A disabled view would hand the focus of a keyboard to its neighbour, perhaps Stop.
+        // So it only looks and sounds disabled, and tap() ignores it.
         view.setAlpha(press == Shown.Press.READY ? 1f : 0.55f);
+        view.setAccessibilityDelegate(press == Shown.Press.READY ? null : DIMMED);
     }
 }

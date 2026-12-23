@@ -260,4 +260,45 @@ public final class HomeTest extends PlayerFixture {
         assertFalse("the code was not sent", home.code.isEmpty());
         assertEquals("then it goes on", 2, net.starts);
     }
+
+    @Test public void aNewUnknownPairingIsSaidAlsoAfterLater() throws Exception {
+        file.beginAttempt("a".repeat(64));
+        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener());
+        home.leftoverLater = true;
+        home.undone = Home.Undone.DONE;
+        home.paired(PairingFlow.Outcome.INVALID_CODE);
+        assertTrue("nothing new to say", home.leftoverLater);
+        home.paired(PairingFlow.Outcome.UNCERTAIN);
+        assertFalse(home.leftoverLater);
+        assertNull(home.undone);
+        assertTrue(home.stored().attemptOpen());
+    }
+
+    @Test public void backGoesOnWhenThePlayerHasForgottenTheWay() throws Exception {
+        play();
+        home.go(Home.Page.BROWSE);
+        answer("root");
+        home.openFolder("b");
+        answer("b");
+        home.openFolder("c");
+        answer("c");
+        home.back();
+        assertEquals("b/null", asked());
+        fail("not_found");
+        assertEquals("the library instead", "null/null", asked());
+        answer("root");
+        home.back();
+        assertEquals(Home.Page.PLAYER, home.page);
+    }
+
+    @Test public void aSecondBackDoesNotWaitForASlowPlayer() throws Exception {
+        play();
+        home.go(Home.Page.BROWSE);
+        answer("root");
+        home.openFolder("b");
+        answer("b");
+        home.back();
+        home.back();
+        assertEquals(Home.Page.PLAYER, home.page);
+    }
 }

@@ -132,4 +132,6 @@
     <string name="go_on">Continue</string>
     <string name="leftover_not_saved">This phone could not save that. Check its free storage, then try again.</string>
     <string name="remove_failed_title">Not removed completely</string>
+    <string name="searching_title">Looking for your home network…</string>
+    <string name="searching_text">If Wi-Fi is off, turn it on.</string>
 </resources>

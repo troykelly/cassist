@@ -13,7 +13,7 @@ public final class SeekMoveTest {
 
     /** What the bar does with a finger, unless the gesture was cut off. */
     private void press(long gesture, int at, long instance) {
-        assertFalse(move.ignores(gesture));
+        assertFalse(move.ignores(gesture, instance));
         move.touch(at, instance);
     }
 
@@ -33,9 +33,9 @@ public final class SeekMoveTest {
         assertTrue("the bar lets go", move.latest(8));
         assertNull("the bar reports the end", move.end());
         assertEquals("the new track", 50, move.shown(50));
-        assertTrue("the finger moves on", move.ignores(100));
+        assertTrue("the finger moves on", move.ignores(100, 8));
         assertFalse(move.latest(8));
-        assertTrue("and is lifted", move.ignores(100));
+        assertTrue("and is lifted", move.ignores(100, 8));
         assertNull(move.end());
         press(200, 20, 8);
         assertEquals(Player.Command.seek(20, 8), move.end());
@@ -67,11 +67,33 @@ public final class SeekMoveTest {
         assertFalse(move.touching());
         assertNull(move.end());
         assertFalse(move.latest(7));
-        assertTrue("the same finger is still down", move.ignores(100));
+        assertTrue("the same finger is still down", move.ignores(100, 8));
         assertTrue(move.moved(3000, 7)); // a key
         assertEquals(Player.Command.seek(3000, 7), move.end());
         press(200, 20, 7);
         move.moved(4000, 7);
         assertEquals(Player.Command.seek(4000, 7), move.end());
+    }
+
+    /** In a page that scrolls, the bar reports a touch late, or only when the finger is lifted. */
+    @Test public void aNewTrackBeforeTheBarReportsTheTouch() {
+        assertFalse(move.ignores(100, 7));
+        assertFalse(move.latest(8));
+        assertFalse(move.ignores(100, 8));
+        move.touch(500, 8);
+        assertFalse(move.moved(600, 8));
+        assertNull(move.end());
+        press(200, 20, 8);
+        assertEquals(Player.Command.seek(20, 8), move.end());
+    }
+
+    @Test public void aTouchThatAndroidTakesAwaySendsNothing() {
+        press(100, 10, 7);
+        move.moved(2000, 7);
+        move.drop();
+        assertNull(move.end());
+        assertEquals(50, move.shown(50));
+        press(200, 20, 7);
+        assertEquals(Player.Command.seek(20, 7), move.end());
     }
 }

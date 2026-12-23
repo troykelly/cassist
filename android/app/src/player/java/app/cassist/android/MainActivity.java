@@ -9,6 +9,7 @@ import android.os.Bundle;
 import android.view.ViewGroup;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityManager;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import java.time.Instant;
@@ -34,6 +35,8 @@ public final class MainActivity extends Activity {
         int bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         getWindow().getDecorView().getWindowInsetsController().setSystemBarsAppearance(light ? bars : 0, bars);
         home = ((CassistApp) getApplication()).home();
+        home.answerMillis = getSystemService(AccessibilityManager.class).getRecommendedTimeoutMillis(10_000,
+                AccessibilityManager.FLAG_CONTENT_TEXT);
         render();
     }
 
@@ -123,7 +126,7 @@ public final class MainActivity extends Activity {
     private void player(PlayerView view) {
         int title = 0, text = 0;
         boolean again = false, renew = false;
-        switch (view.access()) {
+        if (!home.retrying()) switch (view.access()) {
             case EXPIRED -> { title = R.string.expired_title; text = R.string.expired_text; renew = true; }
             case REMOVED -> { title = R.string.removed_title; text = R.string.removed_text; renew = true; }
             case NOT_CONFIRMED -> { title = R.string.not_confirmed_title; text = R.string.not_confirmed_text; again = true; }
@@ -145,13 +148,13 @@ public final class MainActivity extends Activity {
             screen.other(R.string.options, () -> home.go(Home.Page.OPTIONS));
         } else if (home.page == Home.Page.BROWSE) {
             if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home);
-            ((BrowseScreen) screen).show(view, Shown.of(view, home.answer, home.withoutNetwork()));
+            ((BrowseScreen) screen).show(view, Shown.of(view, home.answer, home.network()));
         } else {
             if (fresh("playing", R.layout.playing, R.string.playing_title)) {
                 screen = new PlayingScreen(findViewById(android.R.id.content), home);
                 ((PlayingScreen) screen).visible(true);
             }
-            ((PlayingScreen) screen).show(view, Shown.of(view, home.answer, home.withoutNetwork()));
+            ((PlayingScreen) screen).show(view, Shown.of(view, home.answer, home.network()));
         }
     }
 

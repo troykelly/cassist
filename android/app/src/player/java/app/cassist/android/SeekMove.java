@@ -12,9 +12,12 @@ final class SeekMove {
     private long track;
     private int value;
     private long gesture = NONE, cut = NONE;
+    /** The track at the first touch. The bar itself reports a touch later, or only at its end. */
+    private long pressed;
 
     /** Each touch event of the bar. True if its gesture was cut off: the bar must not see it. */
-    boolean ignores(long downTime) {
+    boolean ignores(long downTime, long instance) {
+        if (gesture != downTime) pressed = instance;
         gesture = downTime;
         return downTime == cut;
     }
@@ -22,7 +25,7 @@ final class SeekMove {
     /** A finger takes the thumb. <code>instance</code> is 0 if no seek can be sent now. */
     void touch(int at, long instance) {
         touching = true;
-        track = instance;
+        track = instance == pressed ? instance : 0;
         value = at;
     }
 
@@ -32,6 +35,9 @@ final class SeekMove {
         value = to;
         return track != 0;
     }
+
+    /** Android took the touch away, for example for a gesture of its own. The bar still reports an end. */
+    void drop() { track = 0; }
 
     boolean touching() { return touching; }
 

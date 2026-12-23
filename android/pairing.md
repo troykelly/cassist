@@ -13,7 +13,7 @@ describes the player's side.
 | `PairingFile`, `AndroidKeyStoreKey` | Store the pairing and the marks. |
 | `PairingFlow` | Puts these steps in order and gives one outcome. |
 
-The app's screens do not use this yet: `MainActivity` opens no connection.
+`Home` uses these parts for the screens, and opens the connection while the app is visible.
 
 ## What is stored
 
