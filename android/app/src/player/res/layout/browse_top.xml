@@ -16,17 +16,4 @@
         android:id="@+id/play_folder"
         style="@style/Button.Primary"
         android:text="@string/play_folder" />
-
-    <TextView
-        android:id="@+id/answer"
-        style="@style/Text"
-        android:layout_marginTop="12dp"
-        android:accessibilityLiveRegion="polite"
-        android:textColor="@color/ink"
-        android:visibility="gone" />
-
-    <Button
-        android:id="@+id/to_player"
-        style="@style/Button.Quiet"
-        android:text="@string/playing_title" />
 </LinearLayout>

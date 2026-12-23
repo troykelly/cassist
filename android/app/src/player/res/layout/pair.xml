@@ -55,7 +55,8 @@
             style="@style/Field"
             android:imeOptions="actionNext|flagNoPersonalizedLearning"
             android:importantForAutofill="no"
-            android:inputType="textUri|textNoSuggestions" />
+            android:inputType="textUri|textNoSuggestions"
+            android:saveEnabled="false" />
 
         <TextView
             android:id="@+id/address_error"

@@ -17,7 +17,7 @@ final class PairScreen {
     private final TextView addressError, codeError, problem, progress;
     private final Button submit, cancel;
     private PairingFlow.Outcome shown;
-    private int keyboard;
+    private int keyboard, tries;
 
     PairScreen(View root, Home home) {
         this.home = home;
@@ -75,10 +75,13 @@ final class PairScreen {
         int where = now == null ? 0 : Texts.pairing(now);
         boolean inAddress = now == PairingFlow.Outcome.INVALID_ADDRESS || now == PairingFlow.Outcome.ADDRESS_MISMATCH;
         boolean inCode = now == PairingFlow.Outcome.INVALID_CODE || now == PairingFlow.Outcome.CODE_REFUSED;
+        // The same words again count only as a change, and are spoken, if they were gone.
+        if (tries != home.tries) for (var view : new TextView[]{addressError, codeError, problem}) view.setText(null);
         text(addressError, inAddress ? where : 0);
         text(codeError, inCode ? where : 0);
         text(problem, inAddress || inCode ? 0 : where);
-        if (now != shown) {
+        if (now != shown || tries != home.tries) {
+            tries = home.tries;
             shown = now;
             if (inAddress) address.requestFocus();
             if (inCode) code.requestFocus();

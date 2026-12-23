@@ -6,6 +6,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.ViewGroup;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.window.OnBackInvokedCallback;
@@ -38,17 +39,15 @@ public final class MainActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
-        home.listen(this::render);
-        home.visible(true);
+        home.show(this, this::render);
         render();
         if (screen instanceof PlayingScreen playing) playing.visible(true);
     }
 
     @Override protected void onStop() {
         if (screen instanceof PlayingScreen playing) playing.visible(false);
-        home.listen(() -> { });
         // A rotation must not cost the connection.
-        if (!isChangingConfigurations()) home.visible(false);
+        home.hide(this, isChangingConfigurations());
         super.onStop();
     }
 
@@ -79,7 +78,13 @@ public final class MainActivity extends Activity {
         if (home.pairing() || home.page == Home.Page.PAIR && home.problem != PairingFlow.Outcome.UNCERTAIN) { pair(); return; }
         if (stored.state() == PairingFile.State.UNAVAILABLE) {
             var screen = message("unavailable", R.string.unreadable_title, R.string.store_unavailable_text);
-            if (screen != null) screen.primary(R.string.try_again, home::load);
+            if (screen != null) screen.primary(R.string.try_again, home::reload);
+            return;
+        }
+        if (home.undone == Home.Undone.REMOVE) {
+            var screen = message("undone", R.string.remove_failed_title, R.string.remove_failed);
+            if (screen != null) screen.primary(R.string.try_again, home::remove)
+                    .other(R.string.go_on, () -> { home.undone = null; home.go(Home.Page.PLAYER); });
             return;
         }
         if (home.pairedAgain) {
@@ -89,16 +94,19 @@ public final class MainActivity extends Activity {
         }
         if (stored.state() == PairingFile.State.UNREADABLE) {
             var screen = message("unreadable", R.string.unreadable_title, R.string.unreadable_text);
-            if (screen != null) screen.primary(R.string.try_again, home::load).other(R.string.remove_all, home::remove);
+            if (screen != null) screen.primary(R.string.try_again, home::reload).other(R.string.remove_all, home::remove);
             return;
         }
-        if (stored.attemptOpen()) {
-            var screen = message("leftover", R.string.leftover_title, R.string.leftover_text);
-            if (screen != null) screen.primary(R.string.done, () -> { home.problem = null; home.page = Home.Page.PLAYER; home.leftoverDone(); });
+        if (stored.attemptOpen() && !home.leftoverLater) {
+            boolean undone = home.undone == Home.Undone.DONE;
+            var screen = message("leftover", R.string.leftover_title, undone ? R.string.leftover_not_saved : R.string.leftover_text);
+            if (screen == null) return;
+            screen.primary(undone ? R.string.try_again : R.string.done, () -> { home.problem = null; home.page = Home.Page.PLAYER; home.leftoverDone(); });
+            screen.other(R.string.later, () -> { home.leftoverLater = true; home.go(Home.Page.PLAYER); });
             return;
         }
         if (view == null) {
-            var screen = message("start", R.string.connection_title, home.saveFailed() ? R.string.remove_failed : R.string.connection_text);
+            var screen = message("start", R.string.connection_title, R.string.connection_text);
             if (screen != null) screen.primary(R.string.pair_open, () -> home.go(Home.Page.PAIR));
             return;
         }
@@ -136,26 +144,26 @@ public final class MainActivity extends Activity {
             if (renew) screen.primary(R.string.pair_again, () -> home.go(Home.Page.PAIR));
             screen.other(R.string.options, () -> home.go(Home.Page.OPTIONS));
         } else if (home.page == Home.Page.BROWSE) {
-            if (fresh("browse", R.layout.browse)) screen = new BrowseScreen(findViewById(android.R.id.content), home);
-            ((BrowseScreen) screen).show(view);
+            if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home);
+            ((BrowseScreen) screen).show(view, Shown.of(view, home.answer, home.withoutNetwork()));
         } else {
-            if (fresh("playing", R.layout.playing)) {
+            if (fresh("playing", R.layout.playing, R.string.playing_title)) {
                 screen = new PlayingScreen(findViewById(android.R.id.content), home);
                 ((PlayingScreen) screen).visible(true);
             }
-            ((PlayingScreen) screen).show(view, home.answer);
+            ((PlayingScreen) screen).show(view, Shown.of(view, home.answer, home.withoutNetwork()));
         }
     }
 
     private void pair() {
-        if (fresh("pair", R.layout.pair)) screen = new PairScreen(findViewById(android.R.id.content), home);
+        if (fresh("pair", R.layout.pair, R.string.pair_title)) screen = new PairScreen(findViewById(android.R.id.content), home);
         ((PairScreen) screen).show();
     }
 
     private void options(PairingFile.Pairing pairing) {
         String ends = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).format(
                 Instant.ofEpochSecond(Math.min(pairing.expiresAtUnixSeconds(), 253_402_300_799L)).atZone(ZoneId.systemDefault()));
-        if (!fresh("options", R.layout.message)) return;
+        if (!fresh("options", R.layout.message, R.string.options_title)) return;
         screen = new MessageScreen(findViewById(android.R.id.content), R.string.options_title,
                 getString(R.string.options_text, pairing.origin(), ends))
                 .primary(R.string.back_to_player, home::back)
@@ -165,17 +173,18 @@ public final class MainActivity extends Activity {
 
     /** Null if this very message is shown already. */
     private MessageScreen message(String name, int title, int text) {
-        if (!fresh(name + text, R.layout.message)) return null;
+        if (!fresh(name + text, R.layout.message, title)) return null;
         var next = new MessageScreen(findViewById(android.R.id.content), title, getString(text));
         screen = next;
         return next;
     }
 
-    private boolean fresh(String name, int layout) {
+    private boolean fresh(String name, int layout, int title) {
         if (name.equals(shown)) return false;
         if (screen instanceof PlayingScreen playing) playing.visible(false);
         shown = name;
         setContentView(layout);
+        this.<ViewGroup>findViewById(android.R.id.content).getChildAt(0).setAccessibilityPaneTitle(getString(title));
         return true;
     }
 }

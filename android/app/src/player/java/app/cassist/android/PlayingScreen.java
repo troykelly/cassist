@@ -1,7 +1,9 @@
 package app.cassist.android;
 
+import android.annotation.SuppressLint;
 import android.content.res.ColorStateList;
 import android.os.SystemClock;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
@@ -22,10 +24,13 @@ final class PlayingScreen {
     private final Button toggle, previous, next, stop, browse, reconnect;
     private final Runnable tick = this::tick, settled = this::sendSeek;
     private PlayerView model;
+    private Shown now;
     private boolean visible;
-    /** The track that the user is moving in, or 0. */
-    private long movingIn;
+    private final SeekMove move = new SeekMove();
+    /** The last position that was shown with a connection, and its track. */
+    private long last, lastOf;
 
+    @SuppressLint("ClickableViewAccessibility") // Touches only pass through, or are ignored.
     PlayingScreen(View root, Home home) {
         this.root = root;
         this.home = home;
@@ -48,13 +53,12 @@ final class PlayingScreen {
         reconnect.setOnClickListener(v -> home.retry());
         root.findViewById(R.id.options).setOnClickListener(v -> home.go(Home.Page.OPTIONS));
         toggle.setOnClickListener(v -> {
-            if (model.snapshot() == null) return;
-            boolean playing = model.snapshot().state() == Player.State.PLAYING;
-            home.command(Player.Command.of(playing ? Player.Kind.PAUSE : Player.Kind.RESUME));
+            boolean playing = model.snapshot() != null && model.snapshot().state() == Player.State.PLAYING;
+            tap(now.transport(), playing ? Player.Kind.PAUSE : Player.Kind.RESUME);
         });
-        previous.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.PREVIOUS)));
-        next.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.NEXT)));
-        stop.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.STOP)));
+        previous.setOnClickListener(v -> tap(now.transport(), Player.Kind.PREVIOUS));
+        next.setOnClickListener(v -> tap(now.transport(), Player.Kind.NEXT));
+        stop.setOnClickListener(v -> tap(now.stop(), Player.Kind.STOP));
         // Said when somebody asks. Setting it on the view would make TalkBack speak every second.
         seek.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
@@ -62,35 +66,35 @@ final class PlayingScreen {
                 info.setStateDescription(times.getText());
             }
         });
+        seek.setOnTouchListener((bar, event) -> move.ignores(event.getDownTime()));
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            private boolean touching;
             @Override public void onStartTrackingTouch(SeekBar bar) {
-                touching = true;
                 root.removeCallbacks(settled);
-                begin();
+                move.touch(bar.getProgress(), seekable());
             }
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
                 if (!fromUser) return;
-                begin();
+                if (!move.moved(value, seekable())) {
+                    if (!move.touching()) position();
+                    return;
+                }
                 showTimes(value);
-                if (touching) return;
+                if (move.touching()) return;
                 root.removeCallbacks(settled);
                 root.postDelayed(settled, SETTLE_MS);
             }
-            @Override public void onStopTrackingTouch(SeekBar bar) {
-                touching = false;
-                sendSeek();
-            }
+            @Override public void onStopTrackingTouch(SeekBar bar) { sendSeek(); }
         });
     }
 
-    void show(PlayerView latest, CommandResult result) {
+    void show(PlayerView latest, Shown shown) {
         model = latest;
+        now = shown;
+        if (move.latest(seekable())) letGo();
+        if (move.shown(-1) < 0) root.removeCallbacks(settled);
         var snapshot = latest.snapshot();
         var song = snapshot == null ? null : snapshot.track();
-        // The track changed under the user's finger: that position means nothing now.
-        if (movingIn != 0 && (song == null || song.instance() != movingIn || !canCommand())) cancelSeek();
-        notice(snapshot);
+        notice();
         text(track, song == null ? null : song.title());
         var place = snapshot == null ? null : snapshot.queue();
         shown(root.findViewById(R.id.track_label), song != null && latest.stale());
@@ -99,25 +103,31 @@ final class PlayingScreen {
         boolean active = song != null && snapshot.state() != Player.State.FAILED;
         text(state, !active ? null : root.getContext().getString(latest.stale() ? R.string.state_last_known
                 : snapshot.state() == Player.State.PLAYING ? R.string.state_playing : R.string.state_paused));
-        boolean seekable = active && song.durationMs() != null && song.durationMs() > 0;
+        boolean bar = active && song.durationMs() != null && song.durationMs() > 0;
         shown(times, active);
-        shown(seek, seekable);
-        if (seekable) seek.setMax(song.durationMs().intValue());
+        shown(seek, bar);
+        if (bar) {
+            int length = song.durationMs().intValue();
+            seek.setMax(length);
+            // setMax() makes the step of a key longer for a long track, and never shorter again.
+            seek.setKeyProgressIncrement(Math.max(1, Math.min(10_000, length / 20)));
+        }
 
-        boolean control = snapshot != null && !latest.viewOnly();
         boolean playing = active && snapshot.state() == Player.State.PLAYING;
         toggle.setText(playing ? R.string.pause : R.string.play);
-        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(0, playing ? R.drawable.ic_pause : R.drawable.ic_play, 0, 0);
-        shown(root.findViewById(R.id.transport), control && active);
-        for (var button : new Button[]{toggle, previous, next}) enabled(button, canCommand());
-        shown(stop, control && song != null);
-        enabled(stop, latest.stopAllowed());
-        seek.setEnabled(control && canCommand());
+        // The colour comes from the text each time: the style does not reach an icon that is changed later.
+        var icon = root.getContext().getDrawable(playing ? R.drawable.ic_pause : R.drawable.ic_play).mutate();
+        icon.setTint(toggle.getCurrentTextColor());
+        toggle.setCompoundDrawablesRelativeWithIntrinsicBounds(null, icon, null, null);
+        toggle.setCompoundDrawableTintList(ColorStateList.valueOf(toggle.getCurrentTextColor()));
+        shown(root.findViewById(R.id.transport), now.transport() != Shown.Press.HIDDEN);
+        for (var button : new Button[]{toggle, previous, next}) press(button, now.transport());
+        press(stop, now.stop());
+        seek.setEnabled(now.transport() == Shown.Press.READY || now.transport() == Shown.Press.BUSY);
 
-        int said = result == null ? 0 : Texts.command(result);
-        text(answer, said == 0 || model.unconfirmed() ? null : root.getContext().getString(said));
-        shown(browse, snapshot != null && !latest.stale());
-        shown(reconnect, latest.access() == PlayerView.Access.WAITING);
+        text(answer, now.answer() == 0 ? null : root.getContext().getString(now.answer()));
+        shown(browse, now.choose());
+        shown(reconnect, now.reconnect());
 
         var gone = snapshot == null ? null : snapshot.skipped();
         text(skipped, gone == null ? null : root.getResources().getQuantityString(
@@ -127,56 +137,46 @@ final class PlayingScreen {
     }
 
     /** The position moves only while somebody can see it. */
-    void visible(boolean now) {
-        visible = now;
-        if (!now) cancelSeek();
+    void visible(boolean seen) {
+        visible = seen;
+        if (!seen && model != null && move.latest(0)) letGo();
+        if (!seen) root.removeCallbacks(settled);
         if (model == null) return;
         position();
         schedule();
     }
 
-    private void notice(Player.Snapshot snapshot) {
-        int title = 0, body = 0;
-        if (snapshot == null) { title = R.string.checking_title; body = R.string.checking_text; }
-        else if (model.stale()) { title = R.string.waiting_title; body = R.string.waiting_text; }
-        else if (model.unconfirmed()) { title = R.string.unconfirmed_title; body = R.string.unconfirmed_text; }
-        else if (snapshot.state() == Player.State.FAILED) { title = R.string.failed_title; body = Texts.failure(snapshot.error()); }
-        else if (snapshot.state() == Player.State.STOPPED) { title = R.string.nothing_title; body = R.string.nothing_text; }
-        else if (model.viewOnly()) { title = R.string.view_only_title; body = R.string.view_only_text; }
-        shown(root.findViewById(R.id.notice), title != 0);
-        boolean problem = snapshot != null && (model.stale() || model.unconfirmed() || snapshot.state() == Player.State.FAILED);
-        int color = root.getContext().getColor(problem ? R.color.warning : R.color.accent);
+    private void notice() {
+        shown(root.findViewById(R.id.notice), now.title() != 0);
+        int color = root.getContext().getColor(now.problem() ? R.color.warning : R.color.accent);
         noticeTitle.setTextColor(color);
-        noticeTitle.setCompoundDrawablesRelativeWithIntrinsicBounds(problem ? R.drawable.ic_warning : R.drawable.ic_info, 0, 0, 0);
+        noticeTitle.setCompoundDrawablesRelativeWithIntrinsicBounds(now.problem() ? R.drawable.ic_warning : R.drawable.ic_info, 0, 0, 0);
         noticeTitle.setCompoundDrawableTintList(ColorStateList.valueOf(color));
-        root.findViewById(R.id.notice).setBackgroundResource(problem ? R.drawable.notice_problem : R.drawable.notice);
-        root.<TextView>findViewById(R.id.reach).setText(snapshot != null && model.stale() ? R.string.offline : R.string.local_only);
+        root.findViewById(R.id.notice).setBackgroundResource(now.problem() ? R.drawable.notice_problem : R.drawable.notice);
+        root.<TextView>findViewById(R.id.reach).setText(now.offline() ? R.string.offline : R.string.local_only);
         // The most useful next step is the filled button.
-        boolean choose = snapshot != null && (snapshot.state() == Player.State.STOPPED || snapshot.state() == Player.State.FAILED);
-        browse.setBackgroundResource(choose ? R.drawable.button_primary : R.drawable.button_row);
-        browse.setTextColor(root.getContext().getColor(choose ? R.color.on_primary : R.color.ink));
-        text(noticeTitle, title == 0 ? null : root.getContext().getString(title));
-        text(noticeText, body == 0 ? null : root.getContext().getString(body));
+        browse.setBackgroundResource(now.chooseFirst() ? R.drawable.button_primary : R.drawable.button_row);
+        browse.setTextColor(root.getContext().getColor(now.chooseFirst() ? R.color.on_primary : R.color.ink));
+        text(noticeTitle, now.title() == 0 ? null : root.getContext().getString(now.title()));
+        text(noticeText, now.text() == 0 ? null : root.getContext().getString(now.text()));
     }
 
-    private boolean canCommand() { return model.commandsAllowed() && !model.commandRunning(); }
-
-    private void begin() {
-        var snapshot = model.snapshot();
-        if (movingIn == 0 && snapshot != null && snapshot.track() != null) movingIn = snapshot.track().instance();
-    }
+    /** The track in which a seek may be sent now, or 0. */
+    private long seekable() { return now.transport() == Shown.Press.READY ? model.snapshot().track().instance() : 0; }
 
     private void sendSeek() {
         root.removeCallbacks(settled);
-        long instance = movingIn;
-        movingIn = 0;
-        if (instance != 0 && canCommand()) home.command(Player.Command.seek(seek.getProgress(), instance));
+        var command = move.end();
+        if (command != null && command.trackInstance() == seekable()) home.command(command);
         position();
     }
 
-    private void cancelSeek() {
-        root.removeCallbacks(settled);
-        movingIn = 0;
+    /** The bar must forget the finger, or it would go on with it in the next track. */
+    private void letGo() {
+        long time = SystemClock.uptimeMillis();
+        var cancel = MotionEvent.obtain(time, time, MotionEvent.ACTION_CANCEL, 0, 0, 0);
+        seek.onTouchEvent(cancel);
+        cancel.recycle();
     }
 
     private void tick() {
@@ -192,9 +192,13 @@ final class PlayingScreen {
 
     private void position() {
         var snapshot = model.snapshot();
-        if (movingIn != 0 || snapshot == null || snapshot.track() == null) return;
-        // Without a connection the estimate would run on without any evidence.
-        long at = !model.stale() ? PlayerPosition.estimate(snapshot, SystemClock.elapsedRealtimeNanos()) : snapshot.track().positionMs();
+        if (snapshot == null || snapshot.track() == null) return;
+        // Without a connection the estimate would run on without any evidence, so the last one stays.
+        if (!model.stale()) {
+            last = PlayerPosition.estimate(snapshot, SystemClock.elapsedRealtimeNanos());
+            lastOf = snapshot.track().instance();
+        }
+        long at = move.shown(lastOf == snapshot.track().instance() ? last : snapshot.track().positionMs());
         seek.setProgress((int) at);
         showTimes(at);
     }
@@ -213,16 +217,19 @@ final class PlayingScreen {
                 : String.format(Locale.ROOT, "%d:%02d:%02d", minutes / 60, minutes % 60, seconds % 60);
     }
 
-    private static void text(TextView view, String value) {
+    static void text(TextView view, String value) {
         // Setting the same text again would make TalkBack read it again.
         if (value != null && !value.contentEquals(view.getText())) view.setText(value);
         shown(view, value != null);
     }
 
-    private static void shown(View view, boolean now) { view.setVisibility(now ? View.VISIBLE : View.GONE); }
+    static void shown(View view, boolean now) { view.setVisibility(now ? View.VISIBLE : View.GONE); }
 
-    private static void enabled(View view, boolean now) {
-        view.setEnabled(now);
-        view.setAlpha(now ? 1f : 0.55f);
+    private void tap(Shown.Press press, Player.Kind kind) { if (press == Shown.Press.READY) home.command(Player.Command.of(kind)); }
+
+    static void press(View view, Shown.Press press) {
+        shown(view, press != Shown.Press.HIDDEN);
+        view.setEnabled(press != Shown.Press.DISABLED);
+        view.setAlpha(press == Shown.Press.READY ? 1f : 0.55f);
     }
 }

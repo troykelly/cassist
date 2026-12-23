@@ -128,17 +128,16 @@ class PlayerFixture {
 
     @After public void theRulesOfTheLinkWereKept() { assertEquals(List.of(), broken); }
 
-    PlayerRuntime create(boolean live) {
-        if (player != null) {
-            player.stop();
-            nothingLeft();
-        }
-        var around = new PlayerRuntime.Around(() -> now, () -> wall, () -> chance, (delay, work) -> {
+    PlayerRuntime.Around around() {
+        return new PlayerRuntime.Around(() -> now, () -> wall, () -> chance, (delay, work) -> {
             var timer = new Timer(now + delay * NANOS, work);
             timers.add(timer);
             return () -> timers.remove(timer);
         });
-        Player.Opener opener = events -> {
+    }
+
+    Player.Opener opener() {
+        return events -> {
             must("one attempt at a time", openings.stream().allMatch(one -> one.result.isDone()));
             must("the old connection is closed", link == null || link.closed.isDone());
             var opening = new Opening(events);
@@ -153,7 +152,14 @@ class PlayerFixture {
                 if (cancelAtOnce) opening.result.completeExceptionally(new NotConnected(Refusal.UNAVAILABLE, 0));
             });
         };
-        player = new PlayerRuntime(opener, around, () -> wasLive++, wall + 86_400_000L, live);
+    }
+
+    PlayerRuntime create(boolean live) {
+        if (player != null) {
+            player.stop();
+            nothingLeft();
+        }
+        player = new PlayerRuntime(opener(), around(), () -> wasLive++, wall + 86_400_000L, live);
         player.observe(views::add);
         return player;
     }

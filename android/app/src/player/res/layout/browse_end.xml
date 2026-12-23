@@ -5,13 +5,6 @@
     android:orientation="vertical"
     android:padding="20dp">
 
-    <TextView
-        android:id="@+id/status"
-        style="@style/Text"
-        android:accessibilityLiveRegion="polite"
-        android:lineHeight="23sp"
-        android:visibility="gone" />
-
     <Button
         android:id="@+id/more"
         style="@style/Button"

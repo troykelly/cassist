@@ -27,7 +27,7 @@
     <string name="waiting_title">No connection</string>
     <string name="waiting_text">Trying again. The music may still be playing. Cassist will not repeat your last action.</string>
     <string name="unconfirmed_title">Not confirmed</string>
-    <string name="unconfirmed_text">The player did not confirm your last action. Check what is playing before you try again.</string>
+    <string name="unconfirmed_text">The player did not confirm your last action in time. It may still take effect. Check what is playing before you try again.</string>
     <plurals name="skipped">
         <item quantity="one">%1$d file was skipped. The last one was “%2$s”.</item>
         <item quantity="other">%1$d files were skipped. The last one was “%2$s”.</item>
@@ -70,7 +70,7 @@
     <string name="remove_title">Remove this player?</string>
     <string name="remove_text">This phone forgets the player. The music does not stop. The pairing stays on the player until you remove it there:\ncassist-engine player paired\ncassist-engine player unpair ID</string>
     <string name="options_title">Player settings</string>
-    <string name="options_text">Address: %1$s\nThe approval ends on %2$s. Pair again before that to keep control.</string>
+    <string name="options_text">Address: %1$s\nThe approval ends on %2$s. To go on after that, pair again.</string>
     <string name="expired_title">Approval has ended</string>
     <string name="expired_text">The approval for this phone has ended. The music does not stop. To use the player again, pair with a new code.</string>
     <string name="removed_title">Access no longer works</string>
@@ -90,7 +90,7 @@
     <string name="browse_more">Show more</string>
     <string name="browse_again">Start from the top</string>
     <string name="browse_gone">This folder is no longer there, or the list is old.</string>
-    <string name="browse_expired">The list is too old. Open it again.</string>
+    <string name="browse_expired">The list is too old.</string>
     <string name="browse_busy">The player is busy. Try again in a moment.</string>
     <string name="browse_slow">The folder took too long to open. Check the disk or network storage of the player.</string>
     <string name="browse_closed">The player cannot show its music now.</string>
@@ -102,7 +102,7 @@
     <string name="answer_track_changed">The track changed before you moved to a new position. Nothing was changed.</string>
     <string name="answer_position">The player cannot move to this position. Nothing was changed.</string>
     <string name="answer_gone">This file or folder is no longer there, or the list is old.</string>
-    <string name="answer_no_permission">The player may not read this file. Change its permissions on the music computer.</string>
+    <string name="answer_no_permission">The player may not read this file or folder. Change its permissions on the music computer.</string>
     <string name="answer_not_playable">The player cannot play this file. Choose another one.</string>
     <string name="answer_no_music">This folder has no music files of its own. Open a folder inside it.</string>
     <string name="answer_storage_busy">Not started. The player is busy reading files. Try again in a moment.</string>
@@ -123,7 +123,13 @@
     <string name="offline">OFFLINE</string>
     <string name="pair_command">cassist-engine player pair</string>
     <string name="pair_sent_before">This phone has sent this code before, so it cannot be used again. Get a new one.</string>
-    <string name="store_unavailable_text">This phone cannot open its secure storage now. Nothing was sent or deleted. Try again. If that does not help, restart the phone.</string>
+    <string name="store_unavailable_text">This phone cannot open its secure storage now. Try again, or restart the phone. If that never helps, clear the storage of Cassist in the settings of Android. That removes the pairing from this phone. Then remove it on the music computer too:\ncassist-engine player paired\ncassist-engine player unpair ID</string>
     <string name="paired_again_title">Paired again</string>
-    <string name="paired_again_text">The player still lists the old pairing of this phone. You can remove it on the music computer. Run this to see the pairings, newest first:\ncassist-engine player paired\n\nKeep the newest one. Remove the older one of this phone with its ID:\ncassist-engine player unpair ID</string>
+    <string name="paired_again_text">An older pairing of this phone may still be on the player. Run this on the music computer to see the pairings, newest first:\ncassist-engine player paired\n\nKeep the newest one. If there is an older one of this phone, remove it with its ID:\ncassist-engine player unpair ID</string>
+    <string name="nothing_view_only">The player is ready. This phone can see what is playing, but cannot start music.</string>
+    <string name="browse_reopen">Open this folder again</string>
+    <string name="later">Later</string>
+    <string name="go_on">Continue</string>
+    <string name="leftover_not_saved">This phone could not save that. Check its free storage, then try again.</string>
+    <string name="remove_failed_title">Not removed completely</string>
 </resources>
