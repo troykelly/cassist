@@ -14,7 +14,7 @@ case $# in
 esac
 engine=$(realpath -e -- "$1")
 # The player's own checks and the clean-up below go by this name and path.
-[ "$(basename -- "$engine")" = cassist-engine ] && [ -x "$engine" ] || fail 'the program must be called cassist-engine'
+[[ $(basename -- "$engine") == cassist-engine && -x $engine ]] || fail 'the program must be called cassist-engine'
 
 root=$(mktemp -d /tmp/cassist-android-player.XXXXXXXX)
 case "$root" in /tmp/cassist-android-player.????????) ;; *) exit 1 ;; esac
@@ -43,7 +43,9 @@ clean_up() {
     # The kernel ends the player together with the Java process. This is the second lock.
     if [ -f "$root/player.pid" ]; then end "$(cat "$root/player.pid")" "$engine"; fi
     end "$holder" "$sleeper"
-    rm -rf -- "${root:?}"
+    # The player write-protects its state folder.
+    if [ -d "$root/state" ]; then chmod -R u+rwX -- "${root:?}/state" || true; fi
+    rm -rf -- "${root:?}" || status=1
     exit "$status"
 }
 sleeper=$(realpath -e -- "$(command -v sleep)")
