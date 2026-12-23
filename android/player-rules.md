@@ -17,7 +17,7 @@ and connects again when you come back. The music goes on.
 | `REMOVED` | The pairing no longer works. Pair again | The player refused before that date, or took the right away |
 | `NOT_CONFIRMED` | This may not be your player | It could not prove that it is the paired player. The app sent it nothing private |
 | `UPDATE_NEEDED` | The app and the player do not understand each other | One of them needs an update |
-| `NO_ANSWER` | The player does not answer | This pairing has never worked yet, so the app does not try again by itself |
+| `NO_ANSWER` | The player does not answer or is busy | This pairing has never worked yet, so the app does not try again by itself |
 
 "Try again" works in `WAITING`, `NOT_CONFIRMED`, `UPDATE_NEEDED` and `NO_ANSWER`. In
 `WAITING` it skips the wait, but at most once in 2 seconds. It never skips the time that the
@@ -33,8 +33,11 @@ Leaving the app and coming back does not shorten a wait after a failure. Without
 app connects at once.
 
 While the app waits or connects, it can still show the last title and folder. They are old and
-can be wrong. The screen must make that clear, and must not move the position. When the pairing
-ends, titles and folders disappear at once.
+can be wrong. The screen must make that clear, and must not move the position.
+
+When the pairing is removed, the connection usually just ends. The app learns the reason at its
+next attempt, and only then titles and folders disappear. If the player says that the right is
+gone, they disappear at once. They also do if a message of the player breaks the rules.
 
 ## Commands
 
