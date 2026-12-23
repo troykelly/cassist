@@ -137,6 +137,7 @@ final class PlayingScreen {
         else if (snapshot.state() == Player.State.FAILED) { title = R.string.failed_title; body = Texts.failure(snapshot.error()); }
         else if (snapshot.state() == Player.State.STOPPED) { title = R.string.nothing_title; body = R.string.nothing_text; }
         else if (model.viewOnly()) { title = R.string.view_only_title; body = R.string.view_only_text; }
+        shown(root.findViewById(R.id.notice), title != 0);
         text(noticeTitle, title == 0 ? null : root.getContext().getString(title));
         text(noticeText, body == 0 ? null : root.getContext().getString(body));
     }

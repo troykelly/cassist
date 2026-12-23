@@ -20,17 +20,26 @@
             style="@style/Text.Title"
             android:text="@string/playing_title" />
 
-        <TextView
-            android:id="@+id/notice_title"
-            style="@style/Text"
+        <LinearLayout
+            android:id="@+id/notice"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:textColor="@color/warning"
-            android:textStyle="bold" />
+            android:background="@drawable/notice"
+            android:orientation="vertical"
+            android:padding="14dp">
 
-        <TextView
-            android:id="@+id/notice_text"
-            style="@style/Text"
-            android:layout_marginTop="4dp" />
+            <TextView
+                android:id="@+id/notice_title"
+                style="@style/Text"
+                android:textColor="@color/warning"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/notice_text"
+                style="@style/Text"
+                android:layout_marginTop="4dp" />
+        </LinearLayout>
 
         <TextView
             android:id="@+id/track"
