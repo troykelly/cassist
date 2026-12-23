@@ -2586,6 +2586,13 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
             .args([tone.as_str(), "-i"])
             .arg(&cover)
             .args(["-map", "0:a", "-map", "1:v", "-ac", "2", "-c:a", codec])
+            .args(["-metadata", "title=Lied \u{fc}ber \u{266a}"])
+            .args([
+                "-metadata",
+                "artist=K\u{fc}nstler",
+                "-metadata",
+                "album=Album",
+            ])
             .args(extra)
             .arg(&path)
             .status()
@@ -2607,6 +2614,12 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
         };
         let whole = decode(0);
         assert!(whole.len().abs_diff(480_000) <= 4_096, "{name}");
+        // ffmpeg writes none into raw AAC.
+        let found = length::tags(&file, format);
+        let found = [found.title, found.artist, found.album];
+        let given = ["Lied \u{fc}ber \u{266a}", "K\u{fc}nstler", "Album"];
+        let given = given.map(|value| (format != Format::Aac).then(|| value.to_owned()));
+        assert_eq!(found, given, "{name}");
         // Stated by the file, and within about one codec frame of the audio.
         let stated = length::milliseconds(&file, format);
         assert_eq!(stated.is_none(), format == Format::Aac, "{name}");

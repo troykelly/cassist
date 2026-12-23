@@ -14,7 +14,8 @@ use std::{
 
 mod tags;
 
-pub(super) use tags::{read as tags, Tags};
+pub(super) use tags::read as tags;
+pub(in crate::local_player) use tags::Tags;
 
 const MAX_READS: usize = 512;
 /// Looked at between reads. A read that hangs is not interrupted.
