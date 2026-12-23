@@ -562,3 +562,116 @@ fn a_copy_that_nobody_waits_for_is_given_up() {
     // It still serves others.
     fixture.wait("the server", |fixture| ask(fixture, &["list"]).0);
 }
+
+/// With titles that no file could have, and that a device would refuse.
+#[test]
+fn a_device_browses_the_server_and_plays_a_book() {
+    let shelf = Shelf::open();
+    let (mut fixture, address) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    added(&shelf, &fixture);
+    let service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.track("zebra.flac", LONG);
+    fixture.start();
+    let japanese = "\u{3042}".repeat(100);
+    let book = |id: &str, title: &str| {
+        json!({"id": id, "libraryId": "lib-1", "mediaType": "book",
+               "media": {"metadata": {"title": title}}})
+    };
+    shelf.set(
+        "/shelf/api/libraries/lib-1/items?limit=100&page=0&minified=1",
+        json!({"total": 4, "page": 0, "limit": 100, "results": [
+            book("book-1", "Either/Or synthetic"), book("book-2", &japanese),
+            book("book-3", "a\tb\u{202e}\n"), book("book-4", "")]}),
+    );
+    shelf.book(&[
+        ("11", "one.flac", "audio/flac"),
+        ("12", "two.flac", "audio/flac"),
+    ]);
+
+    let mut device = network::paired(&fixture, &address);
+    let titles = |list: &Value| -> Vec<(String, String)> {
+        let items = list["items"].as_array().unwrap().iter();
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        items
+            .map(|item| (text(&item["kind"]), text(&item["title"])))
+            .collect()
+    };
+    let pair = |kind: &str, title: &str| (kind.to_owned(), title.to_owned());
+    let mut open = |id: Option<&Value>| {
+        let body = id.map_or(json!({}), |id| json!({ "id": id }));
+        device.ask("localplayer.browse", &body)
+    };
+    let root = open(None);
+    assert_eq!(
+        titles(&root),
+        [pair("folder", "Audiobookshelf"), pair("track", "zebra")]
+    );
+    let server = open(Some(&root["items"][0]["id"]));
+    assert_eq!(server["title"], "Audiobookshelf");
+    assert_eq!(
+        titles(&server),
+        [pair("folder", "Stories"), pair("folder", "Talks")]
+    );
+    let books = open(Some(&server["items"][0]["id"]));
+    let short = "\u{3042}".repeat((255 - "i-book-2".len()) / 3);
+    assert_eq!(
+        titles(&books),
+        ["Either-Or synthetic", &short, "a b", "Untitled"].map(|title| pair("folder", title))
+    );
+    // Not copied yet, but there is something to play.
+    let files = open(Some(&books["items"][0]["id"]));
+    assert_eq!(files["title"], "Either-Or synthetic");
+    assert_eq!(titles(&files), [pair("track", "one"), pair("track", "two")]);
+
+    // The copy fails, as the server has no such files. That is told once.
+    let play = |id: &Value| json!({"kind": "play", "id": id});
+    let whole = play(&files["id"]);
+    let refusal = |reason: &str| json!({"outcome": "rejected", "reason": reason});
+    let mut command = |body: &Value| device.ask("localplayer.command", body);
+    assert_eq!(command(&whole), refusal("library_busy"));
+    let mut until = |body: &Value, wanted: Value| {
+        let limit = Instant::now() + LIMIT;
+        loop {
+            let answer = command(body);
+            if answer == wanted {
+                return;
+            }
+            assert_eq!(answer, refusal("library_busy"));
+            assert!(Instant::now() < limit, "still busy");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    until(&whole, refusal("library_io"));
+    for ino in ["11", "12"] {
+        shelf.file(ino, answer("200 OK", format!("fLaC {LONG}")));
+    }
+    // It never starts by itself, only when asked again.
+    until(&whole, json!({"outcome": "accepted"}));
+    device.until("the book", |shown| {
+        shown["state"] == "playing" && shown["track"]["title"] == "1 one"
+    });
+    assert_eq!(device.shown["queue"]["length"], 2);
+    let second = play(&files["items"][1]["id"]);
+    let answer = device.ask("localplayer.command", &second);
+    assert_eq!(answer, json!({"outcome": "accepted"}));
+    device.until("the second file", |shown| {
+        shown["track"]["title"] == "2 two" && shown["queue"].is_null()
+    });
+
+    // The music goes on without the service, and the library can be browsed.
+    service.stop();
+    let id = json!({"id": server["id"]});
+    let refused = device.answer("localplayer.browse", &id);
+    assert_eq!(refused["type"], "error", "{refused}");
+    assert_eq!(refused["code"], "unavailable");
+    assert_eq!(
+        device.ask("localplayer.command", &second),
+        refusal("library_io")
+    );
+    let root = device.ask("localplayer.browse", &json!({}));
+    assert_eq!(root["items"].as_array().unwrap().len(), 2);
+    assert_eq!(fixture.status()["state"], "playing");
+}

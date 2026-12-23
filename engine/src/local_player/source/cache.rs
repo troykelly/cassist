@@ -80,28 +80,17 @@ impl Cache {
 
     /// Copies it unless it is here already. Returns the name of its folder.
     pub(super) async fn get(&mut self, client: &Client, target: Target) -> Result<String, Problem> {
-        let mut hash = Sha256::new();
-        // Lengths first, so that no two lists look the same.
-        let mut add = |text: &str| {
-            hash.update((text.len() as u64).to_le_bytes());
-            hash.update(text);
-        };
-        add(target.item_id().as_str());
-        add(target.episode_id().map_or("", |id| id.as_str()));
-        let originals = client.originals(target).await.map_err(explain)?;
-        // Other files on the server make another copy.
-        for track in originals.tracks() {
-            add(track.id.as_str());
-            add(track.title.as_deref().unwrap_or_default());
-            add(track.mime_type.as_deref().unwrap_or_default());
-        }
-        let digest = hash.finalize();
-        let name: String = digest[..NAME / 2]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let originals = client.originals(target.clone()).await.map_err(explain)?;
+        let name = name(&target, &originals);
         self.keep(&originals, &name).await?;
         Ok(name)
+    }
+
+    /// The name of its folder, if it is here already.
+    pub(super) fn find(&mut self, target: &Target, originals: &Originals<'_>) -> Option<String> {
+        let name = name(target, originals);
+        self.hand_out(&self.folder.join(&name)).ok()?;
+        Some(name)
     }
 
     async fn keep(&mut self, originals: &Originals<'_>, name: &str) -> Result<(), Problem> {
@@ -148,6 +137,26 @@ impl Cache {
         copies.sort_by_key(|copy| std::cmp::Reverse(copy.used));
         Ok(copies)
     }
+}
+
+/// Other files on the server make another name.
+fn name(target: &Target, originals: &Originals<'_>) -> String {
+    let mut hash = Sha256::new();
+    // Lengths first, so that no two lists look the same.
+    let mut add = |text: &str| {
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text);
+    };
+    add(target.item_id().as_str());
+    add(target.episode_id().map_or("", |id| id.as_str()));
+    for track in originals.tracks() {
+        add(track.id.as_str());
+        add(track.title.as_deref().unwrap_or_default());
+        add(track.mime_type.as_deref().unwrap_or_default());
+    }
+    let digest = hash.finalize();
+    let digits = digest[..NAME / 2].iter();
+    digits.map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Room for one new copy.

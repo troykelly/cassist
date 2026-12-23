@@ -710,6 +710,12 @@ server names the same files. A file that was replaced under the same name is not
 cache must not be in the music folder. Use it for nothing else: the service removes folders in
 it whose names look like its own.
 
+Paired devices see the server as the folder `Audiobookshelf` in the root of your music. A book
+or an episode is copied when somebody plays it there for the first time. The device then says
+that the player is busy: play it again when the copy is done. It does not start by itself.
+**Everybody who uses a paired device sees the titles of your books and podcasts there, and the
+device can keep what was played,** as the history of Home Assistant does.
+
 The service has the key and the network, and never opens the player's state folder. The
 player has neither key nor network. The installer does not start the service yet.
 

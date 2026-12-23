@@ -5,7 +5,12 @@
 //! network control and stay, although the account file is not opened then. Nobody
 //! gets the key, the address or a connection from it: only names, and copies.
 
-use super::{cache::Cache, episodes, items, libraries, plain, Problem, INTERNAL, USAGE};
+use super::{
+    cache::Cache,
+    episodes, items, libraries, plain,
+    shelf::{self, Rows},
+    Problem, INTERNAL, USAGE,
+};
 use crate::{
     audiobookshelf::{Client, Id, Target},
     local_player::{
@@ -16,11 +21,11 @@ use crate::{
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{borrow::Cow, fs::File, path::PathBuf, time::Duration};
+use std::{borrow::Cow, fs::File, path::PathBuf, sync::PoisonError, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
-    sync::Mutex,
+    sync::{mpsc, Mutex},
     time::{sleep, timeout},
 };
 
@@ -34,6 +39,8 @@ const NOT_RUNNING: Problem = "\
 No source service is running for this user. Start one with \"player source serve\",
 or name the account with --account.";
 const ENDED: Problem = "The source service gave no usable answer. It may have stopped.";
+/// A device waits for 5 seconds, and the player needs a part of them.
+const DEVICE_LIMIT: Duration = Duration::from_secs(3);
 const COPYING: Problem = "Another copy is being made. Wait until it is done.";
 
 #[derive(Deserialize, Serialize)]
@@ -53,6 +60,15 @@ pub(super) enum Request {
         item: String,
         episode: Option<String>,
     },
+    /// For paired devices: one folder of `shelf`.
+    Browse {
+        path: String,
+    },
+    /// The copy for a path of `shelf`. If there is none yet, it is begun and goes on
+    /// after the answer, which is a refusal.
+    Ready {
+        path: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -60,12 +76,21 @@ pub(super) enum Request {
 enum Answer {
     Text(String),
     Problem(String),
+    Rows(Rows),
+    /// The name of the folder with the copy, and which file of it, from 1.
+    Copy(String, Option<usize>),
+    /// A name that the player knows.
+    Refused(String),
 }
 
 struct Service<'a> {
     client: &'a Client,
     /// Locked while a copy is being made.
     cache: Mutex<Cache>,
+    /// Copies to make while nobody waits for them.
+    begin: mpsc::Sender<Target>,
+    /// The last one of these that failed, until somebody was told.
+    failed: std::sync::Mutex<Option<Target>>,
     user: u32,
 }
 
@@ -104,13 +129,17 @@ impl Place {
 /// Runs until it is dropped, which ends every copy.
 pub(super) async fn run(client: &Client, cache: Cache, place: Place) -> Result<String, Problem> {
     let socket = Socket::bind(place.socket.clone()).map_err(|_| NO_RUNTIME)?;
+    let (begin, mut begun) = mpsc::channel(1);
     let service = Service {
         client,
         cache: Mutex::new(cache),
+        begin,
+        failed: std::sync::Mutex::default(),
         user: place.user,
     };
     // Whoever comes while all are busy waits in the kernel.
     let mut connections = FuturesUnordered::new();
+    let mut copies = FuturesUnordered::new();
     loop {
         tokio::select! {
             accepted = socket.listener.accept(), if connections.len() < MAX_CONNECTIONS => {
@@ -121,6 +150,8 @@ pub(super) async fn run(client: &Client, cache: Cache, place: Place) -> Result<S
                 }
             }
             Some(()) = connections.next() => {}
+            Some(target) = begun.recv(), if copies.is_empty() => copies.push(service.copy(target)),
+            Some(()) = copies.next() => {}
         }
     }
 }
@@ -142,7 +173,7 @@ impl Service<'_> {
             _ = stream.read(&mut more) => return,
         };
         let answer = match result {
-            Ok(text) => Answer::Text(text),
+            Ok(answer) => answer,
             Err(problem) => Answer::Problem(problem.into()),
         };
         if let Ok(mut line) = serde_json::to_vec(&answer) {
@@ -151,7 +182,53 @@ impl Service<'_> {
         }
     }
 
-    async fn carry_out(&self, request: Request) -> Result<String, Problem> {
+    async fn copy(&self, target: Target) {
+        let result = self
+            .cache
+            .lock()
+            .await
+            .get(self.client, target.clone())
+            .await;
+        if result.is_err() {
+            *self.lock_failed() = Some(target);
+        }
+    }
+
+    fn lock_failed(&self) -> std::sync::MutexGuard<'_, Option<Target>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn ready(&self, path: &str) -> Result<Answer, shelf::Refusal> {
+        let (target, number) = shelf::target(path)?;
+        // Before the server is asked, which would be in vain.
+        let mut cache = self.cache.try_lock().map_err(|_| shelf::BUSY)?;
+        let originals = self.client.originals(target.clone()).await;
+        let originals = originals.map_err(shelf::refusal)?;
+        shelf::check(originals.tracks())?;
+        if let Some(name) = cache.find(&target, &originals) {
+            return Ok(Answer::Copy(name, number));
+        }
+        let failed = self.lock_failed().take_if(|failed| *failed == target);
+        if failed.is_some() {
+            return Err(shelf::FAILED);
+        }
+        // Full only if another one was begun just now.
+        let _ = self.begin.try_send(target);
+        Err(shelf::BUSY)
+    }
+
+    async fn carry_out(&self, request: Request) -> Result<Answer, Problem> {
+        let refused = |refusal: shelf::Refusal| Answer::Refused(refusal.to_owned());
+        Ok(match request {
+            Request::Browse { path } => shelf::list(self.client, &path)
+                .await
+                .map_or_else(refused, Answer::Rows),
+            Request::Ready { path } => self.ready(&path).await.unwrap_or_else(refused),
+            request => Answer::Text(self.text(request).await?),
+        })
+    }
+
+    async fn text(&self, request: Request) -> Result<String, Problem> {
         let id = |id: &str| Id::new(id).map_err(|_| USAGE);
         match request {
             Request::Libraries {} => libraries(self.client).await,
@@ -165,6 +242,7 @@ impl Service<'_> {
                 let mut cache = self.cache.try_lock().map_err(|_| COPYING)?;
                 cache.get(self.client, target).await
             }
+            Request::Browse { .. } | Request::Ready { .. } => Err(INTERNAL),
         }
     }
 }
@@ -181,6 +259,51 @@ async fn read_line<T: DeserializeOwned>(
 
 /// Waits for as long as a copy takes. Leaving earlier ends it.
 pub(super) fn ask(request: &Request) -> Result<String, Cow<'static, str>> {
+    match exchange(request, None)? {
+        Answer::Text(text) => Ok(text),
+        // Its lines are kept, and nothing else that could control a terminal.
+        Answer::Problem(problem) => {
+            let lines: Vec<_> = problem.lines().map(plain).collect();
+            Err(lines.join("\n").into())
+        }
+        _ => Err(ENDED.into()),
+    }
+}
+
+/// One folder of the server, for a paired device. Blocks, but not for long.
+pub(in crate::local_player) fn browse(path: &str) -> Result<Rows, &'static str> {
+    let path = path.to_owned();
+    match exchange(&Request::Browse { path }, Some(DEVICE_LIMIT)) {
+        Ok(Answer::Rows(rows)) => Ok(rows),
+        answer => Err(refused(answer)),
+    }
+}
+
+/// The copy for such a path. See `Request::Ready`.
+pub(in crate::local_player) fn ready(path: &str) -> Result<(String, Option<usize>), &'static str> {
+    let path = path.to_owned();
+    match exchange(&Request::Ready { path }, Some(DEVICE_LIMIT)) {
+        Ok(Answer::Copy(name, number)) => Ok((name, number)),
+        answer => Err(refused(answer)),
+    }
+}
+
+fn refused(answer: Result<Answer, Problem>) -> &'static str {
+    let Ok(Answer::Refused(name)) = answer else {
+        return shelf::FAILED;
+    };
+    let known = [
+        "not_found",
+        "nothing_playable",
+        "unsupported_type",
+        shelf::BUSY,
+    ];
+    let found = known.into_iter().find(|known| *known == name);
+    found.unwrap_or(shelf::FAILED)
+}
+
+/// Not inside a runtime: see `current_user`.
+fn exchange(request: &Request, limit: Option<Duration>) -> Result<Answer, Problem> {
     let user = current_user().map_err(|_| INTERNAL)?;
     let path = folder()?.join(SOCKET);
     let mut line = serde_json::to_vec(request).map_err(|_| INTERNAL)?;
@@ -189,7 +312,7 @@ pub(super) fn ask(request: &Request) -> Result<String, Cow<'static, str>> {
         .enable_all()
         .build()
         .map_err(|_| INTERNAL)?;
-    let answer = runtime.block_on(async {
+    let talk = async {
         let mut stream = UnixStream::connect(path).await.map_err(|_| NOT_RUNNING)?;
         if !stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
             return Err(NOT_RUNNING);
@@ -198,13 +321,11 @@ pub(super) fn ask(request: &Request) -> Result<String, Cow<'static, str>> {
         read_line(&mut BufReader::new(stream), MAX_RESPONSE)
             .await
             .ok_or(ENDED)
-    })?;
-    match answer {
-        Answer::Text(text) => Ok(text),
-        // Its lines are kept, and nothing else that could control a terminal.
-        Answer::Problem(problem) => {
-            let lines: Vec<_> = problem.lines().map(plain).collect();
-            Err(lines.join("\n").into())
+    };
+    runtime.block_on(async {
+        match limit {
+            Some(limit) => timeout(limit, talk).await.map_err(|_| ENDED)?,
+            None => talk.await,
         }
-    }
+    })
 }

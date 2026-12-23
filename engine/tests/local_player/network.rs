@@ -174,12 +174,12 @@ impl Engine {
 }
 
 /// One connection, and what the player last showed on it.
-struct Device {
+pub(super) struct Device {
     socket: WebSocket<Tls>,
     last: u64,
     watch: Value,
     sequence: u64,
-    shown: Value,
+    pub(super) shown: Value,
 }
 
 impl Device {
@@ -209,21 +209,27 @@ impl Device {
     }
 
     /// The body of the result. Events can come before it.
-    fn ask(&mut self, op: &str, body: &Value) -> Value {
+    pub(super) fn ask(&mut self, op: &str, body: &Value) -> Value {
+        let mut message = self.answer(op, body);
+        assert_eq!(message["type"], "result", "{op}: {message}");
+        message["body"].take()
+    }
+
+    /// The result or the error.
+    pub(super) fn answer(&mut self, op: &str, body: &Value) -> Value {
         self.last += 1;
         let id = self.last;
         self.say(&json!({
             "type": "request", "id": id, "op": op, "timeoutMs": 5000, "body": body,
         }));
         loop {
-            let mut message = self.read();
+            let message = self.read();
             if message["type"] == "watchEvent" {
                 self.event(message);
                 continue;
             }
-            assert_eq!(message["type"], "result", "{op}: {message}");
             assert_eq!(message["id"], id);
-            return message["body"].take();
+            return message;
         }
     }
 
@@ -240,7 +246,7 @@ impl Device {
     }
 
     /// Never asks again: the player has to tell by itself.
-    fn until(&mut self, what: &str, ready: impl Fn(&Value) -> bool) {
+    pub(super) fn until(&mut self, what: &str, ready: impl Fn(&Value) -> bool) {
         let limit = Instant::now() + LIMIT;
         while !ready(&self.shown) {
             assert!(Instant::now() < limit, "timed out: {what}: {}", self.shown);
@@ -279,6 +285,19 @@ fn code(fixture: &Fixture, address: &str, command: &[&str]) -> String {
     assert!(stdout.lines().any(|line| line == address));
     let code = stdout.lines().max_by_key(|line| line.len()).unwrap();
     code.to_owned()
+}
+
+/// A new device that may control the player and watches it.
+pub(super) fn paired(fixture: &Fixture, address: &str) -> Device {
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let engine = Engine::from_code(&code(fixture, address, &["pair"]));
+    let (status, receipt) = engine.pair();
+    assert_eq!(status, 201);
+    let mut device = engine.open(receipt["accessToken"].as_str().unwrap());
+    device.start_watch();
+    device
 }
 
 /// `seek_ms` lies far behind what plays until then, also at the stub's speed.

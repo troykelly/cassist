@@ -11,8 +11,12 @@
 
 use super::{
     audio::{Changes, Command, Completion, Error, Refusal, State, MAX_POSITION_MS},
-    library::{Listing, Selection},
+    library::{self, natural_order, Library, Listing, Selection, COPIES, MAX_LISTED},
     server::{lock_player, Shared},
+    source::{
+        service,
+        shelf::{self, Rows},
+    },
 };
 use std::{fmt, sync::Arc, time::Instant};
 use tokio::sync::OwnedSemaphorePermit;
@@ -152,8 +156,16 @@ impl RemotePlayer {
     ) -> Result<FolderList, LibraryError> {
         let folder = folder.clone();
         self.read(held, move |shared, _slot, _held| {
+            if folder.is_of_server() {
+                let rows = service::browse(&folder.path())?;
+                return Ok(FolderList::of_server(folder, rows));
+            }
             let listing = shared.library.browse(&folder.path())?;
-            Ok(FolderList::new(folder, listing))
+            let mut list = FolderList::new(folder, listing);
+            if list.path.is_empty() && shared.library.has_copies() {
+                list.add_server();
+            }
+            Ok(list)
         })
         .await
     }
@@ -170,7 +182,12 @@ impl RemotePlayer {
         let entry = entry.clone();
         self.read(held, move |shared, slot, held| {
             let directory = entry.kind == EntryKind::Folder;
-            let command = match shared.library.open_listed(&entry.path(), directory)? {
+            let opened = if entry.is_of_server() {
+                open_copy(&shared.library, &entry.path())
+            } else {
+                shared.library.open_listed(&entry.path(), directory)
+            };
+            let command = match opened? {
                 Selection::Track(track) => Command::Play(track),
                 Selection::Folder(folder, _) => Command::PlayFolder(folder),
             };
@@ -205,6 +222,20 @@ impl RemotePlayer {
             Err(_) => Err(LibraryError::Io),
         }
     }
+}
+
+/// The copy of what a server has, or one file of it. If it is not copied yet, this
+/// begins that and refuses. Nothing plays by itself later.
+fn open_copy(library: &Library, path: &str) -> Result<Selection, &'static str> {
+    let (name, number) = service::ready(path)?;
+    let folder = format!("{COPIES}{name}");
+    let opened = library.open_listed(&folder, true)?;
+    let (Some(number), Selection::Folder(files, _)) = (number, &opened) else {
+        return Ok(opened);
+    };
+    // The names begin with their numbers, so they are in the server's order.
+    let file = files.names.get(number - 1).ok_or("not_found")?;
+    library.open_listed(&format!("{folder}/{file}"), false)
 }
 
 /// What was opened for a play, with the storage slot that it took. The slot is
@@ -390,6 +421,8 @@ pub(crate) struct Entry {
     parent: Arc<str>,
     /// Empty only for the root.
     name: Box<str>,
+    /// Only for what a server has: its name there is an ID. See `source::shelf`.
+    title: Option<Box<str>>,
     kind: EntryKind,
 }
 
@@ -399,6 +432,7 @@ impl Entry {
         Self {
             parent: "".into(),
             name: "".into(),
+            title: None,
             kind: EntryKind::Folder,
         }
     }
@@ -409,6 +443,9 @@ impl Entry {
 
     /// `None` for the root. A folder's name, or a file's without extension.
     pub(crate) fn title(&self) -> Option<&str> {
+        if self.title.is_some() {
+            return self.title.as_deref();
+        }
         match self.kind {
             _ if self.name.is_empty() => None,
             EntryKind::Folder => Some(&self.name),
@@ -419,7 +456,8 @@ impl Entry {
     /// Bytes that this entry alone keeps in memory, apart from what the allocator
     /// adds.
     pub(crate) fn own_bytes(&self) -> usize {
-        size_of::<Self>() + self.name.len()
+        let title = self.title.as_ref().map_or(0, |title| title.len());
+        size_of::<Self>() + self.name.len() + title
     }
 
     /// The same for the path of its folder.
@@ -445,7 +483,12 @@ impl Entry {
         self.path_id() == other.path_id()
     }
 
-    /// As the library takes it.
+    /// No path in the library begins with a slash.
+    fn is_of_server(&self) -> bool {
+        self.parent.starts_with(shelf::ROOT) || self.name.starts_with(shelf::ROOT)
+    }
+
+    /// As the library or the server takes it.
     fn path(&self) -> String {
         if self.name.is_empty() {
             ".".to_owned()
@@ -480,6 +523,8 @@ pub(crate) struct FolderList {
     /// All names, one after the other, and where each ends.
     names: Box<str>,
     ends: Box<[(u32, EntryKind)]>,
+    /// One for each entry, or none at all.
+    titles: Box<[Option<Box<str>>]>,
     truncated: bool,
 }
 
@@ -507,8 +552,57 @@ impl FolderList {
             path,
             names: names.into_boxed_str(),
             ends: ends.into_boxed_slice(),
+            titles: Box::default(),
             truncated: listing.truncated,
         }
+    }
+
+    fn of_server(folder: Entry, found: Rows) -> Self {
+        let mut titles = Vec::with_capacity(found.rows.len());
+        let mut entries = Vec::with_capacity(found.rows.len());
+        for row in found.rows {
+            titles.push(Some(row.title.into_boxed_str()));
+            entries.push(library::Entry {
+                name: row.name,
+                directory: row.directory,
+            });
+        }
+        let listing = Listing {
+            entries,
+            truncated: found.truncated,
+            unsupported_names: 0,
+        };
+        Self {
+            titles: titles.into_boxed_slice(),
+            ..Self::new(folder, listing)
+        }
+    }
+
+    /// Adds the folder of the server to the root, in its place among the others.
+    fn add_server(&mut self) {
+        let mut entries: Vec<_> = self.page(0, MAX_LISTED).collect();
+        if entries.len() == MAX_LISTED {
+            entries.pop();
+            self.truncated = true;
+        }
+        let before = |entry: &Entry| natural_order(&entry.name, shelf::TITLE).is_lt();
+        let at = entries.partition_point(before);
+        let server = Entry {
+            parent: Arc::clone(&self.path),
+            name: shelf::ROOT.into(),
+            title: Some(shelf::TITLE.into()),
+            kind: EntryKind::Folder,
+        };
+        entries.insert(at, server);
+        let mut names = String::new();
+        let mut ends = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            names.push_str(&entry.name);
+            ends.push((names.len() as u32, entry.kind));
+        }
+        self.names = names.into_boxed_str();
+        self.ends = ends.into_boxed_slice();
+        self.titles = entries.into_iter().map(|entry| entry.title).collect();
     }
 
     /// The folder itself.
@@ -530,6 +624,7 @@ impl FolderList {
             Entry {
                 parent: Arc::clone(&self.path),
                 name: self.names[start as usize..end as usize].into(),
+                title: self.titles.get(index).cloned().flatten(),
                 kind,
             }
         })
@@ -548,6 +643,13 @@ impl FolderList {
             + self.path.len()
             + self.names.len()
             + size_of_val(&*self.ends)
+            + size_of_val(&*self.titles)
+            + self
+                .titles
+                .iter()
+                .flatten()
+                .map(|title| title.len())
+                .sum::<usize>()
     }
 }
 
@@ -614,6 +716,8 @@ impl LibraryError {
             "nothing_playable" => Self::NothingPlayable,
             "not_a_regular_file" => Self::NotARegularFile,
             "unsupported_type" => Self::UnsupportedType,
+            // Only from the source service: a copy is being made.
+            "library_busy" => Self::Busy,
             "unsupported_kernel" => Self::UnsupportedKernel,
             _ => Self::Io,
         }
