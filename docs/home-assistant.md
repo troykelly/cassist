@@ -247,6 +247,9 @@ Otherwise you can go back, unless this was your first version:
   the integration. If that line names the version that you have now, you changed a setting
   since the update, and going back would only bring back that setting. Then
   [ask](https://github.com/troykelly/cassist/issues) before you go on.
+- **The player:** run `./install rollback` once, in the same folder. A second time would undo
+  it. Then run `./install status` again: "Active version" must now be the one that you chose
+  for the integration. See the [installer's guide](private-install.md).
 - **The integration:** put the older version back, with HACS or by hand as above, and restart
   Home Assistant. HACS shows a general warning there. Your pairing normally still works. If Cassist then says that it could not
   read its pairings, the older version does not know the newer file. Install the newer
@@ -255,8 +258,6 @@ Otherwise you can go back, unless this was your first version:
 - **The whole of Home Assistant:** restore your backup. If you have paired again since then,
   the backup brings back the older pairing. It works until it ends, or until you remove it on
   the player. After that, Home Assistant asks you to pair again.
-- **The player:** run `./install rollback` once, in the same folder. A second time would undo
-  it. See the [installer's guide](private-install.md).
 
 ### A trial of one commit
 
