@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Build the app, run lint and the JVM tests, and look at the finished APK.
+# Needs JDK 17 or later and ANDROID_HOME with platform 36 and build-tools 36.0.0.
+# On ARM Linux, CASSIST_AAPT2 names an aapt2 for ARM: the one in the SDK is for x86-64.
+set -euo pipefail
+cd "$(dirname "$0")"
+sdk=${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK}
+aapt2=${CASSIST_AAPT2:-"$sdk/build-tools/36.0.0/aapt2"}
+# Gradle's own published value for the 9.9.4 wrapper.
+printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8 \
+    gradle/wrapper/gradle-wrapper.jar | sha256sum -c -
+
+gradle=(./gradlew --no-daemon --console=plain --dependency-verification=strict)
+"${gradle[@]}" :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+
+libraries=$("${gradle[@]}" --quiet :app:dependencies --configuration debugRuntimeClasspath)
+if ! grep -qx 'No dependencies' <<< "$libraries"; then
+    printf 'The app must have no library:\n%s\n' "$libraries" >&2
+    exit 1
+fi
+
+# Compare all of the output: there is more than one kind of permission element.
+apk=app/build/outputs/apk/debug/app-debug.apk
+permissions=$("$aapt2" dump permissions "$apk")
+if [[ $permissions != 'package: example.synthetic.cassist' ]]; then
+    printf 'Unexpected permission:\n%s\n' "$permissions" >&2
+    exit 1
+fi
+manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+components=$(grep -cE '^ *E: (activity|activity-alias|service|receiver|provider) ' <<< "$manifest" || true)
+if [[ $components != 1 ]]; then
+    echo "Expected one component in the app, found $components" >&2
+    exit 1
+fi
+printf 'CASSIST_ANDROID_APP_OK\n'

@@ -13,11 +13,11 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, RawFd},
+        fd::{AsFd, AsRawFd, OwnedFd, RawFd},
         unix::process::CommandExt,
     },
     path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, PoisonError},
     thread,
     time::{Duration, Instant},
@@ -37,7 +37,10 @@ use nix::{
     unistd::Pid,
 };
 
-use super::{Config, Error, Format, Limits, Trial};
+use super::{
+    speakers::{Playing, Speakers},
+    Config, Error, Format, Limits, Sink, Trial,
+};
 use crate::local_player::confine;
 
 pub(super) const OUTPUT_TOKEN: u64 = 1;
@@ -317,22 +320,22 @@ fn with_decoder_arguments(
 /// With the limits of `confine` if `ffmpeg` has them, and never without them then. One
 /// exception: a sound server cannot be reached with them. Network control is off for
 /// such a device, and says so.
-fn output_command(config: &Config) -> Command {
+fn output_command(config: &Config, aplay: &Path, device: &str) -> Command {
     let mut command = if config.helpers.limits.apply() && config.is_direct() {
         let mut command = command(Path::new(confine::THIS_PROGRAM));
         command
             .args(confine::arguments(confine::OUTPUT, &lifelines(config)))
-            .arg(&config.aplay);
+            .arg(aplay);
         command
     } else {
-        command(&config.aplay)
+        command(aplay)
     };
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .args(["-q", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"])
         .args(["--buffer-time=200000", "--period-time=50000", "-D"])
-        .arg(OsStr::new(&config.device));
+        .arg(OsStr::new(device));
     // User ALSA configuration and the PipeWire/PulseAudio plugins need these.
     for name in ["HOME", "XDG_RUNTIME_DIR"] {
         if let Some(value) = std::env::var_os(name) {
@@ -350,7 +353,7 @@ fn lifelines(config: &Config) -> Vec<RawFd> {
 }
 
 /// Why `aplay` is gone. `None` if that is not known.
-pub(super) fn output_error(status: Option<ExitStatus>) -> Error {
+pub(in crate::local_player) fn output_error(status: Option<ExitStatus>) -> Error {
     match status {
         Some(status) if confine::has_no_program(status) => Error::OutputUnavailable,
         Some(status) if confine::did_not_start(status) => Error::OutputLimits,
@@ -470,22 +473,43 @@ impl Drop for Decoder {
     }
 }
 
+/// Takes what is written to an [`Output`].
+enum Reader {
+    Aplay(Process),
+    Speakers(Playing),
+}
+
 pub(super) struct Output {
     epoll: Arc<Epoll>,
-    process: Process,
-    /// `None` once the last frame was written and `aplay` is draining.
-    stdin: Option<ChildStdin>,
+    reader: Reader,
+    /// `None` once the last frame was written and the reader is draining.
+    stdin: Option<File>,
     writable_wanted: bool,
 }
 
 impl Output {
-    pub(super) fn spawn(epoll: &Arc<Epoll>, config: &Config) -> Result<Self, Error> {
-        let mut child = output_command(config)
-            .spawn()
-            .map_err(|_| Error::OutputUnavailable)?;
-        let stdin = child.stdin.take();
-        let process = Process(Some(child));
-        let stdin = stdin.ok_or(Error::Internal)?;
+    /// `speakers` is present exactly if the sound goes there.
+    pub(super) fn spawn(
+        epoll: &Arc<Epoll>,
+        config: &Config,
+        speakers: Option<&Speakers>,
+    ) -> Result<Self, Error> {
+        let (stdin, reader) = match &config.sink {
+            Sink::Card { aplay, device } => {
+                let mut child = output_command(config, aplay, device)
+                    .spawn()
+                    .map_err(|_| Error::OutputUnavailable)?;
+                let stdin = child.stdin.take();
+                let process = Process(Some(child));
+                let stdin = OwnedFd::from(stdin.ok_or(Error::Internal)?);
+                (File::from(stdin), Reader::Aplay(process))
+            }
+            Sink::Speakers(_) => {
+                let speakers = speakers.ok_or(Error::Internal)?;
+                let begun = speakers.begin().map_err(|_| Error::OutputUnavailable)?;
+                (begun.0, Reader::Speakers(begun.1))
+            }
+        };
         set_nonblocking(&stdin).map_err(|_| Error::Internal)?;
         // Only latency depends on this; the kernel may refuse or round it.
         let _ = fcntl(&stdin, FcntlArg::F_SETPIPE_SZ(OUTPUT_PIPE_BYTES));
@@ -494,7 +518,7 @@ impl Output {
             .map_err(|_| Error::Internal)?;
         Ok(Self {
             epoll: Arc::clone(epoll),
-            process,
+            reader,
             stdin: Some(stdin),
             writable_wanted: false,
         })
@@ -536,16 +560,27 @@ impl Output {
         }
     }
 
-    pub(super) fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.process.exit_status()
+    /// Whether the reader is done with everything, after [`Self::finish_input`].
+    pub(super) fn has_drained(&mut self) -> Result<bool, Error> {
+        match &mut self.reader {
+            Reader::Speakers(playing) => playing.is_done().map_err(|_| Error::OutputFailed),
+            Reader::Aplay(process) => match process.exit_status() {
+                Ok(None) => Ok(false),
+                Ok(Some(status)) if status.success() => Ok(true),
+                status => Err(output_error(status.ok().flatten())),
+            },
+        }
     }
 
     /// Why it takes no more sound. Its pipe closes a moment before its exit status is
     /// there, so this waits for that, but not for long. The music has stopped anyway.
     pub(super) fn failure(&mut self) -> Error {
+        let Reader::Aplay(process) = &mut self.reader else {
+            return Error::OutputFailed;
+        };
         let end = Instant::now() + EXIT_LIMIT;
         loop {
-            match self.exit_status() {
+            match process.exit_status() {
                 Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(1)),
                 status => return output_error(status.ok().flatten()),
             }
@@ -556,7 +591,7 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         // Kill before closing input, or `aplay` could start draining. The
-        // process field drops first of the two; only epoll is cleared here.
+        // reader field drops first of the two; only epoll is cleared here.
         if let Some(stdin) = &self.stdin {
             let _ = self.epoll.delete(stdin);
         }

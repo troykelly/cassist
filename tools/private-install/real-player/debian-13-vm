@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Installs the real player in a Debian 13 virtual machine and listens to it. See test_real_player.py.
+# The machine has Debian's full kernel, because its small cloud kernel lacks the loopback sound card.
+# Only for a throwaway GitHub runner: it installs QEMU and opens /dev/kvm to every user there.
+set -euo pipefail
+
+TESTS=6 # At least so many. Raise it with every new test.
+BUILD=20261217-2695
+IMAGE=debian-13-generic-amd64-$BUILD.qcow2
+URL=https://cloud.debian.org/images/cloud/trixie/$BUILD/$IMAGE
+# From Debian's SHA512SUMS, fetched over TLS. THAT LIST IS NOT SIGNED: Debian signs none of its
+# current cloud images. So this pin detects a later change, but not a bad original.
+SHA512=9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96
+
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+  echo 'Runs only on a GitHub-hosted runner.' >&2
+  exit 1
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../../.." && pwd)
+work=$(mktemp -d "${RUNNER_TEMP:?}/debian-13.XXXXXX")
+machine=
+
+# Whatever the machine prints goes into this log, and GitHub's runner obeys some lines in a log. So it is told
+# to obey none, except where this script speaks itself. One stream, so that the order is kept.
+exec 2>&1
+token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+quiet=
+machine_speaks() {
+  [[ -n $quiet ]] || echo "::stop-commands::$token"
+  quiet=yes
+}
+we_speak() {
+  [[ -z $quiet ]] || printf '\n::%s::\n' "$token"
+  quiet=
+}
+not_ours() {
+  we_speak
+  echo "::error title=Runner or download::Not caused by our code: $1 The player was not tested."
+  exit 1
+}
+# shellcheck disable=SC2317 # The trap calls it.
+finish() {
+  local code=$?
+  trap - EXIT
+  if [[ -n $machine ]]; then kill "$machine" 2>/dev/null || true; fi
+  if ((code)) && [[ -s $work/console ]]; then
+    we_speak
+    echo '::group::Last lines of the console'
+    machine_speaks
+    tail -n 80 "$work/console" | tr -d '\r'
+    we_speak
+    echo '::endgroup::'
+  fi
+  exit "$code"
+}
+trap finish EXIT
+# One more try, for a slow or silent server. What was already fetched is kept.
+twice() {
+  "$@" && return
+  local before=$quiet
+  { # Not to the output, which some callers throw away.
+    we_speak
+    echo '::notice title=Runner or download::The first try failed. This is the second and last.'
+    [[ -z $before ]] || machine_speaks
+  } >&2
+  "$@"
+}
+step() { printf '\n== %s (after %d s)\n' "$1" "$SECONDS"; }
+
+step 'Install QEMU'
+# Only from Ubuntu's own packages: the runner also lists other sources.
+own=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+  -o Acquire::http::Timeout=20)
+qemu=(--yes --no-install-recommends qemu-system-x86 qemu-utils genisoimage)
+twice sudo timeout --kill-after=10s 90s apt-get "${own[@]}" -o APT::Update::Error-Mode=any update >/dev/null ||
+  not_ours "Ubuntu's package list could not be fetched (two tries of 90 seconds)."
+twice sudo timeout --kill-after=10s 3m apt-get "${own[@]}" install --download-only "${qemu[@]}" >/dev/null ||
+  not_ours 'QEMU could not be fetched (two tries of 3 minutes).'
+sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --no-download \
+  "${qemu[@]}" >/dev/null || not_ours 'QEMU could not be installed.'
+[[ -c /dev/kvm ]] || not_ours 'This runner has no /dev/kvm. Without it, the machine would be far too slow.'
+sudo chmod 0666 /dev/kvm
+
+step 'Fetch the image'
+timeout --kill-after=10s 4m curl --fail --silent --show-error --location --proto =https \
+  --proto-redir =https --retry 3 --output "$work/$IMAGE" "$URL" || not_ours 'The image could not be fetched.'
+echo "$SHA512  $work/$IMAGE" | sha512sum --check --quiet ||
+  not_ours 'The image is not the one that was pinned. Do not use it.'
+
+step 'Start the machine'
+ssh-keygen -q -t ed25519 -N '' -f "$work/key"
+key=$(<"$work/key.pub")
+echo "instance-id: trial" >"$work/meta-data"
+cat >"$work/user-data" <<EOF
+#cloud-config
+ssh_pwauth: false
+users:
+  - name: setup
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    ssh_authorized_keys: ['$key']
+  - name: player
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys: ['$key']
+EOF
+genisoimage -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$work/user-data" "$work/meta-data"
+qemu-img create -q -f qcow2 -F qcow2 -b "$work/$IMAGE" "$work/disk.qcow2" 16G
+# Its network can reach the internet and also services on this runner's own loopback address. The runner holds
+# no secret and is thrown away. No fallback to emulation. The port is open on this runner's loopback address only.
+qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 6144 -display none -monitor none \
+  -serial "file:$work/console" -drive "file=$work/disk.qcow2,if=virtio" \
+  -drive "file=$work/seed.iso,if=virtio,format=raw,readonly=on" \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 &
+machine=$!
+started=$SECONDS
+
+inside() {
+  local user=$1
+  shift
+  ssh -q -i "$work/key" -p 2222 -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 \
+    -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known" "$user@127.0.0.1" "$@"
+}
+machine_speaks
+until inside setup true </dev/null 2>/dev/null; do
+  kill -0 "$machine" 2>/dev/null || not_ours 'QEMU ended by itself.'
+  ((SECONDS - started < 180)) || not_ours 'The machine did not answer in time.'
+  sleep 2
+done
+inside setup 'timeout 2m cloud-init status --wait' </dev/null || not_ours 'The machine was not set up in time.'
+
+step 'Install in the machine what the guide for owners names'
+packages='--yes --no-install-recommends git python3 gcc libc6-dev ffmpeg alsa-utils dbus-user-session rustup >/dev/null'
+twice inside setup 'sudo timeout 1m apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+  -o APT::Update::Error-Mode=any update >/dev/null' </dev/null ||
+  not_ours "Debian's package list could not be fetched (two tries of 1 minute)."
+twice inside setup "sudo timeout 3m apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+  install --download-only $packages" </dev/null ||
+  not_ours "Debian's packages could not be fetched (two tries of 3 minutes)."
+inside setup "sudo DEBIAN_FRONTEND=noninteractive timeout 2m apt-get install --no-download $packages" </dev/null ||
+  not_ours "Debian's packages could not be installed."
+# The sound card: what is played on one end can be recorded on the other.
+inside setup 'sudo modprobe snd-aloop && sudo usermod -aG audio player' </dev/null
+
+step 'Bring the commit and Rust'
+# The installer builds only from a clean checkout of a commit, as an owner has it.
+commit=$(git -C "$repository" rev-parse HEAD)
+[[ $commit =~ ^[0-9a-f]{64}$ ]]
+git -C "$repository" archive --format=tar "$commit" >"$work/source.tar"
+rust=$(sed -n "s/^  RUSTUP_TOOLCHAIN: '\(.*\)'$/\1/p" "$repository/.github/workflows/scaffold.yml")
+[[ $rust =~ ^[0-9.]+$ ]]
+inside player 'set -e; mkdir cassist; tar -C cassist -x; cd cassist
+  git init -q --object-format=sha256; git add -A -f
+  git -c user.name=test -c user.email=test@invalid commit -q -m "The commit under test"' <"$work/source.tar"
+tree=$(inside player 'git -C cassist rev-parse "HEAD^{tree}"' </dev/null)
+if [[ $tree != "$(git -C "$repository" rev-parse "$commit^{tree}")" ]]; then
+  we_speak
+  echo '::error::The source in the machine is not that of the commit. The player was not tested.'
+  exit 1
+fi
+twice inside player "timeout 3m rustup toolchain install $rust --profile minimal >/dev/null 2>&1" </dev/null ||
+  not_ours 'Rust could not be fetched (two tries of 3 minutes).'
+
+step 'What is tested'
+# Another account, without sudo, that logs in anew: as an owner would.
+echo "commit $commit, Rust $rust"
+# shellcheck disable=SC2016 # Expanded in the machine.
+inside player '. /etc/os-release; echo "$PRETTY_NAME, kernel $(uname -r)"; systemctl --version | head -n 1
+  ffmpeg -version | head -n 1; aplay --version; aplay -l | head -n 2' </dev/null
+
+step 'Install the player and listen to it'
+failed=0
+inside player 'CASSIST_THROWAWAY_MACHINE=yes timeout --kill-after=30s 14m python3 -I -B \
+  cassist/tools/private-install/real-player/test_real_player.py cassist 2>&1' </dev/null | tee "$work/result" || failed=1
+we_speak
+# The test program's own count, exactly once. Whoever calls this workflow gets it and the commit.
+counted=$(grep -Ex 'tests_run=[1-9][0-9]{0,3} tests_skipped=[0-9]{1,4}' "$work/result") || counted=
+if [[ -z $counted || $counted == *$'\n'* ]]; then
+  echo '::error::No test was counted: the install failed, or the test program did not end.'
+  failed=1
+else
+  ran=${counted% *}
+  if ((${ran#*=} < TESTS)); then
+    echo "::error::Only ${ran#*=} tests ran, not $TESTS."
+    failed=1
+  fi
+  printf '%s\n' "commit=$commit" "$ran" "${counted#* }" >>"$GITHUB_OUTPUT"
+fi
+if ((failed)); then
+  machine_speaks
+  inside player 'journalctl --user -u cassist-player -n 30 --no-pager -o cat' </dev/null || true
+fi
+we_speak
+step 'End'
+exit "$failed"

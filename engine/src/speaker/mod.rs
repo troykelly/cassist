@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One speaker: plays the stream of a player at the time the player names.
+//!
+//! The card plays all the time, silence if there is nothing else. Its position
+//! tells when the next sample written to it will be heard. That sample is then the
+//! one of the stream that is due at that moment. So nothing depends on how fast a
+//! program or a card starts. See `docs/speaker.md`.
+
+mod buffer;
+mod card;
+mod output;
+mod speed;
+
+use crate::{
+    rtp::{MulticastReceiver, Packet},
+    shared_time::{Follower, Heard, RawClock, SAMPLE_RATE},
+    speaker_stream::{Address, PACKET_FRAMES},
+};
+use buffer::{Buffer, REACH_NS};
+use card::Position;
+use nix::{
+    errno::Errno,
+    sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
+};
+use output::Output;
+use speed::{between, Place, Speed};
+use std::{
+    ffi::OsString,
+    io::{self, Write},
+    net::{IpAddr, UdpSocket},
+    path::PathBuf,
+};
+
+const MS: u64 = 1_000_000;
+const USAGE: &str = "invalid_arguments";
+
+const ASK_EVERY: u64 = 200 * MS;
+/// Not a multiple of the 4 or 10 ms in which some drivers move. Otherwise every look
+/// could come at the same moment of a step.
+const LOOK_EVERY: u64 = 21 * MS;
+const RETRY_AFTER: u64 = 1_000 * MS;
+/// After so long without music, the way to the player is looked for again: this
+/// computer may have another address by now, or a new network interface. Answers
+/// about the time prove nothing: they can go on although the group was left. While
+/// the player sends nothing, this happens again and again, and harms nothing.
+const REJOIN_AFTER: u64 = 10_000 * MS;
+/// Written to the card at once: 21 ms, one page of the pipe.
+const BLOCK_FRAMES: usize = 1_024;
+const BLOCK_BYTES: usize = BLOCK_FRAMES * 4;
+/// Further off than this (5 ms), the stream is taken up at the right sample again.
+const MAX_OFF: f64 = 240.0;
+/// Silence is better than music at a time that is known less well than this.
+const MAX_ERROR_NS: u64 = 10 * MS;
+/// Known this well, the time tells whether a packet belongs here at all. It can be
+/// known better by the time that the packet is due.
+const MAX_TAKE_ERROR_NS: u64 = 50 * MS;
+/// Datagrams taken before anything else gets its turn.
+const MAX_DATAGRAMS: usize = 64;
+
+const MUSIC: u64 = 0;
+const TIME: u64 = 1;
+const CARD: u64 = 2;
+
+struct Options {
+    from: Address,
+    aplay: PathBuf,
+    device: String,
+}
+
+fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, &'static str> {
+    let (mut from, mut aplay, mut device) = (None, None, None);
+    while let Some(name) = args.next() {
+        let slot = match name.to_str() {
+            Some("--from") => &mut from,
+            Some("--aplay") => &mut aplay,
+            Some("--device") => &mut device,
+            _ => return Err(USAGE),
+        };
+        let value = args.next().ok_or(USAGE)?;
+        if slot.replace(value).is_some() {
+            return Err(USAGE);
+        }
+    }
+    let text = |value: Option<OsString>| value.and_then(|value| value.into_string().ok());
+    let from = text(from).ok_or(USAGE)?;
+    let from = from.parse().ok().and_then(Address::new);
+    let device = text(device).ok_or(USAGE)?;
+    // Only then does `aplay` itself hold the card, so that its position is known.
+    if !device.starts_with("plughw:") || device.len() > 128 || device.chars().any(char::is_control)
+    {
+        return Err("unsupported_device");
+    }
+    Ok(Options {
+        from: from.ok_or("speakers_address_refused")?,
+        aplay: aplay
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or(USAGE)?,
+        device,
+    })
+}
+
+/// Runs until the process is ended. Failures print one short category.
+pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let result = options(args).and_then(|options| {
+        Speaker::new(options)
+            .and_then(|mut speaker| speaker.serve())
+            .map_err(|_| "speaker_unavailable")
+    });
+    result.map_err(|category| {
+        report(category);
+        io::Error::from(io::ErrorKind::Other)
+    })
+}
+
+fn report(category: &str) {
+    let _ = writeln!(io::stderr(), "{category}");
+}
+
+/// What is to be heard, and when.
+struct Stream {
+    follower: Follower,
+    buffer: Buffer,
+    /// Place of the next frame to be written. `None` while silent.
+    cursor: Option<Place>,
+    speed: Speed,
+}
+
+impl Stream {
+    /// Takes a packet only if it is due soon. Otherwise one forged packet could lead
+    /// the stream to where no true one ever follows. Returns whether it was taken.
+    fn take(&mut self, packet: &Packet<'_>, now: u64) -> bool {
+        let due = self.follower.due(packet.ssrc, packet.timestamp, now);
+        let due = due.filter(|due| due.error_ns <= MAX_TAKE_ERROR_NS);
+        let soon = due.zip(i64::try_from(now).ok()).is_some_and(|(due, now)| {
+            due.ns
+                .checked_sub(now)
+                .is_some_and(|wait| (0..REACH_NS).contains(&wait))
+        });
+        soon && self.buffer.insert(packet)
+    }
+
+    /// The place in the stream that is due at local time `heard`.
+    fn due_at(&self, heard: i64, now: u64) -> Option<Place> {
+        let ssrc = self.follower.ssrc()?;
+        let known = self.buffer.latest(ssrc)?;
+        let due = self.follower.due(ssrc, known, now)?;
+        if due.error_ns > MAX_ERROR_NS {
+            return None;
+        }
+        let ns = heard.checked_sub(due.ns)?;
+        let frames = ns as f64 * f64::from(SAMPLE_RATE) / 1e9;
+        // The buffer finds nothing for a time that is far away.
+        let known = Place {
+            frame: known,
+            part: 0.0,
+        };
+        (frames.abs() < f64::from(i32::MAX)).then(|| known.plus(frames))
+    }
+
+    /// Fills `block`, the first frame of which is heard at local time `heard`.
+    fn fill(&mut self, heard: Option<i64>, now: u64, block: &mut [u8; BLOCK_BYTES]) {
+        block.fill(0);
+        let Some(due) = heard.and_then(|heard| self.due_at(heard, now)) else {
+            self.cursor = None;
+            return;
+        };
+        let start = self
+            .cursor
+            .filter(|cursor| cursor.after(due).abs() <= MAX_OFF)
+            .unwrap_or(due);
+        let step = self.speed.next(due.after(start), BLOCK_FRAMES);
+        for (index, frame) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *frame = self.sound(start.plus(index as f64 * step));
+        }
+        let end = start.plus(BLOCK_FRAMES as f64 * step);
+        // Nothing at all came for this time, so there is nothing to continue.
+        let any = (0..=BLOCK_FRAMES)
+            .step_by(PACKET_FRAMES)
+            .any(|index| self.buffer.frame(start.plus(index as f64).frame).is_some());
+        self.cursor = any.then_some(end);
+    }
+
+    /// One frame of S16LE stereo. What is missing is silence.
+    fn sound(&self, place: Place) -> [u8; 4] {
+        let near = [u32::MAX, 0, 1, 2].map(|next| {
+            let frame = self.buffer.frame(place.frame.wrapping_add(next));
+            let [a, b, c, d] = frame.unwrap_or_default();
+            [[a, b], [c, d]].map(|sample| f64::from(i16::from_le_bytes(sample)))
+        });
+        let [left, right] = [0, 1].map(|channel| {
+            let value = between(near.map(|frame| frame[channel]), place.part);
+            // The cast limits what the curve overshoots.
+            (value.round() as i16).to_le_bytes()
+        });
+        [left[0], left[1], right[0], right[1]]
+    }
+}
+
+/// The running output and what is known about its card.
+struct Playing {
+    output: Output,
+    position: Position,
+    /// Frames given to `aplay` since it started.
+    written: u64,
+    block: [u8; BLOCK_BYTES],
+    /// Bytes of the block already given.
+    given: usize,
+}
+
+struct Speaker {
+    options: Options,
+    clock: RawClock,
+    epoll: Epoll,
+    music: MulticastReceiver,
+    stream: Stream,
+    playing: Option<Playing>,
+    ask_at: u64,
+    look_at: u64,
+    start_at: u64,
+    /// When to look for the way to the player again. Put off by all music taken.
+    rejoin_at: u64,
+    /// What was reported last, so that each change is reported once.
+    reported: &'static str,
+}
+
+impl Speaker {
+    fn new(options: Options) -> io::Result<Self> {
+        let follower = Follower::connect(options.from.time())?;
+        let music = join(options.from, follower.socket())?;
+        let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
+        listen(&epoll, &music, follower.socket())?;
+        Ok(Self {
+            options,
+            clock: RawClock::new()?,
+            epoll,
+            music,
+            stream: Stream {
+                follower,
+                buffer: Buffer::new(),
+                cursor: None,
+                speed: Speed::default(),
+            },
+            playing: None,
+            ask_at: 0,
+            look_at: 0,
+            start_at: 0,
+            rejoin_at: REJOIN_AFTER,
+            reported: "",
+        })
+    }
+
+    fn serve(&mut self) -> io::Result<()> {
+        loop {
+            self.turn()?;
+            let next = match self.playing {
+                Some(_) => self.ask_at.min(self.look_at),
+                None => self.ask_at.min(self.start_at),
+            };
+            let wait = next.saturating_sub(self.clock.now()?).div_ceil(MS);
+            let wait = EpollTimeout::from(u16::try_from(wait).unwrap_or(u16::MAX));
+            let mut events = [EpollEvent::empty(); 3];
+            match self.epoll.wait(&mut events, wait) {
+                Ok(_) | Err(Errno::EINTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Everything that can be done without waiting.
+    fn turn(&mut self) -> io::Result<()> {
+        let now = self.clock.now()?;
+        self.keep_time(now);
+        // Not `now`: nothing is known about a time before the latest answer.
+        self.take_music(self.clock.now()?);
+        if now >= self.rejoin_at {
+            self.rejoin_at = now + REJOIN_AFTER;
+            // Without a network, this fails until there is one again.
+            let _ = self.rejoin();
+        }
+        if let Err(category) = self.play(now) {
+            // The card or `aplay` failed. Everything else goes on.
+            self.stop_playing();
+            self.start_at = now + RETRY_AFTER;
+            self.tell(category);
+        }
+        Ok(())
+    }
+
+    /// New sockets for the way that leads to the player now. Everything known about
+    /// its clock stays: only the answers may have been missing.
+    fn rejoin(&mut self) -> io::Result<()> {
+        let socket = Follower::open(self.options.from.time())?;
+        let music = join(self.options.from, &socket)?;
+        listen(&self.epoll, &music, &socket)?;
+        // All of it worked. The old ones leave `epoll` as they are closed.
+        self.stream.follower.replace_socket(socket);
+        self.music = music;
+        Ok(())
+    }
+
+    fn tell(&mut self, category: &'static str) {
+        if self.reported != category {
+            self.reported = category;
+            report(category);
+        }
+    }
+
+    fn keep_time(&mut self, now: u64) {
+        for _ in 0..MAX_DATAGRAMS {
+            let clock = &self.clock;
+            match self.stream.follower.hear(|| clock.now()) {
+                Ok(Heard::Nothing) => break,
+                Ok(Heard::Answer { restarted: true }) => self.stream.cursor = None,
+                Ok(_) => {}
+                // The network is away. The next question shows whether it is back.
+                Err(_) => break,
+            }
+        }
+        if now >= self.ask_at {
+            self.ask_at = now + ASK_EVERY;
+            let clock = &self.clock;
+            let _ = self.stream.follower.ask(|| clock.now());
+        }
+    }
+
+    fn take_music(&mut self, now: u64) {
+        for _ in 0..MAX_DATAGRAMS {
+            match self.music.receive_packet() {
+                Ok(Some(Ok(packet))) => {
+                    if self.stream.take(&packet, now) {
+                        self.rejoin_at = now + REJOIN_AFTER;
+                    }
+                }
+                Ok(Some(Err(_))) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+
+    fn stop_playing(&mut self) {
+        if let Some(playing) = self.playing.take() {
+            let _ = self.epoll.delete(playing.output.pipe());
+        }
+        self.stream.cursor = None;
+    }
+
+    fn play(&mut self, now: u64) -> Result<(), &'static str> {
+        if self.playing.is_none() {
+            if now < self.start_at {
+                return Ok(());
+            }
+            let output = Output::start(&self.options.aplay, &self.options.device)
+                .map_err(|_| "output_unavailable")?;
+            let writable = EpollEvent::new(EpollFlags::EPOLLOUT, CARD);
+            self.epoll
+                .add(output.pipe(), writable)
+                .map_err(|_| "output_unavailable")?;
+            self.playing = Some(Playing {
+                output,
+                position: Position::default(),
+                written: 0,
+                block: [0; BLOCK_BYTES],
+                given: BLOCK_BYTES,
+            });
+            self.look_at = now;
+        }
+        let Some(playing) = &mut self.playing else {
+            return Ok(());
+        };
+        if now >= self.look_at {
+            self.look_at = now + LOOK_EVERY;
+            let unsure = BLOCK_FRAMES as u64;
+            playing
+                .output
+                .look(playing.written, unsure, &self.clock, &mut playing.position)?;
+        }
+        loop {
+            if playing.given == BLOCK_BYTES {
+                let heard = playing.position.heard_at(playing.written);
+                let now = self.clock.now().map_err(|_| "output_failed")?;
+                self.stream.fill(heard, now, &mut playing.block);
+                playing.written += BLOCK_FRAMES as u64;
+                playing.given = 0;
+            }
+            match playing.output.write(&playing.block[playing.given..]) {
+                Ok(count) if count > 0 => playing.given += count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                _ => return Err(playing.output.failure()),
+            }
+        }
+        if self.stream.cursor.is_some() {
+            self.tell("playing");
+        } else if playing.position.heard_at(0).is_some() {
+            self.tell("waiting_for_player");
+        }
+        Ok(())
+    }
+}
+
+/// The kernel has chosen the interface that leads to the player.
+fn join(from: Address, time: &UdpSocket) -> io::Result<MulticastReceiver> {
+    let IpAddr::V4(local) = time.local_addr()?.ip() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    from.group(local)?.join_shared(from.music())
+}
+
+fn listen(epoll: &Epoll, music: &MulticastReceiver, time: &UdpSocket) -> io::Result<()> {
+    let readable = |token| EpollEvent::new(EpollFlags::EPOLLIN, token);
+    epoll.add(music.socket(), readable(MUSIC))?;
+    epoll.add(time, readable(TIME))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
