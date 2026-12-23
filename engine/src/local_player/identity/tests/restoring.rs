@@ -35,6 +35,19 @@ impl Backup {
         Zeroizing::new(PrivateKeyDer::Pkcs8(key))
     }
 
+    /// The same pairings, saved again by a later player. `state` must be open.
+    fn save_later(&self, state: &Synthetic) -> Vec<u8> {
+        let key = Key::parse(self.content.key.clone()).unwrap();
+        let pin = Sha256::digest(key.subject_public_key_info()).into();
+        let folder: OwnedFd = File::open(state.path("pairings")).unwrap().into();
+        let now = ClockSample::now().unwrap();
+        drop(PairingStore::open(folder, "https://127.0.0.1:9443", pin, now).unwrap());
+        let newer = fs::read(state.path("pairings/controllers.json")).unwrap();
+        let old = self.content.pairings.as_ref().map(|old| &old[..]);
+        assert!(Some(&newer[..]) != old);
+        newer
+    }
+
     fn restore(&self, with_pairings: bool) -> Restore<'_> {
         Restore {
             key: &self.content.key,
@@ -230,15 +243,8 @@ fn keeps_pairings_that_belong_to_the_key() {
     backup.run(&state, true).unwrap();
     state.mode("", 0o700);
     fs::remove_file(state.path("identity/key.der")).unwrap();
-    // The same pairings, saved again later.
-    let key = Key::parse(backup.content.key.clone()).unwrap();
-    let pin = Sha256::digest(key.subject_public_key_info()).into();
-    let folder: OwnedFd = File::open(state.path("pairings")).unwrap().into();
-    let now = ClockSample::now().unwrap();
-    drop(PairingStore::open(folder, "https://127.0.0.1:9443", pin, now).unwrap());
     let stored = || fs::read(state.path("pairings/controllers.json")).unwrap();
-    let newer = stored();
-    assert!(Some(&newer[..]) != backup.content.pairings.as_ref().map(|old| &old[..]));
+    let newer = backup.save_later(&state);
 
     // They would stay, so this choice would not do what it says.
     assert_eq!(backup.run(&state, false), Err(Error::PairingsPresent));
@@ -324,11 +330,11 @@ fn a_mark_that_is_left_beside_the_key_changes_nothing_else() {
     fault::finish();
     assert!(inside(&state).2);
     state.mode("", 0o700);
-    fs::write(state.path("pairings/controllers.json"), "changed since").unwrap();
+    let newer = backup.save_later(&state);
     assert_eq!(backup.run(&state, true), Ok(Restored::Finished));
     state.mode("", 0o700);
-    let stored = fs::read_to_string(state.path("pairings/controllers.json"));
-    assert_eq!(stored.unwrap(), "changed since");
+    let stored = fs::read(state.path("pairings/controllers.json"));
+    assert_eq!(stored.unwrap(), newer);
     assert!(!state.path("pairings/restore.mark").exists());
 }
 
@@ -349,6 +355,19 @@ fn damaged_pairings_are_named_with_and_without_the_key() {
     // The way out that the text names.
     let new = Synthetic::new();
     assert_eq!(backup.run(&new, true), Ok(Restored::FromBackup));
+}
+
+/// The key can be put back although the pairings of the backup are no use.
+#[test]
+fn pairings_of_the_backup_matter_only_if_they_are_wanted() {
+    let mut backup = Backup::new();
+    backup.content.pairings = Some(Zeroizing::new(b"damaged".to_vec()));
+    let state = Synthetic::new();
+    let damaged = Err(Error::Pairings("pairing_store_damaged"));
+    assert_eq!(backup.run(&state, true), damaged);
+    assert_eq!(fs::read_dir(state.path("")).unwrap().count(), 0);
+    assert_eq!(backup.run(&state, false), Ok(Restored::FromBackup));
+    assert!(start(&state).is_ok());
 }
 
 /// Only the note of a backup is left of the old folder.

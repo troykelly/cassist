@@ -366,9 +366,9 @@ If they are already right, the clock was ahead before. Then:
 2. Run chmod 700 FOLDER, where FOLDER is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
-3. Start the player, and pair every device again.
-   Use the option --state again: only then does the player close the folder. The
-   installer's service does not do that yet.";
+3. Start the player by hand, with --state and --lan-address as before: only then
+   does it close the folder. The installer's service does not use them yet.
+   Then pair every device again.";
 
 fn clock_wrong(now: u64) -> String {
     let clock = clock_now(now);
@@ -938,9 +938,8 @@ Usually, only a part of that folder was restored or replaced.",
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
-3. Start the player.
-   Use the option --state again: only then does the player close the folder. The
-   installer's service does not do that yet.
+3. Start the player by hand, with --state and --lan-address as before: only then
+   does it close the folder. The installer's service does not use them yet.
    After a restore, check the list of pairings: devices that you removed since
    that backup may be paired again.",
             ),
@@ -969,9 +968,8 @@ again:
 2. Open the folder that the option --state names, with: chmod 700 FOLDER
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\". Change nothing else there.
-3. Start the player.
-   Use the option --state again: only then does the player close the folder. The
-   installer's service does not do that yet.",
+3. Start the player by hand, with --state and --lan-address as before: only then
+   does it close the folder. The installer's service does not use them yet.",
             ),
         ),
         "identity_no_space" | "pairing_save_no_space" => (

@@ -556,6 +556,7 @@ client, the private socket or startup, and must not reach the wire.
 | `backup_disk_failed`, `backup_disk_full`, `backup_disk_without_modes`, `backup_file_exists`, `backup_folder_missing` | never | never | never |
 | `backup_folder_refused`, `backup_not_made`, `backup_pairings_not_saved`, `backup_spool_failed`, `backup_spool_not_in_memory` | never | never | never |
 | `backup_disk_in_memory`, `backup_file_missing`, `backup_file_unreadable`, `backup_inside_state`, `restore_clock_wrong`, `restore_folder_not_empty`, `backup_not_noted` | never | never | never |
+| `backup_pairings_damaged`, `backup_pairings_newer` | never | never | never |
 | `address_changed`, `identity_key_created`, `lan_service_failed`, `pairing_directory_in_use`, `pairing_save_unconfirmed` | never | never | never |
 
 `player_busy` has two meanings, which the name alone does not tell apart. The player's

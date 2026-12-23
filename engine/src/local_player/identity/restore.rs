@@ -120,7 +120,8 @@ impl Restore<'_> {
     fn try_run(&self, state: &Path, owner: u32, is_begun: &mut bool) -> Result<Restored, Error> {
         // Nothing is touched if the backup itself does not fit together.
         Key::parse(self.key.clone())?;
-        if let Some(stored) = self.pairings {
+        // Those of the backup matter only if they are wanted.
+        if let Some(stored) = self.pairings.filter(|_| self.with_pairings) {
             pairings_of(stored, self.key)?;
         }
 

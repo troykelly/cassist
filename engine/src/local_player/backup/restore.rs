@@ -10,7 +10,10 @@ use super::{
 use crate::{
     lan::{PairedController, Permission},
     local_player::{
-        identity::restore::{pairings_of, Restore, Restored},
+        identity::{
+            self,
+            restore::{pairings_of, Restore, Restored},
+        },
         owner::{date, unix_now},
         protocol::current_user,
     },
@@ -78,7 +81,7 @@ fn restore(args: impl Iterator<Item = OsString>) -> Result<String, String> {
     let listed = match &archive.content.pairings {
         Some(stored) if with_pairings => {
             let found = pairings_of(stored, &archive.content.key);
-            let (listed, latest) = found.map_err(|_| refused("backup_file_damaged"))?;
+            let (listed, latest) = found.map_err(|error| refused(pairings_in_file(error)))?;
             // The next start would refuse such pairings.
             if latest > now.saturating_add(YEAR) {
                 return Err(refused("pairing_stored_clock_ahead"));
@@ -223,6 +226,14 @@ same options. It goes on where it stopped.
     )
 }
 
+/// The pairings of the backup itself cannot be used.
+fn pairings_in_file(error: identity::Error) -> &'static str {
+    match error.category() {
+        "pairing_store_unsupported_version" => "backup_pairings_newer",
+        _ => "backup_pairings_damaged",
+    }
+}
+
 fn refused(error: &str) -> String {
     let text = match error {
         "backup_file_missing" => "There is no file with this name.",
@@ -238,6 +249,18 @@ This backup is from a newer version of the player. Install that version or a
 newer one. Then run this again."
         }
         "backup_file_damaged" => "This backup is damaged. Use another copy of it, or another one.",
+        "backup_pairings_newer" => {
+            "\
+The pairings in this backup are from a newer version of the player. Install that
+version or a newer one, and run this again. Or choose --without-pairings: the
+key comes back, and you pair every device again."
+        }
+        "backup_pairings_damaged" => {
+            "\
+The pairings in this backup are damaged. Use another copy of it, or another one.
+Or choose --without-pairings: the key comes back, and you pair every device
+again."
+        }
         "restore_key_exists" => {
             "\
 There is another key in this folder already, and it is never replaced. Choose
@@ -358,6 +381,8 @@ mod tests {
             "backup_file_unknown",
             "backup_file_newer",
             "backup_file_damaged",
+            "backup_pairings_newer",
+            "backup_pairings_damaged",
             "restore_key_exists",
             "restore_pairings_present",
             "restore_folder_not_empty",
