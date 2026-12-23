@@ -369,6 +369,8 @@ replaced.
 - `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
   player on each device, and pair it again.
 
+A backup does not hold the volume. So after a restore it can be 100: set it before you play music.
+
 If a restore is interrupted, run it again with the same file and the same options: that also
 closes the file of the backup, which can stay readable then. Until it has
 ended, no player starts network control with that folder. Then start the player. The installer's
