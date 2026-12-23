@@ -99,12 +99,14 @@ inside setup 'timeout 2m cloud-init status --wait' </dev/null || not_ours 'The m
 step 'Install ffmpeg and aplay in the machine'
 inside setup 'sudo timeout 1m apt-get -o APT::Update::Error-Mode=any update >/dev/null &&
   sudo DEBIAN_FRONTEND=noninteractive timeout 3m apt-get install --yes --no-install-recommends \
-    ffmpeg alsa-utils dbus-user-session >/dev/null &&
-  sudo mkdir -p /dev/snd' </dev/null ||
+    ffmpeg alsa-utils dbus-user-session >/dev/null' </dev/null ||
   not_ours "Debian's packages could not be installed."
+# As in lan-listener.yml: an empty folder for a sound card, and a small file system for a stick with music.
+inside setup 'set -e; sudo mkdir -p /dev/snd /run/media/cassist-test
+  truncate -s 16M drive; sudo mkfs.ext4 -q drive; sudo mount -o loop drive /run/media/cassist-test
+  sudo chown player /run/media/cassist-test' </dev/null
 
 step 'What is tested'
-# The empty /dev/snd stands in for a sound card, as in lan-listener.yml.
 # Another account, without sudo, that logs in for the first time only now: as an owner would.
 # shellcheck disable=SC2016 # Expanded in the machine.
 inside player '. /etc/os-release; echo "$PRETTY_NAME, kernel $(uname -r), $(python3 --version)"
