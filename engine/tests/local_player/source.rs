@@ -2,10 +2,7 @@
 //! real TLS on loopback, and then the real player with what was copied.
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use rustls::{
-    crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection,
-    StreamOwned,
-};
+use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig, ServerConnection, StreamOwned};
 use std::{collections::HashMap, sync::Arc};
 
 const KEY: &str = "synthetic-key-for-tests";
@@ -36,11 +33,12 @@ impl Shelf {
         let made = rcgen::generate_simple_self_signed(vec!["books.invalid".into()]).unwrap();
         let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
         #[allow(deprecated)]
-        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![made.cert.der().clone()], key.into());
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![made.cert.der().clone()], key.into());
         let config = Arc::new(config.unwrap());
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let shelf = Self {

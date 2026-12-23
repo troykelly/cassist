@@ -179,7 +179,7 @@ impl Account {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0)
+            .mode(0o0)
             .open(path)
             .map_err(|error| match error.kind() {
                 io::ErrorKind::AlreadyExists => EXISTS,
@@ -267,7 +267,7 @@ fn read_shut(path: &Path, owner: u32) -> Result<(Zeroizing<Vec<u8>>, u32), Probl
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
         .open(path);
-    let shut = std::fs::set_permissions(path, Permissions::from_mode(0));
+    let shut = std::fs::set_permissions(path, Permissions::from_mode(0o0));
     let file = opened.map_err(|_| MISSING)?;
     shut.map_err(|_| NO_MODES)?;
     let same = file
