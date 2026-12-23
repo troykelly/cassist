@@ -7,17 +7,32 @@
 > API / MCP is used by things like home assistant, our Cassit app, or AI Agents to
 > manage audio (and later video).
 
+> API and MCP are not the only way in - we have an incredible easy to use Web
+> Interface as well.
+
+> Everything in Cassist is a bus, so we only ever transcode, reencode etc etc once
+> and only when/if needed. Cassist is meant to be a bulletproof, robust router. The
+> outputs are always monotonic and never faulter.
+
+> busses can be mixed to create a new bus, cross faded, etc etc
+
 The owner, 24 December 2026, word for word. In our words:
 
 - **Inputs, outputs and routes are separate things.** Each is made, changed and
   removed on its own.
 - **An input exists whether or not it is routed.** Routed to nowhere is a normal
-  state, not a fault. No input needs a default output, and no output needs an input.
+  state, not a fault. No input needs a default output.
 - We create an input, for example a player for files, Audiobookshelf or a URL, or
   an announcement; or it is an established stream from outside, such as AES67,
   VBAN or a cast to us.
 - **One input can go to many outputs at once,** of different kinds, **in perfect
   sync across disparate devices.** That is the purpose of Cassist.
+- **Everything is a bus.** Decode, convert, mix and encode at most once, only when
+  somebody needs it, and share the result. Mixing or cross-fading buses makes a new
+  bus, which can be routed, mixed and faded again. Never a loop.
+- **An output's time only goes forward, and an output never falters.** A change of
+  source, a seek, a lost or restarted input, an edit of the routes or a fault
+  elsewhere never makes it jump back, stop or glitch.
 - It casts to speakers and sends multicast. The sound card of its own computer is
   not an output.
 
@@ -56,7 +71,8 @@ Also the owner's, in our words: many different casts run at once, bound only by
 resources and never by a fixed number. Sonos and video come later.
 
 How we read it: Google Cast belongs to the MVP too, and every item is an input
-**and** an output. An item is done only when each direction works against an
+**and** an output. An output can exist without an input, too. Several inputs on one
+output are mixed. An item is done only when each direction works against an
 independent implementation, with [evidence](broadcast-mvp.md). The
 [start page](../README.md) says what works today.
 
@@ -67,10 +83,16 @@ for versioning, deployment and publication rules.
 
 ## Audio MVP
 
-- **The API and an MCP server are the front door.** Home Assistant, the Cassist
-  app and AI agents are clients of the same API, with the same rights for the
-  same permission: none has a private way in, and each does only what a person
-  allowed it. Whatever one can do with inputs, outputs and routes, the others can.
+- **Front doors: a web interface, the API, an MCP server, Home Assistant and the
+  Android app.** All use the same API, with the same rights for the same
+  permission: none has a private way in, and each does only what a person allowed
+  it. Whatever one can do with inputs, outputs and routes, the others can.
+- **The web interface is very easy to use.** The engine itself serves it on the
+  local network, free and without an account. Somebody who has never seen Cassist
+  can find the devices, connect an input to an output and hear it, without a guide.
+- **Every rendered screen** passes two design gates, one before it is built and one
+  before it is merged: at least two fresh reviewers open the images, and each gives
+  8 of 10 or more.
 - **Mandatory [app transport](ws-routing.md): secure WebSockets, local first.**
   Browse, search, thumbnails, control and live updates go directly to the
   verified local engine whenever available, even for paid users. Off-network,
@@ -102,14 +124,19 @@ for versioning, deployment and publication rules.
   Support true backlight-off blanking where hardware permits; report inability
   separately from rendering black. Prove LAN playback and group sync on hardware.
 - Besides the protocols, accept files, URLs, Audiobookshelf and Emby as sources.
-  The engine resolves and authenticates sources. Require full Emby integration: track feature parity
-  against the server API for libraries, search, metadata, collections, playback
+  The engine resolves and authenticates sources. Require full Emby integration:
+  track feature parity against the server API for libraries, search, metadata, collections, playback
   selection, tracks, queues, session reporting, progress, resume and failures.
   Do not call a basic streaming adapter complete.
 - Require [engine-generated artwork](artwork.md) for every provider image on
   every client, from library thumbnails and covers to queue and now-playing art.
   Keep LAN delivery local. Only [paid remote browse](remote-browse.md) uses the
   protected cloud artwork proxy and cache. Never send clients to a provider.
+- **Full screens for touchscreens, and for TVs and other devices with a remote
+  control:** browsing Audiobookshelf and Emby, choosing, playing and routing, as on
+  a phone. Not only a display of what plays.
+- **The Android app also offers "Cast to" a device,** started from the app by a cast
+  intent. It is an addition: casting by the engine never needs it.
 - Free Android LAN operation without registration, internet entitlement or
   subscription. Full Emby and Audiobookshelf browsing, item selection, enqueue,
   reorder and removal. For Audiobookshelf test chapter/track offsets, seeks,
@@ -129,11 +156,12 @@ for versioning, deployment and publication rules.
 
 ## Hosted scope
 
-**Still required, but resting until the MVP protocols work:** the portal, payments
-and remote browse. Keep what exists safe and building; start nothing new here.
+**Required.** The portal and payments do not come before the MVP. Local use, the web
+interface and the Android app at home are free and need no account. The price below
+is only for use from outside.
 
-Use [event-driven cloud updates](ws-routing.md#cloud-idle-cost-gate) instead of
-polling wherever applicable. An idle app socket must not trigger periodic wakes,
+Never poll. Use [event-driven cloud updates](ws-routing.md#cloud-idle-cost-gate),
+and take every safe saving in Cloudflare cost, however small. An idle app socket must not trigger periodic wakes,
 database reads or gratuitous heartbeats.
 
 Use [Aperim Identity for cloud account sign-in](architecture.md#cloud-account-authentication).
@@ -158,5 +186,6 @@ Future [local Cast video playback](architecture.md#future-local-cast-video)
 must use direct engine-to-receiver MoQ on the LAN, never Cloudflare or any cloud
 media path. Neither video path is in the Audio MVP.
 
-Later, without a version: Sonos, video. Possible afterwards: surround and
+Later, without a version: Sonos, video. Video follows the same bus principle, with
+[frame rate and dimensions that never falter](video-readiness.md). Possible afterwards: surround and
 display fleets. Validate licensing and device support before promises.

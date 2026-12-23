@@ -4,9 +4,9 @@
 scope](docs/README.md#binding-scope) that it serves,** or the part of the product
 that several items need (control, sources, timing, build, safety). If it brings
 none of them closer, do not start it. The [hosted services](docs/README.md#hosted-scope)
-rest until the MVP protocols work. The scope decides WHAT is built and wins there
-over every other text. It does not decide whether the rules on safety, licences,
-privacy and publishing apply: they always do.
+are required too, but do not come before the MVP. The scope decides WHAT is built
+and wins there over every other text. It does not decide whether the rules on
+safety, licences, privacy and publishing apply: they always do.
 
 Read the [requirements](docs/README.md), [architecture](docs/architecture.md)
 and the nearest component instructions before editing. More specific instructions
@@ -48,8 +48,9 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
 - Respect the [licence map](LICENSE). No proprietary imports into open components.
   Check upstream terms before adding codecs, SDKs, media or generated files.
 - Run `bin/check` and the relevant [platform checks](docs/development.md).
-  Add regression tests with behavior. For UI, review the design before coding,
-  then inspect actual renders, accessibility, errors and constrained layouts.
+  Add regression tests with behavior. For UI, pass the two [design
+  gates](docs/README.md#audio-mvp): review the design before coding, then inspect
+  actual renders, accessibility, errors and constrained layouts.
 - Obtain independent review of the exact candidate (prefer a different vendor).
   Resolve findings, repeat affected checks and review changed code. Include real
   evidence and untested limits in the PR. Never bypass hooks, checks or rules,

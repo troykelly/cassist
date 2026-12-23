@@ -17,14 +17,34 @@ identity, lifetime and state.
   input too, and is then silent or stopped as its protocol wants.
 - A **route** connects one input to one output, with its gain, channels and delay. One
   input can have many routes. Adding or removing one never restarts the input or
-  disturbs its other routes. Outputs that belong together share one timeline.
+  disturbs its other routes. Several inputs on one output are mixed. Outputs that
+  belong together share one timeline.
+
+**Not negotiable, in the owner's words:** "Everything in Cassist is a bus, so we only
+ever transcode, reencode etc etc once and only when/if needed. Cassist is meant to be a
+bulletproof, robust router. The outputs are always monotonic and never faulter." And:
+"busses can be mixed to create a new bus, cross faded, etc etc".
+
+- **Buses compose.** An input, a mix, a cross-fade and what an output takes are all
+  buses. Mixing or fading makes a new bus with an identity of its own. A graph that
+  would feed a bus into itself is refused.
+- **Work once, and only on demand.** One decode, conversion, mix or encode per
+  equivalent bus, shared by all that need it, and none if nobody does.
+- **An output is monotonic.** Its time never goes back and never restarts, whatever
+  its input does: change, seek, end, fail, come back.
+- **An output never falters.** Missing sound becomes silence or a fade in its own
+  time, not a stop. A fault in one input, route or device stays there. Test each of
+  these with a recording of the output, not only with states.
+- **What can still end an output:** a person, the device itself, or a standard that
+  forbids sending. Then only that output ends; its bus and the others go on.
 
 Say for each kind of input what happens while it has no route: an outside stream goes
 on without us, and a player either goes on or waits, as its owner chose. Do not decode
 or encode what nobody hears unless the input must keep its time.
 
-The API and the MCP server are the front door. Home Assistant, the Cassist app and AI
-agents use the same operations under the same authority. An MCP tool is a thin call of
+The front doors are the web interface, the API, the MCP server, Home Assistant and the
+Cassist app. The engine serves the web interface itself, on the LAN. All use the same
+operations under the same authority. An MCP tool is a thin call of
 the API, never a second way to change state. Today's session, which ties a queue to its
 targets, and the local player, which ties a player to one device, are older forms. New
 work follows this model.

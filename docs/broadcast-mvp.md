@@ -130,8 +130,10 @@ These minimum product cases do not replace normative requirements:
    duplicate packets. Mark PCM gaps as silence without playback credit; flag
    invalid AES3 intervals and suspend rather than fabricate transparent data.
    On stale timing, grandmaster change or excessive error invalidate queued
-   mappings, withdraw sync status and suspend affected delivery. Require fresh
-   lock, admission and preroll at the current programme head before resuming.
+   mappings and withdraw sync status. The output [does not falter](architecture.md#router-inputs-outputs-and-routes):
+   it goes on in the engine's own time, marked as not synchronised. Suspend delivery
+   only where the profile forbids sending without its clock. Require fresh lock,
+   admission and preroll at the current programme head before claiming sync again.
    Never rewind the programme or stall other routes.
 
 ## Platform and evidence gates
