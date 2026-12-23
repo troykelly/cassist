@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "version": "2026.12.24.1-preview.1",
+  "summary": [
+    "This is a preview. Try it if you like to test new things, and keep a backup of Home Assistant.",
+    "Cassist plays the music of a Linux computer through its sound card. You control it on that computer or from Home Assistant, without an account or a cloud.",
+    "The player: folders and files in FLAC, MP3, AAC and WAV, with pause, seek, next and previous.",
+    "Home Assistant: title, position, buttons and Browse media. You pair it with a code, for viewing only or for control.",
+    "The installer: it is in the Linux archive, needs no administrator rights, and can go back to the previous version.",
+    "New and experimental: fetch and play books and podcasts from an Audiobookshelf server with HTTPS.",
+    "New and experimental: play on several speakers together. This was never tried with real speakers in real rooms."
+  ],
+  "audience": [
+    "For people who are comfortable with a terminal and have a 64-bit Linux computer (ARM or x86-64) with a sound card.",
+    "Recommended: Debian 12 or 13.",
+    "Raspberry Pi OS, 64-bit: it should work, but nobody has tested it.",
+    "Ubuntu 24.04 or newer: the installer refuses until an administrator has changed one system setting. The change removes a protection from every program on that computer. The guide of the installer explains it.",
+    "The integration needs Home Assistant 2026.10.4 or newer."
+  ],
+  "tested": [
+    "Every build plays a sound on Debian 12, for ARM and for x86-64, and compares every sample.",
+    "The installed player was tested on Debian 13 with a virtual sound card: FLAC, MP3, M4A and WAV files, a folder without gaps, pause, seek and a restart.",
+    "The integration was tested with the real player on Home Assistant 2026.12.2 and 2026.10.4."
+  ],
+  "not_tested": [
+    "Real sound cards. [REPLACE after the owner's listening test]",
+    "Raspberry Pi and other small computers.",
+    "Home Assistant Operating System and Home Assistant Container.",
+    "Several speakers in real rooms.",
+    "Going back to an earlier release, because this is the first one."
+  ],
+  "limits": [
+    "Play only music from sources that you trust, above all with network control on. The guide of the player explains why.",
+    "Titles are file names. Everyone who uses your Home Assistant can see them.",
+    "Automations can pause, stop and change tracks, but they cannot start chosen music.",
+    "Never forward the player's port in your router."
+  ],
+  "licences": [
+    "Cassist's player, its installer and the Home Assistant integration are under the Apache License 2.0. Each download contains the licence.",
+    "The player contains software of others. Their notices are in THIRD-PARTY-NOTICES.txt in the player's archives.",
+    "Home Assistant downloads four more packages from PyPI, each under its own licence: asn1crypto, h11, idna and wsproto."
+  ]
+}

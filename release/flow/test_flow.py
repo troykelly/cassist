@@ -1086,10 +1086,13 @@ class PrepareTest(FlowCase):
         with self.assertRaisesRegex(Invalid, "protection is insufficient"):
             self.prepare()
 
-    def test_this_repository_cannot_publish_yet(self):
-        inventory, exists = gate.candidate(github.Git(ROOT).text("rev-parse", "HEAD"), ROOT)
-        with self.assertRaisesRegex(Invalid, "every release needs it"):
-            gate.scope(gate.decode(inventory, "inventory")["targets"], frozenset(), exists)
+    def test_this_repository_has_its_targets_and_a_text(self):
+        git = github.Git(ROOT)
+        head = git.text("rev-parse", "HEAD")
+        inventory, exists = gate.candidate(head, ROOT)
+        self.assertEqual(gate.scope(gate.decode(inventory, "inventory")["targets"], frozenset(), exists), gate.ALWAYS)
+        text = gate.decode(git.file(head, "release/notes.json"), "release notes")
+        records.check_notes(text, Version.parse(text["version"]))
 
     def test_commands_only_run_on_main_of_this_repository(self):
         good = {"GITHUB_SHA": self.source, "GITHUB_REPOSITORY": records.REPOSITORY, "GITHUB_REF": "refs/heads/main",
