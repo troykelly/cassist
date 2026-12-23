@@ -30,6 +30,7 @@ NO_CONNECTION = "no_connection"
 SAVED_SECONDS = 60
 _LEFTOVERS = "cassist.leftovers"
 _RECOVERY = "cassist.recovery"
+_ORPHANED = "orphaned_"
 REMOVED_SECONDS = 5  # Core's file names a removed entry for about a second
 
 
@@ -54,12 +55,16 @@ async def tidy(hass: HomeAssistant) -> None:
     """Delete what no entry uses, but nothing if that is unclear."""
     if (used := used_handles(hass)) is None:
         return
+    await PairingFile.get(hass).tidy(used)
+    await clear_deleted(hass)
+
+
+async def clear_deleted(hass: HomeAssistant) -> None:
+    """Take back what set_not_deleted() said about tokens that are gone now."""
     pairings = PairingFile.get(hass)
-    await pairings.tidy(used)
-    # A token that could not be deleted when its entry was removed may be gone.
     for issue in list(ir.async_get(hass).issues.values()):
         handle = (issue.data or {}).get("pairing")
-        if issue.domain == DOMAIN and isinstance(handle, str) and await pairings.pairing(handle) is None:
+        if issue.domain == DOMAIN and isinstance(handle, str) and not await pairings.has(handle):
             ir.async_delete_issue(hass, DOMAIN, issue.issue_id)
 
 
@@ -188,9 +193,42 @@ async def recover(hass: HomeAssistant) -> None:
             translation_key="pairings_unreadable",
             translation_placeholders={**COMMANDS, "file": name},
         )
-        _later(hass, issue_id, SAVED_SECONDS, _tell, name)
+        _later(hass, issue_id, SAVED_SECONDS, _tell, issue_id, name)
     if recovery.again_in is not None:
         recover_later(hass, recovery.again_in)
+    for note in recovery.orphaned:
+        _say_orphaned(hass, note)
+    # "A key may be left" may not be true any more. This reads the file only if
+    # there is such a repair.
+    await clear_deleted(hass)
+
+
+@callback
+def _say_orphaned(hass: HomeAssistant, note: str) -> None:
+    """Say that keys without a player were deleted, but maybe not their pairings.
+
+    Core calls nothing of ours if it removes a player while our files are
+    missing. The storage has deleted such keys and keeps the note until told().
+    """
+    issue_id = f"{_ORPHANED}{note}"
+    if issue_id in hass.data.get(_RECOVERY, {}):
+        return  # raised a moment ago; it may be done already
+    registry = ir.async_get(hass)
+    for domain, older in list(registry.issues):
+        # An older one says the same. The new one needs an identifier of its
+        # own, or it would stay hidden if the owner has ignored the older one.
+        if domain == DOMAIN and older.startswith(_ORPHANED) and older != issue_id:
+            ir.async_delete_issue(hass, DOMAIN, older)
+    ir.async_create_issue(
+        hass, DOMAIN, issue_id,
+        data={"kind": "orphaned", "note": note},
+        is_fixable=True,
+        is_persistent=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="pairing_orphaned",
+        translation_placeholders=COMMANDS,
+    )
+    _later(hass, issue_id, SAVED_SECONDS, _tell, issue_id, note)
 
 
 @callback
@@ -204,9 +242,9 @@ def _drop_not_deleted(hass: HomeAssistant) -> None:
             ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
-async def finish_unreadable(hass: HomeAssistant, name: str) -> None:
+async def finish_noted(hass: HomeAssistant, issue_id: str, name: str) -> None:
     """The owner has dealt with it; remember that at once, not in a minute."""
-    if cancel := hass.data.get(_RECOVERY, {}).pop(f"unreadable_{name}", None):
+    if cancel := hass.data.get(_RECOVERY, {}).pop(issue_id, None):
         cancel()
     try:
         await PairingFile.get(hass).told(name)
@@ -214,9 +252,8 @@ async def finish_unreadable(hass: HomeAssistant, name: str) -> None:
         pass  # the repair can come back; that is the safe side
 
 
-async def _tell(hass: HomeAssistant, name: str) -> None:
+async def _tell(hass: HomeAssistant, issue_id: str, name: str) -> None:
     """The note in the storage may go once the repair is saved, or is done."""
-    issue_id = f"unreadable_{name}"
     if ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None or (
         await hass.async_add_executor_job(_is_saved, hass, issue_id)
     ):

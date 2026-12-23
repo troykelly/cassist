@@ -14,7 +14,7 @@ import tempfile
 import traceback
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from release.rights import _arm64_archive as arm_archive
 from release.rights import ha_client
@@ -22,7 +22,7 @@ from release.rights import link
 from release.rights.link import (ACTIVATION_WITNESS, CORE, RING, SOURCE, ActivationReceiptRefused, CleanupUnconfirmed,
                                  Refused, activation_harness, archive, cleanup_activation, collect_activation,
                                  eligible_exec_pass, executable_snapshot, gnu_build_id, native, native_inputs, open_executable, outputs,
-                                 private_build_directory, read_arm64_executable, run_runtime, runtime_pass)
+                                 player_pass, player_stopped, private_build_directory, read_arm64_executable, run_runtime, runtime_pass)
 
 GNU = "aarch64-unknown-linux-gnu"
 DARWIN = "x86_64-apple-darwin"
@@ -343,6 +343,25 @@ class ReceiptTests(unittest.TestCase):
                 with self.subTest(label=label), self.assertRaises(ActivationReceiptRefused) as caught:
                     select(*records)
                 self.assertEqual(str(caught.exception), f"activation Cargo {label}")
+            # The player's harness has the same checks under its own name.
+            player = harness.with_name(f"local_player-{unit}")
+            player.touch()
+            other = artifact("test", "local_player", "engine/tests/local_player.rs", player)
+
+            def select_player(*events):
+                return activation_harness(b"\n".join(json.dumps(e).encode() for e in events), root, base, GNU, engine,
+                                          "local_player", "player")
+
+            self.assertEqual(select_player(binary, other, passed), player)
+            for label, records in (("integration harness role", (binary, test, passed)),
+                                   ("integration harness executable name",
+                                    (binary, dict(other, executable=str(harness)), passed)),
+                                   ("normal engine freshness", (dict(binary, fresh=False), other, passed))):
+                with self.subTest(player=label), self.assertRaises(ActivationReceiptRefused) as caught:
+                    select_player(*records)
+                self.assertEqual(str(caught.exception), f"player Cargo {label}")
+            with self.assertRaisesRegex(ActivationReceiptRefused, "^activation Cargo integration harness role$"):
+                select(binary, other, passed)
             harness.unlink()
             with self.assertRaisesRegex(ActivationReceiptRefused, "^activation Cargo integration harness canonical file$"):
                 select(binary, test, passed)
@@ -416,6 +435,44 @@ class ReceiptTests(unittest.TestCase):
                 runtime_pass(invalid, ha_client=True)
         with self.assertRaises(Refused):
             runtime_pass(candidate)
+
+    def test_player_witness_is_required_and_exact(self):
+        witness = b"CASSIST_PLAYER_LINK_HA_OK waited=0\n"
+        output = (b"\nrunning 1 test\n" + witness + b".\ntest result: ok. 1 passed; 0 failed; 0 ignored; "
+                  b"0 measured; 29 filtered out; finished in 80.18s\n\n")
+        self.assertEqual(player_pass(output), 0)
+        self.assertEqual(player_pass(output.replace(b"waited=0", b"waited=3")), 3)
+        for invalid in (b"", output.replace(witness, b""), output.replace(witness, witness * 2),
+                        output.replace(b"running 1", b"running 0"), output.replace(b"1 passed", b"0 passed"),
+                        output.replace(b"0 ignored", b"1 ignored"), output.replace(b"0 failed", b"1 failed"),
+                        output.replace(b"waited=0", b"waited=secret"), output.replace(b"waited=0", b"waited=100"),
+                        output.replace(witness, ACTIVATION_WITNESS), output.replace(witness, witness + b"more\n"),
+                        b"unexpected data\n" + output, output + witness):
+            with self.assertRaises(Refused):
+                player_pass(invalid)
+        with self.assertRaises(Refused):
+            runtime_pass(output)
+
+    def test_a_stopped_player_client_says_where_and_nothing_else(self):
+        line = b"CASSIST_PLAYER_LINK_HA_STOPPED after=many-pages failed TimeoutError "
+        around = b"\nrunning 1 test\n%bF\nfailures:\n\nleft: [\"synthetic-secret-marker\"]\n"
+        for said, expected in (
+            (line + b"player_link_driver.py:210 _player_link.py:320\n",
+             "client failed after many-pages: TimeoutError player_link_driver.py:210 _player_link.py:320"),
+            (line + b"a.py:1 b.py:2 c.py:3 d.py:4 e.py:5 f.py:6 g.py:7\n",
+             "client failed after many-pages: TimeoutError b.py:2 c.py:3 d.py:4 e.py:5 f.py:6 g.py:7"),
+            (line + b"<frozen importlib._bootstrap>:9 synthetic-secret-marker x.py:7\n",
+             "client failed after many-pages: TimeoutError x.py:7"),
+            (b"CASSIST_PLAYER_LINK_HA_STOPPED after=none ended\n", "client ended after none"),
+            (b"CASSIST_PLAYER_LINK_HA_STOPPED after=Secret-1 ended\n", "no report from the client"),
+            (b"", "no report from the client"),
+        ):
+            with self.subTest(expected=expected):
+                output = around % said
+                self.assertEqual(player_stopped(output), expected)
+                with self.assertRaises(link.PlayerClientRefused) as caught:
+                    player_pass(output)
+                self.assertEqual(str(caught.exception), expected)
 
     def test_selected_exec_witness_is_separate_and_exact(self):
         witness = b"CASSIST_POST_LINK_ELIGIBLE_EXEC_OK\n"
@@ -511,7 +568,7 @@ class ClientPreparationTests(unittest.TestCase):
             next(word for word in command if word in ("venv", "install", "check"))]
 
     def refuse(self, fail=None, *, failing=None, payloads=PAYLOADS, executable=sys.executable, version=(3, 13, 5),
-               clock=None, cleanup_fails=False):
+               clock=None, cleanup_fails=False, options=(), run_player=lambda *args: (33, 1)):
         """Run the real checker entry with only its build and runtime stages replaced."""
         real_run, self.commands, self.lock = subprocess.run, [], None
 
@@ -536,7 +593,8 @@ class ClientPreparationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix=self.SECRET) as temp:
             self.runner_temp = Path(temp).resolve()
             identity = ((1, 2, 3), hashlib.sha256(b"engine").hexdigest())
-            argv = ["link", "--target", self.TARGET, "--native-activation", "--native-ha-client", "--commit", self.PIN]
+            argv = ["link", "--target", self.TARGET, "--native-activation", "--native-ha-client", "--commit", self.PIN,
+                    *options]
             interpreter = SimpleNamespace(version_info=version, implementation=SimpleNamespace(name="cpython"),
                                           platform="linux", executable=str(executable))
             with (patch.object(sys, "argv", argv), patch.dict(os.environ, RUNNER_TEMP=temp, SYNTHETIC=self.SECRET),
@@ -545,7 +603,7 @@ class ClientPreparationTests(unittest.TestCase):
                                  executable_snapshot=lambda *args: identity, native=lambda *args: (3, "b" * 64),
                                  archive=lambda *args: (2, "c" * 64), ring_symbols=lambda *args: 4,
                                  activation_harness=lambda *args: Path("harness"),
-                                 run_activation=lambda *args: (11, 22)),
+                                 run_activation=lambda *args: (11, 22), run_player=run_player),
                   patch.object(subprocess, "check_output",
                                side_effect=lambda command, **kwargs: self.PIN.encode() if "rev-parse" in command else b""),
                   patch.object(subprocess, "run", side_effect=run),
@@ -611,6 +669,28 @@ class ClientPreparationTests(unittest.TestCase):
                                       "stderr": subprocess.DEVNULL})
         self.assertEqual(self.lock, "".join(f"{(private / 'wheels' / filename).as_uri()} --hash=sha256:{sha}\n"
                                             for filename, _, _, sha in self.WHEELS))
+
+    def test_the_player_client_is_reported_only_if_it_was_requested(self):
+        added = {"runtime_player_client": "pass", "runtime_player_client_profile": "linux-player-link-v1",
+                 "runtime_player_client_elapsed_ms": 33, "runtime_player_client_waited": 1}
+        _, plain, _ = self.refuse()
+        status, out, err = self.refuse(options=("--native-player-client",))
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(json.loads(out), {**json.loads(plain), **added})
+
+    def test_a_refused_player_client_reports_its_step(self):
+        detail = "client failed after viewer: ValueError player_link_driver.py:7"
+        result = self.refuse(options=("--native-player-client",),
+                             run_player=Mock(side_effect=link.PlayerClientRefused(detail)))
+        self.assertEqual(result, (1, "", f"Post-link evidence refused for {self.TARGET}: "
+                                         f"bounded synthetic player client: {detail}\n"))
+
+    def test_the_player_client_needs_the_prepared_python(self):
+        argv = ["link", "--target", self.TARGET, "--native-activation", "--native-player-client", "--commit", self.PIN]
+        err = io.StringIO()
+        with patch.object(sys, "argv", argv), redirect_stderr(err):
+            self.assertEqual(self.exit_status(), 2)
+        self.assertIn("--native-player-client requires --native-activation and --native-ha-client", err.getvalue())
 
     def test_every_command_reports_exit_signal_timeout_and_start_failure(self):
         secret = self.SECRET

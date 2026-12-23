@@ -15,7 +15,10 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
 )
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import frame
 from homeassistant.helpers import issue_registry as ir
 
@@ -84,7 +87,13 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         loader.async_setup(self.hass)
         frame.async_setup(self.hass)
         self.hass.config_entries = ConfigEntries(self.hass, {})
+        # In Core's own order: one waits for the other.
+        dr.async_setup(self.hass)
         await ir.async_load(self.hass)
+        await self.hass.config_entries.async_initialize()
+        await dr.async_load(self.hass)
+        await er.async_load(self.hass)
+        self.stop_listeners = self.count_stop_listeners()  # Core's own
         self.integration = loader.Integration(
             self.hass, cassist.__name__, Path(cassist.__file__).parent,
             {"domain": DOMAIN, "name": "Synthetic Cassist runtime", "version": "0.0.0"},
@@ -107,6 +116,9 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         )
         self.enterContext(patch.object(runtime, "Surroundings", lambda *_: self.around))
         self.pairings = PairingFile.get(self.hass)
+
+    def count_stop_listeners(self):
+        return self.hass.bus.async_listeners().get(EVENT_HOMEASSISTANT_STOP, 0)
 
     async def open_link(self, credentials, events):
         self.links += 1

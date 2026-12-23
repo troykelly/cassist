@@ -92,6 +92,11 @@ class PlayerWireTest(unittest.TestCase):
                     built += 1
         self.assertGreaterEqual(built, 13)
 
+    def test_time_of_a_request_stays_within_the_contract(self):
+        for seconds, expected in ((5, 5000), (60, 5000), (1.2345, 1234), (0.0001, 1), (-3, 1)):
+            text = wire.request(1, wire.BROWSE, {}, seconds)
+            self.assertEqual(json.loads(text)["timeoutMs"], expected)
+
     def test_values_that_the_contract_forbids_are_never_built(self):
         for identifier in ("", "..", "album/01.flac", TRACK + "\n", "T" * 22, 7):
             self.assertEqual(wire.command_body(Command("play", id=identifier)), Reply("rejected", "not_found"))

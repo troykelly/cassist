@@ -42,11 +42,20 @@ APPROVAL = "sensor.cassist_player_approval_ends"
 
 
 class WholeCase(unittest.IsolatedAsyncioTestCase):
-    """One Core and one engine, and what people do with them."""
+    """One Core and one engine, and what people do with them.
+
+    test_real_engine.py runs the same tests against the real player. Whatever
+    only the fake one can do is a method here, so that it can be replaced.
+    """
+
+    after_stop = "skipped"  # the fake engine keeps showing what a test published
+    # What an automation may do again after the block. Not Stop, if that is
+    # possible: a fault could let Stop through and still refuse all the rest.
+    allowed_again = "pause"
 
     async def asyncSetUp(self):
         self.config = self.enterContext(tempfile.TemporaryDirectory())
-        self.engine = await self.enterAsyncContext(FakeEngine())
+        self.engine = await self.enterAsyncContext(self.make_engine())
         self.codes = []
         self.logged = []
         handler = logging.Handler()
@@ -63,6 +72,30 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
         self.hass = None
         self.addAsyncCleanup(self.stop)
         await self.boot()
+
+    # The engine
+
+    def make_engine(self):
+        return FakeEngine()
+
+    async def engine_leaves(self):
+        """From now on nobody gets through."""
+        self.engine.upgrade = "503"
+        await self.engine.drop()
+
+    async def engine_returns(self):
+        self.engine.upgrade = "accept"
+
+    async def pairings_are_removed(self):
+        await self.engine.restart(keep_pairings=False)
+
+    def assert_accepted(self, number):
+        """The engine made this many pairings, each from a code of its own."""
+        self.assertEqual(len(self.codes) - len(self.engine._grants), number)
+        self.assertEqual(len(self.engine._tokens), number)
+
+    def assert_upgrades(self, number):
+        self.assertEqual(self.engine.upgrades, number)
 
     # Home Assistant
 
@@ -213,7 +246,8 @@ class EndToEndTest(WholeCase):
         await self.refused("automation_cannot_choose", "play_media", person=False, **choice)
         self.assertEqual(self.sent(), [])
         await self.call("play_media", **choice)
-        self.assertEqual(self.engine.commands, [{"kind": "play", "id": "U" * 21 + "A"}])
+        id = track["media_content_id"].rpartition(":")[2]
+        self.assertEqual(self.engine.commands, [{"kind": "play", "id": id}])
         await self.play()
         await self.shows("skipped")
 
@@ -227,7 +261,7 @@ class EndToEndTest(WholeCase):
                 self.assertFalse(grant in text or self.codes[0] in text, path.name)
                 self.assertEqual(token in text, path.name == "cassist.pairings", path.name)
         for secret in (grant, token, self.codes[0], self.engine.pin, self.engine.origin,
-                       "Synthetic tone", "U" * 21):
+                       "Synthetic tone", id):
             self.assertNotIn(secret, "\n".join(self.logged))
 
     async def test_unknown_outcome_until_a_person_stops(self):
@@ -238,9 +272,9 @@ class EndToEndTest(WholeCase):
         for service in ("media_pause", "media_stop"):
             await self.refused("automation_refused", service, person=False)
         await self.call("media_stop")
-        await self.shows("skipped")
-        await self.call("media_pause", person=False)
-        self.assertEqual(self.sent(), ["next", "stop", "pause"])
+        await self.shows(self.after_stop)
+        await self.call(f"media_{self.allowed_again}", person=False)
+        self.assertEqual(self.sent(), ["next", "stop", self.allowed_again])
 
     async def test_the_quiet_minute_ends_by_itself(self):
         await self.pair()
@@ -263,10 +297,10 @@ class EndToEndTest(WholeCase):
         self.assertEqual(er.async_get(self.hass).async_get(PLAYER).id, kept)
         await self.refused("automation_refused", "media_stop", person=False)
         await self.call("media_stop")
-        await self.shows("skipped")
+        await self.shows(self.after_stop)
         # The block is over, so a clean restart must not bring it back.
         await self.restart()
-        await self.shows("skipped")
+        await self.shows(self.after_stop)
         self.assertEqual(self.sent(), ["next", "stop"])
         self.assertIsNotNone(self.hass.config_entries.async_get_entry(entry.entry_id))
 
@@ -282,13 +316,13 @@ class EndToEndTest(WholeCase):
         self.assertEqual(self.state(), "idle")
         await self.refused("item_gone", "play_media", media_content_id=root.media_content_id,
                            media_content_type="music")
-        self.assertEqual((self.sent(), self.engine.upgrades), ([], 3))
+        self.assertEqual(self.sent(), [])
+        self.assert_upgrades(3)
 
     async def test_a_day_without_the_player_raises_a_repair(self):
         entry = await self.pair()
         await self.core_saves()
-        self.engine.upgrade = "503"
-        await self.engine.drop()
+        await self.engine_leaves()
         await self.shows("reconnecting")
 
         async def failed_attempt():
@@ -314,7 +348,7 @@ class EndToEndTest(WholeCase):
         self.assertFalse(self.issues()["no_connection"].is_fixable)
         self.assertEqual(self.state(STATUS), "reconnecting")
         # It goes away by itself, and only when the connection works.
-        self.engine.upgrade = "accept"
+        await self.engine_returns()
         self.time.advance(120)
         await self.until(lambda: self.issues() == {})
         self.assertIn(self.state(), ("idle", "playing"))
@@ -323,7 +357,7 @@ class EndToEndTest(WholeCase):
         entry = await self.pair()
         old, = self.stored()["pairings"]
         kept = {e.id for e in er.async_entries_for_config_entry(er.async_get(self.hass), entry.entry_id)}
-        await self.engine.restart(keep_pairings=False)
+        await self.pairings_are_removed()
         await self.shows("reconnecting")
         self.time.advance(2)
         await self.shows("pair_again")
