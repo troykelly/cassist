@@ -153,23 +153,14 @@ final class HomeNetwork implements PairingFlow.Networks {
         }
 
         private List<InetAddress> addresses(Network network) {
-            var accepted = new ArrayList<InetAddress>();
-            if (!permitted(network)) return accepted;
-            try {
-                // A numeric address comes back as it is, without a query.
-                for (var address : network.getAllByName(origin.host().replaceAll("[\\[\\]]", ""))) { // [IPv6]
-                    try { origin.requireAddress(address); accepted.add(address); }
-                    catch (IllegalArgumentException notLocal) { /* Not an address of a home network. */ }
-                }
-            } catch (IOException unknown) { /* This network does not know the name. */ }
-            return accepted;
+            return permitted(network) ? NetworkChoice.addresses(origin, network::getAllByName) : List.of();
         }
     }
 
     /** A VPN app can forbid other networks. Only an attempt shows it; nothing is sent. */
     private static boolean permitted(Network network) {
         try (var socket = network.getSocketFactory().createSocket()) { return !socket.isClosed(); }
-        catch (IOException refused) { return false; }
+        catch (IOException | RuntimeException refused) { return false; }
     }
 
     private static List<Network> vpns(List<NetworkChoice.Known<Network>> known) {

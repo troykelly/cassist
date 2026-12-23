@@ -13,6 +13,7 @@ import app.cassist.android.NetworkChoice.Route;
 import app.cassist.android.NetworkChoice.Transport;
 
 import java.net.InetAddress;
+import java.net.URI;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
@@ -162,6 +163,22 @@ public final class NetworkChoiceTest {
     private static Known<String> network(String name, Transport transport, List<String> own, Route... routes) {
         return new Known<>(name, transport, false, false, own.stream().map(NetworkChoiceTest::ip).toList(),
                 Stream.of(routes).toList());
+    }
+
+    @Test public void keepsOnlyAddressesOfAHomeNetwork() {
+        var origin = LocalOrigin.parse(URI.create("https://player.local"));
+        assertEquals(List.of(ip("192.168.1.5")), NetworkChoice.addresses(origin, host -> {
+            assertEquals("player.local", host);
+            return new InetAddress[]{ip("8.8.8.8"), ip("192.168.1.5")};
+        }));
+    }
+
+    @Test public void aFailedSearchFindsNoAddress() {
+        var origin = LocalOrigin.parse(URI.create("https://player.local"));
+        assertEquals(List.of(), NetworkChoice.addresses(origin, host -> { throw new UnknownHostException(); }));
+        // Android checks a permission here, and the system can go away.
+        assertEquals(List.of(), NetworkChoice.addresses(origin, host -> { throw new SecurityException(); }));
+        assertEquals(List.of(), NetworkChoice.addresses(origin, host -> { throw new IllegalStateException(); }));
     }
 
     private static Known<String> blocked(Known<String> open) {

@@ -1,7 +1,9 @@
 package app.cassist.android;
 
+import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -30,7 +32,23 @@ final class NetworkChoice {
         @Override public String toString() { return "Choice"; }
     }
 
+    /** Asks one network for all addresses of a name. */
+    interface Lookup { InetAddress[] all(String host) throws IOException; }
+
     private NetworkChoice() {}
+
+    /** The addresses that the player may have. A lookup that fails in any way gives none. */
+    static List<InetAddress> addresses(LocalOrigin origin, Lookup lookup) {
+        var accepted = new ArrayList<InetAddress>();
+        try {
+            // A numeric address comes back as it is, without a query.
+            for (var address : lookup.all(origin.host().replaceAll("[\\[\\]]", ""))) { // [IPv6]
+                try { origin.requireAddress(address); accepted.add(address); }
+                catch (IllegalArgumentException notLocal) { /* Not an address of a home network. */ }
+            }
+        } catch (IOException | RuntimeException unknown) { /* This network does not know the name, or may not be asked. */ }
+        return accepted;
+    }
 
     /**
      * Keeps {@code current} (the same object) while it fits. Otherwise takes the network with the most specific
