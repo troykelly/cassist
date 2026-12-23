@@ -6,6 +6,7 @@ makes a private network, which ends with it. See README.md.
 """
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -16,6 +17,8 @@ import sys
 import tempfile
 import time
 from contextlib import suppress
+from functools import partial
+from math import ceil
 from pathlib import Path
 
 import clicks
@@ -41,12 +44,13 @@ def speaker_command(engine, subdevice):
             '--device', f'plughw:CARD=Loopback,DEV=0,SUBDEV={subdevice}']
 
 
-def record_command(subdevice, path):
+def record_command(subdevice, seconds, path):
     # An overrun must end the recording, not leave a hole in it. The buffer of 4 s
-    # is far longer than one reading of the position takes.
+    # is far longer than one reading of the position takes. The length is a last guard
+    # for the disk, if everything else that ends a recording should fail.
     return [ARECORD, '-q', '--fatal-errors', '-t', 'raw', '-f', 'S16_LE', '-r', '48000',
             '-c', '2', '--buffer-time=4000000', '--period-time=100000',
-            '-D', f'hw:CARD=Loopback,DEV=1,SUBDEV={subdevice}', path]
+            '-d', str(seconds), '-D', f'hw:CARD=Loopback,DEV=1,SUBDEV={subdevice}', path]
 
 
 def speed_command(subdevice, shift):
@@ -55,7 +59,66 @@ def speed_command(subdevice, shift):
 
 
 READ_EVERY = 0.1
+PATIENCE = 5  # Seconds that a program gets to end by itself.
+SPARE = 300  # Seconds a recorder may run beyond the steps of the plan.
 ACTIONS = {'load', 'restart', 'loss_percent'}
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def prctl(option, value):
+    if LIBC.prctl(option, *map(ctypes.c_ulong, (value, 0, 0, 0))):
+        raise OSError(ctypes.get_errno(), 'prctl')
+
+
+def spawn(command, enter=None, **options):
+    """Start a program that the kernel ends if this one dies, however it dies."""
+    runner = os.getpid()
+
+    def prepare():
+        prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+        if os.getppid() != runner:
+            os._exit(1)
+        if enter:
+            enter()
+
+    return subprocess.Popen([str(part) for part in command], stdin=subprocess.DEVNULL,
+                            start_new_session=True, preexec_fn=prepare, **options)
+
+
+def children():
+    """All processes whose parent is this one."""
+    found = set()
+    for path in Path('/proc').glob('[0-9]*/stat'):
+        with suppress(OSError):  # It may have ended meanwhile.
+            if int(path.read_text().rpartition(')')[2].split()[1]) == os.getpid():
+                found.add(int(path.parent.name))
+    return found
+
+
+def ignore_signals():
+    for one in SIGNALS:
+        signal.signal(one, signal.SIG_IGN)
+
+
+def stop(signum, frame):
+    """The first signal ends the run. Further ones must not disturb the clean-up."""
+    ignore_signals()
+    raise KeyboardInterrupt
+
+
+def finish(work, clean_up):
+    """Do the work, then always the whole clean-up."""
+    try:
+        try:
+            work()
+        finally:
+            ignore_signals()
+    finally:
+        clean = clean_up()
+    if not clean:
+        raise RuntimeError('the clean-up is not complete')
 
 
 def number(value, low, high, whole=False):
@@ -87,6 +150,10 @@ def check_plan(plan):
         need(number(step.get('load', 1), 1, 256, True), 'bad load')
         need(number(step.get('restart', 0), 0, 1, True), 'bad restart')
         need(number(step.get('loss_percent', 1), 0.1, 100), 'bad loss_percent')
+        # A card at another speed can lose its place by some frames when a program
+        # opens it again. That looks like lost sound, so a good run may be refused.
+        need('restart' not in step or set(shifts) == {loopback.NO_SHIFT},
+             'restart needs both cards at normal speed')
         names.append(step['phase'])
     need(len(set(names)) == len(names), 'two phases have the same name')
 
@@ -129,27 +196,46 @@ class Network:
 class Lab:
     def __init__(self, engine, folder, plan, network):
         self.engine, self.folder, self.plan, self.network = engine, folder, plan, network
-        self.watched, self.load = {}, []
+        self.watched, self.load, self.undo = {}, [], []
         self.environment = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
         self.readings = (folder / 'readings.jsonl').open('x', encoding='utf-8')
 
     def start(self, name, command, enter=None):
         """Start a program that must run until this lab ends it."""
         with (self.folder / f'{name}.log').open('ab') as log:
-            self.watched[name] = subprocess.Popen(
-                [str(part) for part in command], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                env=self.environment, start_new_session=True, preexec_fn=enter)
+            self.watched[name] = spawn(command, enter, stdout=log, stderr=log, env=self.environment)
 
     @staticmethod
     def end(process):
-        """End a program and all it started."""
+        """End a program and its process group."""
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGTERM)
         with suppress(subprocess.TimeoutExpired):
-            process.wait(5)
+            process.wait(PATIENCE)
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+        process.wait(PATIENCE)
+
+    def end_orphans(self):
+        """End what the programs started and left behind.
+
+        The engine gives `aplay` and `ffmpeg` process groups of their own. They end
+        when their pipe closes. If the engine is gone they become children of this
+        program, see PR_SET_CHILD_SUBREAPER, so nothing else can be hit here.
+        """
+        known = {process.pid for process in [*self.watched.values(), *self.load]}
+        deadline, killed = time.monotonic() + PATIENCE, False
+        while orphans := children() - known:
+            late = time.monotonic() > deadline
+            if late and killed:
+                raise RuntimeError('a program of the engine does not end')
+            for pid in orphans:
+                if late:
+                    os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, os.WNOHANG)
+            if late:
+                deadline, killed = time.monotonic() + PATIENCE, True
+            time.sleep(0.02)
 
     def speaker(self, index):
         enter = self.network.enter if index else None
@@ -188,27 +274,32 @@ class Lab:
 
     def set_speeds(self, shifts):
         for subdevice, shift in zip(SUBDEVICES, shifts):
-            subprocess.run(speed_command(subdevice, shift), check=True)
+            subprocess.run(speed_command(subdevice, shift), check=True, timeout=10)
 
     def begin(self, step):
-        """Do what a step asks for. Return what undoes it, if anything must."""
-        undo = []
+        """Undo what the step before did, then do what this one asks for."""
+        while self.undo:
+            self.undo.pop()()
         if 'load' in step:
             busy = [sys.executable, '-c', 'while True: pass']
-            self.load = [subprocess.Popen(busy, start_new_session=True) for _ in range(step['load'])]
-            undo.append(self.end_load)
+            self.undo.append(self.end_load)
+            for _ in range(step['load']):
+                self.load.append(spawn(busy))
         if 'restart' in step:
-            self.end(self.watched.pop(f'speaker-{step["restart"]}'))
+            name = f'speaker-{step["restart"]}'
+            self.end(self.watched[name])
+            del self.watched[name]
+            # The new speaker needs the card that the old `aplay` holds.
+            self.end_orphans()
             self.speaker(step['restart'])
         if 'loss_percent' in step:
             self.network.lose(step['loss_percent'])
-            undo.append(self.network.mend)
-        return undo
+            self.undo.append(self.network.mend)
 
     def end_load(self):
-        for process in self.load:
-            self.end(process)
-        self.load = []
+        while self.load:
+            self.end(self.load[-1])
+            self.load.pop()
 
     def run(self, record):
         library = self.folder / 'library'
@@ -219,7 +310,8 @@ class Lab:
         clicks.write_track(library / TRACK, record['clicks'])
         self.set_speeds(self.plan['rate_shift'])
         for index, subdevice in enumerate(SUBDEVICES):
-            self.start(f'record-{index}', record_command(subdevice, self.folder / f'card-{index}.raw'))
+            path = self.folder / f'card-{index}.raw'
+            self.start(f'record-{index}', record_command(subdevice, ceil(seconds) + SPARE, path))
         self.tick()
         self.watch(1)
         self.tick()
@@ -236,18 +328,15 @@ class Lab:
                 raise RuntimeError('the player does not answer: see player.log')
             self.read()
             time.sleep(READ_EVERY)
-        undo = []
         for position, step in enumerate(self.plan['steps']):
             record['phases'].append({'phase': step['phase'], 'tick': self.tick()})
-            for back in undo:
-                back()
             if position == 0:
                 # Everything starts at once, as after switching the power on.
                 for index in range(len(SUBDEVICES)):
                     self.speaker(index)
                 if not self.control('play', TRACK):
                     raise RuntimeError('the player did not take the track')
-            undo = self.begin(step)
+            self.begin(step)
             self.watch(step['seconds'])
         end = self.tick()
         # The recorders write what they have only now and then.
@@ -255,12 +344,25 @@ class Lab:
         self.tick()
         record['end_tick'] = end
 
-    def close(self):
-        self.end_load()
-        for process in reversed(self.watched.values()):
-            self.end(process)
-        self.readings.close()
-        self.set_speeds([loopback.NO_SHIFT] * len(SUBDEVICES))
+    def close(self, record):
+        """Every step runs, also if one before it failed. False if any did."""
+        steps = [(f'end {name}', partial(self.end, process)) for name, process in
+                 [*(('load', process) for process in self.load), *reversed(self.watched.items())]]
+        steps += [
+            ('end what the engine left', self.end_orphans),
+            ('close readings.jsonl', self.readings.close),
+            ('set the normal speed', partial(self.set_speeds, [loopback.NO_SHIFT] * len(SUBDEVICES))),
+            ('write run.json', lambda: (self.folder / 'run.json').write_text(
+                json.dumps(record, indent=2) + '\n', encoding='utf-8')),
+        ]
+        clean = True
+        for name, step in steps:
+            try:
+                step()
+            except Exception as exc:
+                clean = False
+                print(f'clean-up: cannot {name}: {exc}', file=sys.stderr)
+        return clean
 
 
 def check_machine(engine):
@@ -276,24 +378,21 @@ def check_machine(engine):
                 raise ValueError(f'the loopback card is in use: {device} sub{subdevice}')
 
 
-def stop(signum, frame):
-    raise KeyboardInterrupt
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine', type=Path, required=True, help='cassist-engine to test')
     parser.add_argument('--plan', type=Path, required=True, help='what to do, and the tolerance')
     parser.add_argument('--out', type=Path, required=True, help='new folder for the recording')
     args = parser.parse_args()
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGHUP, stop)
+    for one in SIGNALS:
+        signal.signal(one, stop)
     try:
         plan = json.loads(args.plan.read_text(encoding='utf-8'))
         check_plan(plan)
         engine, folder = args.engine.resolve(), args.out.resolve()
         check_machine(engine)
         folder.mkdir(mode=0o700)
+        prctl(PR_SET_CHILD_SUBREAPER, 1)
         network = Network()
         if any('loss_percent' in step for step in plan['steps']):
             # Find out now, not after an hour, whether the kernel can do it.
@@ -302,14 +401,10 @@ def main():
         record = {'plan': plan, 'phases': [], 'end_tick': None, 'machine': {
             'kernel': platform.release(), 'cpus': os.cpu_count(),
             'engine_sha256': hashlib.sha256(engine.read_bytes()).hexdigest()}}
-        with tempfile.TemporaryDirectory(prefix='cassist-lab-') as runtime:
+        with tempfile.TemporaryDirectory(prefix='cassist-lab-', ignore_cleanup_errors=True) as runtime:
             lab = Lab(engine, folder, plan, network)
             lab.environment['XDG_RUNTIME_DIR'] = runtime
-            try:
-                lab.run(record)
-            finally:
-                lab.close()
-                (folder / 'run.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+            finish(partial(lab.run, record), partial(lab.close, record))
     except KeyboardInterrupt:
         parser.exit(130, 'stopped: this run gives no result\n')
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

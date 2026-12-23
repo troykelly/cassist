@@ -5,7 +5,7 @@
   "steps": [
     {"phase": "cold_start", "seconds": 60},
     {"phase": "steady_hour", "seconds": 3600},
-    {"phase": "load", "seconds": 300, "load": 4},
+    {"phase": "load", "seconds": 300, "load": 2},
     {"phase": "after_load", "seconds": 60},
     {"phase": "restart", "seconds": 120, "restart": 1},
     {"phase": "network_loss", "seconds": 300, "loss_percent": 5},

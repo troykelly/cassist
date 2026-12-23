@@ -3,7 +3,12 @@
 
 import io
 import json
+import signal
+import subprocess
+import sys
 import tempfile
+import textwrap
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -17,6 +22,42 @@ import run_speakers
 HZ = 250
 STEP = clicks.RATE // HZ
 FIRST_TICK = 4_300_000_000
+
+
+# Printed by Linux 6.12.122 while one aplay and one arecord used subdevice 0.
+REAL_CABLE = """Cable 0 substream 0:
+  valid: 3
+  running: 3
+  pause: 0
+  Playback
+    buffer_size:\t38400
+    buffer_pos:\t\t768
+    silent_size:\t0
+    period_size:\t9600
+    bytes_per_sec:\t192000
+    sample_align:\t4
+    rate_shift:\t\t100000
+    update_pending:\t0
+    irq_pos:\t\t192000
+    period_frac:\t2400000
+    last_jiffies:\t4295394533 (4295394533)
+    timer_expires:\t4295394545
+  Capture
+    buffer_size:\t96000
+    buffer_pos:\t\t39168
+    silent_size:\t0
+    period_size:\t24000
+    bytes_per_sec:\t192000
+    sample_align:\t4
+    rate_shift:\t\t100000
+    update_pending:\t0
+    irq_pos:\t\t3792000
+    period_frac:\t6000000
+    last_jiffies:\t4295394533 (4295394533)
+    timer_expires:\t4295394545
+Cable 0 substream 1:
+  inactive
+"""
 
 
 class Card:
@@ -90,6 +131,10 @@ class Run:
         return compare.compare(self.record, self.readings, [io.BytesIO(audio) for audio in self.audio])
 
 
+def measured(phase):
+    return phase['clicks'] - phase['not_measured']
+
+
 def cable_text(cards, tick):
     """What the driver prints. The playing side must never be mistaken for the capture."""
     text = ''
@@ -147,6 +192,18 @@ class ClickTests(unittest.TestCase):
 
 
 class TimeBaseTests(unittest.TestCase):
+    def test_reads_what_a_real_driver_printed(self):
+        tick = 4295394533
+        self.assertEqual(loopback.captures(REAL_CABLE), {0: {
+            'position': 9792, 'buffer': 24000, 'shift': 100000, 'tick': tick, 'now': tick}})
+        # The model of the driver in this file gives the same numbers after 51 ticks.
+        card = Card(tick - 51, period=6000)
+        for later in range(tick - 50, tick + 1):
+            card.update(later)
+        self.assertEqual((card.frames, card.irq, card.period), (9792, 3792000, 6000000))
+        nothing = 'Cable 0 substream 0:\n  inactive\nCable 0 substream 1:\n  inactive\n'
+        self.assertEqual(loopback.captures(nothing), {})
+
     def test_reads_the_capture_side_and_unwraps_the_position(self):
         with tempfile.TemporaryDirectory() as folder:
             for subdevice, pointer in enumerate((1_920_100, 191_900)):
@@ -166,6 +223,20 @@ class TimeBaseTests(unittest.TestCase):
         with mock.patch.object(Path, 'read_text', side_effect=[
                 text for n in range(5) for text in ('hw_ptr : 0', texts[2 * n], texts[2 * n + 1])]):
             self.assertIsNone(loopback.sample((0,), Path('/none')))
+
+    def test_a_reading_that_took_too_long_is_not_used(self):
+        text = cable_text([(192, 901)], 910)
+        for took, used in ((200_000_000, True), (200_000_001, False)):
+            with mock.patch.object(Path, 'read_text', side_effect=['hw_ptr : 0', text, text] * 5), \
+                    mock.patch.object(loopback.time, 'monotonic_ns', side_effect=[0, took] * 5):
+                self.assertEqual(loopback.sample((0,), Path('/none')) is not None, used)
+
+    def test_only_a_capture_that_runs_counts(self):
+        for running, pause, counts in ((1, 0, False), (2, 0, True), (3, 0, True),
+                                       (3, 1, True), (3, 2, False), (0, 0, False)):
+            text = cable_text([(192, 901)], 910)
+            text = text.replace('running: 3', f'running: {running}').replace('pause: 0', f'pause: {pause}')
+            self.assertEqual(bool(loopback.captures(text)), counts, (running, pause))
 
     def test_refuses_another_timer(self):
         with self.assertRaisesRegex(ValueError, 'timer_source'):
@@ -209,8 +280,8 @@ class CompareTests(unittest.TestCase):
             for offset in (0, 480, -480):
                 run = Run(starts=starts).play(lambda speaker, _: speaker * offset + 500)
                 steady = run.compare()['phases']['steady']
-                self.assertGreater(steady['on_both'], 10)
-                self.assertEqual(steady['on_both'], steady['clicks'])
+                self.assertGreater(measured(steady), 10)
+                self.assertEqual(measured(steady), steady['clicks'])
                 self.assertEqual(steady['signed_ms'], [offset / 48, offset / 48])
                 self.assertEqual(set(steady['difference_ms'].values()), {abs(offset) / 48})
                 self.assertEqual(steady['surely_within_tolerance'], steady['clicks'])
@@ -218,27 +289,75 @@ class CompareTests(unittest.TestCase):
     def test_late_by_whole_intervals_is_not_in_sync(self):
         run = Run().play(lambda speaker, _: speaker * 2 * clicks.SPACING)
         steady = run.compare()['phases']['steady']
-        self.assertGreater(steady['on_both'], 5)
+        self.assertGreater(measured(steady), 5)
         self.assertEqual(steady['difference_ms']['p50'], round(2 * clicks.SPACING / 48, 1))
-        self.assertEqual(steady['surely_outside_tolerance'], steady['on_both'])
+        self.assertEqual(steady['surely_outside_tolerance'], measured(steady))
 
     def test_missing_and_damaged_clicks_are_counted_and_never_zero(self):
         run = Run().play(lambda speaker, number: None if (speaker, number) in ((1, 3), (0, 6), (1, 6)) else 0)
         middle = run.cards[0].frame_at(run.due(8)) * 4 + 800
         run.audio[0][middle:middle + 400] = bytes(400)
         steady = run.compare()['phases']['steady']
-        self.assertEqual(steady['clicks'] - steady['on_both'], 3)
+        self.assertEqual(steady['clicks'] - measured(steady), 3)
         self.assertEqual(steady['speakers']['speaker_1']['missing'], 2)
         self.assertEqual(steady['speakers']['speaker_0']['missing'], 2)
         self.assertEqual(steady['speakers']['speaker_0']['damaged'], 1)
         self.assertEqual(steady['speakers']['speaker_1']['damaged'], 0)
+
+    def test_a_click_heard_twice_is_not_measured(self):
+        run = Run().play()
+        first = run.cards[0].frame_at(run.due(4)) * 4 + clicks.CODE * 8
+        sound = clicks.click(4).tobytes()
+        run.audio[0][first:first + len(sound)] = sound
+        steady = run.compare()['phases']['steady']
+        self.assertEqual(steady['speakers']['speaker_0']['ambiguous'], 1)
+        self.assertEqual(steady['not_measured'], 1)
+
+    def test_a_silent_speaker_cannot_be_overlooked(self):
+        run = Run(seconds=20).play(lambda speaker, number: None if speaker and number != 5 else 0)
+        report = run.compare()
+        steady = report['phases']['steady']
+        self.assertEqual((steady['clicks'], steady['not_measured']), (37, 36))
+        self.assertEqual(steady['surely_within_tolerance'], 1)
+        self.assertEqual(report['warnings'], [
+            'steady: 36 of 37 clicks NOT MEASURED. The differences are only about the other 1'])
+        report = Run().play(lambda speaker, _: None if speaker else 0).compare()
+        self.assertIn('NOTHING MEASURED', report['warnings'][0])
+        self.assertIsNone(report['phases']['steady']['difference_ms'])
+        self.assertEqual(Run().play().compare()['warnings'], [])
+
+    def test_few_clicks_give_no_high_percentiles(self):
+        for count, keys in ((19, {'p50', 'max'}), (20, {'p50', 'p95', 'max'}),
+                            (99, {'p50', 'p95', 'max'}), (100, {'p50', 'p95', 'p99', 'max'})):
+            run = Run(seconds=52).play(lambda speaker, number: 0 if number < count else None)
+            self.assertEqual(set(run.compare()['phases']['steady']['difference_ms']), keys, count)
+
+    def test_damaged_clicks_at_an_unknown_time_are_reported(self):
+        run = Run(shifts=(100000, 100010)).play()
+        middle = run.cards[1].frame_at(run.due(6)) * 4 + 800
+        run.audio[1][middle:middle + 400] = bytes(400)
+        self.assertEqual(run.compare()['damaged_at_unknown_time'], {'speaker_0': 0, 'speaker_1': 0})
+        at = (run.due(6) // STEP - FIRST_TICK) // 25
+        del run.readings[at - 5:at + 5]
+        report = run.compare()
+        self.assertEqual(report['damaged_at_unknown_time'], {'speaker_0': 0, 'speaker_1': 1})
+        self.assertIn('speaker_1: 1 damaged clicks at an unknown time', report['warnings'][-1])
+
+    def test_the_stated_error_of_the_drift_is_the_worst_one(self):
+        # No drift, but every click is wrong by the most possible, one way and then the other.
+        run = Run(seconds=20)
+        middle = run.record['clicks'] / 2
+        run.play(lambda speaker, number: 300 + speaker * (194 if number > middle else -194))
+        [drift] = run.compare()['drift']
+        self.assertLessEqual(abs(drift['ppm']), drift['uncertainty_ppm'])
+        self.assertGreater(abs(drift['ppm']), drift['uncertainty_ppm'] * 0.9)
 
     def test_result_near_the_tolerance_is_undecided(self):
         # 15 ms are 720 frames, and the method cannot tell 194 of them.
         for offset, answer in ((526, 'surely_within_tolerance'), (527, 'undecided'),
                                (914, 'undecided'), (915, 'surely_outside_tolerance')):
             steady = Run().play(lambda speaker, _: speaker * offset).compare()['phases']['steady']
-            self.assertEqual(steady[answer], steady['on_both'], offset)
+            self.assertEqual(steady[answer], measured(steady), offset)
 
     def test_a_tolerance_finer_than_the_method_is_refused(self):
         with self.assertRaisesRegex(ValueError, 'smaller than the uncertainty'):
@@ -272,11 +391,22 @@ class CompareTests(unittest.TestCase):
             return None if since < 2 * clicks.RATE else 0
 
         report = run.play(late).compare()
-        self.assertEqual(report['phases']['steady']['on_both'], report['phases']['steady']['clicks'])
+        self.assertEqual(report['phases']['steady']['not_measured'], 0)
         self.assertEqual(report['phases']['restart']['speakers']['speaker_1']['missing'], 4)
         [_, restart] = report['recovery']
         self.assertEqual((restart['after'], restart['status']), ('restart', 'recovered'))
         self.assertTrue(2 <= restart['seconds'] < 2.6)
+        last = restart['last_click_not_surely_in_sync']
+        self.assertTrue(1.5 <= last['seconds'] < 2)
+        self.assertLess(run.due(last['number']) - begin * STEP, 2 * clicks.RATE)
+
+        # In sync, and then off again near the end: "recovered" alone would hide it.
+        run.audio = [bytearray(len(audio)) for audio in run.audio]
+        off = run.record['clicks'] - 2
+        run.play(lambda speaker, number: 2000 if speaker and number == off else 0)
+        [_, restart] = run.compare()['recovery']
+        self.assertEqual(restart['status'], 'recovered')
+        self.assertEqual(restart['last_click_not_surely_in_sync']['number'], off)
 
     def test_silence_gives_no_result(self):
         with self.assertRaisesRegex(ValueError, 'no click'):
@@ -303,7 +433,7 @@ class CompareTests(unittest.TestCase):
 class PlanTests(unittest.TestCase):
     def test_plans_in_the_repository_are_valid(self):
         plans = sorted(Path(__file__).with_name('plans').glob('*.json'))
-        self.assertEqual([plan.stem for plan in plans], ['full', 'off-speed', 'start'])
+        self.assertEqual([plan.stem for plan in plans], ['full', 'off-speed', 'short', 'start'])
         for path in plans:
             plan = json.loads(path.read_text(encoding='utf-8'))
             run_speakers.check_plan(plan)
@@ -318,9 +448,182 @@ class PlanTests(unittest.TestCase):
         for bad in (without, {**good, 'more': 1}, {**good, 'tolerance_ms': True},
                     {**good, 'rate_shift': [100010, 100010]}, {**good, 'steps': []},
                     {**good, 'steps': [step, step]}, {**good, 'steps': [{**step, 'loss': 5}]},
-                    {**good, 'steps': [{**step, 'restart': 2}]}):
+                    {**good, 'steps': [{**step, 'restart': 2}]},
+                    {**good, 'steps': [{**step, 'restart': 1}]}):
             with self.assertRaisesRegex(ValueError, 'plan'):
                 run_speakers.check_plan(bad)
+
+        run_speakers.check_plan({**good, 'rate_shift': [100000, 100000], 'steps': [{**step, 'restart': 1}]})
+
+
+def gone(pid, seconds=10):
+    """Whether a process ends in time. One that only waits to be reaped has ended."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            if Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()[0] == 'Z':
+                return True
+        except OSError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+SLEEP = [sys.executable, '-c', 'import time; time.sleep(60)']
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'needs prctl and /proc')
+class RunnerTests(unittest.TestCase):
+    """Real child processes that only sleep, in place of the programs under test."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.lab = run_speakers.Lab('/none', self.folder, {}, mock.Mock())
+        self.addCleanup(self.lab.readings.close)
+
+    def script(self, text):
+        """Another Python program, which may be hit by signals."""
+        text = 'from run_speakers import *\nSLEEP = ' + repr(SLEEP) + '\n' + textwrap.dedent(text)
+        process = subprocess.Popen([sys.executable, '-B', '-u', '-c', text], text=True,
+                                   cwd=Path(__file__).parent, stdout=subprocess.PIPE)
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_recorder_ends_at_an_overrun_and_after_a_fixed_time(self):
+        command = run_speakers.record_command(1, 330, 'x.raw')
+        self.assertIn('--fatal-errors', command)
+        self.assertEqual(command[command.index('-d') + 1], '330')
+
+    def test_a_program_that_died_ends_the_run(self):
+        self.lab.start('player', [sys.executable, '-c', ''])
+        self.lab.watched['player'].wait()
+        with self.assertRaisesRegex(RuntimeError, 'player ended by itself'):
+            self.lab.read()
+
+    def test_packet_loss_and_load_end_with_their_step(self):
+        network = self.lab.network
+        self.lab.begin({'loss_percent': 5})
+        network.mend.assert_not_called()
+        self.lab.begin({'loss_percent': 100})
+        self.assertEqual(network.mock_calls, [mock.call.lose(5), mock.call.mend(), mock.call.lose(100)])
+        self.lab.begin({})
+        self.assertEqual(network.mock_calls[3:], [mock.call.mend()])
+        self.lab.begin({'load': 2})
+        busy = [process.pid for process in self.lab.load]
+        self.assertEqual(len(busy), 2)
+        self.lab.begin({})
+        self.assertTrue(all(gone(pid, 0.1) for pid in busy))
+        network.lose.assert_called_with(100)
+
+    def test_a_signal_while_the_load_starts_leaves_nothing_behind(self):
+        started = [run_speakers.spawn(SLEEP) for _ in range(2)]
+        with mock.patch.object(run_speakers, 'spawn', side_effect=[*started, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                self.lab.begin({'load': 4})
+        self.assertEqual(self.lab.load, started)
+        with mock.patch.object(self.lab, 'end_orphans'), mock.patch.object(self.lab, 'set_speeds'):
+            self.assertTrue(self.lab.close({}))
+        self.assertTrue(all(gone(process.pid, 0.1) for process in started))
+
+    def test_each_step_of_the_clean_up_runs_although_others_fail(self):
+        self.lab.start('player', SLEEP)
+        self.lab.start('speaker-0', SLEEP)
+        end, tried = self.lab.end, []
+
+        def fail(process):
+            tried.append(process)
+            end(process)
+            raise OSError('made up')
+
+        with mock.patch.object(self.lab, 'end', fail), \
+                mock.patch.object(self.lab, 'end_orphans', side_effect=RuntimeError('made up')), \
+                mock.patch.object(self.lab, 'set_speeds', side_effect=OSError('made up')) as speeds, \
+                mock.patch('sys.stderr', io.StringIO()) as said:
+            self.assertFalse(self.lab.close({'end_tick': None}))
+        self.assertEqual(len(tried), 2)
+        speeds.assert_called_once_with([100000, 100000])
+        self.assertTrue(self.lab.readings.closed)
+        self.assertEqual(json.loads((self.folder / 'run.json').read_text()), {'end_tick': None})
+        self.assertEqual(said.getvalue().count('clean-up: cannot'), 4)
+
+    def test_the_first_signal_turns_the_others_off_at_once(self):
+        for one in run_speakers.SIGNALS:
+            self.addCleanup(signal.signal, one, signal.getsignal(one))
+        with self.assertRaises(KeyboardInterrupt):
+            run_speakers.stop(signal.SIGTERM, None)
+        self.assertEqual({signal.getsignal(one) for one in run_speakers.SIGNALS}, {signal.SIG_IGN})
+
+    def test_more_signals_do_not_disturb_the_clean_up(self):
+        process = self.script("""
+            def clean_up():
+                print('cleaning')
+                time.sleep(0.5)
+                print('clean')
+                return True
+            for one in SIGNALS:
+                signal.signal(one, stop)
+            try:
+                finish(lambda: print('working') or time.sleep(60), clean_up)
+            except KeyboardInterrupt:
+                print('stopped')
+        """)
+        self.assertEqual(process.stdout.readline(), 'working\n')
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.stdout.readline(), 'cleaning\n')
+        for one in run_speakers.SIGNALS:
+            process.send_signal(one)
+        self.assertEqual(process.stdout.read(), 'clean\nstopped\n')
+        self.assertEqual(process.wait(), 0)
+
+    def test_a_signal_during_the_clean_up_after_a_failure_is_ignored(self):
+        process = self.script("""
+            for one in SIGNALS:
+                signal.signal(one, stop)
+            def clean_up():
+                for one in SIGNALS:
+                    os.kill(os.getpid(), one)
+                print('clean')
+                return True
+            try:
+                finish(lambda: 1 / 0, clean_up)
+            except ZeroDivisionError:
+                print('failed')
+        """)
+        self.assertEqual(process.stdout.read(), 'clean\nfailed\n')
+
+    def test_children_end_with_a_runner_that_is_killed(self):
+        process = self.script("print(spawn(SLEEP).pid); time.sleep(60)")
+        child = int(process.stdout.readline())
+        self.assertFalse(gone(child, 0.3))
+        process.kill()
+        self.assertTrue(gone(child))
+
+    def test_what_a_dead_engine_left_behind_ends_too(self):
+        # A program in a process group of its own, as the engine starts `aplay`.
+        for asks_nicely, wait in (('os.read(0, 1)', 60), ('time.sleep(60)', 0.3)):
+            process = self.script(f"""
+                PATIENCE = {wait}
+                prctl(PR_SET_CHILD_SUBREAPER, 1)
+                inner = [sys.executable, '-c', {"import os, time; " + asks_nicely!r}]
+                engine = ('import subprocess, sys, time; p = subprocess.Popen(' + repr(inner)
+                          + ', process_group=0, stdin=subprocess.PIPE); print(p.pid, flush=True);'
+                          ' time.sleep(60)')
+                lab = Lab.__new__(Lab)
+                lab.load = []
+                program = spawn([sys.executable, '-c', engine], stdout=subprocess.PIPE)
+                other = spawn(SLEEP)
+                lab.watched = {{'speaker': program, 'other': other}}
+                left = int(program.stdout.readline())
+                Lab.end(program)
+                lab.end_orphans()
+                print(left, Path(f'/proc/{{left}}').exists(), other.poll())
+            """)
+            _, exists, other = process.stdout.read().split()
+            self.assertEqual((exists, other), ('False', 'None'))
 
 
 if __name__ == '__main__':

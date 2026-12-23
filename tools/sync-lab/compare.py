@@ -15,6 +15,8 @@ import loopback
 SPEAKERS = ('speaker_0', 'speaker_1')
 # A speaker reads between the samples, which can move an edge by up to one frame.
 EDGE_FRAMES = 2
+# With fewer clicks, p95 or p99 would just be the largest value under another name.
+FEWEST = {'p95': 20, 'p99': 100}
 
 
 class NoGaps:
@@ -43,13 +45,15 @@ def strictest(tolerance_ms, unsure):
 
 
 def arrivals(stream, card, count):
-    """What one card played: a result for each number, and when it was damaged."""
+    """What one card played: a result for each number, and when it was damaged.
+
+    The time of a damaged click is None if the card cannot tell it.
+    """
     heard, damaged = {}, []
     for frame, number in clicks.find(stream):
         at = card.time(frame)
         if number is None or number >= count:
-            if at is not None:
-                damaged.append(at)
+            damaged.append(at)
         elif number in heard:
             heard[number] = {'status': 'ambiguous'}
         elif at is None:
@@ -77,6 +81,24 @@ def schedule(cards, count):
     return result
 
 
+def warnings(phases, damaged):
+    """What nobody may overlook, in words."""
+    result = []
+    for name, phase in phases.items():
+        due, lost = phase['clicks'], phase['not_measured']
+        if not due:
+            result.append(f'{name}: NOTHING MEASURED, no click was due')
+        elif lost == due:
+            result.append(f'{name}: NOTHING MEASURED, none of {due} clicks was heard on both speakers')
+        elif lost:
+            result.append(f'{name}: {lost} of {due} clicks NOT MEASURED. '
+                          f'The differences are only about the other {due - lost}')
+    for speaker, count in damaged.items():
+        if count:
+            result.append(f'{speaker}: {count} damaged clicks at an unknown time, in no phase')
+    return result
+
+
 def milliseconds(frames):
     return round(frames * 1000 / clicks.RATE, 1)
 
@@ -92,14 +114,14 @@ def compare(run, readings, streams):
     end = run['end_tick'] * step
 
     def phase_at(time):
-        return names[bisect_right(begins, time) - 1] if begins[0] <= time < end else None
+        return names[bisect_right(begins, time) - 1] if time is not None and begins[0] <= time < end else None
 
     markers = []
     for number, due in enumerate(schedule([heard for heard, _ in found], run['clicks'])):
         if phase := phase_at(due):
             outputs = {name: heard.get(number, {'status': 'missing'})
                        for name, (heard, _) in zip(SPEAKERS, found)}
-            markers.append({'frame': due, 'phase': phase, 'reference': {'frame': due},
+            markers.append({'number': number, 'frame': due, 'phase': phase, 'reference': {'frame': due},
                             'outputs': outputs})
     markers.sort(key=lambda marker: marker['frame'])
     config = {'recovery_streak': run['plan']['recovery_clicks'],
@@ -122,11 +144,13 @@ def compare(run, readings, streams):
         outside = sum(abs(skew) > loose for skew in skews)
         sizes = analyze.percentiles(skews, clicks.RATE)
         phases[name] = {
-            'clicks': len(rows), 'on_both': len(skews), 'speakers': counts,
-            'difference_ms': sizes and {key: round(value, 1) for key, value in sizes.items()},
-            'signed_ms': [milliseconds(min(skews)), milliseconds(max(skews))] if skews else None,
+            'clicks': len(rows),
             'surely_within_tolerance': within, 'surely_outside_tolerance': outside,
-            'undecided': len(skews) - within - outside,
+            'undecided': len(skews) - within - outside, 'not_measured': len(rows) - len(skews),
+            'difference_ms': sizes and {key: round(value, 1) for key, value in sizes.items()
+                                        if len(skews) >= FEWEST.get(key, 1)},
+            'signed_ms': [milliseconds(min(skews)), milliseconds(max(skews))] if skews else None,
+            'speakers': counts,
         }
     # The longest stretch of each phase without a missing click.
     longest = {}
@@ -144,13 +168,22 @@ def compare(run, readings, streams):
         })
     recovery = []
     for entry in result['recovery']:
+        # A later click can be off again, so "recovered" alone could mislead.
+        late = [marker for marker, row in zip(markers, result['markers'])
+                if row['phase'] == entry['label'] and not row['within_tolerance']]
+        last = late and {'number': late[-1]['number'],
+                         'seconds': round((late[-1]['frame'] - entry['event_frame']) / clicks.RATE, 1)}
         recovery.append({'after': entry['label'], 'status': entry['status'],
-                         'seconds': round(entry['time_ms'] / 1000, 1) if 'time_ms' in entry else None})
+                         'seconds': round(entry['time_ms'] / 1000, 1) if 'time_ms' in entry else None,
+                         'last_click_not_surely_in_sync': last or None})
+    unplaced = {speaker: damaged.count(None) for speaker, (_, damaged) in zip(SPEAKERS, found)}
     return {
+        'warnings': warnings(phases, unplaced),
         'plan': run['plan'], 'machine': run['machine'],
         'driver_step_ms': milliseconds(step),
         'uncertainty_ms': ceil(unsure * 10000 / clicks.RATE) / 10,
         'phases': phases, 'drift': drift, 'recovery': recovery,
+        'damaged_at_unknown_time': unplaced,
     }
 
 
@@ -181,6 +214,8 @@ def main():
             report = compare(run, readings, (first, second))
     except (KeyError, OSError, ValueError) as exc:
         parser.exit(2, f'no result: {exc}\n')
+    for warning in report['warnings']:
+        print(f'WARNING: {warning}', file=sys.stderr)
     json.dump(report, sys.stdout, indent=2, allow_nan=False)
     print()
 

@@ -157,11 +157,26 @@ here use made-up recordings.
 
 ### How to run
 
+The engine must contain three changes: the player sends to speakers (`player serve
+--speakers`), the speaker program (`cassist-engine speaker`), and its correction for
+cards that run fast or slow. Without the last one, `off-speed.json` tests nothing useful.
+
 It needs Linux with Python 3.13, `ffmpeg`, `alsa-utils` and `iproute2`, and a user who
-may use sound devices (group `audio`). Only loading the kernel modules needs root:
+may use sound devices (`id -nG` shows the group `audio`).
+
+These are all commands that need root. They load three kernel modules and change nothing
+else. The scripts themselves never use root, so do not start them with it:
 
 ```sh
-sudo modprobe -a snd-aloop veth sch_netem
+sudo modprobe snd-aloop   # the loopback card
+sudo modprobe veth        # the virtual cable to the second speaker
+sudo modprobe sch_netem   # lost packets, only for full.json
+```
+
+Then run this as the ordinary user:
+
+```sh
+cat /proc/asound/Loopback/timer_source   # must show one empty line
 python3 -B tools/sync-lab/run_speakers.py --engine /path/to/cassist-engine \
   --plan tools/sync-lab/plans/start.json --out /path/to/new-folder
 python3 -B tools/sync-lab/compare.py /path/to/new-folder
@@ -170,18 +185,37 @@ python3 -B tools/sync-lab/compare.py /path/to/new-folder
 | Plan | Content | Length | Disk |
 | --- | --- | --- | --- |
 | `start.json` | Cold start | 30 s | 25 MB |
-| `full.json` | Cold start, one hour, busy processors, restart of one speaker, lost packets, network away and back | 77 min | 2.7 GB |
+| `short.json` | Cold start, two quiet minutes, restart of one speaker | 5 min | 0.2 GB |
+| `full.json` | Cold start, one hour, two busy processes, restart of one speaker, lost packets, network away and back | 77 min | 2.7 GB |
 | `off-speed.json` | One card runs 0.01 % slow | 21 min | 0.8 GB |
 
 Nothing else may use the loopback card. The programs run in a private network that ends
 with the run, so other computers hear nothing. The second speaker is behind a virtual
-cable, and only this one loses packets. Ctrl+C ends everything. The new folder keeps the
-recording, the plan and what each program printed: read these logs too.
+cable, and only this one loses packets. The new folder keeps the recording, the plan and
+what each program printed: read these logs too.
+
+Ctrl+C ends everything. Further signals are ignored until that is done, which can take
+some seconds. If the runner is killed, the kernel ends its programs, and a recorder stops
+by itself 5 minutes after the end of the plan at the latest.
+
+To undo all changes to the computer:
+
+```sh
+# As the ordinary user. Only needed if the runner was killed: it sets this back itself.
+for card in 0 1; do
+  amixer -c Loopback cset \
+    "iface=PCM,name='PCM Rate Shift 100000',device=1,subdevice=$card" 100000
+done
+# As root. Leave out what was loaded before you began: `lsmod` shows it.
+sudo modprobe -r snd-aloop
+sudo modprobe -r veth
+sudo modprobe -r sch_netem
+```
 
 **The tolerance is fixed before the run.** It is `tolerance_ms` in the plan, is copied
 into the recording, and `compare.py` has no option to change it. To use another one,
-change the plan and record again. The plans say 15 ms. That is a choice and not a
-measurement: a speaker may be 5 ms off before it jumps to the right sample, so two may
+change the plan and record again. The plans say 15 ms, fixed before the first run. That
+is a choice and not a measurement: a speaker may be 5 ms off before it jumps to the right sample, so two may
 be 10 ms apart, and this method can be wrong by 4.1 ms.
 
 ### Why the two recordings can be compared
@@ -200,7 +234,10 @@ something better:
 
 So both recordings are placed on one counter exactly, however far apart they started.
 This is read about ten times a second. Each reading must give the same beginning. If one
-differs, frames were lost, and there is no result. This follows from the source of the
+differs, frames were lost, and there is no result.
+A card at another speed can also lose some frames when a program opens it again. That
+can refuse a good run, but never accepts a bad one. So a plan with such a card must not
+restart a speaker. This follows from the source of the
 driver in Linux 6.12. It does not work if the card has a `timer_source`, which is refused.
 
 ### How exact it is
@@ -212,26 +249,38 @@ driver in Linux 6.12. It does not work if the card has a `timer_source`, which i
 | A speaker reads the music between its samples, so the edge of a click can move | up to 2 frames, 0.04 ms |
 | A card at another speed: its position is known only at the readings, and rounded | one frame for each tick between two readings, and 2 more |
 
+The limit holds in the clock of the driver, which is the kernel's count of ticks. If the
+virtual machine stands still for a moment, both cards stand still too, and the count
+catches up later. So 194 frames of that clock are 4.1 ms only while the machine runs evenly.
+
 The sum is `uncertainty_ms`: 4.1 ms if both cards run at normal speed, and more otherwise.
 It is a limit and not an average. A tolerance below it is refused.
 
 ### What the result says
+
+**Read `warnings` first.** They come first in the result and are also printed on standard
+error. They name each phase with clicks that were not measured. Good differences mean
+little if one speaker was silent most of the time.
 
 For each phase:
 
 - `clicks`: how many were due. `speakers` counts for each speaker those that were `ok`,
   `missing`, `ambiguous` (heard twice) or at an unknown time (`time_unknown`). `damaged`
   counts sounds that are not a whole click. Such a click is also `missing`.
-- `difference_ms`: p50, p95, p99 and the largest distance between the speakers, from the
-  clicks that both played. `signed_ms`: the smallest and the largest value. Positive means
+  If the time of such a sound is unknown, it is in `damaged_at_unknown_time` instead.
+- `difference_ms`: p50, p95, p99 and the largest distance between the speakers, **only
+  from the clicks that both played**. p95 needs 20 of them and p99 needs 100, otherwise
+  they are left out. `signed_ms`: the smallest and the largest value. Positive means
   that the second speaker is later. Each value can be wrong by `uncertainty_ms`.
 - `surely_within_tolerance`, `surely_outside_tolerance`, and `undecided` where the
-  uncertainty does not allow an answer. Missing clicks are in none of them.
+  uncertainty does not allow an answer. `not_measured`: clicks that were not heard once
+  on both speakers. These four always add up to `clicks`.
 
 `drift` is a straight line through the longest stretch of a phase without a missing
 click, and how wrong its slope can be. In a short phase that is too much to say anything.
 `recovery` is the time from the start of a phase until the first of `recovery_clicks`
-clicks in a row that are surely within the tolerance. There is one click every half
+clicks in a row that are surely within the tolerance. A later click can be off again, so
+`last_click_not_surely_in_sync` names the last one of the phase that was late or missing. There is one click every half
 second, so it is no finer than that.
 
 Each click carries its number. So a speaker that is late by one or more whole intervals
@@ -244,6 +293,8 @@ is reported as that late, and not as in sync.
 - **Two computers.** Both speakers use the same clock. So errors in learning the clock of
   another computer are hardly tested. A made-up loss of packets is not a real network.
 - **Cards that drift like real ones.** A shifted card is off by a fixed amount.
+- **Sound lost between two clicks.** Only the clicks are compared, about 8 ms in every
+  half second. A gap elsewhere is not seen.
 - **Whether both are late together.** Only the difference between them is measured.
 - **A wrong position report.** The speakers and this test rely on the same driver.
 - **The last 50 ms of a stream,** which the driver can lose. The track ends with silence.
