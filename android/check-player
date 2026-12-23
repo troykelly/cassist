@@ -118,7 +118,24 @@ exec {ready}<&-
 if [ ${#enter[@]} -gt 0 ]; then
     printf 'Network: private\n'
 else
-    address=127.0.0.1:$(python3 -ISc 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    # Not from the range that the kernel gives to others by itself: the port must also be free
+    # between this look and the start, and while the player restarts.
+    port=$(python3 -IS - <<'PY'
+import pathlib, random, socket, sys
+low, high = map(int, pathlib.Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+ports = [port for port in range(10000, 65536) if not low <= port <= high]
+for port in random.sample(ports, min(100, len(ports))):
+    try:
+        socket.create_server(("127.0.0.1", port)).close()
+    except OSError:
+        continue
+    print(port)
+    break
+else:
+    sys.exit("check-player: no free port outside the ephemeral range")
+PY
+    )
+    address=127.0.0.1:$port
     printf 'Network: 127.0.0.1, because this computer allows no private network\n'
 fi
 
