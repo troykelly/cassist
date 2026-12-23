@@ -787,6 +787,9 @@ fn a_book_begins_where_the_account_stopped() {
         );
     };
     let play = |more: &[&str]| {
+        // Otherwise the end of what played before is taken for the beginning.
+        fixture.accept(&["stop"]);
+        fixture.wait("silence", Fixture::children_gone);
         let before = fixture.heard_frames();
         let (played, _, stderr) = ask(&fixture, &[&["play"], more, &["book-1"]].concat());
         assert!(played, "{stderr}");
