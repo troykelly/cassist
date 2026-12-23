@@ -375,11 +375,22 @@ If you used network control with `default` or a sound server, it goes off with t
 runs without limits then,** because it could not reach a sound server with them. The key that you
 made earlier stays in the state folder, and an `aplay` that was taken over could read it.
 
-- **If you stay with `default` or a sound server,** start the player without `--state` and
-  `--lan-address`. The folder and its key stay where they are.
-- **Before you use network control again,**
-  [make a new key](#if-the-key-may-be-known-to-others), and pair your devices again. Then start
-  the player with a `plughw:` device, as in the example above.
+- **If you stay with `default` or a sound server,** keep the options `--state` and
+  `--lan-address`. They keep the limits of `ffmpeg`, which reads your music files.
+- **Before you use network control again,** restart the computer. Then
+  [make a new key](#if-the-key-may-be-known-to-others), start the player with a `plughw:`
+  device, and pair your devices again.
+- **If you never want network control again,** remove the player on each paired device first.
+  Then stop the player, and delete the key and the pairings. With the example above:
+
+  ```sh
+  chmod 700 "$HOME/cassist-state"
+  rm -r "$HOME/cassist-state"
+  mkdir -m 700 "$HOME/cassist-state"
+  ```
+
+  Start the player with the same options as before. It makes no new key while it uses such a
+  device.
 
 #### Limits of ffmpeg and aplay
 
@@ -492,7 +503,7 @@ https://192.168.1.20:8443
 
 #### If the key may be known to others
 
-Do this if `ffmpeg` ran without limits while there was a key, if you suspect that a music
+Do this if `ffmpeg` or `aplay` ran without limits while there was a key, if you suspect that a music
 file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the state folder:
 
 1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs. If the

@@ -1225,8 +1225,9 @@ fn a_decoder_that_fails_with_its_limits_keeps_them() {
 /// A sound server cannot be reached with the limits. So with such a device the music
 /// goes on without them, and network control is off: beside that `aplay`, after another
 /// start, and with a direct device again for as long as one without limits is left over.
+/// One that removes its lock on purpose is not noticed. The guide says what helps then.
 #[test]
-fn network_control_is_never_on_beside_an_output_without_limits() {
+fn network_control_stays_off_beside_an_output_without_limits() {
     let (mut fixture, address) = networked();
     let address = address.strip_prefix("https://").unwrap();
     let assert_off = |fixture: &Fixture, reason: &str| {
