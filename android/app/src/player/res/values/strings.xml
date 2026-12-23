@@ -45,7 +45,7 @@
     <string name="pair_again">Pair again</string>
     <string name="library">Music on this player</string>
     <string name="pair_title">Pair with your player</string>
-    <string name="pair_text">On the computer that plays the music, run:\ncassist-engine player pair\n\nIt shows an address, such as https://192.0.2.10:8443, and a code. The code works once, for 5 minutes.</string>
+    <string name="pair_text">On the computer that plays the music, run:\ncassist-engine player pair\n\nIt shows a code and an address, such as\nhttps://192.0.2.10:8443\n\nThe code works once, for 5 minutes.</string>
     <string name="pair_address">Address</string>
     <string name="pair_code">One-time code</string>
     <string name="pair_safety">Copy the whole code. It also proves that this is your player, so Cassist checks the player before it sends anything.</string>
