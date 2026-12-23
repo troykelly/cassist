@@ -13,8 +13,6 @@ enum CommandResult {
     COMMAND_BUSY, TOO_SLOW, STOPPED_FIRST, VIEW_ONLY, PLAYER_CLOSED,
     /** Our own block: only Stop works until the state is known again. */
     STILL_CHECKING,
-    /** This phone could not store that a command is open, so nothing was sent. */
-    NOT_SAVED,
 
     /** It may have taken effect, or may still do so. */
     COMMAND_UNCONFIRMED;

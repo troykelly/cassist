@@ -34,7 +34,7 @@ public final class PlayerGuardTest {
     @Test public void afterTheSnapshotEverythingIsAllowed() {
         block();
         assertFalse(guard.needsSnapshot());
-        assertTrue(guard.blocked());
+        assertTrue(guard.blocked() && guard.unconfirmed());
         allowed(true, true);
     }
 
@@ -46,7 +46,7 @@ public final class PlayerGuardTest {
         assertTrue(guard.blocked());
         now++;
         guard.tick();
-        assertFalse(guard.blocked());
+        assertFalse(guard.blocked() || guard.unconfirmed());
         assertNull(guard.due());
     }
 
@@ -121,9 +121,10 @@ public final class PlayerGuardTest {
         assertTrue(guard.needsSnapshot());
     }
 
-    @Test public void startsBlockedAfterAnOpenCommand() {
+    @Test public void aBlockFromTheStartIsNoUnconfirmedAction() {
         guard = new PlayerGuard(() -> now, true);
         allowed(true, false);
+        assertFalse("no action of ours", guard.unconfirmed());
         guard.snapshot(guard.epoch());
         now += 60 * SECOND;
         guard.tick();

@@ -40,11 +40,6 @@ final class PlayerRuntime {
     interface Memory {
         /** A watch was live with this pairing. Called once. */
         void wasLive();
-        /**
-         * Whether a command may be without a reply. Return true only once this is on the disk:
-         * otherwise no command is sent, because a restarted app could not know of it.
-         */
-        boolean commandOpen(boolean open);
     }
 
     /** May call back into the player. It must not throw. */
@@ -100,10 +95,12 @@ final class PlayerRuntime {
     private int failures;
     private long lastDelay;
     private Long notBefore;
+    /** The end of the time that the engine asked for. Nothing may try earlier, not even the user. */
+    private Long engineNotBefore;
     private Long lastEarly;
 
     // Commands.
-    private boolean savedOpen;
+    /** The engine said so, and no later snapshot allows control. */
     private boolean forbidden;
     private Sent stopSent;
     private Sent otherSent;
@@ -117,19 +114,20 @@ final class PlayerRuntime {
     private boolean browsing;
 
     /**
+     * Starts blocked, because nobody knows whether an earlier run of the app left a command
+     * without a reply. The first snapshot, which every command waits for anyway, is enough.
+     *
      * @param endsAtMillis the saved end of the pairing, since 1970
      * @param wasLive whether {@link Memory#wasLive} was ever called for this pairing
-     * @param commandOpen the last value that {@link Memory#commandOpen} saved, or true if in doubt
      */
     PlayerRuntime(Player.Opener opener, Around around, Memory memory, long endsAtMillis,
-                  boolean wasLive, boolean commandOpen) {
+                  boolean wasLive) {
         this.opener = opener;
         this.around = around;
         this.memory = memory;
         this.endsAtMillis = endsAtMillis;
         watched = wasLive;
-        savedOpen = commandOpen;
-        guard = new PlayerGuard(around.nanos(), commandOpen);
+        guard = new PlayerGuard(around.nanos(), true);
     }
 
     // For the screen
@@ -142,11 +140,13 @@ final class PlayerRuntime {
     }
 
     PlayerView view() {
-        boolean viewOnly = forbidden || (snapshot != null && !snapshot.controlAllowed());
-        return new PlayerView(access, snapshot, folder, run != null, guard.blocked(), viewOnly,
+        boolean viewOnly = viewOnly();
+        return new PlayerView(access, snapshot, folder, run != null, guard.unconfirmed(), viewOnly,
                 access == Access.LIVE && !viewOnly && !guard.needsSnapshot(),
                 link != null && !viewOnly, stopSent != null || otherSent != null);
     }
+
+    private boolean viewOnly() { return forbidden || (snapshot != null && !snapshot.controlAllowed()); }
 
     /** The app is visible. */
     void start() {
@@ -181,11 +181,13 @@ final class PlayerRuntime {
             if (askedFrom != null) access = askedFrom; // only the user may try this again
             else if (access == Access.LIVE) access = Access.CONNECTING;
             if (!trying) askedFrom = null;
-            saveSettled();
         });
     }
 
-    /** "Try again". Does nothing if there is nothing to try, or if it comes too soon. */
+    /**
+     * "Try again". Does nothing if there is nothing to try, or if it comes too soon. While waiting
+     * it skips our own delay, but not the time that the engine asked for.
+     */
     void retry() {
         lane(() -> {
             if (!started || trying) return;
@@ -194,6 +196,12 @@ final class PlayerRuntime {
                 case WAITING -> {
                     if (lastEarly != null && now() - lastEarly < EARLY_NANOS) return;
                     lastEarly = now();
+                    if (engineNotBefore != null && engineNotBefore - now() > 0) {
+                        // Then it is made as soon as that time is over, also after stop() and start().
+                        lastEarly = notBefore = engineNotBefore;
+                        retry.set(millis(notBefore - now()), this::attempt);
+                        return;
+                    }
                 }
                 default -> { return; }
             }
@@ -207,6 +215,10 @@ final class PlayerRuntime {
         var promise = new CompletableFuture<CommandResult>();
         lane(() -> {
             boolean stop = command.kind() == Player.Kind.STOP;
+            if (viewOnly()) {
+                answer(promise, CommandResult.VIEW_ONLY);
+                return;
+            }
             // Stop needs a connection, but no watch.
             if (link == null || !(access == Access.LIVE || stop)) {
                 answer(promise, CommandResult.PLAYER_CLOSED);
@@ -220,10 +232,7 @@ final class PlayerRuntime {
                 stopSent.promises.add(promise);
             } else if (!stop && (stopSent != null || otherSent != null)) {
                 answer(promise, CommandResult.COMMAND_BUSY); // as the engine would say
-            } else if (!savedOpen && !memory.commandOpen(true)) {
-                answer(promise, CommandResult.NOT_SAVED);
             } else {
-                savedOpen = true;
                 send(command, stop, promise);
             }
         });
@@ -332,14 +341,12 @@ final class PlayerRuntime {
     private void live(Player.Snapshot now) {
         trying = false;
         askedFrom = null;
-        forbidden = false;
         access = Access.LIVE;
-        snapshot = now;
-        notBefore = null;
+        show(now);
+        notBefore = engineNotBefore = null;
         lastDelay = 0;
         live.set(LIVE_MILLIS, () -> failures = 0);
         armQuiet();
-        saveSettled();
         if (!watched) {
             watched = true;
             memory.wasLive();
@@ -347,6 +354,11 @@ final class PlayerRuntime {
         // A command can have become unknown while the watch was being registered.
         // Then this snapshot is too old to count.
         if (guard.needsSnapshot()) attempt();
+    }
+
+    private void show(Player.Snapshot next) {
+        snapshot = next;
+        if (next.controlAllowed()) forbidden = false;
     }
 
     /** Decide between waiting and stopping for good. */
@@ -397,7 +409,13 @@ final class PlayerRuntime {
         access = Access.WAITING;
         long step = RECONNECT_MILLIS[Math.min(failures, RECONNECT_MILLIS.length - 1)];
         failures++;
-        lastDelay = (long) (Math.max(step, Math.min(retryAfter, LONGEST_MILLIS)) * (1 + around.chance().getAsDouble() * 0.5));
+        if (retryAfter > 0) {
+            long until = now() + Math.min(retryAfter, LONGEST_MILLIS) * 1_000_000;
+            if (engineNotBefore == null || until - engineNotBefore > 0) engineNotBefore = until;
+        }
+        // An earlier wish of the engine can still hold, if a reply to Stop broke the contract meanwhile.
+        long asked = engineNotBefore == null ? 0 : millis(engineNotBefore - now());
+        lastDelay = (long) (Math.max(step, asked) * (1 + around.chance().getAsDouble() * 0.5));
         notBefore = now() + lastDelay * 1_000_000;
         if (lastDelay >= IDLE_MILLIS) dropLink();
         if (started) retry.set(lastDelay, this::attempt);
@@ -407,7 +425,7 @@ final class PlayerRuntime {
     private void end(Access why) {
         askedFrom = null;
         lastDelay = 0;
-        notBefore = null;
+        notBefore = engineNotBefore = null;
         retry.clear();
         forgetWatch();
         dropLink();
@@ -468,7 +486,7 @@ final class PlayerRuntime {
             lane(() -> {
                 if (events != this) return;
                 if (trying) latest = next;
-                else if (access == Access.LIVE) snapshot = next;
+                else if (access == Access.LIVE) show(next);
             });
         }
 
@@ -527,7 +545,6 @@ final class PlayerRuntime {
             // Once and at once, on this connection. The old snapshot stays until then.
             else if (unknown && access == Access.LIVE && !trying) attempt();
         }
-        saveSettled();
         for (var promise : sent.promises) answer(promise, result);
     }
 
@@ -540,13 +557,6 @@ final class PlayerRuntime {
     private void quietOver() {
         guard.tick();
         armQuiet();
-        saveSettled();
-    }
-
-    /** If this cannot be saved, the careful value stays. */
-    private void saveSettled() {
-        if (savedOpen && !guard.blocked() && stopSent == null && otherSent == null)
-            savedOpen = !memory.commandOpen(false);
     }
 
     // Folders

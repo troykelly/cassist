@@ -20,7 +20,8 @@ and connects again when you come back. The music goes on.
 | `NO_ANSWER` | The player does not answer | This pairing has never worked yet, so the app does not try again by itself |
 
 "Try again" works in `WAITING`, `NOT_CONFIRMED`, `UPDATE_NEEDED` and `NO_ANSWER`. In
-`WAITING` it works at most once in 2 seconds. It does not shorten the later waits.
+`WAITING` it skips the wait, but at most once in 2 seconds. It never skips the time that the
+player asked for. Then the app tries as soon as that time is over. The later waits stay the same.
 
 ## Waiting
 
@@ -45,10 +46,12 @@ the player for its state. Until the answer is here, only Stop works. After that,
 work again. The note "not confirmed" stays until the player accepts a new command, or for one
 quiet minute.
 
-The app saves on the phone that a command is open. So it is careful after a crash too. If it
-cannot save this, it does not send the command. This is also true for Stop.
+The app does not save this on the phone. After a crash or a restart, it always asks for the
+state first, and then the buttons work. So it shows the present state. It does not say that an
+action before the crash was unconfirmed.
 
-A pairing can be "view only". Then the user can look and browse, but the buttons do not work.
+A pairing can be "view only". Then the user can look and browse, but the app sends no command,
+not even Stop. This ends when the player says that control is allowed.
 
 ## Folders
 

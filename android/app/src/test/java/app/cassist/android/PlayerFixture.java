@@ -50,7 +50,9 @@ class PlayerFixture {
         @Override public String instance() { return instance; }
 
         @Override public CompletableFuture<Snapshot> watch() {
-            return ask(watches, 1);
+            var answer = ask(watches, 1);
+            if (watchAtOnce != null) answer.complete(watchAtOnce);
+            return answer;
         }
 
         @Override public CompletableFuture<Reply> command(Player.Command command) {
@@ -58,12 +60,16 @@ class PlayerFixture {
                 must("one place each", replies.get(i).isDone()
                         || (commands.get(i).kind() == Player.Kind.STOP) != (command.kind() == Player.Kind.STOP));
             commands.add(command);
-            return ask(replies, 2);
+            var answer = ask(replies, 2);
+            if (replyAtOnce != null) answer.complete(replyAtOnce);
+            return answer;
         }
 
         @Override public CompletableFuture<Player.Page> browse(String id, String cursor) {
             browsed.add(id + "/" + cursor);
-            return ask(pages, 1);
+            var answer = ask(pages, 1);
+            if (browseAtOnce != null) answer.completeExceptionally(browseAtOnce);
+            return answer;
         }
 
         private <T> CompletableFuture<T> ask(List<CompletableFuture<T>> all, int limit) {
@@ -98,11 +104,13 @@ class PlayerFixture {
     long wall = 1_800_000_000_000L;
     double chance;
     boolean closeAtOnce = true;
-    boolean canSave = true;
+    /** The link then answers before it returns. */
+    Reply replyAtOnce;
+    Snapshot watchAtOnce;
+    RequestFailed browseAtOnce;
     int wasLive;
     final List<Timer> timers = new ArrayList<>();
     final List<Opening> openings = new ArrayList<>();
-    final List<Boolean> saved = new ArrayList<>();
     final List<PlayerView> views = new ArrayList<>();
     PlayerRuntime player;
     FakeLink link;
@@ -114,18 +122,11 @@ class PlayerFixture {
 
     @After public void theRulesOfTheLinkWereKept() { assertEquals(List.of(), broken); }
 
-    PlayerRuntime create(boolean live, boolean open) {
+    PlayerRuntime create(boolean live) {
         if (player != null) {
             player.stop();
             nothingLeft();
         }
-        var memory = new PlayerRuntime.Memory() {
-            @Override public void wasLive() { wasLive++; }
-            @Override public boolean commandOpen(boolean value) {
-                if (canSave) saved.add(value);
-                return canSave;
-            }
-        };
         var around = new PlayerRuntime.Around(() -> now, () -> wall, () -> chance, (delay, work) -> {
             var timer = new Timer(now + delay * NANOS, work);
             timers.add(timer);
@@ -138,7 +139,7 @@ class PlayerFixture {
             openings.add(opening);
             return opening.result;
         };
-        player = new PlayerRuntime(opener, around, memory, wall + 86_400_000L, live, open);
+        player = new PlayerRuntime(opener, around, () -> wasLive++, wall + 86_400_000L, live);
         player.observe(views::add);
         return player;
     }
@@ -185,7 +186,7 @@ class PlayerFixture {
     }
 
     void live() {
-        create(true, false).start();
+        create(true).start();
         goLive();
     }
 

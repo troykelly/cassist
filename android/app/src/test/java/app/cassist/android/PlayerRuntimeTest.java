@@ -21,7 +21,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     // Connection
 
     @Test public void goesLive() {
-        create(false, false);
+        create(false);
         access(Access.CONNECTING);
         assertEquals(0, openings.size());
         player.start();
@@ -35,7 +35,6 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         assertTrue(view().commandsAllowed() && view().stopAllowed());
         assertFalse(view().unconfirmed() || view().stale() || view().viewOnly());
         assertEquals(1, wasLive);
-        assertEquals(List.of(), saved);
     }
 
     @Test public void showsLaterSnapshots() {
@@ -45,6 +44,8 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         assertEquals(next, view().snapshot());
         assertTrue(view().viewOnly());
         assertFalse(view().commandsAllowed() || view().stopAllowed());
+        for (Kind kind : new Kind[]{Kind.PAUSE, Kind.STOP}) is(CommandResult.VIEW_ONLY, send(kind));
+        assertTrue(link.commands.isEmpty());
     }
 
     @Test public void nothingIsSentWhileNothingHappens() {
@@ -149,7 +150,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void aConnectionLostBeforeItsUseIsAFailedAttempt() {
-        create(true, false).start();
+        create(true).start();
         link = new FakeLink("one", opening().events);
         opening().events.lost();
         opening().result.complete(link);
@@ -231,7 +232,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void aPlayerThatWasNeverLiveIsNotTriedAgain() {
-        create(false, false).start();
+        create(false).start();
         refuse(Refusal.UNAVAILABLE, 5000);
         access(Access.NO_ANSWER);
         advance(3_600_000);
@@ -278,7 +279,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void anUnknownWatchErrorMeansUpdateNeeded() {
-        create(true, false).start();
+        create(true).start();
         connect("one");
         link.watches.get(0).completeExceptionally(new RequestFailed("capability_unsupported", 0));
         access(Access.UPDATE_NEEDED);
@@ -334,6 +335,52 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         assertTrue(timers.isEmpty());
         refuse(Refusal.UNAVAILABLE, 0);
         assertEquals(8000, delay());
+    }
+
+    @Test public void anEarlyAttemptNeverComesBeforeTheEngineAllows() {
+        live();
+        link.lose();
+        advance(delay());
+        chance = 1;
+        refuse(Refusal.UNAVAILABLE, 30_000);
+        assertEquals(45_000, delay());
+        advance(10_000);
+        for (int i = 0; i < 3; i++) {
+            player.retry();
+            access(Access.WAITING);
+            assertEquals("no random part", 20_000, delay());
+            player.stop();
+            nothingLeft();
+            player.start();
+            assertEquals(20_000, delay());
+        }
+        advance(19_999);
+        assertEquals(2, openings.size());
+        advance(1);
+        assertEquals(3, openings.size());
+        chance = 0;
+        refuse(Refusal.UNAVAILABLE, 0);
+        player.retry(); // that was the early attempt of these 2 seconds
+        access(Access.WAITING);
+        advance(2000);
+        player.retry(); // now only our own delay is left
+        assertEquals(4, openings.size());
+    }
+
+    @Test public void aWatchCanAskForTimeThatNothingShortens() {
+        live();
+        link.events.watchEnded("unavailable");
+        advance(delay());
+        link.watches.get(1).completeExceptionally(new RequestFailed("rate_limited", 45_000));
+        advance(5000);
+        var stop = send(Kind.STOP);
+        reply(Outcome.ERROR, "invalid_request");
+        is(CommandResult.PLAYER_CLOSED, stop);
+        assertEquals(40_000, delay());
+        player.retry();
+        assertEquals(40_000, delay());
+        advance(40_000);
+        assertEquals(2, openings.size());
     }
 
     // stop() and start()
@@ -398,7 +445,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void aStopWhileOpeningClosesTheLateConnection() {
-        create(true, false).start();
+        create(true).start();
         player.stop();
         connect("one");
         assertTrue(link.closing && link.watches.isEmpty());
@@ -409,7 +456,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void aStartWhileOpeningGoesOnWithTheSameAttempt() {
-        create(true, false).start();
+        create(true).start();
         player.stop();
         player.start();
         assertEquals(1, openings.size());
@@ -417,7 +464,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void aStopWhileTheWatchIsRegistered() {
-        create(true, false).start();
+        create(true).start();
         connect("one");
         player.stop();
         nothingLeft();
@@ -458,7 +505,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void anAttemptThatFailsAfterStopPlansNothing() {
-        create(true, false).start();
+        create(true).start();
         player.stop();
         refuse(Refusal.UNAVAILABLE, 0);
         nothingLeft();
@@ -499,10 +546,8 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         watch();
         advance(59_999);
         assertTrue(view().unconfirmed());
-        assertEquals(List.of(true), saved);
         advance(1);
         assertFalse(view().unconfirmed());
-        assertEquals(List.of(true, false), saved);
     }
 
     // Commands
@@ -521,7 +566,6 @@ public final class PlayerRuntimeTest extends PlayerFixture {
             assertFalse(view().commandRunning() || view().unconfirmed());
             access(Access.LIVE);
         }
-        assertEquals(List.of(true, false, true, false, true, false, true, false), saved);
     }
 
     @Test public void forbiddenMarksThePairingAsViewOnly() {
@@ -529,10 +573,16 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         var result = send(Kind.PAUSE);
         reply(Outcome.ERROR, "forbidden");
         is(CommandResult.VIEW_ONLY, result);
-        assertTrue(view().viewOnly());
-        link.events.snapshot(snapshot(true));
-        assertTrue("an event is only a hint", view().viewOnly());
+        for (boolean control : new boolean[]{false, true}) {
+            assertTrue(view().viewOnly());
+            for (Kind kind : new Kind[]{Kind.PAUSE, Kind.STOP}) is(CommandResult.VIEW_ONLY, send(kind));
+            assertEquals(1, link.commands.size());
+            link.events.snapshot(snapshot(control));
+        }
+        assertFalse(view().viewOnly());
         access(Access.LIVE);
+        send(Kind.PAUSE);
+        assertEquals(2, link.commands.size());
     }
 
     @Test public void anUnknownCommandIsNeverSentAgain() {
@@ -611,7 +661,6 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         reply(Outcome.ACCEPTED, null);
         assertFalse(view().unconfirmed());
         assertEquals("only the live minute", 1, timers.size());
-        assertEquals(List.of(true, false), saved);
     }
 
     @Test public void aLostConnectionWaitsAndNeedsANewMinute() {
@@ -645,28 +694,41 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         is(CommandResult.STOPPED_FIRST, first);
     }
 
-    @Test public void aRestartWithAnOpenCommandStartsBlocked() {
-        create(true, true).start();
-        assertTrue(view().unconfirmed());
-        goLive();
+    @Test public void aNewStartWaitsForASnapshotAndClaimsNothing() {
+        create(true).start();
+        connect("one");
+        is(CommandResult.PLAYER_CLOSED, send(Kind.PAUSE));
+        var stop = send(Kind.STOP);
+        reply(Outcome.REJECTED, "not_active");
+        is(CommandResult.NOTHING_PLAYING, stop);
+        watch();
+        assertTrue(view().commandsAllowed());
+        assertEquals("the live minute and the quiet one", 2, timers.size());
         advance(60_000);
-        assertFalse(view().unconfirmed());
-        assertEquals(List.of(false), saved);
+        assertTrue(timers.isEmpty());
+        assertTrue(views.stream().noneMatch(PlayerView::unconfirmed));
     }
 
-    @Test public void nothingIsSentIfThatCannotBeSaved() {
-        live();
-        canSave = false;
-        is(CommandResult.NOT_SAVED, send(Kind.NEXT));
-        assertTrue(link.commands.isEmpty());
-        canSave = true;
-        send(Kind.NEXT);
-        canSave = false;
-        reply(Outcome.ACCEPTED, null);
-        assertEquals(List.of(true), saved); // the careful value stays
-        canSave = true;
-        player.stop();
-        assertEquals(List.of(true, false), saved);
+    @Test public void theLinkMayAnswerAtOnce() {
+        watchAtOnce = snapshot(true);
+        create(true).start();
+        connect("one");
+        access(Access.LIVE);
+        for (int i = 0; i < 2; i++) { // the place is free again each time
+            replyAtOnce = new Player.Reply(Outcome.NOT_SENT, null);
+            is(CommandResult.PLAYER_CLOSED, send(Kind.NEXT));
+            is(CommandResult.PLAYER_CLOSED, send(Kind.STOP));
+            replyAtOnce = new Player.Reply(Outcome.REJECTED, "invalid_position");
+            is(CommandResult.POSITION_REFUSED, player.command(Player.Command.seek(-1, 7)));
+            browseAtOnce = new RequestFailed("not_found", 0);
+            is(BrowseResult.BROWSE_GONE, player.openFolder("x"));
+        }
+        assertFalse(view().commandRunning() || view().folderLoading() || view().unconfirmed());
+        replyAtOnce = new Player.Reply(Outcome.UNKNOWN, null);
+        is(CommandResult.COMMAND_UNCONFIRMED, send(Kind.NEXT));
+        assertTrue("the new watch was answered too", view().commandsAllowed() && view().unconfirmed());
+        assertEquals(2, link.watches.size());
+        assertEquals(7, link.commands.size());
     }
 
     @Test public void anErrorThatEndsAccessWhileAWatchIsRegistered() {

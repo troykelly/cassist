@@ -8,7 +8,7 @@ import java.util.List;
  * @param snapshot what the player said last, or null
  * @param folder the open folder, or null
  * @param folderLoading a page of a folder is on its way
- * @param unconfirmed a command had an unknown outcome not long ago
+ * @param unconfirmed a command of this run of the app had an unknown outcome not long ago
  * @param viewOnly this pairing may look but not command
  * @param commandsAllowed the rules allow commands now; see also commandRunning
  * @param stopAllowed Stop can be sent now, which is more often than any other command

@@ -13,6 +13,7 @@ final class PlayerGuard {
 
     private final LongSupplier nanos;
     private boolean blocked;
+    private boolean unconfirmed;
     // Counts the blocks. A command or watch that began in an earlier one proves nothing about this one.
     private int epoch;
     private boolean fresh;
@@ -25,6 +26,9 @@ final class PlayerGuard {
     }
 
     boolean blocked() { return blocked; }
+
+    /** The block comes from an unknown outcome, and not only from a new start. */
+    boolean unconfirmed() { return unconfirmed; }
 
     int epoch() { return epoch; }
 
@@ -52,7 +56,7 @@ final class PlayerGuard {
 
     /** Start a new block, also during an old one. */
     void unknown() {
-        blocked = true;
+        blocked = unconfirmed = true;
         epoch++;
         fresh = accepted = false;
         quietFrom = null;
@@ -82,7 +86,7 @@ final class PlayerGuard {
     }
 
     private void end() {
-        blocked = fresh = accepted = false;
+        blocked = unconfirmed = fresh = accepted = false;
         quietFrom = null;
     }
 }
