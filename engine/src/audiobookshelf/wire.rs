@@ -573,13 +573,24 @@ fn validate_episodes(episodes: &[EpisodeWire]) -> Result<(), Error> {
 }
 
 fn check_item<T>(entry: &ItemWire<T>, expected: &Id, media_type: MediaType) -> Result<(), Error> {
-    if entry.id != *expected {
+    let unusable = entry.is_missing || entry.is_invalid;
+    check_fields(&entry.id, entry.media_type, unusable, expected, media_type)
+}
+
+fn check_fields(
+    id: &Id,
+    found: MediaType,
+    unusable: bool,
+    expected: &Id,
+    media_type: MediaType,
+) -> Result<(), Error> {
+    if id != expected {
         return Err(Error::Malformed);
     }
-    if entry.media_type != media_type {
+    if found != media_type {
         return Err(Error::Unsupported);
     }
-    if entry.is_missing || entry.is_invalid {
+    if unusable {
         return Err(Error::Unplayable);
     }
     Ok(())
@@ -633,13 +644,36 @@ struct ChapterWire {
     end: f64,
 }
 
-/// Also returns how large they are together, if the server says so.
-pub(super) fn originals(
-    body: &[u8],
-    target: &Target,
-) -> Result<(Vec<super::Track>, Option<u64>), Error> {
+pub(super) struct Files {
+    pub(super) tracks: Vec<super::Track>,
+    /// How large they are together, if the server says so.
+    pub(super) bytes: Option<u64>,
+    pub(super) start: Option<Start>,
+}
+
+pub(super) fn originals(body: &[u8], target: &Target) -> Result<Files, Error> {
+    /// Unlike `ItemWire`, it takes any progress: a strange one only means that playing
+    /// begins at the start.
     #[derive(Deserialize)]
-    struct Files {
+    #[serde(rename_all = "camelCase")]
+    struct Item<T> {
+        id: Id,
+        media_type: MediaType,
+        #[serde(default)]
+        is_missing: bool,
+        #[serde(default)]
+        is_invalid: bool,
+        media: T,
+        user_media_progress: Option<serde_json::Value>,
+    }
+    impl<T> Item<T> {
+        fn check(&self, expected: &Id, media_type: MediaType) -> Result<(), Error> {
+            let unusable = self.is_missing || self.is_invalid;
+            check_fields(&self.id, self.media_type, unusable, expected, media_type)
+        }
+    }
+    #[derive(Deserialize)]
+    struct Book {
         // Absent for a podcast, whose kind is checked below.
         #[serde(default)]
         tracks: Vec<File>,
@@ -651,6 +685,8 @@ pub(super) fn originals(
         title: Option<String>,
         mime_type: Option<String>,
         metadata: Option<Size>,
+        start_offset: Option<f64>,
+        duration: Option<f64>,
     }
     #[derive(Deserialize)]
     struct Size {
@@ -669,25 +705,27 @@ pub(super) fn originals(
         audio_track: Option<File>,
     }
 
-    let files = match &target.episode {
+    let (files, progress) = match &target.episode {
         None => {
-            let wire: ItemWire<Files> = decode(body)?;
-            check_item(&wire, &target.item, MediaType::Book)?;
-            wire.media.tracks
+            let wire: Item<Book> = decode(body)?;
+            wire.check(&target.item, MediaType::Book)?;
+            (wire.media.tracks, wire.user_media_progress)
         }
         Some(id) => {
-            let wire: ItemWire<Podcast> = decode(body)?;
-            check_item(&wire, &target.item, MediaType::Podcast)?;
+            let wire: Item<Podcast> = decode(body)?;
+            wire.check(&target.item, MediaType::Podcast)?;
+            let progress = wire.user_media_progress;
             let mut rows = wire.media.episodes.into_iter().filter(|row| row.id == *id);
             let row = rows.next().ok_or(Error::NotFound)?;
             if rows.next().is_some() {
                 return Err(Error::Malformed);
             }
             let file = row.audio_track.ok_or(Error::Unplayable)?;
-            vec![File {
+            let file = File {
                 title: row.title.or(file.title),
                 ..file
-            }]
+            };
+            (vec![file], progress)
         }
     };
     if files.is_empty() {
@@ -708,12 +746,46 @@ pub(super) fn originals(
     let bytes = files
         .iter()
         .try_fold(0_u64, |sum, file| sum.checked_add(size(file)?));
+    let spans: Vec<_> = files
+        .iter()
+        .map(|file| (file.start_offset, file.duration))
+        .collect();
+    let start = progress.and_then(|progress| start(progress, target, &spans));
     let track = |file: File| super::Track {
         id: file.ino,
         title: file.title,
         mime_type: file.mime_type,
     };
-    Ok((files.into_iter().map(track).collect(), bytes))
+    Ok(Files {
+        tracks: files.into_iter().map(track).collect(),
+        bytes,
+        start,
+    })
+}
+
+/// `files` have their start in the item and their length, in seconds.
+fn start(
+    progress: serde_json::Value,
+    target: &Target,
+    files: &[(Option<f64>, Option<f64>)],
+) -> Option<Start> {
+    let progress: ProgressWire = serde_json::from_value(progress).ok()?;
+    let ours = progress.library_item_id == target.item && progress.episode_id == target.episode;
+    let time = progress.current_time;
+    if !ours || progress.is_finished || !time.is_finite() || time <= 0.0 {
+        return None;
+    }
+    let begins: Option<Vec<f64>> = files.iter().map(|(start, _)| *start).collect();
+    let begins = begins.filter(|begins| begins.is_sorted())?;
+    let file = begins.iter().rposition(|start| *start <= time)?;
+    let offset = time - begins[file];
+    // Behind the end of its file, which only the last one can have after it.
+    if files[file].1.is_some_and(|duration| offset >= duration) {
+        return None;
+    }
+    // The cast cannot fail: it saturates, and the player has a limit.
+    let milliseconds = (offset * 1000.0) as u64;
+    (file > 0 || milliseconds > 0).then_some(Start { file, milliseconds })
 }
 
 pub(super) fn selection(
@@ -904,5 +976,49 @@ mod page_scalar_tests {
                 Some(Error::Malformed)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_position_becomes_a_place_in_a_file() {
+        let target = Target::book(Id::new("book-1").unwrap());
+        let at = |time: f64, finished: bool| {
+            json!({"libraryItemId": "book-1", "episodeId": null, "duration": 60, "progress": 0.5,
+                   "currentTime": time, "lastUpdate": 1, "isFinished": finished})
+        };
+        let files = [(0.0, 20.0), (20.0, 20.0), (40.0, 20.0)];
+        let files = files.map(|(start, length)| (Some(start), Some(length)));
+        let found = |progress| {
+            start(progress, &target, &files).map(|start| (start.file, start.milliseconds))
+        };
+        assert_eq!(found(at(5.25, false)), Some((0, 5_250)));
+        assert_eq!(found(at(20.0, false)), Some((1, 0)));
+        assert_eq!(found(at(47.5, false)), Some((2, 7_500)));
+        // From the beginning, or nothing usable.
+        for progress in [
+            at(0.0, false),
+            at(47.5, true),
+            at(60.0, false),
+            at(1e300, false),
+            at(-1.0, false),
+            json!(null),
+            json!({"currentTime": 47.5}),
+            json!({"libraryItemId": "book-2", "episodeId": null, "duration": 60, "progress": 0.5,
+                   "currentTime": 47.5, "lastUpdate": 1, "isFinished": false}),
+        ] {
+            assert_eq!(found(progress.clone()), None, "{progress}");
+        }
+        for files in [[(None, None); 2], [(Some(20.0), None), (Some(0.0), None)]] {
+            assert_eq!(start(at(5.0, false), &target, &files), None);
+        }
+        // Without a length, the last file is taken to be long enough.
+        let files = [(Some(0.0), None)];
+        let place = start(at(5.0, false), &target, &files).unwrap();
+        assert_eq!((place.file, place.milliseconds), (0, 5_000));
     }
 }

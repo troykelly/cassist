@@ -637,9 +637,9 @@ async fn execute(
                 ..Response::default()
             });
         }
-        Request::Play { path } => {
+        Request::Play { path, start } => {
             // If this wait is given up, the choice is dropped, not played late.
-            let chosen = choose(shared, path).ok_or("library_busy")?;
+            let chosen = choose(shared, path, start).ok_or("library_busy")?;
             let chosen = chosen.await.unwrap_or(Err("server_io"))?;
             let (command, left_out) = chosen.take();
             listing = left_out;
@@ -729,11 +729,15 @@ impl Drop for Chosen {
 fn choose(
     shared: &Arc<Shared>,
     path: String,
+    start: Option<(usize, u64)>,
 ) -> Option<oneshot::Receiver<Result<Chosen, &'static str>>> {
     shared.call_storage(move |shared, slot| {
         let (command, listing) = match shared.library.select(&path)? {
             Selection::Track(track) => (Command::Play(track), None),
-            Selection::Folder(folder, left_out) => (Command::PlayFolder(folder), left_out),
+            Selection::Folder(mut folder, left_out) => {
+                folder.begin_at(start);
+                (Command::PlayFolder(folder), left_out)
+            }
         };
         Ok(Chosen {
             opened: Some((command, slot)),
@@ -960,7 +964,7 @@ mod tests {
         runtime().block_on(async {
             let play = || {
                 let path = "1.flac".to_owned();
-                execute(&shared, &permit, Request::Play { path })
+                execute(&shared, &permit, Request::Play { path, start: None })
             };
             let hang = shared.library.hang.write().await;
             assert!(timeout(Duration::from_millis(20), play()).await.is_err());
@@ -1036,7 +1040,7 @@ mod tests {
         let body = async {
             for threads in [true, false] {
                 let hang = shared.hang_closing.write().await;
-                let answered = choose(&shared, "1.flac".into()).unwrap();
+                let answered = choose(&shared, "1.flac".into(), None).unwrap();
                 while answered.is_empty() {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }

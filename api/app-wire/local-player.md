@@ -184,6 +184,10 @@ An attempt that reaches no engine leads back to the usual delays.
 | `{kind: "stop"}` | Stops, and clears the queue and skips. Also accepted when nothing is playing |
 | `{kind: "seek", positionMs, trackInstance}` | Moves within that track instance |
 
+A `play` of a folder begins with its first file. A book or an episode from a music server is
+the exception: it begins where the owner's account stopped on that server, which can be in a
+later file. The snapshot then shows that file and position. Nothing is written to the server.
+
 The player compares `trackInstance` in the same step that performs the seek. A
 comparison made earlier could be out of date. A mismatch is rejected with
 `stale_track` and changes nothing. If several reasons apply to a seek, the first of
