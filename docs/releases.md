@@ -11,6 +11,26 @@ immutable tag at a reviewed, green `main` commit starts delivery. Validate the
 actor, commit, checks, tag and channel before granting release credentials. Run
 trusted automation from protected `main`, never from an untrusted tag or PR.
 
+**One approval publishes.** An agent opens a pull request that adds one file, the
+release record. It names the version, the source commit, the targets and the SHA-256
+of every file. The owner's approval of that pull request on GitHub is his yes to
+publish. Nobody asks him again. He must not be its author, merger or last pusher.
+The approval covers the named commit and files. It is not a review of each earlier
+pull request in that commit.
+
+**The tag names the source commit**, the one that was built and tested, not the merge
+commit of the record. Earlier, the tag had to be at the tip of `main`. That would have
+stopped every merge from the build until the owner's answer, and any merge in between
+would have voided his approval. The source commit must be on `main`, have its own green
+checks there, and contain every earlier release. [`release/authority`](../release/authority/README.md)
+checks this.
+
+**What GitHub cannot prevent:** an account with write access can publish a release by
+hand, without this approval. No tag rule stops it reliably, because such an account can
+also change what the workflows do. Such a release has no attestation from the publishing
+workflow, so [the check for users](../release/flow/README.md#check-a-download) refuses it,
+and the next release stops until someone has looked at it.
+
 | GitHub event | Environment | Google Play |
 | --- | --- | --- |
 | Published prerelease | Preview | Open testing |
@@ -19,7 +39,7 @@ trusted automation from protected `main`, never from an untrusted tag or PR.
 Use distinct tags for preview and stable. Never promote by editing a published
 release. Isolate preview infrastructure, data, credentials and distribution
 channels from production. Do not move stable aliases for previews. Automate all
-steps after publication. A pending store review is not a successful rollout.
+steps after the approval. A pending store review is not a successful rollout.
 Monitor it and continue automatically.
 
 ## No operator tasks
@@ -53,9 +73,13 @@ order. For Android use the CalVer as `versionName` and reserve a strictly increa
 `versionCode` across both tracks. Persist the mapping, check platform limits and
 reuse it on retries. Never derive it from a workflow run or retry count.
 
-Maintain a version-controlled inventory. Fail preflight if any target lacks a
-delivery path, verification or recovery plan. Reconcile the entire inventory
-on every release, even when a component did not change. This includes:
+Maintain a version-controlled inventory. **A release names its targets.** A target that
+was never released may stay `planned`, and the release then lists it as not included.
+Every `ready` target is included. Once released, a target can never be left out again,
+even when it did not change. The Linux engine for both processor types, the Home
+Assistant integration and the release assets are in every release, always together.
+Fail preflight if an included target lacks a delivery path, verification or recovery
+plan. The inventory covers:
 
 - Infrastructure as code: accounts' managed resources, DNS, routes, bindings,
   storage, queues, schedules, support services, databases, schemas and migrations.
@@ -70,7 +94,12 @@ on every release, even when a component did not change. This includes:
 
 ## Atomicity, retries and recovery
 
-GitHub publication is the trigger, not proof of delivery. Independent providers
+Attach every file to a **draft** release before publication, because an immutable
+release accepts no files afterwards. Compare the draft with the approved record directly
+before publication, and the public files with it afterwards. If GitHub has not locked
+the published release, report a failure.
+
+For all other targets, GitHub publication is the trigger, not proof of delivery. Independent providers
 cannot commit simultaneously or recall installed clients. Require atomic changes
 within each target and a single atomic release-complete decision across targets.
 Design for mixed versions until every consumer can safely upgrade.

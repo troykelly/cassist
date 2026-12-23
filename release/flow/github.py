@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read the evidence for a release from GitHub and Git. Only `Api.send` can change anything."""
+
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from release.authority import policy as authority
+from release.flow import record as records
+from release.inventory import preflight as gate
+from release.inventory.preflight import Invalid, require
+from release.versions import Version
+
+API = "https://api.github.com"
+UPLOADS = "https://uploads.github.com/"
+MAIN = "refs/heads/main"
+ACTIONS_APP = 15368  # GitHub Actions
+SCAFFOLD = 457269249  # .github/workflows/scaffold.yml
+CHECKS = frozenset((name, ACTIONS_APP) for name in ("check", "receiver", "macos"))
+POLICY = authority.Policy(
+    repository_id=1499923936, approvers=frozenset({4564803}),  # troykelly
+    workflow_path=records.PUBLISH, required_checks=CHECKS, check_workflow_id=SCAFFOLD)
+PUSHES = ("push", "force_push", "branch_creation")
+PAGE, MAX_PAGES, MAX_ANSWER, TIMEOUT = 100, 20, 32 * 1024**2, 60
+
+
+class Api:
+    """A small client. The token never follows a redirect and never appears in an error."""
+
+    def __init__(self, repository, token):
+        self.base, self._token = f"{API}/repos/{repository}", token
+        self.repository = repository
+
+    def _open(self, method, url, body=None, *, accept="application/vnd.github+json", kind="application/json",
+              limit=MAX_ANSWER, missing=False):
+        request = urllib.request.Request(url, data=body, method=method, headers={
+            "Accept": accept, "User-Agent": "cassist-release", "X-GitHub-Api-Version": "2022-11-28"})
+        if body is not None:
+            request.add_header("Content-Type", kind)
+        if self._token:
+            request.add_unredirected_header("Authorization", f"Bearer {self._token}")
+        try:
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as answer:
+                data = answer.read(limit + 1)
+        except urllib.error.HTTPError as error:
+            if missing and error.code == 404:
+                return None
+            raise Invalid(f"GitHub answered {error.code} to {method} {urllib.parse.urlsplit(url).path}") from None
+        except OSError as error:
+            raise Invalid(f"no answer to {method} {urllib.parse.urlsplit(url).path}: {type(error).__name__}") from None
+        require(len(data) <= limit, "GitHub's answer is too large")
+        return data
+
+    def get(self, path, *, missing=False):
+        data = self._open("GET", self.base + path, missing=missing)
+        return None if data is None else gate.decode(data, "GitHub's answer")
+
+    def pages(self, path, key=None):
+        """Every page, or a refusal. A short list must never look complete."""
+        rows = []
+        for page in range(1, MAX_PAGES + 1):
+            part = self.get(f"{path}{'&' if '?' in path else '?'}per_page={PAGE}&page={page}")
+            total = part["total_count"] if key else None
+            part = part[key] if key else part
+            require(isinstance(part, list), "GitHub's answer is not a list")
+            rows += part
+            if len(part) < PAGE:
+                require(total is None or total == len(rows), "GitHub's list is incomplete")
+                return rows
+        raise Invalid("GitHub's list is too long")
+
+    def bypass_counts(self):
+        """GitHub tells who may bypass a ruleset only to administrators, but tells everyone how many."""
+        owner, name = self.repository.split("/")
+        query = ("query($o:String!,$n:String!){repository(owner:$o,name:$n){rulesets(first:100,includeParents:true)"
+                 "{pageInfo{hasNextPage} nodes{databaseId bypassActors(first:1){totalCount}}}}}")
+        body = json.dumps({"query": query, "variables": {"o": owner, "n": name}}).encode()
+        answer = gate.decode(self._open("POST", f"{API}/graphql", body), "GitHub's answer")
+        require("errors" not in answer, "GitHub did not say who may bypass the rulesets")
+        found = answer["data"]["repository"]["rulesets"]
+        require(found["pageInfo"]["hasNextPage"] is False, "too many rulesets")
+        return {row["databaseId"]: row["bypassActors"]["totalCount"] for row in found["nodes"]}
+
+    def download(self, asset, *, public=False):
+        """The bytes of a release file. `public` uses the address that everyone uses, without the token."""
+        if not public:
+            return self._open("GET", f"{self.base}/releases/assets/{int(asset['id'])}",
+                              accept="application/octet-stream", limit=records.MAX_FILE)
+        url = asset["browser_download_url"]
+        require(url.startswith(f"https://github.com/{self.repository}/releases/download/"), "unexpected download address")
+        return Api(self.repository, None)._open("GET", url, accept="*/*", limit=records.MAX_FILE)
+
+    def send(self, method, path, body=None):
+        data = self._open(method, self.base + path, None if body is None else json.dumps(body).encode())
+        return gate.decode(data, "GitHub's answer") if data else None
+
+    def upload(self, release, name, data):
+        url = release["upload_url"].split("{")[0]
+        require(url.startswith(UPLOADS), "unexpected upload address")
+        answer = self._open("POST", f"{url}?name={urllib.parse.quote(name)}", data, kind="application/octet-stream")
+        return gate.decode(answer, "GitHub's answer")
+
+
+class Git:
+    """Reads commits, never the working copy."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def __call__(self, *args, check=True):
+        return subprocess.run(["git", "--no-replace-objects", "-C", str(self.root), *args],
+                              check=check, capture_output=True, timeout=120)
+
+    def text(self, *args):
+        return self(*args).stdout.decode().strip()
+
+    def fetch_main(self):
+        self("fetch", "--quiet", "--no-tags", "origin", f"+{MAIN}:refs/remotes/origin/main")
+
+    def main(self):
+        return self.text("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+
+    def on_main(self, commit):
+        return commit in self.text("rev-list", "--first-parent", "refs/remotes/origin/main").split()
+
+    def contains(self, commit, earlier):
+        code = self("merge-base", "--is-ancestor", earlier, commit, check=False).returncode
+        require(code in (0, 1), "cannot compare two commits")
+        return code == 0
+
+    def ahead(self, commit):
+        return int(self.text("rev-list", "--count", f"{commit}..refs/remotes/origin/main"))
+
+    def changes(self, before, after):
+        parts = self("diff-tree", "-r", "-z", "--no-renames", "--name-status", before, after).stdout.decode().split("\0")
+        return tuple(zip(parts[:-1:2], parts[1::2], strict=True))
+
+    def file(self, commit, path, *, missing=False):
+        """A regular, committed file, or None."""
+        entry = self("ls-tree", "-z", commit, "--", path).stdout.decode().rstrip("\0")
+        found = re.fullmatch(r"100644 blob ([0-9a-f]+)\t(.*)", entry, re.DOTALL)
+        require(missing or (found is not None and found[2] == path), f"{path} is missing or not a regular file")
+        return None if found is None else self("cat-file", "blob", found[1]).stdout
+
+    def blob(self, commit, path):
+        return self.text("rev-parse", "--verify", f"{commit}:{path}")
+
+
+def _user(row):
+    return row.get("id") if isinstance(row, dict) else None
+
+
+def _applies(row, ref):
+    """Only conditions that surely match count. Anything else gives no protection."""
+    names = row["conditions"]["ref_name"]
+    known = {"~ALL"} | ({"~DEFAULT_BRANCH", MAIN} if ref == MAIN else set())
+    return names["exclude"] == [] and bool(known & set(names["include"]))
+
+
+def ref_policy(api, ref):
+    """Combine every active ruleset that surely applies to this ref."""
+    target = "branch" if ref == MAIN else "tag"
+    counts, rules, bypass, applied = api.bypass_counts(), {}, 0, False
+    for listed in api.pages("/rulesets?includes_parents=true"):
+        if listed["target"] != target or listed["enforcement"] != "active":
+            continue
+        row = api.get(f"/rulesets/{int(listed['id'])}?includes_parents=true")
+        if row["enforcement"] != "active" or row["target"] != target or not _applies(row, ref):
+            continue
+        applied = True
+        bypass += counts[row["id"]]
+        for rule in row["rules"]:
+            rules.setdefault(rule["type"], []).append(rule.get("parameters") or {})
+    pulls = rules.get("pull_request", [])
+    return authority.RefPolicy(
+        ref=ref, enforcement="active" if applied else "none", bypass_actors=bypass,
+        update_blocked="update" in rules, deletion_blocked="deletion" in rules,
+        force_push_blocked="non_fast_forward" in rules, pull_request_required=bool(pulls),
+        code_owner_review=any(rule["require_code_owner_review"] is True for rule in pulls),
+        dismiss_stale=any(rule["dismiss_stale_reviews_on_push"] is True for rule in pulls),
+        required_checks=frozenset((check["context"], check.get("integration_id"))
+                                  for rule in rules.get("required_status_checks", [])
+                                  for check in rule["required_status_checks"]))
+
+
+def checks_of(api, commit):
+    """The results of the validation workflow's one push run on main for this commit."""
+    runs = [run for run in api.pages(f"/actions/workflows/{SCAFFOLD}/runs?head_sha={commit}&event=push", "workflow_runs")
+            if run["head_sha"] == commit and run["event"] == "push" and run["head_branch"] == "main"]
+    require(len(runs) == 1, "expected exactly one validation run on main for the source commit")
+    run, = runs
+    found = {check["id"]: check for check in api.pages(f"/commits/{commit}/check-runs?filter=latest", "check_runs")}
+    checks = []
+    for job in api.pages(f"/actions/runs/{int(run['id'])}/jobs?filter=latest", "jobs"):
+        require(job["id"] in found, "a validation job has no check result")
+        check = found[job["id"]]
+        checks.append(authority.Check(check["head_sha"], check["name"], check["app"]["id"], check["status"],
+                                      check["conclusion"], run["workflow_id"], run["repository"]["id"], run["event"],
+                                      f"refs/heads/{run['head_branch']}"))
+    return tuple(checks)
+
+
+def tag_target(api, tag):
+    """(type, commit) of a tag, or None."""
+    row = api.get(f"/git/ref/tags/{tag}", missing=True)
+    if row is None:
+        return None
+    require(row["ref"] == f"refs/tags/{tag}", "GitHub answered for another tag")
+    return row["object"]["type"], row["object"]["sha"]
+
+
+def published(api, git, commit):
+    """Every public release, with its record on main."""
+    found, on_main = [], {}
+    for row in api.pages("/releases"):
+        if row["draft"] is not False:
+            continue
+        try:
+            version = Version.parse(row["tag_name"])
+        except (TypeError, ValueError):
+            raise Invalid("a public release has an unknown kind of version") from None
+        target = tag_target(api, str(version))
+        require(target is not None and target[0] == "commit", "a public release has no direct tag")
+        data = git.file("refs/remotes/origin/main", records.path_of(version), missing=True)
+        entry = None if data is None else records.parse(data)
+        recorded = entry is not None and entry["commit"] == target[1]
+        if recorded:
+            on_main[version] = entry
+        found.append(authority.Published(str(version), target[1], recorded, git.contains(commit, target[1])))
+    return tuple(found), on_main
+
+
+def _pull(api, merge):
+    rows = [row for row in api.pages(f"/commits/{merge}/pulls") if row["merge_commit_sha"] == merge]
+    require(len(rows) == 1, "expected exactly one pull request for the merge commit")
+    return api.get(f"/pulls/{int(rows[0]['number'])}")
+
+
+def check_text(api, merge, entry):
+    """The owner decides from this text, so it must be the one that the record gives."""
+    body = (_pull(api, merge)["body"] or "").replace("\r\n", "\n").strip()
+    require(body == records.pull_request(entry, api.repository).strip(),
+            "the text of the release PR is not the one made from its record")
+
+
+def pull_of(api, merge):
+    """The release PR that this merge commit belongs to, with its reviews and pushes."""
+    pull = _pull(api, merge)
+    number = int(pull["number"])
+    reviews = tuple(sorted((authority.Review(_user(row["user"]), row["commit_id"], str(row["state"]).lower(),
+                                             row["submitted_at"])
+                            for row in api.pages(f"/pulls/{number}/reviews")), key=lambda review: review.submitted_at))
+    # This list has no page numbers. One full page is therefore a refusal.
+    branch = urllib.parse.quote(f"refs/heads/{pull['head']['ref']}", safe="")
+    activity = api.get(f"/activity?ref={branch}&per_page={PAGE}")
+    require(len(activity) < PAGE, "too many pushes to the release PR")
+    pushes = [authority.Push(_user(row["actor"]), row["after"], row["timestamp"]) for row in reversed(activity)
+              if row["activity_type"] in PUSHES and row["timestamp"] <= pull["merged_at"]]
+    return authority.PullRequest(
+        repository_id=pull["base"]["repo"]["id"], head_repository_id=_user(pull["head"]["repo"]),
+        base_ref=f"refs/heads/{pull['base']['ref']}", merge_oid=pull["merge_commit_sha"], head_oid=pull["head"]["sha"],
+        merged=pull["merged"], merged_at=pull["merged_at"], author_id=_user(pull["user"]),
+        merger_id=_user(pull["merged_by"]), pushes=tuple(pushes), reviews=reviews)
+
+
+def merged_record(git, merge):
+    """The one record that this merge added, as (path, record)."""
+    parents = git.text("rev-list", "--parents", "--max-count=1", merge).split()[1:]
+    require(len(parents) == 2, "the release PR was not merged with a merge commit")
+    added = [path for status, path in git.changes(parents[0], merge)
+             if status == "A" and re.fullmatch(r"release/releases/[^/]+\.json", path)]
+    require(len(added) == 1, "the merge does not add exactly one release record")
+    entry = records.parse(git.file(merge, added[0]))
+    return added[0], entry, tuple(parents)
+
+
+def evidence(api, git, merge, environment=os.environ):
+    """Read everything now. Call it again directly before publication."""
+    git.fetch_main()
+    repository = api.get("")
+    require(repository["default_branch"] == "main", "main is not the default branch")
+    path, entry, parents = merged_record(git, merge)
+    base = git.text("merge-base", *parents)
+    prefix, _, ref = environment["GITHUB_WORKFLOW_REF"].partition("@")
+    public, _ = published(api, git, entry["commit"])
+    return authority.Evidence(
+        repository_id=repository["id"], tag_policy=ref_policy(api, f"refs/tags/{entry['version']}"),
+        main_policy=ref_policy(api, MAIN),
+        record=authority.Record(path, entry["version"], entry["commit"], git.blob(merge, path), git.blob(parents[1], path)),
+        merge=authority.Merge(merge, parents, git.on_main(merge), git.changes(parents[0], merge),
+                              git.changes(base, parents[1])),
+        pull=pull_of(api, merge), source=authority.Source(entry["commit"], git.on_main(entry["commit"])),
+        checks=checks_of(api, entry["commit"]), published=public,
+        workflow=authority.Workflow(int(environment["GITHUB_REPOSITORY_ID"]), ref,
+                                    prefix.removeprefix(f"{api.repository}/"), environment["GITHUB_WORKFLOW_SHA"]))

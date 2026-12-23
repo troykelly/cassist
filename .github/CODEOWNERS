@@ -1,0 +1,13 @@
+# The owner approves every release record, and every change to the code that decides about
+# publication. Nothing else needs his review. Without the ruleset for main this file only asks.
+# See docs/releases.md.
+/.github/CODEOWNERS @troykelly
+/.github/workflows/release.yml @troykelly
+/.github/workflows/release-build.yml @troykelly
+/.github/workflows/release-publish.yml @troykelly
+/release/__init__.py @troykelly
+/release/authority/ @troykelly
+/release/flow/ @troykelly
+/release/inventory/ @troykelly
+/release/releases/ @troykelly
+/release/versions.py @troykelly

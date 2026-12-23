@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The record, the texts and the file checks, with synthetic content only."""
+
+import copy
+import io
+import json
+import tarfile
+import unittest
+from unittest.mock import patch
+
+from release.flow import record as records
+from release.flow.test_flow import CLIENT, ROOT, VERSION, WS, built, engine, notes
+from release.inventory import preflight as gate
+from release.inventory.preflight import Invalid
+from release.versions import Version
+
+COMMIT = "a" * 64
+PROTOCOL = {"subprotocol": "cassist.app.v1", "local_player": "1"}
+
+
+def complete_files(**options):
+    files = built(VERSION, COMMIT, **options)
+    return {**files, records.SUMS: records.sums(files)}
+
+
+def example(files=None):
+    return {
+        "schema": 1, "version": VERSION, "channel": "preview", "commit": COMMIT, "previous": None,
+        "targets": sorted(gate.ALWAYS), "not_included": sorted(gate.REQUIRED.keys() - gate.ALWAYS),
+        "player_protocol": PROTOCOL, "cross_version": None, "main_ahead": {"commit": "b" * 64, "commits": 3}, "run": 77,
+        "checks": ["check", "macos", "receiver"], "notes": notes(),
+        "files": {name: {"sha256": records.sha256(data), "size": len(data)}
+                  for name, data in (files or complete_files()).items()}}
+
+
+class RecordTest(unittest.TestCase):
+    def test_round_trip(self):
+        self.assertEqual(records.parse(records.encode(example())), example())
+
+    def test_records_in_this_repository(self):
+        for path in sorted((ROOT / "release/releases").glob("*.json")):
+            with self.subTest(path=path.name):
+                self.assertEqual(records.path_of(records.parse(path.read_bytes())["version"]),
+                                 str(path.relative_to(ROOT)))
+
+    def test_refuses_every_missing_unknown_or_wrong_part(self):
+        for key in example():
+            with self.subTest(missing=key), self.assertRaises(Invalid):
+                records.parse(records.encode({name: value for name, value in example().items() if name != key}))
+        cases = {
+            "schema": 2, "version": "v1", "channel": "stable", "commit": "a" * 12, "targets": ["release-assets"],
+            "not_included": ["release-assets"], "player_protocol": {"subprotocol": "x"}, "cross_version": {},
+            "main_ahead": {"commit": "b" * 64, "commits": -1}, "run": True, "checks": [], "notes": {}, "files": {},
+            "extra": 1}
+        for key, value in cases.items():
+            with self.subTest(wrong=key), self.assertRaises(Invalid):
+                records.parse(records.encode({**example(), key: value}))
+        # Cases that another check would not catch as well.
+        older = {"version": "2026.12.23.1", "commit": COMMIT,
+                 "player_protocol": {"subprotocol": "cassist.app.v0", "local_player": "1"}}
+        self.assertEqual(records.parse(records.encode({**example(), "previous": older}))["previous"], older)
+        bad_sum = copy.deepcopy(example())
+        bad_sum["files"][records.SUMS]["sha256"] = "x"
+        for change, reason in (
+                ({"previous": {**older, "version": "2026.12.24.1"}}, "previous release is not older"),
+                ({"player_protocol": {"subprotocol": "a b", "local_player": "1"}}, "protocol: invalid"),
+                ({"targets": sorted(gate.ALWAYS, reverse=True)}, "invalid targets"),
+                ({"not_included": ["stripe", "stripe"]}, "invalid not_included"),
+                ({"files": bad_sum["files"]}, "SHA256SUMS: invalid checksum")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(Invalid, reason):
+                records.parse(records.encode({**example(), **change}))
+        with self.assertRaisesRegex(Invalid, "record is too large"):
+            records.parse(b" " * (records.MAX_JSON + 1))
+        for data in (records.encode(example())[:-1], b" " + records.encode(example()), b"{", b'{"a":1,"a":1}'):
+            with self.subTest(data=data[:10]), self.assertRaises(Invalid):
+                records.parse(data)
+
+    def test_notes_cannot_be_empty_for_another_version_or_carry_markup(self):
+        for change in ({"version": "2026.12.24.1"}, {"limits": []}, {"tested": [""]}, {"tested": ["two\nlines"]},
+                       {"tested": ["<b>"]}, {"tested": ["a | b"]}, {"tested": "text"}, {"extra": ["x"]}):
+            with self.subTest(change=change), self.assertRaises(Invalid):
+                records.check_notes({**notes(), **change}, VERSION)
+
+    def test_unknown_target_has_no_file(self):
+        with self.assertRaisesRegex(Invalid, "android-play: no release file is known"):
+            records.file_names(VERSION, ["android-play"])
+
+
+class FilesTest(unittest.TestCase):
+    def blockers(self, files):
+        return records.check_files(files, Version.parse(VERSION), COMMIT, gate.ALWAYS)
+
+    def refuse(self, reason, files):
+        with self.assertRaisesRegex(Invalid, reason):
+            self.blockers(files)
+
+    def swap(self, name, data):
+        files = {key: value for key, value in complete_files().items() if key != records.SUMS} | {name: data}
+        return {**files, records.SUMS: records.sums(files)}
+
+    def test_good_files(self):
+        files = complete_files()
+        self.assertEqual(self.blockers(files), [])
+        first = files[records.SUMS].decode().splitlines()[0]
+        self.assertRegex(first, r"^[0-9a-f]{64}  cassist-engine-.*-linux-amd64\.tar$")
+        self.assertNotIn(records.SUMS, files[records.SUMS].decode())
+
+    def test_missing_extra_empty_or_wrongly_summed_files(self):
+        files = complete_files()
+        self.refuse("exactly the expected", {k: v for k, v in files.items() if k != records.INTEGRATION})
+        self.refuse("exactly the expected", {**files, "extra": b"x"})
+        self.refuse("empty", {**files, records.INTEGRATION: b""})
+        self.refuse("does not match the files", {**files, records.SUMS: files[records.SUMS].replace(b"a", b"b")})
+
+    def test_engine_archive_of_another_build(self):
+        target = "engine-linux-arm64"
+        name = records.file_names(VERSION, gate.ALWAYS)[target]
+        for change in ({"version": "2026.12.24.1"}, {"commit": "b" * 64}, {"target": "x"}, {"sha256": "0" * 64}):
+            with self.subTest(change=change):
+                self.refuse("another build", self.swap(name, engine(VERSION, COMMIT, target, change=change)))
+        for change in ({"installer_sha256": None}, {"installer_sha256": "0" * 64}):
+            self.refuse("does not match the installer", self.swap(name, engine(VERSION, COMMIT, target, change=change)))
+        self.refuse("unexpected keys", self.swap(name, engine(VERSION, COMMIT, target, change={"extra": 1})))
+        self.refuse("unexpected entry", self.swap(name, engine(VERSION, COMMIT, target, extra={"a/b": b"x"})))
+        self.refuse("not a readable archive", self.swap(name, b"x" * 1000))
+
+    def test_engine_archive_without_an_engine_or_with_a_link(self):
+        name = records.file_names(VERSION, gate.ALWAYS)["engine-linux-arm64"]
+        for kind, reason in ((tarfile.REGTYPE, "a file is missing"), (tarfile.SYMTYPE, "unexpected entry")):
+            output = io.BytesIO()
+            with tarfile.open(fileobj=output, mode="w") as archive:
+                member = tarfile.TarInfo(f"{name.removesuffix('.tar')}/release.json")
+                member.type = kind
+                archive.addfile(member)
+            self.refuse(reason, self.swap(name, output.getvalue()))
+
+    def test_sizes_are_limited(self):
+        with patch.object(records, "MAX_JSON", 10):
+            self.refuse("manifest too large", complete_files())
+        with patch.object(records, "MAX_FILE", 10):
+            self.refuse("too large", complete_files())
+
+    def test_compared_files_must_be_complete(self):
+        files = complete_files()
+        records.compare_files(example(files), files)
+        for wrong in ({**files, "extra": b"x"}, {k: v for k, v in files.items() if k != records.SUMS}):
+            with self.assertRaisesRegex(Invalid, "not exactly the files of the release record"):
+                records.compare_files(example(files), wrong)
+
+    def test_only_true_is_network_control(self):
+        for value in (False, None, 1, "true"):
+            self.assertEqual(len(self.blockers(complete_files(network_control=value))), 2)
+        self.assertEqual(len(self.blockers(complete_files(installer=None))), 2)
+
+    def test_integration_of_another_version(self):
+        other = built("2026.12.24.1", COMMIT)[records.INTEGRATION]
+        self.refuse("another version", self.swap(records.INTEGRATION, other))
+        self.refuse("not a readable package", self.swap(records.INTEGRATION, b"x"))
+
+
+class ProtocolTest(unittest.TestCase):
+    def test_both_sides_are_read_and_must_agree(self):
+        engine_source, client = (ROOT / WS).read_text(), (ROOT / CLIENT).read_text()
+        self.assertEqual(records.player_protocol(engine_source, client), PROTOCOL)
+        for old, new in (('SUBPROTOCOL: &str = "cassist.app.v1"', 'SUBPROTOCOL: &str = "cassist.app.v2"'),
+                         ("Cassist-Local-Player: 1", "Cassist-Local-Player: 2"),
+                         ('local_player == Some(b"1")', 'local_player == Some(b"2")')):
+            with self.subTest(side="engine", new=new), self.assertRaisesRegex(Invalid, "different protocols"):
+                self.assertIn(old, engine_source)
+                records.player_protocol(engine_source.replace(old, new), client)
+        for old, new in (('_PROTOCOL = "cassist.app.v1"', '_PROTOCOL = "cassist.app.v2"'),
+                         ('_PLAYER_HEADER = b"cassist-local-player"', '_PLAYER_HEADER = b"other"'),
+                         ('(_PLAYER_HEADER, b"1")', '(_PLAYER_HEADER, b"2")'), ('echo == [b"1"]', 'echo == [b"2"]')):
+            with self.subTest(side="integration", new=new), self.assertRaisesRegex(Invalid, "different protocols"):
+                self.assertIn(old, client)
+                records.player_protocol(engine_source, client.replace(old, new))
+        with self.assertRaisesRegex(Invalid, "cannot read"):
+            records.player_protocol("", client)
+
+
+class TextTest(unittest.TestCase):
+    def test_owner_can_decide_from_the_pull_request_alone(self):
+        text = records.pull_request(example())
+        for part in ("become public for everyone", "Nobody asks you again", "Do not merge it yourself", "A preview.",
+                     "Synthetic audience.", "Synthetic tested.", "Synthetic not_tested.", "Synthetic limits.",
+                     "Synthetic licences.", "The workflow did not check these statements", "Android app",
+                     "`2026.1224.1-preview.1`", f"`{VERSION}`", COMMIT, "3 commit(s) ahead", "**not included**",
+                     "not a review of each earlier pull request", "This is the first release",
+                     "only after publication whether it has locked", "cannot stop an account with write access"):
+            self.assertIn(part, text)
+        for name, row in example()["files"].items():
+            self.assertIn(f"`{name}`", text)
+            self.assertIn(row["sha256"], text)
+        checked, stated = text.index("What the workflow checked itself"), text.index("What we state")
+        self.assertLess(checked, stated)
+        self.assertGreater(text.index("Synthetic tested."), stated)
+
+    def test_rehearsal_claims_no_checks(self):
+        text = records.pull_request(example(), rehearsal=True)
+        self.assertNotIn("checks passed", text)
+        self.assertNotIn("offer network control", text)
+
+    def test_public_notes(self):
+        text = records.release_notes(example())
+        for part in (VERSION, "2026.1224.1-preview.1", "This is the first release", "sha256sum --check --ignore-missing",
+                     "--signer-workflow troykelly/cassist/.github/workflows/release-publish.yml",
+                     "--source-ref refs/heads/main", "Synthetic limits.", "Synthetic not_tested."):
+            self.assertIn(part, text)
+
+    def test_every_target_has_a_plain_name(self):
+        inventory = json.loads((ROOT / "release/inventory/targets.json").read_bytes())
+        self.assertEqual(records.NAMES.keys(), inventory["targets"].keys())
+
+
+class WorkflowTest(unittest.TestCase):
+    """Rules of the workflow files that a later edit must not lose. Reads them as text."""
+
+    def jobs(self, path):
+        text = (ROOT / path).read_text()
+        head, _, body = text.partition("\njobs:\n")
+        parts = [part for part in ("\n" + body).split("\n  ") if part and not part.startswith(" ")]
+        names = [part.split(":")[0].strip() for part in parts]
+        blocks, current = {}, None
+        for line in body.splitlines():
+            if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+                current = line.strip()[:-1]
+                blocks[current] = ""
+            elif current:
+                blocks[current] += line + "\n"
+        self.assertTrue(blocks.keys() <= set(names))
+        return head, blocks
+
+    def test_permissions_pins_and_shared_lock(self):
+        writers = {}
+        for path in (records.PREPARE, records.PUBLISH):
+            head, jobs = self.jobs(path)
+            self.assertIn("\npermissions: {}\n", head)
+            self.assertIn("  group: cassist-release\n  cancel-in-progress: false\n", head)
+            for name, job in jobs.items():
+                self.assertIn("    permissions:\n", job, name)
+                if "contents: write" in job:
+                    writers[name] = job
+                self.assertFalse("contents: write" in job and "id-token: write" in job)
+            text = (ROOT / path).read_text()
+            for line in text.splitlines():
+                if "uses:" in line and "./.github/" not in line:
+                    self.assertRegex(line, r"uses: actions/[a-z-]+@[0-9a-f]{40} # v\d")
+                if "run:" in line:
+                    self.assertRegex(line, r"- run: python3 -I -B release/flow/run\.py [a-z]+( --\w+ \"\$RUNNER_TEMP/\w+\")*$")
+        self.assertEqual(writers.keys(), {"draft", "publish"})
+
+    def test_only_a_real_run_signs_or_keeps_a_draft(self):
+        _, jobs = self.jobs(records.PREPARE)
+        for name in ("attest", "draft"):
+            self.assertIn("    if: inputs.rehearsal == false\n", jobs[name])
+        self.assertIn("    if: github.ref == 'refs/heads/main'\n", jobs["plan"])
+        head, jobs = self.jobs(records.PUBLISH)
+        self.assertIn("branches: [main]\n    paths: ['release/releases/*.json']\n\n", head)
+        self.assertNotIn("workflow_dispatch", head)
+        for name, before in (("attest", "approved"), ("publish", "attest"), ("check", "publish")):
+            self.assertIn(f"    needs: {before}\n", jobs[name])
+
+    def test_owner_is_code_owner_of_everything_that_decides(self):
+        owned = {line.split()[0] for line in (ROOT / ".github/CODEOWNERS").read_text().splitlines()
+                 if line and not line.startswith("#")}
+        for path in ("/.github/CODEOWNERS", f"/{records.PREPARE}", f"/{records.PUBLISH}",
+                     "/.github/workflows/release-build.yml", "/release/__init__.py", "/release/versions.py",
+                     "/release/authority/", "/release/flow/", "/release/inventory/", "/release/releases/"):
+            self.assertIn(path, owned)
+
+
+if __name__ == "__main__":
+    unittest.main()

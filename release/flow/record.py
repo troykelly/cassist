@@ -1,0 +1,415 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The release record, the texts made from it, and the checks of the release files. Makes no calls."""
+
+import hashlib
+import io
+import json
+import re
+import tarfile
+import zipfile
+
+from release.inventory.preflight import COMMIT, HEX, IDENTIFIER, Invalid, decode, match, object_keys, require, schema
+from release.versions import Version, platform_versions
+
+REPOSITORY = "troykelly/cassist"
+PREPARE = ".github/workflows/release.yml"
+PUBLISH = ".github/workflows/release-publish.yml"
+SUMS = "SHA256SUMS"
+INTEGRATION = "cassist-home-assistant.zip"
+ENGINES = {"engine-linux-amd64": ("amd64", "x86_64-unknown-linux-gnu"),
+           "engine-linux-arm64": ("arm64", "aarch64-unknown-linux-gnu")}
+CROSS = ("new_integration_previous_player", "previous_integration_new_player")
+NOTES = ("summary", "audience", "tested", "not_tested", "limits", "licences")
+RECORD = ("version", "channel", "commit", "previous", "targets", "not_included", "player_protocol",
+          "cross_version", "main_ahead", "run", "checks", "notes", "files")
+MAX_FILE = 256 * 1024**2
+MAX_JSON = 1024**2
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def path_of(version):
+    return f"release/releases/{version}.json"
+
+
+def file_names(version, targets):
+    """Every target needs its files here. An unknown one is refused, not skipped."""
+    names = {}
+    for target in targets:
+        if target in ENGINES:
+            names[target] = f"cassist-engine-{version}-linux-{ENGINES[target][0]}.tar"
+        else:
+            require(target in ("home-assistant-integration", "release-assets"), f"{target}: no release file is known")
+            names[target] = INTEGRATION if target == "home-assistant-integration" else SUMS
+    return names
+
+
+def sums(files):
+    return "".join(f"{sha256(data)}  {name}\n" for name, data in sorted(files.items())).encode()
+
+
+# The files themselves. They are only read, never started.
+
+def engine_blockers(name, data, version, commit, target):
+    """Check an engine archive, and return what in it forbids publication."""
+    folder, found = name.removesuffix(".tar"), {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            for member in archive:
+                if member.name == folder and member.isdir():
+                    continue
+                inner = member.name.removeprefix(folder + "/")
+                require(member.isreg() and inner != member.name and "/" not in inner and inner not in found,
+                        f"{name}: unexpected entry")
+                found[inner] = archive.extractfile(member).read()
+    except (tarfile.TarError, EOFError) as error:
+        raise Invalid(f"{name}: not a readable archive") from error
+    require({"release.json", "cassist-engine"} <= found.keys(), f"{name}: a file is missing")
+    about = decode(found["release.json"], f"{name} release.json")
+    schema(about, ("version", "commit", "target", "sha256", "network_control", "installer_sha256"),
+           f"{name} release.json")
+    require((about["version"], about["commit"], about["target"], about["sha256"])
+            == (str(version), commit, target, sha256(found["cassist-engine"])), f"{name}: release.json is for another build")
+    installer = sha256(found["install"]) if "install" in found else None
+    require(about["installer_sha256"] == installer, f"{name}: installer_sha256 does not match the installer")
+    blockers = []
+    if about["network_control"] is not True:
+        blockers.append(f"{name}: the player does not offer network control")
+    if installer is None:
+        blockers.append(f"{name}: there is no installer")
+    return blockers
+
+
+def check_integration(data, version):
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            require(archive.getinfo("manifest.json").file_size <= MAX_JSON, f"{INTEGRATION}: manifest too large")
+            manifest = decode(archive.read("manifest.json"), f"{INTEGRATION} manifest")
+    except (zipfile.BadZipFile, KeyError) as error:
+        raise Invalid(f"{INTEGRATION}: not a readable package") from error
+    require(isinstance(manifest, dict) and manifest.get("domain") == "cassist"
+            and manifest.get("version") == platform_versions(version).semver, f"{INTEGRATION}: another version")
+
+
+def check_files(files, version, commit, targets):
+    """Check the complete set of files, and return what in them forbids publication."""
+    names = file_names(version, targets)
+    require(files.keys() == set(names.values()), "not exactly the expected release files")
+    require(all(0 < len(data) <= MAX_FILE for data in files.values()), "a release file is empty or too large")
+    require(files[SUMS] == sums({name: data for name, data in files.items() if name != SUMS}),
+            f"{SUMS} does not match the files")
+    check_integration(files[INTEGRATION], version)
+    return [blocker for target in sorted(names.keys() & ENGINES.keys())
+            for blocker in engine_blockers(names[target], files[names[target]], version, commit, ENGINES[target][1])]
+
+
+# What the player and the integration say to each other
+
+def player_protocol(engine, client):
+    """Read the protocol from the source of both sides. Every place must agree."""
+    def one(pattern, text, side):
+        found = re.findall(pattern, text)
+        require(len(found) == 1, f"cannot read the player protocol of the {side}")
+        return found[0]
+
+    name = one(r'(?m)^const SUBPROTOCOL: &str = "([^"]+)";', engine, "engine")
+    header, answer = one(r'"(Cassist-Local-Player): ([^\\"]+)\\r\\n"', engine, "engine")
+    accepted = one(r'local_player == Some\(b"([^"]+)"\)', engine, "engine")
+    client_name = one(r'(?m)^_PROTOCOL = "([^"]+)"', client, "integration")
+    client_header = one(r'(?m)^_PLAYER_HEADER = b"([^"]+)"', client, "integration")
+    offered = one(r'\(_PLAYER_HEADER, b"([^"]+)"\)', client, "integration")
+    expected = one(r'echo == \[b"([^"]+)"\]', client, "integration")
+    require(name == client_name and header.lower() == client_header and len({answer, accepted, offered, expected}) == 1,
+            "the player and the integration use different protocols")
+    return {"subprotocol": name, "local_player": answer}
+
+
+def _protocol(value, label):
+    object_keys(value, ("subprotocol", "local_player"), label)
+    require(all(isinstance(part, str) and re.fullmatch(r"[a-z0-9.]{1,64}", part) for part in value.values()),
+            f"{label}: invalid")
+
+
+def _digests(value, label):
+    require(isinstance(value, dict) and bool(value) and all(match(HEX, digest) for digest in value.values()),
+            f"{label}: invalid checksums")
+
+
+def _commit(value, label):
+    require(match(COMMIT, value), f"{label}: the full commit is needed")
+
+
+def _number(value, least, label):
+    require(type(value) is int and value >= least, f"{label}: invalid number")
+
+
+def check_cross_version(evidence, *, version, commit, protocol, files, previous, previous_files=None):
+    """The promise that an older partner keeps working needs both directions, tried with these files."""
+    if previous is None or previous["player_protocol"] != protocol:
+        require(evidence is None, "cross-version evidence without an unchanged protocol")
+        return
+    require(evidence is not None, "the player protocol is the same as in the previous release, "
+                                  "but nothing shows that both versions work together")
+    schema(evidence, ("version", "commit", "previous_version", "previous_commit", "player_protocol", "files",
+                      "previous_files", "results"), "cross-version evidence")
+    require((evidence["version"], evidence["commit"], evidence["player_protocol"], evidence["previous_version"],
+             evidence["previous_commit"]) == (version, commit, protocol, previous["version"], previous["commit"]),
+            "the cross-version evidence is for other versions")
+    require(evidence["results"] == dict.fromkeys(CROSS, "pass"), "the cross-version check did not pass in both directions")
+    require(evidence["files"] == files, "the cross-version check used other files")
+    _digests(evidence["previous_files"], "cross-version evidence")
+    require(previous_files is None or evidence["previous_files"] == previous_files,
+            "the cross-version check used other previous files")
+
+
+def tried_files(record):
+    return {name: row["sha256"] for name, row in record["files"].items() if name != SUMS}
+
+
+# The record
+
+def check_notes(notes, version):
+    schema(notes, ("version", *NOTES), "release notes")
+    require(notes["version"] == str(version), "release/notes.json is for another version")
+    for part in NOTES:
+        require(isinstance(notes[part], list) and 0 < len(notes[part]) <= 40, f"release notes: {part} is empty or too long")
+        require(all(isinstance(line, str) and line.isprintable() and line == line.strip() and 0 < len(line) <= 400
+                    and not set(line) & set("<>|") for line in notes[part]), f"release notes: unusable line in {part}")
+
+
+def encode(record):
+    return (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
+
+
+def parse(data):
+    """Return the record only if it is complete, consistent and in its one written form."""
+    require(len(data) <= MAX_JSON, "the release record is too large")
+    record = decode(data, "release record")
+    schema(record, RECORD, "release record")
+    try:
+        version = Version.parse(record["version"])
+    except (TypeError, ValueError) as error:
+        raise Invalid("release record: invalid version") from error
+    require(record["channel"] == version.channel, "release record: channel does not match the version")
+    _commit(record["commit"], "release record")
+    for part in ("targets", "not_included"):
+        require(isinstance(record[part], list) and all(match(IDENTIFIER, name) for name in record[part])
+                and record[part] == sorted(set(record[part])), f"release record: invalid {part}")
+    require(not set(record["targets"]) & set(record["not_included"]), "release record: a target is in both lists")
+    _protocol(record["player_protocol"], "release record protocol")
+    previous = record["previous"]
+    if previous is not None:
+        object_keys(previous, ("version", "commit", "player_protocol"), "previous release")
+        _commit(previous["commit"], "previous release")
+        _protocol(previous["player_protocol"], "previous release protocol")
+        try:
+            older = Version.parse(previous["version"]) < version
+        except (TypeError, ValueError) as error:
+            raise Invalid("previous release: invalid version") from error
+        require(older, "the previous release is not older")
+    object_keys(record["main_ahead"], ("commit", "commits"), "main")
+    _commit(record["main_ahead"]["commit"], "main")
+    _number(record["main_ahead"]["commits"], 0, "main")
+    _number(record["run"], 1, "workflow run")
+    require(isinstance(record["checks"], list) and bool(record["checks"])
+            and all(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9 ()_-]{1,80}", name) for name in record["checks"])
+            and record["checks"] == sorted(set(record["checks"])), "release record: invalid checks")
+    check_notes(record["notes"], version)
+    files = record["files"]
+    object_keys(files, file_names(version, record["targets"]).values(), "release files")
+    for name, row in files.items():
+        object_keys(row, ("sha256", "size"), name)
+        require(match(HEX, row["sha256"]), f"{name}: invalid checksum")
+        _number(row["size"], 1, name)
+    check_cross_version(record["cross_version"], version=record["version"], commit=record["commit"],
+                        protocol=record["player_protocol"], files=tried_files(record), previous=previous)
+    require(encode(record) == data, "the release record is not in its written form")
+    return record
+
+
+def compare_files(record, files):
+    """The bytes must be exactly the recorded ones."""
+    require(files.keys() == record["files"].keys(), "not exactly the files of the release record")
+    for name, row in record["files"].items():
+        require((sha256(files[name]), len(files[name])) == (row["sha256"], row["size"]),
+                f"{name}: not the file of the release record")
+
+
+# The texts
+
+NAMES = {
+    "android-play": "Android app", "cast-receiver": "Cast receiver", "cloud-backend": "Cloud: APIs and workers",
+    "cloud-customer": "Cloud: customer web app", "cloud-email": "Cloud: email",
+    "cloud-infrastructure": "Cloud: infrastructure", "cloud-landing": "Cloud: website",
+    "cloud-management": "Cloud: management web app", "cloud-support": "Cloud: support web app",
+    "cloud-telemetry": "Cloud: telemetry", "engine-container": "Player as a container image",
+    "engine-linux-amd64": "Player for Linux on Intel and AMD computers (64-bit)",
+    "engine-linux-arm64": "Player for Linux on ARM computers (64-bit), such as a Raspberry Pi",
+    "engine-macos-amd64": "Player for Macs with Intel processors",
+    "engine-macos-arm64": "Player for Macs with Apple processors",
+    "home-assistant-app": "Home Assistant app (runs the player inside Home Assistant)",
+    "home-assistant-integration": "Home Assistant integration, for installation through HACS",
+    "release-assets": "Checksums of these files", "stripe": "Payments", "update-feeds": "Update feeds",
+}
+
+
+def _list(lines):
+    return "\n".join(f"- {line}" for line in lines)
+
+
+def _name(target):
+    return NAMES.get(target, target)
+
+
+def _kind(record):
+    return "preview" if record["channel"] == "preview" else "stable release"
+
+
+def _protocol_text(record):
+    now, previous = record["player_protocol"], record["previous"]
+    text = f"`{now['subprotocol']}` with `Cassist-Local-Player: {now['local_player']}`"
+    if previous is None:
+        return f"{text}. This is the first release."
+    if previous["player_protocol"] == now:
+        return (f"{text}. Unchanged since {previous['version']}. The new integration was tried with the previous "
+                "player, and the previous integration with the new player. Both worked.")
+    return (f"{text}. **Changed since {previous['version']}.** Update the player and the integration together: "
+            "a new one does not work with an old one.")
+
+
+def _files_table(record):
+    names = {name: target for target, name in file_names(record["version"], record["targets"]).items()}
+    rows = [f"| `{name}` | {_name(names[name])} | {row['size']:,} | `{row['sha256']}` |"
+            for name, row in sorted(record["files"].items())]
+    return "\n".join(["| File | What it is | Bytes | SHA-256 |", "| --- | --- | ---: | --- |", *rows])
+
+
+def _version_text(record):
+    shown = platform_versions(Version.parse(record["version"])).semver
+    return f"This is version `{record['version']}`. Home Assistant shows the same version as `{shown}`."
+
+
+def verify_command(name, repository=REPOSITORY):
+    return (f"gh attestation verify {name} --repo {repository} --signer-workflow {repository}/{PUBLISH} "
+            "--source-ref refs/heads/main --deny-self-hosted-runners")
+
+
+def release_notes(record, repository=REPOSITORY):
+    """The public text of the release."""
+    notes = record["notes"]
+    return f"""{_version_text(record)}
+
+{_list(notes['summary'])}
+
+## Who it is for
+
+{_list(notes['audience'])}
+
+## Known limits
+
+{_list(notes['limits'])}
+
+## Not tested
+
+{_list(notes['not_tested'])}
+
+## Player and integration together
+
+Install the same version of both. Protocol: {_protocol_text(record)}
+
+## Files
+
+{_files_table(record)}
+
+## Check a download
+
+Is the file complete? Download `{SUMS}` too and run, in the same folder:
+
+```sh
+sha256sum --check --ignore-missing {SUMS}
+```
+
+Is it from this project's approved release? This needs [GitHub CLI](https://cli.github.com) and a GitHub account:
+
+```sh
+{verify_command(INTEGRATION, repository)}
+```
+
+Built from commit `{record['commit']}`.
+"""
+
+
+def _checked(record, repository):
+    return f"""- On this exact commit, these checks passed: {', '.join(record['checks'])}.
+- The release build of this commit succeeded: [run {record['run']}](https://github.com/{repository}/actions/runs/{record['run']}).
+- Each file has the version, commit and checksum shown here.
+- Both player files offer network control and contain the installer.
+- Player and integration use the same protocol: {_protocol_text(record)}"""
+
+
+def pull_request(record, repository=REPOSITORY, *, rehearsal=False):
+    """The one text from which the owner decides. It must need no other source."""
+    notes, ahead = record["notes"], record["main_ahead"]
+    left_out = _list(_name(target) for target in record["not_included"]) if record["not_included"] else "Nothing."
+    kind = _kind(record)
+    checked = "Left out, because this is a rehearsal." if rehearsal else _checked(record, repository)
+    offer = ("HACS does not offer a preview by default. Users must choose it themselves."
+             if record["channel"] == "preview" else "HACS offers it to every user of the integration.")
+    return f"""# Publish Cassist {record['version']}?
+
+**If you approve this pull request, these files become public for everyone.** An agent then merges it, and a workflow publishes the files. Nobody asks you again.
+
+- **Yes:** choose "Approve" in the review. Do not merge it yourself, because then your approval does not count.
+- **No, or not yet:** do nothing, or choose "Request changes". Nothing is public now.
+- **Changed your mind:** request changes before the merge. After publication, the files cannot be taken back or changed. A mistake then needs a new version.
+
+## What becomes public
+
+A {kind}. {_version_text(record)} {offer}
+
+{_list(notes['summary'])}
+
+{_files_table(record)}
+
+## Who it is for
+
+{_list(notes['audience'])}
+
+## What the workflow checked itself
+
+{checked}
+
+## What we state
+
+The workflow did not check these statements.
+
+**Tested**
+
+{_list(notes['tested'])}
+
+**Not tested**
+
+{_list(notes['not_tested'])}
+
+**Known limits**
+
+{_list(notes['limits'])}
+
+**Licences**
+
+{_list(notes['licences'])}
+
+## Not in this release
+
+{left_out}
+
+## What your approval covers
+
+- It covers commit `{record['commit']}` and the files above. It is not a review of each earlier pull request in that commit.
+- When this text was made, `main` was {ahead['commits']} commit(s) ahead of it. Those are **not included**.
+- The workflow publishes only if this pull request adds nothing but the release record, you approved its last version, and the files are still the same.
+- GitHub shows only after publication whether it has locked the files against changes. If it has not, the workflow reports a failure, but the files are already public.
+- GitHub cannot stop an account with write access from publishing by hand, without this approval. Such a release fails the check that users are given.
+"""
