@@ -7,6 +7,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.function.Consumer;
 
@@ -14,6 +15,7 @@ import java.util.function.Consumer;
 final class PairScreen {
     private final Home home;
     private final View root;
+    private final ScrollView form;
     private final EditText address, code;
     private final TextView addressError, codeError, problem, progress;
     private final Button submit, cancel;
@@ -37,20 +39,17 @@ final class PairScreen {
         watch(code, text -> home.code = text);
         submit.setOnClickListener(v -> home.pair());
         cancel.setOnClickListener(v -> home.back());
-        // The keyboard comes a moment after the focus, as padding of the scrolling form.
-        var form = root.findViewById(R.id.form);
-        form.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+        // The keyboard comes a moment after the focus, as padding of the scrolling form. While it is open,
+        // the focus can move, and an error can push the button down.
+        form = root.findViewById(R.id.form);
+        form.addOnLayoutChangeListener((v, l, top, r, b, ol, ot, or, ob) -> {
             if (v.getPaddingBottom() == keyboard) return;
             keyboard = v.getPaddingBottom();
-            reveal(code.hasFocus() ? code : address);
+            reveal();
         });
-        // While the keyboard stays open, only the focus moves.
-        View.OnFocusChangeListener moved = (field, has) -> {
-            var insets = field.getRootWindowInsets();
-            if (has && insets != null && insets.isVisible(WindowInsets.Type.ime())) reveal(field);
-        };
-        address.setOnFocusChangeListener(moved);
-        code.setOnFocusChangeListener(moved);
+        form.getChildAt(0).addOnLayoutChangeListener((v, l, top, r, b, ol, ot, or, ob) -> { if (b - top != ob - ot) reveal(); });
+        address.setOnFocusChangeListener((v, has) -> { if (has) reveal(); });
+        code.setOnFocusChangeListener((v, has) -> { if (has) reveal(); });
         code.setOnEditorActionListener((v, action, event) -> { if (submit.isEnabled()) home.pair(); return true; });
     }
 
@@ -62,14 +61,25 @@ final class PairScreen {
         });
     }
 
-    /** Above the keyboard, the field and the button must be visible together. */
-    private void reveal(View field) {
+    /**
+     * Above the keyboard, the field and the button should be visible together, and at least the field.
+     * By hand, because a ScrollView takes what lies under its padding for visible.
+     */
+    private void reveal() {
         root.post(() -> {
-            if (!field.hasFocus()) return;
-            var area = new Rect(0, 0, submit.getWidth(), submit.getHeight());
-            submit.requestRectangleOnScreen(area, true);
-            field.requestRectangleOnScreen(new Rect(0, 0, field.getWidth(), field.getHeight()), true);
+            var insets = form.getRootWindowInsets();
+            var field = code.hasFocus() ? code : address;
+            if (!field.hasFocus() || insets == null || !insets.isVisible(WindowInsets.Type.ime())) return;
+            int bottom = form.getHeight() - form.getPaddingBottom();
+            int y = Math.max(form.getScrollY(), place(submit).bottom - bottom);
+            form.scrollTo(0, Math.min(y, place(field).top - form.getPaddingTop()));
         });
+    }
+
+    private Rect place(View view) {
+        var place = new Rect(0, 0, view.getWidth(), view.getHeight());
+        form.offsetDescendantRectToMyCoords(view, place);
+        return place;
     }
 
     void show() {
