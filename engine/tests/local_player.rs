@@ -1262,29 +1262,45 @@ fn network_control_stays_off_beside_an_output_without_limits() {
     }
 
     // The last of these players is killed, and its output stays, without limits.
-    let aplay = fs::read(fixture.path("aplay")).unwrap();
-    let stay = r#"#!/usr/bin/perl
-exec '/usr/bin/perl', '-e', 'sleep 300', 'ROOT/stays';
-"#
-    .replace("ROOT", fixture.root.to_str().unwrap());
-    fixture.accept(&["stop"]);
-    fs::write(fixture.path("aplay"), stay).unwrap();
-    fixture.track("evil.flac", LONG);
-    let left = Stayed::after(&mut fixture);
-    // It has no filter but those that the tests run under themselves.
-    let filters = |process: &str| -> Vec<String> {
-        let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap();
-        let lines = status.lines().filter(|line| line.starts_with("Seccomp"));
-        lines.map(str::to_owned).collect()
-    };
-    assert_eq!(filters(&left.0.to_string()), filters("self"));
-    fs::write(fixture.path("aplay"), aplay).unwrap();
+    let left = Stayed::output(&mut fixture);
     fixture.start();
     assert_off(&fixture, "state_directory_not_ready");
     left.end();
     fixture.signal_server(Signal::SIGTERM);
     fixture.start();
     assert_on(&fixture);
+}
+
+/// It never keeps the music from playing, only network control from starting.
+#[test]
+fn an_output_left_by_a_player_without_network_control_is_noticed() {
+    let (mut fixture, _) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    fixture.signal_server(Signal::SIGTERM);
+    let options = std::mem::take(&mut fixture.options);
+    fixture.start();
+    let left = Stayed::output(&mut fixture);
+
+    fixture.start();
+    fixture.play_long_track();
+    assert_eq!(fixture.status().get("lan"), None);
+    let (_, log) = fixture.signal_server(Signal::SIGTERM);
+    assert_eq!(log, "");
+
+    fixture.options = options;
+    fixture.start();
+    fixture.wait("the refusal", |fixture| {
+        fixture.status()["lan"]["reason"] == "state_directory_not_ready"
+    });
+    fixture.play_long_track();
+    left.end();
+    fixture.signal_server(Signal::SIGTERM);
+    fixture.start();
+    fixture.wait("network control again", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
 }
 
 /// The launcher starts, but not what it should become.
@@ -1386,6 +1402,28 @@ impl Stayed {
         std::thread::sleep(Duration::from_millis(300));
         kill(helper.0, None).expect("the helper should have outlived the player");
         helper
+    }
+
+    /// An output of the player that runs now, which starts it without limits.
+    fn output(fixture: &mut Fixture) -> Self {
+        let aplay = fs::read(fixture.path("aplay")).unwrap();
+        let stay = r#"#!/usr/bin/perl
+exec '/usr/bin/perl', '-e', 'sleep 300', 'ROOT/stays';
+"#
+        .replace("ROOT", fixture.root.to_str().unwrap());
+        fixture.accept(&["stop"]);
+        fs::write(fixture.path("aplay"), stay).unwrap();
+        fixture.track("evil.flac", LONG);
+        let left = Self::after(fixture);
+        // It has no filter but those that the tests run under themselves.
+        let filters = |process: &str| -> Vec<String> {
+            let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+            let lines = status.lines().filter(|line| line.starts_with("Seccomp"));
+            lines.map(str::to_owned).collect()
+        };
+        assert_eq!(filters(&left.0.to_string()), filters("self"));
+        fs::write(fixture.path("aplay"), aplay).unwrap();
+        left
     }
 
     fn end(self) {

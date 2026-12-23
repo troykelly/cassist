@@ -549,10 +549,7 @@ impl Lan {
 
     /// For the helpers of this run, whether or not it opened the state folder.
     fn share_barrier(&self) -> Result<OwnedFd, &'static str> {
-        let barrier = self.barrier.as_ref().ok_or(NO_LOCK)?;
-        barrier.try_lock_shared().map_err(|_| STATE_NOT_READY)?;
-        let copy = barrier.try_clone().map_err(|_| STATE_NOT_READY)?;
-        identity::as_lifeline(copy).map_err(|_| STATE_NOT_READY)
+        share(self.barrier.as_ref().ok_or(NO_LOCK)?)
     }
 
     /// Keeps the service running. Never returns: abort it, and then call `stop`.
@@ -1131,6 +1128,24 @@ fn health_names(health: &PairingHealth, paired: usize, stuck: bool) -> Vec<Strin
     .filter(|(applies, _)| *applies)
     .map(|(_, name)| name.to_owned())
     .collect()
+}
+
+fn share(barrier: &File) -> Result<OwnedFd, &'static str> {
+    barrier.try_lock_shared().map_err(|_| STATE_NOT_READY)?;
+    let copy = barrier.try_clone().map_err(|_| STATE_NOT_READY)?;
+    identity::as_lifeline(copy).map_err(|_| STATE_NOT_READY)
+}
+
+/// How helpers run in a player without network control: without limits, but with the lock
+/// in the runtime folder. So a later player with network control notices one that is left
+/// over. Without the lock, the music plays all the same, and this never waits.
+pub(super) fn helpers_without_network_control(runtime: &Path) -> Helpers {
+    let helpers = Helpers::default();
+    let barrier = identity::open_barrier(runtime).ok();
+    if let Some(lifeline) = barrier.and_then(|barrier| share(&barrier).ok()) {
+        lock(&helpers.lifelines).push(lifeline);
+    }
+    helpers
 }
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {

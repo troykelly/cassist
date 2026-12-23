@@ -311,7 +311,9 @@ player's socket. While any of them is left, the next player does not open the st
 and says `state_directory_not_ready`. The second lock is for a disk that is too slow to give
 the first one. It does not help if you delete `helpers` or start the next player with
 another `XDG_RUNTIME_DIR`. If it cannot be made, network control stays off and says
-`lan_lock_unavailable`.
+`lan_lock_unavailable`. A player without `--state` gives its helpers the second lock too. They
+have no limits, so one that was taken over could remove it: restart the computer after such a
+start, before you turn network control on.
 
 #### Backup
 
