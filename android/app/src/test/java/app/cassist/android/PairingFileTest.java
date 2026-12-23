@@ -43,9 +43,10 @@ public final class PairingFileTest {
     private static final class MemoryKey implements PairingFile.Key {
         SecretKey key;
         RuntimeException failure;
+        int failures = Integer.MAX_VALUE;
 
         @Override public SecretKey get(boolean create) throws GeneralSecurityException {
-            if (failure != null) throw failure;
+            if (failure != null && failures-- > 0) throw failure;
             if (key == null && create) key = newKey();
             return key;
         }
@@ -67,7 +68,7 @@ public final class PairingFileTest {
     private Step stopAt;
     private boolean crash;
     private String error = "No space left: " + BEARER;
-    private int writes;
+    private int writes, pauses;
 
     @Before public void paths() {
         path = temporary.getRoot().toPath().resolve("pairing");
@@ -97,6 +98,7 @@ public final class PairingFileTest {
                 if (crash) throw new Crash();
                 throw new IOException(error);
             }
+            @Override void pause(long milliseconds) { pauses++; }
         };
     }
 
@@ -126,12 +128,18 @@ public final class PairingFileTest {
 
     /** Unreadable, and no change but forget() touches the file. */
     private void damaged() throws Exception {
+        pauses = 0;
+        notRead(State.UNREADABLE, Reason.UNREADABLE);
+        assertEquals("no second try", 0, pauses);
+    }
+
+    private void notRead(State state, Reason reason) throws Exception {
         byte[] before = Files.readAllBytes(path);
-        stored(State.UNREADABLE, null, true);
-        fails(Reason.UNREADABLE, () -> file().beginAttempt(hash(1)));
-        fails(Reason.UNREADABLE, () -> file().endAttempt());
-        fails(Reason.UNREADABLE, () -> file().save(NEW));
-        fails(Reason.UNREADABLE, () -> file().markLive(OLD));
+        stored(state, null, true);
+        fails(reason, () -> file().beginAttempt(hash(1)));
+        fails(reason, () -> file().endAttempt());
+        fails(reason, () -> file().save(NEW));
+        fails(reason, () -> file().markLive(OLD));
         assertTrue(Arrays.equals(before, Files.readAllBytes(path)));
     }
 
@@ -256,7 +264,7 @@ public final class PairingFileTest {
         damaged();
     }
 
-    @Test public void missingWrongOrFailingKeyIsUnreadable() throws Exception {
+    @Test public void missingOrWrongKeyIsUnreadable() throws Exception {
         file().save(OLD);
         SecretKey right = key.key;
         key.key = null;
@@ -265,10 +273,28 @@ public final class PairingFileTest {
         key.key = newKey();
         damaged();
         key.key = right;
-        key.failure = new ProviderException(BEARER);
-        damaged();
-        key.failure = null;
         stored(State.PAIRED, OLD, false);
+    }
+
+    @Test public void aFailingKeyStoreOrDiskIsNoDamage() throws Exception {
+        file().save(OLD);
+        key.failure = new ProviderException(BEARER);
+        notRead(State.UNAVAILABLE, Reason.UNAVAILABLE);
+        fails(Reason.UNAVAILABLE, () -> file().forget());
+        key.failure = null;
+        stopAt = Step.READ;
+        notRead(State.UNAVAILABLE, Reason.UNAVAILABLE);
+        fails(Reason.UNAVAILABLE, () -> file().forget());
+        stopAt = null;
+        stored(State.PAIRED, OLD, false);
+    }
+
+    @Test public void triesAgainWhileTheKeyStoreIsBusy() throws Exception {
+        file().save(OLD);
+        key.failure = new ProviderException(BEARER);
+        key.failures = 2;
+        stored(State.PAIRED, OLD, false);
+        assertEquals(2, pauses);
     }
 
     @Test public void failingKeyStoreSavesNothing() throws Exception {
@@ -277,12 +303,7 @@ public final class PairingFileTest {
         stored(State.EMPTY, null, false);
         key.failure = null;
         file().save(OLD);
-        key.failure = new ProviderException(BEARER);
-        fails(Reason.NOT_SAVED, () -> file().forget());
-        assertFalse(Files.exists(path));
-        key.failure = null;
-        file().forget();
-        assertNull(key.key);
+        stored(State.PAIRED, OLD, false);
     }
 
     @Test public void checksAlsoWhatIsSealedWithTheRightKey() throws Exception {

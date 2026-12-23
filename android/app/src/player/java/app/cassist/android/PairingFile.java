@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
@@ -42,13 +43,19 @@ class PairingFile {
         void delete() throws GeneralSecurityException, IOException;
     }
 
-    enum State { EMPTY, PAIRED, UNREADABLE }
+    enum State {
+        EMPTY, PAIRED,
+        /** The key store or the disk failed, also after a few tries. The pairing may be fine: try again later. */
+        UNAVAILABLE,
+        /** The file is damaged, of a newer version, or without its key. Only {@link #forget} helps. */
+        UNREADABLE
+    }
 
     /**
      * What is stored. The pairing is null unless the state is PAIRED.
      *
      * <p>With an open attempt, a pairing that this app does not know may be on the player. Nobody
-     * can rule that out for an unreadable file, so its attempt always counts as open.
+     * can rule that out for a file that was not read, so its attempt always counts as open.
      */
     record Stored(State state, Pairing pairing, boolean attemptOpen) {}
 
@@ -85,8 +92,8 @@ class PairingFile {
         enum Reason {
             /** This code may have been sent before. */
             SENT_BEFORE,
-            /** The file cannot be read, so it was not replaced. */
-            UNREADABLE,
+            /** As in {@link State}: the file was not read, so it was not changed. */
+            UNAVAILABLE, UNREADABLE,
             /**
              * The disk or the key store failed. The old content is still there, unless only the
              * last sync failed: {@link #load} tells. The same save or forget can be repeated.
@@ -102,10 +109,11 @@ class PairingFile {
     }
 
     /** The points at which a test can stop a change. */
-    enum Step { WRITE, SYNC, RENAME, SYNC_FOLDER, DELETE_FILE, DELETE_KEY }
+    enum Step { READ, WRITE, SYNC, RENAME, SYNC_FOLDER, DELETE_FILE, DELETE_KEY }
 
     private static final long MAX_TIME = 9_007_199_254_740_991L;
     private static final int VERSION = 1, IV = 12, TAG = 16, SENT_LIMIT = 8, SIZE_LIMIT = 4096;
+    private static final long[] READ_PAUSES_MS = {100, 400};
     private static final String HASH = "[0-9a-f]{64}";
     private static final byte[] PURPOSE =
             ("app.cassist.android/pairing/" + VERSION).getBytes(StandardCharsets.US_ASCII);
@@ -136,7 +144,7 @@ class PairingFile {
         }
     }
 
-    /** Never fails: damage of any kind is UNREADABLE. */
+    /** Never fails: the state says what is wrong. */
     synchronized Stored load() {
         try {
             Files.deleteIfExists(temporary); // Left by a crash. Its change never happened.
@@ -146,8 +154,8 @@ class PairingFile {
         try {
             Content content = read();
             return new Stored(content.pairing == null ? State.EMPTY : State.PAIRED, content.pairing, content.open);
-        } catch (Failed unreadable) {
-            return new Stored(State.UNREADABLE, null, true);
+        } catch (Failed failed) {
+            return new Stored(failed.reason == Failed.Reason.UNAVAILABLE ? State.UNAVAILABLE : State.UNREADABLE, null, true);
         }
     }
 
@@ -202,10 +210,13 @@ class PairingFile {
 
     /**
      * Delete everything, also an unreadable file and all marks. Safe to repeat after a failure.
+     * Refused while the state is UNAVAILABLE, because the pairing may be fine.
      *
      * <p>If the file cannot be deleted, the key still goes, and the file is of no use without it.
      */
     synchronized void forget() throws Failed {
+        try { read(); }
+        catch (Failed unread) { if (unread.reason == Failed.Reason.UNAVAILABLE) throw unread; }
         boolean failed = false;
         try {
             before(Step.DELETE_FILE);
@@ -223,28 +234,54 @@ class PairingFile {
     /** For tests: throw here to fail or to crash. */
     void before(Step step) throws IOException {}
 
+    /** For tests. */
+    void pause(long milliseconds) {
+        try { Thread.sleep(milliseconds); }
+        catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+    }
+
+    /** The key store can be busy for a moment, so this tries a few times. Damage is reported at once. */
     private Content read() throws Failed {
-        byte[] plain = null;
-        try {
-            byte[] bytes;
+        for (int i = 0;; i++) {
             try {
-                if (Files.size(file) > SIZE_LIMIT) throw new IOException("Too long");
-                bytes = Files.readAllBytes(file);
-            } catch (NoSuchFileException nothing) {
-                return new Content(null, List.of(), false);
+                return readOnce();
+            } catch (Failed failed) {
+                if (failed.reason != Failed.Reason.UNAVAILABLE || i == READ_PAUSES_MS.length) throw failed;
+                pause(READ_PAUSES_MS[i]);
             }
-            if (bytes.length < 1 + IV + TAG || bytes[0] != VERSION) throw new IOException("Unknown format");
+        }
+    }
+
+    private Content readOnce() throws Failed {
+        byte[] bytes, plain;
+        try {
+            before(Step.READ);
+            if (Files.size(file) > SIZE_LIMIT) throw new Failed(Failed.Reason.UNREADABLE);
+            bytes = Files.readAllBytes(file);
+        } catch (NoSuchFileException nothing) {
+            return new Content(null, List.of(), false);
+        } catch (IOException | RuntimeException disk) {
+            throw new Failed(Failed.Reason.UNAVAILABLE);
+        }
+        if (bytes.length < 1 + IV + TAG || bytes[0] != VERSION) throw new Failed(Failed.Reason.UNREADABLE);
+        try {
             SecretKey secret = key.get(false);
-            if (secret == null) throw new IOException("No key");
+            if (secret == null) throw new Failed(Failed.Reason.UNREADABLE);
             var cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(8 * TAG, bytes, 1, IV));
             cipher.updateAAD(PURPOSE);
             plain = cipher.doFinal(bytes, 1 + IV, bytes.length - 1 - IV);
+        } catch (AEADBadTagException damaged) {
+            throw new Failed(Failed.Reason.UNREADABLE);
+        } catch (IOException | GeneralSecurityException | RuntimeException keyStore) {
+            throw new Failed(Failed.Reason.UNAVAILABLE);
+        }
+        try {
             return decode(plain);
-        } catch (IOException | GeneralSecurityException | RuntimeException damaged) {
+        } catch (IOException | RuntimeException damaged) {
             throw new Failed(Failed.Reason.UNREADABLE);
         } finally {
-            if (plain != null) Arrays.fill(plain, (byte) 0);
+            Arrays.fill(plain, (byte) 0);
         }
     }
 

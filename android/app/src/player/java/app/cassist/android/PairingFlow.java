@@ -21,7 +21,9 @@ final class PairingFlow {
         UNCERTAIN,
         /** Nothing was sent, because the phone could not save. */
         NOT_SAVED,
-        /** Nothing was sent. What is stored cannot be read. */
+        /** Nothing was sent. What is stored cannot be read now. It may be fine: try again later. */
+        STORE_UNAVAILABLE,
+        /** Nothing was sent. What is stored is damaged and has to be deleted first. */
         UNREADABLE
     }
 
@@ -101,6 +103,7 @@ final class PairingFlow {
 
     private Outcome redeem(Run run, PairingCode code, DirectLocalSession.Binding binding) {
         var stored = file.load();
+        if (stored.state() == PairingFile.State.UNAVAILABLE) return Outcome.STORE_UNAVAILABLE;
         if (stored.state() == PairingFile.State.UNREADABLE) return Outcome.UNREADABLE;
         if (stored.pairing() != null && !stored.pairing().pin().equals(code.pin)) return Outcome.OTHER_PLAYER;
         PairingClient client;

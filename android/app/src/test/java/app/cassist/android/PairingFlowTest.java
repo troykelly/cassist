@@ -34,7 +34,7 @@ public final class PairingFlowTest {
     @Rule public final TemporaryFolder folder = new TemporaryFolder();
     private final List<Runnable> waiting = new ArrayList<>();
     private PairingFile file;
-    private boolean full, stopped;
+    private boolean full, stopped, keyStoreFails;
     private Consumer<DirectLocalSession.Binding> network;
     private PairingFlow flow;
 
@@ -53,12 +53,14 @@ public final class PairingFlowTest {
         file = new PairingFile(folder.getRoot(), new PairingFile.Key() {
             private SecretKey key;
             @Override public SecretKey get(boolean create) {
+                if (keyStoreFails) throw new java.security.ProviderException("synthetic");
                 if (key == null && create) key = new SecretKeySpec(new byte[32], "AES");
                 return key;
             }
             @Override public void delete() { key = null; }
         }) {
             @Override void before(Step step) throws IOException { if (full && step == Step.WRITE) throw new IOException("full"); }
+            @Override void pause(long milliseconds) { /* No need to wait here. */ }
         };
         flow = new PairingFlow(file, new PairingFlow.Networks() {
             @Override public void start(LocalOrigin origin, Consumer<DirectLocalSession.Binding> listener) { network = listener; stopped = false; }
@@ -168,6 +170,15 @@ public final class PairingFlowTest {
         assertTrue(stopped);
         network.accept(loopback()); // Too late: nothing happens.
         assertFalse(file.load().attemptOpen());
+    }
+
+    @Test public void saysWhenTheStoreFailsForNow() throws Exception {
+        file.beginAttempt("a".repeat(64));
+        file.endAttempt();
+        keyStoreFails = true;
+        var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        network.accept(loopback());
+        assertEquals(Outcome.STORE_UNAVAILABLE, now(result));
     }
 
     @Test public void saysWhenTheStoreCannotBeRead() throws Exception {
