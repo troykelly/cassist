@@ -89,6 +89,16 @@ impl Output for Keeping {
     fn lead_ns(&self) -> u64 {
         1_000_000
     }
+    fn listeners(&self, each: &mut dyn FnMut(Listener)) {
+        for id in 1..=2 {
+            each(Listener {
+                id,
+                heard: None,
+                buffered: Some(480),
+                gaps: None,
+            });
+        }
+    }
     fn write(&mut self, block: Block<'_>) -> bool {
         let Samples::Aes3(words) = block.samples else {
             return false;
@@ -151,6 +161,9 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
             assert!(output.write(block));
         }
     }
+    let mut listeners = Vec::new();
+    output.listeners(&mut |one| listeners.push(one.id));
+    assert_eq!(listeners, [1, 2]);
     let expected = [(0, (0..8).collect()), (8, (16..24).collect())];
     assert_eq!(*got.lock().unwrap(), expected);
 }

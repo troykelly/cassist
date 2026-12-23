@@ -26,7 +26,8 @@ pub(super) fn register(registry: &mut Registry) {
    silence, and does not change the rate: the core does both.
 4. **An output keeps the time.** Each block says when its first frame is to be heard. `lead_ns` says how
    early you need it.
-5. **`heard` is evidence,** not a guess from the time of sending. Without a measurement it is `None`.
+5. **`listeners` is evidence.** An output can have many, each with what it heard and when. Without a
+   measurement that is `None`, never a guess from the time of sending. Encode once for all of them.
 6. **AES3 is never touched.** It goes only from an input to an output for AES3 with the same rate,
    channels and clock. The core refuses everything else, and never mixes it.
 7. **An input waits for its sender.** If the sound stops, it is `Suspended` with a reason, the programme is

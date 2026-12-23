@@ -167,6 +167,22 @@ pub struct Heard {
     pub at: Moment,
 }
 
+/// Whoever hears an output: the device itself, or each of several, for example every speaker
+/// in a multicast group or every browser at one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listener {
+    /// Only tells them apart within this output. Never an address or anything like it.
+    pub id: u64,
+    /// The latest, or `None` as long as nothing was measured.
+    pub heard: Option<Heard>,
+    /// Frames that it has ready, if it says so.
+    pub buffered: Option<u32>,
+    /// How often it had a gap in the sound, if it says so.
+    pub gaps: Option<u64>,
+}
+
+/// One for all that get the same sound, so that it is encoded once. It lasts while nobody
+/// listens, if others can come.
 pub trait Output: Send {
     fn format(&self) -> Format;
     fn clock(&self) -> Clock;
@@ -177,10 +193,8 @@ pub trait Output: Send {
     /// Must not wait, allocate or fail. `false` if there is no room: these frames are lost
     /// for this output, and the programme and all others go on.
     fn write(&mut self, block: Block<'_>) -> bool;
-    /// The latest, or `None` as long as nothing was measured.
-    fn heard(&self) -> Option<Heard> {
-        None
-    }
+    /// Passes on each listener that is known now. A multicast stream may know none.
+    fn listeners(&self, _each: &mut dyn FnMut(Listener)) {}
     /// Of the device itself, from 0 to 1. `None` if it has none or it is not known.
     fn volume(&self) -> Option<f32> {
         None
