@@ -228,13 +228,7 @@ To open the player, go to **Settings > Devices & services > Cassist**, select **
 
 The volume slider sets the volume of the player, not of the sound card. 100% leaves the music as it is. If there is no slider, the player is unavailable or too old, or the pairing is view only. There is no button to mute.
 
-**The volume can jump back to 100%.** Then the next music is loud. This happens:
-
-- after a restart of the music computer;
-- after the user who runs the player has logged out, unless that user's services go on without a login; and
-- if you go back to an older version of the player that has no volume.
-
-So set the volume before you play music again, and do not rely on the slider alone to protect your ears or speakers: turn down the amplifier too. The player keeps the volume when only the player or Home Assistant restarts, and after an update of either.
+The player keeps its volume over updates and restarts, also of the music computer. **In rare cases it is 100% again, and the next music is loud:** after you go back to an older version of the player, after you give it a new key, or when network control was off while the computer restarted. Set the volume before you play music then. The slider alone does not protect your ears or speakers: turn down the amplifier too.
 
 With a view-only pairing there are no buttons and no slider. The position bar is still shown, but you cannot move it.
 
