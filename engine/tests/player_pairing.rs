@@ -37,7 +37,8 @@ If they are already right, the clock was ahead before. Then:
    Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
-3. Start the player. Only then does it close the folder.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
    With the installer's service: systemctl --user start cassist-player
    Otherwise: start it with --state and --lan-address as before.
    Then pair every device again.
@@ -538,7 +539,8 @@ Usually, only a part of that folder was restored or replaced.
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
-3. Start the player. Only then does it close the folder.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
    With the installer's service: systemctl --user start cassist-player
    Otherwise: start it with --state and --lan-address as before.
    After a restore, check the list of pairings: devices that you removed since
@@ -573,7 +575,8 @@ again:
    Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\". Change nothing else there.
-3. Start the player. Only then does it close the folder.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
    With the installer's service: systemctl --user start cassist-player
    Otherwise: start it with --state and --lan-address as before.
 ",

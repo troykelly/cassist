@@ -368,7 +368,8 @@ If they are already right, the clock was ahead before. Then:
    Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
-3. Start the player. Only then does it close the folder.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
    With the installer's service: systemctl --user start cassist-player
    Otherwise: start it with --state and --lan-address as before.
    Then pair every device again.";
@@ -709,6 +710,7 @@ Then run chmod 700 FOLDER. With the installer's service, FOLDER is
 ~/.local/state/cassist-player. Otherwise it is what the option --state names.
 If there is a folder in its folders \"identity\" or \"pairings\", move it out.
 Mount nothing in it, and give the folder's real path, not a link to it.
+When you are done, run chmod 400 FOLDER, unless the folder is empty.
 Until this is solved, a damaged music file could reach the player's key.";
     const BACKUP: &str = "\
 Do you have a backup of the player? Stop the player itself, and run:
@@ -963,7 +965,8 @@ Usually, only a part of that folder was restored or replaced.",
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
-3. Start the player. Only then does it close the folder.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
    With the installer's service: systemctl --user start cassist-player
    Otherwise: start it with --state and --lan-address as before.
    After a restore, check the list of pairings: devices that you removed since
@@ -996,7 +999,8 @@ again:
    Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\". Change nothing else there.
-3. Start the player. Only then does it close the folder.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
    With the installer's service: systemctl --user start cassist-player
    Otherwise: start it with --state and --lan-address as before.",
             ),
