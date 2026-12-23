@@ -102,8 +102,12 @@ final class Player {
         void snapshot(Snapshot snapshot);
         /** The engine ended the live watch. The connection is still open. */
         void watchEnded(String code);
-        /** The connection is gone. Called once, unless close() came first. Open requests end right after it. */
-        void lost();
+        /**
+         * The connection is gone. Called once, unless close() came first. Open requests end right after it.
+         *
+         * @param malformed the engine broke the contract, so nothing that it said may be used any more
+         */
+        void lost(boolean malformed);
     }
 
     /**

@@ -152,7 +152,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     @Test public void aConnectionLostBeforeItsUseIsAFailedAttempt() {
         create(true).start();
         link = new FakeLink("one", opening().events);
-        opening().events.lost();
+        opening().events.lost(false);
         opening().result.complete(link);
         access(Access.WAITING);
         assertTrue(link.closing);
@@ -168,6 +168,21 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         openerThrows = null;
         advance(2000);
         goLive();
+    }
+
+    @Test public void aMalformedMessageDropsAllState() {
+        live();
+        player.openFolder(null);
+        link.pages.get(0).complete(new Player.Page("root", null, List.of(), null, false));
+        link.lose(false);
+        assertNotNull(view().snapshot());
+        assertNotNull(view().folder());
+        advance(delay());
+        goLive();
+        link.lose(true);
+        noPrivateState();
+        access(Access.WAITING);
+        assertEquals(4000, delay()); // the usual delay
     }
 
     @Test public void theDelayStartsOverOnlyAfterALiveMinute() {

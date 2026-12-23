@@ -159,7 +159,7 @@ final class PlayerLink implements Player.Link {
             @Override void failed(String code, long retryAfterMs) { result.completeExceptionally(new Player.RequestFailed(code, retryAfterMs)); }
             @Override void lost() { failed("lost", 0); }
             // Its late result would start a watch that nobody knows of.
-            @Override void expired() { lose(); lost(); }
+            @Override void expired() { lose(false); lost(); }
         }, "{}", System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PlayerWire.REQUEST_MS));
         if (!sent) result.completeExceptionally(new Player.RequestFailed("lost", 0));
         return result;
@@ -335,22 +335,26 @@ final class PlayerLink implements Player.Link {
     // Incoming
 
     private void receive() {
+        boolean broken = false;
         try {
             for (String raw; (raw = socket.read()) != null;) {
                 long received = System.nanoTime();
                 var message = PlayerWire.message(raw, received);
                 lane.execute(() -> {
                     try { if (!over) handle(message, received); }
-                    catch (IOException | RuntimeException broken) { lose(); }
+                    catch (IOException | RuntimeException failed) { lose(failed instanceof ProtocolException); }
                     finally { handled.release(); }
                 });
                 handled.acquire();
             }
+        } catch (ProtocolException malformed) {
+            broken = true;
         } catch (IOException | RuntimeException ended) {
-            // Lost, malformed, or the app is ending: the connection is of no use any more.
+            // Lost, or the app is ending: the connection is of no use any more.
         } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
         socket.close();
-        try { lane.execute(this::lose); } catch (RejectedExecutionException gone) { writer.shutdown(); }
+        boolean malformed = broken;
+        try { lane.execute(() -> lose(malformed)); } catch (RejectedExecutionException gone) { writer.shutdown(); }
     }
 
     private void handle(PlayerWire.Message message, long received) throws IOException {
@@ -411,12 +415,12 @@ final class PlayerLink implements Player.Link {
         return open;
     }
 
-    private void lose() {
+    private void lose(boolean malformed) {
         socket.close();
         if (over) return;
         var open = finish();
         writer.shutdown();
-        events.lost();
+        events.lost(malformed);
         for (var request : open) request.lost();
     }
 

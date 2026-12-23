@@ -513,9 +513,10 @@ final class PlayerRuntime {
             });
         }
 
-        @Override public void lost() {
+        @Override public void lost(boolean malformed) {
             lane(() -> {
                 if (events != this) return;
+                if (malformed) forgetState();
                 if (opening) dead = true;
                 else if (trying || access == Access.LIVE) failed(new Player.RequestFailed("lost", 0));
                 else dropLink(); // the engine closed an idle connection; the delay goes on

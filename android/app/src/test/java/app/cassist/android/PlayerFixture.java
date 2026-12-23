@@ -88,8 +88,10 @@ class PlayerFixture {
             return closed;
         }
 
-        void lose() {
-            events.lost();
+        void lose() { lose(false); }
+
+        void lose(boolean malformed) {
+            events.lost(malformed);
             endRequests();
         }
 

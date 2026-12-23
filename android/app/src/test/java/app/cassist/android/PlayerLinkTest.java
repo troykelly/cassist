@@ -316,13 +316,38 @@ public final class PlayerLinkTest {
 
         <T> T on(Callable<T> work) throws Exception { return lane.submit(work).get(PATIENCE_MS, TimeUnit.MILLISECONDS); }
 
-        void open() throws Exception {
-            var opener = new PlayerLink.Opener(LocalOrigin.parse(URI.create("https://127.0.0.1:" + port)), pin, BEARER,
+        final LinkedBlockingQueue<PlayerView> views = new LinkedBlockingQueue<>();
+
+        Player.Opener opener() {
+            return new PlayerLink.Opener(LocalOrigin.parse(URI.create("https://127.0.0.1:" + port)), pin, BEARER,
                     () -> binding, lane, socket -> {
                         assertTrue("connected, and before TLS", socket.isConnected() && !(socket instanceof SSLSocket));
                         return noticesSilence;
                     });
+        }
+
+        void open() throws Exception {
+            var opener = opener();
             opening = on(() -> opener.open(this));
+        }
+
+        /** The rules on top of the real connection. No delay ever ends here. */
+        PlayerRuntime runtime(boolean wasLive) throws Exception {
+            var around = new PlayerRuntime.Around(System::nanoTime, System::currentTimeMillis, () -> 0, (delay, work) -> () -> { });
+            return on(() -> {
+                var runtime = new PlayerRuntime(opener(), around, () -> { }, Long.MAX_VALUE, wasLive);
+                runtime.observe(views::add);
+                runtime.start();
+                return runtime;
+            });
+        }
+
+        PlayerView until(PlayerView.Access access) throws InterruptedException {
+            while (true) {
+                var view = views.poll(PATIENCE_MS, TimeUnit.MILLISECONDS);
+                assertTrue("never " + access, view != null);
+                if (view.access() == access) return view;
+            }
         }
 
         void connected() throws Exception {
@@ -381,7 +406,7 @@ public final class PlayerLinkTest {
             inSnapshot.run();
         }
         @Override public void watchEnded(String code) { note("ended " + code); }
-        @Override public void lost() { note("lost"); }
+        @Override public void lost(boolean malformed) { note(malformed ? "malformed" : "lost"); }
 
         @Override public void close() throws IOException {
             if (binding != null) binding.invalidate();
@@ -813,7 +838,7 @@ public final class PlayerLinkTest {
         client.send(Kind.NEXT);
         var asked = peer.command("{\"kind\":\"next\"}");
         peer.accept(new Asked(asked.id() + 1, "", 0, ""));
-        client.expect("lost", "NEXT: UNKNOWN");
+        client.expect("malformed", "NEXT: UNKNOWN");
     }
 
     // 4. Watch
@@ -865,7 +890,7 @@ public final class PlayerLinkTest {
         peer.ack(WATCH, 1);
         peer.ack(WATCH, 2);
         peer.event(WATCH, 4, 5);
-        client.expect("lost");
+        client.expect("malformed");
         assertEquals(List.of(), peer.rest());
         client.quiet();
     }
@@ -876,7 +901,7 @@ public final class PlayerLinkTest {
         var peer = engine.connect(client);
         peer.watching(client, WATCH, 1);
         peer.event(WATCH_2, 1, 2);
-        client.expect("lost");
+        client.expect("malformed");
         assertEquals(List.of(), peer.rest());
     }
 
@@ -896,7 +921,7 @@ public final class PlayerLinkTest {
                 }
                 if (asked != null) frame.put("id", new WatchJson.Num("" + asked.id()));
                 peer.send(PlayerWireTest.text(frame));
-                client.expect("lost");
+                client.expect("malformed");
                 if (outcome != null) client.expect(outcome);
                 assertEquals(kind, List.of(), peer.rest());
                 client.quiet();
@@ -913,6 +938,29 @@ public final class PlayerLinkTest {
         client.expect("lost", "watch: lost");
         assertEquals(List.of(), peer.rest());
         client.quiet();
+    }
+
+    @Test public void onlyAMalformedMessageMakesTheAppForgetWhatItShows() throws Exception {
+        var engine = new Engine(valid);
+        for (boolean malformed : new boolean[]{true, false}) {
+            var client = new Client(engine);
+            var runtime = client.runtime(true);
+            var peer = engine.handshake();
+            peer.upgrade();
+            peer.send(HELLO);
+            peer.started(WATCH, 1);
+            peer.ack(WATCH, 0);
+            client.until(PlayerView.Access.LIVE);
+            client.on(() -> runtime.openFolder(null));
+            peer.result(peer.asked(PlayerWire.BROWSE), page(ROOT, null, null));
+            peer.event(WATCH, 1, 2);
+            peer.ack(WATCH, 1);
+            if (malformed) peer.event(WATCH, 3, 4); else peer.close();
+            var view = client.until(PlayerView.Access.WAITING);
+            assertEquals(malformed, view.snapshot() == null);
+            assertEquals(malformed, view.folder() == null);
+            client.on(() -> { runtime.stop(); return null; });
+        }
     }
 
     // 5. Browse
@@ -1182,7 +1230,7 @@ public final class PlayerLinkTest {
         peer.accept(peer.command("{\"kind\":\"next\"}"));
         client.expect("NEXT: ACCEPTED");
         peer.frame(0x89, new byte[0]);
-        client.expect("lost");
+        client.expect("malformed");
         assertEquals(List.of("close 1002"), peer.rest());
     }
 
@@ -1191,7 +1239,7 @@ public final class PlayerLinkTest {
     /** Sends until the app has ended the connection. */
     private static void flood(Client client, int most, Sending sending) throws Exception {
         try { for (int i = 0; i < most; i++) sending.send(i); } catch (IOException ended) { /* As it should. */ }
-        client.expect("lost");
+        client.expect("malformed");
         client.quiet();
     }
 
@@ -1251,7 +1299,7 @@ public final class PlayerLinkTest {
             var client = new Client(engine);
             var peer = engine.connect(client);
             peer.write(frame);
-            client.expect("lost");
+            client.expect("malformed");
             client.quiet();
             client.close();
         }
