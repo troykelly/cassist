@@ -72,6 +72,9 @@ To stop:
 The [player's guide](local-player.md) has the other commands. The player starts when you log
 in, and stops when your last login ends.
 
+**You want to help?** The [listening test](listening-test.md) takes 15 minutes and says what to
+listen for.
+
 **Music on a USB drive:** before you take the drive out, stop the player, and then unmount
 the drive:
 
