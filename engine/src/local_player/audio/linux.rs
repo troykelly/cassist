@@ -603,7 +603,7 @@ impl Owner {
 
     fn play(&mut self, track: Track) {
         self.forget_queue();
-        self.show(&track.label, None);
+        self.show(&track.label, None, 0);
         let old = self.active.take();
         if let Err(error) = self
             .begin_output(false, old)
@@ -615,8 +615,12 @@ impl Owner {
 
     fn play_folder(&mut self, folder: Folder) {
         self.forget_queue();
-        let queue = Queue::new(folder);
-        self.show(&queue.label(0), Some(queue.status()));
+        let (index, start_ms) = folder.start;
+        let mut queue = Queue::new(folder);
+        queue.current = index;
+        queue.request(index, false);
+        self.start_ms = start_ms;
+        self.show(&queue.label(index), Some(queue.status()), start_ms);
         self.queue = Some(queue);
         let old = self.active.take();
         if let Err(error) = self.begin_output(false, old) {
@@ -625,8 +629,9 @@ impl Owner {
     }
 
     /// Starts `status` afresh for a new file or folder.
-    fn show(&mut self, label: &str, queue: Option<QueueStatus>) {
-        let instance = self.new_instance(0);
+    fn show(&mut self, label: &str, queue: Option<QueueStatus>, start_ms: u64) {
+        let start_frame = start_ms * FRAMES_PER_MS;
+        let instance = self.new_instance(start_frame);
         self.board.update(|shown| {
             shown.view = View {
                 state: State::Playing,
@@ -637,7 +642,7 @@ impl Owner {
                 queue,
                 ..View::STOPPED
             };
-            shown.frame = 0;
+            shown.frame = start_frame;
         });
     }
 

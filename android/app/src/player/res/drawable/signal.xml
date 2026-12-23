@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- The signal mark of the approved boards. -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="36dp" android:height="36dp"
-    android:viewportWidth="36" android:viewportHeight="36">
-    <path android:strokeColor="@color/on_primary" android:strokeWidth="2" android:strokeLineCap="round"
-        android:pathData="M8,16V20 M13,13V23 M18,9V27 M23,13V23 M28,16V20" />
-</vector>

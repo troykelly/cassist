@@ -661,10 +661,10 @@ wherever `ffmpeg` does not remove it.
 
 You can copy a book or a podcast episode from an [Audiobookshelf](https://www.audiobookshelf.org/)
 server, and then play it like any other folder. The player itself does not connect to the
-server, so it cannot browse it, continue where you stopped, or report your progress.
+server. Your progress is never reported to it.
 
 You need an API key of the server, best of a user who may only read, and an `https://`
-address. With `http://`, others in your network could read the key, so it is refused. Save
+address. For a server that has only `http://`, see [below](#a-server-without-https). Save
 the key in a private file, and add the account once:
 
 ```sh
@@ -709,6 +709,23 @@ For an episode, `fetch` takes the IDs of the podcast and of the episode. A list 
   command has ended. If a command was ended with `kill -9`, the file can stay open for you and
   for helpers: run `source list` with `--account` once before you start the player.
 
+### A server without https
+
+Many servers at home have only `http://`. **Then anybody in your network can read the API key and
+what you play, and can use the key as you.** If you accept that, say so when you add the account:
+
+```sh
+cassist-engine player source add --account "$HOME/books.account" --allow-plain-http \
+  --url http://192.168.1.30:13378 < KEYFILE
+```
+
+- The address must be in your own network: 10.x, 172.16 to 172.31, 192.168.x, fd, or this
+  computer. Others are refused, because the key would go through the internet.
+- It is never chosen for you. A server with `https://` that cannot be reached is not tried again
+  without encryption.
+- Best make a user on the server who may only read, and use that user's key. If you later use
+  `https://`, delete this key on the server and make a new one.
+
 ### Source service
 
 The account file stays shut while a player runs. So start a service before the player. It
@@ -727,7 +744,20 @@ Then start the player with one more option, `--source-cache` and the same folder
 cassist-engine player source list
 cassist-engine player source play ITEM
 cassist-engine player source play PODCAST EPISODE
+cassist-engine player source play --from-start ITEM
 ```
+
+A book or an episode begins where the user of the API key stopped on the server, or at the
+start if it is finished there. **The player does not tell the server how far you listen.** So
+without another app that does, it begins at the same place every time. Playing one of its files
+always begins at the start of that file.
+
+Two things can go wrong with that place. A far position in a long MP3 file takes time to reach,
+because the file is decoded from its start. On a slow computer that can be too long, and the file
+is then skipped: use `--from-start`, or play one file. And if the file with that place and all
+files after it are damaged, the files before it are not tried.
+
+After an update, restart the player and the source service together.
 
 `play` copies the whole item first, which can take minutes for a long book, and then the
 player starts it. Ending the command ends the copy. Only one copy is made at a time.
@@ -745,7 +775,7 @@ the player is busy: play it again when the copy is done. It does not start by it
 are already copied can be played meanwhile. **Everybody who uses a paired device sees the titles
 of your books and podcasts there, and the device can keep what was played,** as the history of
 Home Assistant does. If the source service does not run, the folder is still there but cannot be
-opened.
+opened. The same is true while the server is away, also for books that are already copied.
 
 The service has the key and the network, and never opens the player's state folder. The
 player does not have that key and never connects to the server. The installer does not start

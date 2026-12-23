@@ -248,6 +248,8 @@ If you connect the player to an [Audiobookshelf server](local-player.md#audioboo
 
 A book or an episode from the server is copied when somebody plays it for the first time. Home Assistant then says that the player is busy. Play it again later: it does not start by itself, and nothing shows when the copy is ready. For a long book that can take minutes. Meanwhile you can play your own files, and books that were copied before.
 
+Playing a whole book or episode begins where the owner of the server account stopped, or at the start if it is finished. Home Assistant does not change that place. To begin elsewhere, open the book and play one of its files.
+
 ## When the player does not confirm a command
 
 A command can get lost on the way, or its answer can. Home Assistant then does not

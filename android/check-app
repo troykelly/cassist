@@ -10,20 +10,17 @@ aapt2=${CASSIST_AAPT2:-"$sdk/build-tools/36.0.0/aapt2"}
 printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8 \
     gradle/wrapper/gradle-wrapper.jar | sha256sum -c -
 
-gradle=(./gradlew --no-daemon --console=plain --dependency-verification=strict)
-"${gradle[@]}" :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
-
-libraries=$("${gradle[@]}" --quiet :app:dependencies --configuration debugRuntimeClasspath)
-if ! grep -qx 'No dependencies' <<< "$libraries"; then
-    printf 'The app must have no library:\n%s\n' "$libraries" >&2
-    exit 1
-fi
+./gradlew --no-daemon --console=plain --dependency-verification=strict \
+    :app:checkNoLibrary :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
 
 # Compare all of the output: there is more than one kind of permission element.
 apk=app/build/outputs/apk/debug/app-debug.apk
 permissions=$("$aapt2" dump permissions "$apk")
-if [[ $permissions != 'package: example.synthetic.cassist' ]]; then
-    printf 'Unexpected permission:\n%s\n' "$permissions" >&2
+expected="package: example.synthetic.cassist
+uses-permission: name='android.permission.INTERNET'
+uses-permission: name='android.permission.ACCESS_NETWORK_STATE'"
+if [[ $permissions != "$expected" ]]; then
+    printf 'Unexpected permissions:\n%s\n' "$permissions" >&2
     exit 1
 fi
 manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
@@ -32,4 +29,11 @@ if [[ $components != 1 ]]; then
     echo "Expected one component in the app, found $components" >&2
     exit 1
 fi
-printf 'CASSIST_ANDROID_APP_OK\n'
+# A run without any test must not look like a good one.
+tests=$(cat app/build/test-results/testDebugUnitTest/*.xml |
+    awk -F'"' '/<testsuite /{ if ($5 != " skipped=" || $6 != 0) bad = 1; sum += $4 } END { print bad ? 0 : sum + 0 }')
+if [[ $tests -eq 0 ]]; then
+    echo 'No JVM test ran, or some were skipped' >&2
+    exit 1
+fi
+printf 'JVM tests: %s\nCASSIST_ANDROID_APP_OK\n' "$tests"

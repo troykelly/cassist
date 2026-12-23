@@ -192,11 +192,15 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         await self.until(lambda: engine.status()["state"] == "stopped")
         await self.until(lambda: self.state() == "idle")
         pieces = engine.sound()
-        self.assertEqual([], engine.faults(pieces, {
+        lengths = {
             one: (first, long[0]),
             two: (before + long[1] / 2 - near, before + long[1] / 2 + near),
             three: (long[2] - near, long[2] + near), four: (long[3] - near, long[3] + near),
-        }, silence=engine.seconds(pieces[:at], 0) + 5))  # it may need a moment to open a file
+        }
+        # It may need a moment to open a file.
+        if faults := engine.faults(pieces, lengths, silence=engine.seconds(pieces[:at], 0) + 5):
+            engine.keep()
+            self.fail("\n".join([*faults, engine.around(pieces, lengths)]))
         self.assertEqual(self.sent(), ["play", "pause", "resume", "pause", "resume", "next", "pause", "seek", "resume"])
         self.assertIsNone(engine.status()["error"])
         _, starts, sockets, limited, *_ = engine._notes()

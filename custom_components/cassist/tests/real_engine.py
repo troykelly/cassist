@@ -32,6 +32,7 @@ from unittest.mock import patch
 from custom_components.cassist import _player_link, client
 
 VARIABLE = "CASSIST_SYNTHETIC_PLAYER"
+KEEP = "CASSIST_KEEP_SOUND"  # a folder; it gets the synthetic sound of a failed test
 LIMIT = 20
 TITLE = "02 Synthetic tone"
 ALBUM = "01 Synthetic album"
@@ -328,7 +329,10 @@ class SoundEngine(RealEngine):
         self._pieces = []
 
     def sound(self):
-        """What the card got so far, in pieces of 50 ms: a pitch, 0 for silence, None for anything else."""
+        """What the card got so far, in pieces of 50 ms: a pitch, 0 for silence, None for anything else.
+
+        A piece in which a tone begins, ends or changes is None.
+        """
         size = self._WINDOW * 4
         # Counted before it is read: the rest of the file is no sound.
         whole = self._notes()[0] // size
@@ -345,11 +349,21 @@ class SoundEngine(RealEngine):
         left = samples[0::2]
         if left != samples[1::2]:
             raise AssertionError("left and right differ")
-        turns = sum((one < 0) != (two < 0) for one, two in itertools.pairwise(left))
-        pitches = [pitch for _, pitch, _ in self.TRACKS if abs(turns - pitch / 10) <= 2]
+        if not any(left):
+            return 0
         # Quieter than this is no tone but the rest of a coder.
-        loud = max(map(abs, left)) > 1000
-        return pitches[0] if loud and pitches else None if any(left) else 0
+        if max(map(abs, left)) <= 1000:
+            return None
+        # A tone must fill the whole piece. To count its waves is not enough: a piece that
+        # is partly silent has as many as a full one of a lower tone. So each half wave must
+        # have the right length, and the first and the last must reach the ends.
+        turns = [at for at, (one, two) in enumerate(itertools.pairwise(left), 1) if (one < 0) != (two < 0)]
+        for _, pitch, _ in self.TRACKS:
+            half = 24000 / pitch
+            if (turns and max(turns[0], len(left) - turns[-1]) <= half * 1.15
+                    and all(abs(two - one - half) <= half * 0.15 for one, two in itertools.pairwise(turns))):
+                return pitch
+        return None
 
     @staticmethod
     def seconds(pieces, pitch):
@@ -372,4 +386,41 @@ class SoundEngine(RealEngine):
             found.append(f"{got} s of silence, at most {silence}")
         if (got := cls.seconds(pieces, None)) >= 1:
             found.append(f"{got} s that are neither a tone nor silence")
+        if found:
+            # All of it, as runs: without this, nobody can tell later what was wrong.
+            found.append("heard " + ", ".join(
+                f"{pitch}: {len(list(run)) / 20} s" for pitch, run in itertools.groupby(pieces)))
         return found
+
+    def around(self, pieces, lengths):
+        """The pieces around each place where a tone comes that should not, for whoever reads the log.
+
+        Each with its time, what it was taken for, how often the sound crosses zero in it (a full
+        piece of 300 Hz has 29 or 30), and which part of it is not silent.
+        """
+        order, wrong, last = list(lengths), [], None
+        for at, pitch in enumerate(pieces):
+            if pitch and pitch != last:
+                if last is not None and (last not in order or order[order.index(last) + 1:][:1] != [pitch]):
+                    wrong.append(at)
+                last = pitch
+        lines, size = [], self._WINDOW * 4
+        with (self.root / "heard").open("rb") as file:
+            for at in sorted({near for one in wrong for near in range(one - 4, one + 5) if 0 <= near < len(pieces)}):
+                file.seek(at * size)
+                samples = array.array("h", file.read(size))
+                if sys.byteorder == "big":
+                    samples.byteswap()
+                left = samples[0::2]
+                turns = sum((one < 0) != (two < 0) for one, two in itertools.pairwise(left))
+                heard = [place for place, one in enumerate(left) if one]
+                part = f"{heard[0] / 48:.1f} to {heard[-1] / 48:.1f} ms" if heard else "silent"
+                lines.append(f"{at / 20:.2f} s: {pieces[at]}, {turns} crossings, {part}")
+        return "\n".join(lines) or "the order is right"
+
+    def keep(self):
+        """After a failure, save the sound itself where the caller of the tests asked for it."""
+        if folder := os.environ.get(KEEP):
+            path = Path(folder, f"sound-{time.time_ns()}.s16le")
+            with (self.root / "heard").open("rb") as file:
+                path.write_bytes(file.read(self._notes()[0]))
