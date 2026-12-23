@@ -804,7 +804,12 @@ fn plays_pauses_resumes_seeks_and_stops() {
     let starts: Vec<_> = fixture.runs(0).iter().map(|run| run.start).collect();
     assert_eq!(starts, [0, 90_000 * 48, 5_000 * 48]);
 
+    fixture.accept(&["volume", "40"]);
+    assert_eq!(fixture.status()["volume"], 40);
     fixture.accept(&["stop"]);
+    assert_eq!(fixture.status()["volume"], 40);
+    // Not named at 100, because an older client would refuse the answer.
+    fixture.accept(&["volume", "100"]);
     assert_eq!(fixture.status(), stopped());
     assert!(fixture.children_gone());
     fixture.accept(&["stop"]);
@@ -1114,6 +1119,9 @@ fn refuses_bad_requests_without_disturbing_playback() {
         &["seek"][..],
         &["seek", "-1"],
         &["seek", "soon"],
+        &["volume"],
+        &["volume", "101"],
+        &["volume", "-1"],
         &["pause", "now"],
         &["play"],
         &["play", "a.flac", "b.flac"],

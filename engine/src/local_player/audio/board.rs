@@ -15,6 +15,8 @@ pub(super) struct View {
     pub(super) duration_ms: Option<u64>,
     /// Seeks accepted since the server started.
     pub(super) seeks: u64,
+    /// Kept from one playback to the next.
+    pub(super) volume: Percent,
     /// See [`Status`]. Together with `seeks`, all that breaks an extrapolation.
     pub(super) clock_breaks: u64,
     pub(super) error: Option<Error>,
@@ -30,6 +32,7 @@ impl View {
         instance: None,
         duration_ms: None,
         seeks: 0,
+        volume: Percent::FULL,
         clock_breaks: 0,
         error: None,
         queue: None,
@@ -109,6 +112,7 @@ impl Board {
             instance: view.instance,
             duration_ms: view.duration_ms,
             seeks: view.seeks,
+            volume: view.volume,
             clock_breaks: view.clock_breaks,
             rendered_position_ms: shown.frame / frames_per_ms,
             error: view.error.map(|error| error.category()),
