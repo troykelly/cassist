@@ -51,6 +51,11 @@ class Target:
     baseline_sha256: str  # trusted, scoped prior-state/recovery evidence
 
 
+# This store still admits only a release of every target. Narrow this together
+# with the parts of `admit` that need them, not on its own.
+_EVERY_TARGET = frozenset(gate.REQUIRED)
+
+
 @dataclass(frozen=True, slots=True)
 class Binding:
     repository_id: int
@@ -291,7 +296,7 @@ class _Delivery:
         inventory, exists = gate.candidate(authorized.commit)
         gate.validate(_document(inventory), manifest, evidence, _digest(manifest_pin),
                       authorized.commit, 'preflight', exists,
-                      lambda *args: self._read(has_record, *args))
+                      lambda *args: self._read(has_record, *args), released=_EVERY_TARGET)
         man = gate.decode(manifest, 'manifest')
         version = authorized.version
         _check(man['version'] == str(version) and man['channel'] == version.channel,
@@ -612,7 +617,8 @@ class _Delivery:
         # Candidate paths were checked against the authorized tree at admission. The
         # exact inventory and manifest bytes were committed with that admission.
         gate.validate(inventory, manifest, evidence, binding.manifest_sha256, binding.commit,
-                      'completion', lambda _: True, lambda *args: self._read(has_record, *args))
+                      'completion', lambda _: True, lambda *args: self._read(has_record, *args),
+                      released=_EVERY_TARGET)
         with self._store._transaction() as db:
             self._store._validate(db)
             _require_no_admission(db)
