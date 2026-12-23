@@ -2,8 +2,7 @@
 
 **An unreleased developer preview, for one computer and one user.** It builds the
 player from this checkout and installs it for you. There is no release to download,
-and nothing updates by itself. Nobody has tried a whole install with a real sound card
-yet. [Tests and limits](#tests-and-limits) says what was tested.
+and nothing updates by itself. Nobody has tried it with a real sound card yet. [Tests and limits](#tests-and-limits) says what was tested.
 
 The tool builds the committed engine and runs its local player as a service for
 one ordinary user. It uploads nothing, opens no network listener, and needs no
@@ -105,8 +104,9 @@ first, the tool says so and prints the full path. It never edits shell profiles.
 
 ## Network control
 
-**Off, and not offered yet.** `lan on` refuses. The player cannot yet keep a
-taken-over `ffmpeg` or `aplay` away from the key that protects this connection.
+**Off, and not offered yet.** `lan on` refuses. With network control on, the player limits
+`ffmpeg` and `aplay`, but this tool does not yet check the limits of `aplay` on your
+computer.
 The rest of this section says how it will work. No real device has used it.
 
 ```sh
@@ -141,7 +141,8 @@ limits do not work or cannot be tried, nothing changes. Later starts do not depe
 this: the player itself then keeps network control off, and the music goes on. Once the
 player runs, the tool also looks whether its memory and the folder with its key are
 closed to other programs in the service. Programs that you run outside the service are
-not kept out: they act as you, and can read both. It does not test limits for `aplay`: there are none yet.
+not kept out: they act as you, and can read both. It does not test the limits for
+`aplay` yet.
 
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the
@@ -253,8 +254,22 @@ change this, because it affects all of that user's services.
 If the music folder or its drive is missing at startup, the service tries again
 every 15 seconds without giving up, and starts once it appears. The tool records
 the drive at install time, so an empty mount point does not count as music. Run
-`install` again after moving the music to another drive. A drive removed while
-the player runs needs a service restart after it returns.
+`install` again after moving the music to another drive.
+
+**Before you remove a drive with your music, stop the player:**
+`systemctl --user stop cassist-player`. Then remove the drive safely. After you plug it
+back in, start the player: `systemctl --user start cassist-player`. While the player runs,
+its service can keep the drive in use, even if the computer says that you can remove it.
+The player only reads your music, but data that another program has just written there
+could be lost. This was seen in a test with stand-ins for drives, not with a real one.
+
+If the drive or the music folder was removed or replaced while the player ran, the player
+goes on with the old one. `status` says so and fails, and `install` restarts the player.
+
+If a drive is pulled out without unmounting it, the computer may go on showing its folders.
+So `status`, `install`, `upgrade` and `rollback` ask for the drive itself and read a little
+of one music file. This can wake up a sleeping disk. If the drive gives no answer within
+20 seconds, they say so and fail. Other drives inside the music folder are not checked.
 
 ## Where things are
 
@@ -320,10 +335,12 @@ It does **not** protect against
 - signals: it can stop, slow down or disturb your other programs;
 - leaving a program that runs with your rights (a set-user-ID file) where it may write.
   systemd could forbid that, but only together with the way in which the player opens
-  music safely, so no music would play. Without network control, such files can only be in
-  folders that other accounts of this computer cannot enter. With network control on, the
-  folder with the key is one more place: a program that took over the player could open
-  that folder, and another account of this computer could then run the file as you;
+  music safely, so no music would play. Mostly, such files can only be in folders that
+  other accounts of this computer cannot enter. A drive that you may write to and that is
+  mounted while the player runs is another place, unless it is mounted with `nosuid`, as
+  desktops usually do. With network control on, so is the folder with the key: a program
+  that took over the player could open that folder. Another account of this computer
+  could then run the file as you;
 - recording: a sound card that can record is within its reach;
 - a drive mounted later, even inside the music folder: it stays writable to the
   service until the service restarts;
@@ -331,9 +348,11 @@ It does **not** protect against
 
 A crash of the player writes no core file, because its memory could hold secrets.
 
-What this rests on: the settings and the check were run with systemd 257, on a test
-system without control groups, a sound card or a sound server. Systemd 252, as in
-Debian 12, should behave the same according to its source, but nobody has run it.
+What this rests on: the service's settings and the check ran in real user sessions with
+systemd 252 (Debian 12), 255 and 259 (Ubuntu, after a system setting was changed there),
+with a small program in the player's place. On one Debian 13 machine with systemd 257 the
+whole installer ran, and the real player played music. A real sound card, a sound server,
+Raspberry Pi OS and the real player with network control on were not tested.
 Older versions are refused.
 
 An install from before a protection was added gets it at the next `install`,
