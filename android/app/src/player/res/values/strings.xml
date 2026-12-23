@@ -105,7 +105,7 @@
     <string name="answer_no_permission">The player may not read this file or folder. Change its permissions on the music computer.</string>
     <string name="answer_not_playable">The player cannot play this file. Choose another one.</string>
     <string name="answer_no_music">This folder has no music files of its own. Open a folder inside it.</string>
-    <string name="answer_storage_busy">Not started. The player is busy reading files. Try again in a moment.</string>
+    <string name="answer_storage_busy">Not started. The player is busy with its files. Try again later.</string>
     <string name="answer_storage">The player could not read its music. Check its disk or network storage.</string>
     <string name="answer_system">The operating system of the music computer is too old. Update it.</string>
     <string name="answer_busy">Not done. The player is busy with an earlier command. Try again in a moment.</string>
