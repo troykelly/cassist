@@ -303,6 +303,12 @@ class MediaPlayerTest(PlayerCase):
         self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED))
         await self.call("media_pause", Context())
         self.assertEqual(self.runtime.commands.pop(), (Command("pause"), False))
+        # A Stop that came while the pause waited has done the same, whatever played.
+        for state in (PlayerState.STOPPED, PlayerState.PLAYING):
+            self.runtime.reply = Reply("error", "cancelled")
+            self.runtime.publish(snapshot=snapshot(state))
+            await self.call("media_pause", Context())
+        self.runtime.reply = Reply("rejected", "not_active")
         # While something plays, or with a player that never copies, it is an ordinary error.
         self.runtime.reply = Reply("rejected", "not_active")
         self.runtime.publish(snapshot=snapshot())
@@ -311,6 +317,7 @@ class MediaPlayerTest(PlayerCase):
         self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED))
         with self.assertRaises(ServiceNotSupported):
             await self.call("media_pause")
+        await self.assert_refused("nothing_playing", self.entity().async_media_pause())
 
     async def press(self, context=None):
         await self.hass.services.async_call(

@@ -1412,6 +1412,78 @@ class VolumeTest(RuntimeCase):
         self.assertEqual(self.sent(), [10, 20])
 
 
+class PauseAfterPlayTest(RuntimeCase):
+    """Somebody chose a book, and the doorbell rings before the player has answered."""
+
+    PLAY = Command("play", id="T" * 21 + "A")
+
+    async def held(self):
+        player = await self.live()
+        self.engine.answer(HOLD)
+        play = asyncio.create_task(player.command(self.PLAY, person=True))
+        await self.until(lambda: self.engine.commands)
+        pause = asyncio.create_task(player.command(PAUSE, person=False))
+        await self.idle()
+        self.assertFalse(pause.done())
+        return player, play, pause
+
+    def sent(self):
+        return [command["kind"] for command in self.engine.commands]
+
+    async def test_a_pause_waits_and_is_sent(self):
+        player, play, pause = await self.held()
+        # Only a pause waits, and only one: anything else is refused as before.
+        self.assertEqual(await player.command(NEXT, person=True), Reply("error", "rate_limited"))
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(play, pause), [Reply("accepted")] * 2)
+        self.assertEqual(self.sent(), ["play", "pause"])
+
+    async def test_a_waiting_volume_does_not_take_its_place(self):
+        self.engine.volume = 40
+        player = await self.live()
+        self.engine.answer(HOLD)
+        play = asyncio.create_task(player.command(self.PLAY, person=True))
+        await self.until(lambda: self.engine.commands)
+        volume = asyncio.create_task(player.set_volume(20, person=True))
+        await self.idle()
+        pause = asyncio.create_task(player.command(PAUSE, person=False))
+        await self.idle()
+        await self.engine.release()
+        await self.idle()
+        self.time.advance(1)
+        self.assertEqual(await asyncio.gather(play, volume, pause), [Reply("accepted")] * 3)
+        self.assertEqual(sorted(self.sent()), ["pause", "play", "volume"])
+
+    async def test_it_is_sent_also_after_a_refused_play(self):
+        """Then it still pauses what plays already."""
+        _, play, pause = await self.held()
+        await self.engine.release({"outcome": "rejected", "reason": "not_found"})
+        self.assertEqual(await play, Reply("rejected", "not_found"))
+        self.assertEqual(await pause, Reply("accepted"))
+
+    async def test_a_stop_goes_first_and_drops_it(self):
+        player, play, pause = await self.held()
+        self.assertEqual(await player.command(STOP, person=True), Reply("accepted"))
+        self.assertEqual(await play, Reply("error", "cancelled"))
+        self.assertEqual(await pause, Reply("error", "cancelled"))
+        self.assertEqual(self.sent(), ["play", "stop"])
+
+    async def test_it_does_not_outlive_an_unknown_outcome(self):
+        _, play, pause = await self.held()
+        self.expire()
+        self.assertEqual(await play, Reply("unknown"))
+        with self.assertRaises(Refused) as refusal:
+            await pause
+        self.assertEqual(refusal.exception.key, "automation_refused")
+        self.assertEqual(self.sent(), ["play"])
+
+    async def test_it_does_not_outlive_the_connection(self):
+        _, play, pause = await self.held()
+        await self.engine.drop()
+        self.assertEqual(await asyncio.gather(play, pause), [Reply("unknown"), Reply("not_sent")])
+        self.assertEqual(self.sent(), ["play"])
+
+
 class CopyTest(RuntimeCase):
     async def test_which_of_two_failures_came_last(self):
         self.engine.preparing_known = True

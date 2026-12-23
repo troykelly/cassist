@@ -34,7 +34,7 @@ from homeassistant.setup import async_setup_component
 
 from custom_components.cassist import client, config_flow, runtime
 from custom_components.cassist.const import DOMAIN
-from custom_components.cassist.tests.fake_engine import FakeEngine
+from custom_components.cassist.tests.fake_engine import HOLD, FakeEngine
 from custom_components.cassist.tests.runtime_fixture import DAY, FakeTime
 
 PLAYER = "media_player.cassist_player"
@@ -657,6 +657,22 @@ class PreparingTest(WholeCase):
         self.assertEqual(self.state(), "playing")
         for secret in ("Synthetic book", "T" * 21 + "A"):
             self.assertNotIn(secret, "\n".join(self.logged))
+
+    async def test_the_doorbell_rings_while_the_player_looks_for_the_book(self):
+        """A slow music server: the choice itself has no answer yet."""
+        await self.pair()
+        root = (await self.call("browse_media", response=True))[PLAYER].as_dict()
+        choice = {"media_content_id": root["children"][-1]["media_content_id"], "media_content_type": "music"}
+        self.engine.answer(HOLD, {"outcome": "rejected", "reason": "not_active"})
+        play = self.hass.async_create_task(self.call("play_media", **choice))
+        await self.until(lambda: self.sent() == ["play"])
+        pause = self.hass.async_create_task(self.call("media_pause", person=False))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        self.assertFalse(pause.done())
+        await self.engine.release()
+        await asyncio.gather(play, pause)
+        self.assertEqual(self.sent(), ["play", "pause"])
 
     async def test_a_person_changes_their_mind(self):
         await self.pair()

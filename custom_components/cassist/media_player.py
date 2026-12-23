@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Hashable
+from collections.abc import Awaitable, Container, Hashable
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -50,6 +50,8 @@ _ACTIVE = (
     | Feature.PREVIOUS_TRACK
 )
 _MAX_POSITION_MS = 604_800_000
+# A Stop came while the pause waited for its turn: nothing plays any more.
+_STOPPED_FIRST = Reply("error", "cancelled")
 
 
 async def async_setup_entry(
@@ -121,14 +123,14 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         """Send once. Nothing is kept or sent again."""
         await self._done(self._runtime.command(command, person=person))
 
-    async def _done(self, sending: Awaitable[Reply], fine: Reply | None = None) -> None:
+    async def _done(self, sending: Awaitable[Reply], fine: Container[Reply] = ()) -> None:
         """Wait for the reply, and raise unless it was accepted or is ``fine``."""
         try:
             reply = await sending
         except Refused as err:
             failed = refused(err)
         else:
-            failed = None if reply == fine else command_error(reply, copies_first=self._runtime.copies_first)
+            failed = None if reply in fine else command_error(reply, copies_first=self._runtime.copies_first)
         if failed is not None:
             raise failed from None
 
@@ -158,7 +160,7 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         person = await is_person(self.hass, self._context)
         await self._done(
             self._runtime.command(Command("pause"), person=person),
-            fine=Reply("rejected", "not_active") if waits else None,
+            fine=(_STOPPED_FIRST, Reply("rejected", "not_active")) if waits else (_STOPPED_FIRST,),
         )
 
     async def async_media_stop(self) -> None:
