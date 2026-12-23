@@ -3,6 +3,9 @@
 ``api/app-wire/local-player.md`` and its schema define them. Every object is
 closed. Anything that breaks the contract raises ``ProtocolFailure``, which
 never holds a part of the message.
+
+``volume`` says whether the connection negotiated ``api/app-wire/player-volume.md``.
+Without it, a snapshot that has a volume breaks the contract, as before.
 """
 
 from __future__ import annotations
@@ -116,6 +119,10 @@ def command_body(command: Command) -> dict | Reply:
     kind, identifier = command.kind, command.id
     position, instance = command.position_ms, command.track_instance
     given = (identifier is not None, position is not None, instance is not None)
+    if kind == "volume" and not any(given) and _is_int(command.percent, 0, 100):
+        return {"kind": kind, "percent": command.percent}
+    if command.percent is not None:
+        raise ValueError
     if kind == "play" and given == (True, False, False):
         return {"kind": kind, "id": identifier} if _is_id(identifier) else Reply("rejected", "not_found")
     if kind == "seek" and given == (False, True, True):
@@ -145,7 +152,7 @@ def browse_body(identifier: str | None, cursor: str | None) -> dict | str:
 # Engine to client
 
 
-def message(raw: bytes, received: float) -> Result | Failure | WatchEvent | WatchEnd:
+def message(raw: bytes, received: float, *, volume: bool = False) -> Result | Failure | WatchEvent | WatchEnd:
     """Check one complete message. ``received`` is the loop time of its arrival."""
     try:
         body = client._json(raw)
@@ -176,7 +183,7 @@ def message(raw: bytes, received: float) -> Result | Failure | WatchEvent | Watc
             len(raw) <= SNAPSHOT_LIMIT and _is_id(body["watchId"])
             and _is_int(body["sequence"], 1, 2**32 - 1)
         )
-        return WatchEvent(body["watchId"], body["sequence"], _snapshot(body["snapshot"], received))
+        return WatchEvent(body["watchId"], body["sequence"], _snapshot(body["snapshot"], received, volume))
     if kind == "watchEnd":
         _closed(body, {"type", "watchId", "code"})
         _need(_is_id(body["watchId"]) and _one_of(body["code"], _END_CODES))
@@ -184,10 +191,10 @@ def message(raw: bytes, received: float) -> Result | Failure | WatchEvent | Watc
     raise client.ProtocolFailure
 
 
-def watch_result(body: object, received: float) -> WatchStart:
+def watch_result(body: object, received: float, *, volume: bool = False) -> WatchStart:
     _closed(body, {"watchId", "sequence", "snapshot"})
     _need(_is_id(body["watchId"]) and _is_int(body["sequence"], 0, 0))
-    return WatchStart(body["watchId"], _snapshot(body["snapshot"], received))
+    return WatchStart(body["watchId"], _snapshot(body["snapshot"], received, volume))
 
 
 def command_result(body: object) -> Reply:
@@ -228,8 +235,9 @@ def page(body: object, asked: str | None) -> Page:
     return Page(body["id"], title, tuple(result), cursor, body["truncated"])
 
 
-def _snapshot(value: object, received: float) -> Snapshot:
-    _closed(value, {"state", "controlAllowed", "track", "queue", "skipped", "error"})
+def _snapshot(value: object, received: float, volume: bool) -> Snapshot:
+    _closed(value, {"state", "controlAllowed", "track", "queue", "skipped", "error"} | ({"volume"} if volume else set()))
+    _need(not volume or _is_int(value["volume"], 0, 100))
     state, error = value["state"], value["error"]
     _need(
         _one_of(state, frozenset(PlayerState)) and type(value["controlAllowed"]) is bool
@@ -263,7 +271,9 @@ def _snapshot(value: object, received: float) -> Snapshot:
     _need(track is not None or queue is None)
     if state != "failed":
         _need((track is None) == (state == "stopped"))
-    return Snapshot(PlayerState(state), value["controlAllowed"], track, queue, skipped, error, received)
+    return Snapshot(
+        PlayerState(state), value["controlAllowed"], track, queue, skipped, error, received, value.get("volume"),
+    )
 
 
 def _need(condition: bool) -> None:

@@ -7,7 +7,7 @@
 //! stops always have another command between them, and with at most
 //! [`MAX_WAITING`] of those, there are never more than nine places in all.
 
-use super::{Error, Folder, Track};
+use super::{Error, Folder, Percent, Track};
 use nix::sys::eventfd::EventFd;
 use std::{
     collections::VecDeque,
@@ -35,6 +35,8 @@ pub(in crate::local_player) enum Command {
         /// Refuse with `TrackChanged` unless this is still the current playback.
         instance: Option<u64>,
     },
+    /// Also with nothing playing. Lasts until the player ends.
+    Volume(Percent),
     /// Keeps the owner busy until `release` has a message or no sender.
     #[cfg(test)]
     Hold {

@@ -226,7 +226,17 @@ Give the music computer a fixed address, for example with a reservation in your 
 
 To open the player, go to **Settings > Devices & services > Cassist**, select **1 device**, and then select the player under **Controls**. You can also add it to a dashboard. After Stop there is no Play button: select Browse media, the icon with a triangle, and choose music.
 
-With a view-only pairing there are no buttons. The position bar is still shown, but you cannot move it.
+The volume slider sets the volume of the player, not of the sound card. 100% leaves the music as it is. If there is no slider, the player is unavailable or too old, or the pairing is view only. There is no button to mute.
+
+**The volume can jump back to 100%.** Then the next music is loud. This happens:
+
+- after a restart of the music computer;
+- after the user who runs the player has logged out, unless that user's services go on without a login; and
+- if you go back to an older version of the player that has no volume.
+
+So set the volume before you play music again, and do not rely on the slider alone to protect your ears or speakers: turn down the amplifier too. The player keeps the volume when only the player or Home Assistant restarts, and after an update of either.
+
+With a view-only pairing there are no buttons and no slider. The position bar is still shown, but you cannot move it.
 
 | Entity | Shows |
 | --- | --- |

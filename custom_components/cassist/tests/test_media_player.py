@@ -188,6 +188,54 @@ class MediaPlayerTest(PlayerCase):
                 self.assertEqual(self.runtime.commands.pop(), (command, True))
                 self.assertEqual(self.runtime.commands, [])
 
+    async def test_volume(self):
+        self.runtime.snapshot = snapshot(volume=40)
+        state = await self.add_player()
+        self.assertEqual(state.attributes["volume_level"], 0.4)
+        self.assertNotIn("is_volume_muted", state.attributes)
+        self.assertEqual(state.attributes["supported_features"], ACTIVE | Feature.SEEK | Feature.VOLUME_SET)
+        for level, percent in ((0, 0), (0.29, 29), (0.555, 56), (1, 100)):
+            await self.call("volume_set", volume_level=level)
+            self.assertEqual(self.runtime.volumes.pop(), (percent, True))
+        await self.call("volume_set", Context(), volume_level=0.2)
+        self.assertEqual(self.runtime.volumes.pop(), (20, False))
+        self.assertEqual(self.runtime.commands, [])
+        # Also while nothing plays, and a change alone is shown.
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, volume=0))
+        self.assertEqual(self.state().attributes["supported_features"], IDLE | Feature.VOLUME_SET)
+        self.assertEqual(self.state().attributes["volume_level"], 0)
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, volume=7))
+        self.assertEqual(self.state().attributes["volume_level"], 0.07)
+
+    async def test_quick_volume_steps_add_up(self):
+        self.runtime.snapshot = snapshot(volume=75)
+        await self.add_player()
+        for _ in range(4):
+            await self.call("volume_up")
+        # The screen still shows 75. At the end of the scale nothing is sent.
+        self.assertEqual([percent for percent, _ in self.runtime.volumes], [85, 95, 100])
+        await self.call("volume_down")
+        self.assertEqual(self.runtime.volumes[-1], (90, True))
+
+    async def test_no_volume_with_an_older_player_or_view_only(self):
+        for shown in (snapshot(), snapshot(volume=40, control_allowed=False)):
+            self.runtime.snapshot = shown
+            await self.add_player()
+            for service, data in (("volume_set", {"volume_level": 0.5}), ("volume_up", {}), ("volume_down", {})):
+                with self.assertRaises(ServiceNotSupported):
+                    await self.call(service, **data)
+            self.assertEqual(self.state().attributes.get("volume_level"), shown.volume and 0.4)
+            await self.entity().async_remove()
+        self.assertEqual(self.runtime.volumes, [])
+
+    async def test_a_volume_that_failed_says_so(self):
+        self.runtime.snapshot = snapshot(volume=40)
+        await self.add_player()
+        for reply, key in ((Reply("unknown"), "command_unconfirmed"), (Refused("still_checking"), "still_checking")):
+            self.runtime.reply = reply
+            await self.assert_refused(key, self.call("volume_set", volume_level=0.5))
+        self.assertEqual(len(self.runtime.volumes), 2)
+
     async def test_automation_buttons_are_marked(self):
         await self.add_player()
         for context in (

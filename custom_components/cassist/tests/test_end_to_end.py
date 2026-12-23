@@ -579,5 +579,44 @@ class EndToEndTest(WholeCase):
         self.assertEqual(self.issues(), {})
 
 
+class VolumeTest(WholeCase):
+    """Not against the real player: that needs an engine with the volume."""
+
+    def make_engine(self):
+        engine = FakeEngine()
+        engine.volume = 100
+        return engine
+
+    def level(self):
+        return self.hass.states.get(PLAYER).attributes.get("volume_level")
+
+    async def test_the_slider_and_the_steps(self):
+        await self.pair()
+        self.assertEqual((self.state(), self.level()), ("idle", 1.0))
+        await self.call("volume_set", volume_level=0.3)
+        self.time.advance(runtime.VOLUME_SECONDS)
+        # Two quick steps, before the player has told of anything.
+        for _ in range(2):
+            await self.call("volume_down", person=False)
+            self.time.advance(runtime.VOLUME_SECONDS)
+        self.assertEqual([command["percent"] for command in self.engine.commands], [30, 20, 10])
+        self.engine.volume = 10
+        await self.engine.publish(self.engine.snapshot)
+        await self.until(lambda: self.level() == 0.1)
+
+    async def test_an_older_player_comes_back(self):
+        """The slider goes, everything else stays, and it returns with an update."""
+        await self.pair()
+        for volume, level in ((None, None), (55, 0.55)):
+            await self.engine_leaves()
+            await self.until(lambda: self.state() == "unavailable")
+            self.engine.volume = volume
+            await self.engine_returns()
+            self.time.advance(60)
+            await self.shows("working")
+            self.assertEqual(self.level(), level)
+            await self.call("media_stop")
+
+
 if __name__ == "__main__":
     unittest.main()

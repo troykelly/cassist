@@ -13,9 +13,11 @@ use super::{
     Entry, Linked,
 };
 use crate::lan_service::ws::LocalPlayer;
+use crate::local_player::preparing::{Stage, View};
 use crate::local_player::remote::{
     self, FolderList, Handed, LibraryError, RemoteChanges, RemotePlayer, RemoteState,
 };
+use std::sync::Arc;
 use tokio::{runtime::Handle, sync::oneshot};
 
 #[cfg(test)]
@@ -68,11 +70,11 @@ impl Player for Connected {
         })
     }
 
-    fn prepare(&self, entry: &Entry, call: Call) -> Preparing {
+    fn prepare(&self, entry: &Entry, call: Call, waits: bool) -> Preparing {
         let (player, entry) = (self.player.clone(), own(entry));
         let runtime = self.runtime.clone();
         Box::pin(async move {
-            match player.prepare(&entry, call).await {
+            match player.prepare_or_wait(&entry, call, waits).await {
                 Ok(prepared) => Ok(Box::new(Prepared {
                     player,
                     runtime,
@@ -90,6 +92,10 @@ impl Player for Connected {
             Control::Next => remote::RemoteCommand::Next,
             Control::Previous => remote::RemoteCommand::Previous,
             Control::Stop => remote::RemoteCommand::Stop,
+            Control::Volume(percent) => remote::RemoteCommand::Volume(percent),
+            Control::CancelPreparing => {
+                return given(&self.runtime, Ok(self.player.stop_waiting()), call);
+            }
             Control::Seek {
                 position_ms,
                 instance,
@@ -126,7 +132,10 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
         queue,
         skipped,
         error,
+        volume,
+        tags,
         jumps,
+        preparing,
     } = snapshot;
     watch::Snapshot {
         sampled_at,
@@ -154,8 +163,43 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
                 last_error: playback_error(skipped.last_error),
             }),
             error: error.map(playback_error),
+            volume: Some(volume),
+            tags: tags.map(|tags| watch::Tags {
+                title: tags.title,
+                artist: tags.artist,
+                album: tags.album,
+            }),
             jumps,
+            preparing: preparing.map(
+                |View {
+                     entry,
+                     stage,
+                     percent,
+                 }| {
+                    let (state, error) = match stage {
+                        Stage::Copying => ("copying", None),
+                        Stage::Held => ("held", None),
+                        Stage::Ready => ("ready", None),
+                        Stage::Failed(name) => ("failed", Some(preparing_error(name))),
+                    };
+                    watch::Preparing {
+                        entry: Arc::new(Entry::Player(entry)),
+                        state,
+                        percent,
+                        error,
+                    }
+                },
+            ),
         },
+    }
+}
+
+/// The list of the contract. Any other name is a fault here.
+fn preparing_error(name: &'static str) -> &'static str {
+    match name {
+        "source_unavailable" | "source_no_space" | "not_found" | "unsupported_type"
+        | "nothing_playable" => name,
+        _ => "library_io",
     }
 }
 

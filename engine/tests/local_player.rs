@@ -804,7 +804,12 @@ fn plays_pauses_resumes_seeks_and_stops() {
     let starts: Vec<_> = fixture.runs(0).iter().map(|run| run.start).collect();
     assert_eq!(starts, [0, 90_000 * 48, 5_000 * 48]);
 
+    fixture.accept(&["volume", "40"]);
+    assert_eq!(fixture.status()["volume"], 40);
     fixture.accept(&["stop"]);
+    assert_eq!(fixture.status()["volume"], 40);
+    // Not named at 100, because an older client would refuse the answer.
+    fixture.accept(&["volume", "100"]);
     assert_eq!(fixture.status(), stopped());
     assert!(fixture.children_gone());
     fixture.accept(&["stop"]);
@@ -1114,6 +1119,9 @@ fn refuses_bad_requests_without_disturbing_playback() {
         &["seek"][..],
         &["seek", "-1"],
         &["seek", "soon"],
+        &["volume"],
+        &["volume", "101"],
+        &["volume", "-1"],
         &["pause", "now"],
         &["play"],
         &["play", "a.flac", "b.flac"],
@@ -2037,6 +2045,23 @@ fn restarts_after_sigkill_while_a_child_hangs() {
         let before = fixture.heard_frames();
         fixture.play_long_track();
         assert_eq!(fixture.runs(before)[0].start, 0);
+    }
+}
+
+/// Somebody who listens quietly must not get full volume after an update.
+#[test]
+fn the_volume_outlasts_a_restart() {
+    let mut fixture = Fixture::started();
+    let file = fixture.runtime.join("cassist/volume");
+    for (percent, signal) in [(40, Signal::SIGKILL), (20, Signal::SIGTERM)] {
+        fixture.accept(&["volume", &percent.to_string()]);
+        // A killed player had to save it before.
+        fixture.wait("the volume to be saved", |_| {
+            fs::read_to_string(&file).is_ok_and(|text| text == format!("{percent}\n"))
+        });
+        fixture.signal_server(signal);
+        fixture.start();
+        assert_eq!(fixture.status()["volume"], percent);
     }
 }
 

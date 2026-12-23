@@ -221,6 +221,44 @@ class PlayerWireTest(unittest.TestCase):
         page = raw(frame("browseResult", "An empty folder"))
         parse("browseResult", page + b" " * 5000)
 
+    def test_volume_only_if_it_was_negotiated(self):
+        first = frame("watchResult", "Nothing playing")
+        event = frame("watchEvent", "A bad file was skipped")
+
+        def both(value, *, volume):
+            """The volume of a first snapshot and of a later one."""
+            start = copy.deepcopy(first)
+            start["body"]["snapshot"] |= value
+            later = event | {"snapshot": event["snapshot"] | value}
+            shown = wire.message(raw(start), 0.0, volume=volume)
+            return (wire.watch_result(shown.body, 0.0, volume=volume).snapshot.volume,
+                    wire.message(raw(later), 0.0, volume=volume).snapshot.volume)
+
+        def refused(value, *, volume):
+            start = first["body"] | {"snapshot": first["body"]["snapshot"] | value}
+            later = event | {"snapshot": event["snapshot"] | value}
+            with self.assertRaises(client.ProtocolFailure):
+                wire.watch_result(start, 0.0, volume=volume)
+            with self.assertRaises(client.ProtocolFailure):
+                wire.message(raw(later), 0.0, volume=volume)
+
+        self.assertEqual(both({}, volume=False), (None, None))
+        for percent in (0, 40, 100):
+            self.assertEqual(both({"volume": percent}, volume=True), (percent, percent))
+        refused({"volume": 40}, volume=False)
+        for value in ({}, *({"volume": bad} for bad in (-1, 101, 40.5, "40", None, True))):
+            with self.subTest(value=value):
+                refused(value, volume=True)
+
+    def test_volume_command(self):
+        for percent in (0, 40, 100):
+            self.assertEqual(wire.command_body(Command("volume", percent=percent)), {"kind": "volume", "percent": percent})
+        for wrong in (Command("volume"), Command("volume", percent=101), Command("volume", percent=-1),
+                      Command("volume", percent=True), Command("volume", percent=40.0), Command("pause", percent=40),
+                      Command("volume", id=TRACK, percent=40)):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                wire.command_body(wrong)
+
     def test_base_errors(self):
         for code in ("invalid_request", "unsupported_operation", "capability_unsupported", "forbidden",
                      "not_found", "cursor_expired", "deadline_exceeded", "cancelled"):
