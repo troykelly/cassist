@@ -415,11 +415,13 @@ fn what_cannot_be_limited_is_not_started() {
 #[test]
 fn a_helper_ends_with_the_player_before_the_lock_is_free() {
     let scratch = Scratch::new();
-    let path = scratch.path("lifeline");
     let stay = r#"$| = 1; $SIG{$_} = 'IGNORE' for qw(TERM HUP INT);
         syscall($ARGV[0] + 0, $ARGV[1] + 0); print "$$\n";
         my $end = time + 30; 1 while time < $end"#;
-    for _ in 0..20 {
+    for round in 0..20 {
+        // A new file: a process that another test is just starting can hold a
+        // copy of the last lock for a moment.
+        let path = scratch.path(&format!("lifeline-{round}"));
         let locked = File::create(&path).unwrap();
         let locked = Flock::lock(locked, FlockArg::LockExclusiveNonblock)
             .map_err(|(_, error)| error)

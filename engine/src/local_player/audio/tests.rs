@@ -607,6 +607,17 @@ fn watch_until(player: &Player, changes: &mut Changes, ready: impl Fn(&Status) -
         });
 }
 
+/// Waits for one wake-up without looking at the status. Whoever sees a change
+/// there first leaves its wake-up behind.
+fn wake_up(player: &Player, changes: &mut Changes) {
+    let woken = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async { tokio::time::timeout(HANG, changes.wait()).await });
+    assert_eq!(woken.ok(), Some(true), "no wake-up: {}", describe(player));
+}
+
 /// Exact comparison that says where and how the content differs.
 #[track_caller]
 fn assert_heard(heard: &[u64], expected: impl IntoIterator<Item = u64>, case: &str) {
@@ -818,7 +829,8 @@ fn repeated_resumes_do_not_postpone_a_stall_failure() {
 #[test]
 fn a_stalled_decoder_fails_but_pausing_does_not_count() {
     let rig = Rig::new();
-    let limit = Duration::from_secs(1);
+    // Also the time that the pause may take to come.
+    let limit = Duration::from_secs(3);
     let player = rig.player(Timing {
         decoder_stall: limit,
         ..EAGER
@@ -829,12 +841,13 @@ fn a_stalled_decoder_fails_but_pausing_does_not_count() {
     player.pause().unwrap();
     let paused = Instant::now();
     let mut last = None;
-    while paused.elapsed() < limit * 2 {
+    while paused.elapsed() < limit + Duration::from_secs(1) {
         last = speaker.frame().or(last);
     }
     assert_eq!(player.status().state, State::Paused);
-    player.resume().unwrap();
+    // Before the command, or its answer could come late and shorten this.
     let resumed = Instant::now();
+    player.resume().unwrap();
     let heard = speaker.until(&player, State::Failed);
     let first = last.map_or(0, |frame| frame + 1);
     assert_heard(&heard, first..PARTIAL, "stalled");
@@ -920,7 +933,8 @@ fn the_first_audio_after_a_seek_gets_its_allowance() {
 fn a_blocked_output_fails_and_recovers() {
     let rig = Rig::new();
     let player = rig.player(Timing {
-        output_stall: Duration::from_secs(1),
+        // Also the time that the seek may take to come.
+        output_stall: Duration::from_secs(3),
         ..STEADY
     });
     rig.mode("output", "blocked");
@@ -1740,7 +1754,8 @@ fn every_playback_has_its_own_instance() {
     assert_new(true);
     player.stop().unwrap();
     assert_eq!(player.status().instance, None);
-    player.play(rig.track(1_000)).unwrap();
+    // More than fits without a reader, so that it is not over at once.
+    player.play(rig.track(480_000)).unwrap();
     assert_new(true);
 }
 
@@ -1848,7 +1863,9 @@ fn a_stale_seek_never_reaches_the_next_file() {
         let refused = loop {
             std::thread::sleep(pause);
             pause += Duration::from_micros(500);
-            while speaker.receive() {
+            // Not beyond the beginning of the second file: with all of it read,
+            // the folder could be over before the seek or the look at `status`.
+            while heard.last().is_none_or(|frame| *frame < SECOND) && speaker.receive() {
                 while let Some(frame) = speaker.buffered() {
                     heard.extend(frame);
                 }
@@ -2300,10 +2317,9 @@ fn a_length_alone_wakes_a_watcher_even_if_threads_were_short() {
         assert_eq!(before.instance, Some(playbacks));
         assert_eq!(before.duration_ms, None);
         held.release();
-        watch_until(&player, &mut changes, |status| {
-            status.duration_ms == Some(2_500)
-        });
+        wake_up(&player, &mut changes);
         let after = player.status();
+        assert_eq!(after.duration_ms, Some(2_500));
         assert_eq!(after.instance, before.instance);
         assert_eq!((after.state, after.seeks), (before.state, before.seeks));
         // Late answers for the earlier playbacks change nothing.
