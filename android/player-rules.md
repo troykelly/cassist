@@ -16,7 +16,7 @@ and connects again when you come back. The music goes on.
 | `EXPIRED` | The pairing has ended. Pair again | The player refused, and the saved end date has passed |
 | `REMOVED` | The pairing no longer works. Pair again | The player refused before that date, or took the right away |
 | `NOT_CONFIRMED` | This may not be your player | It could not prove that it is the paired player. The app sent it nothing private |
-| `UPDATE_NEEDED` | The app and the player do not understand each other. Update both | The player did not follow the rules when the connection opened or before it was live, or it broke them a second time before it had been live for a minute. Nobody can tell which side is older |
+| `UPDATE_NEEDED` | The app and the player do not understand each other. Update both | The player did not follow the rules when the connection opened, refused to show its state for a reason that the rules do not allow, or sent something that the app cannot read. Nobody can tell which side is older |
 | `NO_ANSWER` | The player does not answer or is busy | This pairing has never worked yet, so the app does not try again by itself |
 
 "Try again" works in `WAITING`, `NOT_CONFIRMED`, `UPDATE_NEEDED` and `NO_ANSWER`. In
@@ -29,9 +29,12 @@ The first wait is 2 seconds. Then the app waits 4, 8, 16, 32 and 60 seconds. It 
 part of up to half, so that many phones do not come back at the same moment. The player can ask
 for a longer wait. The waits start at 2 seconds again after one minute without a problem.
 
-In `UPDATE_NEEDED` the app tries again after 15 minutes plus a random part, if the player has
-worked with this pairing before. So it finds a player that was updated meanwhile. If the player
-does not follow the rules already when the connection opens, only the user can try again.
+One message that the app cannot read costs only a usual wait, if the player was live. If it comes
+before that, or again before the player has been live for a minute, the app shows
+`UPDATE_NEEDED`. If the player has worked with this pairing before, the app then tries again by
+itself after 15 minutes plus a random part. So it finds a player that was updated meanwhile. In
+all other cases of `UPDATE_NEEDED`, only the user can try again. An answer that can be read but
+does not fit its request also costs only a usual wait.
 
 Leaving the app and coming back does not shorten a wait after a failure. Without a failure, the
 app connects at once.
