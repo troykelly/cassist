@@ -30,7 +30,7 @@ use super::{
     length,
     linux::Timing,
     process::decoder_command,
-    Config, Error, Folder, Format, Limits, Opener, Player, State, Status, Track,
+    Config, Error, Folder, Format, Limits, Opener, Player, Sink, State, Status, Track,
 };
 
 /// Only reached by a broken build; no test passes by waiting this long.
