@@ -399,16 +399,61 @@ fn a_forged_packet_leads_nowhere() {
 }
 
 #[test]
+fn a_packet_that_waited_beside_an_answer_is_not_lost() {
+    let time = loop {
+        // Two ports next to each other, for this moment.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let Some(address) = Address::new(socket.local_addr().unwrap()) else {
+            continue;
+        };
+        if let Ok(responder) = Responder::bind(address.time()) {
+            drop(socket);
+            break (address, responder);
+        }
+    };
+    let (from, responder) = time;
+    let options = Options {
+        from,
+        aplay: "/nonexistent".into(),
+        device: "plughw:none".into(),
+    };
+    let mut speaker = Speaker::new(options).unwrap();
+    let clock = RawClock::new().unwrap();
+    let group = from.group(Ipv4Addr::LOCALHOST).unwrap();
+    let music = group.sender(from.music(), 0, true).unwrap();
+    let timeline = Timeline {
+        starts: 0,
+        ..TIMELINE
+    };
+    for _ in 0..20 {
+        // The loop reads the clock, and only then both arrive.
+        speaker.ask_at = 0;
+        speaker.keep_time(speaker.clock.now().unwrap());
+        while responder.answer(Some(&timeline), || clock.now()).unwrap() != Answered::Sent {
+            thread::sleep(Duration::from_micros(100));
+        }
+        let ahead = clock.now().unwrap() + 400 * MS;
+        music.send(&packet_at(ahead / (5 * MS))).unwrap();
+        // Both are there now, as in a loop that was held up.
+        thread::sleep(Duration::from_millis(20));
+        speaker.stream.buffer = Buffer::new();
+        speaker.turn().unwrap();
+        assert!(speaker.stream.buffer.latest(TIMELINE.ssrc).is_some());
+    }
+}
+
+#[test]
 fn two_speakers_on_one_computer_both_get_the_music() {
     let sender = loop {
-        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         if let Some(address) = Address::new(socket.local_addr().unwrap()) {
             drop(socket);
             break address;
         }
     };
     let follower = Follower::connect(sender.time()).unwrap();
-    let mut speakers = [join(sender, &follower), join(sender, &follower)].map(Result::unwrap);
+    let time = follower.socket();
+    let mut speakers = [join(sender, time), join(sender, time)].map(Result::unwrap);
     let group = sender.group(Ipv4Addr::LOCALHOST).unwrap();
     let music = group.sender(sender.music(), 0, true).unwrap();
     music.send(&packet_at(0)).unwrap();

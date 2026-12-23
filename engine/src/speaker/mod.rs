@@ -27,7 +27,7 @@ use speed::{between, Place, Speed};
 use std::{
     ffi::OsString,
     io::{self, Write},
-    net::IpAddr,
+    net::{IpAddr, UdpSocket},
     path::PathBuf,
 };
 
@@ -51,6 +51,9 @@ const BLOCK_BYTES: usize = BLOCK_FRAMES * 4;
 const MAX_OFF: f64 = 240.0;
 /// Silence is better than music at a time that is known less well than this.
 const MAX_ERROR_NS: u64 = 10 * MS;
+/// Known this well, the time tells whether a packet belongs here at all. It can be
+/// known better by the time that the packet is due.
+const MAX_TAKE_ERROR_NS: u64 = 50 * MS;
 /// Datagrams taken before anything else gets its turn.
 const MAX_DATAGRAMS: usize = 64;
 
@@ -128,16 +131,13 @@ impl Stream {
     /// the stream to where no true one ever follows. Returns whether it was taken.
     fn take(&mut self, packet: &Packet<'_>, now: u64) -> bool {
         let due = self.follower.due(packet.ssrc, packet.timestamp, now);
-        let due = due.filter(|due| due.error_ns <= MAX_ERROR_NS);
+        let due = due.filter(|due| due.error_ns <= MAX_TAKE_ERROR_NS);
         let soon = due.zip(i64::try_from(now).ok()).is_some_and(|(due, now)| {
             due.ns
                 .checked_sub(now)
                 .is_some_and(|wait| (0..REACH_NS).contains(&wait))
         });
-        if soon {
-            self.buffer.insert(packet);
-        }
-        soon
+        soon && self.buffer.insert(packet)
     }
 
     /// The place in the stream that is due at local time `heard`.
@@ -227,9 +227,9 @@ struct Speaker {
 impl Speaker {
     fn new(options: Options) -> io::Result<Self> {
         let follower = Follower::connect(options.from.time())?;
-        let music = join(options.from, &follower)?;
+        let music = join(options.from, follower.socket())?;
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
-        listen(&epoll, &music, &follower)?;
+        listen(&epoll, &music, follower.socket())?;
         Ok(Self {
             options,
             clock: RawClock::new()?,
@@ -252,20 +252,7 @@ impl Speaker {
 
     fn serve(&mut self) -> io::Result<()> {
         loop {
-            let now = self.clock.now()?;
-            self.keep_time(now);
-            if now >= self.rejoin_at {
-                self.rejoin_at = now + REJOIN_AFTER;
-                // Without a network, this fails until there is one again.
-                let _ = self.rejoin();
-            }
-            self.take_music(now);
-            if let Err(category) = self.play(now) {
-                // The card or `aplay` failed. Everything else goes on.
-                self.stop_playing();
-                self.start_at = now + RETRY_AFTER;
-                self.tell(category);
-            }
+            self.turn()?;
             let next = match self.playing {
                 Some(_) => self.ask_at.min(self.look_at),
                 None => self.ask_at.min(self.start_at),
@@ -280,13 +267,36 @@ impl Speaker {
         }
     }
 
+    /// Everything that can be done without waiting.
+    fn turn(&mut self) -> io::Result<()> {
+        let now = self.clock.now()?;
+        self.keep_time(now);
+        // Not `now`: nothing is known about a time before the latest answer.
+        self.take_music(self.clock.now()?);
+        if now >= self.rejoin_at {
+            self.rejoin_at = now + REJOIN_AFTER;
+            // Without a network, this fails until there is one again.
+            let _ = self.rejoin();
+        }
+        if let Err(category) = self.play(now) {
+            // The card or `aplay` failed. Everything else goes on.
+            self.stop_playing();
+            self.start_at = now + RETRY_AFTER;
+            self.tell(category);
+        }
+        Ok(())
+    }
+
     /// New sockets for the way that leads to the player now. Everything known about
     /// its clock stays: only the answers may have been missing.
     fn rejoin(&mut self) -> io::Result<()> {
-        self.stream.follower.reconnect()?;
-        self.music = join(self.options.from, &self.stream.follower)?;
-        // The old ones left `epoll` when they were closed.
-        listen(&self.epoll, &self.music, &self.stream.follower)
+        let socket = Follower::open(self.options.from.time())?;
+        let music = join(self.options.from, &socket)?;
+        listen(&self.epoll, &music, &socket)?;
+        // All of it worked. The old ones leave `epoll` as they are closed.
+        self.stream.follower.replace_socket(socket);
+        self.music = music;
+        Ok(())
     }
 
     fn tell(&mut self, category: &'static str) {
@@ -390,17 +400,17 @@ impl Speaker {
 }
 
 /// The kernel has chosen the interface that leads to the player.
-fn join(from: Address, follower: &Follower) -> io::Result<MulticastReceiver> {
-    let IpAddr::V4(local) = follower.socket().local_addr()?.ip() else {
+fn join(from: Address, time: &UdpSocket) -> io::Result<MulticastReceiver> {
+    let IpAddr::V4(local) = time.local_addr()?.ip() else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     from.group(local)?.join_shared(from.music())
 }
 
-fn listen(epoll: &Epoll, music: &MulticastReceiver, follower: &Follower) -> io::Result<()> {
+fn listen(epoll: &Epoll, music: &MulticastReceiver, time: &UdpSocket) -> io::Result<()> {
     let readable = |token| EpollEvent::new(EpollFlags::EPOLLIN, token);
     epoll.add(music.socket(), readable(MUSIC))?;
-    epoll.add(follower.socket(), readable(TIME))?;
+    epoll.add(time, readable(TIME))?;
     Ok(())
 }
 

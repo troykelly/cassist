@@ -434,7 +434,6 @@ struct Question {
 /// The speaker's side: follows the clock and the stream of one sender.
 pub struct Follower {
     socket: UdpSocket,
-    sender: SocketAddr,
     question: Option<Question>,
     /// Chosen by the sender when it starts. Another one is another clock.
     clock: Option<u64>,
@@ -446,7 +445,6 @@ impl Follower {
     pub fn connect(sender: SocketAddr) -> io::Result<Self> {
         Ok(Self {
             socket: Self::open(sender)?,
-            sender,
             question: None,
             clock: None,
             estimator: Estimator::default(),
@@ -454,15 +452,16 @@ impl Follower {
         })
     }
 
-    /// Finds the way to the same sender again, for example from a new address of
-    /// this computer. Keeps what is known about its clock.
-    pub fn reconnect(&mut self) -> io::Result<()> {
-        self.socket = Self::open(self.sender)?;
+    /// Goes on with another socket from [`Self::open`] for the same sender, for
+    /// example after this computer got a new address. Keeps what is known about the
+    /// clock of the sender.
+    pub fn replace_socket(&mut self, socket: UdpSocket) {
+        self.socket = socket;
         self.question = None;
-        Ok(())
     }
 
-    fn open(sender: SocketAddr) -> io::Result<UdpSocket> {
+    /// A socket that talks to this sender only.
+    pub fn open(sender: SocketAddr) -> io::Result<UdpSocket> {
         let sender = local(sender)?;
         let any: IpAddr = if sender.is_ipv4() {
             Ipv4Addr::UNSPECIFIED.into()

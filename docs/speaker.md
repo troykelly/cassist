@@ -33,7 +33,7 @@ It prints one word on standard error whenever this changes:
 | --- | --- |
 | `playing` | It plays what the player sends |
 | `waiting_for_player` | The card plays silence: there is no music, or the time is not known well enough |
-| `output_unavailable` | `aplay` cannot be started |
+| `output_unavailable` | `aplay` cannot be started, or this kernel uses memory pages of more than 16 KiB |
 | `output_failed` | `aplay` ended, for example because the card is in use |
 | `card_interrupted` | The card ran out of sound and began again |
 | `card_position_unknown` | The kernel does not say where the card is |

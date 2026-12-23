@@ -48,10 +48,10 @@ impl Buffer {
 
     /// Takes packets in any order. One of another stream begins anew, and so does one
     /// far from the latest: the caller takes only what is due soon, so then nothing
-    /// came for a while.
-    pub(super) fn insert(&mut self, packet: &Packet<'_>) {
+    /// came for a while. Returns `false` for one that is not of the agreed form.
+    pub(super) fn insert(&mut self, packet: &Packet<'_>) -> bool {
         if packet.payload_type != PAYLOAD_TYPE || packet.payload.len() != BYTES {
-            return;
+            return false;
         }
         let ahead = |latest: u32| packet.timestamp.wrapping_sub(latest) as i32;
         let same = self
@@ -68,6 +68,7 @@ impl Buffer {
         slot.timestamp = packet.timestamp;
         slot.used = true;
         slot.audio.copy_from_slice(packet.payload);
+        true
     }
 
     /// One frame of S16LE stereo, if its packet is here.
