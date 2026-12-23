@@ -678,6 +678,11 @@ fn plays_pauses_resumes_seeks_and_stops() {
     let decoders = fixture.lines("ffmpeg.log");
     assert_eq!(decoders.len(), 2);
     assert!(decoders[1].contains("-ss 90.000 "));
+    // The next seek silences what the output has not taken yet.
+    fixture.wait("sound after the seek", |fixture| {
+        let runs = fixture.runs(0);
+        runs.last().is_some_and(|run| run.start == 90_000 * 48)
+    });
 
     // A seek while paused stays paused at the new position.
     fixture.accept(&["pause"]);
@@ -802,6 +807,8 @@ fn plays_a_folder_in_natural_order() {
     assert_eq!(runs[1..], [end - 48_000..end, 0..30_000, 0..24_000]);
     assert_eq!(fixture.lines("aplay.log").len(), 1);
 
+    // Too long to be over before the next command comes.
+    fixture.track("album/2.MP3", LONG);
     fixture.accept(&["play", "album"]);
     fixture.accept(&["next"]);
     fixture.accept(&["previous"]);
@@ -1147,7 +1154,14 @@ syswrite(STDOUT, pack('f<*', (0.5, 0.5) x $done));
     fixture.track("evil.flac", "1");
     fixture.accept(&["play", "evil.flac"]);
     fixture.wait("the end", |fixture| fixture.status()["state"] == "stopped");
-    assert_eq!(fixture.heard_frames(), 1);
+    // Silence can follow if the end of the decoder is noticed late.
+    const SIGNAL: [u8; 4] = [0, 0x40, 0, 0x40];
+    let heard = fs::read(fixture.path("heard")).unwrap();
+    let (frames, rest) = heard.as_chunks::<4>();
+    assert!(rest.is_empty());
+    let mut told = frames.to_vec();
+    told.retain(|frame| *frame != [0; 4]);
+    assert_eq!(told, [SIGNAL]);
     assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
 }
 
