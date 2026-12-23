@@ -10,7 +10,8 @@ There are two ways:
 - **[From a release](#from-a-release):** download the finished player. No Rust, Git or
   compiler is needed. **There is no release yet.**
 - **From a checkout:** the tool builds the player from the source first. That is an
-  unreleased developer preview.
+  unreleased developer preview. [First install](first-install.md) leads through it,
+  step by step, on Debian 13 or Raspberry Pi OS 13.
 
 ## From a release
 
