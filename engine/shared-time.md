@@ -39,7 +39,7 @@ after a sleep until a question asked after it was answered.
 ## Message
 
 Every message has 56 bytes, all numbers big-endian. Unused bytes are zero, and
-any other message is dropped.
+any other message is dropped. A third one asks for [lost music](#lost-music).
 
 | Bytes | Question | Answer |
 | --- | --- | --- |
@@ -55,6 +55,24 @@ any other message is dropped.
 | 40 to 43 | 0 | SSRC |
 | 44 to 47 | 0 | RTP timestamp |
 | 48 to 55 | 0 | time at which it is due, in ns |
+
+## Lost music
+
+A speaker can ask on the same port for packets that it did not get:
+
+| Bytes | Content |
+| --- | --- |
+| 0 to 5 | `CsTm`, version 1, and 3 |
+| 6 and 7 | 0 |
+| 8 to 15 | one bit for each missing packet, the lowest for the first |
+| 16 to 19 | SSRC |
+| 20 and 21 | sequence number of the first |
+| 22 to 55 | 0 |
+
+The sender sends each of them again to that address, as it was. It answers only a computer
+that asked for the time within the last 5 seconds, and remembers the last 32 of them. For
+all speakers together it sends at most 64 packets at once and 200 a second, about as much as
+the music itself. It sends none while the music is late.
 
 ## Decisions
 
@@ -80,8 +98,11 @@ to its latest question, from the exact address and port, with the random number
 it sent. Someone who can read the network can still forge an answer. A flood of
 questions costs the sender time, so whoever serves them must keep that away from
 the thread that plays and limit how many it takes at once. The sender keeps
-nothing about those who ask, and its answer is as long as the question, so
-it cannot be used to amplify traffic.
+only the addresses of those who asked in the last seconds. Its answer about the time is as
+long as the question. Lost music is much longer than what asks for it. Someone who forges
+the address of another computer in the local network could so send that computer up to 1.6
+Mbit/s, the limit for all repeats together. Whoever uses up that limit leaves the speakers
+without repairs.
 
 ## Cost and evidence
 

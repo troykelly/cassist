@@ -575,7 +575,9 @@ The player then plays nothing itself. It sends:
   stereo at 48 kHz, 5 ms in each packet, payload type 96, about 1.6 Mbit/s. Each packet
   leaves about half a second before it is due. It does not pass a router.
 - **Answers about [the time](../engine/shared-time.md)** from the next port, here 5005.
-  They tell a speaker when each sample is due.
+  They tell a speaker when each sample is due. From there, the player also sends lost
+  packets again to a speaker that asks: at most about as much as the music itself, for all
+  speakers together.
 
 While the player runs, it is one stream: `pause`, `seek`, `next` and the next file change
 only its content. Up to half a second that was already sent is still heard after a command,
@@ -594,7 +596,7 @@ What to know before you turn it on:
   network, as sound.** The limits that come with `--state` do not prevent that. Play only
   files from sources that you trust.
 - Strangers in the network cannot control the player this way. It looks for at most eight
-  questions every 5 ms and answers none with more than it was asked. Music goes first. But
+  questions every 5 ms and answers none with more than it was asked, except that it sends lost music again. Music goes first. But
   many questions of a stranger can keep your speakers from getting an answer.
 - A firewall on this computer must let UDP in on the second port.
 - A paused player goes on sending silence.
