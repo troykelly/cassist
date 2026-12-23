@@ -27,7 +27,7 @@ The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax
 
 ## Build the engine archives
 
-The [release build](../.github/workflows/release-build.yml) makes `cassist-engine-<CalVer>-linux-arm64.tar` and `-linux-amd64.tar`, each on its own type of processor. It publishes nothing. Pull requests run it with a made-up version and keep no files.
+The [release build](../.github/workflows/release-build.yml) makes `cassist-engine-<CalVer>-linux-arm64.tar` and `-linux-amd64.tar`, each on its own type of processor. It publishes nothing. Pull requests run it with a made-up version and keep no files. It passes on the SHA-256 of each file, taken right after packing, and fails if one is missing.
 
 1. **Build:** `release.engine_build` builds the engine in a pinned Debian 12 image with Rust, offline after one fetch. It refuses an engine that needs a C library newer than 2.36.
 2. **Pack:** `release.engine_archive` writes the archive, reads it back with separate code, and never replaces a file. The same input gives the same bytes. Two builds of the engine have not been compared. `network_control` in `release.json` is `false`, set by hand. It does not follow `player capabilities` yet.
