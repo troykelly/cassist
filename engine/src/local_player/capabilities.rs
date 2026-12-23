@@ -10,7 +10,7 @@ use std::{ffi::OsString, io::Write, time::Duration};
 const LIMIT: Duration = Duration::from_secs(4);
 
 /// The guide describes this. Whoever reads it refuses an unknown key, so any change needs
-/// another `schema`.
+/// another `schema`. In the first one, `lanListener` said nothing about `none`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Capabilities {
@@ -28,7 +28,7 @@ struct HelperLimits {
 pub(super) fn run() -> Result<(), &'static str> {
     let [decoder, output] = have_limits([confine::DECODER, confine::OUTPUT], LIMIT);
     let found = Capabilities {
-        schema: 1,
+        schema: 2,
         lan_listener: takes_a_listener(),
         helper_limits: HelperLimits { decoder, output },
     };

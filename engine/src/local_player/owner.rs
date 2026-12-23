@@ -517,7 +517,8 @@ fn refused(command: Command, error: &str) -> String {
             return "\
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT. Its --device must begin with plughw:."
+--lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
+Its --device must begin with plughw:."
                 .into()
         }
         "lan_starting" => {
@@ -622,6 +623,7 @@ Network control of this player is still starting.
 Wait a few seconds. Then run this again."
             .into(),
         "failed" => lan_failed(lan.reason.as_deref().unwrap_or("lan_unavailable")),
+        "off" => explained("off", lan.reason.as_deref().unwrap_or("lan_unavailable")),
         other => format!(
             "Network control of this player is in a state this command does not know: {}",
             unknown(other)
@@ -662,6 +664,10 @@ pub(super) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
 
 /// Why network control does not run, and what to do.
 pub(super) fn lan_failed(reason: &str) -> String {
+    explained("not running", reason)
+}
+
+fn explained(state: &str, reason: &str) -> String {
     let (cause, step) = lan_reason(reason).unwrap_or_else(|| {
         let name = unknown(reason);
         (
@@ -681,7 +687,7 @@ The player tries again by itself. To check, run: cassist-engine player status"
             "Restart the player. If this stays, look at the player's own messages.".into()
         }
     };
-    format!("Network control of this player is not running.\n{cause}\n{step}")
+    format!("Network control of this player is {state}.\n{cause}\n{step}")
 }
 
 enum Step {

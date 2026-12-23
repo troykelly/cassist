@@ -437,7 +437,7 @@ cassist-engine player capabilities
 It prints one line and ends with exit code 0:
 
 ```json
-{"schema":1,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}
+{"schema":2,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}
 ```
 
 | Key | `true` means |
@@ -448,23 +448,27 @@ It prints one line and ends with exit code 0:
 
 `false` also means that it could not be tried, or took longer than 4 seconds: then run it once
 more. It does not start `ffmpeg` or `aplay`, so it does not show that they work with their
-limits. Other programs may rely on exactly these keys: any change gets another `schema`.
+limits. Other programs may rely on exactly these keys: any change gets another `schema`. In
+`schema` 1, `lanListener` said nothing about `none`.
 
 **To keep the limits without network control,** start the player with `--state` and
 `--lan-listener none`, and without `--lan-address`. It opens no port and makes no key, keeps a
-state folder with a key shut, and `status` says nothing about network control. That is better
-than a start without `--state` for as long as there is a key.
+state folder with a key shut. `aplay` needs a `plughw:` device for its limits here too. That is
+better than a start without `--state` for as long as there is a key. `status` mentions network
+control then only if the key may be in reach: it says `off` and one of the reasons below, or
+`state_directory_not_closed` if the folder could not be shut.
 
 In two cases music plays without limits although `--state` is given. Network control is off in
-both:
+both, and `status` names them:
 
 - `lan_helpers_not_protected`: neither program has limits, because this system can never limit
   one. That is any processor other than 64-bit ARM and x86-64, or a kernel or container that
   refuses such a filter.
 - `lan_sound_not_direct`: `aplay` has none, because the device does not begin with `plughw:`.
 
-If the player cannot close a state folder with a key there, no music plays at all, and `status`
-says `lan_key_unprotected` and how to get music back.
+If such a system also keeps the player from closing a state folder with a key there, no music
+plays at all, and `status` says `lan_key_unprotected` and how to get music back. With
+`--lan-listener none`, the music plays all the same.
 
 **Without limits, a damaged music file can read a key that is already there.** That goes for
 every start without `--state`, and for `lan_helpers_not_protected`. With `lan_sound_not_direct`,

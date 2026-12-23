@@ -347,6 +347,35 @@ struct Removal {
     save: Option<PairingRevocation>,
 }
 
+/// What is left of network control that is off, but whose key can still be there.
+pub(super) struct Off {
+    limits: Arc<Limits>,
+    is_direct: bool,
+    /// The folder could not be shut.
+    is_open: bool,
+}
+
+impl Off {
+    /// `None` if the key is out of reach of the helpers.
+    pub(super) fn report(&self) -> Option<LanReport> {
+        let reason = if !self.limits.apply() {
+            HELPERS_NOT_PROTECTED
+        } else if !self.is_direct {
+            SOUND_NOT_DIRECT
+        } else if self.is_open {
+            identity::Error::NotClosed.category()
+        } else {
+            return None;
+        };
+        Some(LanReport {
+            state: "off".to_owned(),
+            reason: Some(reason.to_owned()),
+            address: None,
+            last_backup: None,
+        })
+    }
+}
+
 impl Lan {
     /// `passed` is what systemd passed, and `runtime` the private directory of the
     /// socket. Starts only the thread of the log.
@@ -531,8 +560,21 @@ impl Lan {
     }
 
     /// Whether it was only made to keep the folder shut and the helpers limited.
-    pub(super) fn is_off(&self) -> bool {
+    fn is_off(&self) -> bool {
         matches!(self.source, Source::Unusable(OFF))
+    }
+
+    /// Call this after `claim`. `Some` if that was all that was wanted: then nothing else
+    /// of this is needed any more.
+    pub(super) fn off(&self, audio: &audio::Config) -> Option<Off> {
+        let not_closed = identity::Error::NotClosed.category();
+        let claimed = self.claimed.get();
+        let is_open = matches!(claimed, Some(Err(category)) if *category == not_closed);
+        self.is_off().then(|| Off {
+            limits: Arc::clone(&audio.helpers.limits),
+            is_direct: audio.is_direct(),
+            is_open,
+        })
     }
 
     /// The reason to show. What is known about the limits can change after a start

@@ -1338,6 +1338,15 @@ fn a_key_stays_shut_and_the_helpers_limited_without_network_control() {
     let (status, log) = fixture.signal_server(Signal::SIGTERM);
     assert!(status.success());
     assert_eq!((log.as_str(), mode(&state)), ("", 0o400));
+
+    // An output without limits is told.
+    fixture.start_on("default");
+    let expected = json!({"state": "off", "reason": "lan_sound_not_direct"});
+    assert_eq!(fixture.status()["lan"], expected);
+    fixture.play_long_track();
+    assert_eq!(fixture.outputs(), (2, 1));
+    let (_, log) = fixture.signal_server(Signal::SIGTERM);
+    assert_eq!((log.as_str(), mode(&state)), ("", 0o400));
     open(&state);
     assert!(fs::read(state.join("identity/key.der")).unwrap() == key);
 
@@ -1347,7 +1356,7 @@ fn a_key_stays_shut_and_the_helpers_limited_without_network_control() {
     fixture.options = off(&empty).into();
     fixture.start();
     fixture.play_long_track();
-    assert_eq!(fixture.outputs(), (2, 2));
+    assert_eq!(fixture.outputs(), (3, 2));
     assert_eq!(mode(&empty), 0o700);
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
 }
