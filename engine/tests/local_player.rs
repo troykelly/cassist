@@ -142,7 +142,10 @@ my %arg = map { $ARGV[$_] => $ARGV[$_ + 1] } 0 .. $#ARGV - 1;
 open(my $track, '<', $arg{'-i'} =~ s/^file://r) or exit 1;
 my $end = <$track> =~ s/^fLaC //r;
 # A real sample, with which the player tries out its decoder.
-$end = 1 if $end !~ /^\d+$/;
+if ($end !~ /^\d+$/) {
+    $end = 1;
+    sleep 1 while -e "$root/busy";
+}
 my $frame = int(($arg{'-ss'} // 0) * 48000 + 0.5);
 binmode STDOUT;
 while ($frame < $end) {
@@ -1265,6 +1268,70 @@ fn answers_the_owner_while_music_plays() {
     let (status, log) = fixture.signal_server(Signal::SIGTERM);
     assert!(status.success());
     assert_eq!(log, "identity_key_created\n");
+}
+
+/// As when a small computer starts, and everything on it at once.
+#[test]
+fn a_computer_that_is_busy_at_the_start_gets_network_control_later() {
+    let (mut fixture, address) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let (status, _) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    fs::write(fixture.path("busy"), "").unwrap();
+    let start_slowly = |fixture: &mut Fixture| {
+        fixture.start();
+        fixture.wait("the slow trial", |fixture| {
+            fixture.status()["lan"]["reason"] == "lan_helpers_slow"
+        });
+        assert_eq!(
+            fs::metadata(fixture.path("state")).unwrap().mode() & 0o7777,
+            0o400
+        );
+    };
+    // The volume outlasts a restart of the computer also while network control waits, and
+    // the player ends at once beside a trial.
+    start_slowly(&mut fixture);
+    fixture.accept(&["volume", "35"]);
+    if Path::new("/usr/bin/nice").exists() {
+        fixture.wait("a trial with the lowest priority", |fixture| {
+            let ffmpeg = fixture.path("ffmpeg").into_os_string().into_encoded_bytes();
+            let processes = fs::read_dir("/proc").unwrap().flatten();
+            processes.map(|process| process.path()).any(|process| {
+                let line = fs::read(process.join("cmdline")).unwrap_or_default();
+                let stat = fs::read_to_string(process.join("stat")).unwrap_or_default();
+                // After the name, which can have spaces, the 17th field.
+                let nice = stat
+                    .rsplit(") ")
+                    .next()
+                    .and_then(|rest| rest.split(' ').nth(16));
+                line.split(|byte| *byte == 0).any(|part| part == ffmpeg) && nice == Some("19")
+            })
+        });
+    }
+    let ended = Instant::now();
+    fixture.signal_server(Signal::SIGTERM);
+    assert!(ended.elapsed() < Duration::from_secs(3));
+    fs::remove_dir_all(fixture.runtime.join("cassist")).unwrap();
+    start_slowly(&mut fixture);
+    assert_eq!(fixture.status()["volume"], 35);
+    fixture.play_long_track();
+    let (paired, _, stderr) = fixture.client(&["pair"]);
+    assert!(!paired);
+    assert!(stderr.contains("tries again by itself"), "{stderr}");
+    let refused = TcpStream::connect(address.strip_prefix("https://").unwrap()).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+
+    fs::remove_file(fixture.path("busy")).unwrap();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    assert!(fixture.client(&["pair"]).0);
+    fixture.assert_undisturbed();
+    let (status, log) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    assert_eq!(log, "lan_helpers_slow\n");
 }
 
 /// It could fail because of a helper that was taken over, so it keeps its limits.
