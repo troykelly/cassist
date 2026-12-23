@@ -90,6 +90,10 @@ for versioning, deployment and publication rules.
 - **The web interface is very easy to use.** The engine itself serves it on the
   local network, free and without an account. Somebody who has never seen Cassist
   can find the devices, connect an input to an output and hear it, without a guide.
+- **HTTPS at home, in the owner's words:** "http upgrade to TLS. Cassist can use a self
+  generated TLS for intiial onboarding, but we must fully support ACME, defaulting to
+  DNS-01 (preferred). The first DNS provder to support will be Cloudflare - but we
+  will add others later." So plain HTTP only sends a browser on to HTTPS.
 - **Every rendered screen** passes two design gates, one before it is built and one
   before it is merged: at least two fresh reviewers open the images, and each gives
   8 of 10 or more.
@@ -114,18 +118,22 @@ for versioning, deployment and publication rules.
   broadcasting in sync audio - all flawless."
 - **Google Cast in, the limit that we know:** ordinary apps of Google and others, and
   a normally started Chrome, are expected to refuse a target without Google's
-  certification. Never use a key or certificate of a real device. Name only senders
+  certification. We have none, and the owner has decided: "we aren't going to ask for
+  one". Never use a key or certificate of a real device. Name only senders
   that were tested. Never write "works with Google Cast" or that people can cast
   from any app.
 - **Speaker groups made by Cassist:** create, name, change and remove a group, and
   play to it in sync. It is several outputs on one bus, of different kinds if wanted.
   Groups that are saved in Google Home are another thing:
-  [they are changed there](cast-groups.md), and Cassist can play to them.
+  [they are changed there](cast-groups.md), and Cassist is to play to them.
 - **Diagnostics for every output.** The owner: "when we are casting to other devices
   (speakers, displays, etc) we should be gathering telemetry so we can report issues
   to the user." Say in plain words what is wrong with which device, since when, and
   what helps, in the web interface, the app and Home Assistant. It stays in the
   engine. Nothing goes to the cloud without the separate opt-in.
+- **Sync has no exception.** The owner: "I don't care how we do it - but we must always
+  have perfect in sync audio". The method is ours to choose, for Google Cast too; the
+  result is not.
 - **Google Cast out:** synchronised with multicast and the other outputs. The engine
   itself finds the devices and starts the cast, without a browser or phone as
   sender. Discover, target and manage Google Cast Speaker Groups, including
@@ -174,9 +182,9 @@ for versioning, deployment and publication rules.
 ## Hosted scope
 
 **Required,** but nothing on this list comes before the MVP: portal, payments and
-remote browse. Local use, the web
-interface and the Android app at home are free and need no account. The price below
-is only for use from outside.
+remote browse. Local use, the web interface and the Android app at home are free and
+need no account. The price below is only for use from outside. The portal is for this
+subscription only. There are no licence keys and no business licences.
 
 Never poll. Use [event-driven cloud updates](ws-routing.md#cloud-idle-cost-gate),
 and take every safe saving in Cloudflare cost, however small. An idle app socket must not trigger periodic wakes,

@@ -107,6 +107,10 @@ These minimum product cases do not replace normative requirements:
   Redundancy is optional. For each implemented or advertised redundant mode,
   verify path isolation, failover and restoration. Base AVB success is not Milan.
 
+**AVB/TSN and Milan, for now without hardware:** both are built and tested against
+independent software only. That does not pass their gates. They stay open, and every text
+says "not proven with real devices", until such devices are there.
+
 ## Shared timing, admission and failure gates
 
 1. [Clock qualification](https://github.com/troykelly/cassist/issues/74):
