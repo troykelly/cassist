@@ -10,10 +10,11 @@ mod buffer;
 mod card;
 mod gap;
 mod output;
+mod repair;
 mod speed;
 
 use crate::{
-    rtp::{MulticastReceiver, Packet},
+    rtp::{MulticastReceiver, Packet, MAX_DATAGRAM},
     shared_time::{Follower, Heard, RawClock, SAMPLE_RATE},
     speaker_stream::{Address, PACKET_FRAMES},
 };
@@ -25,6 +26,7 @@ use nix::{
     sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
 };
 use output::Output;
+use repair::Repair;
 use speed::{between, Place, Speed};
 use std::{
     ffi::OsString,
@@ -63,10 +65,14 @@ const CALM: u64 = 10_000 * MS;
 const MAX_TAKE_ERROR_NS: u64 = 50 * MS;
 /// Datagrams taken before anything else gets its turn.
 const MAX_DATAGRAMS: usize = 64;
+/// Writes to the output before that. A real card is far slower, but nothing else could
+/// go on beside a program that takes everything at once.
+const MAX_WRITES: usize = 16;
 
 const MUSIC: u64 = 0;
 const TIME: u64 = 1;
 const CARD: u64 = 2;
+const REPEATED: u64 = 3;
 
 struct Options {
     from: Address,
@@ -260,6 +266,10 @@ struct Speaker {
     clock: RawClock,
     epoll: Epoll,
     music: MulticastReceiver,
+    /// Packets that were lost are asked for here, and come back here.
+    repeated: UdpSocket,
+    repair: Repair,
+    repair_at: u64,
     stream: Stream,
     playing: Option<Playing>,
     ask_at: u64,
@@ -278,12 +288,16 @@ impl Speaker {
         let follower = Follower::connect(options.from.time())?;
         let music = join(options.from, follower.socket())?;
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
-        listen(&epoll, &music, follower.socket())?;
+        let repeated = Follower::open(options.from.time())?;
+        listen(&epoll, &music, follower.socket(), &repeated)?;
         Ok(Self {
             options,
             clock: RawClock::new()?,
             epoll,
             music,
+            repeated,
+            repair: Repair::new(),
+            repair_at: 0,
             stream: Stream {
                 follower,
                 buffer: Buffer::new(),
@@ -311,7 +325,7 @@ impl Speaker {
             };
             let wait = next.saturating_sub(self.clock.now()?).div_ceil(MS);
             let wait = EpollTimeout::from(u16::try_from(wait).unwrap_or(u16::MAX));
-            let mut events = [EpollEvent::empty(); 3];
+            let mut events = [EpollEvent::empty(); 4];
             match self.epoll.wait(&mut events, wait) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error.into()),
@@ -324,7 +338,10 @@ impl Speaker {
         let now = self.clock.now()?;
         self.keep_time(now);
         // Not `now`: nothing is known about a time before the latest answer.
-        self.take_music(self.clock.now()?);
+        let now_later = self.clock.now()?;
+        self.take_music(now_later);
+        self.take_repeated(now_later);
+        self.ask_again(now);
         if now >= self.rejoin_at {
             self.rejoin_at = now + REJOIN_AFTER;
             // Without a network, this fails until there is one again.
@@ -344,10 +361,12 @@ impl Speaker {
     fn rejoin(&mut self) -> io::Result<()> {
         let socket = Follower::open(self.options.from.time())?;
         let music = join(self.options.from, &socket)?;
-        listen(&self.epoll, &music, &socket)?;
+        let repeated = Follower::open(self.options.from.time())?;
+        listen(&self.epoll, &music, &socket, &repeated)?;
         // All of it worked. The old ones leave `epoll` as they are closed.
         self.stream.follower.replace_socket(socket);
         self.music = music;
+        self.repeated = repeated;
         Ok(())
     }
 
@@ -408,6 +427,30 @@ impl Speaker {
         }
     }
 
+    /// Not a sign that the music itself still arrives, so this puts off no rejoin.
+    fn take_repeated(&mut self, now: u64) {
+        let mut bytes = [0; MAX_DATAGRAM + 1];
+        for _ in 0..MAX_DATAGRAMS {
+            // Any error can pass, and there is nothing to be done about it.
+            let Ok(length) = self.repeated.recv(&mut bytes) else {
+                break;
+            };
+            if let Ok(packet) = Packet::parse(&bytes[..length]) {
+                self.stream.take(&packet, now);
+            }
+        }
+    }
+
+    fn ask_again(&mut self, now: u64) {
+        let Some(cursor) = self.stream.cursor.filter(|_| now >= self.repair_at) else {
+            return;
+        };
+        self.repair_at = now + LOOK_EVERY;
+        if let Some(wanted) = self.repair.wanted(&self.stream.buffer, cursor, now) {
+            let _ = self.repeated.send(&wanted.write());
+        }
+    }
+
     fn stop_playing(&mut self) {
         if let Some(playing) = self.playing.take() {
             let _ = self.epoll.delete(playing.output.pipe());
@@ -445,7 +488,7 @@ impl Speaker {
                 .output
                 .look(playing.written, unsure, &self.clock, &mut playing.position)?;
         }
-        loop {
+        for _ in 0..MAX_WRITES {
             if playing.given == BLOCK_BYTES {
                 let heard = playing.position.heard_at(playing.written);
                 let now = self.clock.now().map_err(|_| "output_failed")?;
@@ -477,10 +520,16 @@ fn join(from: Address, time: &UdpSocket) -> io::Result<MulticastReceiver> {
     from.group(local)?.join_shared(from.music())
 }
 
-fn listen(epoll: &Epoll, music: &MulticastReceiver, time: &UdpSocket) -> io::Result<()> {
+fn listen(
+    epoll: &Epoll,
+    music: &MulticastReceiver,
+    time: &UdpSocket,
+    repeated: &UdpSocket,
+) -> io::Result<()> {
     let readable = |token| EpollEvent::new(EpollFlags::EPOLLIN, token);
     epoll.add(music.socket(), readable(MUSIC))?;
     epoll.add(time, readable(TIME))?;
+    epoll.add(repeated, readable(REPEATED))?;
     Ok(())
 }
 

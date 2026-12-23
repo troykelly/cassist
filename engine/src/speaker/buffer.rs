@@ -8,7 +8,7 @@ use crate::{
 
 /// 640 ms: more than the time by which packets are sent ahead. A power of two, so
 /// that the place of a packet follows from its number across the wrap of that.
-const PACKETS: usize = 128;
+pub(super) const PACKETS: usize = 128;
 const BYTES: usize = PACKET_FRAMES * 4;
 const REACH: u32 = (PACKETS * PACKET_FRAMES) as u32;
 /// The same as a time.
@@ -44,6 +44,24 @@ impl Buffer {
     pub(super) fn latest(&self, ssrc: u32) -> Option<u32> {
         let (_, timestamp, own) = self.latest?;
         (own == ssrc).then_some(timestamp)
+    }
+
+    /// Number, timestamp and stream of each packet that is not here, oldest first. Only
+    /// those that begin at `from` or later, and before the last `ahead` packets.
+    pub(super) fn missing(
+        &self,
+        from: u32,
+        ahead: usize,
+    ) -> impl Iterator<Item = (u16, u32, u32)> + '_ {
+        let latest = self.latest.into_iter();
+        latest.flat_map(move |(sequence, timestamp, ssrc)| {
+            (ahead..PACKETS).rev().filter_map(move |back| {
+                let timestamp = timestamp.wrapping_sub((back * PACKET_FRAMES) as u32);
+                let soon = (timestamp.wrapping_sub(from) as i32) < 0;
+                let missing = !soon && self.frame(timestamp).is_none();
+                missing.then(|| (sequence.wrapping_sub(back as u16), timestamp, ssrc))
+            })
+        })
     }
 
     /// Where some packet of the stream begins, and so where all others do.

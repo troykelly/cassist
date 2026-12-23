@@ -9,7 +9,7 @@
 use super::Error;
 use crate::{
     rtp::MulticastSender,
-    shared_time::{Answered, RawClock, Responder, Timeline},
+    shared_time::{Answered, RawClock, Responder, Timeline, Wanted},
     speaker_stream::{Address, LEAD_NS, PACKET_FRAMES, PAYLOAD_TYPE},
 };
 use nix::{
@@ -25,6 +25,7 @@ use nix::{
 use std::{
     fs::File,
     io::{self, PipeReader, Read},
+    net::SocketAddr,
     os::fd::OwnedFd,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
@@ -48,6 +49,12 @@ const IDLE_PACKETS: u32 = 400;
 /// wait in the kernel, which drops what does not fit. So a flood costs little here,
 /// and never a packet.
 const MAX_QUESTIONS: u32 = 8;
+
+/// Packets kept to be sent again: 640 ms, longer than any of them is of use.
+const KEPT: usize = 128;
+/// Packets sent again, for all speakers together: so many at once, and one more in each
+/// [`PERIOD_NS`]. That is at most about as much as the music itself.
+const MAX_REPEATS: u64 = 32;
 
 const WAKE: u64 = 0;
 const TIMER: u64 = 1;
@@ -211,8 +218,17 @@ impl Drop for Playing {
     }
 }
 
+type Datagram = [u8; HEADER_BYTES + AUDIO_BYTES];
+
 struct Sender {
     shared: Arc<Shared>,
+    /// The packets sent last, each at its number modulo [`KEPT`].
+    sent: Box<[Option<(u64, Datagram)>]>,
+    /// The period in which the allowance for repeats will be, or was, full again.
+    repeats_full: u64,
+    /// The last packet was sent when it was time for it. Otherwise this thread or the
+    /// computer is too busy, and nothing is sent again.
+    calm: bool,
     clock: RawClock,
     music: MulticastSender,
     time: Responder,
@@ -269,6 +285,9 @@ impl Sender {
         epoll.add(&timer, readable(TIMER))?;
         Ok(Self {
             shared,
+            sent: vec![None; KEPT].into(),
+            repeats_full: 0,
+            calm: true,
             clock,
             music,
             time,
@@ -337,6 +356,7 @@ impl Sender {
         } else if due.saturating_sub(self.next) > MAX_LATE {
             self.next = due;
         }
+        self.calm = due.saturating_sub(self.next) <= 1;
         while self.next <= due && self.idle < IDLE_PACKETS {
             let late = now - self.next * PERIOD_NS;
             let waited = self.dry.map_or(0, |since| now - since);
@@ -380,7 +400,7 @@ impl Sender {
         }
     }
 
-    fn send(&self, audio: &[u8; AUDIO_BYTES]) {
+    fn send(&mut self, audio: &[u8; AUDIO_BYTES]) {
         let mut packet = [0; HEADER_BYTES + AUDIO_BYTES];
         let (header, payload) = packet.split_at_mut(HEADER_BYTES);
         header.copy_from_slice(&rtp_header(&self.timeline, self.sequence, self.next));
@@ -390,6 +410,36 @@ impl Sender {
         }
         // An unplugged cable is no reason to stop. The packet is lost.
         let _ = self.music.send(&packet);
+        self.sent[self.next as usize % KEPT] = Some((self.next, packet));
+    }
+
+    /// Whatever is still here and allowed. The speaker asks again for the rest.
+    fn repeat(&mut self, wanted: Wanted, to: SocketAddr, now: u64) {
+        let Some(last) = self.next.checked_sub(1) else {
+            return;
+        };
+        let period = now / PERIOD_NS;
+        if !self.calm || wanted.ssrc != self.timeline.ssrc {
+            return;
+        }
+        for place in (0..64_u16).filter(|place| wanted.missing & (1 << place) != 0) {
+            let sequence = wanted.first.wrapping_add(place);
+            let newest = self.sequence.wrapping_add(last as u16);
+            let packet = last.checked_sub(u64::from(newest.wrapping_sub(sequence)));
+            let kept = packet.and_then(|packet| {
+                let kept = self.sent[packet as usize % KEPT].as_ref()?;
+                (kept.0 == packet).then_some(&kept.1)
+            });
+            let Some(kept) = kept else {
+                continue;
+            };
+            let full = self.repeats_full.max(period) + 1;
+            if full > period + MAX_REPEATS {
+                return;
+            }
+            self.repeats_full = full;
+            self.time.repeat(kept, to);
+        }
     }
 
     fn answer(&mut self) -> io::Result<()> {
@@ -403,8 +453,10 @@ impl Sender {
             // then not there, and strangers can send many of them.
             self.questions += 1;
             let answered = self.time.answer(Some(&self.timeline), || self.clock.now());
-            if matches!(answered, Ok(Answered::Nothing)) {
-                break;
+            match answered {
+                Ok(Answered::Nothing) => break,
+                Ok(Answered::Wanted(wanted, to)) => self.repeat(wanted, to, now),
+                _ => {}
             }
         }
         let listen = self.questions < MAX_QUESTIONS;

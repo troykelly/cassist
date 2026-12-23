@@ -2,8 +2,8 @@
 //! on loopback, with the same made-up clocks. Nothing here measures a network, a
 //! real clock or sound.
 use cassist_engine::shared_time::{
-    Answered, Due, Error, Estimator, Exchange, Follower, Heard, Responder, Timeline, MESSAGE_BYTES,
-    SAMPLE_RATE,
+    Answered, Due, Error, Estimator, Exchange, Follower, Heard, Responder, Timeline, Wanted,
+    MESSAGE_BYTES, SAMPLE_RATE,
 };
 use std::{
     io,
@@ -584,6 +584,42 @@ fn a_speaker_takes_only_the_answer_to_its_latest_question() {
     sender.send_to(&wrong, speaker).unwrap();
     assert_eq!(hear(&mut follower, SECOND), Heard::Dropped);
     assert_eq!(follower.offset(SECOND).unwrap().ns, 2 * SECOND as i64);
+}
+
+#[test]
+fn lost_music_is_asked_for_only_by_those_who_lately_asked_for_the_time() {
+    let responder = Responder::bind(loopback()).unwrap();
+    let address = responder.local_addr().unwrap();
+    let speaker = plain();
+    let wanted = Wanted {
+        ssrc: 0x1122_3344,
+        first: 0xfffe,
+        missing: 0b101,
+    };
+    let ask = |bytes: &[u8], now: u64| {
+        speaker.send_to(bytes, address).unwrap();
+        answer(&responder, None, now)
+    };
+    let bytes = wanted.write();
+    // As documented.
+    let mut expected = question(0b101);
+    expected[5] = 3;
+    expected[16..22].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0xff, 0xfe]);
+    assert_eq!(bytes, expected);
+
+    assert_eq!(ask(&bytes, SECOND), Answered::Dropped);
+    assert_eq!(ask(&question(1), SECOND), Answered::Sent);
+    // Another socket of the same computer may ask for the music.
+    let from = speaker.local_addr().unwrap();
+    assert_eq!(ask(&bytes, 5 * SECOND), Answered::Wanted(wanted, from));
+    assert_eq!(ask(&bytes, 6 * SECOND), Answered::Dropped);
+    // Unused bytes must be zero, as in any other message.
+    assert_eq!(ask(&question(1), 6 * SECOND), Answered::Sent);
+    for at in 22..MESSAGE_BYTES {
+        let mut bytes = bytes;
+        bytes[at] = 1;
+        assert_eq!(ask(&bytes, 6 * SECOND), Answered::Dropped, "{at}");
+    }
 }
 
 #[test]

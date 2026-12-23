@@ -72,7 +72,10 @@ does not apply here.
 4. Two cards never run at exactly the same speed. The speaker compares what is due with
    what it is about to write, and reads the music up to 0.1 % faster or slower to make up
    for the difference. That is far too little to be heard as another pitch.
-5. A lost packet is 5 ms of silence, with a fade of 1.3 ms before and after it, which
+5. If packets are lost, the speaker asks the player to send them again, to it alone. Usually
+   there is time for that before they are due. It asks for at most 50 packets a second, and
+   for each at most three times.
+6. What stays lost is 5 ms of silence for each packet, with a fade of 1.3 ms before and after it, which
    softens the click. Everything after it keeps its time.
 
 ## Limits

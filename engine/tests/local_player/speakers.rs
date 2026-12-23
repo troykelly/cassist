@@ -4,7 +4,7 @@
 use super::*;
 use cassist_engine::{
     rtp::{Packet, MAX_DATAGRAM},
-    shared_time::{Follower, Heard, RawClock},
+    shared_time::{Follower, Heard, RawClock, Wanted},
     speaker_stream::{Address, GROUP, PACKET_FRAMES},
 };
 use std::{
@@ -285,6 +285,98 @@ fn stop_next_and_previous_discard_what_waits_and_keep_the_stream() {
             >= 48_000
     });
     assert_eq!(fixture.status(), stopped());
+    recorder.assert_one_stream();
+}
+
+/// Whatever arrives there until nothing has come for a while.
+fn drain(socket: &UdpSocket) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    let mut bytes = [0; MAX_DATAGRAM + 1];
+    while let Ok(length) = socket.recv(&mut bytes) {
+        packets.push(bytes[..length].to_vec());
+    }
+    packets
+}
+
+#[test]
+fn lost_music_is_sent_again_to_a_speaker_within_limits() {
+    let (fixture, address, recorder) = with_speakers();
+    fixture.play_long_track();
+    let clock = RawClock::new().unwrap();
+    let mut follower = Follower::connect(address.time()).unwrap();
+    ask(&mut follower, &clock);
+    let speaker = |ip: Ipv4Addr| {
+        let socket = UdpSocket::bind((ip, 0)).unwrap();
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(4 << 20);
+        socket.connect(address.time()).unwrap();
+        let limit = Some(Duration::from_millis(300));
+        socket.set_read_timeout(limit).unwrap();
+        socket
+    };
+    let latest = || *recorder.headers.lock().unwrap().last().unwrap();
+
+    // Three of the last ones, twice in case this machine was held up.
+    let near = speaker(Ipv4Addr::LOCALHOST);
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        assert!(Instant::now() < deadline, "nothing was sent again");
+        let (sequence, timestamp, ssrc) = latest();
+        let first = sequence.wrapping_sub(20);
+        let wanted = Wanted {
+            ssrc,
+            first,
+            missing: 0b1011,
+        };
+        near.send(&wanted.write()).unwrap();
+        let packets = drain(&near);
+        if packets.len() < 3 {
+            // Also after a while without any question about the time.
+            ask(&mut follower, &clock);
+            continue;
+        }
+        assert_eq!(packets.len(), 3);
+        for (bytes, place) in packets.iter().zip([0_u16, 1, 3]) {
+            let packet = Packet::parse(bytes).unwrap();
+            assert_eq!(
+                (packet.sequence, packet.ssrc),
+                (first.wrapping_add(place), ssrc)
+            );
+            let back = u32::from(20 - place) * PACKET_FRAMES as u32;
+            assert_eq!(packet.timestamp, timestamp.wrapping_sub(back));
+            assert_eq!(packet.payload.len(), PACKET_FRAMES * 4);
+        }
+        break;
+    }
+
+    // Another computer, which never asked for the time, gets nothing.
+    let stranger = speaker(Ipv4Addr::new(127, 0, 0, 2));
+    let (sequence, _, ssrc) = latest();
+    let all = Wanted {
+        ssrc,
+        first: sequence.wrapping_sub(63),
+        missing: u64::MAX,
+    };
+    stranger.send(&all.write()).unwrap();
+    assert!(drain(&stranger).is_empty());
+
+    // However much is asked for, it stays below the music itself. The music goes on.
+    let from = fixture.heard_frames();
+    let began = Instant::now();
+    ask(&mut follower, &clock);
+    while began.elapsed() < Duration::from_secs(2) {
+        let (sequence, _, ssrc) = latest();
+        let all = Wanted {
+            ssrc,
+            first: sequence.wrapping_sub(63),
+            missing: u64::MAX,
+        };
+        let _ = near.send(&all.write());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let count = drain(&near).len() as f64;
+    let most = 32.0 + 200.0 * began.elapsed().as_secs_f64();
+    assert!(count > 100.0 && count <= most, "{count} of {most}");
+    assert_eq!(fixture.runs(from).len(), 1);
     recorder.assert_one_stream();
 }
 
