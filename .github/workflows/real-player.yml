@@ -1,0 +1,70 @@
+name: Real player in Debian 13
+
+# Not a required check: it depends on downloads from Debian and on KVM on the runner. Without them it
+# fails. It is never skipped or green when the player was not tested.
+on:
+  workflow_dispatch:
+  # For a release. Tests the commit of the calling run, and says which one that was.
+  workflow_call:
+    inputs:
+      called:
+        description: Leave this as it is. In a called workflow, github.event_name is the caller's.
+        type: boolean
+        default: true
+    outputs:
+      commit:
+        description: The commit that was tested, from the checkout.
+        value: ${{ jobs.listen.outputs.commit }}
+      tests_run:
+        description: How many tests ran, counted by the test program. Empty if it did not finish. Check the result too.
+        value: ${{ jobs.listen.outputs.tests_run }}
+      tests_skipped:
+        description: How many of them were skipped. The job fails if any was.
+        value: ${{ jobs.listen.outputs.tests_skipped }}
+  pull_request:
+    paths:
+      - '.github/workflows/real-player.yml'
+      - 'tools/private-install/**'
+      - 'engine/src/local_player/**'
+      - 'engine/src/main.rs'
+      - 'engine/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/real-player.yml'
+      - 'tools/private-install/**'
+      - 'engine/src/local_player/**'
+      - 'engine/src/main.rs'
+      - 'engine/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+# Read only, no secrets. Of the virtual machine, only its log lines and the count of its
+# tests are kept: no artifact and no cache.
+permissions:
+  contents: read
+
+# A called run has a group of its own: a later push to main must not cancel the test of a release.
+concurrency:
+  group: real-player-${{ inputs.called && github.run_id || github.ref }}
+  cancel-in-progress: ${{ !inputs.called }}
+
+jobs:
+  listen:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60 # More than all limits in the script together, so that it can say what went wrong.
+    outputs:
+      commit: ${{ steps.listen.outputs.commit }}
+      tests_run: ${{ steps.listen.outputs.tests_run }}
+      tests_skipped: ${{ steps.listen.outputs.tests_skipped }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # Debian does not sign its current cloud images. The script pins this one by SHA-512, which
+      # detects any later change, but not an image that was already bad when it was pinned.
+      - name: Install the player in Debian 13 and listen to it
+        id: listen
+        run: exec tools/private-install/real-player/debian-13-vm
