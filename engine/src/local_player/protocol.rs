@@ -35,6 +35,9 @@ pub(super) enum Request {
     },
     Play {
         path: String,
+        /// For a folder: which file to begin with, from 0, and at how many milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<(usize, u64)>,
     },
     Pause {},
     Resume {},

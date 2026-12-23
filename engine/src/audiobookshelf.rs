@@ -424,16 +424,36 @@ impl Client {
     /// The original files of a target, in playing order. Unlike `select`, this
     /// needs neither usable chapters nor a usable position.
     pub async fn originals(&self, target: Target) -> Result<Originals<'_>, Error> {
+        self.list_originals(target, false).await
+    }
+
+    /// The same, with the place at which the account stopped, if there is a usable one.
+    pub async fn resumable(&self, target: Target) -> Result<Originals<'_>, Error> {
+        self.list_originals(target, true).await
+    }
+
+    async fn list_originals(&self, target: Target, resume: bool) -> Result<Originals<'_>, Error> {
         check_target(&target)?;
         let _permit = self.acquire()?;
         let path = format!("items/{}", target.item.as_str());
-        let bytes = self
-            .request(self.endpoint(&path, Some("expanded=1")), None)
-            .await?;
-        let (tracks, bytes) = wire::originals(&bytes, &target)?;
+        let mut url = self.endpoint(&path, Some("expanded=1"));
+        if resume {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("include", "progress");
+            if let Some(episode) = &target.episode {
+                query.append_pair("episode", episode.as_str());
+            }
+        }
+        let bytes = self.request(url, None).await?;
+        let wire::Files {
+            tracks,
+            bytes,
+            start,
+        } = wire::originals(&bytes, &target)?;
         Ok(Originals {
             tracks,
             bytes,
+            start,
             client: self,
             target,
         })
@@ -474,9 +494,24 @@ pub struct Originals<'a> {
     target: Target,
     tracks: Vec<Track>,
     bytes: Option<u64>,
+    start: Option<Start>,
+}
+
+/// A place in one of the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Start {
+    /// Counted from 0.
+    pub file: usize,
+    pub milliseconds: u64,
 }
 
 impl Originals<'_> {
+    /// Where the account stopped. `None` at the beginning, after the end, and if this
+    /// was not asked for or cannot be told.
+    pub fn start(&self) -> Option<Start> {
+        self.start
+    }
+
     /// What the server says, which nobody has checked.
     pub fn bytes(&self) -> Option<u64> {
         self.bytes

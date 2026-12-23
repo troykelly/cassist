@@ -79,10 +79,21 @@ enum Answer {
     Text(String),
     Problem(String),
     Rows(Rows),
-    /// The name of the folder with the copy, and which file of it, from 1.
-    Copy(String, Option<usize>),
+    Copy(Copy),
     /// A name that the player knows.
     Refused(String),
+}
+
+/// What the player has to know of a copy.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::local_player) struct Copy {
+    /// Of its folder.
+    pub(in crate::local_player) name: String,
+    /// Which file of it, from 1, if only one was chosen.
+    pub(in crate::local_player) file: Option<usize>,
+    /// Where the account stopped: the file, from 0, and the milliseconds in it.
+    pub(in crate::local_player) start: Option<(usize, u64)>,
 }
 
 struct Service<'a> {
@@ -220,7 +231,7 @@ impl Service<'_> {
         let (target, file) = shelf::target(path)?;
         let originals = {
             let _asking = self.asking().await.ok_or(shelf::BUSY)?;
-            self.client.originals(target.clone()).await
+            self.client.resumable(target.clone()).await
         };
         let originals = originals.map_err(shelf::refusal)?;
         let tracks = originals.tracks();
@@ -233,7 +244,12 @@ impl Service<'_> {
         };
         shelf::check(tracks)?;
         if let Some(name) = self.cache.find(&target, &originals) {
-            return Ok(Answer::Copy(name, number));
+            let start = place(&originals);
+            return Ok(Answer::Copy(Copy {
+                name,
+                file: number,
+                start,
+            }));
         }
         let failed = self.lock_failed().take_if(|failed| *failed == target);
         if failed.is_some() {
@@ -257,14 +273,12 @@ impl Service<'_> {
                 list.map_or_else(refused, Answer::Rows)
             }
             Request::Ready { path } => self.ready(&path).await.unwrap_or_else(refused),
+            Request::Copy { item, episode } => Answer::Copy(self.copy_now(item, episode).await?),
             request => Answer::Text(self.text(request).await?),
         })
     }
 
     async fn text(&self, request: Request) -> Result<String, Problem> {
-        if let Request::Copy { item, episode } = request {
-            return self.copy_now(item, episode).await;
-        }
         let _asking = self.asking.lock().await;
         let id = |id: &str| Id::new(id).map_err(|_| USAGE);
         match request {
@@ -275,19 +289,37 @@ impl Service<'_> {
         }
     }
 
-    async fn copy_now(&self, item: String, episode: Option<String>) -> Result<String, Problem> {
+    async fn copy_now(&self, item: String, episode: Option<String>) -> Result<Copy, Problem> {
         let id = |id: &str| Id::new(id).map_err(|_| USAGE);
         let target = match episode {
             Some(episode) => Target::episode(id(&item)?, id(&episode)?),
             None => Target::book(id(&item)?),
         };
-        let originals = self.originals(&target).await.map_err(explain)?;
-        if let Some(name) = self.cache.find(&target, &originals) {
-            return Ok(name);
-        }
-        let _copying = self.copying.try_lock().map_err(|_| COPYING)?;
-        self.cache.get(&target, &originals).await
+        let originals = {
+            let _asking = self.asking.lock().await;
+            self.client
+                .resumable(target.clone())
+                .await
+                .map_err(explain)?
+        };
+        let name = match self.cache.find(&target, &originals) {
+            Some(name) => name,
+            None => {
+                let _copying = self.copying.try_lock().map_err(|_| COPYING)?;
+                self.cache.get(&target, &originals).await?
+            }
+        };
+        Ok(Copy {
+            name,
+            file: None,
+            start: place(&originals),
+        })
     }
+}
+
+fn place(originals: &Originals<'_>) -> Option<(usize, u64)> {
+    let start = originals.start()?;
+    Some((start.file, start.milliseconds))
 }
 
 async fn read_line<T: DeserializeOwned>(
@@ -300,16 +332,29 @@ async fn read_line<T: DeserializeOwned>(
     serde_json::from_slice(line).ok()
 }
 
-/// Waits for as long as a copy takes. Leaving earlier ends it.
 pub(super) fn ask(request: &Request) -> Result<String, Cow<'static, str>> {
     match exchange(request, None)? {
         Answer::Text(text) => Ok(text),
+        answer => Err(problem(answer)),
+    }
+}
+
+/// Waits for as long as a copy takes. Leaving earlier ends it.
+pub(super) fn copy(item: String, episode: Option<String>) -> Result<Copy, Cow<'static, str>> {
+    match exchange(&Request::Copy { item, episode }, None)? {
+        Answer::Copy(copy) => Ok(copy),
+        answer => Err(problem(answer)),
+    }
+}
+
+fn problem(answer: Answer) -> Cow<'static, str> {
+    match answer {
         // Its lines are kept, and nothing else that could control a terminal.
         Answer::Problem(problem) => {
             let lines: Vec<_> = problem.lines().map(plain).collect();
-            Err(lines.join("\n").into())
+            lines.join("\n").into()
         }
-        _ => Err(ENDED.into()),
+        _ => ENDED.into(),
     }
 }
 
@@ -323,10 +368,10 @@ pub(in crate::local_player) fn browse(path: &str) -> Result<Rows, &'static str> 
 }
 
 /// The copy for such a path. See `Request::Ready`.
-pub(in crate::local_player) fn ready(path: &str) -> Result<(String, Option<usize>), &'static str> {
+pub(in crate::local_player) fn ready(path: &str) -> Result<Copy, &'static str> {
     let path = path.to_owned();
     match exchange(&Request::Ready { path }, Some(DEVICE_LIMIT)) {
-        Ok(Answer::Copy(name, number)) => Ok((name, number)),
+        Ok(Answer::Copy(copy)) => Ok(copy),
         answer => Err(refused(answer)),
     }
 }

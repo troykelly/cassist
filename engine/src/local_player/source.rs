@@ -40,7 +40,7 @@ cassist-engine player source fetch --account FILE --into FOLDER ITEM [EPISODE]
 \"add\" also takes --address IP and --ca CERTIFICATES.
 Or keep one running, and then leave out --account:
 cassist-engine player source serve --account FILE --cache FOLDER [--limit GIB]
-cassist-engine player source play ITEM [EPISODE]";
+cassist-engine player source play [--from-start] ITEM [EPISODE]";
 const NOT_SHARED: Problem = "\
 The player does not find the copy. Start it with --source-cache and the same folder
 that the source service has after --cache. If it has that, run this again: the copy
@@ -48,6 +48,7 @@ may just have been removed.";
 const NOT_PLAYED: Problem = "\
 The copy is ready, but the player did not start it. To check the player, run:
 cassist-engine player status";
+const FROM_START: &str = "--from-start";
 /// In GiB.
 const DEFAULT_LIMIT: u64 = 20;
 const MAX_LIMIT: u64 = 16 * 1024;
@@ -70,18 +71,22 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 struct Args {
     options: HashMap<String, String>,
     names: Vec<String>,
+    from_start: bool,
 }
 
 impl Args {
-    /// Each of `known` takes a value, and none may come twice.
+    /// Each of `known` but one takes a value, and none may come twice.
     fn read(mut args: impl Iterator<Item = OsString>, known: &[&str]) -> Option<Self> {
         let mut read = Self {
             options: HashMap::new(),
             names: Vec::new(),
+            from_start: false,
         };
         while let Some(arg) = args.next() {
             let arg = arg.into_string().ok()?;
-            if known.contains(&arg.as_str()) {
+            if arg == FROM_START && known.contains(&FROM_START) && !read.from_start {
+                read.from_start = true;
+            } else if arg != FROM_START && known.contains(&arg.as_str()) {
                 let value = args.next()?.into_string().ok()?;
                 if value.is_empty() || read.options.insert(arg, value).is_some() {
                     return None;
@@ -126,7 +131,7 @@ fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Cow<'st
         "list" | "episodes" => &["--account"],
         "fetch" => &["--account", "--into"],
         "serve" => &["--account", "--cache", "--limit"],
-        "play" => &[],
+        "play" => &[FROM_START],
         _ => return Err(USAGE.into()),
     };
     let args = Args::read(args, known).ok_or(USAGE)?;
@@ -201,25 +206,25 @@ fn with_account(command: &str, args: &Args, file: &Path) -> Result<String, Probl
 fn with_service(command: &str, args: &Args) -> Result<String, Cow<'static, str>> {
     use service::Request;
     let first = || args.library().map(|id| id.as_str().to_owned());
-    let request = match (command, args.names.len()) {
-        ("list", 0) => Request::Libraries {},
-        ("list", _) => Request::Items {
+    match (command, args.names.len()) {
+        ("list", 0) => service::ask(&Request::Libraries {}),
+        ("list", _) => service::ask(&Request::Items {
             library: first()?,
             page: args.page()?,
-        },
-        ("episodes", 1) => Request::Episodes { podcast: first()? },
-        ("play", 1 | 2) => Request::Copy {
-            item: first()?,
-            episode: args.id(1)?.map(|id| id.as_str().to_owned()),
-        },
-        _ => return Err(USAGE.into()),
-    };
-    let answer = service::ask(&request)?;
-    if command != "play" {
-        return Ok(answer);
+        }),
+        ("episodes", 1) => service::ask(&Request::Episodes { podcast: first()? }),
+        ("play", 1 | 2) => {
+            let episode = args.id(1)?.map(|id| id.as_str().to_owned());
+            let copy = service::copy(first()?, episode)?;
+            play(&copy.name, copy.start.filter(|_| !args.from_start))
+        }
+        _ => Err(USAGE.into()),
     }
-    let path = format!("{COPIES}{answer}");
-    let played = super::client::ask(&protocol::Request::Play { path });
+}
+
+fn play(name: &str, start: Option<(usize, u64)>) -> Result<String, Cow<'static, str>> {
+    let path = format!("{COPIES}{name}");
+    let played = super::client::ask(&protocol::Request::Play { path, start });
     let error = played.map(|response| response.error);
     match error.as_ref().map(Option::as_deref) {
         Ok(None) => Ok(String::new()),

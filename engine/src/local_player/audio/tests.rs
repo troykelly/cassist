@@ -256,6 +256,7 @@ impl Rig {
             path: "album".into(),
             names: (0..lengths.len()).map(|index| index.to_string()).collect(),
             truncated: false,
+            start: (0, 0),
             in_use: None,
         }
     }
@@ -1664,6 +1665,7 @@ fn a_few_stuck_opens_do_not_block_other_folders() {
             path: "album".into(),
             names: vec!["0.stuck".into()],
             truncated: false,
+            start: (0, 0),
             in_use: None,
         };
         player.play_folder(folder).unwrap();
@@ -2522,6 +2524,7 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
         path,
         names,
         truncated: false,
+        start: (0, 0),
         in_use: None,
     };
     player.play_folder(folder).unwrap();

@@ -86,7 +86,7 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
     }
     let request = match (command, argument) {
         ("list", path) => Request::List { path },
-        ("play", Some(path)) => Request::Play { path },
+        ("play", Some(path)) => Request::Play { path, start: None },
         ("pause", None) => Request::Pause {},
         ("resume", None) => Request::Resume {},
         ("stop", None) => Request::Stop {},

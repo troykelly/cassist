@@ -229,10 +229,14 @@ impl RemotePlayer {
 /// The copy of what a server has, or one file of it. If it is not copied yet, this
 /// begins that and refuses. Nothing plays by itself later.
 fn open_copy(library: &Library, path: &str) -> Result<Selection, &'static str> {
-    let (name, number) = service::ready(path)?;
+    let service::Copy { name, file, start } = service::ready(path)?;
     let folder = format!("{COPIES}{name}");
-    let opened = library.open_listed(&folder, true)?;
-    let (Some(number), Selection::Folder(files, _)) = (number, &opened) else {
+    let mut opened = library.open_listed(&folder, true)?;
+    let Selection::Folder(files, _) = &mut opened else {
+        return Ok(opened);
+    };
+    let Some(number) = file else {
+        files.begin_at(start);
         return Ok(opened);
     };
     // The names begin with their numbers, so they are in the server's order.

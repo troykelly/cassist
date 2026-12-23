@@ -154,7 +154,11 @@ fn serve(
     let allowed = head.contains(&format!("authorization: Bearer {KEY}\r\n"));
     let missing = answer("404 Not Found", "");
     let refused = answer("401 Unauthorized", "");
-    let known = answers.lock().unwrap().get(&path).cloned();
+    // Without a position of its own, an item has none.
+    let plain = path.split("&include=progress").next().unwrap();
+    let answers = answers.lock().unwrap();
+    let known = answers.get(&path).or(answers.get(plain)).cloned();
+    drop(answers);
     let answer = match allowed {
         true => known.unwrap_or(missing),
         false => refused,
@@ -747,4 +751,66 @@ fn a_device_browses_the_server_and_plays_a_book() {
     let root = device.ask("localplayer.browse", &json!({}));
     assert_eq!(root["items"].as_array().unwrap().len(), 2);
     assert_eq!(fixture.status()["state"], "playing");
+}
+
+/// At the place that the server has, which this never changes.
+#[test]
+fn a_book_begins_where_the_account_stopped() {
+    let shelf = Shelf::open();
+    let mut fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.start();
+    // 6,000 seconds each, as the files themselves have it.
+    let tracks: Vec<_> = (0..3)
+        .map(|index| {
+            json!({"ino": format!("1{index}"), "title": format!("{index}.flac"),
+                   "mimeType": "audio/flac", "startOffset": index * 6_000, "duration": 6_000})
+        })
+        .collect();
+    for index in 0..3 {
+        shelf.file(
+            &format!("1{index}"),
+            answer("200 OK", format!("fLaC {LONG}")),
+        );
+    }
+    let stopped_at = |time: f64, finished: bool| {
+        shelf.set(
+            &format!("{BOOK}&include=progress"),
+            json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+                   "media": {"tracks": tracks},
+                   "userMediaProgress": {"libraryItemId": "book-1", "episodeId": null,
+                       "duration": 18_000, "progress": 0.4, "currentTime": time,
+                       "lastUpdate": 1, "isFinished": finished}}),
+        );
+    };
+    let play = |more: &[&str]| {
+        let before = fixture.heard_frames();
+        let (played, _, stderr) = ask(&fixture, &[&["play"], more, &["book-1"]].concat());
+        assert!(played, "{stderr}");
+        fixture.wait("content", |fixture| {
+            fixture.heard(before).iter().any(Option::is_some)
+        });
+        let status = fixture.status();
+        let first = fixture.heard(before).into_iter().flatten().next().unwrap();
+        (status["queuePosition"].as_u64().unwrap(), first / 48)
+    };
+    stopped_at(7_234.5, false);
+    // The second file, and not from its start.
+    assert_eq!(play(&[]), (2, 1_234_500));
+    assert!(fixture.position() >= 1_234_500);
+    assert_eq!(play(&["--from-start"]), (1, 0));
+    // The next one begins at its start, and the one before is still there.
+    assert_eq!(play(&[]), (2, 1_234_500));
+    fixture.accept(&["next"]);
+    fixture.wait("the third file", |fixture| {
+        let status = fixture.status();
+        status["queuePosition"] == 3 && status["renderedPositionMs"].as_u64() < Some(1_000_000)
+    });
+    stopped_at(7_234.5, true);
+    assert_eq!(play(&[]), (1, 0));
+    let asked = shelf.asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|path| !path.contains("/me/")));
 }

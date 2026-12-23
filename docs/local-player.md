@@ -650,7 +650,7 @@ wherever `ffmpeg` does not remove it.
 
 You can copy a book or a podcast episode from an [Audiobookshelf](https://www.audiobookshelf.org/)
 server, and then play it like any other folder. The player itself does not connect to the
-server, so it cannot browse it, continue where you stopped, or report your progress.
+server. Your progress is never reported to it.
 
 You need an API key of the server, best of a user who may only read, and an `https://`
 address. With `http://`, others in your network could read the key, so it is refused. Save
@@ -716,7 +716,13 @@ Then start the player with one more option, `--source-cache` and the same folder
 cassist-engine player source list
 cassist-engine player source play ITEM
 cassist-engine player source play PODCAST EPISODE
+cassist-engine player source play --from-start ITEM
 ```
+
+A book or an episode begins where the user of the API key stopped on the server, or at the
+start if it is finished there. **The player does not tell the server how far you listen.** So
+without another app that does, it begins at the same place every time. Playing one of its files
+always begins at the start of that file.
 
 `play` copies the whole item first, which can take minutes for a long book, and then the
 player starts it. Ending the command ends the copy. Only one copy is made at a time.
