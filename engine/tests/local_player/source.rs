@@ -1001,8 +1001,9 @@ fn a_book_starts_by_itself_when_its_copy_is_ready() {
 }
 
 /// Nobody may take the moment before the music for the end of it. The device keeps every
-/// snapshot that it gets. On a fast computer the moment is mostly too short to be seen: run
-/// this with `taskset -c 0` to see it fail without what `preparing::Starting` does.
+/// snapshot that it gets. The moment is short, so this seldom fails without what
+/// `preparing::Starting` does, and with `taskset -c 0` only now and then. The test beside
+/// that type holds the player still in that moment, and always fails without it.
 #[test]
 fn a_book_that_starts_never_looks_stopped_in_between() {
     let shelf = Shelf::open();
