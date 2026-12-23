@@ -7,7 +7,7 @@ export const LIBRARY = [
   { id: 'm2', title: 'October Sketches', by: 'The Paper Lanterns', art: 1, kind: 'music', len: 187, recent: true },
   { id: 'b1', title: 'A Map of Quiet Water', by: 'Robin Vale', art: 2, kind: 'book', len: 2320, pos: 754, recent: true },
   { id: 'm3', title: 'Field Recordings', by: 'Ida Morrow', art: 3, kind: 'music', len: 402 },
-  { id: 'm4', title: 'Tall Grass', by: 'North Pier Trio', art: 4, kind: 'music', len: 251 },
+  { id: 'm4', title: 'Tall Grass', by: 'North Pier Trio', art: 4, kind: 'music', len: 251, recent: true },
   { id: 'm5', title: 'Harbour Lights', by: 'Quentin Ash', art: 5, kind: 'music', len: 199 },
   { id: 'b2', title: 'The Coast at Dusk', by: 'Mara Linden', art: 6, kind: 'book', len: 5160, pos: 1083 },
   { id: 'm6', title: 'Paper Boats', by: 'Hanna Vale', art: 7, kind: 'music', len: 233 },
@@ -20,7 +20,7 @@ const inp = (id, name, kind, state = 'playing', more = {}) => ({ id, name, kind,
 const route = (from, to, gain = 0, mute = false) => ({ from, to, gain, mute, fade: null });
 
 const GROUPS = {
-  home: () => [{ id: 'g1', name: 'Downstairs', outputs: ['o1', 'o2', 'o4'] }],
+  home: () => [{ id: 'g1', name: 'Downstairs', outputs: ['o1', 'o2'] }],
   studio: () => [{ id: 'g1', name: 'Foyer', outputs: ['o2', 'o3'] }, { id: 'g2', name: 'Public areas', outputs: ['o2', 'o3', 'o4', 'o5'] }],
 };
 
@@ -32,18 +32,19 @@ const SETS = {
   home: () => ({
     inputs: [
       inp('p1', 'Kitchen player', 'player', 'playing', { created: true, player: player('Slow Morning', 214, 81, 0, 'Hanna Vale') }),
-      inp('p2', 'Office player', 'player', 'paused', { created: true, player: player('The Coast at Dusk', 5160, 1083, 6, 'Mara Linden', 'book') }),
+      inp('p2', 'Office player', 'player', 'paused', { created: true, player: player('The Coast at Dusk', 5160, 2460, 6, 'Mara Linden', 'book') }),
       inp('i1', 'Turntable', 'vban'),
       inp('i2', 'Town radio', 'url', 'playing', { created: true }),
     ],
     buses: [],
     outputs: [
-      out('o1', 'Kitchen', 'cast', 35), out('o2', 'Living room', 'cast', 48), out('o3', 'Bedroom', 'cast', 20),
+      out('o1', 'Kitchen', 'cast', 35), out('o2', 'Living room', 'cast', 48), out('o3', 'Bedroom', 'cast', 20, { available: false, reason: 'in_use' }),
       out('o4', 'Office', 'cast', 30), out('o5', 'Bathroom', 'cast', 25),
       out('o6', 'Terrace', 'cast', 55, { available: false, reason: 'not_found', forMin: 12 }),
     ],
     routes: [route('p1', 'o1'), route('p1', 'o2'), route('p2', 'o4')],
   }),
+  none: () => ({ inputs: [], buses: [], routes: [], outputs: [] }),
   studio: () => ({
     inputs: [
       inp('i1', 'Studio A', 'aes67'), inp('i2', 'Studio B', 'aes67'),
@@ -68,7 +69,7 @@ const SETS = {
   }),
 };
 
-export function createEngine(name = 'home', { still = false, full = false } = {}) {
+export function createEngine(name = 'home', { still = false, full = false, joining = false } = {}) {
   const s = SETS[name] ? SETS[name]() : SETS.home();
   s.groups = GROUPS[name] ? GROUPS[name]() : [];
   let next = 100;
@@ -81,6 +82,8 @@ export function createEngine(name = 'home', { still = false, full = false } = {}
   const into = (to) => s.routes.filter((r) => r.to === to);
   const from = (id) => s.routes.filter((r) => r.from === id);
   const feeds = (a, b) => a === b || from(a).some((r) => feeds(r.to, b));   // does the sound of a reach b?
+
+  const load = (p, id) => { const m = LIBRARY.find((x) => x.id === id); p.player = player(m.title, m.len, m.pos || 0, m.art, m.by, m.kind); p.state = 'playing'; p.reason = null; };
 
   function apply(changes) {
     const keep = JSON.stringify(s), refs = {}, results = [];
@@ -121,17 +124,18 @@ export function createEngine(name = 'home', { still = false, full = false } = {}
           case 'setRoute': Object.assign(find(real(c.from), real(c.to)) || {}, c.gain != null && { gain: c.gain }, c.mute != null && { mute: c.mute }); break;
           case 'unroute': s.routes = s.routes.filter((r) => !(r.from === c.from && r.to === c.to)); break;
           case 'playHere': {
-            const rs = into(c.output), one = rs.length === 1 && s.inputs.find((x) => x.id === rs[0].from && x.kind === 'player');
-            if (rs.length && !one && !c.ifBusy) throw refuse('output_busy', { output: c.output, by: rs.map((r) => r.from) });
+            const outs = s.groups.find((g) => g.id === c.output)?.outputs || [c.output], rs = s.routes.filter((r) => outs.includes(r.to));
+            const ids = [...new Set(rs.map((r) => r.from))], one = ids.length === 1 && rs.length === outs.length && s.inputs.find((x) => x.id === ids[0] && x.kind === 'player');
+            if (rs.length && !one && !c.ifBusy) throw refuse('output_busy', { output: rs[0].to, by: ids });
             let p = one;
             if (!p) {
               if (full) throw refuse('no_capacity');
-              if (c.ifBusy === 'replace') s.routes = s.routes.filter((r) => r.to !== c.output);
-              p = inp(`n${next++}`, `${output(c.output).name} player`, 'player', 'playing', { created: true });
-              s.inputs.push(p); s.routes.push(route(p.id, c.output));
+              if (c.ifBusy === 'replace') s.routes = s.routes.filter((r) => !outs.includes(r.to));
+              const n = (output(c.output) || s.groups.find((g) => g.id === c.output)).name;
+              p = inp(`n${next++}`, `${n} player`, 'player', 'playing', { created: true });
+              s.inputs.push(p); outs.forEach((o) => s.routes.push(route(p.id, o)));
             }
-            const m = LIBRARY.find((x) => x.id === c.play.id);
-            p.player = player(m.title, m.len, m.pos || 0, m.art, m.by, m.kind); p.state = 'playing'; p.reason = null; id = p.id;
+            load(p, c.play.id); id = p.id;
             break;
           }
           case 'crossfade': {
@@ -142,7 +146,9 @@ export function createEngine(name = 'home', { still = false, full = false } = {}
             o.fade = { way: 'out', end, ms: c.ms }; i.fade = { way: 'in', end, ms: c.ms }; break;
           }
           case 'transport': {
-            const p = s.inputs.find((x) => x.id === c.input);
+            const p = s.inputs.find((x) => x.id === real(c.input));
+            if (c.op === 'play') load(p, c.play.id);
+            if (c.op === 'previous') p.player.pos = 0;
             if (c.op === 'pause') p.state = 'paused';
             if (c.op === 'resume') p.state = 'playing';
             if (c.op === 'seek') p.player.pos = c.pos;
@@ -153,6 +159,7 @@ export function createEngine(name = 'home', { still = false, full = false } = {}
             break;
           }
           case 'setVolume': output(c.output).volume = c.volume; break;
+          case 'setGroup': s.groups.find((g) => g.id === c.group).outputs = c.outputs; break;
           case 'createGroup': id = `n${next++}`; s.groups.push({ id, name: c.name, outputs: c.outputs }); break;
           case 'rename': source(c.id).name = c.name; break;
         }
@@ -164,8 +171,13 @@ export function createEngine(name = 'home', { still = false, full = false } = {}
       Object.assign(s, JSON.parse(keep));   // all of them or none
       return { accepted: false, error: e };
     }
+    for (const p of s.inputs) if (p.player && p.state === 'playing' && !from(p.id).length) { p.state = 'paused'; p.reason = 'no_output'; }
     news();
     return { accepted: true, results };
+  }
+
+  if (joining) {   // a picture of three rooms on their way
+    output('o2').sync = 'adjusting'; output('o2').syncMin = 2; Object.assign(output('o5'), { sync: 'joining', joined: Date.now() + 4000 }); s.routes.push(route('p1', 'o5'));
   }
 
   if (!still) setInterval(() => {

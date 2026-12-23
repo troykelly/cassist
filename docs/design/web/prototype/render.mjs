@@ -11,14 +11,19 @@ const { default: puppeteer } = await import(pathToFileURL(path.join(pp, 'lib/pup
 const b = await puppeteer.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox'] });
 const P = [390, 844], D = [1440, 900], N = [320, 640], TB = [820, 1180];
 const shots = [
-  ...['a', 'b', 'c'].flatMap((i) => [[`${i}-home-phone-light`, `idea=${i}&theme=light`, P], [`${i}-home-phone-dark`, `idea=${i}&theme=dark`, P], [`${i}-home-desktop-light`, `idea=${i}&theme=light`, D], [`${i}-home-desktop-dark`, `idea=${i}&theme=dark`, D], [`${i}-studio-phone-light`, `idea=${i}&world=studio&theme=light`, P], [`${i}-studio-desktop-dark`, `idea=${i}&world=studio&theme=dark`, D], [`${i}-empty-phone-light`, `idea=${i}&world=empty&theme=light`, P]]),
-  ['a-room-phone-light', 'theme=light&open=room,o1', P], ['a-pick-phone-light', 'world=empty&theme=light&open=pick,o1', P], ['a-music-desktop-light', 'theme=light&tab=music', D], ['a-tablet-light', 'theme=light', TB],
-  ['a-board-phone-dark', 'world=studio&theme=dark&tab=board&sel=i1', P], ['a-board-desktop-light', 'world=studio&theme=light&tab=board&sel=b1', D],
-  ['mixer-phone-dark', 'world=studio&theme=dark&tab=board&open=mixer,b1', P], ['mixer-desktop-light', 'world=studio&theme=light&tab=board&open=mixer,b2', D], ['newmix-phone-light', 'world=studio&theme=light&tab=board&open=newmix', P],
-  ['busy-phone-light', 'theme=light&open=busy,0,o1,p1', P], ['full-phone-dark', 'theme=dark&open=full', P], ['lost-phone-light', 'theme=light&fault=lost', P], ['add-phone-light', 'world=studio&theme=light&tab=board&open=add', P], ['aes67-phone-light', 'world=studio&theme=light&tab=board&open=add;kind,aes67,in', P],
-  ['secure-form-phone-light', 'theme=light&tab=settings&open=secure,form', P], ['secure-working-phone-dark', 'theme=dark&tab=settings&open=secure,working', P], ['secure-ready-desktop-light', 'theme=light&tab=settings&open=secure,ready', D], ['secure-renew-phone-light', 'theme=light&tab=settings&open=secure,renew', P], ['secure-failed-phone-dark', 'theme=dark&tab=settings&open=secure,failed', P],
-  ['first-phone-light', 'theme=light&open=first', P], ['pair-phone-light', 'theme=light&open=pair', P],
-  ['a-320-light', 'theme=light', N], ['a-320-board-light', 'world=studio&theme=light&tab=board', N], ['a-200pct-phone-light', 'theme=light', P, 2], ['a-200pct-room-light', 'theme=light&open=room,o1', P, 2], ['a-200pct-board-light', 'world=studio&theme=light&tab=board', P, 2],
+  ...[['phone', P], ['desktop', D]].flatMap(([n, z]) => ['light', 'dark'].flatMap((t) => [[`01-rooms-${n}-${t}`, `theme=${t}`, z], [`10-board-${n}-${t}`, `world=studio&tab=board&theme=${t}`, z]])),
+  ['02-nothing-plays-phone-light', 'world=empty&theme=light', P], ['02-nothing-plays-desktop-light', 'world=empty&theme=light', D], ['02-no-speakers-phone-light', 'world=none&theme=light', P], ['01-rooms-tablet-light', 'theme=light', TB],
+  ['03-choose-phone-light', 'theme=light&open=pick,o5', P], ['04-playing-phone-light', 'theme=light&open=show,p1', P], ['04-playing-phone-dark', 'theme=dark&open=show,p1', P], ['05-joining-phone-light', 'theme=light&fault=joining&open=show,p1', P], ['05-joining-desktop-dark', 'theme=dark&fault=joining', D],
+  ['06-group-phone-light', 'theme=light&open=show,g1', P], ['06-group-desktop-light', 'theme=light&show=g1', D],
+  ['07-speaker-gone-phone-light', 'theme=light&open=show,o6', P], ['07-speaker-in-use-phone-light', 'theme=light&open=show,o3', P], ['07-live-waiting-phone-light', 'world=studio&theme=light&open=show,i4', P],
+  ['08-room-has-something-phone-light', 'theme=light&open=where,m1;busy,Slow Morning,o4,p2', P], ['08-rooms-together-phone-light', 'theme=light&open=together,p1', P],
+  ['09-no-connection-phone-light', 'theme=light&fault=lost', P], ['09-not-sure-phone-dark', 'theme=dark&fault=unsure', P], ['09-full-phone-light', 'theme=light&open=full', P], ['09-only-look-phone-light', 'theme=light&fault=look', P],
+  ['10-board-chosen-phone-light', 'world=studio&theme=light&tab=board&sel=i1', P], ['10-board-chosen-desktop-light', 'world=studio&theme=light&tab=board&sel=b1', D], ['11-rooms-studio-desktop-dark', 'world=studio&theme=dark', D], ['11-rooms-studio-phone-light', 'world=studio&theme=light', P],
+  ['12-levels-fade-phone-dark', 'world=studio&theme=dark&tab=board&open=mixer,b1', P], ['12-levels-fade-desktop-light', 'world=studio&theme=light&tab=board&open=mixer,b2', D], ['12-new-mix-phone-light', 'world=studio&theme=light&tab=board&open=newmix', P],
+  ['13-add-phone-light', 'world=studio&theme=light&tab=board&open=add', P], ['13-aes67-phone-light', 'world=studio&theme=light&tab=board&open=add;kind,aes67,in', P], ['14-music-desktop-light', 'theme=light&tab=music', D],
+  ['20-first-visit-phone-light', 'theme=light&open=first', P], ['21-pair-phone-light', 'theme=light&open=pair', P],
+  ...[['form', 'light', P], ['working', 'dark', P], ['ready', 'light', D], ['renew', 'light', P], ['failed', 'dark', P]].map(([k, t, z]) => [`22-secure-${k}-${z === P ? 'phone' : 'desktop'}-${t}`, `theme=${t}&tab=settings&open=secure,${k}`, z]),
+  ['30-320px-rooms', 'theme=light', N], ['30-320px-playing', 'theme=light&open=show,p1', N], ['30-320px-board', 'world=studio&theme=light&tab=board', N], ['31-200pct-rooms', 'theme=light', P, 2], ['31-200pct-playing', 'theme=light&open=show,p1', P, 2], ['31-200pct-board', 'world=studio&theme=light&tab=board', P, 2],
 ];
 await mkdir(outDir, { recursive: true }); let bad = 0;
 for (const [name, query, [w, h], big] of shots) {
