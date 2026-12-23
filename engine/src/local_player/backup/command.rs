@@ -56,6 +56,9 @@ fn back_up(args: impl Iterator<Item = OsString>) -> Result<String, String> {
     Ok(made(&path, &archive))
 }
 
+/// 1 January 2026. A clock before this was never set.
+pub(super) const EARLIEST_CLOCK: u64 = 1_767_225_600;
+
 pub(super) fn is_name(file: &OsString) -> bool {
     !file.is_empty() && !file.as_encoded_bytes().starts_with(b"-")
 }
@@ -77,14 +80,21 @@ fn from_folder(path: &Path, state: &Path) -> Result<Archive, String> {
     let _stopped = Stopped::new()?;
     // First, so that the key is not read in vain.
     let target = Target::new(path)?;
-    let archive = Archive {
-        time: unix_now(),
-        content: export_stopped(state, owner).map_err(identity::Error::category)?,
-    };
+    let time = unix_now();
+    // A restore compares the clock with it.
+    if time < EARLIEST_CLOCK {
+        return Err("clock_not_set".into());
+    }
+    let (opened, content) = export_stopped(state, owner).map_err(identity::Error::category)?;
+    let archive = Archive { time, content };
     if let Some(stored) = &archive.content.pairings {
         pairings_of(stored, &archive.content.key).map_err(identity::Error::category)?;
     }
-    Ok(target.write(&archive.encode()?)?)
+    let made = target.write(&archive.encode()?)?;
+    // A backup without this note is as good.
+    let pairings = made.content.pairings.as_ref();
+    let _ = opened.note_backup(time, pairings.map(|bytes| bytes.as_slice()));
+    Ok(made)
 }
 
 type Failure = (String, Option<String>);
@@ -104,7 +114,10 @@ fn from_player(path: &Path) -> Result<Archive, Failure> {
     if !matches!(answer.lan, Some(LanAnswer::Backup {})) {
         return Err(plain("invalid_response"));
     }
-    target.fill(&mut spool.file).map_err(plain)
+    let made = target.fill(&mut spool.file).map_err(plain)?;
+    // A backup without this note is as good.
+    let _ = ask(&Request::BackedUp { time: made.time });
+    Ok(made)
 }
 
 /// A name that cannot control a terminal.
@@ -130,7 +143,8 @@ plays, run these. In them, FILE is the name above.
 3. chmod 000 \"FILE\"
 Run chmod 000 on the copy too. A USB stick often cannot do that: then keep the
 whole stick like a password.
-To put it back one day, run: cassist-engine player restore
+To put it back one day, stop the player itself, and start with:
+cassist-engine player restore FILE
 ",
         date(archive.time),
         shown(path)
@@ -154,6 +168,7 @@ pub(super) const STOPPED: &str = "\
    The command \"player stop\" only ends the music and is not enough.
 2. Run: cassist-engine player backup --state FOLDER FILE
    FOLDER is the state folder of the player, with its whole path.
+   FILE is the name of a new file.
 3. Start the player.
    With the installer's service: systemctl --user start cassist-player";
 
@@ -191,6 +206,11 @@ This disk cannot protect the file from other programs of yours. USB sticks and
 memory cards often have such a file system (FAT or exFAT). Choose a folder on a
 disk with an ordinary Linux file system, such as your home folder. It also
 happens as root: run this as the user who runs the player."
+        }
+        "clock_not_set" | "identity_clock_wrong" => {
+            "\
+This computer's clock is not set. Correct the date and time.
+Then run this again."
         }
         "backup_disk_full" => "The disk is full. Free some space there. Then run this again.",
         "backup_disk_failed" => "The file could not be written. Check that disk.",
@@ -233,6 +253,7 @@ If you used it before, make the backup without the player:
 {NO_PLAYER}
 If the player is stopped on purpose, run:
 cassist-engine player backup --state FOLDER FILE
+FOLDER is its state folder, with the whole path.
 {NOT_MADE}"
             )
         }
@@ -278,8 +299,8 @@ pub(super) fn folder_problem(error: &str) -> Cow<'static, str> {
     match error {
         "runtime_directory_missing" | "runtime_directory_refused" => NO_RUNTIME.into(),
         "restore_unfinished" => "\
-A backup was not restored completely into this folder. Finish that first, with
-the same file and the same options: cassist-engine player restore"
+A backup was not restored completely into this folder. Finish that first: run
+\"cassist-engine player restore\" again, with the same file and the same options."
             .into(),
         "lan_lock_unavailable" => "\
 Free some space in the folder that XDG_RUNTIME_DIR names, such as

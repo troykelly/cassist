@@ -165,6 +165,25 @@ mod tests {
         let gone = Target::new(&memory.0.join("player.backup"));
         assert_eq!(gone.err(), Some("backup_disk_in_memory"));
         assert_eq!(fs::read_dir(&memory.0).unwrap().count(), 0);
+        // Whatever was cut off on the way, for example because the memory was full.
+        let archive = Archive {
+            time: 1_782_864_000,
+            content: Exported {
+                key: Zeroizing::new(b"synthetic".to_vec()),
+                certificate: Vec::new(),
+                pairings: None,
+            },
+        };
+        let whole = archive.encode().unwrap();
+        let part = scratch.0.join("part");
+        for length in [0, 1, whole.len() / 2, whole.len() - 1] {
+            fs::write(&part, &whole[..length]).unwrap();
+            let filled = Target::new(&path)
+                .unwrap()
+                .fill(&mut File::open(&part).unwrap());
+            assert_eq!(filled.err(), Some("invalid_response"), "{length}");
+            assert!(!path.exists());
+        }
         let missing = Target::new(&scratch.0.join("missing/player.backup"));
         assert_eq!(missing.err(), Some("backup_folder_missing"));
     }

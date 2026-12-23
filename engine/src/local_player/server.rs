@@ -522,7 +522,11 @@ async fn confirmed(
 ) -> Result<(), &'static str> {
     let about_pairing = matches!(
         request,
-        Request::Pair { .. } | Request::Paired {} | Request::Unpair { .. } | Request::Backup { .. }
+        Request::Pair { .. }
+            | Request::Paired {}
+            | Request::Unpair { .. }
+            | Request::Backup { .. }
+            | Request::BackedUp { .. }
     );
     // Without network control, all of them are refused anyway.
     if !about_pairing || shared.lan.is_none() {
@@ -591,7 +595,10 @@ async fn execute(
         Request::Status {} => {
             // Before the player is locked: a paired device may hold a lock of
             // the service while it asks the player.
-            let lan = shared.lan.as_ref().and_then(|lan| lan.report());
+            let lan = match &shared.lan {
+                Some(lan) => lan.full_report().await,
+                None => None,
+            };
             let player = lock_player(shared);
             return Ok(Response {
                 status: Some(StatusReport {
@@ -622,6 +629,7 @@ async fn execute(
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
         Request::Backup { file } => return Ok(network(shared)?.backup(file).await),
+        Request::BackedUp { time } => return Ok(network(shared)?.backed_up(time).await),
     };
     carry_out(shared, permit, command)
         .await

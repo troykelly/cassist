@@ -58,6 +58,10 @@ pub(super) enum Request {
     Backup {
         file: String,
     },
+    /// The backup with this time is safely on a disk.
+    BackedUp {
+        time: u64,
+    },
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -218,7 +222,7 @@ pub(super) struct StatusReport {
 
 /// Whether paired devices can reach the player. Holds no secret.
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct LanReport {
     /// `starting`, `running` or `failed`.
     pub(super) state: String,
@@ -228,6 +232,18 @@ pub(super) struct LanReport {
     /// `https://ADDRESS:PORT`, if it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) address: Option<String>,
+    /// Absent if none was made, or before the player has looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_backup: Option<LastBackup>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LastBackup {
+    /// In Unix seconds.
+    pub(super) time: u64,
+    /// A device was paired or removed since.
+    pub(super) pairings_changed: bool,
 }
 
 /// Keeps null apart from an absent field.

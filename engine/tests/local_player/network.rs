@@ -400,6 +400,97 @@ fn a_device_pairs_and_controls_the_running_player() {
     pair_and_control(fixture, &address, 3_600_000);
 }
 
+/// The computer is lost. Its successor has the backup, and the device notices only
+/// that the player was away.
+#[test]
+fn a_paired_device_connects_again_after_a_restore() {
+    let (mut fixture, address) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    assert!(fixture.status()["lan"].get("lastBackup").is_none());
+    let pair = |fixture: &Fixture| {
+        let engine = Engine::from_code(&code(fixture, &address, &["pair"]));
+        let (status, receipt) = engine.pair();
+        assert_eq!(status, 201);
+        let token = receipt["accessToken"].as_str().unwrap().to_owned();
+        (engine, token)
+    };
+    let (engine, kept) = pair(&fixture);
+    let (_, removed_before) = pair(&fixture);
+    let (_, removed_after) = pair(&fixture);
+    assert!(fixture.client(&["unpair", "2"]).0);
+
+    let file = fixture.path("player.backup");
+    let file = file.to_str().unwrap();
+    let (made, _, stderr) = fixture.client(&["backup", file]);
+    assert!(made, "{stderr}");
+    let last = || fixture.status()["lan"]["lastBackup"]["pairingsChanged"].clone();
+    assert_eq!(last(), false);
+    assert!(fixture.client(&["unpair", "3"]).0);
+    assert_eq!(last(), true);
+    fixture.signal_server(Signal::SIGTERM);
+
+    let state = fixture.path("state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(&state).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let state = state.to_str().unwrap();
+    let options = ["restore", "--state", state, "--with-pairings", file];
+    let (restored, stdout, stderr) = fixture.client(&options);
+    assert!(restored, "{stderr}");
+    assert!(stdout.contains("ID 1, control") && stdout.contains("ID 3, control"));
+    assert!(!stdout.contains("ID 2,"), "{stdout}");
+
+    fixture.start();
+    fixture.wait("network control again", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    // The same key, which the device still has from its code, and the same token.
+    assert_eq!(engine.capabilities(&kept), 200);
+    let mut device = engine.open(&kept);
+    device.start_watch();
+    assert_eq!(device.shown["state"], "stopped");
+    // As the command warns: only what was removed before the backup stays so.
+    assert_eq!(engine.capabilities(&removed_before), 401);
+    assert_eq!(engine.capabilities(&removed_after), 200);
+    let (_, log) = fixture.signal_server(Signal::SIGTERM);
+    assert_eq!(log, "", "no new key");
+}
+
+/// The player answers only once a removal is saved, and saves again before it reads.
+#[test]
+fn a_removal_beside_a_backup_is_never_lost() {
+    let (fixture, address) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    for number in 1..=4 {
+        let engine = Engine::from_code(&code(&fixture, &address, &["pair"]));
+        assert_eq!(engine.pair().0, 201);
+        let file = fixture.path(&format!("{number}.backup"));
+        let id = number.to_string();
+        let grant = engine.grant.clone();
+        let (made, is_removed) = std::thread::scope(|scope| {
+            let backup = scope.spawn(|| fixture.client(&["backup", file.to_str().unwrap()]));
+            let removed = fixture.client(&["unpair", &id]).0;
+            (backup.join().unwrap().0, removed)
+        });
+        assert!(made && is_removed);
+        // Whatever this one holds, the next one does not hold the device.
+        let next = fixture.path(&format!("{number}.next"));
+        assert!(fixture.client(&["backup", next.to_str().unwrap()]).0);
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o400)).unwrap();
+        let held = fs::read(&next).unwrap();
+        let grant_id = held
+            .windows(grant.len())
+            .any(|part| part == grant.as_bytes());
+        assert!(!grant_id, "the secret of a code is never in it");
+        let id = format!("\"number\":{number},");
+        assert!(!held.windows(id.len()).any(|part| part == id.as_bytes()));
+    }
+}
+
 /// Real files and a real decoder. Only the sound card is missing.
 #[test]
 #[ignore = "needs /usr/bin/ffmpeg with a FLAC encoder"]

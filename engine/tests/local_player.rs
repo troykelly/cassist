@@ -1346,9 +1346,20 @@ fn a_stopped_player_is_backed_up_and_restored() {
     let (made, _, stderr) = fixture.client(&["backup", "--state", &state, &file]);
     assert!(!made && stderr.contains("The player runs."), "{stderr}");
     assert!(fixture.client(&["backup", &file]).0);
-    let restore = ["restore", "--state", &state, "--with-pairings", &file];
-    let (restored, _, stderr) = fixture.client(&restore);
-    assert!(!restored && stderr.contains("The player runs."), "{stderr}");
+    // It would have to open the file, and a helper could read it then.
+    let changed = |path: &str| {
+        let found = fs::metadata(path).unwrap();
+        (found.mode(), found.ctime(), found.ctime_nsec())
+    };
+    let before = changed(&file);
+    for restore in [
+        &["restore", "--state", &state, "--with-pairings", &file][..],
+        &["restore", &file],
+    ] {
+        let (restored, _, stderr) = fixture.client(restore);
+        assert!(!restored && stderr.contains("The player runs."), "{stderr}");
+        assert_eq!(changed(&file), before);
+    }
     fixture.signal_server(Signal::SIGTERM);
 
     let (made, _, stderr) = fixture.client(&["backup", "--state", &state, &second]);
@@ -1410,6 +1421,39 @@ fn an_ordinary_folder_is_left_alone() {
     assert!(!file.exists());
     assert_eq!(fs::metadata(&folder).unwrap().mode() & 0o7777, 0o700);
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+}
+
+/// Killed at any moment, it leaves at most a file that nobody can open and that is
+/// not taken for a backup, and the next try works.
+#[test]
+fn a_killed_backup_leaves_nothing_to_read() {
+    let (fixture, _) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    for wait in [0, 2, 5, 10, 20, 40] {
+        let file = fixture.path(&format!("{wait}.backup"));
+        let mut command = fixture.command();
+        command.arg("backup").arg(&file);
+        let mut child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let child = child.as_mut().unwrap();
+        std::thread::sleep(Duration::from_millis(wait));
+        let _ = child.kill();
+        child.wait().unwrap();
+        if let Ok(found) = fs::metadata(&file) {
+            assert_eq!(found.mode() & 0o7777, 0);
+            fs::remove_file(&file).unwrap();
+        }
+        let (made, _, stderr) = fixture.client(&["backup", file.to_str().unwrap()]);
+        assert!(made, "{wait}: {stderr}");
+        // Whatever is left beside the socket is empty.
+        for entry in fs::read_dir(fixture.runtime.join("cassist")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().starts_with("backup-") {
+                assert_eq!(entry.metadata().unwrap().len(), 0);
+            }
+        }
+    }
 }
 
 #[test]

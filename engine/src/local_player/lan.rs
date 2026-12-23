@@ -10,7 +10,7 @@ use super::{
     audio::{self, try_limits, Helpers, Limits, Trial},
     backup::{spool, Archive},
     identity::{self, Access, Folder},
-    protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Response},
+    protocol::{LanAnswer, LanReport, LastBackup, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
     LanListener, LanOptions,
 };
@@ -225,6 +225,9 @@ pub(super) struct Lan {
     moved_with: Arc<AtomicU32>,
     /// The private directory of the socket.
     runtime: PathBuf,
+    /// The time and the pairings of the backup that was handed over last, until the
+    /// command says that it is on a disk.
+    exported: Mutex<Option<(u64, Option<Zeroizing<Vec<u8>>>)>>,
     /// Locked exclusively while the state folder is opened, and then shared with
     /// every helper. `None` if it could not be made.
     barrier: Option<File>,
@@ -377,6 +380,7 @@ impl Lan {
             latest_code: Mutex::default(),
             moved_with: Arc::default(),
             runtime: PathBuf::new(),
+            exported: Mutex::default(),
             barrier: None,
             claimed: OnceLock::new(),
             limits: OnceLock::new(),
@@ -775,6 +779,7 @@ impl Lan {
             state: state.to_owned(),
             reason,
             address: known.map(|address| format!("https://{address}")),
+            last_backup: None,
         })
     }
 
@@ -883,6 +888,43 @@ impl Lan {
         }))
     }
 
+    /// The report with the last backup, which needs the disk. Left out if that is
+    /// slow, as `status` must always answer.
+    pub(super) async fn full_report(&self) -> Option<LanReport> {
+        let mut report = self.report()?;
+        if let Some(Ok(folder)) = self.claimed.get() {
+            let folder = Arc::clone(folder);
+            let look = on_a_thread(move || folder.last_backup());
+            let found = timeout(Duration::from_millis(200), look).await;
+            let found = found.ok().and_then(Result::ok).flatten();
+            report.last_backup = found.map(|(time, pairings_changed)| LastBackup {
+                time,
+                pairings_changed,
+            });
+        }
+        Some(report)
+    }
+
+    /// The backup of that time is safely on a disk.
+    pub(super) async fn backed_up(&self, time: u64) -> Response {
+        let made = lock(&self.exported).take();
+        let folder = self.with_service(|running| Ok(Arc::clone(&running.folder)));
+        let noted = match (made.filter(|made| made.0 == time), folder) {
+            (Some((_, pairings)), Ok(folder)) => {
+                on_a_thread(move || {
+                    let pairings = pairings.as_ref().map(|bytes| bytes.as_slice());
+                    folder.note_backup(time, pairings).is_ok()
+                })
+                .await
+            }
+            _ => Ok(false),
+        };
+        respond(match noted {
+            Ok(true) => Ok(LanAnswer::Backup {}),
+            _ => Err("backup_not_noted".into()),
+        })
+    }
+
     /// Writes everything that a restore needs into the file that the command made.
     pub(super) async fn backup(&self, file: String) -> Response {
         respond(self.save_and_export(file).await)
@@ -909,11 +951,18 @@ impl Lan {
             };
             let content = archive.encode()?;
             let mut file = spool::take(&runtime, &file, owner).map_err(|_| NOT_MADE)?;
-            file.write_all(&content).map_err(|_| NOT_MADE)
+            // For example, the memory is full. The file is gone with this process and
+            // the command, and the command reports nothing.
+            file.write_all(&content)
+                .map_err(|_| "backup_spool_failed")?;
+            Ok(archive.content.pairings)
         });
         let left = end.saturating_duration_since(Instant::now()) + SETTLE_WAIT;
         match timeout(left, written).await {
-            Ok(Ok(Ok(()))) => Ok(LanAnswer::Backup {}),
+            Ok(Ok(Ok(pairings))) => {
+                *lock(&self.exported) = Some((time, pairings));
+                Ok(LanAnswer::Backup {})
+            }
             // Network control itself still runs.
             Ok(Ok(Err(category))) => Err(category.into()),
             Ok(Err(_)) | Err(_) => Err(NOT_MADE.into()),

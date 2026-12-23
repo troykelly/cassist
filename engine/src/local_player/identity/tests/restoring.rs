@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::lan::{ClockSample, PairingStore};
-use restore::{Restore, Restored, RESTORING};
-use sha2::{Digest, Sha256};
+use restore::{Failed, Restore, Restored, RESTORING};
 
 /// Another player, and what a backup of it holds.
 struct Backup {
@@ -48,7 +47,8 @@ impl Backup {
 
     fn run(&self, state: &Synthetic, with_pairings: bool) -> Result<Restored, Error> {
         let user = current_user().unwrap();
-        self.restore(with_pairings).run(&state.path(""), user)
+        let run = self.restore(with_pairings).run(&state.path(""), user);
+        run.map_err(|failed| failed.error)
     }
 }
 
@@ -350,9 +350,12 @@ fn a_failure_with_the_key_in_place_closes_the_folder() {
     let renamed = steps.iter().rposition(|&step| step == Step::Rename);
     let state = Synthetic::new();
     fault::start(Some((renamed.unwrap() + 1, Fault::Fail(Errno::EIO))));
-    let failed = backup.run(&state, true);
+    let user = current_user().unwrap();
+    let failed = backup.restore(true).run(&state.path(""), user);
     fault::finish();
-    assert_eq!(failed, Err(Error::Unavailable(Errno::EIO)));
+    let error = Error::Unavailable(Errno::EIO);
+    let is_begun = true;
+    assert_eq!(failed, Err(Failed { error, is_begun }));
     assert_eq!(mode(&state), 0o400);
     assert_eq!(backup.run(&state, true), Ok(Restored::Finished));
 }
@@ -368,13 +371,20 @@ fn refuses_what_does_not_fit_and_touches_nothing() {
         ..backup.restore(true)
     };
     let refused = Err(Error::Pairings("pairing_store_other_identity"));
-    assert_eq!(mixed.run(&state.path(""), user), refused);
+    let error = |run: Result<Restored, Failed>| {
+        run.map_err(|failed| {
+            assert!(!failed.is_begun);
+            failed.error
+        })
+    };
+    assert_eq!(error(mixed.run(&state.path(""), user)), refused);
     let damaged = Zeroizing::new(b"no key".to_vec());
     let damaged = Restore {
         key: &damaged,
         ..backup.restore(false)
     };
-    assert_eq!(damaged.run(&state.path(""), user), Err(Error::KeyDamaged));
+    let damaged = error(damaged.run(&state.path(""), user));
+    assert_eq!(damaged, Err(Error::KeyDamaged));
     assert_eq!(fs::read_dir(state.path("")).unwrap().count(), 0);
 
     state.mode("", 0o755);
@@ -383,7 +393,7 @@ fn refuses_what_does_not_fit_and_touches_nothing() {
     let used = open_when_free(&state.path(""), user, Access::Closed, || true).unwrap();
     assert_eq!(backup.run(&state, true), Err(Error::InUse));
     drop(used);
-    let missing = backup.restore(true).run(&state.path("missing"), user);
+    let missing = error(backup.restore(true).run(&state.path("missing"), user));
     assert!(matches!(
         missing,
         Err(Error::StateMissing | Error::UnsafeDirectory)

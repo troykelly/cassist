@@ -11,37 +11,56 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// The owner may read it only for this moment. It is shut again also if it was not
-/// before, for example because it is a copy, or because this was killed once.
+/// Call it only while no player and no helper runs: the owner may read the file for
+/// a moment here, and they have the same rights. It is shut again also if it was not
+/// before, for example because it is a copy, or because this was killed once. A file
+/// that is no backup keeps its mode.
 pub(in crate::local_player) fn read(
     path: &Path,
     owner: u32,
 ) -> Result<(Archive, [u8; 32]), &'static str> {
+    const UNREADABLE: &str = "backup_file_unreadable";
     let failed = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => "backup_file_missing",
-        _ => "backup_file_unreadable",
+        _ => UNREADABLE,
     };
     let found = std::fs::symlink_metadata(path).map_err(failed)?;
     if !found.is_file() || found.uid() != owner {
-        return Err("backup_file_unreadable");
+        return Err(UNREADABLE);
     }
-    // A disk without modes refuses or forgets it, and lets everybody read.
-    let _ = std::fs::set_permissions(path, Permissions::from_mode(0o400));
+    let before = found.mode() & 0o7777;
+    if before & 0o400 == 0 {
+        // A disk without modes refuses or forgets it, and lets everybody read.
+        let _ = std::fs::set_permissions(path, Permissions::from_mode(0o400));
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
-        .open(path);
-    let shut = |file: &File| file.set_permissions(Permissions::from_mode(0o0));
-    let file = file.map_err(failed)?;
-    let _ = shut(&file);
-    if !file.metadata().is_ok_and(|file| file.is_file()) {
-        return Err("backup_file_unreadable");
-    }
+        .open(path)
+        .map_err(|error| {
+            let _ = std::fs::set_permissions(path, Permissions::from_mode(before));
+            failed(error)
+        })?;
+    let shut = |mode| file.set_permissions(Permissions::from_mode(mode));
+    let _ = shut(0o0);
     // Never grows, which would leave a copy of the key behind.
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FILE + 2));
-    let mut content = file.take(MAX_FILE as u64 + 1);
-    content.read_to_end(&mut bytes).map_err(failed)?;
-    Archive::decode(&bytes)
+    let mut content = (&file).take(MAX_FILE as u64 + 1);
+    let is_same = file
+        .metadata()
+        .is_ok_and(|now| (now.dev(), now.ino()) == (found.dev(), found.ino()));
+    if !is_same || content.read_to_end(&mut bytes).is_err() {
+        let _ = shut(before);
+        return Err(UNREADABLE);
+    }
+    let archive = Archive::decode(&bytes);
+    if archive
+        .as_ref()
+        .is_err_and(|error| *error == "backup_file_unknown")
+    {
+        let _ = shut(before);
+    }
+    archive
 }
 
 #[cfg(test)]
@@ -76,7 +95,10 @@ mod tests {
         symlink(&path, scratch.0.join("link")).unwrap();
         assert_eq!(error("link"), Some("backup_file_unreadable"));
         assert_eq!(read(&path, owner + 1).err(), Some("backup_file_unreadable"));
-        fs::write(scratch.0.join("other"), "something else entirely").unwrap();
-        assert_eq!(error("other"), Some("backup_file_unknown"));
+        let letter = scratch.0.join("letter");
+        fs::write(&letter, "something else entirely").unwrap();
+        fs::set_permissions(&letter, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(error("letter"), Some("backup_file_unknown"));
+        assert_eq!(fs::metadata(&letter).unwrap().mode() & 0o7777, 0o644);
     }
 }

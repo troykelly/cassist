@@ -13,7 +13,6 @@
 
 use super::*;
 use crate::lan::{check_stored, PairedController};
-use sha2::{Digest, Sha256};
 
 /// The sticky bit means nothing here, but no player accepts it.
 pub(super) const RESTORING: u32 = 0o1700;
@@ -35,6 +34,13 @@ pub(in crate::local_player) struct Restore<'a> {
     pub(in crate::local_player) with_pairings: bool,
     /// Tells one backup from another.
     pub(in crate::local_player) id: [u8; 32],
+}
+
+/// Why a restore failed, and whether it had begun to change the folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::local_player) struct Failed {
+    pub(in crate::local_player) error: Error,
+    pub(in crate::local_player) is_begun: bool,
 }
 
 /// Whose pairings are there now.
@@ -101,7 +107,17 @@ impl Restore<'_> {
 
     /// Call it only with the locks of the runtime folder held, so that no player
     /// and no helper runs. `state` must exist. It is closed after a success.
-    pub(in crate::local_player) fn run(&self, state: &Path, owner: u32) -> Result<Restored, Error> {
+    pub(in crate::local_player) fn run(
+        &self,
+        state: &Path,
+        owner: u32,
+    ) -> Result<Restored, Failed> {
+        let mut is_begun = false;
+        let restored = self.try_run(state, owner, &mut is_begun);
+        restored.map_err(|error| Failed { error, is_begun })
+    }
+
+    fn try_run(&self, state: &Path, owner: u32, is_begun: &mut bool) -> Result<Restored, Error> {
         // Nothing is touched if the backup itself does not fit together.
         Key::parse(self.key.clone())?;
         if let Some(stored) = self.pairings {
@@ -137,7 +153,7 @@ impl Restore<'_> {
         if is_other_folder(&state)? {
             return Err(Error::NotEmpty);
         }
-        let restored = self.put_back(&state, before, owner);
+        let restored = self.put_back(&state, before, owner, is_begun);
         // Also after a failure, a helper must not find a key.
         if restored.is_err() && holds_key(&state) {
             let _ = set_mode(&state, CLOSED);
@@ -145,7 +161,13 @@ impl Restore<'_> {
         restored
     }
 
-    fn put_back(&self, state: &File, before: u32, owner: u32) -> Result<Restored, Error> {
+    fn put_back(
+        &self,
+        state: &File,
+        before: u32,
+        owner: u32,
+        is_begun: &mut bool,
+    ) -> Result<Restored, Error> {
         // With a key in it, it must not look like an unfinished restore.
         let look = match has_identity(state)? && before != RESTORING {
             true => OPEN,
@@ -159,6 +181,7 @@ impl Restore<'_> {
                 return Err(error);
             }
         };
+        *is_begun = true;
         if found.is_finished {
             set_mode(state, CLOSED)?;
             sync_state(state)?;
@@ -186,9 +209,11 @@ impl Restore<'_> {
             replace_private(&pairings, NEW_MARK, MARK, owner, &self.mark())?;
         }
         sync_state(state)?;
+        // Also those that an earlier attempt wrote: a disk can report only once that it
+        // lost something.
         if let Some(stored) = self
             .pairings
-            .filter(|_| self.with_pairings && !found.has_stored)
+            .filter(|_| self.with_pairings && !found.is_other)
         {
             replace_private(&pairings, NEW_PAIRINGS, PAIRINGS, owner, stored)?;
         }

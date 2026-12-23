@@ -4,8 +4,8 @@
 use crate::local_player::{identity, protocol::socket_directory};
 use std::{fs::File, time::Duration};
 
-/// While this exists, no player can start, and no helper of an earlier one is left
-/// that has the locks. A player that starts now keeps network control off.
+/// While this exists, no player can start: it says that another one is running. And
+/// no helper of an earlier one is left that has the locks.
 pub(in crate::local_player) struct Stopped {
     /// The lock that every player takes, also one without network control.
     _player: File,

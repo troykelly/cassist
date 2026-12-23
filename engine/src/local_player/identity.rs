@@ -37,6 +37,7 @@ use ring::{
     },
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     ffi::OsString,
@@ -63,6 +64,8 @@ mod tests;
 /// PKCS#8 with the public key, which shows damage to either half.
 const KEY: &str = "key.der";
 const CERTIFICATE: &str = "certificate.der";
+/// When the last backup was made. Only a help for the owner.
+const BACKED_UP: &str = "backup.time";
 /// One name is enough: the lock on the directory admits a single writer.
 const TEMPORARY: &str = "new.tmp";
 /// What the LAN service accepts, and far more than either file needs.
@@ -528,6 +531,23 @@ impl Folder {
         remove_private(&self.identity, TEMPORARY, self.owner)
     }
 
+    /// Notes that a backup was made at `time`, in Unix seconds, and of which pairings.
+    pub(super) fn note_backup(&self, time: u64, pairings: Option<&[u8]>) -> Result<(), Error> {
+        let note = format!("{time} {}\n", fingerprint(pairings));
+        self.replace(BACKED_UP, note.as_bytes())
+    }
+
+    /// The time of the last backup, and whether the pairings were changed since.
+    /// `None` if there is none, or if the note cannot be read.
+    pub(super) fn last_backup(&self) -> Option<(u64, bool)> {
+        let note = self.read(BACKED_UP).ok()??;
+        let note = std::str::from_utf8(&note).ok()?.strip_suffix('\n')?;
+        let (time, saved) = note.split_once(' ')?;
+        let pairings = restore::read_pairings(&self.pairings, self.owner).ok()?;
+        let changed = saved != fingerprint(pairings.as_ref().map(|bytes| bytes.as_slice()));
+        Some((time.parse().ok()?, changed))
+    }
+
     /// What a backup holds of this folder. Never makes anything.
     pub(super) fn export(&self) -> Result<Exported, Error> {
         let key = match self.read(KEY)? {
@@ -544,9 +564,23 @@ impl Folder {
     }
 }
 
-/// What a backup holds, of a folder that no player uses. Makes nothing, and does not
+/// Tells which devices the stored pairings name. The file itself also changes with
+/// each start.
+fn fingerprint(pairings: Option<&[u8]>) -> String {
+    let ids = pairings.and_then(|stored| crate::lan::stored_grants(stored));
+    let mut digest = Sha256::new();
+    for id in ids.unwrap_or_default() {
+        digest.update(id.as_bytes());
+        digest.update(b"\n");
+    }
+    let digest = digest.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// What a backup holds, of a folder that no player uses. Makes no
+/// key, at most the folder for the pairings, and does not
 /// touch a folder without a key: it may be another one, named by mistake.
-pub(super) fn export_stopped(state: &Path, owner: u32) -> Result<Exported, Error> {
+pub(super) fn export_stopped(state: &Path, owner: u32) -> Result<(Folder, Exported), Error> {
     let path: PathBuf = state.components().collect();
     let found = open(&path, FOLDER, Mode::empty()).map_err(|error| match error {
         Errno::ENOENT => Error::StateMissing,
@@ -559,7 +593,8 @@ pub(super) fn export_stopped(state: &Path, owner: u32) -> Result<Exported, Error
     }
     drop(found);
     let folder = Folder::open(state, owner, Access::Closed, || true)?.settle()?;
-    folder.export()
+    let exported = folder.export()?;
+    Ok((folder, exported))
 }
 
 /// The content of the files, each as it is stored.

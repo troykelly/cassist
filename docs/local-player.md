@@ -285,9 +285,9 @@ If `pairings-old` already exists, use another unused name. Change nothing else i
 state folder. Its folder `identity` holds the player's key.
 
 The player closes its state folder (mode 0400) and leaves it so when it stops. Then not
-even your own programs can look inside. To change something in it, or to make a backup,
-stop the player and run `chmod 700` on the folder first. A backup of the closed folder is
-empty, so check that yours has the file `identity/key.der`. Never run `chmod` on it while
+even your own programs can look inside. To change something in it,
+stop the player and run `chmod 700` on the folder first. A backup program saves the closed
+folder empty, so use [`player backup`](#backup). Never run `chmod` on it while
 the player runs: network control then ends until the next start. The player closes the
 folder again when it starts.
 
@@ -310,6 +310,55 @@ and says `state_directory_not_ready`. The second lock is for a disk that is too 
 the first one. It does not help if you delete `helpers` or start the next player with
 another `XDG_RUNTIME_DIR`. If it cannot be made, network control stays off and says
 `lan_lock_unavailable`.
+
+#### Backup
+
+Without a backup, a lost disk means a new key: every device must be paired again. Make one
+while the player runs with network control:
+
+```sh
+cassist-engine player backup "$HOME/cassist-player.backup"
+```
+
+If the player is stopped, name its state folder:
+
+```sh
+cassist-engine player backup --state "$HOME/cassist-state" "$HOME/cassist-player.backup"
+```
+
+**The file holds the player's secret key.** Whoever can read it can pretend to be your player.
+Keep it like a password: never in a shared or synced folder, and best not only on this
+computer. It has the mode 0000, so that no program can open it, not even a music file that took
+over `ffmpeg`. To copy it, run `chmod 400` on it, copy it, and run `chmod 000` on both files. A
+USB stick often cannot do that: then keep the whole stick like a password.
+
+Make a new backup after you pair or remove a device. `status` shows when the last one was made,
+and whether the pairings were changed since. It cannot know whether that file still exists.
+
+To put a backup back, stop the player itself, and **keep it stopped until the restore has
+ended**. The command opens the file for a moment, and refuses while the player runs. Then run this, which only explains and changes nothing:
+
+```sh
+cassist-engine player restore "$HOME/cassist-player.backup"
+```
+
+You then choose one of two ways. The state folder must have no key: an existing one is never
+replaced.
+
+- `--with-pairings`: the devices of the backup may connect again. **That includes a device that
+  you removed after the backup,** so remove it again. Pairings keep their old end, at most 30
+  days after the backup.
+- `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
+  player on each device, and pair it again.
+
+If a restore is interrupted, run it again with the same file and the same options: that also
+closes the file of the backup, which can stay readable then. Until it has
+ended, no player starts network control with that folder. Afterwards, start the player by hand
+with `--state` and `--lan-address`: the installer's service does not use them yet.
+
+Use a backup only if the old player is gone. Two players with the same key cannot be told apart,
+and a device that you remove from one stays paired with the other. **If the file or the computer
+was stolen, do not restore it:** [make a new key](#if-the-key-may-be-known-to-others).
 
 #### If you used `default` or a sound server
 

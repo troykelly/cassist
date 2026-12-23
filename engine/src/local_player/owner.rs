@@ -629,6 +629,16 @@ Wait a few seconds. Then run this again."
     if let Some(address) = address {
         let _ = write!(text, "\nIts address is:\n{address}");
     }
+    if lan.state == "running" {
+        text.push_str(&match &lan.last_backup {
+            None => "\nThere is no backup of its key. See: cassist-engine player backup".to_owned(),
+            Some(last) if last.pairings_changed => format!(
+                "\nLast backup: {} UTC. A device was paired or removed since. Make a new one.",
+                date(last.time)
+            ),
+            Some(last) => format!("\nLast backup: {} UTC.", date(last.time)),
+        });
+    }
     text.push('\n');
     text
 }

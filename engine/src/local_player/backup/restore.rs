@@ -2,7 +2,7 @@
 //! `player restore`, and what it tells the owner.
 
 use super::{
-    command::{folder_problem, is_name, show, shown},
+    command::{folder_problem, is_name, show, shown, EARLIEST_CLOCK},
     source::read,
     stopped::Stopped,
     Archive,
@@ -10,10 +10,7 @@ use super::{
 use crate::{
     lan::{PairedController, Permission},
     local_player::{
-        identity::{
-            self,
-            restore::{pairings_of, Restore, Restored},
-        },
+        identity::restore::{pairings_of, Restore, Restored},
         owner::{date, unix_now},
         protocol::current_user,
     },
@@ -25,9 +22,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// 1 January 2026. A clock before this was never set.
-const EARLIEST_CLOCK: u64 = 1_767_225_600;
 const DAY: u64 = 24 * 60 * 60;
+/// How far the time in the pairings may be ahead of the clock at a start.
+const YEAR: u64 = 365 * DAY;
 
 pub(in crate::local_player) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     show(restore(args))
@@ -67,6 +64,9 @@ fn restore(args: impl Iterator<Item = OsString>) -> Result<String, String> {
     // This process holds the key.
     nix::sys::prctl::set_dumpable(false).map_err(|_| refused("internal"))?;
     let owner = current_user().map_err(refused)?;
+    // First, also if this only explains: the file can be read for a moment below, and
+    // no helper of a player may run then.
+    let _stopped = Stopped::new().map_err(refused)?;
     let (archive, id) = read(&options.file, owner).map_err(refused)?;
     let (Some(state), Some(with_pairings)) = (&options.state, options.with_pairings) else {
         return Err(choices(&options.file, &archive));
@@ -79,13 +79,16 @@ fn restore(args: impl Iterator<Item = OsString>) -> Result<String, String> {
         Some(stored) if with_pairings => {
             let found = pairings_of(stored, &archive.content.key);
             let (listed, latest) = found.map_err(|error| refused(error.category()))?;
+            // The next start would refuse such pairings.
+            if latest > now.saturating_add(YEAR) {
+                return Err(refused("pairing_stored_clock_ahead"));
+            }
             let now = now.max(latest);
             let valid = |entry: &PairedController| entry.expires_at_unix_seconds > now;
             listed.into_iter().filter(valid).collect()
         }
         _ => Vec::new(),
     };
-    let _stopped = Stopped::new().map_err(refused)?;
     let restored = Restore {
         key: &archive.content.key,
         certificate: &archive.content.certificate,
@@ -98,7 +101,10 @@ fn restore(args: impl Iterator<Item = OsString>) -> Result<String, String> {
         id,
     }
     .run(state, owner)
-    .map_err(|error: identity::Error| refused(error.category()))?;
+    .map_err(|failed| match failed.is_begun {
+        true => begun(failed.error.category()),
+        false => refused(failed.error.category()),
+    })?;
     Ok(done(restored, with_pairings, &listed))
 }
 
@@ -111,48 +117,67 @@ This backup was made on {time} UTC:
 Nothing was changed yet. Use it only if the old player is gone: two players with
 the same key cannot be told apart. If this file or the old computer was stolen,
 do not use it: make a new key instead, see the player's guide.
-Stop the player itself, and keep it stopped until this has ended. Then choose:
-- Your devices work again at once. But a device that you removed after that day
-  gets its access back:
+1. Stop the player itself: press Ctrl+C where it runs, or use
+   systemctl --user stop cassist-player
+   The command \"player stop\" only ends the music. Keep it stopped until the
+   restore has ended.
+2. Choose a state folder with no key in it, with its whole path. To make one:
+   mkdir -m 700 FOLDER
+3. Run one of these. FILE is the name above.
+- The pairings come back. But a device that you removed after that day gets its
+  access back. With a new address, enter it on each device (Home Assistant then
+  needs Reconfigure and a new code):
   cassist-engine player restore --state FOLDER --with-pairings FILE
 - Only the key comes back, and you pair every device again. Choose this after
   you lost a device:
   cassist-engine player restore --state FOLDER --without-pairings FILE
-FOLDER is the state folder of the player, with its whole path. It must have no
-key. To make a new one, run: mkdir -m 700 FOLDER
 ",
         shown(file)
     )
 }
 
 const START: &str = "\
-Now start the player.
-   With the installer's service: systemctl --user start cassist-player
+Now start the player by hand, with --state FOLDER and --lan-address, where
+FOLDER is the one that you restored into. The installer's service does not use
+these options.
 ";
 
 fn done(restored: Restored, with_pairings: bool, listed: &[PairedController]) -> String {
     let mut text: String = match restored {
-        Restored::Finished => "This key is in the folder already. Everything is done.\n".into(),
         Restored::FinishedWithoutPairings => "\
-This key is in the folder already, but no pairings are there. Pair your devices
-again. The pairings of the backup were not put back, because they can be older.
+This key is in the folder already, but no pairings are there. The pairings of
+the backup were not put back: some may have been removed since. Once the player
+runs, pair your devices again.
 "
         .into(),
         Restored::Kept => "\
 The key is back. There were pairings in the folder already, and they were kept.
-To see them, start the player, and run: cassist-engine player paired
+Once the player runs, \"cassist-engine player paired\" lists them.
 "
         .into(),
-        Restored::FromBackup if !with_pairings => {
-            "The key is back. Remove the player on each device, and pair it again.\n".into()
-        }
-        Restored::FromBackup if listed.is_empty() => "\
-The key is back. The backup holds no pairing that is still valid, so pair your
-devices again.
+        Restored::FromBackup if !with_pairings => "\
+The key is back. Once the player runs, remove the player on each device, and
+pair it again.
 "
-        .to_owned(),
-        Restored::FromBackup => {
-            let mut text = String::from("The key and these pairings are back:\n\n");
+        .into(),
+        Restored::FromBackup if listed.is_empty() => "\
+The key is back. The backup holds no pairing that is still valid. Once the
+player runs, pair your devices again.
+"
+        .into(),
+        Restored::Finished if listed.is_empty() => {
+            "This key is in the folder already. Everything is done.\n".into()
+        }
+        Restored::Finished | Restored::FromBackup => {
+            let mut text = match restored {
+                Restored::Finished => String::from(
+                    "\
+This key is in the folder already. Everything is done. The backup holds these
+pairings. Those in the folder can be newer:\n
+",
+                ),
+                _ => String::from("The key and these pairings are back:\n\n"),
+            };
             for entry in listed {
                 let access = if entry.permission == Permission::Control {
                     "control"
@@ -164,8 +189,10 @@ devices again.
             }
             text.push_str(
                 "\
-\nIf you removed one of them after the backup, remove it again as soon as the
-player runs. For ID 3, for example, run: cassist-engine player unpair 3
+\nPairings made after the backup are not in it.
+If you removed one of these after the backup, or just before it, check the list
+of pairings as soon as the player runs, and remove it again. For ID 3, run:
+cassist-engine player unpair 3
 ",
             );
             text
@@ -182,6 +209,18 @@ This command needs the file of a backup. To see what it holds and what you can
 choose, run: cassist-engine player restore FILE
 Nothing was restored.
 ";
+
+/// It stopped in the middle, so "Nothing was restored" would be wrong.
+fn begun(error: &str) -> String {
+    format!(
+        "\
+{}
+The restore has begun, but not ended. Do not start the player yet. Then run the
+same command again, with the same file and the same options. It goes on.
+",
+        folder_problem(error)
+    )
+}
 
 fn refused(error: &str) -> String {
     let text = match error {
@@ -212,12 +251,18 @@ player. Nothing in it was changed. To make a new one, run: mkdir -m 700 FOLDER"
             "\
 There are pairings in this folder, and they would stay, also that of a lost
 device. To keep them, choose --with-pairings. To drop them, run chmod 700
-FOLDER, and rename its folder \"pairings\". Then run this again."
+FOLDER, and rename its folder \"pairings\" to an unused name. Then run this again."
         }
         "restore_other_begun" => {
             "\
 Another backup was not restored completely into this folder, or with the other
 choice. Use that file and that choice. Or use a new folder: mkdir -m 700 FOLDER"
+        }
+        "pairing_stored_clock_ahead" => {
+            "\
+The time in these pairings is far ahead of this computer's clock, so no player
+would accept them. If the date and time here are wrong, correct them. If they
+are right, choose --without-pairings."
         }
         "restore_clock_wrong" => {
             "\
@@ -228,8 +273,9 @@ right, choose --without-pairings."
         "already_running" => {
             return format!(
                 "\
-The player runs. Stop the player itself, and keep it stopped until this has
-ended.
+The player runs. This command opens the file of the backup, and a program of the
+player could read it then. Stop the player itself, and keep it stopped until
+this has ended.
 With the installer's service: systemctl --user stop cassist-player
 Otherwise: press Ctrl+C in the terminal where it runs.
 The command \"player stop\" only ends the music and is not enough.
@@ -277,6 +323,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_restore_does_not_say_that_nothing_was_done() {
+        for error in [
+            "identity_no_space",
+            "identity_unavailable",
+            "state_directory_entered",
+        ] {
+            let text = begun(error);
+            assert!(
+                !text.contains(NOTHING) && text.contains("not ended"),
+                "{text}"
+            );
+            assert!(text.lines().all(|line| line.len() <= 80), "{text}");
+        }
+    }
+
+    #[test]
     fn every_refusal_fits_and_says_that_nothing_was_restored() {
         for error in [
             "backup_file_missing",
@@ -289,6 +351,7 @@ mod tests {
             "restore_folder_not_empty",
             "restore_other_begun",
             "restore_clock_wrong",
+            "pairing_stored_clock_ahead",
             "already_running",
             "state_directory_missing",
             "state_directory_entered",

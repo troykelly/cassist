@@ -1873,6 +1873,14 @@ mod durable {
         Ok(now.max(stored))
     }
 
+    /// The grants that a store has saved, sorted. `None` if it cannot be read. Says
+    /// nothing about whether they are valid.
+    pub(crate) fn stored_grants(bytes: &[u8]) -> Option<Vec<String>> {
+        let mut grants = persist::grants(bytes)?;
+        grants.sort_unstable();
+        Some(grants)
+    }
+
     /// Reads what a store has saved, for example from a backup. Returns the
     /// controllers, newest first, also expired ones, and the latest time that it
     /// names. Fails if it is damaged or belongs to another `pin`.
@@ -2017,7 +2025,7 @@ mod durable {
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) use durable::check_stored;
+pub(crate) use durable::{check_stored, stored_grants};
 #[cfg(target_os = "linux")]
 pub use durable::{
     PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,
