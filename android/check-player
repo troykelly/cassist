@@ -52,13 +52,12 @@ sleeper=$(realpath -e -- "$(command -v sleep)")
 trap clean_up EXIT
 trap 'exit 1' HUP INT TERM
 
-main="$repo/android/app/src/main/java/app/cassist/android"
-player="$repo/android/app/src/player/java/app/cassist/android"
+sources="$repo/android/app/src"
 mkdir "$root/classes"
-javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$root/classes" \
-    "$main"/{WatchSocket,WatchJson,SessionWatch,LibraryBrowse,QueueCommand}.java \
-    "$main"/{ConnectionRoutePolicy,DirectLocalSession,SelectionEvents,PairingClient,LocalOrigin}.java \
-    "$player"/{Player,PairingCode,PlayerLink}.java "$repo/android/player-tests/RealPlayerTest.java"
+# javac finds the other classes that these two need.
+javac --release 17 -encoding UTF-8 -Xlint:all -Werror -implicit:class -d "$root/classes" \
+    -sourcepath "$sources/main/java:$sources/player/java" \
+    "$sources/player/java/app/cassist/android/PlayerLink.java" "$repo/android/player-tests/RealPlayerTest.java"
 
 mkdir "$root"/{home,run,state,bin,library} "$root/library"/{album,many}
 cat > "$root/bin/aplay" <<'PY'
