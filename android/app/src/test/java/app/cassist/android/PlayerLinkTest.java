@@ -116,7 +116,7 @@ public final class PlayerLinkTest {
 
     // The player
 
-    private final class Engine implements Closeable {
+    private final class Engine {
         final ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
         final Identity identity;
 
@@ -150,8 +150,6 @@ public final class PlayerLinkTest {
             client.connected();
             return peer;
         }
-
-        @Override public void close() throws IOException { server.close(); }
     }
 
     private record Asked(long id, String operation, long timeoutMs, String body) { }
@@ -387,7 +385,7 @@ public final class PlayerLinkTest {
         @Override public void lost() { note("lost"); }
 
         @Override public void close() throws IOException {
-            binding.invalidate();
+            if (binding != null) binding.invalidate();
             lane.shutdown();
         }
     }
@@ -469,5 +467,183 @@ public final class PlayerLinkTest {
         peer.event(WATCH, 1, 2);
         client.expect("track 2", "lost");
         assertEquals(List.of(), peer.rest());
+    }
+
+    // 2. Refusals
+
+    private static Map<String, Object> refusals() throws IOException {
+        return WatchJson.parse(new String(Files.readAllBytes(
+                Paths.get("../../custom_components/cassist/tests/upgrade_denial.json")), StandardCharsets.UTF_8));
+    }
+
+    private static String changed(Object text, String from, String to) {
+        assertTrue(from, ((String) text).contains(from));
+        return ((String) text).replace(from, to);
+    }
+
+    /** The answer to an upgrade, and what the app makes of it. */
+    private void answer(Engine engine, String response, Refusal refusal, long retryAfterMs) throws Exception {
+        var client = new Client(engine);
+        client.open();
+        try (var peer = engine.handshake()) {
+            peer.request();
+            peer.write(response);
+            peer.tls.shutdownOutput();
+            client.refused(refusal, retryAfterMs);
+        }
+    }
+
+    @Test public void understandsEachRefusal() throws Exception {
+        var engine = new Engine(valid);
+        var all = refusals();
+        answer(engine, (String) all.get("response"), Refusal.UNAUTHORIZED, 0);
+        answer(engine, (String) all.get("rate_limited"), Refusal.UNAVAILABLE, 1000);
+        answer(engine, (String) all.get("unavailable"), Refusal.UNAVAILABLE, 1000);
+        answer(engine, changed(all.get("unavailable"), "Retry-After: 1", "Retry-After: 86400"), Refusal.UNAVAILABLE, 86_400_000);
+        // Names of headers have no case.
+        answer(engine, changed(all.get("rate_limited"), "Retry-After", "retry-after"), Refusal.UNAVAILABLE, 1000);
+    }
+
+    @Test public void aRefusalOutsideTheContractNeedsAnUpdate() throws Exception {
+        var engine = new Engine(valid);
+        var all = refusals();
+        for (String[] change : new String[][]{{"Connection: close", "Connection: keep-alive"}, {"no-store", "no-cache"},
+                {"application/problem+json", "application/json"}, {"Content-Length: 69", "Content-Length: 68"},
+                {"Content-Length: 69", "Content-Length: 1025"}, {"Content-Length: 69", "Content-Length: +69"},
+                {"Retry-After: 1\r\n", ""}, {"Retry-After: 1", "Retry-After: 0"}, {"Retry-After: 1", "Retry-After: 86401"},
+                {"Retry-After: 1", "Retry-After: soon"}, {"Retry-After: 1", "Retry-After: 1\r\nRetry-After: 1"},
+                {"Retry-After: 1", "Retry-After: 1\r\nServer: synthetic"}, {"\"status\":429", "\"status\":428"},
+                {"\"Rate limited\"", "\"Rate Limited\""}, {"/rate_limited", "/rate-limited"}, {" 429 ", " 503 "}, {" 429 ", " 403 "},
+                {"HTTP/1.1", "HTTP/1.0"}})
+            answer(engine, changed(all.get("rate_limited"), change[0], change[1]), Refusal.UPDATE_NEEDED, 0);
+        answer(engine, changed(all.get("response"), "cassist-local", "other"), Refusal.UPDATE_NEEDED, 0);
+        answer(engine, changed(all.get("response"), "WWW-Authenticate: Bearer realm=\"cassist-local\"", "Retry-After: 1"), Refusal.UPDATE_NEEDED, 0);
+    }
+
+    @Test public void aRefusalThatStopsHalfwayIsALostConnection() throws Exception {
+        var engine = new Engine(valid);
+        String whole = (String) refusals().get("response");
+        for (int length : new int[]{0, 5, 60, whole.length() - 1}) answer(engine, whole.substring(0, length), Refusal.UNAVAILABLE, 0);
+    }
+
+    @Test public void onlyOneExactEchoNegotiates() throws Exception {
+        var engine = new Engine(valid);
+        String echo = "Cassist-Local-Player: 1\r\n";
+        for (String[] change : new String[][]{{echo, ""}, {echo, echo + echo}, {echo, echo + "cassist-local-player: 1\r\n"},
+                {echo, "Cassist-Local-Player: 2\r\n"}, {echo, "Cassist-Local-Player: 1, 1\r\n"}, {echo, "Cassist-Local-Player:\r\n"},
+                {echo, "Cassist-Local-Player : 1\r\n"}, {echo, echo + "Cassist-Session-Watch: 1\r\n"},
+                {echo, echo + "Sec-WebSocket-Extensions: permessage-deflate\r\n"}, {"cassist.app.v1", "cassist.app.v2"},
+                {"Sec-WebSocket-Accept: ", "Sec-WebSocket-Accept: A"}, {" 101 ", " 200 "}}) {
+            var client = new Client(engine);
+            client.open();
+            try (var peer = engine.handshake()) {
+                peer.write(changed(Peer.accepted(peer.request()), change[0], change[1]));
+                client.refused(Refusal.UPDATE_NEEDED, 0);
+                assertEquals(List.of(), peer.rest());
+            }
+        }
+        var client = new Client(engine);
+        client.open();
+        var peer = engine.handshake();
+        peer.write(changed(changed(Peer.accepted(peer.request()), "Cassist-Local-Player", "cassist-local-player"), "websocket", "WebSocket"));
+        peer.send(HELLO);
+        client.connected();
+    }
+
+    @Test public void theHelloMustFollowTheContract() throws Exception {
+        var engine = new Engine(valid);
+        for (String[] change : new String[][]{{"\"maxInFlight\":4", "\"maxInFlight\":1"}, {"\"version\":1", "\"version\":2"},
+                {"direct_tls", "relay"}, {"}", ",\"player\":true}"}, {"hello", "welcome"}, {INSTANCE, "engine"}, {"}", ""}}) {
+            var client = new Client(engine);
+            client.open();
+            try (var peer = engine.handshake()) {
+                peer.upgrade();
+                peer.send(changed(HELLO, change[0], change[1]));
+                client.refused(Refusal.UPDATE_NEEDED, 0);
+            }
+        }
+        var client = new Client(engine);
+        client.open();
+        try (var peer = engine.handshake()) {
+            peer.upgrade();
+            peer.frame(0x88, new byte[]{3, (byte) 233});
+            client.refused(Refusal.UNAVAILABLE, 0); // It is just going away.
+        }
+    }
+
+    @Test public void sendsNothingToAnUnprovenPeer() throws Exception {
+        for (var identity : List.of(valid, expired, early, elsewhere)) {
+            var engine = new Engine(identity);
+            var client = new Client(engine.server.getLocalPort(), identity == valid ? elsewhere.pin : identity.pin, SocketFactory.getDefault());
+            client.open();
+            assertEquals(-1, firstByte(engine));
+            client.refused(Refusal.NOT_CONFIRMED, 0);
+        }
+    }
+
+    /** The first byte that the app sends inside TLS, or -1. */
+    private static int firstByte(Engine engine) throws IOException {
+        try (var peer = engine.handshake()) { return peer.in.read(); }
+        catch (SocketTimeoutException silent) { throw new AssertionError("The connection stays open", silent); }
+        catch (IOException refused) { return -1; }
+    }
+
+    @Test public void offersNothingIfItCannotNoticeSilence() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        client.noticesSilence = false;
+        client.open();
+        assertEquals(-1, firstByte(engine));
+        client.refused(Refusal.UPDATE_NEEDED, 0);
+    }
+
+    @Test public void anUnreachablePlayerIsUnavailable() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        client.open();
+        engine.accept().close(); // Hangs up before TLS.
+        client.refused(Refusal.UNAVAILABLE, 0);
+
+        client = new Client(engine);
+        client.open();
+        var raw = engine.accept();
+        assertEquals(22, raw.getInputStream().read()); // Hangs up during TLS, with a reset.
+        raw.close();
+        client.refused(Refusal.UNAVAILABLE, 0);
+
+        for (int alert : new int[]{40, 42, 46, 80}) { // Two of these speak of a certificate. They prove nothing.
+            client = new Client(engine);
+            client.open();
+            raw = engine.accept();
+            assertEquals(22, raw.getInputStream().read());
+            raw.getOutputStream().write(new byte[]{21, 3, 3, 0, 2, 2, (byte) alert});
+            client.refused(Refusal.UNAVAILABLE, 0);
+        }
+
+        engine.server.close();
+        client = new Client(engine);
+        client.open();
+        client.refused(Refusal.UNAVAILABLE, 0);
+        client.binding.invalidate();
+        client.open();
+        client.refused(Refusal.UNAVAILABLE, 0);
+        client.binding = null;
+        client.open();
+        client.refused(Refusal.UNAVAILABLE, 0);
+    }
+
+    @Test public void silenceIsUnavailable() throws Exception {
+        var engine = new Engine(valid);
+        // One in each phase, all at once, so that this takes the time of one.
+        var inTls = new Client(engine);
+        inTls.open();
+        engine.accept();
+        var inUpgrade = new Client(engine);
+        inUpgrade.open();
+        engine.handshake().request();
+        var beforeHello = new Client(engine);
+        beforeHello.open();
+        engine.handshake().upgrade();
+        for (var client : List.of(inTls, inUpgrade, beforeHello)) client.refused(Refusal.UNAVAILABLE, 0);
     }
 }
