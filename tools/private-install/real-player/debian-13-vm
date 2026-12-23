@@ -6,7 +6,7 @@
 set -euo pipefail
 
 TESTS=8 # At least so many. Raise it with every new test.
-PROTECTION=28 # The same for the tests of the installer that need systemd 257, which no runner of GitHub has.
+PROTECTION=33 # The same for the tests of the installer that need systemd 257, which no runner of GitHub has.
 BUILD=20261217-2695
 IMAGE=debian-13-generic-amd64-$BUILD.qcow2
 URL=https://cloud.debian.org/images/cloud/trixie/$BUILD/$IMAGE

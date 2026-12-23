@@ -282,7 +282,7 @@ source, sample by sample: four formats, a folder without gaps, the part after a 
 a file after a restart of the service. After a pause of two
 seconds, more than 0.8 seconds must be silent. With network control on, `ffmpeg` and `aplay`
 must run with their limits, sound the same, and `aplay` must need nothing that is refused.
-This player is started by hand. The same machine also runs the 28 tests of the installer's
+This player is started by hand. The same machine also runs the tests of the installer's
 protection that need systemd 257, which GitHub's runners do not have.
 
 Tests with a small program in the player's place cannot see that the real player is kept
@@ -295,8 +295,9 @@ start, or a test is skipped, the check fails.
 
 It is not a required check. Debian does not sign that image: it is pinned by its SHA-512,
 as for Debian 12. A pass says nothing about a physical sound card, network control in the
-installed player, a sound server, Raspberry Pi OS or a restart of the machine. The loopback card loses up to
-50 ms at the end of a file, also with `aplay` alone, so that part is not judged.
+installed player, a sound server, Raspberry Pi OS or a restart of the machine. The loopback
+card loses up to 50 ms at the end of a file, also with `aplay` alone, so that part is not
+judged.
 
 ## Home Assistant
 
