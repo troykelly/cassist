@@ -278,8 +278,8 @@ virtual machine with Debian 13 it does what an owner does: the real installer bu
 engine and installs it, and systemd runs it with the system's `ffmpeg` and `aplay`. The
 sound goes into ALSA's loopback card, and its other end is recorded and compared with the
 source, sample by sample: four formats, a folder without gaps, the part after a jump, and
-a file after a restart of the service. A pause must be silent for about as long as it
-lasted.
+a file after a restart of the service. After a pause of two
+seconds, more than 0.8 seconds must be silent.
 
 Tests with a small program in the player's place cannot see that the real player is kept
 from its music. That happened once: the install was called healthy and could not play a

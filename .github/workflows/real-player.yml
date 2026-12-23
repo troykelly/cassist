@@ -21,6 +21,12 @@ on:
       tests_skipped:
         description: How many of them were skipped. The job fails if any was.
         value: ${{ jobs.listen.outputs.tests_skipped }}
+      protection_tests_run:
+        description: The same for the installer's tests of the protection, which need systemd 257.
+        value: ${{ jobs.listen.outputs.protection_tests_run }}
+      protection_tests_skipped:
+        description: How many of those were skipped. The job fails if any was.
+        value: ${{ jobs.listen.outputs.protection_tests_skipped }}
   pull_request:
     paths:
       - '.github/workflows/real-player.yml'
@@ -59,6 +65,8 @@ jobs:
       commit: ${{ steps.listen.outputs.commit }}
       tests_run: ${{ steps.listen.outputs.tests_run }}
       tests_skipped: ${{ steps.listen.outputs.tests_skipped }}
+      protection_tests_run: ${{ steps.listen.outputs.protection_tests_run }}
+      protection_tests_skipped: ${{ steps.listen.outputs.protection_tests_skipped }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

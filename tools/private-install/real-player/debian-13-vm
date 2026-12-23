@@ -5,7 +5,8 @@
 # Only for a throwaway GitHub runner: it installs QEMU and opens /dev/kvm to every user there.
 set -euo pipefail
 
-TESTS=6 # At least so many. Raise it with every new test.
+TESTS=8 # At least so many. Raise it with every new test.
+PROTECTION=28 # The same for the tests of the installer that need systemd 257, which no runner of GitHub has.
 BUILD=20261217-2695
 IMAGE=debian-13-generic-amd64-$BUILD.qcow2
 URL=https://cloud.debian.org/images/cloud/trixie/$BUILD/$IMAGE
@@ -132,8 +133,9 @@ until inside setup true </dev/null 2>/dev/null; do
 done
 inside setup 'timeout 2m cloud-init status --wait' </dev/null || not_ours 'The machine was not set up in time.'
 
-step 'Install in the machine what the guide for owners names'
-packages='--yes --no-install-recommends git python3 gcc libc6-dev ffmpeg alsa-utils dbus-user-session rustup >/dev/null'
+step 'Install in the machine what the guide for owners names, and two tools of the tests'
+packages='--yes --no-install-recommends git python3 gcc libc6-dev ffmpeg alsa-utils dbus-user-session rustup \
+  bubblewrap strace >/dev/null'
 twice inside setup 'sudo timeout 1m apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
   -o APT::Update::Error-Mode=any update >/dev/null' </dev/null ||
   not_ours "Debian's package list could not be fetched (two tries of 1 minute)."
@@ -171,8 +173,32 @@ echo "commit $commit, Rust $rust"
 inside player '. /etc/os-release; echo "$PRETTY_NAME, kernel $(uname -r)"; systemctl --version | head -n 1
   ffmpeg -version | head -n 1; aplay --version; aplay -l | head -n 2' </dev/null
 
-step 'Install the player and listen to it'
+step 'Test the protection with systemd 257'
 failed=0
+machine_speaks
+# shellcheck disable=SC2016 # Expanded in the machine.
+inside player 'cd cassist/tools/private-install && timeout --kill-after=30s 5m python3 -B -c "
+import sys, unittest
+import test_private_install
+found = unittest.defaultTestLoader.loadTestsFromTestCase(test_private_install.RealProtectionTest)
+result = unittest.TextTestRunner(stream=sys.stdout, verbosity=2).run(found)
+print(f\"protection_tests_run={result.testsRun} protection_tests_skipped={len(result.skipped)}\", flush=True)
+sys.exit(not result.wasSuccessful() or bool(result.skipped))" 2>&1' </dev/null | tee "$work/protection" || failed=1
+we_speak
+counted=$(grep -Ex 'protection_tests_run=[1-9][0-9]{0,3} protection_tests_skipped=[0-9]{1,4}' "$work/protection") || counted=
+if [[ -z $counted || $counted == *$'\n'* ]]; then
+  echo '::error::No test of the protection was counted.'
+  failed=1
+else
+  ran=${counted% *}
+  if ((${ran#*=} < PROTECTION)); then
+    echo "::error::Only ${ran#*=} tests of the protection ran, not $PROTECTION."
+    failed=1
+  fi
+  printf '%s\n' "$ran" "${counted#* }" >>"$GITHUB_OUTPUT"
+fi
+
+step 'Install the player and listen to it'
 inside player 'CASSIST_THROWAWAY_MACHINE=yes timeout --kill-after=30s 14m python3 -I -B \
   cassist/tools/private-install/real-player/test_real_player.py cassist 2>&1' </dev/null | tee "$work/result" || failed=1
 we_speak
