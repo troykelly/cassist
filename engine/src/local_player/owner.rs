@@ -723,9 +723,8 @@ Until this is solved, a damaged music file could reach the player's key.";
     const BACKUP: &str = "\
 Do you have a backup of the player? Stop the player itself, and run:
 cassist-engine player restore FILE
-It explains the next steps. Without a backup, use a new, empty state folder and
-pair your devices again. With the installer: run its commands \"lan off\",
-\"lan new-key\", then \"lan on --address ADDRESS\".
+It explains the next steps. Without a backup, make a new key and pair your
+devices again: see the player's guide.
 After a restore, check the list of pairings: devices that you removed since that
 backup may be paired again.";
     const CLOCK: &str = "Correct the date and time.";
@@ -773,41 +772,28 @@ To check, run: cassist-engine player status",
         ),
         "lan_helpers_not_protected" => (
             "\
-This computer's system cannot limit what ffmpeg may do, so music plays without
-these limits. If there is already a key in the player's state folder, treat it
-as exposed from now on: a damaged music file could have read it.",
+The music plays. This computer's system cannot limit what ffmpeg may do, and
+network control needs that. A damaged music file could read the player's key.",
             Follow(
                 "\
-The music plays, and you need to do nothing to keep it playing. If you had
-paired devices, remove the player on each of them now: they still trust the key.
-Without network control:
-- With the installer: run its command \"lan off\". The key stays, so still treat
-  it as exposed. This message may stay too.
-- Otherwise: start the player without --state, --lan-address and --lan-listener.
-  That ends this message, but the key is just as exposed.
+If you had paired devices, remove the player on each of them.
 Network control needs 64-bit Linux on an ARM or Intel/AMD processor, and a
-container or service must allow programs to limit themselves. Once that is so:
-1. Restart this computer. That ends programs that are left over and still run.
-2. Give the player a new, empty state folder, and pair each device again.
-   With the installer: run its commands \"lan off\", \"lan new-key\", then
-   \"lan on --address ADDRESS\".
-   Otherwise start the player with --state and the new folder. If it has
-   --lan-listener none, use --lan-address instead.",
+container or service must allow programs to limit themselves. Once that is so,
+make a new key: see the player's guide. Then start the player again.",
             ),
         ),
         "lan_key_unprotected" => (
             "\
 No music plays. This system cannot limit what ffmpeg may do, and the player
-could not close its state folder. Without limits, a damaged music file could
-read the player's key there.",
+could not close its state folder. A damaged music file could read its key there.",
             Follow(
                 "\
-To hear music again at once:
-- With the installer: run its command \"lan off\". It also starts the player.
-- Otherwise: press Ctrl+C in the terminal where the player runs. Then start the
-  player without the options --state, --lan-address and --lan-listener.
-Then treat the key as exposed: on each device, remove the player. Network
-control cannot be used on this system, so do not pair again.",
+To hear music again:
+- With the installer: run its command \"lan off\".
+- Otherwise: press Ctrl+C in the terminal where the player runs.
+  Then start the player without --state, --lan-address and --lan-listener.
+If you had paired devices, remove the player on each of them. Network control
+cannot be used on this system.",
             ),
         ),
         "lan_helpers_unclear" => (
@@ -824,43 +810,25 @@ busy, and starting the player again is enough.",
 2. Wait until this computer is less busy, then start the player.
    With the installer's service: systemctl --user start cassist-player
 Only if tracks fail and \"status\" shows decoder_limits: install the ffmpeg
-package of your distribution, then do steps 1 and 2 again.
-If that does not help, you can do without network control:
-- With the installer: run its command \"lan off\". It keeps the limits if it can,
-  so tracks that fail with decoder_limits may still fail. Unless it says that
-  the limits are on, treat the key as exposed.
-- Otherwise: do step 1, and start the player without --state, --lan-address and
-  --lan-listener. That takes the limits away, so treat the key as exposed.
-If the key counts as exposed, remove the player on each device. Before you use
-network control again, restart this computer. Then, with the installer, run its
-commands \"lan off\", \"lan new-key\" and \"lan on --address ADDRESS\". Otherwise
-use a new, empty state folder.",
+package of your distribution, then do steps 1 and 2 again.",
             ),
         ),
         "lan_sound_not_direct" => (
             "\
-The music plays. The player uses a sound server, or a device that can lead to
-one. Network control works only with a sound card that the player uses directly.
-Until then, aplay runs without limits. A key that is already in the player's
-state folder counts as exposed.",
+The music plays. Network control works only with a sound card that the player
+uses directly, and not with a sound server.",
             Follow(
                 "\
-To stay with this device, change nothing: --state keeps the limits of ffmpeg.
-To use network control again:
-1. Stop the player itself.
-   With the installer's service: systemctl --user stop cassist-player
-   Otherwise: press Ctrl+C in the terminal where it runs.
-   Then restart this computer. That ends programs that are left over and still
-   run.
-2. To see the cards, run: aplay -L
-3. Choose a name from that list that begins with plughw:. Other programs cannot
-   use that card at the same time.
-   With the installer: run its command \"lan off\", then
-   \"install --library MUSIC --device NAME\" with your music folder and that name.
-   Then run \"lan new-key\" and \"lan on --address ADDRESS\".
-   Otherwise start the player with that name as --device, and with --state and a
-   new, empty folder. If it has --lan-listener none, use --lan-address instead.
-4. On each device, remove the player, then pair it again.",
+To stay with this device, change nothing. To use network control:
+1. To see the cards, run: aplay -L
+   Choose a name that begins with plughw:. Other programs cannot use that card
+   at the same time.
+2. With the installer: run its commands \"lan off\", then
+   \"install --library MUSIC --device NAME\" with your music folder and that name,
+   then \"lan on --address ADDRESS\".
+   Otherwise start the player with that name as --device. If it has
+   --lan-listener none, use --lan-address instead.
+If you had paired devices before, make a new key: see the player's guide.",
             ),
         ),
         "lan_unavailable" => ("The cause is not known.", Check),
@@ -891,8 +859,9 @@ installer, run its command \"lan on --address ADDRESS --port PORT\".",
             "The player's state folder does not exist.",
             Restart(
                 "\
-If it is on another disk, connect that disk. If you have a backup of the player,
-restore it. Otherwise create an empty folder; with the installer, its command
+If it is on another disk, connect that disk. If you have a backup, run:
+cassist-engine player restore FILE
+Otherwise create an empty folder; with the installer, its command
 \"lan on --address ADDRESS\" does that. An empty folder means a new key: every
 device must then be paired again.",
             ),
