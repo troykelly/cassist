@@ -109,7 +109,7 @@ class Run:
             'plan': {'tolerance_ms': tolerance, 'recovery_clicks': 3}, 'machine': {},
             'clicks': (seconds * clicks.RATE - clicks.RATE) // clicks.SPACING,
             'phases': [{'phase': 'steady', 'tick': FIRST_TICK + max(starts) + 1}],
-            'end_tick': self.end}
+            'end_tick': self.end, 'finished': True, 'clean_up_complete': True}
         self.audio = [bytearray((card.frames + clicks.CODE) * 4) for card in self.cards]
 
     def due(self, number):
@@ -425,8 +425,22 @@ class CompareTests(unittest.TestCase):
             (folder / 'card-1.raw').write_bytes(run.audio[1][:clicks.RATE * 4])
             with self.assertRaisesRegex(ValueError, 'shorter'):
                 compare.load(folder)
-            (folder / 'run.json').write_text(json.dumps({**run.record, 'end_tick': None}))
-            with self.assertRaisesRegex(ValueError, 'did not finish'):
+            (folder / 'card-1.raw').write_bytes(run.audio[1])
+            for wrong, message in (({'end_tick': None}, 'did not finish'),
+                                   ({'finished': False}, 'did not finish'),
+                                   ({'clean_up_complete': False}, 'clean-up'),
+                                   ({'clean_up_complete': None}, 'clean-up')):
+                (folder / 'run.json').write_text(json.dumps({**run.record, **wrong}))
+                with self.assertRaisesRegex(ValueError, message):
+                    compare.load(folder)
+
+            # The last reading of only one card is from before the end.
+            (folder / 'run.json').write_text(json.dumps(run.record))
+            for reading in run.readings:
+                reading['cards'][1][1] = min(reading['cards'][1][1], run.end - 1)
+            (folder / 'readings.jsonl').write_text(
+                ''.join(json.dumps(reading) + '\n' for reading in run.readings))
+            with self.assertRaisesRegex(ValueError, 'no reading from the end'):
                 compare.load(folder)
 
 
@@ -526,7 +540,9 @@ class RunnerTests(unittest.TestCase):
                 self.lab.begin({'load': 4})
         self.assertEqual(self.lab.load, started)
         with mock.patch.object(self.lab, 'end_orphans'), mock.patch.object(self.lab, 'set_speeds'):
-            self.assertTrue(self.lab.close({}))
+            self.assertTrue(self.lab.close({}, False))
+        record = json.loads((self.folder / 'run.json').read_text())
+        self.assertEqual(record, {'finished': False, 'clean_up_complete': True})
         self.assertTrue(all(gone(process.pid, 0.1) for process in started))
 
     def test_each_step_of_the_clean_up_runs_although_others_fail(self):
@@ -543,11 +559,12 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(self.lab, 'end_orphans', side_effect=RuntimeError('made up')), \
                 mock.patch.object(self.lab, 'set_speeds', side_effect=OSError('made up')) as speeds, \
                 mock.patch('sys.stderr', io.StringIO()) as said:
-            self.assertFalse(self.lab.close({'end_tick': None}))
+            self.assertFalse(self.lab.close({'end_tick': 7}, True))
         self.assertEqual(len(tried), 2)
         speeds.assert_called_once_with([100000, 100000])
         self.assertTrue(self.lab.readings.closed)
-        self.assertEqual(json.loads((self.folder / 'run.json').read_text()), {'end_tick': None})
+        self.assertEqual(json.loads((self.folder / 'run.json').read_text()),
+                         {'end_tick': 7, 'finished': True, 'clean_up_complete': False})
         self.assertEqual(said.getvalue().count('clean-up: cannot'), 4)
 
     def test_the_first_signal_turns_the_others_off_at_once(self):
@@ -559,10 +576,10 @@ class RunnerTests(unittest.TestCase):
 
     def test_more_signals_do_not_disturb_the_clean_up(self):
         process = self.script("""
-            def clean_up():
+            def clean_up(done):
                 print('cleaning')
                 time.sleep(0.5)
-                print('clean')
+                print('clean', done)
                 return True
             for one in SIGNALS:
                 signal.signal(one, stop)
@@ -576,14 +593,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(process.stdout.readline(), 'cleaning\n')
         for one in run_speakers.SIGNALS:
             process.send_signal(one)
-        self.assertEqual(process.stdout.read(), 'clean\nstopped\n')
+        self.assertEqual(process.stdout.read(), 'clean False\nstopped\n')
         self.assertEqual(process.wait(), 0)
 
     def test_a_signal_during_the_clean_up_after_a_failure_is_ignored(self):
         process = self.script("""
             for one in SIGNALS:
                 signal.signal(one, stop)
-            def clean_up():
+            def clean_up(done):
                 for one in SIGNALS:
                     os.kill(os.getpid(), one)
                 print('clean')
@@ -594,6 +611,29 @@ class RunnerTests(unittest.TestCase):
                 print('failed')
         """)
         self.assertEqual(process.stdout.read(), 'clean\nfailed\n')
+
+    def test_the_clean_up_learns_whether_the_work_was_done(self):
+        with mock.patch.object(run_speakers, 'ignore_signals'):
+            clean_up = mock.Mock(return_value=True)
+            run_speakers.finish(lambda: None, clean_up)
+            clean_up.assert_called_once_with(True)
+            with self.assertRaises(ZeroDivisionError):
+                run_speakers.finish(lambda: 1 / 0, clean_up)
+            clean_up.assert_called_with(False)
+            with self.assertRaisesRegex(RuntimeError, 'clean-up is not complete'):
+                run_speakers.finish(lambda: None, lambda done: False)
+
+    def test_finds_children_whatever_their_name(self):
+        for name in (b'half \xc3', b') R 1 1', b'\xff\n(('):
+            process = subprocess.Popen(
+                [sys.executable, '-c', f"open('/proc/self/comm', 'wb').write({name!r});"
+                 "print(flush=True); import time; time.sleep(60)"], stdout=subprocess.PIPE)
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            process.stdout.readline()
+            self.assertIn(name, Path(f'/proc/{process.pid}/stat').read_bytes())
+            self.assertIn(process.pid, run_speakers.children())
 
     def test_children_end_with_a_runner_that_is_killed(self):
         process = self.script("print(spawn(SLEEP).pid); time.sleep(60)")

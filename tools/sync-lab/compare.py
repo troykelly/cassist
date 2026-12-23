@@ -188,15 +188,19 @@ def compare(run, readings, streams):
 
 
 def load(folder):
-    """Read a run and refuse one that did not finish."""
+    """Read a run and refuse one that the runner called failed."""
     folder = Path(folder)
     run = json.loads((folder / 'run.json').read_text(encoding='utf-8'))
-    if run.get('end_tick') is None:
+    if run.get('finished') is not True or run.get('end_tick') is None:
         raise ValueError('this run did not finish')
+    if run.get('clean_up_complete') is not True:
+        raise ValueError('the clean-up of this run failed')
     with (folder / 'readings.jsonl').open(encoding='utf-8') as lines:
         readings = [json.loads(line) for line in lines]
     raws = [folder / f'card-{index}.raw' for index in range(len(SPEAKERS))]
     for index, raw in enumerate(raws):
+        if not any(entry['cards'][index][1] >= run['end_tick'] for entry in readings):
+            raise ValueError('there is no reading from the end of the run')
         needed = max((entry['cards'][index][0] for entry in readings
                       if entry['cards'][index][1] <= run['end_tick']), default=0)
         if raw.stat().st_size < needed * loopback.FRAME_BYTES:

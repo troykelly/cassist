@@ -112,7 +112,7 @@ class Shifted:
             normal = (later - frames) * samples[0][2] / NO_SHIFT
             # The driver rounds to whole frames, by less than one for each tick. If a
             # program opens the card again, it can lose some frames more. Then this
-            # may refuse a good run, but it accepts no bad one.
+            # may refuse a good run. A simulation found no bad one that it accepts.
             if later <= frames or ticks <= 0 or abs(normal - ticks * step) > ticks + 2:
                 raise ValueError('a capture lost frames or started again')
             if ticks <= MAX_TICKS_APART:

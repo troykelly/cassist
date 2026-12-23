@@ -164,10 +164,12 @@ cards that run fast or slow. Without the last one, `off-speed.json` tests nothin
 It needs Linux with Python 3.13, `ffmpeg`, `alsa-utils` and `iproute2`, and a user who
 may use sound devices (`id -nG` shows the group `audio`).
 
-These are all commands that need root. They load three kernel modules and change nothing
-else. The scripts themselves never use root, so do not start them with it:
+Loading three kernel modules needs root, and so does [unloading them](#how-to-undo-it).
+Nothing else does, so do not start the scripts as root. First save which modules are
+loaded already. You need that list to undo this safely:
 
 ```sh
+lsmod > lsmod-before.txt
 sudo modprobe snd-aloop   # the loopback card
 sudo modprobe veth        # the virtual cable to the second speaker
 sudo modprobe sch_netem   # lost packets, only for full.json
@@ -198,25 +200,45 @@ Ctrl+C ends everything. Further signals are ignored until that is done, which ca
 some seconds. If the runner is killed, the kernel ends its programs, and a recorder stops
 by itself 5 minutes after the end of the plan at the latest.
 
-To undo all changes to the computer:
+#### How to undo it
+
+The runner sets the speed of both cards back itself. Only if it was killed, do this as
+the ordinary user:
 
 ```sh
-# As the ordinary user. Only needed if the runner was killed: it sets this back itself.
 for card in 0 1; do
   amixer -c Loopback cset \
     "iface=PCM,name='PCM Rate Shift 100000',device=1,subdevice=$card" 100000
 done
-# As root. Leave out what was loaded before you began: `lsmod` shows it.
-sudo modprobe -r snd-aloop
-sudo modprobe -r veth
-sudo modprobe -r sch_netem
 ```
+
+**Never unload `veth`.** That deletes every virtual network cable of the whole computer,
+so containers and virtual machines would lose their network. It can stay loaded until the
+next restart.
+
+The other two can stay loaded too. Unload one only if it is **not** in
+`lsmod-before.txt`, and nothing else uses it now. This shows both:
+
+```sh
+grep -E '^(snd_aloop|sch_netem) ' lsmod-before.txt   # what it shows must stay loaded
+lsmod | grep -E '^(snd_aloop|sch_netem) '            # the third column must be 0
+```
+
+Then run only the line for that module:
+
+```sh
+sudo rmmod snd_aloop
+sudo rmmod sch_netem
+```
+
 
 **The tolerance is fixed before the run.** It is `tolerance_ms` in the plan, is copied
 into the recording, and `compare.py` has no option to change it. To use another one,
 change the plan and record again. The plans say 15 ms, fixed before the first run. That
-is a choice and not a measurement: a speaker may be 5 ms off before it jumps to the right sample, so two may
-be 10 ms apart, and this method can be wrong by 4.1 ms.
+is a choice and not a measurement: a speaker may be 5 ms off before it jumps to the
+right sample, so two may be 10 ms apart, and this method can be wrong by 4.1 ms.
+
+`compare.py` refuses a run that did not reach its end, or whose clean-up failed.
 
 ### Why the two recordings can be compared
 
@@ -234,11 +256,12 @@ something better:
 
 So both recordings are placed on one counter exactly, however far apart they started.
 This is read about ten times a second. Each reading must give the same beginning. If one
-differs, frames were lost, and there is no result.
-A card at another speed can also lose some frames when a program opens it again. That
-can refuse a good run, but never accepts a bad one. So a plan with such a card must not
-restart a speaker. This follows from the source of the
+differs, frames were lost, and there is no result. This follows from the source of the
 driver in Linux 6.12. It does not work if the card has a `timer_source`, which is refused.
+
+A card at another speed can also lose some frames when a program opens it again. Then a
+good run may be refused. We found no case in a simulation where a bad run was accepted.
+So a plan with such a card must not restart a speaker.
 
 ### How exact it is
 
@@ -279,9 +302,10 @@ For each phase:
 `drift` is a straight line through the longest stretch of a phase without a missing
 click, and how wrong its slope can be. In a short phase that is too much to say anything.
 `recovery` is the time from the start of a phase until the first of `recovery_clicks`
-clicks in a row that are surely within the tolerance. A later click can be off again, so
-`last_click_not_surely_in_sync` names the last one of the phase that was late or missing. There is one click every half
-second, so it is no finer than that.
+clicks in a row that are surely within the tolerance. There is one click every half
+second, so it is no finer than that. A later click can be off again. So
+`last_click_not_surely_in_sync` names the last click of the phase that was outside the
+tolerance, undecided or not measured.
 
 Each click carries its number. So a speaker that is late by one or more whole intervals
 is reported as that late, and not as in sync.

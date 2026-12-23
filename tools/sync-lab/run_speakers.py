@@ -92,7 +92,8 @@ def children():
     found = set()
     for path in Path('/proc').glob('[0-9]*/stat'):
         with suppress(OSError):  # It may have ended meanwhile.
-            if int(path.read_text().rpartition(')')[2].split()[1]) == os.getpid():
+            # Bytes: a name can hold anything, also half a letter or a bracket.
+            if int(path.read_bytes().rpartition(b')')[2].split()[1]) == os.getpid():
                 found.add(int(path.parent.name))
     return found
 
@@ -109,14 +110,16 @@ def stop(signum, frame):
 
 
 def finish(work, clean_up):
-    """Do the work, then always the whole clean-up."""
+    """Do the work, then always the whole clean-up, which is told if the work was done."""
+    done = False
     try:
         try:
             work()
         finally:
             ignore_signals()
+        done = True
     finally:
-        clean = clean_up()
+        clean = clean_up(done)
     if not clean:
         raise RuntimeError('the clean-up is not complete')
 
@@ -344,16 +347,19 @@ class Lab:
         self.tick()
         record['end_tick'] = end
 
-    def close(self, record):
+    def close(self, record, done):
         """Every step runs, also if one before it failed. False if any did."""
+        def write():
+            record.update(finished=done, clean_up_complete=clean)
+            (self.folder / 'run.json').write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+
         steps = [(f'end {name}', partial(self.end, process)) for name, process in
                  [*(('load', process) for process in self.load), *reversed(self.watched.items())]]
         steps += [
             ('end what the engine left', self.end_orphans),
             ('close readings.jsonl', self.readings.close),
             ('set the normal speed', partial(self.set_speeds, [loopback.NO_SHIFT] * len(SUBDEVICES))),
-            ('write run.json', lambda: (self.folder / 'run.json').write_text(
-                json.dumps(record, indent=2) + '\n', encoding='utf-8')),
+            ('write run.json', write),  # Last, because it says how the others went.
         ]
         clean = True
         for name, step in steps:
