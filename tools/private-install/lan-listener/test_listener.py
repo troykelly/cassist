@@ -66,7 +66,8 @@ def installer_check(network_control):
         library.mkdir()
         state_folder = Path(folder, 'state')
         state_folder.mkdir()
-        entry = {'library': str(library), 'mount': '', 'place': '', 'sound': SOUND, **TOOLS,
+        # A version that is not built yet, as before a first install. So the player's launcher is not tried.
+        entry = {'commit': '0' * 40, 'library': str(library), 'mount': '', 'place': '', 'sound': SOUND, **TOOLS,
                  'lan': None}
         if network_control:
             entry['lan'] = {'address': '192.0.2.77', 'port': 8443, 'state': str(state_folder)}
@@ -153,8 +154,11 @@ class Listener(unittest.TestCase):
         self.addCleanup(self.outside.cleanup)
         self.install = tempfile.TemporaryDirectory(dir=Path.home())  # Stands in for the install folder.
         self.addCleanup(self.install.cleanup)
-        self.library = Path(self.install.name, 'music')
-        self.library.mkdir()
+        # Not in the install folder: with network control, the service sees it only if the unit names it.
+        music = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(music.cleanup)
+        self.library = Path(music.name)
+        Path(self.library, 'track.flac').touch()
         # As in a real install, the player's state lies elsewhere in the home folder.
         state_folder = tempfile.TemporaryDirectory(dir=Path.home())
         self.addCleanup(state_folder.cleanup)
@@ -286,7 +290,8 @@ class Listener(unittest.TestCase):
         self.assertEqual(probe.attempt(lambda: probe.read_file(private.name)), 'ok')
         homes = [folder for folder in ('/home', str(Path.home())) if lan and os.path.isdir(folder)]
         self.given = {'write': [*read_only, str(OWN), self.state_folder], 'connect': sum(sockets.values(), []),
-                      'open': terminals, 'memory': self.shared_memory(), 'read': [private.name], 'list': homes}
+                      'open': terminals, 'memory': self.shared_memory(), 'read': [private.name],
+                      'list': [*homes, str(self.library)]}
         self.units(lan=lan)
         report = self.start()
 
@@ -309,10 +314,13 @@ class Listener(unittest.TestCase):
         claim('read-only home, install, music and runtime folders', report['write'],
               report['write'] == {**dict.fromkeys(read_only, 'EROFS'), str(OWN): 'ok',
                                   self.state_folder: 'ok' if lan else 'EROFS'})
+        music = report['list'].pop(str(self.library))
+        claim('the music is there', music, music == ['track.flac'])
         claim('no core files', report['core'], report['core'] == [0, 0])
         if lan:
             claim('no other file of the home folder', report['read'], report['read'] == {private.name: 'ENOENT'})
-            wanted = {str(Path.home()): {Path(self.install.name).name, Path(self.state_folder).name}}
+            wanted = {str(Path.home()): {Path(path).name for path in (
+                self.install.name, self.state_folder, self.library)}}
             if Path('/home') in Path.home().parents:
                 wanted['/home'] = {Path.home().relative_to('/home').parts[0]}
             claim('home folders with only its own', report['list'],
@@ -375,8 +383,7 @@ class Listener(unittest.TestCase):
             (91, ['LimitCORE=infinity'], {}),
             (91, ['LimitCORE=infinity'], {'lan': True}),
             (92, ['ProtectHome=read-only'], {'lan': True}),
-            (92, ['BindReadOnlyPaths=' + quote(str(other))], {'lan': True}),
-            (93, ['SystemCallFilter=~seccomp'], {'lan': True})]
+            (92, ['BindReadOnlyPaths=' + quote(str(other))], {'lan': True})]
         if not CARD:
             cases.append((80, [], {'sound': 'direct'}))
         for code, changes, entry in cases:
@@ -392,19 +399,28 @@ class Listener(unittest.TestCase):
         self.assertFalse(self.report_path.exists())
 
     def test_why_the_unit_names_seccomp(self):
-        """Without that line, a service of an older systemd cannot limit ffmpeg."""
+        """Without that line, a service of an older systemd cannot limit ffmpeg.
+
+        The player starts all the same: it keeps network control off then, and the music goes on.
+        """
         lines = [line for line in private_install.SANDBOX if line.startswith('SystemCallFilter=')]
         self.assertNotIn('SystemCallFilter=seccomp', lines)  # Only with network control.
-        changes = ['Restart=no', 'SystemCallFilter=', *lines]
-        self.units(changes=changes)
+        self.units(changes=['SystemCallFilter=~seccomp'])
+        self.assertEqual(self.start()['limit_itself'], 'EPERM')  # So the test can tell.
+        self.units(changes=['SystemCallFilter=', *lines])
         # What systemd made of the lines. Its groups contain others, so their names alone do not tell.
-        if 'seccomp' in systemctl('show', '-p', 'SystemCallFilter', '--value', f'{NAME}.service').split():
-            self.assertEqual(self.start()['limit_itself'], 'ok')
-            note('notice', 'This systemd allows seccomp to services by itself, so the line is not needed here.')
-        else:
-            self.fails_to_start(changes)
-            self.assertIn(private_install.CHECK_FAILURES[93], private_install.Installer('/').start_failure())
-            note('notice', 'This systemd does not allow seccomp to services by itself. The line is needed here.')
+        listed = 'seccomp' in systemctl('show', '-p', 'SystemCallFilter', '--value', f'{NAME}.service').split()
+        self.assertEqual(self.start()['limit_itself'], 'ok' if listed else 'EPERM')
+        note('notice', 'This systemd allows seccomp to services by itself, so the line is not needed here.' if listed
+             else 'This systemd does not allow seccomp to services by itself. The line is needed here.')
+
+    def test_music_outside_the_home_folders(self):
+        library = '/usr/share'  # There on every system, and like a drive in /mnt or /media it is not hidden.
+        self.given['list'] = [library]
+        for lan in (False, True):
+            with self.subTest(lan=lan):
+                self.units(lan=lan, library=library)
+                self.assertEqual(self.start()['list'], {library: sorted(os.listdir(library))})
 
     def test_starts_without_a_usable_socket(self):
         self.units()
