@@ -16,12 +16,23 @@ cassist-engine player serve --library /srv/music --ffmpeg /usr/bin/ffmpeg \
   --speakers 192.168.1.20:5004
 ```
 
-Each speaker, also one on the player's own computer, runs:
+Each speaker runs:
 
 ```sh
 cassist-engine speaker --from 192.168.1.20:5004 \
   --aplay /usr/bin/aplay --device plughw:CARD=Device,DEV=0
 ```
+
+**For now, do not run a speaker as the same user on a computer that keeps one of these
+keys:** the key of a player with `--state`, or the Audiobookshelf key of
+[`player source`](local-player.md#audiobookshelf). A speaker plays sound that anyone in the
+network can forge. If its `aplay` were taken over that way, it could read such a key at a
+moment when it is open.
+
+Run the speaker on another computer instead. A separate Linux user on the same computer also
+works by design, because only the player's own user can open these files. It has not been
+tried. That user must be allowed to use the sound card, usually through the group `audio`,
+and to run `cassist-engine` and `aplay`. It must not be `root`.
 
 `aplay -L | grep '^plughw:'` lists the names. Others, such as `default`, are refused,
 because the position of the card would then not be known. No other program can use the
@@ -62,6 +73,8 @@ does not apply here.
 
 ## Limits
 
+- **For now, not as the same user on a computer that keeps a pairing key or an Audiobookshelf
+  key.** See [Use](#use) for the reason and for what to do instead.
 - If the sound is more than 5 ms off, for example after the network was away, the speaker
   jumps to the right sample, which can be heard.
 - The samples that reach the card are calculated between those of the file. They are not

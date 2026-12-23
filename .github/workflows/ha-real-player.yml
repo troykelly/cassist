@@ -1,0 +1,225 @@
+name: HA with the real player
+
+# The integration's tests against the real engine. They were unable to start for a
+# while and nobody noticed. So the last job fails unless all of them ran.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ha-real-player.yml'
+      - '.devcontainer/tool-versions.sh'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'api/app-wire/**'
+      - 'bin/ha-client-check'
+      - 'custom_components/**'
+      - 'engine/**'
+      - 'tools/ha-client/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ha-real-player.yml'
+      - '.devcontainer/tool-versions.sh'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'api/app-wire/**'
+      - 'bin/ha-client-check'
+      - 'custom_components/**'
+      - 'engine/**'
+      - 'tools/ha-client/**'
+  # A release calls this for its own commit, whatever files changed.
+  workflow_call:
+    outputs:
+      commit:
+        value: ${{ jobs.real_player.outputs.commit }}
+      tests_run_2026_12_2:
+        value: ${{ jobs.real_player.outputs.tests_run_2026_12_2 }}
+      tests_skipped_2026_12_2:
+        value: ${{ jobs.real_player.outputs.tests_skipped_2026_12_2 }}
+      tests_run_2026_10_4:
+        value: ${{ jobs.real_player.outputs.tests_run_2026_10_4 }}
+      tests_skipped_2026_10_4:
+        value: ${{ jobs.real_player.outputs.tests_skipped_2026_10_4 }}
+
+permissions:
+  contents: read
+
+# In a called run, github.workflow names the caller. So such a run has a group of its
+# own, and nothing cancels it. A newer push still replaces an older one.
+concurrency:
+  group: ha-real-player-${{ github.workflow == 'HA with the real player' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.workflow == 'HA with the real player' }}
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.built.outputs.commit }}
+      sha256: ${{ steps.built.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the engine
+        id: built
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.0' # As in scaffold.yml.
+        run: |
+          timeout --kill-after=10s 1m rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          timeout --kill-after=10s 10m cargo build --locked --release --package cassist-engine --bin cassist-engine
+          sum=$(sha256sum target/release/cassist-engine)
+          printf 'commit=%s\nsha256=%s\n' "$(git rev-parse HEAD)" "${sum%% *}" >> "$GITHUB_OUTPUT"
+      # Not named cassist-*: in a called run, the release would take it for one of its files.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ha-test-engine
+          path: target/release/cassist-engine
+          if-no-files-found: error
+          retention-days: 1
+  core_2026_12_2:
+    name: Home Assistant 2026.12.2
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      tests_run: ${{ steps.numbers.outputs.tests_run }}
+      tests_skipped: ${{ steps.numbers.outputs.tests_skipped }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Install ffmpeg
+        run: |
+          list=/etc/apt/sources.list.d/ubuntu.sources
+          # A connection that says nothing for 20 seconds is given up.
+          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- -o Acquire::http::Timeout=20)
+          # One more try, for a slow or silent server. What was already fetched is kept.
+          twice() {
+            "$@" && return
+            echo '::notice title=Package source of the runner::The first try failed. This is the second and last.'
+            "$@"
+          }
+          source_failed() {
+            echo "::error title=Package source of the runner::Not caused by our code: $1 The player was not tested."
+            exit 1
+          }
+          [ -s "$list" ] || source_failed "$list is missing or empty."
+          twice sudo timeout --kill-after=10s 90s apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
+            source_failed "Ubuntu's package list could not be fetched (two tries of 90 seconds)."
+          twice sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
+            --download-only ffmpeg ||
+            source_failed "ffmpeg could not be fetched (two tries of 4 minutes)."
+          sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --yes \
+            --no-install-recommends --no-download ffmpeg
+          test -x /usr/bin/ffmpeg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ha-test-engine
+          path: ${{ runner.temp }}/engine
+      - name: Test with the real player
+        env:
+          CHECKSUM: ${{ needs.engine.outputs.sha256 }}
+        run: |
+          engine=$RUNNER_TEMP/engine/cassist-engine
+          printf '%s  %s\n' "$CHECKSUM" "$engine" | sha256sum --check --strict
+          chmod 0755 "$engine"
+          timeout --kill-after=10s 14m bash bin/ha-client-check core "$engine" "$RUNNER_TEMP/numbers"
+      # Also after a failure, so that the last job can say what is missing.
+      - name: Pass on the numbers
+        id: numbers
+        if: always()
+        run: |
+          read -r run skipped < "$RUNNER_TEMP/numbers"
+          printf 'tests_run=%s\ntests_skipped=%s\n' "$run" "$skipped" >> "$GITHUB_OUTPUT"
+  core_2026_10_4:
+    name: Home Assistant 2026.10.4
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      tests_run: ${{ steps.numbers.outputs.tests_run }}
+      tests_skipped: ${{ steps.numbers.outputs.tests_skipped }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Install ffmpeg
+        run: |
+          list=/etc/apt/sources.list.d/ubuntu.sources
+          # A connection that says nothing for 20 seconds is given up.
+          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- -o Acquire::http::Timeout=20)
+          # One more try, for a slow or silent server. What was already fetched is kept.
+          twice() {
+            "$@" && return
+            echo '::notice title=Package source of the runner::The first try failed. This is the second and last.'
+            "$@"
+          }
+          source_failed() {
+            echo "::error title=Package source of the runner::Not caused by our code: $1 The player was not tested."
+            exit 1
+          }
+          [ -s "$list" ] || source_failed "$list is missing or empty."
+          twice sudo timeout --kill-after=10s 90s apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
+            source_failed "Ubuntu's package list could not be fetched (two tries of 90 seconds)."
+          twice sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
+            --download-only ffmpeg ||
+            source_failed "ffmpeg could not be fetched (two tries of 4 minutes)."
+          sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --yes \
+            --no-install-recommends --no-download ffmpeg
+          test -x /usr/bin/ffmpeg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ha-test-engine
+          path: ${{ runner.temp }}/engine
+      - name: Test with the real player
+        env:
+          CHECKSUM: ${{ needs.engine.outputs.sha256 }}
+        run: |
+          engine=$RUNNER_TEMP/engine/cassist-engine
+          printf '%s  %s\n' "$CHECKSUM" "$engine" | sha256sum --check --strict
+          chmod 0755 "$engine"
+          timeout --kill-after=10s 14m bash bin/ha-client-check plugin "$engine" "$RUNNER_TEMP/numbers"
+      # Also after a failure, so that the last job can say what is missing.
+      - name: Pass on the numbers
+        id: numbers
+        if: always()
+        run: |
+          read -r run skipped < "$RUNNER_TEMP/numbers"
+          printf 'tests_run=%s\ntests_skipped=%s\n' "$run" "$skipped" >> "$GITHUB_OUTPUT"
+  real_player:
+    needs: [engine, core_2026_12_2, core_2026_10_4]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ needs.engine.outputs.commit }}
+      tests_run_2026_12_2: ${{ needs.core_2026_12_2.outputs.tests_run }}
+      tests_skipped_2026_12_2: ${{ needs.core_2026_12_2.outputs.tests_skipped }}
+      tests_run_2026_10_4: ${{ needs.core_2026_10_4.outputs.tests_run }}
+      tests_skipped_2026_10_4: ${{ needs.core_2026_10_4.outputs.tests_skipped }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Refuse anything but a complete run
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+          COMMIT: ${{ needs.engine.outputs.commit }}
+          RESULT_ENGINE: ${{ needs.engine.result }}
+          RESULT_2026_12_2: ${{ needs.core_2026_12_2.result }}
+          TESTS_RUN_2026_12_2: ${{ needs.core_2026_12_2.outputs.tests_run }}
+          TESTS_SKIPPED_2026_12_2: ${{ needs.core_2026_12_2.outputs.tests_skipped }}
+          RESULT_2026_10_4: ${{ needs.core_2026_10_4.result }}
+          TESTS_RUN_2026_10_4: ${{ needs.core_2026_10_4.outputs.tests_run }}
+          TESTS_SKIPPED_2026_10_4: ${{ needs.core_2026_10_4.outputs.tests_skipped }}
+        run: |
+          python3 -B tools/ha-client/test_real_player_gate.py
+          python3 -B tools/ha-client/real_player_gate.py
