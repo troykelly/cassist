@@ -16,9 +16,11 @@ use std::{
 const LONG: Duration = Duration::from_secs(20);
 /// Short pauses, and patience that no healthy start here uses up.
 const QUICK: Timing = Timing {
+    claim: Duration::from_millis(300),
     first_pause: Duration::from_millis(20),
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
+    look_again: Duration::from_millis(20),
 };
 const IMPATIENT: Timing = Timing {
     patience: Duration::from_millis(100),
@@ -28,6 +30,8 @@ const IMPATIENT: Timing = Timing {
 /// The real clock, but the test program itself stays as it is.
 const FREE: System = System {
     protect: || Ok(()),
+    // The test program cannot start itself as a launcher.
+    try_limits: |_| Trial::Work,
     ..SYSTEM
 };
 
@@ -66,6 +70,8 @@ impl Write for Closed {
 /// One computer: its state directory and the listener that systemd holds.
 struct Home {
     scratch: Scratch,
+    /// The private directory of the socket.
+    runtime: Scratch,
     held: TcpListener,
     owner: u32,
     said: Said,
@@ -78,6 +84,7 @@ impl Home {
         fs::set_permissions(&scratch.0, Permissions::from_mode(0o700)).unwrap();
         Self {
             scratch,
+            runtime: Scratch::new(),
             held: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
             owner: current_user().unwrap(),
             said: Said::default(),
@@ -115,9 +122,26 @@ impl Home {
         Arc::new(Lan::with(source, state, self.owner, timing, FREE, log))
     }
 
+    /// Uses the lock for helpers in `runtime`.
+    fn player(&self, runtime: &Path, system: System) -> Lan {
+        let (state, log) = (self.scratch.0.clone(), Log::start(self.said.clone()));
+        let mut lan = Lan::with(self.passed(), state, self.owner, QUICK, system, log);
+        lan.barrier = Some(identity::open_barrier(runtime).unwrap());
+        lan
+    }
+
     /// The file that the pairings are saved to.
     fn stored(&self) -> String {
         fs::read_to_string(self.path("pairings/controllers.json")).unwrap()
+    }
+}
+
+fn audio(device: &str) -> audio::Config {
+    audio::Config {
+        ffmpeg: "/nonexistent".into(),
+        aplay: "/nonexistent".into(),
+        device: device.into(),
+        helpers: Helpers::default(),
     }
 }
 
@@ -148,7 +172,11 @@ async fn with_running<T>(lan: &Arc<Lan>, work: impl Future<Output = T>) -> T {
 }
 
 async fn until(what: &str, ready: impl Fn() -> bool) {
-    let limit = Instant::now() + LONG;
+    until_within(LONG, what, ready).await;
+}
+
+async fn until_within(limit: Duration, what: &str, ready: impl Fn() -> bool) {
+    let limit = Instant::now() + limit;
     while !ready() {
         assert!(Instant::now() < limit, "timed out: {what}");
         sleep(Duration::from_millis(5)).await;
@@ -642,7 +670,7 @@ fn turns_clients_away_while_the_owner_is_needed() {
 fn waits_for_an_earlier_player_without_calling_that_a_failure() {
     for (timing, shown) in [(QUICK, "starting"), (IMPATIENT, "failed")] {
         let home = Arc::new(Home::new());
-        let earlier = Folder::open(&home.scratch.0, home.owner).unwrap();
+        let earlier = unclaimed(&home.scratch.0, home.owner).unwrap();
         block_on(async {
             let lan = home.lan(home.passed(), timing);
             with_running(&lan, async {
@@ -662,6 +690,283 @@ fn waits_for_an_earlier_player_without_calling_that_a_failure() {
             shown == "failed"
         );
     }
+}
+
+/// As the player starts it. The service can start again without the folder being
+/// opened again.
+#[test]
+fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
+    let home = Arc::new(Home::new());
+    let mode = || fs::metadata(&home.scratch.0).unwrap().permissions().mode() & 0o7777;
+    block_on(async {
+        let runtime = &home.runtime.0;
+        let lan = Arc::new(home.player(runtime, FREE));
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert!(helpers.limits.apply());
+        assert_eq!(count(&helpers), 2);
+        assert_eq!(mode(), 0o400);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let pair = seen(&lan.pair(false));
+            assert!(pair["lan"]["pair"].is_object());
+            // Nothing is paired, but this saves and then looks at the folder.
+            let id = "A".repeat(22);
+            let removed = seen(&lan.unpair(&id).await);
+            assert_eq!(removed["lan"]["unpair"]["saved"], "saved");
+            assert_eq!(mode(), 0o400);
+            // Somebody opens it. Closing it again does not help any more.
+            fs::set_permissions(&home.scratch.0, Permissions::from_mode(0o700)).unwrap();
+            until_failed(&lan, STATE_OPENED).await;
+            fs::set_permissions(&home.scratch.0, Permissions::from_mode(0o400)).unwrap();
+            sleep(QUICK.longest_pause * 2).await;
+            assert_eq!(reason(&lan).as_deref(), Some(STATE_OPENED));
+        })
+        .await;
+        // Another one has to wait, and then gives up without opening it.
+        let second = home.player(runtime, FREE);
+        let held = lan.claimed.get().unwrap().clone().unwrap();
+        let limited = second.claim(&audio("plughw:0")).await;
+        // Its helpers keep the next one out all the same.
+        assert!(limited.limits.apply());
+        assert_eq!(count(&limited), 2);
+        assert_eq!(
+            second.claimed.get().unwrap().as_ref().err(),
+            Some(&STATE_NOT_READY)
+        );
+        assert_eq!(mode(), 0o400);
+        drop(held);
+
+        // Without limits for the helpers, the folder is left alone.
+        let system = System {
+            try_limits: |_| Trial::NotPossible,
+            ..FREE
+        };
+        let third = home.player(runtime, system);
+        let unlimited = third.claim(&audio("plughw:0")).await;
+        assert!(!unlimited.limits.apply());
+        assert_eq!(count(&unlimited), 2);
+        let failed = third.claimed.get().unwrap().as_ref().err();
+        assert_eq!(failed, Some(&HELPERS_NOT_PROTECTED));
+        // The lock lasts as long as a helper holds the lifeline.
+        drop((lan, second, third, limited, unlimited));
+        let folder = || unclaimed(&home.scratch.0, home.owner).map(drop);
+        assert_eq!(folder(), Err(IDENTITY_IN_USE));
+        drop(helpers);
+
+        // Now it is free, and each of these keeps it shut and locked for its helpers.
+        for (try_limits, device, category) in [
+            (
+                (|_| Trial::NotPossible) as fn(&Path) -> Trial,
+                "plughw:0",
+                HELPERS_NOT_PROTECTED,
+            ),
+            (|_| Trial::Work, "default", SOUND_NOT_DIRECT),
+        ] {
+            let system = System { try_limits, ..FREE };
+            let lan = home.player(runtime, system);
+            let helpers = lan.claim(&audio(device)).await;
+            assert_eq!(count(&helpers), 2);
+            assert_eq!(helpers.limits.apply(), category == SOUND_NOT_DIRECT);
+            assert_eq!(lan.claimed.get().unwrap().as_ref().err(), Some(&category));
+            assert_eq!(folder(), Err(IDENTITY_IN_USE));
+            assert_eq!(mode(), 0o400);
+        }
+        // A program that another test is starting can have a copy for a moment.
+        until_within(Duration::from_secs(1), "a free folder", || {
+            folder() == Ok(())
+        })
+        .await;
+    });
+}
+
+/// How many locks the helpers get that start now.
+fn count(helpers: &Helpers) -> usize {
+    helpers.lifelines.lock().unwrap().len()
+}
+
+/// What a claim that failed says, or `None`.
+fn claim_failure(lan: &Lan) -> Option<&'static str> {
+    lan.claimed.get().unwrap().as_ref().err().copied()
+}
+
+/// An old helper holds the lock, so the second player cannot open the folder. The
+/// old helper ends, and one of the second player stays. Each player has another
+/// runtime folder here, so only the lock of the state folder can tell.
+#[test]
+fn a_helper_of_a_player_without_the_folder_keeps_the_next_one_out() {
+    let home = Home::new();
+    let runtimes = [(); 4].map(|()| Scratch::new());
+    let players = runtimes
+        .each_ref()
+        .map(|runtime| home.player(&runtime.0, FREE));
+    let device = audio("plughw:0");
+    block_on(async {
+        let [first, second, third, fourth] = players;
+        let old = first.claim(&device).await;
+        assert_eq!(claim_failure(&first), None);
+        drop(first);
+        let stays = second.claim(&device).await;
+        assert_eq!(claim_failure(&second), Some(STATE_NOT_READY));
+        drop((old, second));
+        let refused = third.claim(&device).await;
+        assert_eq!(claim_failure(&third), Some(STATE_NOT_READY));
+        drop((stays, third, refused));
+        fourth.claim(&device).await;
+        assert_eq!(claim_failure(&fourth), None);
+    });
+}
+
+/// The second player gets nothing from the state folder in time, not even its
+/// lock. Its helper stays, and only the lock in the runtime folder can tell.
+#[test]
+fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
+    static HANGS: AtomicBool = AtomicBool::new(true);
+    let home = Home::new();
+    let hang = System {
+        try_limits: |_| {
+            while HANGS.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Trial::Work
+        },
+        ..FREE
+    };
+    let device = audio("plughw:0");
+    block_on(async {
+        let runtime = &home.runtime.0;
+        let slow = home.player(runtime, hang);
+        let stays = slow.claim(&device).await;
+        assert_eq!(claim_failure(&slow), Some(STATE_NOT_READY));
+        assert_eq!(count(&stays), 1);
+        drop(slow);
+        // Nobody has the lock of the folder itself.
+        until_within(Duration::from_secs(1), "a free folder", || {
+            unclaimed(&home.scratch.0, home.owner).is_ok()
+        })
+        .await;
+        let next = home.player(runtime, FREE);
+        let refused = next.claim(&device).await;
+        assert_eq!(claim_failure(&next), Some(STATE_NOT_READY));
+        // The thread that hangs has the locks of its player too. In a real player,
+        // it ends with the process at the latest.
+        let locks = Arc::downgrade(&stays.lifelines);
+        drop((stays, next, refused));
+        assert_eq!(locks.strong_count(), 1);
+        HANGS.store(false, Ordering::Relaxed);
+        until("the end of the slow start", || locks.strong_count() == 0).await;
+        HANGS.store(true, Ordering::Relaxed);
+        let last = home.player(runtime, FREE);
+        last.claim(&device).await;
+        assert_eq!(claim_failure(&last), None);
+        drop(last);
+
+        // The disk answers after the music has begun. The helpers from then on
+        // have the lock of the folder too, whatever the runtime folder is.
+        let late = home.player(runtime, hang);
+        let helpers = late.claim(&device).await;
+        assert_eq!(count(&helpers), 1);
+        HANGS.store(false, Ordering::Relaxed);
+        until("the late lock", || count(&helpers) == 2).await;
+        let elsewhere = Scratch::new();
+        let next = home.player(&elsewhere.0, FREE);
+        next.claim(&device).await;
+        assert_eq!(claim_failure(&next), Some(STATE_NOT_READY));
+    });
+}
+
+/// The way of a real player: it claims the folder, closes it and runs the service.
+#[test]
+fn a_start_removes_half_a_key_that_a_crash_left() {
+    let home = Arc::new(Home::new());
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    };
+    let left = home.path("identity/new.tmp");
+    block_on(async {
+        let mut key = None;
+        // The first start makes everything, and the second one nothing.
+        for is_left in [false, true] {
+            if is_left {
+                fs::write(&left, "half a key").unwrap();
+                mode(&left, 0o600);
+            }
+            let lan = Arc::new(home.player(&home.runtime.0, FREE));
+            let helpers = lan.claim(&audio("plughw:0")).await;
+            assert_eq!(claim_failure(&lan), None);
+            with_running(&lan, until_running(&lan)).await;
+            drop((helpers, lan));
+            mode(&home.scratch.0, 0o700);
+            assert!(!left.exists());
+            let found = fs::read(home.path("identity/key.der")).unwrap();
+            assert_eq!(*key.get_or_insert_with(|| found.clone()), found);
+        }
+    });
+}
+
+/// A trial can fail because the computer is busy, or because a helper that is left
+/// uses up what `ffmpeg` needs. That must never take the limits away.
+#[test]
+fn a_trial_that_fails_keeps_the_limits_and_network_control_off() {
+    let home = Home::new();
+    let unclear = System {
+        try_limits: |_| Trial::Unclear,
+        ..FREE
+    };
+    let unprotected = System {
+        protect: || Err(Errno::EPERM),
+        ..FREE
+    };
+    block_on(async {
+        for (system, failure) in [(unclear, HELPERS_UNCLEAR), (unprotected, NOT_PROTECTED)] {
+            let lan = Arc::new(home.player(&home.runtime.0, system));
+            let helpers = lan.claim(&audio("plughw:0")).await;
+            assert_eq!(count(&helpers), 2);
+            with_running(&lan, async {
+                until_failed(&lan, failure).await;
+                sleep(QUICK.longest_pause * 2).await;
+                assert!(helpers.limits.apply());
+            })
+            .await;
+        }
+    });
+    assert!(!home.path("identity").exists());
+}
+
+/// The only case in which `ffmpeg` keeps limits that do not work.
+#[test]
+fn a_key_that_lies_open_keeps_the_limits() {
+    let home = Home::new();
+    let system = System {
+        try_limits: |_| Trial::NotPossible,
+        ..FREE
+    };
+    block_on(async {
+        let lan = home.player(&home.runtime.0, system);
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert!(!helpers.limits.apply());
+        // Whatever else went wrong, this matters more.
+        lan.fail(STATE_NOT_READY);
+        assert_eq!(reason(&lan).as_deref(), Some(HELPERS_NOT_PROTECTED));
+        helpers.limits.shut.store(false, Ordering::SeqCst);
+        assert!(helpers.limits.apply());
+        assert_eq!(reason(&lan).as_deref(), Some(KEY_OPEN));
+    });
+}
+
+/// Music plays without it, but the folder stays shut.
+#[test]
+fn without_the_lock_in_the_runtime_folder_nothing_is_opened() {
+    let home = Home::new();
+    fs::write(home.runtime.0.join("helpers"), "").unwrap();
+    assert!(identity::open_barrier(&home.runtime.0).is_err());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert_eq!(claim_failure(&lan), Some(NO_LOCK));
+        assert!(helpers.limits.apply());
+        assert_eq!(count(&helpers), 1);
+    });
+    assert!(!home.path("identity").exists());
 }
 
 #[test]
@@ -687,6 +992,7 @@ fn takes_a_port_as_soon_as_it_is_free() {
         held,
         owner,
         said,
+        runtime: _runtime,
     } = home;
     drop(held);
     block_on(async {

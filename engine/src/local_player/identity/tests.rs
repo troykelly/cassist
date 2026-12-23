@@ -3,7 +3,7 @@ use super::super::{protocol::current_user, Scratch};
 use super::*;
 use crate::lan_service::{LocalService, RevocationSave};
 use fault::Fault;
-use nix::unistd::mkfifo;
+use nix::{libc, unistd::mkfifo};
 use std::{
     fs::{self, Permissions},
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
@@ -91,6 +91,32 @@ const ADDRESS: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 /// 1 July 2026.
 const NOW: i64 = 1_782_864_000;
 
+/// Tests run side by side in one process. A program that another one of them is just
+/// starting has a copy of every open file for a moment, and so of the lock of a
+/// folder that was closed already. The player waits for that too, in `Lan::claim`,
+/// but like here only before it begins to open the folder.
+fn open_when_free(
+    state: &Path,
+    owner: u32,
+    access: Access,
+    begin: impl Fn() -> bool,
+) -> Result<Unsettled, Error> {
+    let end = std::time::Instant::now() + Duration::from_secs(1);
+    let begun = std::cell::Cell::new(false);
+    let begin = || {
+        begun.set(true);
+        begin()
+    };
+    loop {
+        match Folder::open(state, owner, access, begin) {
+            Err(Error::InUse) if !begun.get() && std::time::Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            opened => return opened,
+        }
+    }
+}
+
 /// A synthetic state directory.
 struct Synthetic {
     root: Scratch,
@@ -122,10 +148,16 @@ impl Synthetic {
     }
 
     fn open(&self) -> Result<Folder, Error> {
-        Folder::open(&self.path(""), current_user().unwrap())
+        open_when_free(
+            &self.path(""),
+            current_user().unwrap(),
+            Access::Open,
+            || true,
+        )?
+        .settle()
     }
 
-    /// What a player does at its start.
+    /// What a player does at its start, in the same order as `Lan::claim`.
     fn start_at(&self, address: IpAddr, now: i64) -> Result<Identity, Error> {
         let folder = self.open()?;
         let identity = folder.load(address, now.try_into().unwrap())?;
@@ -388,7 +420,6 @@ fn only_the_owner_of_the_state_directory_sets_its_mode() {
     let state = Synthetic::seeded();
     state.mode("", 0o500);
     state.fails(Error::UnsafeDirectory);
-    state.mode("", 0o700); // Or it could not be removed.
 }
 
 /// A crash can leave this behind if the umask removes bits of the owner.
@@ -416,6 +447,297 @@ fn completes_a_folder_that_lacks_bits_of_its_owner() {
     }
 }
 
+/// This user is also the user of the helper programs.
+#[test]
+fn a_closed_state_directory_works_only_from_inside() {
+    let state = Synthetic::new();
+    let user = current_user().unwrap();
+    let open = |begin: bool| {
+        open_when_free(&state.path(""), user, Access::Closed, || begin).and_then(Unsettled::settle)
+    };
+    let mode = || fs::metadata(state.path("")).unwrap().mode() & 0o7777;
+    // Too late, so nothing is touched.
+    assert_eq!(open(false).map(drop).unwrap_err(), Error::InUse);
+    assert_eq!((mode(), state.key()), (0o700, None));
+
+    let folder = open(true).unwrap();
+    assert_eq!(mode(), 0o400);
+    let made = folder.load(ADDRESS, NOW.try_into().unwrap()).unwrap();
+    assert!(made.created);
+    for path in ["identity", "identity/key.der", "pairings"] {
+        let refused = fs::metadata(state.path(path)).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EACCES), "{path}");
+    }
+    let same = |found: &OwnedFd| {
+        let (held, found) = (fstat(&folder.pairings).unwrap(), fstat(found).unwrap());
+        (held.st_dev, held.st_ino) == (found.st_dev, found.st_ino)
+    };
+    assert!(same(&folder.find_pairings().unwrap()));
+    // A second player neither gets in nor opens it for others.
+    assert_eq!(open(true).map(drop).unwrap_err(), Error::InUse);
+    assert_eq!(mode(), 0o400);
+
+    // The owner replaced something after all.
+    state.mode("", 0o700);
+    assert!(same(&folder.find_pairings().unwrap()));
+    fs::rename(state.path("pairings"), state.path("old")).unwrap();
+    assert!(folder.find_pairings().is_err());
+    fs::create_dir(state.path("pairings")).unwrap();
+    assert!(!same(&folder.find_pairings().unwrap()));
+    fs::remove_dir(state.path("pairings")).unwrap();
+    fs::rename(state.path("old"), state.path("pairings")).unwrap();
+    state.mode("", 0o400);
+
+    drop(folder);
+    // As after a crash: it stays closed, and the next player gets in.
+    assert_eq!(mode(), 0o400);
+    let folder = open(true).unwrap();
+    let kept = folder.load(ADDRESS, NOW.try_into().unwrap()).unwrap();
+    assert_eq!(kept.key(), made.key());
+    // An error on the way also leaves it closed.
+    drop(folder);
+    state.mode("", 0o700);
+    state.mode("pairings", 0o755);
+    assert_eq!(open(true).map(drop).unwrap_err(), Error::UnsafeDirectory);
+    assert_eq!(mode(), 0o400);
+}
+
+/// A program that is inside already shows the way through `/proc`.
+#[test]
+fn a_program_inside_the_folder_is_noticed() {
+    let state = Synthetic::seeded();
+    let user = current_user().unwrap();
+    let open = || {
+        let folder = open_when_free(&state.path(""), user, Access::Closed, || true);
+        folder.and_then(Unsettled::settle).map(drop)
+    };
+    let inside = |inside: &mut std::process::Command| {
+        state.mode("", 0o700);
+        let mut inside = inside.arg("60").spawn().unwrap();
+        assert_eq!(open().unwrap_err(), Error::Entered);
+        inside.kill().unwrap();
+        inside.wait().unwrap();
+        assert_eq!(open(), Ok(()));
+    };
+    let sleep = || std::process::Command::new("/bin/sleep");
+    inside(sleep().current_dir(state.path("identity")));
+    let key = File::open(state.path("identity/key.der"));
+    state.mode("", 0o700);
+    let key = key.or_else(|_| File::open(state.path("identity/key.der")));
+    inside(sleep().stdin(key.unwrap()));
+    // One thread of a program: where it works, and what it alone has open.
+    let place = r#"
+import ctypes, os, sys, threading, time
+def enter():
+    ctypes.CDLL(None).unshare(0x600)
+    if sys.argv[2] == "work":
+        os.chdir(sys.argv[1])
+    else:
+        os.open(sys.argv[1], os.O_RDONLY)
+    print(flush=True)
+    time.sleep(60)
+threading.Thread(target=enter, daemon=True).start()
+time.sleep(60)
+"#;
+    for way in ["work", "open"] {
+        state.mode("", 0o700);
+        let mut thread = std::process::Command::new("/usr/bin/python3")
+            .args(["-ISB", "-c", place])
+            .arg(state.path("pairings"))
+            .arg(way)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        std::io::Read::read_exact(thread.stdout.as_mut().unwrap(), &mut ready).unwrap();
+        assert_eq!(open().unwrap_err(), Error::Entered);
+        thread.kill().unwrap();
+        thread.wait().unwrap();
+    }
+    // In folders that are gone, but still lead back.
+    state.mode("", 0o700);
+    let gone = state.path("identity/gone");
+    fs::create_dir_all(gone.join("deeper")).unwrap();
+    let mut removed = sleep()
+        .current_dir(gone.join("deeper"))
+        .arg("60")
+        .spawn()
+        .unwrap();
+    fs::remove_dir_all(&gone).unwrap();
+    assert_eq!(open().unwrap_err(), Error::Entered);
+    removed.kill().unwrap();
+    removed.wait().unwrap();
+    assert_eq!(open(), Ok(()));
+    // In the folder itself, it gets no further.
+    state.mode("", 0o700);
+    let mut outside = sleep()
+        .current_dir(state.path(""))
+        .arg("60")
+        .spawn()
+        .unwrap();
+    assert_eq!(open(), Ok(()));
+    outside.kill().unwrap();
+    outside.wait().unwrap();
+}
+
+/// What `cp -a` makes of a closed folder: the same mode, and nothing in it.
+#[test]
+fn an_empty_copy_of_a_closed_folder_gets_no_new_key() {
+    let state = Synthetic::new();
+    let user = current_user().unwrap();
+    state.mode("", 0o400);
+    for access in [Access::Closed, Access::Open] {
+        let opened = open_when_free(&state.path(""), user, access, || true);
+        assert_eq!(opened.map(drop).unwrap_err(), Error::KeyMissing);
+        state.mode("", 0o700);
+        assert_eq!(fs::read_dir(state.path("")).unwrap().count(), 0);
+        state.mode("", 0o400);
+    }
+}
+
+/// A run that cannot use the folder has helpers all the same.
+#[test]
+fn a_folder_that_is_not_used_is_shut_and_locked() {
+    let state = Synthetic::seeded();
+    let user = current_user().unwrap();
+    let path = state.path("");
+    let mode = || fs::metadata(&path).unwrap().mode() & 0o7777;
+    assert_eq!(mode(), 0o700);
+    let (lifeline, shut) = keep_shut(&path, drop);
+    assert!(lifeline.is_some() && shut);
+    assert_eq!(mode(), 0o400);
+    let open = || open_when_free(&path, user, Access::Closed, || true);
+    assert_eq!(open().map(drop).unwrap_err(), Error::InUse);
+    // The lock is shared, and each one that has it keeps the next player out.
+    let (another, _) = keep_shut(&path, drop);
+    drop(lifeline);
+    assert_eq!(open().map(drop).unwrap_err(), Error::InUse);
+    assert!(another.is_some());
+    drop(another);
+    let folder = open().and_then(Unsettled::settle).unwrap();
+    // Also beside a player that uses the folder.
+    let (beside, _) = keep_shut(&path, drop);
+    assert!(beside.is_some() && folder.is_untouched());
+    // Open for a moment, and closed again before anybody looked.
+    state.mode("", 0o700);
+    state.mode("", 0o400);
+    assert!(!folder.is_untouched());
+
+    // A new one is not shut, or it would look like an empty copy.
+    let state = Synthetic::new();
+    let (lifeline, shut) = keep_shut(&state.path(""), drop);
+    assert!(lifeline.is_some() && shut);
+    let mode = fs::metadata(state.path("")).unwrap().mode() & 0o7777;
+    assert_eq!(mode, 0o700);
+}
+
+/// Another player hangs while it opens the folder.
+#[test]
+fn a_lock_that_is_free_later_is_still_taken() {
+    let state = Synthetic::seeded();
+    let opening = File::open(state.path("")).unwrap();
+    opening.lock().unwrap();
+    let (late, comes) = std::sync::mpsc::channel();
+    let (lifeline, shut) = keep_shut(&state.path(""), move |lifeline| {
+        late.send(lifeline).unwrap();
+    });
+    assert!(lifeline.is_none() && shut);
+    assert!(comes.try_recv().is_err());
+    drop(opening);
+    let lifeline = comes.recv_timeout(Duration::from_secs(20)).unwrap();
+    let user = current_user().unwrap();
+    let open = || open_when_free(&state.path(""), user, Access::Closed, || true).map(drop);
+    assert_eq!(open().unwrap_err(), Error::InUse);
+    drop(lifeline);
+    assert_eq!(open(), Ok(()));
+}
+
+/// The folder cannot be used with these modes, but its owner gets in.
+#[test]
+fn a_folder_with_a_key_is_shut_whatever_its_mode_is() {
+    let user = current_user().unwrap();
+    for mode in [0o755, 0o750, 0o711, 0o500, 0o300, 0o100, 0o700] {
+        let state = Synthetic::seeded();
+        state.mode("", mode);
+        if mode != 0o700 {
+            let opened = open_when_free(&state.path(""), user, Access::Closed, || true);
+            assert_eq!(opened.map(drop).unwrap_err(), Error::UnsafeDirectory);
+        }
+        assert!(keep_shut(&state.path(""), drop).1);
+        let left = fs::metadata(state.path("")).unwrap().mode() & 0o7777;
+        assert_eq!(left, 0o400, "{mode:o}");
+        // The next start can use it again.
+        let opened = open_when_free(&state.path(""), user, Access::Closed, || true);
+        opened.and_then(Unsettled::settle).unwrap();
+    }
+    // A link is not used, but a helper could follow it.
+    let state = Synthetic::seeded();
+    let link = state.root.0.join("link");
+    symlink(state.path(""), &link).unwrap();
+    let opened = open_when_free(&link, user, Access::Closed, || true);
+    assert_eq!(opened.map(drop).unwrap_err(), Error::UnsafeDirectory);
+    assert!(keep_shut(&link, drop).1);
+    assert_eq!(fs::metadata(&link).unwrap().mode() & 0o7777, 0o400);
+    // Some other folder, named by mistake.
+    let other = Synthetic::new();
+    fs::create_dir(other.path("identity")).unwrap();
+    fs::write(other.path("identity/photo"), "").unwrap();
+    other.mode("", 0o755);
+    assert!(keep_shut(&other.path(""), drop).1);
+    assert_eq!(fs::metadata(other.path("")).unwrap().mode() & 0o7777, 0o755);
+}
+
+#[test]
+fn tells_mounts_apart() {
+    let state = Synthetic::seeded();
+    let mount = |path: &Path| mount_of(&File::open(path).unwrap()).unwrap();
+    assert_eq!(mount(&state.path("")), mount(&state.path("identity")));
+    assert_ne!(mount(&state.path("")), mount(Path::new("/proc")));
+}
+
+/// Somebody in such a folder would get out through its parents, unnoticed.
+#[test]
+fn a_folder_below_the_inner_ones_is_refused() {
+    for inner in ["identity", "pairings"] {
+        let state = Synthetic::seeded();
+        fs::create_dir(state.path(inner).join("extra")).unwrap();
+        let user = current_user().unwrap();
+        let opened = open_when_free(&state.path(""), user, Access::Closed, || true);
+        let settled = opened.and_then(Unsettled::settle);
+        assert_eq!(settled.map(drop).unwrap_err(), Error::UnsafeDirectory);
+        let mode = fs::metadata(state.path("")).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o400);
+    }
+}
+
+#[test]
+fn finds_where_an_inner_folder_is_mounted_alone() {
+    let found = |line: &str| mounted_alone(line.as_bytes());
+    let place =
+        |root: &str, place: &str| found(&format!("36 35 98:0 {root} {place} rw - ext4 x rw"));
+    assert_eq!(place("/state/identity", "/mnt/a"), Some("mnt/a".into()));
+    assert_eq!(place("/s/pairings", "/mnt/a\\040b"), Some("mnt/a b".into()));
+    assert_eq!(place("/s/identity/key.der", "/k"), Some("k".into()));
+    assert_eq!(place("/", "/identity"), None);
+    assert_eq!(place("/state", "/mnt"), None);
+    for line in ["", "36", "36 35 98:0 /identity"] {
+        assert_eq!(found(line), None);
+    }
+}
+
+/// Otherwise the next start would miss a key that never was.
+#[test]
+fn a_new_folder_stays_open_if_nothing_could_be_made_in_it() {
+    let state = Synthetic::new();
+    let user = current_user().unwrap();
+    fault::start(Some((0, Fault::Fail(Errno::ENOSPC))));
+    let failed = open_when_free(&state.path(""), user, Access::Closed, || true);
+    fault::finish();
+    assert_eq!(failed.map(drop).unwrap_err(), Error::NoSpace);
+    let mode = fs::metadata(state.path("")).unwrap().mode() & 0o7777;
+    assert_eq!(mode, 0o700);
+}
+
 #[test]
 fn never_makes_the_state_directory() {
     let state = Synthetic::new();
@@ -428,7 +750,7 @@ fn never_makes_the_state_directory() {
 fn refuses_folders_and_files_of_another_user() {
     let state = Synthetic::seeded();
     let other = current_user().unwrap() + 1;
-    let folder = Folder::open(&state.path(""), other);
+    let folder = open_when_free(&state.path(""), other, Access::Open, || true);
     assert_eq!(folder.map(drop).unwrap_err(), Error::UnsafeDirectory);
     let mut folder = state.open().unwrap();
     folder.owner = other;
@@ -499,10 +821,10 @@ const REPLACE: [Step; 7] = [
 
 #[test]
 fn everything_is_durable_before_it_is_used() {
-    let folder = [Step::MakeFolder, Step::SyncState];
+    let folders = [Step::MakeFolder, Step::MakeFolder, Step::SyncState];
     let none = [Step::OpenFile];
     let expected = [
-        &folder[..],
+        &folders[..],
         &[Step::StatTemporary],
         // Neither a key nor a certificate.
         &none,
@@ -510,7 +832,6 @@ fn everything_is_durable_before_it_is_used() {
         &REPLACE,
         &none,
         &REPLACE,
-        &folder,
     ];
     assert_eq!(steps(), expected.concat());
 }
@@ -526,7 +847,6 @@ fn what_an_earlier_player_left_is_durable_before_it_is_used() {
         &file,
         &[Step::SyncDirectory],
         &file,
-        &[Step::SyncState],
     ];
     assert_eq!(fault::finish(), expected.concat());
 }

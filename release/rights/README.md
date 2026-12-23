@@ -171,6 +171,18 @@ The `asn1-rs-impl@0.2.0` registry package is a host proc macro. Its manifest dec
 
 For `memchr@2.8.4`, only its exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
 
+## Linux helper limits: seccompiler
+
+Only Linux activates `seccompiler@0.5.0` (default features, without `json`), pinned to the
+registry archive with SHA-256 `a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884`.
+Its declaration is `Apache-2.0 OR BSD-3-Clause`; **Apache-2.0** is selected, and both packaged
+texts, `LICENSE-APACHE` and `LICENSE-BSD-3-Clause`, are retained. Its only active dependency is
+`libc`, which is already in the closure. The player uses it to limit which system calls a
+helper program can make: installing such a filter needs unsafe code, which the engine does
+not contain. The project's lead agent made this engineering selection on 22 December 2026,
+and an independent review agent checked the record against the archive. It is not a legal or
+redistribution approval; release rights remain **blocked** as described above.
+
 ## Linux PHC source closure
 
 Only Linux activates `nix@0.32.0` (`time`, defaults off), its host build
