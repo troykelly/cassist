@@ -142,6 +142,9 @@ for versioning, deployment and publication rules.
   reorder and removal. For Audiobookshelf test chapter/track offsets, seeks,
   pause, finish, reconnect, conflicting updates and cross-client resume. Attribute
   progress to actual playback, not bytes fetched or the fastest receiver.
+- **A simulated connection for Google's review of the Android app,** hidden from
+  ordinary use; the review instructions say how to open it. It needs no engine,
+  network or account, and is always marked as simulated.
 - Sleep timers can fade to silence and end a session or crossfade to ambience.
   Plan the full Google Voice Delight sound set, including
   [thunder](https://www.gstatic.com/voice_delight/sounds/long/thunder.mp3).

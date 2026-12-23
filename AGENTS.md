@@ -8,6 +8,9 @@ are required too, but do not come before the MVP. The scope decides WHAT is buil
 and wins there over every other text. It does not decide whether the rules on
 safety, licences, privacy and publishing apply: they always do.
 
+Build the simplest thing that is robust. Security in proportion to a tool for the
+home.
+
 Read the [requirements](docs/README.md), [architecture](docs/architecture.md)
 and the nearest component instructions before editing. More specific instructions
 add local checks; they cannot relax safety, licensing or broadcast invariants.
