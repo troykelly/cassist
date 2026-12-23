@@ -755,7 +755,8 @@ impl Owner {
         }
         // As in `replace_output`, and the old output is gone before the next one needs
         // the device. One that was given nothing yet has nothing to discard. It is kept,
-        // so that a burst of seeks does not start one each.
+        // so that a burst of seeks does not start one each. While paused, each does,
+        // because silence is sent at once.
         let fed = active.fed;
         let output = Some((active.output, fed)).filter(|_| !fed);
         if let Err(error) = self
