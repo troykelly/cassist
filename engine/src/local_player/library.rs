@@ -20,8 +20,13 @@ const MAX_SCANNED: usize = 16_384;
 /// Entries returned per request, and the most tracks in one queue.
 const MAX_LISTED: usize = 1_024;
 
+/// What a path of a copy begins with. No path in the library begins with a slash.
+pub(super) const COPIES: &str = "/source/";
+
 pub(super) struct Library {
     root: File,
+    /// What the source process copied. See `source::cache`.
+    copies: Option<File>,
     /// Tests hold this for writing to make every open hang.
     #[cfg(test)]
     pub(super) hang: tokio::sync::RwLock<()>,
@@ -57,16 +62,25 @@ pub(super) enum Selection {
 
 impl Library {
     pub(super) fn open(root: &Path) -> Result<Self, &'static str> {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(OFlag::O_DIRECTORY.bits())
-            .open(root)
-            .map(|root| Self {
-                root,
-                #[cfg(test)]
-                hang: tokio::sync::RwLock::new(()),
-            })
-            .map_err(|_| "library_unavailable")
+        Ok(Self {
+            root: open_root(root).map_err(|_| "library_unavailable")?,
+            copies: None,
+            #[cfg(test)]
+            hang: tokio::sync::RwLock::new(()),
+        })
+    }
+
+    /// `root` is that of `open`. The copies must not be in it, where they could be
+    /// played without their lock.
+    pub(super) fn with_copies(mut self, root: &Path, folder: &Path) -> Result<Self, &'static str> {
+        const REFUSED: &str = "source_cache_unavailable";
+        let resolved = |path: &Path| path.canonicalize().map_err(|_| REFUSED);
+        let (root, copies) = (resolved(root)?, resolved(folder)?);
+        if copies.starts_with(&root) || root.starts_with(&copies) {
+            return Err(REFUSED);
+        }
+        self.copies = Some(open_root(folder).map_err(|_| REFUSED)?);
+        Ok(self)
     }
 
     /// Finds a file or a folder to play. The files in a folder are not opened.
@@ -170,13 +184,34 @@ impl Library {
                     | ResolveFlag::RESOLVE_NO_SYMLINKS
                     | ResolveFlag::RESOLVE_NO_MAGICLINKS,
             );
+        if let Some(path) = path.strip_prefix(COPIES) {
+            let copies = self.copies.as_ref().ok_or(Errno::ENOENT)?;
+            return openat2(copies, path, how).map(File::from);
+        }
         openat2(&self.root, path, how).map(File::from)
     }
+}
+
+fn open_root(root: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_DIRECTORY.bits())
+        .open(root)
 }
 
 /// The files to play in a directory already opened, in order. The listing has no
 /// entries, and is there only if something was left out.
 fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>), &'static str> {
+    // First, so that the names below stay until they are played.
+    let in_use = match path.starts_with(COPIES) {
+        true => {
+            let folder = directory.try_clone().map_err(|_| "library_io")?;
+            // Being removed right now.
+            folder.try_lock_shared().map_err(|_| "not_found")?;
+            Some(folder)
+        }
+        false => None,
+    };
     let mut listing = scan(directory, false)?;
     listing.sort_for_playing();
     let names: Vec<_> = listing.entries.drain(..).map(|entry| entry.name).collect();
@@ -187,6 +222,7 @@ fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>)
         path: path.trim_end_matches('/').to_owned(),
         names,
         truncated: listing.truncated,
+        in_use,
     };
     let partial = listing.truncated || listing.unsupported_names > 0;
     Ok((folder, partial.then_some(listing)))
@@ -310,6 +346,7 @@ fn natural_order(left: &str, right: &str) -> Ordering {
 
 /// Accepts only plain relative paths. The kernel enforces confinement as well.
 fn check_path(path: &str) -> Result<(), &'static str> {
+    let path = path.strip_prefix(COPIES).unwrap_or(path);
     let plain = path
         .strip_suffix('/')
         .unwrap_or(path)
@@ -386,6 +423,66 @@ mod tests {
         let process = Library::open(Path::new("/proc/self")).unwrap();
         let magic = process.open_beneath("cwd", OFlag::empty()).map(drop);
         assert_eq!(magic, Err("path_refused"));
+    }
+
+    #[test]
+    fn copies_are_found_only_by_their_own_paths() {
+        let scratch = Scratch::new();
+        let (root, copies) = (scratch.0.join("library"), scratch.0.join("copies"));
+        for folder in [root.join("source"), copies.join("book")] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("1.flac"), "").unwrap();
+        }
+        fs::write(scratch.0.join("outside.flac"), "").unwrap();
+        symlink("../outside.flac", copies.join("link.flac")).unwrap();
+        let found = |library: &Library, path: &str| library.select(path).map(drop);
+        let without = Library::open(&root).unwrap();
+        assert_eq!(found(&without, "/source/book"), Err("not_found"));
+        assert_eq!(found(&without, "source"), Ok(()));
+
+        let library = without.with_copies(&root, &copies).unwrap();
+        assert_eq!(found(&library, "/source/book"), Ok(()));
+        assert_eq!(found(&library, "/source/book/1.flac"), Ok(()));
+        for path in [
+            "/source",
+            "/source/",
+            "/source/.",
+            "/source//book",
+            "/source/../library/source",
+            "/source/book/../../outside.flac",
+            "/source/source//source/book",
+            "/source/link.flac",
+            "//source/book",
+            "/book",
+        ] {
+            assert_eq!(found(&library, path), Err("path_refused"), "{path}");
+        }
+        // The library itself has neither the copies nor their prefix.
+        for path in ["book", "source/book", "copies"] {
+            assert_eq!(found(&library, path), Err("not_found"), "{path}");
+        }
+
+        // It is locked for as long as its names are kept, and not found if it is
+        // being removed.
+        let removes = || File::open(copies.join("book")).unwrap();
+        let playing = library.select("/source/book");
+        assert!(removes().try_lock().is_err());
+        drop(playing);
+        let removing = removes();
+        removing.try_lock().unwrap();
+        assert_eq!(found(&library, "/source/book"), Err("not_found"));
+    }
+
+    #[test]
+    fn copies_inside_the_library_are_refused() {
+        let scratch = Scratch::new();
+        let inside = scratch.0.join("library/copies");
+        fs::create_dir_all(&inside).unwrap();
+        let root = scratch.0.join("library");
+        for (root, copies) in [(&root, &inside), (&root, &root), (&inside, &root)] {
+            let library = Library::open(root).unwrap();
+            assert!(library.with_copies(root, copies).is_err());
+        }
     }
 
     #[test]

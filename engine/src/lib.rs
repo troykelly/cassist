@@ -26,7 +26,11 @@ pub mod processing;
 pub mod rtp;
 pub mod session;
 mod session_control;
+pub mod shared_time;
 pub mod sleep_timer;
+#[cfg(target_os = "linux")]
+pub mod speaker;
+pub mod speaker_stream;
 pub mod telemetry;
 pub mod url_source;
 

@@ -1,6 +1,6 @@
 # Local programme timeline
 
-This library implements part of the [continuous broadcast ADR](../docs/architecture.md). `Programme` is owned by one render/control loop per sync domain and does not open sources, clocks, device streams or sockets. A domain's interleaved `f32` PCM format and sample rate are fixed; all coordinates are frame counts (one sample per channel), not byte offsets, elapsed wall time or media timestamps from a container. See [RTP data transport](rtp.md) for the separate socket and PCM adapters.
+This library implements part of the [continuous broadcast ADR](../docs/architecture.md). `Programme` is owned by one render/control loop per sync domain and does not open sources, clocks, device streams or sockets. A domain's interleaved `f32` PCM format and sample rate are fixed; all coordinates are frame counts (one sample per channel), not byte offsets, elapsed wall time or media timestamps from a container. See [RTP data transport](rtp.md) for the separate socket and PCM adapters, and [shared time](shared-time.md) for telling several speakers when a sample is due.
 
 Use the [owning session](session.md) when integrating sleep transitions,
 announcements and presentation evidence on the same programme.

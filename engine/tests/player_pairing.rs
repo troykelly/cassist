@@ -496,7 +496,7 @@ Network control of this player is off, so it cannot be used from other devices.
 With the installer, turn it on with its command \"lan on --address ADDRESS\".
 Otherwise start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
-Its --device must begin with plughw:.
+Its --device must begin with plughw:. With --speakers, it needs no --device.
 ",
         ),
         (

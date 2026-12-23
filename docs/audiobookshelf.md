@@ -3,7 +3,8 @@
 The engine can enumerate libraries, fetch one page of items, list podcast
 episodes, and resolve a typed queued book/episode into validated track/chapter
 coordinates, an authenticated direct file grant and a progress reconciler.
-This is an engine API, not a LAN UI or a deployment. Use one `Client` per trusted
+This is an engine API, not a LAN UI or a deployment. `Client::originals` lists the files of
+a target without its position, for the player's [copy command](local-player.md#audiobookshelf). Use one `Client` per trusted
 provider account/configuration; a queue owner must retain that scope with each
 `Target`, and resolve it again before playback. Retire all selections and revoke
 or drop all outstanding media grants when discarding or replacing the account.
