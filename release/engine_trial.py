@@ -171,8 +171,11 @@ def trial(engine, root, runtime, run, fault=None):
     try:
         wait("the player", status)
         if network:
-            wait("network control", lambda: status()["lan"]["state"] != "starting")
-            require(status()["lan"]["state"] == "running", f"network control: {status()['lan']}")
+            def control():
+                return status().get("lan", {"state": "missing in the status"})
+
+            wait("network control", lambda: control()["state"] != "starting")
+            require(control()["state"] == "running", f"network control: {control()}")
             # Nobody is paired, and the certificate is the player's own, so only the refusal is of interest.
             context = ssl._create_unverified_context()
             connection = http.client.HTTPSConnection("127.0.0.1", PORT, timeout=LIMIT, context=context)
