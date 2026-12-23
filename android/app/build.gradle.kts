@@ -18,8 +18,8 @@ android {
         versionName = "0.0-debug"
     }
 
-    // src/main belongs to the packaging probes, which allow only the files they
-    // know. So everything that needs Android resources lives in src/player.
+    // A packaging probe compiles every file of src/main/java without Android resources,
+    // and src/main/AndroidManifest.xml is reserved for the simulation probe.
     sourceSets.named("main") {
         manifest.srcFile("src/player/AndroidManifest.xml")
         java.directories.add("src/player/java")

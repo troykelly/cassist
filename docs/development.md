@@ -188,15 +188,19 @@ run instrumented tests from that host. Prefer real devices for discovery and
 Cast.
 
 `android/check-app` builds the app, runs lint and the JVM tests, and checks that the
-finished APK has no permission or component that nobody asked for. It needs JDK 17 or
+app has no library, and no permission or component that nobody asked for. It needs JDK 17 or
 later and `ANDROID_HOME` with platform 36 and build-tools 36.0.0. The Gradle wrapper and
 every file that Gradle downloads must match a recorded SHA-256. The
-[Android app job](../.github/workflows/android-app.yml) runs the same script. On ARM Linux
-only `aapt2` needs x86-64: set `CASSIST_AAPT2` to an absolute path of a program that starts it,
-such as `ld-linux-x86-64.so.2 --library-path /usr/x86_64-linux-gnu/lib aapt2`.
+[Android app job](../.github/workflows/android-app.yml) runs the same script.
 
-After a deliberate change of a version, record the new checksums and review them. Add
-`aapt2` for each system by hand if `CASSIST_AAPT2` is set:
+On ARM Linux, Gradle downloads its own `aapt2` for ARM, but the one in the SDK is for
+x86-64. The script needs one to read the finished APK. So unpack all of
+`aapt2-9.5.3-16666295-linux_arm64.jar` from Google Maven, make its `aapt2` executable, and
+set `CASSIST_AAPT2` to the path of that program.
+
+After a deliberate change of a version, record the new checksums and review them. This
+command records `aapt2` only for the system it runs on. Add the others by hand: Linux on
+x86-64, Linux on ARM, and macOS.
 
 ```sh
 cd android
@@ -204,7 +208,7 @@ cd android
 ```
 
 The app has its sources in two places. `android/app/src/main/java` holds plain Java that
-compiles without Android. The packaging probe below accepts only the files that it knows
+compiles without Android resources, because the packaging probe below compiles every file
 there. `android/app/src/player` holds the manifest, the resources and all new code.
 The app is not usable yet: it cannot connect to a player. Its name in the repository,
 `example.synthetic.cassist`, is made up.

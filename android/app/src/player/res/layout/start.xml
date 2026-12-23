@@ -59,6 +59,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
+            android:lineHeight="23sp"
             android:text="@string/connection_text"
             android:textColor="@color/muted"
             android:textSize="16sp" />
@@ -83,6 +84,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
+                android:lineHeight="23sp"
                 android:text="@string/not_ready_text"
                 android:textColor="@color/muted"
                 android:textSize="16sp" />

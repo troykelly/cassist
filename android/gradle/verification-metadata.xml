@@ -174,6 +174,9 @@
          <artifact name="aapt2-9.5.3-16666295-linux.jar">
             <sha256 value="fa1014cb1431622d292ef55ba870e75882ea19987bec541698b912f446a2d08f" origin="Downloaded from Google Maven by hand"/>
          </artifact>
+         <artifact name="aapt2-9.5.3-16666295-linux_arm64.jar">
+            <sha256 value="d70e41c4d103bdff6ce2620447238b7e2042dda583d5db8ff0ff81e80058b028" origin="Downloaded from Google Maven by hand"/>
+         </artifact>
          <artifact name="aapt2-9.5.3-16666295-osx.jar">
             <sha256 value="a43df4c45549e8a877a8d61b130ee255669eec8a36064f2fc8cd58206457f2a3" origin="Downloaded from Google Maven by hand"/>
          </artifact>
