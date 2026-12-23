@@ -633,6 +633,73 @@ struct ChapterWire {
     end: f64,
 }
 
+pub(super) fn originals(body: &[u8], target: &Target) -> Result<Vec<super::Track>, Error> {
+    #[derive(Deserialize)]
+    struct Files {
+        tracks: Vec<File>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct File {
+        ino: Id,
+        title: Option<String>,
+        mime_type: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Podcast {
+        episodes: Vec<Row>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        id: Id,
+        title: Option<String>,
+        audio_track: Option<File>,
+    }
+
+    let files = match &target.episode {
+        None => {
+            let wire: ItemWire<Files> = decode(body)?;
+            check_item(&wire, &target.item, MediaType::Book)?;
+            wire.media.tracks
+        }
+        Some(id) => {
+            let wire: ItemWire<Podcast> = decode(body)?;
+            check_item(&wire, &target.item, MediaType::Podcast)?;
+            let mut rows = wire.media.episodes.into_iter().filter(|row| row.id == *id);
+            let row = rows.next().ok_or(Error::NotFound)?;
+            if rows.next().is_some() {
+                return Err(Error::Malformed);
+            }
+            let file = row.audio_track.ok_or(Error::Unplayable)?;
+            vec![File {
+                title: row.title.or(file.title),
+                ..file
+            }]
+        }
+    };
+    if files.is_empty() {
+        return Err(Error::Unplayable);
+    }
+    if files.len() > MAX_ENTRIES {
+        return Err(Error::Malformed);
+    }
+    let mut ids = HashSet::with_capacity(files.len());
+    for file in &files {
+        label(file.title.as_deref())?;
+        label(file.mime_type.as_deref())?;
+        if !ids.insert(&file.ino) {
+            return Err(Error::Malformed);
+        }
+    }
+    let track = |file: File| super::Track {
+        id: file.ino,
+        title: file.title,
+        mime_type: file.mime_type,
+    };
+    Ok(files.into_iter().map(track).collect())
+}
+
 pub(super) fn selection(
     body: &[u8],
     target: &Target,

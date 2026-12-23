@@ -34,6 +34,8 @@ use std::{
 
 #[path = "local_player/network.rs"]
 mod network;
+#[path = "local_player/source.rs"]
+mod source;
 
 const LIMIT: Duration = Duration::from_secs(20);
 const DEVICE: &str = "plughw:stub";
@@ -96,12 +98,12 @@ log("pids", str(os.getpid()))
 "#;
 
 /// A track holds its length in frames, or `stall` and the frames to produce
-/// before hanging; anything else fails to decode. Each frame carries its index:
+/// before hanging; anything else fails to decode. `fLaC ` may come first. Each frame carries its index:
 /// the low 14 bits on the left, the rest plus one on the right.
 const FFMPEG: &str = r#"
 log("ffmpeg.log", " ".join(args))
 with open(args[args.index("-i") + 1].removeprefix("file:")) as track:
-    text = track.read()
+    text = track.read().removeprefix("fLaC ")
 stall = text.startswith("stall ")
 text = text.removeprefix("stall ")
 if not text.isdigit():

@@ -564,6 +564,50 @@ file is not ready in time, silence fills the gap. This is **not** a promise of
 gapless playback: MP3 and AAC files can carry encoder padding, and it is heard
 wherever `ffmpeg` does not remove it.
 
+## Audiobookshelf
+
+You can copy a book or a podcast episode from an [Audiobookshelf](https://www.audiobookshelf.org/)
+server, and then play it like any other folder. The player itself does not connect to the
+server, so it cannot browse it, continue where you stopped, or report your progress.
+
+You need an API key of the server, best of a user who may only read, and an `https://`
+address. With `http://`, others in your network could read the key, so it is refused. Save
+the key in a private file, and add the account once:
+
+```sh
+cassist-engine player source add --account "$HOME/books.account" \
+  --url https://books.example < KEYFILE
+```
+
+Then delete `KEYFILE`. If the server has a certificate of your own, name it with `--ca`, in
+PEM format. The name of the server is looked up only now, or you give its address with
+`--address`. If the address changes, delete the account file and add the account again.
+
+```sh
+cassist-engine player source list --account "$HOME/books.account"            # libraries
+cassist-engine player source list --account "$HOME/books.account" LIBRARY    # what is in one
+cassist-engine player source episodes --account "$HOME/books.account" PODCAST
+cassist-engine player source fetch --account "$HOME/books.account" \
+  --into /srv/music/book ITEM
+cassist-engine player play book
+```
+
+For an episode, `fetch` takes the IDs of the podcast and of the episode. A list has pages of
+100: add the number of the page.
+
+- `fetch` copies whole files, up to 32 GiB, and only then can you play them. A copy that
+  fails or is stopped leaves nothing. If the command is killed, a folder whose name begins
+  with `.cassist-incomplete-` stays, which you can delete.
+- It copies FLAC, MP3, M4A, M4B, AAC and WAV, and refuses the whole item if one file has
+  another type. It never deletes a copy.
+- The account file holds the key and has the mode 0000. The command opens it for a moment,
+  and only while no player with network control runs. Stop such a player itself for `list`,
+  `episodes` and `fetch`. `player stop` is not enough.
+- A player without network control runs `ffmpeg` without limits. A damaged music file can then
+  read the key of the server too: see [the limits](#limits-of-ffmpeg).
+
+This was tested with a synthetic server only.
+
 ## Formats
 
 The first audio stream in a file is played. Its codec must be listed here for the

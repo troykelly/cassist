@@ -18,6 +18,7 @@ mod owner;
 mod protocol;
 pub(crate) mod remote;
 mod server;
+mod source;
 
 use std::{
     borrow::Cow,
@@ -40,6 +41,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     match command {
         Some("backup") => return backup::command::run(args.skip(1)),
         Some("restore") => return backup::restore::run(args.skip(1)),
+        Some("source") => return source::run(args.skip(1)),
         _ => {}
     }
     if let Some(command) = command.and_then(owner::Command::named) {
