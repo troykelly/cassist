@@ -68,7 +68,7 @@ final class PlayingScreen {
             }
         });
         seek.setOnTouchListener((bar, event) -> {
-            if (move.ignores(event.getDownTime(), seekable())) return true;
+            if (move.ignores(event.getActionMasked() == MotionEvent.ACTION_DOWN, seekable())) return true;
             if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) move.drop();
             return false;
         });

@@ -5,21 +5,25 @@ package app.cassist.android;
  * was shown when the move began, and is never sent for another one.
  */
 final class SeekMove {
-    private static final long NONE = -1;
-
     private boolean touching;
     /** The track that the user moves in, or 0 if this move does not count. */
     private long track;
     private int value;
-    private long gesture = NONE, cut = NONE;
+    private boolean cut;
     /** The track at the first touch. The bar itself reports a touch later, or only at its end. */
     private long pressed;
 
-    /** Each touch event of the bar. True if its gesture was cut off: the bar must not see it. */
-    boolean ignores(long downTime, long instance) {
-        if (gesture != downTime) pressed = instance;
-        gesture = downTime;
-        return downTime == cut;
+    /**
+     * Each touch event of the bar. True if this touch was cut off: the bar must not see the rest.
+     *
+     * @param down a finger has just come down, so a new touch begins
+     */
+    boolean ignores(boolean down, long instance) {
+        if (down) {
+            pressed = instance;
+            cut = false;
+        }
+        return cut;
     }
 
     /** A finger takes the thumb. <code>instance</code> is 0 if no seek can be sent now. */
@@ -56,7 +60,7 @@ final class SeekMove {
     boolean latest(long instance) {
         if (instance != 0 && (track == 0 || track == instance)) return false;
         boolean held = touching;
-        if (held) cut = gesture;
+        if (held) cut = true;
         touching = false;
         track = 0;
         return held;

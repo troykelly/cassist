@@ -29,4 +29,11 @@ if [[ $components != 1 ]]; then
     echo "Expected one component in the app, found $components" >&2
     exit 1
 fi
-printf 'CASSIST_ANDROID_APP_OK\n'
+# A run without any test must not look like a good one.
+tests=$(cat app/build/test-results/testDebugUnitTest/*.xml |
+    awk -F'"' '/<testsuite /{ if ($5 != " skipped=" || $6 != 0) bad = 1; sum += $4 } END { print bad ? 0 : sum + 0 }')
+if [[ $tests -eq 0 ]]; then
+    echo 'No JVM test ran, or some were skipped' >&2
+    exit 1
+fi
+printf 'JVM tests: %s\nCASSIST_ANDROID_APP_OK\n' "$tests"

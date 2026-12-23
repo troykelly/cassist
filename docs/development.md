@@ -217,7 +217,8 @@ cd android
 The app has its sources in two places. `android/app/src/main/java` holds plain Java that
 compiles without Android resources, because the packaging probe below compiles every file
 there. `android/app/src/player` holds the manifest, the resources and all new code.
-The app is not usable yet: it cannot connect to a player. Its name in the repository,
+The app pairs with the [local player](local-player.md#pairing-devices), shows what plays, controls
+it and browses its folders. There is only a debug build so far. Its name in the repository,
 `example.synthetic.cassist`, is made up.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
