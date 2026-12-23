@@ -43,10 +43,8 @@ jobs:
     timeout-minutes: 90 # Waits until the checks of this commit on main have finished.
     permissions:
       actions: read
-      attestations: read
       checks: read
       contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -77,10 +75,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: read
-      attestations: read
       checks: read
       contents: read
-      pull-requests: read
     outputs:
       record: ${{ steps.record.outputs.record }}
     steps:

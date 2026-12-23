@@ -32,8 +32,7 @@ PREVIOUS = ("version", "commit", "player_protocol", "pairing_format")
 CROSS = ("new_integration_previous_player", "previous_integration_new_player")
 NOTES = ("summary", "audience", "tested", "not_tested", "limits", "licences")
 RECORD = ("version", "channel", "commit", "previous", "targets", "not_included", "player_protocol",
-          "pairing_format", "cross_version", "hosted_tests", "main_ahead", "run", "checks", "notes", "files",
-          "public_text_sha256")
+          "pairing_format", "cross_version", "hosted_tests", "main_ahead", "run", "checks", "notes", "files")
 MAX_FILE = 256 * 1024**2
 MAX_JSON = 1024**2
 MAX_TEXT = 60_000  # GitHub is said to accept 65,536 characters in a pull request.
@@ -45,10 +44,6 @@ def sha256(data):
 
 def path_of(version):
     return f"release/releases/{version}.json"
-
-
-def withdrawal_path(version):
-    return f"release/releases/{version}.withdrawn.json"
 
 
 def file_names(version, targets):
@@ -294,16 +289,6 @@ def check_notes(notes, version):
                     and not set(line) & set("<>|") for line in notes[part]), f"release notes: unusable line in {part}")
 
 
-def parse_withdrawal(data, version):
-    value = decode(data, "withdrawal")
-    schema(value, ("version", "reason"), "withdrawal")
-    require(value["version"] == str(version), "the withdrawal is for another version than its name")
-    reason = value["reason"]
-    require(isinstance(reason, str) and reason.isprintable() and reason == reason.strip() and 0 < len(reason) <= 400,
-            "the withdrawal has no usable reason")
-    return value
-
-
 def encode(record):
     return (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
 
@@ -347,7 +332,6 @@ def parse(data):
     require(isinstance(record["checks"], list) and bool(record["checks"])
             and record["checks"] == sorted(CHECKS), "release record: invalid checks")
     check_notes(record["notes"], version)
-    require(match(HEX, record["public_text_sha256"]), "release record: invalid checksum of the public text")
     files = record["files"]
     object_keys(files, file_names(version, record["targets"]).values(), "release files")
     for name, row in files.items():
@@ -360,13 +344,15 @@ def parse(data):
     return record
 
 
-def text_sha256(text):
-    return sha256((text or "").replace("\r\n", "\n").encode())
+def parse_old(data):
+    """Only what a later release needs. The rules for new records may have changed since."""
+    record = decode(data, "earlier release record")
+    object_keys(record, ("version", "commit", "targets", "player_protocol", "pairing_format", "files"),
+                "earlier release record", extra=True)
+    return record
 
 
 def check_texts(record, repository=REPOSITORY):
-    require(text_sha256(release_notes(record, repository)) == record["public_text_sha256"],
-            "the public text is not the one that the record names")
     for text in (pull_request(record, repository), release_notes(record, repository)):
         require(len(text) <= MAX_TEXT, f"the finished text has {len(text)} characters, more than {MAX_TEXT}")
 
@@ -537,8 +523,6 @@ def pull_request(record, repository=REPOSITORY, *, rehearsal=False):
 
 **If you approve this pull request, these files become public for everyone.** An agent then merges it, and a workflow publishes the files. Nobody asks you again.
 
-**Nobody may edit the title or text of this pull request after you approve it**, not even to correct it. Your approval no longer counts then.
-
 - **Yes:** choose "Approve" in the review. Do not merge it yourself, because then your approval does not count.
 - **No, or not yet:** do nothing, or choose "Request changes". Nothing is public now.
 - **Changed your mind:** request changes before the merge. After publication, the files cannot be taken back or changed. A mistake then needs a new version.
@@ -590,7 +574,6 @@ The workflow did not check these statements.
 - When this text was made, `main` was {ahead['commits']} commit(s) ahead of it. Those are **not included**.
 - The workflow publishes only if this pull request adds nothing but the release record, you approved its last version, and the files are still the same.
 - GitHub shows only after publication whether it has locked the files against changes. If it has not, the workflow reports a failure, but the files are already public.
-- GitHub locks only the files and the version. The title, the notes and the mark as a preview of a public release can still be changed. If someone does, the next release stops.
-- If someone deletes this release after publication, no later release is possible until you approve a change of the rules.
+- GitHub locks only the files and the version. The title, the notes and the mark as a preview of a public release can still be changed.
 - GitHub cannot stop an account with write access from publishing by hand, without this approval. Such a release fails the check that users are given.
 """

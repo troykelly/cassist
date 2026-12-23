@@ -114,7 +114,7 @@ def check_owners(text):
 def approved_source(root, merge):
     """The source commit in the one record that this merge adds. The full checks follow later."""
     added = [path for path in git(root, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", f"{merge}^1",
-                                  merge, "--", "release/releases/").decode().split("\0") if path.endswith(".json") and not path.endswith(".withdrawn.json")]
+                                  merge, "--", "release/releases/").decode().split("\0") if path.endswith(".json")]
     require(len(added) == 1, "the merge does not add exactly one release record")
     try:
         source = json.loads(git(root, "cat-file", "blob", f"{merge}:{added[0]}"))["commit"]

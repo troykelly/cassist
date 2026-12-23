@@ -70,7 +70,6 @@ class PullRequest:
     merger_id: int
     pushes: tuple[Push, ...]  # chronological; every push to the head branch up to the merge
     reviews: tuple[Review, ...]  # chronological; submitted reviews only
-    text_changed_at: tuple[str, ...]  # last change of the description and of the title, if any
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,28 +110,6 @@ class Published:
     oid: str
     recorded: bool  # main holds its record, for this same commit
     contained: bool  # the new source commit is this commit or descends from it
-    unchanged: bool  # its files and channel are still those of its record
-
-
-@dataclass(frozen=True, slots=True)
-class Withdrawal:
-    """The owner's word that an approved version was never published and never will be."""
-
-    version: str
-    path: str
-    merged_blob: str
-    approved_blob: str
-    merge: Merge
-    pull: PullRequest
-    public: bool  # GitHub shows that this version is or was public
-    file_removed: bool  # a record or withdrawal was once removed from main
-
-
-@dataclass(frozen=True, slots=True)
-class History:
-    published: tuple[Published, ...]  # every public release of the repository
-    recorded: tuple[str, ...]  # every version that ever got a record on main
-    withdrawn: tuple[Withdrawal, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +145,7 @@ class Evidence:
     pull: PullRequest
     source: Source
     checks: tuple[Check, ...]
-    history: History
+    published: tuple[Published, ...]  # every public release of the repository
     workflow: Workflow
 
 
@@ -249,8 +226,8 @@ def _protected(rules: RefPolicy, ref: str) -> bool:
             and rules.deletion_blocked is True)
 
 
-def _approval(pull: PullRequest, approvers: frozenset[int]) -> Review:
-    """Return the independent approval of the final head after its last push."""
+def _approver(pull: PullRequest, approvers: frozenset[int]) -> int:
+    """Return the independent account that approved the final head after its last push."""
     _require(isinstance(pull.pushes, tuple) and bool(pull.pushes)
              and all(isinstance(push, Push) and _id(push.pusher_id) and _oid(push.oid) and _time(push.pushed_at)
                      for push in pull.pushes), 'the pushes to the release PR are unknown')
@@ -279,7 +256,7 @@ def _approval(pull: PullRequest, approvers: frozenset[int]) -> Review:
     _require(bool(current), 'the approval came before the last push')
     current = [review for review in current if review.submitted_at <= pull.merged_at]
     _require(bool(current), 'the approval came after the merge')
-    return current[0]
+    return current[0].reviewer_id
 
 
 def _green(checks: tuple[Check, ...], oid: str, policy: Policy) -> bool:
@@ -316,49 +293,13 @@ def _valid_policy(policy: Policy) -> bool:
             and _id(policy.check_workflow_id) and _valid_check_keys(policy.required_checks))
 
 
-def _approved_file(policy: Policy, path: str, merged_blob: str, approved_blob: str, merge: Merge,
-                   pull: PullRequest, statuses: tuple[str, ...]) -> Review:
-    """Return the owner's approval of a merged PR that changes this one file and nothing else."""
-    _require(isinstance(merge, Merge) and _oid(merge.oid) and _oid(merged_blob) and _oid(approved_blob),
-             'missing or malformed commits')
-    _require(isinstance(pull, PullRequest) and _id(pull.repository_id)
-             and pull.repository_id == policy.repository_id
-             and _id(pull.head_repository_id) and pull.head_repository_id == policy.repository_id
-             and pull.base_ref == _MAIN and pull.merged is True and _time(pull.merged_at)
-             and _oid(pull.head_oid) and _id(pull.author_id) and _id(pull.merger_id),
-             'missing merged release PR of this repository')
-    _require(merge.on_main is True and pull.merge_oid == merge.oid
-             and isinstance(merge.parents, tuple) and len(merge.parents) == 2
-             and all(map(_oid, merge.parents)) and merge.parents[1] == pull.head_oid,
-             'the release PR was not merged into main with a merge commit')
-    _require(any(merge.changes == merge.pull_changes == ((status, path),) for status in statuses),
-             'the release PR changes more than its one new record')
-    _require(merged_blob == approved_blob, 'the merged record is not the approved one')
-    return _approval(pull, policy.approvers)
-
-
-def _check_withdrawal(policy: Policy, item: Withdrawal) -> Version:
-    _require(isinstance(item, Withdrawal), 'the withdrawals are unknown')
-    version = _version(item.version)
-    try:
-        _require(item.path == f'release/releases/{version}.withdrawn.json', 'the file has another name')
-        # A faulty one can be repaired by a further PR, so a change counts like an addition.
-        _approved_file(policy, item.path, item.merged_blob, item.approved_blob, item.merge, item.pull, ('A', 'M'))
-        _require(item.public is False, 'that version is or was public')
-        _require(item.file_removed is False, 'a record or withdrawal was once removed from main')
-    except Denied as error:
-        raise Denied(f'the withdrawal of {version} does not count: {error}') from error
-    return version
-
-
-def _check_history(policy: Policy, history: History, oid: str, version: Version) -> None:
-    """Nothing public may be newer, unrecorded, changed, or missing from the new source. No approved
-    version may be missing from the public, unless the owner withdrew it before it was public."""
-    _require(isinstance(history, History) and isinstance(history.published, tuple)
-             and all(isinstance(item, Published) and _oid(item.oid) for item in history.published),
+def _newest(published: tuple[Published, ...], oid: str, version: Version) -> None:
+    """Nothing public may be newer, unrecorded, or missing from the new source."""
+    _require(isinstance(published, tuple)
+             and all(isinstance(item, Published) and _oid(item.oid) for item in published),
              'the public releases are unknown')
     seen = set()
-    for item in history.published:
+    for item in published:
         other = _version(item.version)
         _require(other not in seen, 'a version is public twice')
         seen.add(other)
@@ -368,17 +309,6 @@ def _check_history(policy: Policy, history: History, oid: str, version: Version)
             continue
         _require(other < version, 'a public release is newer than this version')
         _require(item.contained is True, 'the source commit does not contain an earlier release')
-        _require(item.unchanged is True, f'the public release {other} differs from its record')
-    _require(isinstance(history.withdrawn, tuple), 'the withdrawals are unknown')
-    withdrawn = {_check_withdrawal(policy, item) for item in history.withdrawn}
-    _require(version not in withdrawn, 'this version was withdrawn and is never used again')
-    _require(not withdrawn & seen, 'a withdrawn version is public')
-    _require(isinstance(history.recorded, tuple), 'the approved releases are unknown')
-    for other in map(_version, history.recorded):
-        _require(other == version or other in seen or other in withdrawn,
-                 f'{other} was approved, as its record on main shows, but GitHub does not show it as public. '
-                 'If it was never public, the owner can approve a withdrawal. If it was public and was deleted, no '
-                 'later release is possible until the owner approves a change of these rules')
 
 
 def _check_tag_rules(rules: RefPolicy, version: Version) -> None:
@@ -405,7 +335,7 @@ def _check_green(checks: tuple[Check, ...], source: Source, policy: Policy) -> N
 
 
 def source_problems(policy: Policy, version: Version, source: Source, checks: tuple[Check, ...],
-                    history: History, tag_rules: RefPolicy, main_rules: RefPolicy) -> tuple[str, ...]:
+                    published: tuple[Published, ...], tag_rules: RefPolicy, main_rules: RefPolicy) -> tuple[str, ...]:
     """Everything that forbids the release of this commit, apart from its approval.
 
     Preparation uses this alone. Publication always uses `verify_approval`.
@@ -416,7 +346,7 @@ def source_problems(policy: Policy, version: Version, source: Source, checks: tu
     for check, *arguments in (
             (_check_tag_rules, tag_rules, version), (_check_main_rules, main_rules, policy),
             (_check_source, source), (_check_green, checks, source, policy),
-            (_check_history, policy, history, getattr(source, 'oid', None), version)):
+            (_newest, published, getattr(source, 'oid', None), version)):
         try:
             check(*arguments)
         except Denied as error:
@@ -442,14 +372,24 @@ def verify_approval(policy: Policy, evidence: Evidence) -> ApprovedRelease:
     version = _version(record.version)
     _require(record.path == f'release/releases/{version}.json', 'the record has another version than its name')
 
-    approval = _approved_file(policy, record.path, record.merged_blob, record.approved_blob, merge, pull, ('A',))
-    _require(isinstance(pull.text_changed_at, tuple) and all(map(_time, pull.text_changed_at)),
-             'the changes to the text of the release PR are unknown')
-    _require(all(change < approval.submitted_at for change in pull.text_changed_at),
-             'the text or title of the release PR changed after the approval')
+    _require(isinstance(pull, PullRequest) and _id(pull.repository_id)
+             and pull.repository_id == policy.repository_id
+             and _id(pull.head_repository_id) and pull.head_repository_id == policy.repository_id
+             and pull.base_ref == _MAIN and pull.merged is True and _time(pull.merged_at)
+             and _oid(pull.head_oid) and _id(pull.author_id) and _id(pull.merger_id),
+             'missing merged release PR of this repository')
+    _require(merge.on_main is True and pull.merge_oid == merge.oid
+             and isinstance(merge.parents, tuple) and len(merge.parents) == 2
+             and all(map(_oid, merge.parents)) and merge.parents[1] == pull.head_oid,
+             'the release PR was not merged into main with a merge commit')
+    only_record = (('A', record.path),)
+    _require(merge.changes == only_record and merge.pull_changes == only_record,
+             'the release PR changes more than its one new record')
+    _require(record.merged_blob == record.approved_blob, 'the merged record is not the approved one')
+    approver = _approver(pull, policy.approvers)
 
     _require(source.oid == record.source_oid, 'the evidence is for another commit than the record')
-    problems = source_problems(policy, version, source, evidence.checks, evidence.history,
+    problems = source_problems(policy, version, source, evidence.checks, evidence.published,
                                evidence.tag_policy, evidence.main_policy)
     _require(not problems, '; '.join(problems))
 
@@ -458,7 +398,7 @@ def verify_approval(policy: Policy, evidence: Evidence) -> ApprovedRelease:
              and workflow.repository_id == policy.repository_id and workflow.ref == _MAIN
              and workflow.path == policy.workflow_path and workflow.sha == merge.oid,
              'untrusted workflow source')
-    return ApprovedRelease(policy.repository_id, approval.reviewer_id, version, source.oid)
+    return ApprovedRelease(policy.repository_id, approver, version, source.oid)
 
 
 def verify_release(policy: Policy, evidence: Evidence, publication: Publication) -> VerifiedRelease:

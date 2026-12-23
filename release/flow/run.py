@@ -65,12 +65,12 @@ def source_state(api, git, version, commit, blockers):
         blockers.add("this version already has a tag")
     blockers.attempt(check_workflows, git, commit)
     checks = blockers.attempt(github.checks_of, api, commit)
-    history = blockers.attempt(github.history, api, git, commit)
-    for problem in authority.source_problems(github.POLICY, version, authority.Source(commit, True), checks, history,
+    public, on_main = blockers.attempt(github.published, api, git, commit) or (None, {})
+    for problem in authority.source_problems(github.POLICY, version, authority.Source(commit, True), checks, public,
                                              github.ref_policy(api, f"refs/tags/{version}"),
                                              github.ref_policy(api, github.MAIN)):
         blockers.add(problem)
-    previous, released = blockers.attempt(github.past, git, version) or (None, frozenset())
+    previous, released = github.past(on_main, version)
     inventory, exists = gate.candidate(commit, git.root)
     targets = gate.decode(inventory, "inventory")["targets"]
     included = blockers.attempt(gate.scope, targets, released, exists) or gate.ALWAYS | released
@@ -95,9 +95,10 @@ def check_workflows(git, commit):
             "release. Prepare a new version")
 
 
-def check_past(git, entry):
+def check_past(api, git, entry):
     """What the record says about earlier releases must still be true. Two may have been prepared at once."""
-    previous, released = github.past(git, Version.parse(entry["version"]))
+    _, on_main = github.published(api, git, entry["commit"])
+    previous, released = github.past(on_main, Version.parse(entry["version"]))
     require(entry["previous"] == records.summary_of(previous), "another release came between. Prepare a new version")
     require(released <= set(entry["targets"]), "a target of an earlier release is missing")
     records.check_cross_version(
@@ -133,8 +134,6 @@ def make_record(state, git, version, commit, files, run, cross, jobs, blockers):
         "main_ahead": {"commit": git.main(), "commits": git.ahead(commit)},
         "checks": sorted(name for name, _ in github.CHECKS), "notes": state["notes"],
         "files": {name: {"sha256": records.sha256(data), "size": len(data)} for name, data in files.items()}}
-    # The code that writes the text may change later. The record keeps what this release said.
-    entry["public_text_sha256"] = records.text_sha256(records.release_notes(entry))
     blockers.attempt(records.check_cross_version, cross, version=str(version), commit=commit,
                      protocol=state["player_protocol"], files=records.tried_files(entry), previous=previous,
                      previous_files=previous and records.tried_files(previous))
@@ -173,6 +172,19 @@ def same_release(row, entry, repository):
     require(not wrong, f"the release on GitHub differs from the record in: {', '.join(wrong)}")
 
 
+def same_assets(row, entry):
+    """GitHub's own checksums must be those of the record. Returns {name: asset ID}."""
+    assets = {asset["name"]: asset for asset in row["assets"]}
+    require(len(assets) == len(row["assets"]) and assets.keys() == entry["files"].keys(),
+            "the release on GitHub does not have exactly the files of the record")
+    for name, expected in entry["files"].items():
+        asset = assets[name]
+        require(not asset["label"], f"{name}: GitHub shows another name for it")
+        require((asset["state"], asset["size"], asset["digest"])
+                == ("uploaded", expected["size"], f"sha256:{expected['sha256']}"), f"{name}: changed on GitHub")
+    return {name: asset["id"] for name, asset in assets.items()}
+
+
 def make_draft(api, entry, files):
     """Create or complete the draft. Never changes a public release or a finished file."""
     records.compare_files(entry, files)
@@ -198,7 +210,7 @@ def make_draft(api, entry, files):
             api.upload(row, name, data)
     row = find_release(api, entry["version"])
     require(row is not None and row["draft"] is True, "the draft disappeared")
-    github.same_assets(row, entry)
+    same_assets(row, entry)
     return row
 
 
@@ -222,13 +234,13 @@ def publish(api, git, merge, collect=github.evidence):
     row = find_release(api, entry["version"])
     require(row is not None, "there is no draft for this record")
     same_release(row, entry, api.repository)
-    ids = github.same_assets(row, entry)
+    ids = same_assets(row, entry)
     check_bytes(entry, {asset["name"]: api.download(asset) for asset in row["assets"]})
     records.check_expected_tests(entry, read_expected_tests(git, entry["commit"]))
     # Everything that people can change is read again only now.
     evidence = collect(api, git, merge)
     github.check_text(api, merge, entry)
-    check_past(git, entry)
+    check_past(api, git, entry)
     approved = authority.verify_approval(github.POLICY, evidence)
     if row["draft"]:
         source = approved.commit
@@ -238,12 +250,8 @@ def publish(api, git, merge, collect=github.evidence):
         latest = find_release(api, entry["version"])
         require(latest is not None and latest["id"] == row["id"], "the draft was replaced")
         same_release(latest, entry, api.repository)
-        require(github.same_assets(latest, entry) == ids, "a draft file was replaced")
+        require(same_assets(latest, entry) == ids, "a draft file was replaced")
         if latest["draft"]:
-            # Last of all: a withdrawal that reached main in the meantime, or before this run was repeated.
-            git.fetch_main()
-            _, withdrawn = github.records_on_main(git)
-            require(Version.parse(entry["version"]) not in withdrawn, "this version was withdrawn and is never used again")
             api.send("PATCH", f"/releases/{int(row['id'])}", {
                 **expected_release(entry, api.repository), "draft": False,
                 "make_latest": "true" if entry["channel"] == "stable" else "false"})
@@ -256,7 +264,7 @@ def confirm(api, entry, evidence):
     require(row is not None and row["draft"] is False, "GitHub does not show the release as public. Run this job again")
     require(row.get("immutable") is True, NOT_IMMUTABLE)
     same_release(row, entry, api.repository)
-    github.same_assets(row, entry)
+    same_assets(row, entry)
     return row, authority.verify_release(github.POLICY, evidence, publication(api, row))
 
 
@@ -382,7 +390,7 @@ def main(argv=None):
             path, entry = github.merged_record(git, commit)
             authority.verify_approval(github.POLICY, github.evidence(api, git, commit))
             github.check_text(api, commit, entry)
-            check_past(git, entry)
+            check_past(api, git, entry)
             records.check_expected_tests(entry, read_expected_tests(git, entry["commit"]))
             with tempfile.TemporaryDirectory() as folder:
                 write_files(Path(folder), {RECORD: git.file(commit, path)})

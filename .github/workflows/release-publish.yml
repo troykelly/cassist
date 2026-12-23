@@ -5,7 +5,7 @@ name: Publish release
 on:
   push:
     branches: [main]
-    paths: ['release/releases/*.json', '!release/releases/*.withdrawn.json']
+    paths: ['release/releases/*.json']
 
 permissions: {}
 
@@ -66,7 +66,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       actions: read
-      attestations: read
       checks: read
       contents: write # Reads and publishes the draft. This job builds nothing and starts no downloaded file.
       pull-requests: read

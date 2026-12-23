@@ -122,7 +122,6 @@ class GitHub(github.Api):
         self.bypass = {1: 0, 2: 0}
         self.releases, self.blobs, self.tags, self.runs, self.jobs = {}, {}, {}, [], {}
         self.pulls, self.reviews, self.activity = {}, {}, {}
-        self.edited, self.renamed, self.attested = {}, {}, set()
         self.next = 100
 
     def number(self):
@@ -141,11 +140,6 @@ class GitHub(github.Api):
         query = dict(urllib.parse.parse_qsl(parts.query))
         if parts.netloc == "uploads.github.com":
             return self.add_file(int(parts.path.split("/")[-2]), query["name"], body)
-        if parts.path == "/graphql" and "p" in (asked := json.loads(body)["variables"]):
-            renamed = self.renamed.get(asked["p"])
-            return json.dumps({"data": {"repository": {"pullRequest": {
-                "lastEditedAt": self.edited.get(asked["p"]),
-                "timelineItems": {"nodes": [{"createdAt": renamed}] if renamed else []}}}}}).encode()
         if parts.path == "/graphql":
             return json.dumps({"data": {"repository": {"rulesets": {"pageInfo": {"hasNextPage": False}, "nodes": [
                 {"databaseId": number, "bypassActors": {"totalCount": count}}
@@ -178,9 +172,6 @@ class GitHub(github.Api):
             return self.repo
         if path == "/releases":
             return list(self.releases.values())
-        if match := re.fullmatch(r"/attestations/sha256:(\w+)", path):
-            assert query == {"predicate_type": "release"}
-            return {"attestations": [{}]} if match[1] in self.attested else None
         if match := re.fullmatch(r"/releases/(\d+)", path):
             return self.releases.get(int(match[1]))
         if path == "/rulesets":
@@ -221,7 +212,6 @@ class GitHub(github.Api):
             row.update({key: value for key, value in body.items() if key != "make_latest"})
             if row["draft"] is False:
                 row.update(published_at="2026-12-24T12:00:00Z", immutable=self.locks)
-                self.attested |= {asset["digest"].removeprefix("sha256:") for asset in row["assets"]}
                 self.tags.setdefault(row["tag_name"], ("commit", row["target_commitish"]))
         if self.after_send:
             self.after_send(row)
@@ -315,10 +305,6 @@ class FlowCase(unittest.TestCase):
             {"activity_type": "branch_creation", "actor": {"id": AGENT}, "after": head, "timestamp": "2026-12-24T11:00:00Z"}]
         return merge
 
-    def withdraw(self, version, number=8, **change):
-        value = {"schema": 1, "version": version, "reason": "Synthetic reason.", **change}
-        return self.pull({records.withdrawal_path(version): json.dumps(value)}, number)
-
     def ready(self):
         """An approved release with its draft."""
         entry, files, _ = self.prepare()
@@ -402,14 +388,6 @@ class PublishTest(FlowCase):
                 self.refuse(merge, "text or title of the release PR")
         self.api.pulls[7].update(body=good, title="Publish something else")
         self.refuse(merge, "text or title of the release PR")
-
-    def test_text_changed_after_the_approval_and_back_again(self):
-        _, _, merge = self.ready()
-        for changes in (self.api.edited, self.api.renamed):
-            changes[7] = "2026-12-24T11:25:00Z"
-            self.refuse(merge, "changed after the approval")
-            changes[7] = "2026-12-24T11:10:00Z"
-        self.assertEqual(self.publish(merge)[1].commit, self.source)
 
     def test_extra_file_in_the_release_pull_request(self):
         entry, files, _ = self.prepare()
@@ -516,19 +494,6 @@ class PublishTest(FlowCase):
         rows[:0] = [{**rows[0], "activity_type": "branch_deletion", "after": "0" * 64, "timestamp": "2026-12-24T11:25:00Z"},
                     {**rows[0], "activity_type": "force_push", "after": self.source, "timestamp": "2026-12-24T11:40:00Z"}]
         self.assertEqual(self.publish(merge)[1].commit, self.source)
-
-    def test_withdrawal_in_the_last_moment(self):
-        # Also when an old run is repeated after the withdrawal.
-        _, _, merge = self.ready()
-
-        def withdraw(*args):
-            result = github.evidence(*args, os.environ)
-            self.withdraw(VERSION)
-            return result
-        with patch.dict(os.environ, self.environment(merge)), self.assertRaisesRegex(Invalid, "was withdrawn"):
-            run.publish(self.api, self.git, merge, withdraw)
-        self.assertEqual(self.api.writes, [])
-        self.refuse(merge, "withdrawn and is never used again")
 
     def test_changed_workflow_files_on_main(self):
         _, _, merge = self.ready()
@@ -732,10 +697,10 @@ class PublishTest(FlowCase):
         with self.assertRaisesRegex(Invalid, "public release has no tag"):
             run.publication(self.api, self.draft_row())
         with self.assertRaisesRegex(Invalid, "no direct tag"):
-            github.history(self.api, self.git, self.source)
+            github.published(self.api, self.git, self.source)
         self.api.tags[VERSION] = ("tag", self.source)
         with self.assertRaisesRegex(Invalid, "no direct tag"):
-            github.history(self.api, self.git, self.source)
+            github.published(self.api, self.git, self.source)
 
 
 class LaterReleaseTest(FlowCase):
@@ -806,62 +771,37 @@ class LaterReleaseTest(FlowCase):
         with self.assertRaisesRegex(Invalid, "does not contain an earlier release"):
             self.prepare("2026.12.24.3")
 
-    # Records decide what was released, not what GitHub still shows
-
-    def test_deleted_release_is_not_forgotten(self):
-        self.api.releases.clear()
-        for tags in (dict(self.api.tags), {}):
-            self.api.tags = tags
-            with self.assertRaisesRegex(Invalid, f"{VERSION} was approved, .* does not show it as public"):
-                self.prepare("2026.12.24.1", cross=self.cross())
-        # Its targets and its protocol count as released all the same.
-        previous, released = github.past(self.git, Version.parse("2026.12.24.1"))
-        self.assertEqual((previous["version"], released), (VERSION, gate.ALWAYS))
-
-    def test_changed_public_release_stops_later_ones(self):
-        row = self.draft_row()
-        for target, change in ((row["assets"][0], {"digest": "sha256:" + "0" * 64}), (row, {"prerelease": False}),
-                               (row["assets"][0], {"label": "x"}), (row, {"name": "x"}), (row, {"body": "x"}),
-                               (row, {"body": None}), (row, {"assets": []})):
-            with self.subTest(change=change), patch.dict(target, change), \
-                    self.assertRaisesRegex(Invalid, f"{VERSION} differs from its record"):
-                self.prepare("2026.12.24.1", cross=self.cross())
+    def test_old_record_is_read_by_what_is_needed_from_it(self):
+        # Later releases may know other checks, test jobs or fields. Old notes and names may be corrected.
+        path = records.path_of(VERSION)
+        old = json.loads((self.root / path).read_text())
+        old.update(checks=["renamed"], hosted_tests={}, notes={}, extra=1)
+        self.commit({path: json.dumps(old)})
+        self.draft_row().update(body="Corrected.", name="Corrected")
+        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        self.assertEqual(entry["previous"]["version"], VERSION)
+        del old["targets"]
+        self.commit({path: json.dumps(old)})
+        with self.assertRaisesRegex(Invalid, "earlier release record: missing targets"):
+            self.prepare("2026.12.24.1", cross=self.cross())
 
     def test_public_release_on_another_commit_than_its_record(self):
         with patch.dict(self.api.tags, {VERSION: ("commit", self.source)}), \
                 self.assertRaisesRegex(Invalid, "no matching record on main"):
             self.prepare("2026.12.24.1", cross=self.cross())
 
-    def test_later_change_of_the_wording_does_not_hurt_earlier_releases(self):
-        with patch.object(records, "_kind", lambda record: "x"), patch.object(records, "NOTES", records.NOTES), \
-                patch.object(records, "release_notes", lambda *args: "new wording"):
-            self.git.fetch_main()
-            history = github.history(self.api, self.git, self.source)
-        self.assertIs(history.published[0].unchanged, True)
-
     def test_target_of_an_earlier_release_is_missing_at_publication(self):
         entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
-        run.check_past(self.git, entry)
+        run.check_past(self.api, self.git, entry)
         with self.assertRaisesRegex(Invalid, "target of an earlier release is missing"):
-            run.check_past(self.git, {**entry, "targets": sorted(gate.ALWAYS - {"release-assets"})})
+            run.check_past(self.api, self.git, {**entry, "targets": sorted(gate.ALWAYS - {"release-assets"})})
 
     def test_cross_version_evidence_is_checked_again_at_publication(self):
         entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
         for evidence, reason in ((None, "nothing shows that both versions work together"),
                                  (self.cross(previous_files={"x": "0" * 64}), "other previous files")):
             with self.subTest(reason=reason), self.assertRaisesRegex(Invalid, reason):
-                run.check_past(self.git, {**entry, "cross_version": evidence})
-
-    def test_withdrawal_of_a_public_or_deleted_release(self):
-        self.withdraw(VERSION)
-        with self.assertRaisesRegex(Invalid, "that version is or was public"):
-            self.prepare("2026.12.24.1", cross=self.cross())
-        self.api.releases.clear()
-        with self.assertRaisesRegex(Invalid, "that version is or was public"):  # Its tag is still there.
-            self.prepare("2026.12.24.1", cross=self.cross())
-        self.api.tags.clear()
-        with self.assertRaisesRegex(Invalid, "that version is or was public"):  # GitHub's release attestation is.
-            self.prepare("2026.12.24.1", cross=self.cross())
+                run.check_past(self.api, self.git, {**entry, "cross_version": evidence})
 
     def test_pairing_format(self):
         entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
@@ -899,13 +839,11 @@ class ApprovedOnlyTest(FlowCase):
         self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1"))})
         self.api.green(self.source)
 
-    def test_it_stops_later_ones_until_it_is_withdrawn(self):
-        with self.assertRaisesRegex(Invalid, "never public, the owner can approve a withdrawal"):
-            self.prepare("2026.12.24.1")
-        self.withdraw(VERSION)
+    def test_it_does_not_stop_later_ones_but_its_version_is_used(self):
+        with self.assertRaisesRegex(Invalid, "already has a release record"):
+            self.prepare(VERSION)
         entry, files, _ = self.prepare("2026.12.24.1")
         self.assertIsNone(entry["previous"])
-        self.assertIn("This is the first release", records.release_notes(entry))
         run.make_draft(self.api, entry, files)
         self.assertEqual(self.publish(self.approve(entry, number=9))[1].commit, self.source)
 
@@ -913,83 +851,7 @@ class ApprovedOnlyTest(FlowCase):
         run.make_draft(self.api, self.first, self.files)
         self.assertEqual(self.publish(self.merge)[1].commit, self.first["commit"])
 
-    def test_withdrawal_without_approval(self):
-        self.withdraw(VERSION)
-        self.api.reviews[8] = []
-        with self.assertRaisesRegex(Invalid, "does not count: no approval by the owner"):
-            self.prepare("2026.12.24.1")
-
-    def test_withdrawn_version_is_never_used_again(self):
-        run.make_draft(self.api, self.first, self.files)
-        self.withdraw(VERSION)
-        self.refuse(self.merge, "withdrawn and is never used again")
-        with self.assertRaisesRegex(Invalid, "already has a release record"):
-            self.prepare(VERSION)
-
-    def test_removed_withdrawal_or_record_stops_everything(self):
-        self.withdraw(VERSION)
-        self.prepare("2026.12.24.1")
-        path = self.root / records.withdrawal_path(VERSION)
-        text = path.read_text()
-        path.unlink()
-        self.commit({})
-        with self.assertRaisesRegex(Invalid, "withdrawn.json was deleted on main. Restore it"):
-            self.prepare("2026.12.24.1")
-        # Restored, but it had been away. A withdrawal does not count any more.
-        self.commit({records.withdrawal_path(VERSION): text})
-        self.git.fetch_main()
-        self.assertEqual(self.git.ever("D", github.RECORDS), [records.withdrawal_path(VERSION)])
-        self.withdraw(VERSION, number=11, reason="Repaired.")
-        with self.assertRaisesRegex(Invalid, "was once removed from main"):
-            self.prepare("2026.12.24.1")
-
-    def test_withdrawal_without_a_pull_request(self):
-        self.commit({records.withdrawal_path(VERSION): json.dumps({"schema": 1, "version": VERSION, "reason": "x"})})
-        with self.assertRaisesRegex(Invalid, "did not reach main with a merge commit"):
-            self.prepare("2026.12.24.1")
-
-    def test_withdrawal_is_never_taken_for_a_record(self):
-        merge = self.withdraw(VERSION)
-        with self.assertRaisesRegex(Invalid, "does not add exactly one release record"):
-            github.merged_record(self.git, merge)
-
-    def test_malformed_withdrawal(self):
-        for change, reason in (({"reason": ""}, "no usable reason"), ({"reason": "a\nb"}, "no usable reason"),
-                               ({"reason": None}, "no usable reason"), ({"version": "2026.12.24.1"}, "another version"),
-                               ({"extra": 1}, "unexpected keys"), ({"schema": 2}, "schema 1")):
-            with self.subTest(change=change), self.assertRaisesRegex(Invalid, reason):
-                records.parse_withdrawal(json.dumps({"schema": 1, "version": VERSION, "reason": "x", **change}).encode(),
-                                         Version.parse(VERSION))
-        self.commit({records.withdrawal_path("2026.12.23.1"): json.dumps(
-            {"schema": 1, "version": "2026.12.23.1", "reason": "x"})})
-        self.git.fetch_main()
-        with self.assertRaisesRegex(Invalid, "version without a record was withdrawn"):
-            github.records_on_main(self.git)
-
-    def records_now(self):
-        self.git.fetch_main()
-        return github.records_on_main(self.git)
-
-    def test_record_changed_deleted_or_misnamed_on_main(self):
-        path = records.path_of(VERSION)
-        good = (self.root / path).read_text()
-        (self.root / path).unlink()
-        self.commit({})
-        with self.assertRaisesRegex(Invalid, "changed or deleted on main"):
-            self.records_now()
-        self.commit({path: good.replace("Synthetic limits", "Other limits")})
-        with self.assertRaisesRegex(Invalid, "changed or deleted on main"):
-            self.records_now()
-        self.commit({path: good})
-        self.assertEqual(len(self.records_now()[0]), 1)
-        for name, reason in (("2026.12.23.1.json", "for another version"), ("notes.txt", "not the name")):
-            self.commit({f"release/releases/{name}": good})
-            with self.subTest(name=name), self.assertRaisesRegex(Invalid, reason):
-                self.records_now()
-            self.do("reset", "--quiet", "--hard", "HEAD^")
-
     def test_two_records_prepared_before_either_was_public(self):
-        self.withdraw(VERSION)
         second, second_files, _ = self.prepare("2026.12.24.1")  # Says "first release".
         self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.2"))})
         self.api.green(self.source)
@@ -1440,7 +1302,7 @@ class ApiTest(unittest.TestCase):
             return made
         with self.assertRaisesRegex(Invalid, "not a list"):
             api({"a": 1}).pages("/x")
-        with self.assertRaisesRegex(Invalid, "did not answer a question"):
+        with self.assertRaisesRegex(Invalid, "did not say who may bypass"):
             api({"errors": [], "data": {"repository": {"rulesets": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}}
                 ).bypass_counts()
         with self.assertRaisesRegex(Invalid, "too many rulesets"):

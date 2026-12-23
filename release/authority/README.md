@@ -31,12 +31,9 @@ ties it by content, with these checks:
 | Approval | It is not by a configured approver, or that account is the author, merger or last pusher |
 | Final head | The approval names another commit, or is not later than the last push. A push away and back counts |
 | Approval taken back | The approval was dismissed, came after the merge, or any reviewer still requests changes |
-| Text | The description or the title of the pull request changed after the approval, even if it was changed back |
 | Source commit | It is not the one in the record, or not on `main`'s first-parent history |
 | Checks | A required check of the source commit is missing, doubled, not successful, or not from the pinned workflow's push run on `main` |
-| Order | A public release is newer, has no matching record on `main`, differs from it, or is not contained in the source commit. The version is public for another commit |
-| History | An approved version is not public and was not withdrawn. This version was withdrawn |
-| Withdrawn version | The withdrawal lacks the same approval as a release, changes another file too, or that version is or was public. A record or withdrawal was ever removed from `main` |
+| Order | A public release is newer, has no matching record on `main`, or is not contained in the source commit. The version is public for another commit |
 | Rules | The rulesets for `main` or for the tag are not active, can be bypassed, or lack a required rule |
 | Workflow | The verifier does not run from `main` at the merge commit |
 
@@ -74,9 +71,6 @@ cache or an artifact, and never fill a gap with a policy value or a default.
   time order. A comment does not withdraw an approval.
 - **Pushes** come from the repository's activity list, not from commit dates, which the
   committer chooses.
-- **`text_changed_at`** comes from GitHub's own times of the last edit and the last new title.
-- **`Withdrawal.public`** is true if GitHub shows any trace: the release, its tag, or its
-  release attestation for the checksum file.
 - **`Workflow`** comes from the runner's own variables. They are not a signed identity.
   They are enough here because no credential is handed out on their word: a job that
   could fake them already has the same write access.

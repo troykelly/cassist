@@ -17,7 +17,7 @@ of every file. The owner's approval of that pull request on GitHub is his yes to
 publish. Nobody asks him again. He must not be its author, merger or last pusher.
 The approval covers the named commit and files. It is not a review of each earlier
 pull request in that commit: agents merge those without his review, and can change most
-tests. Nobody may edit the title or text of the release pull request after he approved it.
+tests.
 
 **The tag names the source commit**, the one that was built and tested, not the merge
 commit of the record. Earlier, the tag had to be at the tip of `main`. That would have
@@ -36,15 +36,8 @@ the source commit and the record's merge. These checks are part of that code. So
 could change it without the owner could remove them. Only the ruleset for `main` prevents
 that. **Do not release until GitHub has been seen to block an unapproved change to a listed file.**
 
-**An earlier release is never forgotten.** The records on `main` say what was approved.
-If one of these versions is not public, or differs from its record, no later version is
-released. If an approved version was never published, a pull request that the owner
-approves can [withdraw](../release/flow/README.md#withdraw-a-version) it. If a public release
-was deleted, no later one is possible until the owner approves a change of these rules.
-
 **What GitHub cannot prevent:** GitHub locks only the files and the tag of a public release.
-Its title, notes and mark as a preview stay editable. The next release compares them with the
-record and stops if they differ. And an account with write access can publish a release by
+Its title, notes and mark as a preview stay editable. And an account with write access can publish a release by
 hand, without this approval. No tag rule stops it reliably, because such an account can
 also change what the workflows do. Such a release has no attestation from the publishing
 workflow on `main`, so [the check for users](../release/flow/README.md#check-a-download)

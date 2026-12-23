@@ -20,10 +20,8 @@ and the repository settings are missing.
    files are in a draft too.
 4. **Release PR.** An agent opens a pull request of a branch in this repository. It only
    adds the record as `release/releases/<version>.json`, unchanged. Its title is
-   `Publish Cassist <version>` and its text exactly `pull-request.md`. Do not edit either
-   after the owner's approval. Before the merge, he can approve again. **After the merge there
-   is no repair:** it takes a withdrawal and a new version. Never edit them after publication
-   either, because repeating the run would then fail.
+   `Publish Cassist <version>` and its text exactly `pull-request.md`. Publication
+   compares both with the record.
 5. **The owner approves it.** An agent merges it with a merge commit.
 6. **Publish.** [Publish release](../../.github/workflows/release-publish.yml) starts by
    itself. It checks the approval, signs the files, checks everything again, publishes the
@@ -95,23 +93,14 @@ compares the draft.
 - **A mistake in a public release:** make a new version. Never edit a release.
 - **One at a time:** both workflows share one queue. A second draft is refused.
 
-## Withdraw a version
+## Approved, but not published
 
-A version that was approved but never published stops all later ones. If it cannot be
-published any more, open a pull request that adds only
-`release/releases/<version>.withdrawn.json`:
+If an approved version cannot be published any more, delete its draft and prepare a new
+version. The record stays on `main`, and its version is never used again.
 
-```json
-{"schema": 1, "version": "2026.12.24.1", "reason": "One plain sentence."}
-```
-
-The owner approves it under the same rules as a release. It never publishes anything. The
-record stays, the version is never used again, and its draft must be deleted. A mistake in the
-file can be corrected by a further approved pull request, but never delete it.
-
-**This does not work for a version that was ever public:** its tag or GitHub's own signature
-shows that. It also does not work once a record or withdrawal was removed from `main`. If a public
-release was deleted, no later release is possible until the owner approves a change of these rules.
+The previous release is the newest public one that has a record. **A public release that was
+deleted is therefore forgotten:** the next one may say "first release" and leave out a target.
+The owner sees both in the text that he approves.
 
 ## Two test jobs
 

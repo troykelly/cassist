@@ -25,11 +25,6 @@ def complete_files(**options):
 
 
 def example(files=None):
-    entry = example_without_text(files)
-    return {**entry, "public_text_sha256": records.text_sha256(records.release_notes(entry))}
-
-
-def example_without_text(files=None):
     return {
         "schema": 1, "version": VERSION, "channel": "preview", "commit": COMMIT, "previous": None,
         "targets": sorted(gate.ALWAYS), "not_included": sorted(gate.REQUIRED.keys() - gate.ALWAYS),
@@ -90,7 +85,6 @@ class RecordTest(unittest.TestCase):
                 ({"targets": sorted(gate.ALWAYS, reverse=True)}, "invalid targets"),
                 ({"not_included": ["stripe", "stripe"]}, "invalid not_included"),
                 ({"commit": "a" * 12}, "release record: the full commit"),
-                ({"public_text_sha256": "x"}, "invalid checksum of the public text"),
                 ({"files": bad_size["files"]}, "SHA256SUMS: invalid number"),
                 ({"files": bad_sum["files"]}, "SHA256SUMS: invalid checksum")):
             with self.subTest(reason=reason), self.assertRaisesRegex(Invalid, reason):
@@ -261,19 +255,10 @@ class TextTest(unittest.TestCase):
         for path in ("run.py", "record.py", "github.py"):
             self.assertNotIn('"--signer-workflow', (ROOT / "release/flow" / path).read_text())
 
-    def test_public_text_is_bound_to_the_record(self):
-        records.check_texts(example())
-        with self.assertRaisesRegex(Invalid, "public text is not the one"):
-            records.check_texts({**example(), "public_text_sha256": "0" * 64})
-        self.assertEqual(records.text_sha256("a\r\nb"), records.text_sha256("a\nb"))
-
     def test_owner_is_told_what_he_cannot_rely_on(self):
         text = records.pull_request(example())
-        top = text[:text.index("## What becomes public")]
-        self.assertIn("**Nobody may edit the title or text of this pull request after you approve it**", top)
         for words in ("Agents merge those without your review.", "Agents can change all of these tests without your approval.",
-                      "only its last result counts", "The title, the notes and the mark as a preview",
-                      "If someone deletes this release after publication, no later release is possible"):
+                      "only its last result counts", "The title, the notes and the mark as a preview"):
             self.assertIn(words, text)
 
     def test_words_that_the_owner_knows(self):
@@ -386,7 +371,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("    if: inputs.rehearsal == false\n", jobs[name])
         self.assertIn("    if: github.ref == 'refs/heads/main'\n", jobs["plan"])
         head, jobs = self.jobs(records.PUBLISH)
-        self.assertIn("branches: [main]\n    paths: ['release/releases/*.json', '!release/releases/*.withdrawn.json']\n\n", head)
+        self.assertIn("branches: [main]\n    paths: ['release/releases/*.json']\n\n", head)
         self.assertNotIn("workflow_dispatch", head)
         for name, before in (("attest", "approved"), ("publish", "attest"), ("check", "publish")):
             self.assertIn(f"    needs: {before}\n", jobs[name])

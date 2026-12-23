@@ -24,7 +24,6 @@ CHECKS = frozenset((name, ACTIONS_APP) for name in ("check", "receiver", "macos"
 POLICY = authority.Policy(
     repository_id=1499923936, approvers=frozenset({4564803}),  # troykelly
     workflow_path=records.PUBLISH, required_checks=CHECKS, check_workflow_id=SCAFFOLD)
-RECORDS, README = "release/releases/", "release/releases/README.md"
 PUSHES = ("push", "force_push", "branch_creation")
 PAGE, MAX_PAGES, MAX_ANSWER, TIMEOUT = 100, 20, 32 * 1024**2, 60
 
@@ -74,29 +73,17 @@ class Api:
                 return rows
         raise Invalid("GitHub's list is too long")
 
-    def query(self, text, **variables):
-        """A GraphQL question about this repository, for the few things that REST does not tell."""
-        owner, name = self.repository.split("/")
-        body = json.dumps({"query": text, "variables": {"o": owner, "n": name, **variables}}).encode()
-        answer = gate.decode(self._open("POST", f"{API}/graphql", body), "GitHub's answer")
-        require("errors" not in answer, "GitHub did not answer a question about the repository")
-        return answer["data"]["repository"]
-
     def bypass_counts(self):
         """GitHub tells who may bypass a ruleset only to administrators, but tells everyone how many."""
-        found = self.query("query($o:String!,$n:String!){repository(owner:$o,name:$n){rulesets(first:100,"
-                           "includeParents:true){pageInfo{hasNextPage} nodes{databaseId "
-                           "bypassActors(first:1){totalCount}}}}}")["rulesets"]
+        owner, name = self.repository.split("/")
+        query = ("query($o:String!,$n:String!){repository(owner:$o,name:$n){rulesets(first:100,includeParents:true)"
+                 "{pageInfo{hasNextPage} nodes{databaseId bypassActors(first:1){totalCount}}}}}")
+        body = json.dumps({"query": query, "variables": {"o": owner, "n": name}}).encode()
+        answer = gate.decode(self._open("POST", f"{API}/graphql", body), "GitHub's answer")
+        require("errors" not in answer, "GitHub did not say who may bypass the rulesets")
+        found = answer["data"]["repository"]["rulesets"]
         require(found["pageInfo"]["hasNextPage"] is False, "too many rulesets")
         return {row["databaseId"]: row["bypassActors"]["totalCount"] for row in found["nodes"]}
-
-    def text_changes(self, number):
-        """When the description and the title of a pull request last changed. Nothing if they never did."""
-        pull = self.query("query($o:String!,$n:String!,$p:Int!){repository(owner:$o,name:$n){pullRequest(number:$p)"
-                          "{lastEditedAt timelineItems(last:1,itemTypes:[RENAMED_TITLE_EVENT])"
-                          "{nodes{... on RenamedTitleEvent{createdAt}}}}}}", p=number)["pullRequest"]
-        renamed = [row["createdAt"] for row in pull["timelineItems"]["nodes"]]
-        return tuple(renamed + [pull["lastEditedAt"]] * (pull["lastEditedAt"] is not None))
 
     def download(self, asset, *, public=False):
         """The bytes of a release file. `public` uses the address that everyone uses, without the token."""
@@ -158,16 +145,6 @@ class Git:
         found = re.fullmatch(r"100644 blob ([0-9a-f]+)\t(.*)", entry, re.DOTALL)
         require(missing or (found is not None and found[2] == path), f"{path} is missing or not a regular file")
         return None if found is None else self("cat-file", "blob", found[1]).stdout
-
-    def touched(self, path, *options):
-        """The commits on main's first-parent history that touched this path, newest first."""
-        return self.text("log", "--first-parent", "-m", "--no-renames", "--format=%H", *options,
-                         "refs/remotes/origin/main", "--", path).split()
-
-    def ever(self, kind, folder):
-        """Every path that main ever added (A) or removed (D) in this folder, whatever came later."""
-        return sorted(set(self.text("log", "--first-parent", "-m", "--no-renames", f"--diff-filter={kind}", "--name-only",
-                                    "--format=", "refs/remotes/origin/main", "--", folder).split("\n")) - {""})
 
     def blob(self, commit, path):
         return self.text("rev-parse", "--verify", f"{commit}:{path}")
@@ -236,63 +213,9 @@ def tag_target(api, tag):
     return row["object"]["type"], row["object"]["sha"]
 
 
-def same_assets(row, entry):
-    """GitHub's own checksums must be those of the record. Returns {name: asset ID}."""
-    assets = {asset["name"]: asset for asset in row["assets"]}
-    require(len(assets) == len(row["assets"]) and assets.keys() == entry["files"].keys(),
-            "the release on GitHub does not have exactly the files of the record")
-    for name, expected in entry["files"].items():
-        asset = assets[name]
-        require(not asset["label"], f"{name}: GitHub shows another name for it")
-        require((asset["state"], asset["size"], asset["digest"])
-                == ("uploaded", expected["size"], f"sha256:{expected['sha256']}"), f"{name}: changed on GitHub")
-    return {name: asset["id"] for name, asset in assets.items()}
-
-
-def records_on_main(git):
-    """({version: record}, {version: withdrawal}). Whatever main ever had here must still be there."""
-    found, withdrawn = {}, {}
-    for path in git.ever("A", RECORDS):
-        if path == README:
-            continue
-        name = re.fullmatch(r"release/releases/(.+?)(\.withdrawn)?\.json", path)
-        try:
-            version = Version.parse(name[1])
-        except (TypeError, ValueError):
-            raise Invalid(f"{path}: not the name of a release record") from None
-        now = git.file("refs/remotes/origin/main", path, missing=True)
-        if name[2]:
-            require(now is not None, f"{path} was deleted on main. Restore it")
-            withdrawn[version] = records.parse_withdrawal(now, version)
-            continue
-        first = git.touched(path, "--diff-filter=A")[-1]
-        require(now is not None and now == git.file(first, path), f"{path} was changed or deleted on main. Restore it")
-        found[version] = records.parse(now)
-        require(found[version]["version"] == str(version), f"{path} is for another version")
-    require(withdrawn.keys() <= found.keys(), "a version without a record was withdrawn")
-    return found, withdrawn
-
-
-def was_public(api, version, entry):
-    """Whether GitHub still shows a trace of a publication, also after the release was deleted."""
-    if tag_target(api, str(version)) is not None:
-        return True  # A draft has no tag.
-    digest = entry["files"][records.SUMS]["sha256"]
-    found = api.get(f"/attestations/sha256:{digest}?predicate_type=release", missing=True)
-    return bool(found and found["attestations"])
-
-
-def _merge(git, commit):
-    parents = tuple(git.text("rev-list", "--parents", "--max-count=1", commit).split()[1:])
-    require(len(parents) == 2, "a release file did not reach main with a merge commit")
-    return authority.Merge(commit, parents, git.on_main(commit), git.changes(parents[0], commit),
-                           git.changes(git.text("merge-base", *parents), parents[1]))
-
-
-def history(api, git, commit):
-    """Everything that was ever released or approved, for the decision about this source commit."""
-    entries, withdrawn = records_on_main(git)
-    public = []
+def published(api, git, commit):
+    """Every public release, and what is still needed from its record on main."""
+    found, on_main = [], {}
     for row in api.pages("/releases"):
         if row["draft"] is not False:
             continue
@@ -302,32 +225,20 @@ def history(api, git, commit):
             raise Invalid("a public release has an unknown kind of version") from None
         target = tag_target(api, str(version))
         require(target is not None and target[0] == "commit", "a public release has no direct tag")
-        entry, unchanged = entries.get(version), False
-        if entry is not None:
-            try:
-                same_assets(row, entry)
-                unchanged = (row["prerelease"] is (version.channel == "preview") and row["name"] == records.title(entry)
-                             and records.text_sha256(row["body"]) == entry["public_text_sha256"])
-            except Invalid:
-                pass
-        public.append(authority.Published(str(version), target[1], entry is not None and entry["commit"] == target[1],
-                                          git.contains(commit, target[1]), unchanged))
-    gone, removed = [], bool(set(git.ever("D", RECORDS)) - {README})
-    for version in withdrawn:
-        path = records.withdrawal_path(version)
-        merge = _merge(git, git.touched(path)[0])
-        gone.append(authority.Withdrawal(str(version), path, git.blob(merge.oid, path), git.blob(merge.parents[1], path),
-                                         merge, pull_of(api, merge.oid), was_public(api, version, entries[version]),
-                                         removed))
-    return authority.History(tuple(public), tuple(map(str, entries)), tuple(gone))
+        data = git.file("refs/remotes/origin/main", records.path_of(version), missing=True)
+        entry = None if data is None else records.parse_old(data)
+        recorded = entry is not None and entry["commit"] == target[1]
+        if recorded:
+            on_main[version] = entry
+        found.append(authority.Published(str(version), target[1], recorded, git.contains(commit, target[1])))
+    return tuple(found), on_main
 
 
-def past(git, version):
-    """The newest earlier record that was not withdrawn, and every target of all such records."""
-    entries, withdrawn = records_on_main(git)
-    counted = {other: entry for other, entry in entries.items() if other != version and other not in withdrawn}
-    return (counted[max(counted)] if counted else None,
-            frozenset(target for entry in counted.values() for target in entry["targets"]))
+def past(on_main, version):
+    """The newest earlier public release, and every target of all of them."""
+    earlier = {other: entry for other, entry in on_main.items() if other < version}
+    return (earlier[max(earlier)] if earlier else None,
+            frozenset(target for entry in earlier.values() for target in entry["targets"]))
 
 
 def _pull(api, merge):
@@ -361,8 +272,7 @@ def pull_of(api, merge):
         repository_id=pull["base"]["repo"]["id"], head_repository_id=_user(pull["head"]["repo"]),
         base_ref=f"refs/heads/{pull['base']['ref']}", merge_oid=pull["merge_commit_sha"], head_oid=pull["head"]["sha"],
         merged=pull["merged"], merged_at=pull["merged_at"], author_id=_user(pull["user"]),
-        merger_id=_user(pull["merged_by"]), pushes=tuple(pushes), reviews=reviews,
-        text_changed_at=api.text_changes(number))
+        merger_id=_user(pull["merged_by"]), pushes=tuple(pushes), reviews=reviews)
 
 
 def merged_record(git, merge):
@@ -370,7 +280,7 @@ def merged_record(git, merge):
     parents = git.text("rev-list", "--parents", "--max-count=1", merge).split()[1:]
     require(len(parents) == 2, "the release PR was not merged with a merge commit")
     added = [path for status, path in git.changes(parents[0], merge)
-             if status == "A" and re.fullmatch(r"release/releases/[^/]+(?<!\.withdrawn)\.json", path)]
+             if status == "A" and re.fullmatch(r"release/releases/[^/]+\.json", path)]
     require(len(added) == 1, "the merge does not add exactly one release record")
     entry = records.parse(git.file(merge, added[0]))
     return added[0], entry
@@ -382,15 +292,17 @@ def evidence(api, git, merge, environment=os.environ):
     repository = api.get("")
     require(repository["default_branch"] == "main", "main is not the default branch")
     path, entry = merged_record(git, merge)
-    merged = _merge(git, merge)
+    parents = tuple(git.text("rev-list", "--parents", "--max-count=1", merge).split()[1:])
+    base = git.text("merge-base", *parents)
     prefix, _, ref = environment["GITHUB_WORKFLOW_REF"].partition("@")
+    public, _ = published(api, git, entry["commit"])
     return authority.Evidence(
         repository_id=repository["id"], tag_policy=ref_policy(api, f"refs/tags/{entry['version']}"),
         main_policy=ref_policy(api, MAIN),
-        record=authority.Record(path, entry["version"], entry["commit"], git.blob(merge, path),
-                                git.blob(merged.parents[1], path)),
-        merge=merged,
+        record=authority.Record(path, entry["version"], entry["commit"], git.blob(merge, path), git.blob(parents[1], path)),
+        merge=authority.Merge(merge, parents, git.on_main(merge), git.changes(parents[0], merge),
+                              git.changes(base, parents[1])),
         pull=pull_of(api, merge), source=authority.Source(entry["commit"], git.on_main(entry["commit"])),
-        checks=checks_of(api, entry["commit"]), history=history(api, git, entry["commit"]),
+        checks=checks_of(api, entry["commit"]), published=public,
         workflow=authority.Workflow(int(environment["GITHUB_REPOSITORY_ID"]), ref,
                                     prefix.removeprefix(f"{api.repository}/"), environment["GITHUB_WORKFLOW_SHA"]))
