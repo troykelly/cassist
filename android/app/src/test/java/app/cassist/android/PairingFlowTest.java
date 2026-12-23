@@ -134,7 +134,7 @@ public final class PairingFlowTest {
         file.beginAttempt(PairingFile.grantHash(secret('g')));
         var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
         network.accept(loopback());
-        assertEquals(Outcome.CODE_REFUSED, now(result));
+        assertEquals(Outcome.SENT_BEFORE, now(result));
         assertTrue(file.load().attemptOpen());
     }
 

@@ -15,7 +15,9 @@ final class PairingFlow {
         OTHER_PLAYER,
         /** Nothing was sent, and the same code can be used again. */
         NO_LOCAL_NETWORK, CANNOT_REACH, NOT_CONFIRMED, CANCELLED,
-        /** The player refused the code, or this phone has sent it before. */
+        /** This phone has sent this code before, so it was not sent again. A new code is needed. */
+        SENT_BEFORE,
+        /** The player refused the code. There is no new pairing. */
         CODE_REFUSED,
         /** The code may have been used. A pairing that nobody knows of may be on the player. */
         UNCERTAIN,
@@ -116,7 +118,7 @@ final class PairingFlow {
         try { file.beginAttempt(code.mark); }
         catch (PairingFile.Failed failed) {
             return switch (failed.reason) {
-                case SENT_BEFORE -> Outcome.CODE_REFUSED;
+                case SENT_BEFORE -> Outcome.SENT_BEFORE;
                 case UNAVAILABLE -> Outcome.STORE_UNAVAILABLE;
                 case UNREADABLE -> Outcome.UNREADABLE;
                 // Without this, a mark that was written all the same would block a code that was never sent.
