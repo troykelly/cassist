@@ -1258,6 +1258,9 @@ class PrivateInstallTest(unittest.TestCase):
         self.upgrade_to('three')  # That version does not know the option, and would not start with it.
         self.assertNotIn('--state', self.unit.read_text())
         self.healthy_output()
+        self.installer().rollback()  # Back to one that does: it guards the key again.
+        self.assertTrue(self.guards(folder))
+        self.healthy_output()
         self.load_world('both know')
         self.off_tool()
         manifest = self.root / 'versions' / self.commits['one'] / 'manifest.json'  # From before that option.
@@ -1274,6 +1277,20 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertTrue(folder.is_dir())
         self.installer().uninstall(delete_pairings=True)
         self.assertFalse(folder.exists())
+
+    def test_going_back_with_network_control_on_to_a_version_that_guarded_the_key(self):
+        folder, _ = self.with_lan()
+        self.off_tool()
+        with unittest.mock.patch.object(Installer, 'knows_lan', return_value=True), \
+                unittest.mock.patch.object(Installer, 'address_problems', return_value=[]), \
+                unittest.mock.patch.object(Installer, 'lan_failure', return_value=''):
+            self.upgrade_to('three')
+            self.turn_on()
+            self.assertEqual(self.record()['previous']['key'], str(folder))
+            self.installer().rollback()
+        active = self.record()['active']
+        self.assertEqual((active['commit'], active['key'], active['lan']['state']),
+                         (self.commits['two'], None, str(folder)))
 
     def off_tool(self):
         tool = self.installer()
@@ -5218,7 +5235,7 @@ os.{0} = broken
 
     def test_a_blocked_first_install_leaves_nothing(self):
         (self.state / 'rehearsal-exit').write_text('217')
-        self.refuse('new version was not installed', self.install)
+        self.refuse('so nothing was changed', self.install)
         self.assert_removed()
 
     def limit_namespaces(self, name, value):
@@ -5255,7 +5272,7 @@ os.{0} = broken
             for code in private_install.CHECK_FAILURES:
                 (self.state / 'rehearsal-exit').write_text(str(code))
                 with self.subTest(limit=limit, code=code):
-                    problem, = self.refuse('so the new version was not installed', self.install)
+                    problem, = self.refuse('so nothing was changed', self.install)
                     self.assertNotIn('{', problem)
                     named = limit and code in private_install.NEED_NAMESPACES
                     for _, _, text in limits:
@@ -6110,6 +6127,21 @@ class RealProtectionTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotEqual(text, LAUNCHER)
                 self.assertEqual(self.tries_limits(text or ' ')[0], code, self.said)
+
+    def test_the_exit_code_of_an_attack_proves_nothing(self):
+        """With the limits for aplay, chmod and cat fail at their end whatever they did: they may not close output."""
+        opens = LAUNCHER.replace('# more\n', "if KIND == 'output': rule('fchmodat'); rule('fchmodat2')\n")
+        script = ('import os, subprocess, sys, tempfile\n'
+                  'with tempfile.TemporaryDirectory() as d:\n'
+                  '    os.mkdir(d + "/shut", 0o400)\n'
+                  '    def run(*words):\n'
+                  '        return subprocess.run([sys.argv[1], "player", "confined-helper", "output", str(os.getpid()),\n'
+                  '                               "no-lifeline", *words], capture_output=True).returncode\n'
+                  '    print(run("/bin/true"), run("/bin/cat", "/dev/null"), run("/bin/chmod", "0700", d + "/shut"),\n'
+                  '          oct(os.stat(d + "/shut").st_mode & 0o777))\n')
+        with unittest.mock.patch.object(private_install, 'LIMITS', script):
+            self.assertEqual(self.tries_limits(opens), (0, '0 1 1 0o700\n'), self.said)
+        self.assertEqual(self.tries_limits(opens)[0], 95, self.said)
 
     def test_a_fault_in_the_limits_of_one_program_is_noticed(self):
         for kind in ('decoder', 'output'):

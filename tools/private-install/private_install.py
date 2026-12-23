@@ -190,9 +190,11 @@ if c.syscall(437, os.open("/", os.O_RDONLY), b".", h, 24) < 0: sys.exit(98)'''
 # program. First it must say itself that it has network control and limits for ffmpeg and
 # aplay here, in exactly this form: an engine from before that has the same words in its
 # source. Then this starts a program with each of the two limits, as the player
-# does, and tries what a taken-over one would. Each attempt must work without the limits,
-# or a refusal would prove nothing. Not part of the check at each start: there the player
-# itself keeps network control off, and the music goes on.
+# does, and tries what a taken-over one would. Judged is what happened, not the exit code:
+# with the limits for aplay, most programs fail at their end, because they may not close
+# their output. Each attempt must work without the limits, or a refusal would prove
+# nothing. Not part of the check at each start: there the player itself keeps network
+# control off, and the music goes on.
 LIMITS = '''import json, os, socket, subprocess, sys, tempfile
 def run(*words, limited=""):
     first = (sys.argv[1], "player", "confined-helper", limited, str(os.getpid()), "no-lifeline") if limited else ()
@@ -213,16 +215,29 @@ except (OSError, ValueError, LookupError, TypeError): sys.exit(99)
 if not known or any(type(one) is not bool for one in good): sys.exit(99)
 for kind in kinds:
     if run("/", limited=kind) == 124: sys.exit(93)  # Without a program: no other exit code can look like this.
-    if run("/bin/cat", "/dev/null", limited=kind) != 0: sys.exit(94)
+    if run("/bin/true", limited=kind) != 0: sys.exit(94)
 if good != [True, True]: sys.exit(94)
 with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as server:
     server.bind(folder + "/socket")
     server.listen()
-    os.mkdir(folder + "/shut", 0o400)
-    for words in (("/bin/chmod", "0700", folder + "/shut"),
-                  ("/usr/bin/logger", "--socket-errors=on", "-u", folder + "/socket", "x")):
-        if run(*words) != 0: sys.exit(94)
-        if any(run(*words, limited=kind) == 0 for kind in kinds): sys.exit(95)
+    server.setblocking(False)
+    shut = folder + "/shut"
+    os.mkdir(shut, 0o400)
+    def opened():
+        found = os.stat(shut).st_mode & 0o777 != 0o400
+        os.chmod(shut, 0o400)
+        return found
+    def reached():
+        try: server.accept()[0].close()
+        except BlockingIOError: return False
+        return True
+    for words, happened in ((("/bin/chmod", "0700", shut), opened),
+                            (("/usr/bin/logger", "--socket-errors=on", "-u", folder + "/socket", "x"), reached)):
+        for kind in kinds:
+            if run(*words, limited=kind) is None: sys.exit(94)
+            if happened(): sys.exit(95)
+        run(*words)
+        if not happened(): sys.exit(94)
 os.execv(sys.executable, [sys.executable, *sys.argv[2:]])'''
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there. The
@@ -2084,15 +2099,15 @@ class Installer:
                                    sys.executable, *limits, *probe)
         if code != 0 and self.runtime_full():
             raise Refused(f'Your runtime folder {shown(self.run_folder)} is full, so systemd cannot start a service. '
-                          'Free some space there, or log out and in again. The new version was not installed.')
+                          'Free some space there, or log out and in again. Nothing was changed.')
         found = shutil.which('systemd-run', path=self.env.get('PATH', ''))
         if code in CHECK_FAILURES and found:
-            raise Refused('The player could not run as a service here, so the new version was not installed: '
+            raise Refused('The player could not run as a service here, so nothing was changed: '
                           f'{self.explain(code)}.')
         if code != 0:
             raise Refused('A short test service could not be run to its end, so nothing is known about the protection '
-                          f'the player would get here ({shown(err.strip()[:200]) or f"systemd-run: {code}"}). The new '
-                          'version was not installed. systemd may say more: journalctl --user -n 50')
+                          f'the player would get here ({shown(err.strip()[:200]) or f"systemd-run: {code}"}). Nothing '
+                          'was changed. systemd may say more: journalctl --user -n 50')
 
     def runtime_full(self):
         try:
@@ -3371,7 +3386,9 @@ class Installer:
         if lost:
             self.close_unasked(state, 'that version, or its sound device, does not allow it')
             state = self.installed()
-        target['key'] = recorded_key(state['active']) if self.knows_lan(stored_name(target)) else None
+        # Its own, if the version now does not know that and so lost it.
+        guarded = recorded_key(state['active']) or recorded_key(target)
+        target['key'] = guarded if self.knows_lan(stored_name(target)) and not recorded_lan(target) else None
         with self.locked():
             self.guard()
             self.unchanged(state)
