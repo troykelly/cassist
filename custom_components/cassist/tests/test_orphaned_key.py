@@ -48,6 +48,11 @@ class OrphanedKeyTest(InterruptedCase):
     async def settled_pair(self):
         """A player that has worked for longer than a minute."""
         entry = await self.pair()
+        await self.settled()
+        return entry
+
+    async def settled(self):
+        """The player works for longer than a minute, and Core saves."""
         # Status names only the first player, so ask this engine.
         await self.engine.settled()
         await self.hass.async_block_till_done()
@@ -55,7 +60,6 @@ class OrphanedKeyTest(InterruptedCase):
         self.time.advance(60)
         await self.hass.async_block_till_done()
         await self.until(lambda: not self.stored()["attempts"])
-        return entry
 
     async def orphan(self):
         """Remove every player while our files are missing, and put them back."""
@@ -225,6 +229,50 @@ class OrphanedKeyTest(InterruptedCase):
         await self.boot()
         await self.shows("working")
         self.assertIsNotNone(self.hass.config_entries.async_get_entry(entry.entry_id))
+
+    async def test_a_replaced_key_stays_while_a_damaged_list_is_there(self):
+        entry = await self.settled_pair()
+        copy = Path(self.config, ".storage", "core.config_entries.corrupt.2026-12-22T12:00:00+00:00")
+        copy.write_text("{", encoding="utf-8")
+        old = entry.data["pairing"]
+        result = await self.submit((await self.start_flow(entry))["flow_id"])
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        await self.settled()
+        self.assertEqual(self.stored()["pairings"].keys(), {old, entry.data["pairing"]})
+
+        # What it is kept for: a restored older list still names the old key.
+        await self.stop()
+        path = Path(self.config, ".storage", "core.config_entries")
+        newer = path.read_text(encoding="utf-8")
+        path.write_text(newer.replace(entry.data["pairing"], old), encoding="utf-8")
+        await self.boot()
+        await self.shows("working")
+        await self.settled()
+        await self.call("media_stop")
+        self.assertEqual(self.sent(), ["stop"])
+        self.assertEqual(len(self.tokens()), 2)
+        await self.stop()
+        path.write_text(newer, encoding="utf-8")
+        await self.boot()
+        await self.shows("working")
+
+        # Once the copy is gone, a minute after the next start is enough.
+        await self.stop()
+        copy.unlink()
+        await self.boot()
+        await self.shows("working")
+        await self.settled()
+        await self.until(lambda: self.stored()["pairings"].keys() == {entry.data["pairing"]})
+
+        # With the copy there again, removing the player still takes all its keys.
+        copy.write_text("{", encoding="utf-8")
+        entry = self.hass.config_entries.async_get_entry(entry.entry_id)
+        await self.submit((await self.start_flow(entry))["flow_id"])
+        await self.settled()
+        self.assertEqual(len(self.tokens()), 2)
+        await self.hass.config_entries.async_remove(entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.assert_no_key_on_disk()
 
 
 if __name__ == "__main__":
