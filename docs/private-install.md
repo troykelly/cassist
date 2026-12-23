@@ -47,7 +47,7 @@ checkout. In a release folder, write `./install` instead.
   login. Debian 11 and Ubuntu 22.04 have older ones and are refused.
 - The D-Bus of a user session. On Debian, Raspberry Pi OS and Ubuntu it comes with
   the package `dbus-user-session`, which a minimal system may lack.
-- Python 3.10 or newer and `busctl` (part of systemd).
+- Python 3.11 or newer and `busctl` (part of systemd).
 - For a release: the C library of Debian 12, Ubuntu 24.04 or newer. Older ones are refused.
 - For a checkout: git, a C compiler, and the exact Rust version pinned in
   [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.

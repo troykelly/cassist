@@ -4394,6 +4394,18 @@ class PrivateInstallTest(unittest.TestCase):
         self.refuse('The C library of this system is too old for this release', lambda: self.install(
             self.from_release(folder)))
 
+    def test_an_older_python_is_named_before_anything_else(self):
+        for version, refused in (((3, 10, 12), True), ((3, 11, 0), False), ((3, 14, 0), False)):
+            output, tool = io.StringIO(), unittest.mock.Mock()
+            tool.status.return_value = True
+            with self.subTest(version), unittest.mock.patch.object(sys, 'version_info', version), \
+                    redirect_stderr(output):
+                self.assertEqual(private_install.main(['status'], tool), 2 if refused else 0)
+            self.assertEqual('This needs Python 3.11 or newer' in output.getvalue(), refused)
+            self.assertEqual(tool.status.called, not refused)
+        # An older one must get as far as saying so.
+        ast.parse(Path(private_install.__file__).read_text(), feature_version=(3, 8))
+
     def test_the_tool_finds_its_own_release(self):
         folder = self.release_folder()
         self.assertEqual(private_install.home_of_this_tool(), Path(private_install.__file__).resolve().parents[2])

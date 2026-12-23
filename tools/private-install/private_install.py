@@ -32,6 +32,7 @@ from typing import NamedTuple
 
 UNIT = 'cassist-player.service'
 SOCKET = 'cassist-player.socket'  # Only with network control. The service pulls it in.
+OLDEST_PYTHON = (3, 11)  # Debian 12 has it. Nothing older was tried.
 OLDEST_SYSTEMD = 252  # Older ones do not promise this protection to user services.
 RUNTIME = 'cassist'  # The player's folder below XDG_RUNTIME_DIR.
 UNIT_HEADER = '# Created by cassist tools/private-install. Changes here are overwritten.\n'
@@ -3891,6 +3892,10 @@ def home_of_this_tool():
 
 def main(argv=None, installer=None):
     """Exit 0 for success, 1 for failure or unhealthy, 2 for a refusal, 130 if interrupted."""
+    if sys.version_info[:2] < OLDEST_PYTHON:
+        print(f'Not done:\n- This needs Python {".".join(map(str, OLDEST_PYTHON))} or newer, and this is '
+              f'{platform.python_version()}. Debian 12, Ubuntu 24.04 and newer have it.', file=sys.stderr)
+        return 2
     args = vars(parser().parse_args(argv))
     command = args.pop('command')
     installer = installer or Installer(home_of_this_tool())
