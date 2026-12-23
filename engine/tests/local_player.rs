@@ -1072,11 +1072,16 @@ fn answers_the_owner_while_music_plays() {
 #[test]
 fn a_decoder_that_fails_with_its_limits_keeps_them() {
     let (mut fixture, _) = networked();
+    // The certificate comes after the key, and shows below that there was one.
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
     let (status, _) = fixture.signal_server(Signal::SIGTERM);
     assert!(status.success());
     let state = fixture.path("state");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     fs::remove_file(state.join("identity/key.der")).unwrap();
+    assert!(state.join("identity/certificate.der").exists());
     // This one needs calls that the filter refuses.
     fs::write(fixture.path("ffmpeg"), format!("{STUB}{FFMPEG}")).unwrap();
     fixture.start();
