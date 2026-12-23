@@ -19,6 +19,7 @@ from unittest import mock
 import clicks
 import compare
 import loopback
+import network
 import predict
 import run_speakers
 
@@ -412,33 +413,77 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(restart['status'], 'recovered')
         self.assertEqual(restart['last_click_not_surely_in_sync']['number'], off)
 
+    @staticmethod
+    def foretell(run, **expected):
+        """Give the only phase a prediction that fits two speakers in sync."""
+        fits = {'tolerance_ms': 15, 'signed_ms': [-1, 1], 'median_ms': [-1, 1], 'jumps': [0, 0],
+                'lost_speaker_0': [0, 0], 'lost_speaker_1': [0, 0]}
+        run.record.update(rules='made-up')
+        run.record['plan']['predictions'] = {'made-up': {'steady': {**fits, **expected}}}
+        return run
+
     def test_each_phase_has_its_own_tolerance(self):
         run = Run(seconds=16).play(lambda speaker, _: speaker * 300)
         run.record['phases'].append({'phase': 'hard', 'tick': FIRST_TICK + 8 * HZ})
-        run.record['plan'].update(tolerance_ms=5, steps=[
-            {'phase': 'steady'}, {'phase': 'hard', 'tolerance_ms': 11}])
+        run.record['plan'].update(tolerance_ms=5, steps=[{'phase': 'steady'}, {'phase': 'hard'}])
+        self.foretell(run)
+        phases = run.record['plan']['predictions']['made-up']
+        phases['steady']['tolerance_ms'] = 5
+        phases['hard'] = {**phases['steady'], 'tolerance_ms': 11}
         report = run.compare()
         steady, hard = report['phases'].values()
         self.assertEqual((steady['tolerance_ms'], hard['tolerance_ms']), (5, 11))
         self.assertEqual(steady['undecided'], steady['clicks'])
         self.assertEqual(hard['surely_within_tolerance'], hard['clicks'])
         self.assertEqual([entry['status'] for entry in report['recovery']], ['not_observed', 'recovered'])
-        run.record['plan']['steps'][1]['tolerance_ms'] = 4
+        phases['hard']['tolerance_ms'] = 4
         with self.assertRaisesRegex(ValueError, 'smaller than the uncertainty'):
             run.compare()
 
+    def test_clicks_outside_the_tolerance_are_named_without_any_prediction(self):
+        for offset, said in ((9600, '0 undecided'), (800, '0 clicks OUTSIDE 15 ms')):
+            report = Run().play(lambda speaker, _: speaker * offset).compare()
+            [warning] = report['warnings']
+            self.assertIn(said, warning)
+
+    def test_a_wide_tolerance_is_also_held_against_the_common_limit(self):
+        run = self.foretell(Run().play(lambda speaker, _: speaker * 960), tolerance_ms=30,
+                            signed_ms=[20, 20], median_ms=[20, 20])
+        report = run.compare()
+        steady = report['phases']['steady']
+        self.assertEqual(steady['surely_within_tolerance'], steady['clicks'])
+        self.assertEqual(steady['against_common_limit']['surely_outside_tolerance'], steady['clicks'])
+        self.assertEqual(len(report['warnings']), 1)
+        self.assertIn('OUTSIDE 15 ms', report['warnings'][0])
+
     def test_says_whether_a_prediction_came_true(self):
-        for signed, lost, came_true in (([6, 7], [0, 0], (True, True)), ([6.3, 7], [0, 0], (False, True)),
-                                        ([5, 6], [0, 0], (False, True)), ([6, 7], [1, 9], (True, False))):
-            run = Run().play(lambda speaker, _: speaker * 300)  # 6.25 ms, shown as 6.2.
-            run.record['plan']['steps'][0]['expect'] = {'signed_ms': signed, 'not_measured': lost}
-            report = run.compare()
-            self.assertEqual(tuple(report['phases']['steady']['as_expected'].values()), came_true)
-            self.assertEqual(len(report['warnings']), came_true.count(False))
-        silent = Run().play(lambda speaker, _: None if speaker else 0)
-        silent.record['plan']['steps'][0]['expect'] = {'signed_ms': [0, 1], 'not_measured': [0, 99]}
-        self.assertEqual(silent.compare()['phases']['steady']['as_expected'],
-                         {'signed_ms': None, 'not_measured': True})
+        def wrong(expected, late):
+            steady = self.foretell(Run().play(late), **expected).compare()['phases']['steady']
+            return {key for key, came_true in steady['as_expected'].items() if not came_true}
+
+        def sync(speaker, number):
+            return 0
+
+        def swinging(speaker, number):  # From one end of what is allowed to the other.
+            return 240 + speaker * (240 if number % 2 else -240)
+
+        def silent(speaker, number):
+            return None if speaker == 0 and number in (3, 4) else 0
+
+        self.assertEqual(wrong({}, sync), set())
+        self.assertEqual(wrong({'signed_ms': [-5, 5], 'median_ms': [-5, 5]}, swinging), {'jumps'})
+        self.assertEqual(wrong({'signed_ms': [0, 7]}, lambda speaker, _: speaker * 300), {'median_ms'})
+        self.assertEqual(wrong({}, lambda speaker, number: speaker * 96 * (number == 5)), {'signed_ms'})
+        self.assertEqual(wrong({'lost_speaker_1': [0, 2]}, silent), {'lost_speaker_0'})
+        self.assertEqual(wrong({'lost_speaker_0': [2, 2], 'lost_speaker_1': [2, 2]}, silent), {'lost_speaker_1'})
+        report = self.foretell(Run().play(lambda speaker, _: speaker * 96)).compare()
+        self.assertEqual(report['warnings'], [
+            f'steady: {key} is {real}, but the plan foretold -1 to 1 (this method can be wrong by 4.1 ms)'
+            for key, real in (('signed_ms', '[2.0, 2.0]'), ('median_ms', '2.0'))])
+
+    def test_a_slow_correction_is_no_jump(self):
+        self.assertEqual(compare.jumps([0, 1.9, 3.8, 2, None, 9, 9]), 0)
+        self.assertEqual(compare.jumps([0, 2.1, 0, 0]), 2)
 
     def test_silence_gives_no_result(self):
         with self.assertRaisesRegex(ValueError, 'no click'):
@@ -482,7 +527,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([plan.stem for plan in plans], ['full', 'network', 'off-speed', 'short', 'start'])
         for path in plans:
             plan = json.loads(path.read_text(encoding='utf-8'))
-            run_speakers.check_plan(plan)
+            run_speakers.check_plan(plan, next(iter(plan.get('predictions', {})), None))
             clicks.count_for(sum(step['seconds'] for step in plan['steps']) + 30)
 
     def test_a_plan_must_state_its_tolerance_and_nothing_unknown(self):
@@ -495,9 +540,6 @@ class PlanTests(unittest.TestCase):
                     {**good, 'rate_shift': [100010, 100010]}, {**good, 'steps': []},
                     {**good, 'steps': [step, step]}, {**good, 'steps': [{**step, 'loss': 5}]},
                     {**good, 'steps': [{**step, 'restart': 2}]},
-                    {**good, 'steps': [{**step, 'tolerance_ms': -1}]},
-                    {**good, 'steps': [{**step, 'expect': {'signed_ms': [1, 0], 'not_measured': [0, 0]}}]},
-                    {**good, 'steps': [{**step, 'expect': {'signed_ms': [0, 1]}}]},
                     {**good, 'steps': [{**step, 'restart': 1}]}):
             with self.assertRaisesRegex(ValueError, 'plan'):
                 run_speakers.check_plan(bad)
@@ -542,8 +584,9 @@ class PredictionTests(unittest.TestCase):
 
     @staticmethod
     def run_once(seconds=60, **network):
-        [(differences, missed)] = predict.once([{'seconds': seconds, 'network': network}], 1)
-        return differences, missed
+        [phase] = predict.once([{'seconds': seconds, 'network': network}], 1, predict.RULES['silent-above-10-ms'])
+        heard = [one for one in predict.differences(phase) if one is not None]
+        return heard, len(phase) - len(heard)
 
     def test_an_unequal_delay_moves_a_speaker_by_half_the_difference(self):
         # The first one asks slowly and is answered fast, so it plays 3.5 ms early.
@@ -572,19 +615,131 @@ class PredictionTests(unittest.TestCase):
             way = predict.Way(random.Random(1))
             lost = [way.lost(values) for _ in range(200_000)]
             self.assertAlmostEqual(sum(lost) / len(lost), share, delta=0.005)
+            self.assertAlmostEqual(network.share(values)[0], share)
         bursts = sum(later and not before for before, later in zip(lost, lost[1:]))
         self.assertAlmostEqual(sum(lost) / bursts, 10, delta=0.5)
 
-    def test_the_plan_holds_these_predictions_and_tolerances(self):
+    def test_other_rules_give_another_prediction(self):
+        ways = {'speaker_1': {'to': {'delay_ms': 20}, 'from': {'delay_ms': 4}}}
+        plan = {'steps': [{'phase': 'a', 'seconds': 30, 'network': ways}]}
+        phase = predict.once(plan['steps'], 1, predict.RULES['silent-above-10-ms'])[0]
+        self.assertTrue(all(pair[1] is None for pair in phase))
+        later = predict.predict(plan, 2, predict.Rules(silent_above_ms=25))['a']
+        self.assertEqual(later['lost_speaker_1'], [0, 2])
+        self.assertTrue(later['median_ms'][0] < 8 < later['median_ms'][1])
+
+    def test_the_plans_hold_these_predictions(self):
+        plan = json.loads((Path(__file__).with_name('plans') / 'network.json').read_text(encoding='utf-8'))
+        self.assertTrue(plan['predictions'])
+        for rules, phases in plan['predictions'].items():
+            run_speakers.check_plan(plan, rules)
+            for phase, now in predict.predict(plan, 8, predict.RULES[rules]).items():
+                fixed = dict(phases[phase])
+                tolerance = fixed.pop('tolerance_ms')
+                self.assertGreaterEqual(tolerance, now.pop('tolerance_ms'))
+                for key, (low, high) in fixed.items():
+                    self.assertTrue(low <= now[key][0] and now[key][1] <= high, (phase, key, now[key]))
+                # What the design allows, and what the method cannot tell.
+                worst = max(map(abs, fixed['signed_ms'])) + predict.UNCERTAINTY_MS
+                self.assertEqual(tolerance, max(5, math.ceil(worst)), phase)
+
+    def test_a_plan_with_predictions_needs_the_rules_of_the_engine(self):
         path = Path(__file__).with_name('plans') / 'network.json'
-        plan = json.loads(path.read_text(encoding='utf-8'))
-        for step, (phase, now) in zip(plan['steps'], predict.predict(plan, 8).items(), strict=True):
-            self.assertEqual(step['phase'], phase)
-            for key, (low, high) in step['expect'].items():
-                self.assertTrue(low <= now[key][0] and now[key][1] <= high, (phase, key, now[key]))
-            # Fixed before any run: what the design allows, and what the method cannot tell.
-            worst = max(map(abs, step['expect']['signed_ms'])) + 4.1
-            self.assertEqual(step['tolerance_ms'], max(5, math.ceil(worst)), phase)
+        text = path.read_text(encoding='utf-8')
+        for rules in (None, 'unknown'):
+            with self.assertRaisesRegex(ValueError, 'choose --rules'):
+                run_speakers.check_plan(json.loads(text), rules)
+        for damage in (lambda phases: phases.pop('jitter'), lambda phases: phases['jitter'].pop('median_ms'),
+                       lambda phases: phases['jitter'].update(jumps=[1, 0]),
+                       lambda phases: phases['jitter'].update(tolerance_ms=-1)):
+            plan = json.loads(text)
+            damage(plan['predictions']['silent-above-10-ms'])
+            with self.assertRaisesRegex(ValueError, 'plan'):
+                run_speakers.check_plan(plan, 'silent-above-10-ms')
+
+
+class NetworkTests(unittest.TestCase):
+    """The options are what `tc -s -j qdisc show` of iproute2 6.15 printed."""
+
+    CLEAN = {'limit': 1000, 'seed': 1, 'ecn': False, 'gap': 0}
+    OPTIONS = {
+        'delay_ms': {'delay': {'delay': 0.008, 'jitter': 0.006, 'correlation': 0}},
+        'loss_percent': {'loss-random': {'loss': 0.05, 'correlation': 0}},
+        'burst_percent': {'loss-gemodel': {'p': 0.01, 'r': 0.1, '1-h': 1, '1-k': 0}},
+        'reorder_percent': {'delay': {'delay': 0.01, 'jitter': 0, 'correlation': 0},
+                            'reorder': {'reorder': 0.25, 'correlation': 0}, 'gap': 1},
+    }
+
+    def run_check(self, values, options, passed=12000, lost=0, overtook=0):
+        """Two phases of 60 s. Only in the second one, the way to speaker_1 is disturbed."""
+        steps = [{'phase': 'clean', 'seconds': 60},
+                 {'phase': 'hard', 'seconds': 60, 'network': {'speaker_1': {'to': values}}}]
+        lines = []
+        for index, name in enumerate(('clean', 'hard', 'end')):
+            line = {'before': name}
+            for speaker in compare.SPEAKERS:
+                line[f'from {speaker}'] = {'packets': 300 * index, 'drops': 0, 'requeues': 0, 'options': self.CLEAN}
+                line[f'to {speaker}'] = {'packets': 12300 * index, 'drops': 0, 'requeues': 0, 'options': self.CLEAN}
+            lines.append(line)
+        lines[2]['to speaker_1'] = {'packets': 12300 + passed, 'drops': lost, 'requeues': overtook,
+                                    'options': {**self.CLEAN, **options}}
+        return network.check(steps, lines, compare.SPEAKERS)
+
+    def test_a_network_that_did_what_the_plan_says(self):
+        for values, options, counts in (
+                ({}, {}, {}),
+                ({'delay_ms': 8, 'jitter_ms': 6}, self.OPTIONS['delay_ms'], {}),
+                ({'loss_percent': 5}, self.OPTIONS['loss_percent'], {'passed': 11400, 'lost': 600}),
+                ({'burst_percent': [1, 10]}, self.OPTIONS['burst_percent'], {'passed': 11100, 'lost': 900}),
+                ({'delay_ms': 10, 'reorder_percent': 25}, self.OPTIONS['reorder_percent'], {'overtook': 3000}),
+                # The kernel still shows an old value for overtaking, but does not use it.
+                ({}, {'reorder': {'reorder': 0.25, 'correlation': 0}}, {})):
+            did, wrong = self.run_check(values, options, **counts)
+            self.assertEqual(wrong, [], values)
+            self.assertEqual(did['hard']['to speaker_1']['lost'], counts.get('lost', 0))
+            self.assertEqual(did['clean']['to speaker_1'], {'sent': 12300, 'lost': 0, 'overtook': 0})
+
+    def test_a_network_that_did_something_else(self):
+        five, bursts = {'loss_percent': 5}, {'burst_percent': [1, 10]}
+        overtake = {'delay_ms': 10, 'reorder_percent': 25}
+        loss, burst, reorder = (self.OPTIONS[key] for key in ('loss_percent', 'burst_percent', 'reorder_percent'))
+        for values, options, counts, said in (
+                (five, {}, {'passed': 11400, 'lost': 600}, 'had loss_percent 0 and not 5'),
+                (five, loss, {}, 'lost 0 of 12000'),
+                (five, loss, {'passed': 10800, 'lost': 1200}, 'lost 1200 of 12000'),
+                (bursts, burst, {}, 'lost 0 of 12000'),
+                (overtake, reorder, {}, 'let 0 of 12000 packets overtake'),
+                ({}, {}, {'passed': 11900, 'lost': 100}, 'lost 100 of 12000'),
+                ({}, {}, {'passed': 5000}, 'carried only 5000')):
+            _, wrong = self.run_check(values, options, **counts)
+            self.assertEqual(len(wrong), 1, wrong)
+            self.assertIn(said, wrong[0])
+            self.assertTrue(wrong[0].startswith('hard: the network to speaker_1'), wrong)
+        _, wrong = self.run_check({'delay_ms': 8, 'jitter_ms': 6}, {})
+        self.assertEqual(len(wrong), 2)
+
+    def test_even_the_rarest_loss_of_the_plan_is_told_from_none(self):
+        plan = json.loads((Path(__file__).with_name('plans') / 'network.json').read_text(encoding='utf-8'))
+        for step in plan['steps']:
+            for ways in step.get('network', {}).values():
+                part, spread = network.share(ways['to'])
+                if part:
+                    sent = 200 * step['seconds']
+                    self.assertTrue(network.differs(0, sent, part, spread), step['phase'])
+
+    def test_a_recording_without_counters_says_so(self):
+        run = Run().play()
+        run.record['plan']['steps'][0]['loss_percent'] = 5  # As plans were written before.
+        self.assertEqual(run.compare()['warnings'], ['the network: NOT KNOWN whether it did what the plan says'])
+        self.assertEqual(Run().play().compare()['warnings'], [])
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(network.load(Path(folder), {'steps': [{'phase': 'a'}]}))
+            with self.assertRaises(OSError):
+                network.load(Path(folder), {'steps': [{'phase': 'a', 'network': {}}]})
+
+    def test_counters_of_another_plan_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'does not fit the plan'):
+            network.check([{'phase': 'a', 'seconds': 1}], [{'before': 'b'}, {'before': 'end'}], ())
 
 
 def gone(pid, seconds=10):

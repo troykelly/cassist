@@ -24,6 +24,7 @@ from pathlib import Path
 import clicks
 import compare
 import loopback
+from network import WAYS
 
 # Everything about the programs under test and their options is here.
 ADDRESSES = ('10.83.67.1', '10.83.67.2', '10.83.67.3')  # The player and both speakers.
@@ -62,8 +63,8 @@ READ_EVERY = 0.1
 PATIENCE = 5  # Seconds that a program gets to end by itself.
 SPARE = 300  # Seconds a recorder may run beyond the steps of the plan.
 ACTIONS = {'load', 'restart', 'network'}
-# From the player to a speaker go music and answers, the other way only questions.
-WAYS = ('to', 'from')
+# What a plan foretells for each phase, beside its tolerance: a lowest and a highest value.
+FORETOLD = {'signed_ms', 'median_ms', 'jumps', *(f'lost_{speaker}' for speaker in compare.SPEAKERS)}
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36
 LIBC = ctypes.CDLL(None, use_errno=True)
@@ -159,13 +160,13 @@ def netem_options(values):
     return options
 
 
-def check_plan(plan):
+def check_plan(plan, rules=None):
     def need(condition, message):
         if not condition:
             raise ValueError(f'plan: {message}')
 
     keys = {'tolerance_ms', 'recovery_clicks', 'rate_shift', 'steps'}
-    need(isinstance(plan, dict) and set(plan) == keys, 'needs exactly ' + ', '.join(sorted(keys)))
+    need(isinstance(plan, dict) and set(plan) - {'predictions'} == keys, 'needs exactly ' + ', '.join(sorted(keys)))
     need(number(plan['tolerance_ms'], 0, 1000), 'bad tolerance_ms')
     need(number(plan['recovery_clicks'], 1, 1000, True), 'bad recovery_clicks')
     shifts = plan['rate_shift']
@@ -177,30 +178,35 @@ def check_plan(plan):
     names = []
     for step in plan['steps']:
         need(isinstance(step, dict) and {'phase', 'seconds'} <= set(step)
-             <= {'phase', 'seconds', 'tolerance_ms', 'expect'} | ACTIONS, 'unknown or missing part of a step')
+             <= {'phase', 'seconds'} | ACTIONS, 'unknown or missing part of a step')
         need(isinstance(step['phase'], str) and step['phase'], 'bad phase')
         need(number(step['seconds'], 0.1, 86400), 'bad seconds')
         need(number(step.get('load', 1), 1, 256, True), 'bad load')
         need(number(step.get('restart', 0), 0, 1, True), 'bad restart')
-        need(number(step.get('tolerance_ms', 1), 0, 1000), 'bad tolerance_ms')
         networks = step.get('network', {})
         need(isinstance(networks, dict) and set(networks) <= set(compare.SPEAKERS), 'unknown speaker')
         for ways in networks.values():
             need(isinstance(ways, dict) and set(ways) <= set(WAYS), 'a network has the ways to and from')
             for values in ways.values():
                 check_way(values, need)
-        if 'expect' in step:
-            expect = step['expect']
-            need(isinstance(expect, dict) and set(expect) == {'signed_ms', 'not_measured'}
-                 and all(isinstance(pair, list) and len(pair) == 2 and all(number(one, -1e6, 1e6) for one in pair)
-                         and pair[0] <= pair[1] for pair in expect.values()),
-                 'expect needs signed_ms and not_measured, each with a lowest and a highest value')
         # A card at another speed can lose its place by some frames when a program
         # opens it again. That looks like lost sound, so a good run may be refused.
         need('restart' not in step or set(shifts) == {loopback.NO_SHIFT},
              'restart needs both cards at normal speed')
         names.append(step['phase'])
     need(len(set(names)) == len(names), 'two phases have the same name')
+    predictions = plan.get('predictions', {})
+    need(isinstance(predictions, dict), 'bad predictions')
+    # Never run without saying what is expected of this engine, or for another one.
+    need(rules in (predictions or [None]), f'choose --rules from {sorted(predictions)}')
+    for phases in predictions.values():
+        need(isinstance(phases, dict) and list(phases) == names, 'predictions need every phase, in order')
+        for phase in phases.values():
+            need(isinstance(phase, dict) and set(phase) == FORETOLD | {'tolerance_ms'}, 'incomplete prediction')
+            need(number(phase['tolerance_ms'], 0, 1000), 'bad tolerance_ms')
+            need(all(isinstance(phase[key], list) and len(phase[key]) == 2
+                     and all(number(one, -1e6, 1e6) for one in phase[key])
+                     and phase[key][0] <= phase[key][1] for key in FORETOLD), 'bad prediction')
 
 
 class Network:
@@ -274,8 +280,9 @@ class Network:
 
 
 class Lab:
-    def __init__(self, engine, folder, plan, network):
+    def __init__(self, engine, folder, plan, network, rules=None):
         self.engine, self.folder, self.plan, self.network = engine, folder, plan, network
+        self.rules = rules
         self.watched, self.load, self.undo = {}, [], []
         self.environment = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
         self.readings = (folder / 'readings.jsonl').open('x', encoding='utf-8')
@@ -378,7 +385,7 @@ class Lab:
             self.network.set(step['network'])
 
     def count(self, phase):
-        """Note what the network did before this phase, as proof that it did it."""
+        """Note what the network did before this phase. `network.check` reads it."""
         self.counts.write(json.dumps({'before': phase, **self.network.counts()}) + '\n')
 
     def end_load(self):
@@ -404,7 +411,7 @@ class Lab:
         lines = (self.folder / 'readings.jsonl').read_text(encoding='utf-8').splitlines()
         step, cards = loopback.time_base([json.loads(line) for line in lines])
         # Refuse a tolerance that cannot be shown before anything is played.
-        for tolerance in compare.tolerances(self.plan).values():
+        for tolerance in compare.tolerances(self.plan, self.rules).values():
             compare.strictest(tolerance, compare.uncertainty(step, cards))
 
         self.start('player', player_command(self.engine, library), self.network.enter_player)
@@ -475,22 +482,23 @@ def main():
     parser.add_argument('--engine', type=Path, required=True, help='cassist-engine to test')
     parser.add_argument('--plan', type=Path, required=True, help='what to do, and the tolerance')
     parser.add_argument('--out', type=Path, required=True, help='new folder for the recording')
+    parser.add_argument('--rules', help='rules of this engine, if the plan has predictions: see predict.py')
     args = parser.parse_args()
     for one in SIGNALS:
         signal.signal(one, stop)
     try:
         plan = json.loads(args.plan.read_text(encoding='utf-8'))
-        check_plan(plan)
+        check_plan(plan, args.rules)
         engine, folder = args.engine.resolve(), args.out.resolve()
         check_machine(engine)
         folder.mkdir(mode=0o700)
         prctl(PR_SET_CHILD_SUBREAPER, 1)
         network = Network()
-        record = {'plan': plan, 'phases': [], 'end_tick': None, 'machine': {
+        record = {'plan': plan, 'rules': args.rules, 'phases': [], 'end_tick': None, 'machine': {
             'kernel': platform.release(), 'cpus': os.cpu_count(),
             'engine_sha256': hashlib.sha256(engine.read_bytes()).hexdigest()}}
         with tempfile.TemporaryDirectory(prefix='cassist-lab-', ignore_cleanup_errors=True) as runtime:
-            lab = Lab(engine, folder, plan, network)
+            lab = Lab(engine, folder, plan, network, args.rules)
             lab.environment['XDG_RUNTIME_DIR'] = runtime
             finish(partial(lab.run, record), partial(lab.close, record))
     except KeyboardInterrupt:

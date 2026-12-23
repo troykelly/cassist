@@ -7,16 +7,23 @@ import sys
 from bisect import bisect_right
 from math import ceil
 from pathlib import Path
+from statistics import median
 
 import analyze
 import clicks
 import loopback
+import network
 
 SPEAKERS = ('speaker_0', 'speaker_1')
 # A speaker reads between the samples, which can move an edge by up to one frame.
 EDGE_FRAMES = 2
 # With fewer clicks, p95 or p99 would just be the largest value under another name.
 FEWEST = {'p95': 20, 'p99': 100}
+# Beside the tolerance of its own, each phase is held against this one.
+COMMON_LIMIT_MS = 15
+# A speaker corrects 1 ms in a second, so 0.5 ms from click to click. More than this
+# is a jump.
+JUMP_MS = 2
 
 
 class NoGaps:
@@ -44,19 +51,44 @@ def strictest(tolerance_ms, unsure):
     return frames
 
 
-def tolerances(plan):
+def predictions(plan, rules):
+    """What the plan foretells for an engine with these rules, for each phase."""
+    return plan.get('predictions', {}).get(rules, {})
+
+
+def tolerances(plan, rules=None):
     """The tolerance of each phase, all fixed in the plan."""
-    return {step['phase']: step.get('tolerance_ms', plan['tolerance_ms']) for step in plan['steps']}
+    return {step['phase']: predictions(plan, rules).get(step['phase'], plan)['tolerance_ms']
+            for step in plan['steps']}
+
+
+def jumps(differences):
+    """How often neighbouring clicks differ by a jump. None stands for a lost click."""
+    return sum(None not in pair and abs(pair[1] - pair[0]) > JUMP_MS
+               for pair in zip(differences, differences[1:]))
 
 
 def as_expected(expect, phase):
     """Whether what the plan foretold came true. None if there is nothing to compare."""
-    def between(low, high, value):
-        return low <= value <= high
+    def fits(name, *values):
+        low, high = expect[name]
+        return all(low <= value <= high for value in values)
 
-    signed = phase['signed_ms']
-    return {'signed_ms': signed and all(between(*expect['signed_ms'], value) for value in signed),
-            'not_measured': between(*expect['not_measured'], phase['not_measured'])}
+    heard = phase['signed_ms'] is not None
+    return {'signed_ms': fits('signed_ms', *phase['signed_ms']) if heard else None,
+            'median_ms': fits('median_ms', phase['median_ms']) if heard else None,
+            'jumps': fits('jumps', phase['jumps']),
+            **{f'lost_{speaker}': fits(f'lost_{speaker}', phase['clicks'] - phase['speakers'][speaker].get('ok', 0))
+               for speaker in SPEAKERS}}
+
+
+def verdict(skews, tolerance_ms, unsure):
+    """How many differences are within a tolerance, given how unsure each one is."""
+    limit = int(tolerance_ms * clicks.RATE / 1000)
+    within = sum(abs(skew) <= limit - unsure for skew in skews)
+    outside = sum(abs(skew) > limit + unsure for skew in skews)
+    return {'tolerance_ms': tolerance_ms, 'surely_within_tolerance': within,
+            'surely_outside_tolerance': outside, 'undecided': len(skews) - within - outside}
 
 
 def arrivals(stream, card, count):
@@ -96,7 +128,7 @@ def schedule(cards, count):
     return result
 
 
-def warnings(phases, damaged):
+def warnings(phases, damaged, unsure_ms):
     """What nobody may overlook, in words."""
     result = []
     for name, phase in phases.items():
@@ -109,9 +141,21 @@ def warnings(phases, damaged):
             result.append(f'{name}: {lost} of {due} clicks NOT MEASURED. '
                           f'The differences are only about the other {due - lost}')
     for name, phase in phases.items():
+        for limit in (phase, phase['against_common_limit']):
+            outside, undecided = limit['surely_outside_tolerance'], limit['undecided']
+            if outside or undecided:
+                result.append(f'{name}: {outside} clicks OUTSIDE {limit["tolerance_ms"]} ms, '
+                              f'and {undecided} undecided')
+            if limit['tolerance_ms'] == COMMON_LIMIT_MS:
+                break  # Both are the same.
+    for name, phase in phases.items():
         for key, came_true in phase.get('as_expected', {}).items():
             if came_true is False:
-                result.append(f'{name}: {key} is not as the plan foretold')
+                low, high = phase['expected'][key]
+                real = phase.get(key) if key in phase else (
+                    phase['clicks'] - phase['speakers'][key.removeprefix('lost_')].get('ok', 0))
+                note = f' (this method can be wrong by {unsure_ms} ms)' if key.endswith('_ms') else ''
+                result.append(f'{name}: {key} is {real}, but the plan foretold {low} to {high}{note}')
     for speaker, count in damaged.items():
         if count:
             result.append(f'{speaker}: {count} damaged clicks at an unknown time, in no phase')
@@ -122,12 +166,13 @@ def milliseconds(frames):
     return round(frames * 1000 / clicks.RATE, 1)
 
 
-def compare(run, readings, streams):
+def compare(run, readings, streams, counted=None):
     step, cards = loopback.time_base(readings)
     unsure = uncertainty(step, cards)
-    allowed = tolerances(run['plan'])
+    plan, rules = run['plan'], run.get('rules')
+    allowed = tolerances(plan, rules)
     strict = {name: strictest(tolerance, unsure) for name, tolerance in allowed.items()}
-    expected = {step['phase']: step['expect'] for step in run['plan']['steps'] if 'expect' in step}
+    expected = predictions(plan, rules)
     found = [arrivals(stream, card, run['clicks']) for stream, card in zip(streams, cards)]
     names = [phase['phase'] for phase in run['phases']]
     begins = [phase['tick'] * step for phase in run['phases']]
@@ -166,17 +211,16 @@ def compare(run, readings, streams):
                 for speaker, output in marker['outputs'].items():
                     status = output['status']
                     counts[speaker][status] = counts[speaker].get(status, 0) + 1
-        within = sum(abs(skew) <= strict[name] for skew in skews)
-        loose = int(allowed[name] * clicks.RATE / 1000) + unsure
-        outside = sum(abs(skew) > loose for skew in skews)
         sizes = analyze.percentiles(skews, clicks.RATE)
         phases[name] = {
-            'tolerance_ms': allowed[name], 'clicks': len(rows),
-            'surely_within_tolerance': within, 'surely_outside_tolerance': outside,
-            'undecided': len(skews) - within - outside, 'not_measured': len(rows) - len(skews),
+            'clicks': len(rows), **verdict(skews, allowed[name], unsure),
+            'not_measured': len(rows) - len(skews),
+            'against_common_limit': verdict(skews, COMMON_LIMIT_MS, unsure),
             'difference_ms': sizes and {key: round(value, 1) for key, value in sizes.items()
                                         if len(skews) >= FEWEST.get(key, 1)},
             'signed_ms': [milliseconds(min(skews)), milliseconds(max(skews))] if skews else None,
+            'median_ms': milliseconds(median(skews)) if skews else None,
+            'jumps': jumps([row['skew_frames'] and row['skew_frames'] * 1000 / clicks.RATE for row in rows]),
             'speakers': counts,
         }
         if name in expected:
@@ -206,13 +250,20 @@ def compare(run, readings, streams):
                          'seconds': round(entry['time_ms'] / 1000, 1) if 'time_ms' in entry else None,
                          'last_click_not_surely_in_sync': last or None})
     unplaced = {speaker: damaged.count(None) for speaker, (_, damaged) in zip(SPEAKERS, found)}
+    did, wrong = None, []
+    if counted:
+        did, wrong = network.check(plan['steps'], counted, SPEAKERS)
+    elif any({'network', 'loss_percent'} & set(step) for step in plan['steps']):
+        wrong = ['the network: NOT KNOWN whether it did what the plan says']
+    unsure_ms = ceil(unsure * 10000 / clicks.RATE) / 10
     return {
-        'warnings': warnings(phases, unplaced),
-        'plan': run['plan'], 'machine': run['machine'],
+        'warnings': wrong + warnings(phases, unplaced, unsure_ms),
+        'plan': plan, 'rules': rules, 'machine': run['machine'],
         'driver_step_ms': milliseconds(step),
-        'uncertainty_ms': ceil(unsure * 10000 / clicks.RATE) / 10,
+        'uncertainty_ms': unsure_ms,
         'phases': phases, 'drift': drift, 'recovery': recovery,
         'damaged_at_unknown_time': unplaced,
+        'network': did,
     }
 
 
@@ -244,7 +295,7 @@ def main():
     try:
         run, readings, raws = load(args.run)
         with raws[0].open('rb') as first, raws[1].open('rb') as second:
-            report = compare(run, readings, (first, second))
+            report = compare(run, readings, (first, second), network.load(Path(args.run), run['plan']))
     except (KeyError, OSError, ValueError) as exc:
         parser.exit(2, f'no result: {exc}\n')
     for warning in report['warnings']:

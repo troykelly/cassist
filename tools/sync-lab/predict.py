@@ -1,31 +1,54 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Foretell the result of a plan from the design of the speaker program, before a run.
+"""Foretell the result of a plan from the rules of the speaker program, before a run.
 
-It follows the rules in `shared_time.rs` and `speaker/{mod,speed}.rs` of the engine at
-695270de. It knows no sound card, no busy processor and no real network, so `MARGIN_MS`
-is added for them. If the engine changes, this must change too.
+It knows no sound card, no busy processor and no real network. The margins are for them.
+Never change a prediction because of a result: add a set of rules for the new engine.
 """
 
 import argparse
 import json
 import random
+from dataclasses import dataclass
 from math import ceil, floor
 from pathlib import Path
+from statistics import median
 
 import clicks
 import compare
 
-AGEING = 0.5  # Limits loosen by so many ms in each second.
-ASK_EVERY = 0.2
-LEAD = 0.5  # Music is sent so long before it is due.
-MAX_ERROR_MS, MAX_OFF_MS = 10, 5
-PULL, LEARN, MAX_CHANGE = 0.5, 0.0625, 0.001
+
+@dataclass(frozen=True)
+class Rules:
+    """What an engine does, from `shared_time.rs` and `speaker/{mod,speed}.rs`."""
+
+    silent_above_ms: float  # A speaker is silent if its time can be more wrong.
+    jump_above_ms: float = 5  # More than this is made up for at once, less slowly.
+    ageing: float = 0.5  # What it knows about the time gets worse by so many ms a second.
+    ask_every: float = 0.2
+    lead: float = 0.5  # Music is sent so many seconds before it is due.
+    pull: float = 0.5  # How a speaker corrects its speed.
+    learn: float = 0.0625
+    max_change: float = 0.001
+
+
+# For each engine that behaves differently, one entry. The names are used in the plans.
+# Lost packets are never sent again in any of these.
+RULES = {
+    'silent-above-10-ms': Rules(silent_above_ms=10),  # Engine 695270de.
+}
+
 BLOCK = 1024 / clicks.RATE
 PACKETS = 200  # In each second.
 CABLE_MS = 0.05  # An assumption for a way without netem.
-MARGIN_MS = 0.5  # The first real runs, without netem, were at most 0.3 ms apart.
+# A speaker looks at its card every 21 ms, and the loopback card moves every 4 ms. So the
+# best look can be up to 1 ms late, and for the whole run. That moves the median.
+MARGIN_MEDIAN_MS = 1.0
+MARGIN_MS = 1.5  # Single clicks can also meet a busy processor.
 # Phases change at a slightly unknown moment, which can move clicks across.
 MARGIN_CLICKS = 2
+MARGIN_JUMPS = 1
+UNCERTAINTY_MS = 4.1  # Of `compare.py`, if both cards run at normal speed.
+SMALLEST_TOLERANCE_MS = 5
 
 
 class Way:
@@ -53,31 +76,32 @@ class Way:
 class Speaker:
     """The true difference of the clocks is 0, so whatever is estimated is wrong."""
 
-    def __init__(self, chance, steps):
+    def __init__(self, chance, steps, rules):
+        self.rules = rules
         self.to, self.back = Way(chance), Way(chance)  # From the player, and to it.
         self.upper = self.lower = self.early = None
-        self.learned, self.asks, self.waiting = 0, chance.uniform(0, ASK_EVERY), []
+        self.learned, self.asks, self.waiting = 0, chance.uniform(0, rules.ask_every), []
         # For each packet of music, whether it was lost.
         self.music = [self.to.lost(values.get('to', {}))
                       for values, seconds in steps for _ in range(round(seconds * PACKETS))]
 
     def estimate(self, now):
         """How early this speaker plays, and the error it knows of, in ms."""
-        upper = self.upper[1] + AGEING * (now - self.upper[0])
-        lower = self.lower[1] - AGEING * (now - self.lower[0])
-        return (upper + lower) / 2, (upper - lower) / 2 + AGEING * LEAD
+        upper = self.upper[1] + self.rules.ageing * (now - self.upper[0])
+        lower = self.lower[1] - self.rules.ageing * (now - self.lower[0])
+        return (upper + lower) / 2, (upper - lower) / 2 + self.rules.ageing * self.rules.lead
 
     def hear(self, asked, there, back):
-        now = asked + (there + back) / 1000
-        if self.upper is None or self.upper[1] + AGEING * (now - self.upper[0]) >= there + AGEING * (now - asked):
+        now, ageing = asked + (there + back) / 1000, self.rules.ageing
+        if self.upper is None or self.upper[1] + ageing * (now - self.upper[0]) >= there + ageing * (now - asked):
             self.upper = asked, there
-        if self.lower is None or self.lower[1] - AGEING * (now - self.lower[0]) <= -back:
+        if self.lower is None or self.lower[1] - ageing * (now - self.lower[0]) <= -back:
             self.lower = now, -back
 
     def turn(self, now, values):
         """Ask, hear, and write one block. `early` is None while silent."""
         if now >= self.asks:
-            self.asks += ASK_EVERY
+            self.asks += self.rules.ask_every
             packet = min(int(now * PACKETS), len(self.music) - 1)
             if not self.back.lost(values.get('from', {})) and not self.music[packet]:
                 there, back = self.back.delay(values.get('from', {})), self.to.delay(values.get('to', {}))
@@ -89,59 +113,71 @@ class Speaker:
         if self.upper is None:
             return
         due, error = self.estimate(now)
-        if error > MAX_ERROR_MS:
+        if error > self.rules.silent_above_ms:
             self.early = None
             return
-        if self.early is None or abs(self.early - due) > MAX_OFF_MS:
+        if self.early is None or abs(self.early - due) > self.rules.jump_above_ms:
             self.early = due
         behind = (due - self.early) / 1000
-        change = behind * PULL + self.learned
-        if abs(change) < MAX_CHANGE:
-            self.learned += behind * LEARN * BLOCK
-        self.early += max(-MAX_CHANGE, min(MAX_CHANGE, change)) * BLOCK * 1000
+        change = behind * self.rules.pull + self.learned
+        most = self.rules.max_change
+        if abs(change) < most:
+            self.learned += behind * self.rules.learn * BLOCK
+        self.early += max(-most, min(most, change)) * BLOCK * 1000
 
     def plays(self, now):
-        """Whether a whole click that begins now can be heard."""
-        first = (now - LEAD) * PACKETS
+        """How early a click that begins now is heard, or None if it is not."""
+        first = (now - self.rules.lead) * PACKETS
         last = first + clicks.CODE * PACKETS / clicks.RATE
-        return self.early is not None and not any(self.music[max(0, int(first)):int(last) + 1])
+        return None if any(self.music[max(0, int(first)):int(last) + 1]) else self.early
 
 
-def once(steps, seed):
-    """For each phase, all differences at clicks and the number of clicks not heard."""
+def once(steps, seed, rules):
+    """For each phase and each of its clicks, how early each speaker plays it."""
     chance = random.Random(seed)
     ways = [[(step.get('network', {}).get(name, {}), step['seconds']) for step in steps]
             for name in compare.SPEAKERS]
-    speakers = [Speaker(chance, way) for way in ways]
-    now, click = 0, clicks.LEAD_IN / clicks.RATE + LEAD + chance.uniform(0, 0.5)
+    speakers = [Speaker(chance, way, rules) for way in ways]
+    now, click = 0, clicks.LEAD_IN / clicks.RATE + rules.lead + chance.uniform(0, 0.5)
     result = []
     for index, step in enumerate(steps):
-        end, differences, missed = now + step['seconds'], [], 0
+        end, phase = now + step['seconds'], []
         while now < end:
             for speaker, way in zip(speakers, ways):
                 speaker.turn(now, way[index][0])
             if now >= click:
                 click += clicks.SPACING / clicks.RATE
-                if all(speaker.plays(now) for speaker in speakers):
-                    differences.append(speakers[0].early - speakers[1].early)
-                else:
-                    missed += 1
+                phase.append([speaker.plays(now) for speaker in speakers])
             now += BLOCK
-        result.append((differences, missed))
+        result.append(phase)
     return result
 
 
-def predict(plan, times):
-    """The widest range of `times` made-up runs, with the margins."""
-    runs = [once(plan['steps'], seed) for seed in range(times)]
+def differences(phase):
+    """How much later the second speaker plays each click. None if one is not heard."""
+    return [None if None in pair else pair[0] - pair[1] for pair in phase]
+
+
+def around(values, margin):
+    return [floor((min(values) - margin) * 10) / 10, ceil((max(values) + margin) * 10) / 10]
+
+
+def predict(plan, times, rules):
+    """The widest range of `times` made-up runs, with the margins, and the tolerance."""
+    runs = [once(plan['steps'], seed, rules) for seed in range(times)]
     result = {}
     for index, step in enumerate(plan['steps']):
-        differences = [one for run in runs for one in run[index][0]]
-        missed = [run[index][1] for run in runs]
+        phases = [run[index] for run in runs]
+        heard = [[one for one in differences(phase) if one is not None] for phase in phases]
+        signed = around([one for some in heard for one in some], MARGIN_MS)
+        lost = {}
+        for speaker, name in enumerate(compare.SPEAKERS):
+            counts = [sum(pair[speaker] is None for pair in phase) for phase in phases]
+            lost[f'lost_{name}'] = [max(0, min(counts) - MARGIN_CLICKS), max(counts) + MARGIN_CLICKS]
         result[step['phase']] = {
-            'signed_ms': [floor((min(differences) - MARGIN_MS) * 10) / 10,
-                          ceil((max(differences) + MARGIN_MS) * 10) / 10],
-            'not_measured': [max(0, min(missed) - MARGIN_CLICKS), max(missed) + MARGIN_CLICKS],
+            'tolerance_ms': max(SMALLEST_TOLERANCE_MS, ceil(max(map(abs, signed)) + UNCERTAINTY_MS)),
+            'signed_ms': signed, 'median_ms': around([median(some) for some in heard if some], MARGIN_MEDIAN_MS),
+            'jumps': [0, max(compare.jumps(differences(phase)) for phase in phases) + MARGIN_JUMPS], **lost,
         }
     return result
 
@@ -149,10 +185,14 @@ def predict(plan, times):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('plan', type=Path)
+    parser.add_argument('--rules', choices=RULES, required=True, help='rules of the engine')
     parser.add_argument('--times', type=int, default=200, help='number of made-up runs')
     args = parser.parse_args()
-    for phase, values in predict(json.loads(args.plan.read_text(encoding='utf-8')), args.times).items():
-        print(f'{phase}: {json.dumps(values)}')
+    plan = json.loads(args.plan.read_text(encoding='utf-8'))
+    # As it stands in the plan, under `predictions`.
+    phases = predict(plan, args.times, RULES[args.rules]).items()
+    lines = ',\n'.join(f'      {json.dumps(phase)}: {json.dumps(values)}' for phase, values in phases)
+    print(f'    {json.dumps(args.rules)}: {{\n{lines}\n    }}')
 
 
 if __name__ == '__main__':
