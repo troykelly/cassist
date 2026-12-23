@@ -72,8 +72,10 @@ out, standard error says how many and why, in a line that begins with
 ### Pairing devices
 
 With network control on, the player's `serve` command has the options `--state` and
-`--lan-address`. You can then pair a device, such as Home Assistant, that may control
-the player or only view it.
+`--lan-address`. The [installer](private-install.md#network-control) sets this up with its
+command `lan on`; that is the recommended way, because its service protects the key better.
+You can then pair a device, such as Home Assistant, that may control the player or only view
+it.
 
 **Known security limit: turn this on only if you trust where your music files come
 from.** The player keeps a private key and the list of pairings in its state folder.
@@ -88,7 +90,7 @@ Whoever has the key can pretend to be your player.
 A music file that takes over `ffmpeg` can also still read your other files. **Without
 `--state`, neither program has limits, and such a file can do anything that your user may do.** The
 installer's service narrows that for `ffmpeg` and `aplay`. A player started by hand does not
-have that, and the installer does not offer network control yet.
+have that.
 
 What you should do:
 
@@ -234,7 +236,8 @@ Start the player, or run this as the user who started it.
 
 ```text
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on, start the player with the options --state FOLDER and
+To turn it on with the installer, run its command "lan on".
+Otherwise start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
 Its --device must begin with plughw:.
 ```
@@ -364,8 +367,9 @@ replaced.
 
 If a restore is interrupted, run it again with the same file and the same options: that also
 closes the file of the backup, which can stay readable then. Until it has
-ended, no player starts network control with that folder. Afterwards, start the player by hand
-with `--state` and `--lan-address`: the installer's service does not use them yet.
+ended, no player starts network control with that folder. Then start the player. The installer's
+service finds the key only in `~/.local/state/cassist-player`, or below `XDG_STATE_HOME` if you
+set that. A player that you start by hand needs `--state` and `--lan-address`.
 
 Use a backup only if the old player is gone. Two players with the same key cannot be told apart,
 and a device that you remove from one stays paired with the other. **If the file or the computer
@@ -408,8 +412,10 @@ With `--state`, both run with limits, `aplay` only with a `--device` that begins
   also record from a microphone on this computer.
 
 If the limits for `aplay` cannot be set, there is no sound, and `status` says `output_limits`.
-Start the player again. If that does not help, start it without `--state`, `--lan-address` and
-`--lan-listener` to hear music at once; read below first what that means for your key.
+Start the player again. If that does not help and you start it by hand, start it without
+`--state`, `--lan-address` and `--lan-listener` to hear music at once; read below first what
+that means for your key. The installer's `lan off` keeps the limits if it can, so it may not
+help here.
 
 **What was tried with `aplay`:** version 1.2.14 on Debian 13, x86-64, with ALSA's virtual
 loopback card, also while ALSA converted the sound. Nothing was refused. **Not tried:** any
@@ -421,8 +427,9 @@ At its start, the player tries out the limits of `ffmpeg` with its own samples o
 that fails, network control stays off until the next start: `lan_helpers_unclear`. The
 computer may just have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
 took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
-tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution, or start the
-player without `--state`, `--lan-address` and `--lan-listener` to hear music at once.
+tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution. If you start the
+player by hand, you can also start it without `--state`, `--lan-address` and `--lan-listener` to
+hear music at once. The installer's `lan off` may not help here either.
 
 The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64-bit ARM and
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
@@ -536,14 +543,18 @@ file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the stat
    ```
 
    If `cassist-state-old` already exists, use another unused name.
+
+   With the installer, do this instead of steps 1 and 2: remove a suspicious file from your
+   music, run `lan off`, and rename the folder `~/.local/state/cassist-player` to an unused
+   name. Do not stop the player: `lan on` needs it running.
 3. Could such a file have left a program behind that runs as your user, now or later? It
    could read the new key too. If you cannot rule that out, start the player without
-   network control (without `--state`, `--lan-address` and `--lan-listener`), only remove the player on each
-   device, and stop here: skip steps 4 and 5.
-4. Start the player, for the installer's service with
-   `systemctl --user start cassist-player`. It makes a new key, and no device is paired. If you
-   start it by hand with `--lan-listener none`, use `--lan-address` instead: it makes no key
-   otherwise.
+   network control (without `--state`, `--lan-address` and `--lan-listener`; with the installer,
+   leave it at `lan off`), only remove the player on each device, and stop here: skip steps 4
+   and 5.
+4. Start the player, or with the installer, run `lan on`. The player makes a new key, and no
+   device is paired. If you start it by hand with `--lan-listener none`, use `--lan-address`
+   instead: it makes no key otherwise.
 5. On each device, remove the player first, then pair it as a new one. This matters:
    until you remove it, the device still trusts the old key. In Home Assistant, check your
    automations and dashboards afterwards.

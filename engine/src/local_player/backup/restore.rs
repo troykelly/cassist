@@ -140,9 +140,12 @@ do not use it: make a new key instead, see the player's guide.
 }
 
 const START: &str = "\
-Now start the player by hand, with --state FOLDER and --lan-address, where
-FOLDER is the one that you restored into. The installer's service does not use
-these options. If the player had --lan-listener none, leave that out.
+Now start the player. FOLDER is the one that you restored into.
+- With the installer's service, it finds the key only if FOLDER is
+  ~/.local/state/cassist-player. Then run: systemctl --user start cassist-player
+  If network control is off there, run the installer's command \"lan on\".
+- Otherwise start it with --state FOLDER and --lan-address. If it had
+  --lan-listener none, leave that out.
 ";
 
 fn done(restored: Restored, with_pairings: bool, listed: &[PairedController]) -> String {
