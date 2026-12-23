@@ -197,6 +197,7 @@ final class Home {
         runtime.stop();
         network.stop();
         binding = null;
+        answer(null); // An open command has just ended without one. The runtime keeps what is unconfirmed.
     }
 
     void retry() {
