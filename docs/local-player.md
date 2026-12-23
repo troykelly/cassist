@@ -644,8 +644,8 @@ only when its turn comes or shortly before, so files may change until then.
 - With nothing playing, `next` and `previous` are refused with `not_active`.
 - `repeat all` begins the folder again after its last file, and `next` goes from the last file to
   the first. `repeat one` plays the same file again and again; `next` still moves on. A single file
-  repeats with both, and can have a short gap before it begins again. A round with less than a
-  second of sound lasts a second. If no file in the folder can be played, it ends as `failed`.
+  repeats with both, and can have a short gap before it begins again; `next` ends it. A round with
+  less than a second of sound lasts a second. If no file in the folder can be played, it ends as `failed`.
 - `shuffle on` plays every file of the folder once, in any order. What plays goes on, and
   `previous` goes back through the files that came before in this order. `shuffle off` goes on from
   the present file in the order of the folder. With `repeat all`, the same order comes again.

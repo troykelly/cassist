@@ -1645,6 +1645,23 @@ fn only_a_client_that_negotiated_them_knows_repeat_and_shuffle() {
 }
 
 #[test]
+fn a_controller_that_may_only_read_sees_repeat_and_shuffle_but_sets_neither() {
+    let (rig, mut events) = Rig::with(Permission::Read, AccessList::for_local_player());
+    rig.player.change(|show| show.event.modes = Some(OFF));
+    let admission = rig.admission(true).with_modes(true);
+    rig.connect_as(admission, WIDE, async |peer| {
+        let (_, first) = peer.watch(1).await;
+        assert_eq!(first["modes"]["repeat"], "off");
+        let shuffle = r#"{"kind":"shuffle","on":true}"#;
+        for (id, body) in [(2, shuffle), (3, r#"{"kind":"repeat","mode":"one"}"#)] {
+            peer.request(id, "localplayer.command", body).await;
+            peer.code(id, "forbidden").await;
+        }
+        assert!(events.try_recv().is_err());
+    });
+}
+
+#[test]
 fn only_a_client_that_negotiated_them_sees_the_names_in_the_file() {
     let tags = |artist: &str| {
         Some(Tags {

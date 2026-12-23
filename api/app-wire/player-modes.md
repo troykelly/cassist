@@ -20,13 +20,13 @@ It is an object with [exactly these fields](player-modes.schema.json):
 | --- | --- |
 | `repeat` | `off`; `all` for the whole folder; or `one` for the track that plays. A single file repeats with both |
 | `shuffle` | Whether the files of a folder play in any order, each once |
-| `applies` | `false` only while a whole book or episode from a music server plays: neither has an effect on it then |
+| `applies` | `false` only while a whole book or episode from a music server is the current one: neither has an effect on it |
 
 All three are always there. `applies` is `false` only while a whole book or episode is the current one,
-playing or paused. It is `true` in every other case, also for a single file, for one file of a book, and
-while nothing plays. It changes in the same snapshot as the track. While it is `false`, both commands are
-still `accepted`, and count for what plays next. A client can hide its buttons then. A client that may only
-read sees all three.
+playing, paused or failed. It is `true` in every other case, also for a single file, for one file of a
+book, and after a `stop`. It changes in the same snapshot as the track. While it is `false`, both commands
+are still `accepted`, and count for what plays next. A client can hide its buttons then. A client that may
+only read sees all three.
 
 ## Commands
 
@@ -40,12 +40,13 @@ other value, they are an `invalid_request`.
   that was meant for the round before gets `stale_track`.
 - With `one`, a track repeats only when it ends by itself. `next` and `previous` change the track as always.
 - A change causes one event, with `modes` and the new `queue.position` together. Setting the value that it
-  already has is `accepted` and causes none.
+  already has is `accepted` and causes none. Several changes within a second can come as one event.
 - `queue.position` counts in the order of playing, so with `shuffle` too. When `shuffle` is turned on, what
   plays becomes the first, and all others follow it. When it is turned off, the folder goes on from the
   present file in its own order.
-- `next` on the last file goes to the first if the folder repeats, also with `one`. `previous` on the first
-  file plays that one again from its beginning, whatever is set. It never goes to the last one.
+- `next` on the last file goes to the first if the folder repeats, also with `one`. On a single file it
+  always stops, also if the file repeats. `previous` on the first file plays that one again from its
+  beginning, whatever is set. It never goes to the last one.
 - With `all` and `shuffle`, every round has the same order.
 - If no file in the folder can be played, the state becomes `failed`, whatever is set.
 - Both belong to the player, not to a controller. They stay through `stop` and through a `play` of anything
