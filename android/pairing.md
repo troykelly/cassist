@@ -9,7 +9,7 @@ describes the player's side.
 | --- | --- |
 | `PairingCode` | Checks the address and the code. Nothing is sent before both fit together. |
 | `HomeNetwork`, `NetworkChoice` | Find the network that leads to the player. |
-| `PairingClient` | Sends the code once and reads the answer. |
+| `PairingClient` | Sends the code, repeats the same request if needed, and reads the answer. |
 | `PairingFile`, `AndroidKeyStoreKey` | Store the pairing and the marks. |
 | `PairingFlow` | Puts these steps in order and gives one outcome. |
 
@@ -57,7 +57,8 @@ part, and that an attempt is open.
 - An attempt that was open before stays open, also after a new success. Only the
   owner's "Done" (`endAttempt()`) ends it, after a look at the player's list.
 - `forget()` deletes the pairing, the marks and the key. It does not remove the pairing
-  from the player.
+  from the player. It also forgets that an attempt was open. So after `UNREADABLE` the
+  owner should look at the player's list.
 
 ## Outcomes
 
@@ -67,12 +68,12 @@ this app and assumes that the 5 minutes are not over.
 | Outcome | Sent? | Code still works? | Meaning |
 | --- | --- | --- | --- |
 | `PAIRED` | yes | no | The pairing is stored. |
-| `PAIRED_AGAIN` | yes | no | Stored in place of an earlier one, which is still on the player. |
+| `PAIRED_AGAIN` | yes | no | Stored in place of an earlier one, which may still be on the player. |
 | `INVALID_ADDRESS`, `INVALID_CODE`, `ADDRESS_MISMATCH` | no | yes, once the input is right | The input is wrong. |
 | `OTHER_PLAYER` | no | yes | Another player is paired. Remove that pairing first. |
 | `NO_LOCAL_NETWORK` | no | yes | No home network leads to the player, or the search could not start. |
 | `CANNOT_REACH` | no | yes | No connection to the player. |
-| `NOT_CONFIRMED` | no | yes | The other side did not prove that it is this player. |
+| `NOT_CONFIRMED` | no | yes | The other side did not prove that it is this player. A wrong date or time on the phone can also cause this. |
 | `CANCELLED` | no | yes | The owner stopped it in time. |
 | `NOT_SAVED` | no | yes | The mark could not be saved. |
 | `STORE_UNAVAILABLE` | no | yes | The stored file cannot be read now. Try again later. |
@@ -81,7 +82,7 @@ this app and assumes that the 5 minutes are not over.
 | `CODE_REFUSED` | yes | no | The player refused the code. There is no new pairing. |
 | `UNCERTAIN` | yes | no | An unknown pairing may be on the player. The attempt stays open. |
 
-There is one exception to "yes". If the disk fails while the mark is taken back, the
+There is one exception to "yes". If the disk or the key store fails while the mark is taken back, the
 code gives `SENT_BEFORE` the next time and the attempt stays open. The outcome still
 names the first problem.
 
@@ -94,7 +95,8 @@ Cancelling does not always give `CANCELLED`. After the code was sent it gives
 ## Retries
 
 - A code is only repeated inside one run, with the same request, so the player gives the
-  same pairing. The limit is 60 seconds from the first sending.
+  same pairing. The limit is 60 seconds from the first sending. Time in which the phone
+  sleeps does not count.
 - After a lost connection, the next try comes after one second. If nothing was sent yet,
   there is no second try.
 - `429` and `503` need a valid `Retry-After`, and the app waits that long. `429` means
@@ -114,8 +116,7 @@ other way. The address must be private, link-local or loopback, and in one exact
 `LocalOrigin` has the rules. International names (`xn--`) are refused for now. A 201
 answer can name the engine's instance. `PairingFlow` does not store that.
 
-`ForegroundLibrary` uses the same client for the simulation and its tests. It stores
-nothing.
+`ForegroundLibrary`, which the app does not use, has the same client. It stores nothing.
 
 ## Which network
 
@@ -125,6 +126,10 @@ separately. If a search fails in any way, that network has no address for the pl
 It never uses mobile data, a VPN or the phone's default network. When the network is
 lost, its connections end and the search starts again. A pairing does not move to
 another network: a new run is needed.
+
+Only one network is tried. If the player is behind a router and both Ethernet and Wi-Fi
+lead only to routers, Ethernet always wins, even if only Wi-Fi reaches the player. Then
+unplugging Ethernet helps.
 
 [`android/platform`](platform/README.md) is stricter and serves another purpose. There,
 the caller has already chosen one network and one numeric address. It accepts only a
@@ -143,7 +148,7 @@ question. `android/check-app` fails if there is any other.
 
 With the same player this is possible at any time, for example to renew the pairing or
 to change the permission. The old pairing stays valid until the new one is stored. It
-then stays in the player's list until it ends or the owner removes it. So the outcome
+then stays in the player's list until it ends or the owner removes it. It can be gone already. So the outcome
 is `PAIRED_AGAIN`. For another player, the pairing in the app has to be removed first.
 Nothing pairs again by itself.
 
@@ -157,11 +162,16 @@ Nothing pairs again by itself.
 - `android/check-watch`: retries, cut answers, wrong addresses and cancelling.
 - `android/check-player`: the code and the client against the real player.
 
-Not tested, because it needs a real phone:
+Tried by hand on an Android 16 emulator, with an earlier state of this code: pairing over
+Wi-Fi with the real player, the refusal on mobile data, starting the app again with the
+stored pairing, a pairing that the player had removed, and pairing again.
 
-- the Android Keystore, also after a restart, with a locked phone, and its errors;
+Not tested:
+
+- the Android Keystore with a locked phone, its errors, a damaged file, and deleting a key
+  that is not there;
 - whether each phone's file system can sync a folder, and a real loss of power;
-- `HomeNetwork` with real networks, VPNs and Android's own limits;
-- Android's own TLS code;
+- `HomeNetwork` with real networks, Ethernet, VPNs and Android's own limits;
+- Android 12 to 15, and any real phone;
 - that no backup or transfer has the file;
 - an app that Android ends in the middle of a pairing.

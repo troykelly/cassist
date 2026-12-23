@@ -9,7 +9,7 @@ import java.util.function.LongSupplier;
 final class PairingFlow {
     enum Outcome {
         PAIRED,
-        /** Paired, in place of an earlier pairing with this player. That one is still in the player's list. */
+        /** Paired, in place of an earlier pairing with this player. That one may still be in the player's list. */
         PAIRED_AGAIN,
         /** Nothing was sent. The input has to be corrected. */
         INVALID_ADDRESS, INVALID_CODE, ADDRESS_MISMATCH,
