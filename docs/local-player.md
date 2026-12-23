@@ -72,7 +72,9 @@ out, standard error says how many and why, in a line that begins with
 ### Pairing devices
 
 With network control on, the player's `serve` command has the options `--state` and
-`--lan-address`. You can then pair a device, such as Home Assistant, that may control
+`--lan-address`. The [installer](private-install.md#network-control) sets this up with its
+command `lan on`; that is the recommended way, because its service protects the key better. You
+can then pair a device, such as Home Assistant, that may control
 the player or only view it.
 
 **Known security limit: turn this on only if you trust where your music files come
@@ -88,7 +90,7 @@ Whoever has the key can pretend to be your player.
 A music file that takes over `ffmpeg` can also still read your other files. **Without
 `--state`, neither program has limits, and such a file can do anything that your user may do.** The
 installer's service narrows that for `ffmpeg` and `aplay`. A player started by hand does not
-have that, and the installer does not offer network control yet.
+have that.
 
 What you should do:
 
@@ -363,8 +365,9 @@ replaced.
 
 If a restore is interrupted, run it again with the same file and the same options: that also
 closes the file of the backup, which can stay readable then. Until it has
-ended, no player starts network control with that folder. Afterwards, start the player by hand
-with `--state` and `--lan-address`: the installer's service does not use them yet.
+ended, no player starts network control with that folder. Then start the player. The installer's
+service finds the key only in `~/.local/state/cassist-player`, or below `XDG_STATE_HOME` if you
+set that. A player that you start by hand needs `--state` and `--lan-address`.
 
 Use a backup only if the old player is gone. Two players with the same key cannot be told apart,
 and a device that you remove from one stays paired with the other. **If the file or the computer

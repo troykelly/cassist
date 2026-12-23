@@ -32,11 +32,14 @@ If they are already right, the clock was ahead before. Then:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Run chmod 700 FOLDER, where FOLDER is what the option --state names.
+2. Open the player's state folder, with: chmod 700 FOLDER
+   With the installer's service, FOLDER is ~/.local/state/cassist-player.
+   Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
-3. Start the player by hand, with --state and --lan-address as before: only then
-   does it close the folder. The installer's service does not use them yet.
+3. Start the player. Only then does it close the folder.
+   With the installer's service: systemctl --user start cassist-player
+   Otherwise: start it with --state and --lan-address as before.
    Then pair every device again.
 ";
 
@@ -488,7 +491,8 @@ fn refusals_say_what_to_do_next() {
             json!({"error": "lan_off"}),
             "\
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on, start the player with the options --state FOLDER and
+To turn it on with the installer, run its command \"lan on\".
+Otherwise start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. Its --device must begin with plughw:.
 ",
         ),
@@ -527,13 +531,16 @@ Usually, only a part of that folder was restored or replaced.
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Open the folder that the option --state names, with: chmod 700 FOLDER
+2. Open the player's state folder, with: chmod 700 FOLDER
+   With the installer's service, FOLDER is ~/.local/state/cassist-player.
+   Otherwise it is what the option --state names.
    To keep the pairings, restore that whole folder from one backup. Its folders
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
-3. Start the player by hand, with --state and --lan-address as before: only then
-   does it close the folder. The installer's service does not use them yet.
+3. Start the player. Only then does it close the folder.
+   With the installer's service: systemctl --user start cassist-player
+   Otherwise: start it with --state and --lan-address as before.
    After a restore, check the list of pairings: devices that you removed since
    that backup may be paired again.
 ",
@@ -561,11 +568,14 @@ again:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Open the folder that the option --state names, with: chmod 700 FOLDER
+2. Open the player's state folder, with: chmod 700 FOLDER
+   With the installer's service, FOLDER is ~/.local/state/cassist-player.
+   Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\". Change nothing else there.
-3. Start the player by hand, with --state and --lan-address as before: only then
-   does it close the folder. The installer's service does not use them yet.
+3. Start the player. Only then does it close the folder.
+   With the installer's service: systemctl --user start cassist-player
+   Otherwise: start it with --state and --lan-address as before.
 ",
         ),
         (
@@ -812,8 +822,10 @@ this computer a new address:
 1. To change nothing on your devices, give it the old one again, for example
    with a reservation in your router. The player then turns network control on
    by itself.
-2. Or start the player with the new address. All pairings stay valid, but you
-   have to enter the new address on each device.
+2. Or give the player the new address. All pairings stay valid, but you have to
+   enter the new address on each device.
+   With the installer, run its command \"lan on --address NEW\".
+   Otherwise start the player with the new address.
 To check, run: cassist-engine player status
 Its address is:
 https://192.168.1.20:8443
