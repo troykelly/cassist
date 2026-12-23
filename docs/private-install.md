@@ -36,7 +36,8 @@ There are two ways:
      --source-ref refs/heads/main --deny-self-hosted-runners
    ```
 
-   If it reports an error, do not unpack the archive, and run nothing from it.
+   If it reports an error, first check that GitHub CLI is signed in: `gh auth status`. If
+   the error stays, do not unpack the archive, and run nothing from it.
 3. Unpack it, and check that it fits this computer:
 
    ```sh
