@@ -1971,11 +1971,11 @@ class PrivateInstallTest(unittest.TestCase):
             found, = re.findall(rf'^(?:pub\(super\) )?const {name}: [^=]+= "?([^";]+)"?;$', source, re.M)
             return found
         self.assertEqual([value(name) for name in (
-            'MODE', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
-                         ['confined-helper', 'no-lifeline', '124', '125', '126'])
-        function = source[source.index('fn decoder_arguments('):]
-        order = re.search(r'^    \[\n(.*?)^    \]\n\}', function, re.M | re.S)[1]
-        self.assertEqual(re.sub(r'\.into\(\)|\s', '', order), '"player",MODE,"decoder",player,lifelines,')
+            'MODE', 'DECODER', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
+                         ['confined-helper', 'decoder', 'no-lifeline', '124', '125', '126'])
+        function = source[source.index('fn arguments(kind'):]
+        order = re.search(r'^    \[(.*?)\]\n\}', function, re.M | re.S)[1]
+        self.assertEqual(re.sub(r'\.into\(\)|\s', '', order), '"player",MODE,kind,player,lifelines')
         for text in ('"player", "confined-helper", "decoder", str(os.getpid()), "no-lifeline"', '== 124: sys.exit(93)'):
             self.assertIn(text, private_install.LIMITS)
         self.assertIn('getppid() != player', source)
