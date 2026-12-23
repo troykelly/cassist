@@ -5,8 +5,9 @@ from dataclasses import fields as dataclass_fields, replace
 import unittest
 
 from .policy import (
-    ApprovedRelease, Check, Denied, Evidence, Merge, Policy, Publication, Published, PullRequest, Push,
-    Record, RefPolicy, Review, Source, VerifiedRelease, Workflow, verify_approval, verify_release, verify_source,
+    ApprovedRelease, Check, Denied, Evidence, History, Merge, Policy, Publication, Published, PullRequest, Push,
+    Record, RefPolicy, Review, Source, VerifiedRelease, Withdrawal, Workflow, source_problems, verify_approval,
+    verify_release,
 )
 from release.versions import Version
 
@@ -21,6 +22,19 @@ CHECKS = frozenset({('validate', 444)})
 POLICY = Policy(REPO, frozenset({OWNER}), PATH, CHECKS, 4455)
 
 
+def approved_pull():
+    return PullRequest(REPO, REPO, MAIN, MERGE, HEAD, True, '2026-12-17T10:30:00Z', AGENT, AGENT,
+                       (Push(AGENT, HEAD, '2026-12-17T10:00:00Z'),),
+                       (Review(OWNER, HEAD, 'approved', '2026-12-17T10:20:00Z'),), ())
+
+
+def withdrawal(tag='2026.12.16.1', **change):
+    path = f'release/releases/{tag}.withdrawn.json'
+    item = Withdrawal(tag, path, BLOB, BLOB, Merge(MERGE, (BASE, HEAD), True, (('A', path),), (('A', path),)),
+                      approved_pull(), False, False)
+    return replace(item, **change)
+
+
 def evidence(tag=TAG):
     path = f'release/releases/{tag}.json'
     return Evidence(
@@ -29,12 +43,10 @@ def evidence(tag=TAG):
         main_policy=RefPolicy(MAIN, 'active', 0, False, True, True, True, True, True, CHECKS),
         record=Record(path, tag, SOURCE, BLOB, BLOB),
         merge=Merge(MERGE, (BASE, HEAD), True, (('A', path),), (('A', path),)),
-        pull=PullRequest(REPO, REPO, MAIN, MERGE, HEAD, True, '2026-12-17T10:30:00Z', AGENT, AGENT,
-                         (Push(AGENT, HEAD, '2026-12-17T10:00:00Z'),),
-                         (Review(OWNER, HEAD, 'approved', '2026-12-17T10:20:00Z'),)),
+        pull=approved_pull(),
         source=Source(SOURCE, True),
         checks=(Check(SOURCE, 'validate', 444, 'completed', 'success', 4455, REPO, 'push', MAIN),),
-        published=(),
+        history=History((), (tag,), ()),
         workflow=Workflow(REPO, MAIN, PATH, MERGE),
     )
 
@@ -50,6 +62,13 @@ class ApprovalTest(unittest.TestCase):
     def deny(self, message, policy=POLICY, **changes):
         with self.assertRaisesRegex(Denied, message):
             verify_approval(policy, replace(self.good, **changes))
+
+    def history(self, *published, recorded=(), withdrawn=()):
+        return replace(self.good, history=History(published, (TAG, *recorded), withdrawn))
+
+    def deny_history(self, message, *published, **others):
+        with self.assertRaisesRegex(Denied, message):
+            verify_approval(POLICY, self.history(*published, **others))
 
     def deny_part(self, message, part, *cases):
         """Change one part of otherwise good evidence, one case at a time."""
@@ -134,6 +153,26 @@ class ApprovalTest(unittest.TestCase):
         self.deny_part('last push is not the merged head', 'pull', {'pushes': (replace(first, oid=OTHER),)},
                        {'pushes': (replace(first, pushed_at='2026-12-17T10:10:00Z'), first)})
 
+    def test_text_or_title_changed_after_the_approval_is_denied(self):
+        # GitHub keeps when, so changing it back does not help. The same second is ambiguous.
+        for when in ('2026-12-17T10:20:00Z', '2026-12-17T10:25:00Z', '2026-12-17T10:35:00Z'):
+            self.deny_part('text or title of the release PR changed after', 'pull', {'text_changed_at': (when,)},
+                           {'text_changed_at': ('2026-12-17T10:10:00Z', when)})
+        self.deny_part('changes to the text of the release PR are unknown', 'pull', {'text_changed_at': None},
+                       {'text_changed_at': (None,)}, {'text_changed_at': ('soon',)})
+        pull = replace(self.good.pull, text_changed_at=('2026-12-17T10:19:59Z',))
+        self.assertEqual(verify_approval(POLICY, replace(self.good, pull=pull)).approver_id, OWNER)
+
+    def test_malformed_review_push_or_parent_is_denied(self):
+        approval, = self.good.pull.reviews
+        comment = Review(STRANGER, HEAD, 'commented', '2026-12-17T10:21:00Z')
+        for case in ({'oid': 'x'}, {'submitted_at': 'soon'}, {'reviewer_id': None}, {'reviewer_id': True}):
+            self.deny_part('reviews of the release PR are unknown', 'pull',
+                           {'reviews': (approval, replace(comment, **case))})
+        self.deny_part('pushes to the release PR are unknown', 'pull',
+                       {'pushes': (replace(self.good.pull.pushes[0], oid='x'), self.good.pull.pushes[0])})
+        self.deny_part('merge commit', 'merge', {'parents': ('x', HEAD)}, {'parents': None}, {'parents': [BASE, HEAD]})
+
     def test_approval_after_the_merge_is_denied(self):
         self.deny_part('after the merge', 'pull', {'merged_at': '2026-12-17T10:19:59Z'})
 
@@ -167,22 +206,87 @@ class ApprovalTest(unittest.TestCase):
                        {'source_oid': SOURCE[:40]}, {'source_oid': SOURCE + '\n'})
 
     def test_source_older_than_a_previous_release_is_denied(self):
-        self.deny('does not contain an earlier release',
-                  published=(Published('2026.12.16.1', OLD, True, False),))
-        good = replace(self.good, published=(Published('2026.12.16.1', OLD, True, True),))
+        self.deny_history('does not contain an earlier release', Published('2026.12.16.1', OLD, True, False, True))
+        good = self.history(Published('2026.12.16.1', OLD, True, True, True), recorded=('2026.12.16.1',))
         self.assertEqual(verify_approval(POLICY, good).commit, SOURCE)
 
     def test_stale_or_reused_version_is_denied(self):
-        self.deny('newer than this version', published=(Published('2026.12.17.2', OLD, True, True),))
-        self.deny('newer than this version', published=(Published('2026.12.18.1-preview.1', OLD, True, True),))
-        self.deny('already public for another commit', published=(Published(TAG, OLD, True, True),))
-        again = Published(TAG, SOURCE, True, True)
-        self.deny('public twice', published=(again, again))
-        self.assertEqual(verify_approval(POLICY, replace(self.good, published=(again,))).commit, SOURCE)
+        self.deny_history('newer than this version', Published('2026.12.17.2', OLD, True, True, True))
+        self.deny_history('newer than this version', Published('2026.12.18.1-preview.1', OLD, True, True, True))
+        self.deny_history('already public for another commit', Published(TAG, OLD, True, True, True))
+        again = Published(TAG, SOURCE, True, True, True)
+        self.deny_history('public twice', again, again)
+        self.assertEqual(verify_approval(POLICY, self.history(again)).commit, SOURCE)
 
-    def test_public_release_without_a_record_is_denied(self):
-        self.deny('no matching record', published=(Published('2026.12.16.1', OLD, False, True),))
-        self.deny('public releases are unknown', published=None)
+    def test_public_release_without_a_record_or_changed_is_denied(self):
+        self.deny_history('no matching record', Published('2026.12.16.1', OLD, False, True, True))
+        for value in (False, None, 1):
+            self.deny_history('2026.12.16.1 differs from its record', Published('2026.12.16.1', OLD, True, True, value))
+        self.deny_history('public releases are unknown', Published('2026.12.16.1', None, True, True, True))
+        for part, reason in (('published', 'public releases'), ('recorded', 'approved releases'),
+                             ('withdrawn', 'withdrawals')):
+            with self.subTest(part=part):
+                self.deny(f'{reason} are unknown', history=replace(self.good.history, **{part: None}))
+        self.deny('withdrawals are unknown', history=replace(self.good.history, withdrawn=(None,)))
+
+    # Approved, but not public
+
+    def test_deleted_or_never_published_release_stops_later_ones(self):
+        self.deny_history('2026.12.16.1 was approved, .* does not show it as public', recorded=('2026.12.16.1',))
+        # Also a newer one, and next to a release that is public.
+        self.deny_history('2026.12.18.1 was approved', Published('2026.12.16.1', OLD, True, True, True),
+                          recorded=('2026.12.16.1', '2026.12.18.1'))
+        self.deny_history('invalid canonical version', recorded=('v1',))
+
+    def test_withdrawn_version_no_longer_stops_later_ones(self):
+        good = self.history(recorded=('2026.12.16.1',), withdrawn=(withdrawal(),))
+        self.assertEqual(verify_approval(POLICY, good).commit, SOURCE)
+        path = withdrawal().path
+        repaired = withdrawal(merge=replace(withdrawal().merge, changes=(('M', path),), pull_changes=(('M', path),)))
+        verify_approval(POLICY, self.history(recorded=('2026.12.16.1',), withdrawn=(repaired,)))
+
+    def test_withdrawal_needs_the_same_approval_as_a_release(self):
+        pull, merge = withdrawal().pull, withdrawal().merge
+        approval, = pull.reviews
+        extra = (*merge.changes, ('M', 'README.md'))
+        for change, reason in (
+                ({'pull': replace(pull, reviews=())}, 'no approval by the owner'),
+                ({'pull': replace(pull, reviews=(replace(approval, reviewer_id=STRANGER),))}, 'no approval by the owner'),
+                ({'pull': replace(pull, reviews=(replace(approval, state='dismissed'),))}, 'no approval by the owner'),
+                ({'pull': replace(pull, reviews=(replace(approval, oid=OTHER),))}, 'not for the final head'),
+                ({'pull': replace(pull, merger_id=OWNER)}, 'no approval by the owner'),
+                ({'pull': replace(pull, merged=False)}, 'missing merged release PR'),
+                ({'merge': replace(merge, changes=extra)}, 'more than its one new record'),
+                ({'merge': replace(merge, pull_changes=extra)}, 'more than its one new record'),
+                ({'merge': replace(merge, on_main=False)}, 'merge commit'), ({'merge': None}, 'malformed commits'),
+                ({'merged_blob': OTHER}, 'not the approved one'), ({'path': FILE}, 'another name')):
+            with self.subTest(reason=reason, change=list(change)):
+                self.deny_history(f'withdrawal of 2026.12.16.1 does not count: .*{reason}', recorded=('2026.12.16.1',),
+                                  withdrawn=(withdrawal(**change),))
+
+    def test_public_version_cannot_be_withdrawn(self):
+        for value in (True, None, 0):
+            self.deny_history('does not count: that version is or was public', recorded=('2026.12.16.1',),
+                              withdrawn=(withdrawal(public=value),))
+        self.deny_history('a withdrawn version is public', Published('2026.12.16.1', OLD, True, True, True),
+                          recorded=('2026.12.16.1',), withdrawn=(withdrawal(),))
+
+    def test_withdrawal_after_a_file_was_removed_from_main(self):
+        for value in (True, None, 0):
+            self.deny_history('was once removed from main', recorded=('2026.12.16.1',),
+                              withdrawn=(withdrawal(file_removed=value),))
+
+    def test_refusal_says_what_happened_and_the_way_out(self):
+        self.deny_history('GitHub does not show it as public. If it was never public, the owner can approve a withdrawal. '
+                          'If it was public and was deleted, no later release is possible until the owner approves a '
+                          'change of these rules', recorded=('2026.12.16.1',))
+
+    def test_evidence_of_another_repository(self):
+        for value in (REPO + 1, None, True):
+            self.deny('unexpected evidence repository', repository_id=value)
+
+    def test_withdrawn_version_is_never_used_again(self):
+        self.deny_history('never used again', withdrawn=(withdrawal(TAG),))
 
     def test_check_must_pass_for_exact_commit_and_app(self):
         good, = self.good.checks
@@ -194,6 +298,7 @@ class ApprovalTest(unittest.TestCase):
                 self.deny('green checks', checks=(replace(good, **case),))
         self.deny('green checks', checks=())
         self.deny('green checks', checks=(good, replace(good, conclusion='failure')))
+        self.deny('green checks', checks=(good, good))
 
     # The rules and the workflow
 
@@ -232,14 +337,26 @@ class ApprovalTest(unittest.TestCase):
 
 
 class SourceTest(unittest.TestCase):
-    def test_source_alone_needs_a_valid_policy_and_version(self):
-        good = evidence()
-        rest = (good.source, good.checks, good.published, good.tag_policy, good.main_policy)
-        verify_source(POLICY, Version.parse(TAG), *rest)
+    def problems(self, policy=POLICY, version=Version.parse(TAG), **change):
+        parts = {'source': evidence().source, 'checks': evidence().checks, 'history': evidence().history,
+                 'tag_rules': evidence().tag_policy, 'main_rules': evidence().main_policy, **change}
+        return source_problems(policy, version, *parts.values())
+
+    def test_every_problem_is_listed_not_only_the_first(self):
+        self.assertEqual(self.problems(), ())
+        none = RefPolicy('x', 'none', 0, False, False)
+        found = self.problems(tag_rules=none, main_rules=none, checks=(), source=Source(SOURCE, False),
+                              history=History((), ('2026.12.16.1',), ()))
+        self.assertEqual(len(found), 5)
+        for problem, words in zip(found, ('tag update', 'main review', 'not on main', 'green checks', '2026.12.16.1')):
+            self.assertIn(words, problem)
+        self.assertEqual(len(self.problems(checks=None, history=None, tag_rules=None, main_rules=None, source=None)), 5)
+
+    def test_needs_a_valid_policy_and_version(self):
         with self.assertRaisesRegex(Denied, 'invalid trusted policy'):
-            verify_source(replace(POLICY, approvers=frozenset()), Version.parse(TAG), *rest)
+            self.problems(replace(POLICY, approvers=frozenset()))
         with self.assertRaisesRegex(Denied, 'invalid canonical version'):
-            verify_source(POLICY, TAG, *rest)
+            self.problems(version=TAG)
 
 
 class PublicationTest(unittest.TestCase):
