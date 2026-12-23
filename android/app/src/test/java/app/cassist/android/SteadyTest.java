@@ -14,8 +14,8 @@ public final class SteadyTest {
         steady.places(Map.of("next", 700, "stop", 900), 10_000);
         assertTrue(steady.drops(true, 10_399));
         assertTrue("also the end of it, much later", steady.drops(false, 12_000));
-        assertFalse(steady.drops(true, 12_001));
-        assertFalse(steady.drops(false, 12_002));
+        assertFalse("not longer, or taps that are meant would be lost", steady.drops(true, 10_400));
+        assertFalse(steady.drops(false, 10_401));
     }
 
     @Test public void aTouchThatBeganBeforeTheMoveGoesOn() {

@@ -4,6 +4,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import android.view.View;
 import app.cassist.android.PlayerView.Access;
 import app.cassist.android.Shown.Network;
 import app.cassist.android.Shown.Press;
@@ -60,6 +61,7 @@ public final class ShownTest {
             assertEquals(Shown.Bar.THERE, Shown.bar(snapshot(state, true)));
         }
         for (var none : new Player.Snapshot[]{null, STOPPED, FAILED}) assertEquals(Shown.Bar.NONE, Shown.bar(none));
+        assertEquals("GONE would move the buttons, and a second tap on Next could hit Stop", View.INVISIBLE, Shown.Bar.WAITING.visibility);
     }
 
     @Test public void aRunningCommandKeepsTheButtonsInPlace() {

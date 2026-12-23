@@ -11,8 +11,8 @@ final class Steady {
     static final int MILLIS = 400;
 
     private Map<?, ?> places = Map.of();
-    private boolean moved, dropping;
-    private long since;
+    private boolean dropping;
+    private long since = -MILLIS;
 
     /** Call after each layout, with the place of each button that can be seen. Scrolling is no move. */
     void places(Map<?, ?> latest, long now) {
@@ -20,14 +20,11 @@ final class Steady {
         places = latest;
     }
 
-    void moved(long now) {
-        moved = true;
-        since = now;
-    }
+    void moved(long now) { since = now; }
 
     /** For each touch event. True if nothing may see it. <code>down</code>: a first finger begins a new touch. */
     boolean drops(boolean down, long now) {
-        if (down) dropping = moved && now - since < MILLIS;
+        if (down) dropping = now - since < MILLIS;
         return dropping;
     }
 }

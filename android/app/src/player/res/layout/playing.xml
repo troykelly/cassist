@@ -60,6 +60,9 @@
             android:id="@+id/track"
             style="@style/Text"
             android:layout_marginTop="16dp"
+            android:ellipsize="end"
+            android:gravity="bottom"
+            android:lines="2"
             android:textColor="@color/ink"
             android:textSize="22sp"
             android:textStyle="bold" />

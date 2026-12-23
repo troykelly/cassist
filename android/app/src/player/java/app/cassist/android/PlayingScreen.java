@@ -100,8 +100,8 @@ final class PlayingScreen {
         var snapshot = latest.snapshot();
         var song = snapshot == null ? null : snapshot.track();
         notice();
-        // A shorter title leaves the space of a longer one, so that the buttons below never move up under a finger.
-        for (var view : new TextView[]{track, queue}) view.setMinHeight(song == null ? 0 : Math.max(view.getMinHeight(), view.getHeight()));
+        // The title always has two lines, and this line never gets lower: the buttons below must not move under a finger.
+        queue.setMinHeight(song == null ? 0 : Math.max(queue.getMinHeight(), queue.getHeight()));
         text(track, song == null ? null : song.title());
         var place = snapshot == null ? null : snapshot.queue();
         shown(root.findViewById(R.id.track_label), song != null && latest.stale());
@@ -113,7 +113,7 @@ final class PlayingScreen {
                 : latest.stale() ? R.string.state_last_paused : R.string.state_paused));
         var bar = Shown.bar(snapshot);
         shown(times, active);
-        seek.setVisibility(bar == Shown.Bar.THERE ? View.VISIBLE : bar == Shown.Bar.WAITING ? View.INVISIBLE : View.GONE);
+        seek.setVisibility(bar.visibility);
         if (bar == Shown.Bar.THERE) {
             int length = song.durationMs().intValue();
             seek.setMax(length);
@@ -216,7 +216,7 @@ final class PlayingScreen {
         var song = model.snapshot() == null ? null : model.snapshot().track();
         if (song == null) return;
         // Only the time without a length: words for it could need a second line, and move the buttons.
-        text(times, song.durationMs() == null ? time(at)
+        text(times, Shown.bar(model.snapshot()) != Shown.Bar.THERE ? time(at)
                 : root.getContext().getString(R.string.position_spoken, time(at), time(song.durationMs())));
     }
 
