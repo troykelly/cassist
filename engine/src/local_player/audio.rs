@@ -207,6 +207,7 @@ pub(super) struct Status {
     /// position jumped, even if several changes were noticed as one.
     pub(super) seeks: u64,
     pub(super) volume: Percent,
+    pub(super) modes: Modes,
     /// Rises with each real pause and resume, and when the position turns out
     /// to be more than a second from where it should be by then.
     pub(super) clock_breaks: u64,
@@ -221,9 +222,27 @@ pub(super) struct Status {
     pub(super) last_skipped: Option<(String, &'static str)>,
 }
 
+/// How a folder goes on. Kept from one playback to the next, until the player ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Modes {
+    pub(super) repeat: Repeat,
+    pub(super) shuffle: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Repeat {
+    #[default]
+    Off,
+    /// The whole folder, or a single file.
+    All,
+    /// The track that plays.
+    One,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct QueueStatus {
-    /// Counted from 1.
+    /// In the order of playing, counted from 1.
     pub(super) position: usize,
     pub(super) length: usize,
     pub(super) truncated: bool,

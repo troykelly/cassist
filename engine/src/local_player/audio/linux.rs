@@ -29,7 +29,8 @@ use super::{
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
     speakers::Speakers,
-    Config, Error, Folder, Format, Opener, Percent, QueueStatus, Sink, State, Status, Tags, Track,
+    Config, Error, Folder, Format, Modes, Opener, Percent, QueueStatus, Repeat, Sink, State,
+    Status, Tags, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -196,6 +197,7 @@ impl Player {
             measurers: Arc::new(()),
             active: None,
             speakers,
+            modes: Modes::default(),
             opener,
             queue: None,
             opening: None,
@@ -499,6 +501,7 @@ struct Owner {
     active: Option<Active>,
     /// They hear one stream for as long as the player runs.
     speakers: Option<Speakers>,
+    modes: Modes,
     opener: Opener,
     /// Only while a folder is playing, and then `active` is present too.
     queue: Option<Queue>,
@@ -620,6 +623,20 @@ impl Owner {
                 self.board.update(|shown| shown.view.volume = percent);
                 Ok(())
             }
+            Command::Repeat(repeat) => {
+                self.set_modes(Modes {
+                    repeat,
+                    ..self.modes
+                });
+                Ok(())
+            }
+            Command::Shuffle(shuffle) => {
+                self.set_modes(Modes {
+                    shuffle,
+                    ..self.modes
+                });
+                Ok(())
+            }
             #[cfg(test)]
             Command::Hold { running, release } => {
                 let _ = running.send(());
@@ -645,12 +662,11 @@ impl Owner {
 
     fn play_folder(&mut self, folder: Folder) {
         self.forget_queue();
-        let (index, start_ms) = folder.start;
-        let mut queue = Queue::new(folder);
-        queue.current = index;
-        queue.request(index, false);
+        let (_, start_ms) = folder.start;
+        let queue = Queue::new(folder, self.modes);
         self.start_ms = start_ms;
-        self.show(&queue.label(index), Some(queue.status()), start_ms);
+        let label = queue.label(queue.current);
+        self.show(&label, Some(queue.status()), start_ms);
         self.queue = Some(queue);
         let old = self.active.take();
         if let Err(error) = self.begin_output(false, old) {
@@ -669,6 +685,7 @@ impl Owner {
                 instance,
                 seeks: shown.view.seeks,
                 volume: shown.view.volume,
+                modes: shown.view.modes,
                 clock_breaks: shown.view.clock_breaks,
                 queue,
                 ..View::STOPPED
@@ -696,12 +713,13 @@ impl Owner {
         if self.active.is_none() {
             return Err(Error::NotActive);
         }
-        match &self.queue {
-            Some(queue) if queue.current + 1 < queue.len() => {
-                let index = queue.current + 1;
-                self.go_to(index, false);
-            }
-            _ => self.end(),
+        match self
+            .queue
+            .as_ref()
+            .and_then(|queue| queue.after(queue.current))
+        {
+            Some(index) => self.go_to(index, false),
+            None => self.end(),
         }
         Ok(())
     }
@@ -729,6 +747,62 @@ impl Owner {
             }
         }
         Ok(())
+    }
+
+    /// What plays goes on. Only what follows it can change.
+    fn set_modes(&mut self, modes: Modes) {
+        if modes == self.modes {
+            return;
+        }
+        self.modes = modes;
+        let plays = self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.source.is_some());
+        if plays {
+            self.cancel_upcoming();
+        }
+        let mut status = None;
+        if let Some(queue) = &mut self.queue {
+            queue.set_modes(modes);
+            if plays {
+                queue.go_on();
+            }
+            // Nothing plays yet, so what is being opened is the current track.
+            if let Some(opening) = &mut self.opening {
+                opening.index = queue.current;
+            }
+            if let Some(prepared) = &mut self.prepared {
+                prepared.index = queue.current;
+            }
+            status = Some(queue.status());
+        }
+        self.board.update(|shown| {
+            shown.view.modes = modes;
+            if shown.view.queue.is_some() && status.is_some() {
+                shown.view.queue = status;
+            }
+        });
+    }
+
+    /// A single file from its start, without a new output. One without audio fails instead of
+    /// getting here, so this cannot spin.
+    fn once_more(&mut self) -> Result<Option<Next>, Error> {
+        let source = self.active.as_mut().and_then(|active| active.source.take());
+        let Some(Source { track, decoder, .. }) = source else {
+            return Ok(Some(Next::Finished));
+        };
+        drop(decoder);
+        let decoder = self.decoder(&track, 0)?;
+        let instance = self.new_instance(0);
+        self.board.update(|shown| {
+            shown.view.instance = instance;
+            shown.view.duration_ms = None;
+            shown.view.tags = Tags::NONE;
+            shown.frame = 0;
+        });
+        self.attach(track, decoder, 0)?;
+        Ok(Some(Next::Changed))
     }
 
     /// Drops everything about the current track and opens another instead.
@@ -1040,6 +1114,9 @@ impl Owner {
                 self.fail(error);
                 return Ok(Some(Next::Changed));
             }
+            if self.queue.is_none() && self.modes.repeat != Repeat::Off {
+                return self.once_more();
+            }
             return Ok(Some(Next::Finished));
         }
         let Some(active) = &mut self.active else {
@@ -1083,6 +1160,10 @@ impl Owner {
             }
         };
         self.skip(index, error);
+        if self.queue.as_mut().is_some_and(Queue::give_up) {
+            // It may be this very file, opened once more.
+            self.cancel_upcoming();
+        }
         self.decoded.clear();
         if let Some(active) = &mut self.active {
             active.source = None;
@@ -1218,6 +1299,7 @@ impl Owner {
                 last_skipped: shown.view.last_skipped.take(),
                 seeks: shown.view.seeks,
                 volume: shown.view.volume,
+                modes: shown.view.modes,
                 clock_breaks: shown.view.clock_breaks,
                 ..View::STOPPED
             };
