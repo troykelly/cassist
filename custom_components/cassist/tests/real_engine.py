@@ -91,7 +91,7 @@ class RealEngine:
 
     async def __aenter__(self):
         # Short, because the path of the player's socket has a limit.
-        self.root = Path(tempfile.mkdtemp(prefix="p-"))
+        self.root = Path(tempfile.mkdtemp(prefix="cassist-p-"))
         try:
             for name in ("run", "state"):
                 (self.root / name).mkdir(mode=0o700)

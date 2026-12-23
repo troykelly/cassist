@@ -86,6 +86,9 @@ buttons. The wait ends sooner when the player accepts a command from a person.
 
 ## Stop does nothing while there is no connection
 
+If the network breaks, Home Assistant can still show the player as playing for up to about
+half a minute. The music on the player goes on.
+
 While the media player is "unavailable", Home Assistant drops every command to it,
 also Stop, and shows no error. The music can go on. To stop it, run this on the music
 computer:
@@ -252,6 +255,10 @@ In a browser, also in a window as small as a phone, these were tried once with C
 media, a player that ends and starts again, pairing again, and removal. That was a build
 from before the first release, with Home Assistant and the player on one computer, synthetic
 music and no real sound.
+
+Once more in a browser, with player and Home Assistant in two separate networks on one
+computer, and with a virtual sound card: the buttons, with the sound compared to the files,
+and a connection that breaks and comes back.
 
 Not tried: Operating System, Container, the download of the Python packages, two separate
 computers, a real phone, and real sound.
