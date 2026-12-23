@@ -123,13 +123,12 @@ class TreeTests(unittest.TestCase):
     def test_the_certificate_encoder_brings_no_second_crypto_provider(self):
         root = Path(engine.__file__).parents[2]
         manifest = tomllib.loads((root / "engine/Cargo.toml").read_text())
-        self.assertNotIn("rcgen", manifest["dependencies"])
         # The engine's own provider, and nothing else. The tests must use the same
         # features, or building them would build the released engine again.
         encoder = {"version": "=0.14.12", "default-features": False, "features": ["ring"]}
         self.assertIn("ring", manifest["dependencies"])
-        self.assertEqual({name: table["dependencies"]["rcgen"] for name, table in manifest["target"].items()
-                          if "rcgen" in table.get("dependencies", {})}, {'cfg(target_os = "linux")': encoder})
+        self.assertEqual(manifest["dependencies"]["rcgen"], encoder)  # WebRTC needs it on every system.
+        self.assertFalse([name for name, table in manifest["target"].items() if "rcgen" in table.get("dependencies", {})])
         self.assertEqual(manifest["dev-dependencies"]["rcgen"], encoder)
         locked = {package["name"] for package in tomllib.loads((root / "Cargo.lock").read_text())["package"]}
         self.assertFalse(locked & {"aws-lc-rs", "aws-lc-sys", "openssl", "openssl-sys"})
@@ -228,10 +227,10 @@ class ArchiveTests(unittest.TestCase):
                                  {key: dict(row, selected_texts=texts)})
 
     def test_image_or_alternatives_do_not_expand_selectable_licenses(self):
-        from release.rights.engine import JPEG_MIT_PINS, PNG_MIT_PINS
+        from release.rights.engine import JPEG_MIT_PINS, PNG_MIT_PINS, WEBRTC_MIT_PINS
 
-        for key, (digest, declaration, text) in (PNG_MIT_PINS | JPEG_MIT_PINS).items():
-            other = "0BSD" if key.startswith("adler2") else "Zlib"
+        for key, (digest, declaration, text) in (PNG_MIT_PINS | JPEG_MIT_PINS | WEBRTC_MIT_PINS).items():
+            other = {"adler2": "0BSD", "zerocopy": "BSD-2-Clause"}.get(key.split("@")[0], "Zlib")
             notices = {text: b"fixture MIT", "LICENSE-OTHER": b"fixture alternative"}
             package = {"license": declaration}
             row = {"sha256": digest, "declared": declaration, "notices": sorted(notices),
@@ -247,6 +246,47 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaises(Invalid):
                 wrong = "0" * 64
                 selected_notices(key, package, wrong, package, notices, notices, {key: dict(row, sha256=wrong)})
+
+    def test_zlib_is_selectable_only_for_the_exact_package_that_has_no_other_text(self):
+        key, digest, declaration, text = engine.WIDE_ZLIB
+        notices = {text: b"synthetic Zlib"}
+        row = {"sha256": digest, "declared": declaration, "notices": [text], "selected_texts": {"Zlib": text}}
+
+        def select(name, row):
+            package = {"license": row["declared"]}
+            return selected_notices(name, package, row["sha256"], package, notices, notices, {name: row})
+
+        self.assertIs(select(key, row), row)
+        for name, wrong in (("another@0.7.33", row), (key, dict(row, sha256="0" * 64)),
+                            (key, dict(row, selected_texts={"MIT": text})), (key, dict(row, declared="Zlib"))):
+            with self.subTest(name=name, row=wrong), self.assertRaises(Invalid):
+                select(name, wrong)
+        self.assertNotIn("Zlib", engine.SELECTABLE)
+
+    def test_added_texts_are_there_exact_and_only_for_the_reviewed_package(self):
+        root = Path(__file__).resolve().parents[2]
+        read = lambda path: (root / path).read_bytes()
+        policy = json.loads(read("release/rights/selections.json"))["crates"]
+        said = {"is@0.12.1": b"Martin Algesten", "str0m-proto@0.8.0": b"Martin Algesten", "sctp-proto@0.10.9": b"(c) 2018",
+                "ropus@0.14.0": (b"2017 Google Inc.", b"2013, Koen Vos", b"2024 Arm Limited"),
+                "str0m@0.26.0": (b"The WebRTC project authors", b"2021 WebRTC.rs", b"Additional IP Rights Grant")}
+        self.assertEqual(set(engine.ADDED_TEXTS), set(said))
+        for key, entry in engine.ADDED_TEXTS.items():
+            with self.subTest(key=key):
+                texts, sources = engine.added_texts(key, entry["archive"], {}, entry["vcs"], read)
+                whole = b"".join(texts.values())
+                for words in said[key] if isinstance(said[key], tuple) else (said[key],):
+                    self.assertIn(words, whole)
+                self.assertEqual(policy[key]["sha256"], entry["archive"])
+                self.assertEqual({name for name in policy[key]["notices"] if name.startswith("upstream/")}, set(texts))
+                self.assertEqual(set(sources["texts"]), set(entry["texts"]))
+                name = next(iter(texts))
+                for checksum, notices, vcs, reader in (
+                        ("0" * 64, {}, entry["vcs"], read), (entry["archive"], {}, {}, read),
+                        (entry["archive"], {name: b"its own"}, entry["vcs"], read),
+                        (entry["archive"], {}, entry["vcs"], lambda path: read(path) + b" ")):
+                    with self.assertRaises(Invalid):
+                        engine.added_texts(key, checksum, notices, vcs, reader)
 
     def test_lan_alternative_is_scoped_to_exact_memchr_mit_text(self):
         key, digest, expression = engine.MEMCHR_MIT

@@ -198,3 +198,27 @@ exception, runtime device access or redistribution approval follows.
 ## Artwork closure: narrowly pinned MIT selections
 
 The [engine artwork increment](../../engine/artwork.md) adds nine active registry packages to the LAN source closure. Only the exact pinned `adler2@2.0.1` declaration `0BSD OR MIT OR Apache-2.0`, and `miniz_oxide@0.8.9` and `miniz_oxide@0.9.1` declarations `MIT OR Zlib OR Apache-2.0`, receive the explicit MIT-only selection rule. All packaged alternative notices remain mandatory. Neither 0BSD nor Zlib becomes a generally selectable licence. The lock-only `zlib-rs` is inactive for these default-feature builds. The policy covers the exact 115-crate source union on the development host; final binary evidence and provider artwork rights remain separate.
+
+## WebRTC and Opus closure
+
+`str0m` (WebRTC) and `ropus` (Opus) bring 29 packages. `zerocopy-derive` is only locked and has no
+row. All others were read by an independent review agent on 23 December 2026. That is an engineering
+review, not legal advice, and not a release approval.
+
+**Texts that the packages do not carry.** `ADDED_TEXTS` in [`engine.py`](engine.py) adds them to
+the notices, each bound to the exact archive, its source revision and the SHA-256 of the text:
+
+| Package | Added | Why |
+| --- | --- | --- |
+| `is`, `str0m-proto` | MIT text of their [repository](https://github.com/algesten/str0m) | They have no licence file |
+| `ropus` | Three file headers of [Opus](https://github.com/xiph/opus/tree/788cc89ce4f2c42025d8c70ec1b4457dc89cd50f): Google Inc., Koen Vos, Arm Limited | It is a port of Opus. Neither its `LICENSE` nor that of Opus names them |
+| `str0m` | `LICENSE` and `PATENTS` of [Google's WebRTC](https://webrtc.googlesource.com/src/+/bd3d2d31501d3acabd9bd54a7bb1f615f6e1345b), and the MIT texts of webrtc-rs and Pion | `src/bwe` is a port from WebRTC, and `src/packet` has code of webrtc-rs, a rewrite of Pion |
+| `sctp-proto` | The MIT text of Pion | It comes from webrtc-rs |
+
+**Selections.** `bytemuck`, `safe_arch` and `zerocopy` offer Zlib or BSD-2-Clause too; exact pins
+select MIT. `wide` offers three licences, but has only the text of Zlib, so Zlib is selected there
+and nowhere else.
+
+**Opus and patents.** The three patent licences that `ropus` names hold for an implementation that
+conforms to the specification. So the official test vectors have to pass in our build. DRED is
+newer than the specification: keep it off. `ropus` carries no neural weights into our build.
