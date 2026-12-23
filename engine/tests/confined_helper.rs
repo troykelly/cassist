@@ -528,12 +528,14 @@ fn a_helper_that_escapes_the_player_keeps_the_lock() {
 #[ignore = "needs /usr/bin/ffmpeg with FLAC, MP3 and AAC encoders"]
 fn real_ffmpeg_decodes_the_same_when_confined() {
     let scratch = Scratch::new();
-    for (name, demuxer) in [
-        ("a.flac", "flac"),
-        ("a.mp3", "mp3"),
-        ("a.m4a", "mov"),
-        ("a.aac", "aac"),
-        ("a.wav", "wav"),
+    // The program chooses the codec by the name, unless one is given.
+    for (name, demuxer, codec) in [
+        ("a.flac", "flac", None),
+        ("a.mp3", "mp3", None),
+        ("a.m4a", "mov", None),
+        ("lossless.m4a", "mov", Some("alac")),
+        ("a.aac", "aac", None),
+        ("a.wav", "wav", None),
     ] {
         let path = scratch.path(name);
         let made = Command::new("/usr/bin/ffmpeg")
@@ -546,6 +548,7 @@ fn real_ffmpeg_decodes_the_same_when_confined() {
                 "-i",
                 "sine=d=3",
             ])
+            .args(codec.map(|codec| ["-c:a", codec]).into_iter().flatten())
             .arg(&path)
             .status()
             .unwrap();

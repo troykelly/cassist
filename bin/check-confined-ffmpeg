@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the ignored tests that need a real ffmpeg: it must decode every format with
-# the player's limits, and the player must come up with it. Hosted CI runs this on
+# Run the ignored tests that need a real ffmpeg: it must decode every type
+# of file with the player's limits, and the player must come up with it. Hosted CI runs this on
 # each processor that the limits support. It needs no privileges.
 set -euo pipefail
 
@@ -13,7 +13,8 @@ case "$(uname -m)" in x86_64 | aarch64) ;; *) fail 'unsupported processor' ;; es
 for tool in /usr/bin/ffmpeg /usr/bin/perl /usr/bin/python3; do
   [[ -x $tool ]] || fail "missing: $tool"
 done
-/usr/bin/ffmpeg -version | head -n 1
+version=$(/usr/bin/ffmpeg -version)
+printf '%s\n' "${version%%$'\n'*}"
 cd "$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/.."
 
 run() {

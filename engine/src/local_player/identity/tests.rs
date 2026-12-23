@@ -93,7 +93,8 @@ const NOW: i64 = 1_782_864_000;
 
 /// Tests run side by side in one process. A program that another one of them is just
 /// starting has a copy of every open file for a moment, and so of the lock of a
-/// folder that was closed already. The player waits for that too, in `Lan::claim`.
+/// folder that was closed already. The player waits for that too, in `Lan::claim`,
+/// but like here only before it begins to open the folder.
 fn open_when_free(
     state: &Path,
     owner: u32,
@@ -101,9 +102,14 @@ fn open_when_free(
     begin: impl Fn() -> bool,
 ) -> Result<Unsettled, Error> {
     let end = std::time::Instant::now() + Duration::from_secs(1);
+    let begun = std::cell::Cell::new(false);
+    let begin = || {
+        begun.set(true);
+        begin()
+    };
     loop {
-        match Folder::open(state, owner, access, &begin) {
-            Err(Error::InUse) if std::time::Instant::now() < end => {
+        match Folder::open(state, owner, access, begin) {
+            Err(Error::InUse) if !begun.get() && std::time::Instant::now() < end => {
                 std::thread::sleep(Duration::from_millis(2));
             }
             opened => return opened,

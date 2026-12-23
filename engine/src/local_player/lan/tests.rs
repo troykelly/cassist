@@ -172,7 +172,11 @@ async fn with_running<T>(lan: &Arc<Lan>, work: impl Future<Output = T>) -> T {
 }
 
 async fn until(what: &str, ready: impl Fn() -> bool) {
-    let limit = Instant::now() + LONG;
+    until_within(LONG, what, ready).await;
+}
+
+async fn until_within(limit: Duration, what: &str, ready: impl Fn() -> bool) {
+    let limit = Instant::now() + limit;
     while !ready() {
         assert!(Instant::now() < limit, "timed out: {what}");
         sleep(Duration::from_millis(5)).await;
@@ -768,7 +772,10 @@ fn a_claimed_state_folder_stays_closed_while_the_service_runs() {
             assert_eq!(mode(), 0o400);
         }
         // A program that another test is starting can have a copy for a moment.
-        until("a free folder", || folder() == Ok(())).await;
+        until_within(Duration::from_secs(1), "a free folder", || {
+            folder() == Ok(())
+        })
+        .await;
     });
 }
 
@@ -833,7 +840,7 @@ fn a_helper_of_a_player_with_a_slow_disk_keeps_the_next_one_out() {
         assert_eq!(count(&stays), 1);
         drop(slow);
         // Nobody has the lock of the folder itself.
-        until("a free folder", || {
+        until_within(Duration::from_secs(1), "a free folder", || {
             unclaimed(&home.scratch.0, home.owner).is_ok()
         })
         .await;

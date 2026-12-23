@@ -296,6 +296,10 @@ took over could make the trial fail on purpose. If `ffmpeg` really does not work
 tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution, or start the
 player without `--state` and `--lan-address` to hear music at once.
 
+The limits are tested automatically with the `ffmpeg` of Ubuntu 24.04, on 64-bit ARM and
+x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
+with a real `ffmpeg` on Debian 12, on Debian 13 on x86-64, or on Raspberry Pi OS.
+
 Only a system that can never limit a program plays music without limits although `--state` is
 given: `lan_helpers_not_protected`. That is any processor other than 64-bit ARM and x86-64, or
 a kernel or container that refuses such a filter. If the player cannot close a state folder

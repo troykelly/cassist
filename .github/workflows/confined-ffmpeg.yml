@@ -6,8 +6,10 @@ on:
       - '.github/workflows/confined-ffmpeg.yml'
       - 'bin/check-confined-ffmpeg'
       - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'engine/Cargo.toml'
       - 'engine/src/local_player/**'
+      - 'engine/src/main.rs'
       - 'engine/tests/confined_helper.rs'
       - 'engine/tests/local_player.rs'
       - 'engine/tests/local_player/**'
@@ -17,8 +19,10 @@ on:
       - '.github/workflows/confined-ffmpeg.yml'
       - 'bin/check-confined-ffmpeg'
       - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'engine/Cargo.toml'
       - 'engine/src/local_player/**'
+      - 'engine/src/main.rs'
       - 'engine/tests/confined_helper.rs'
       - 'engine/tests/local_player.rs'
       - 'engine/tests/local_player/**'
@@ -46,11 +50,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install the distribution's ffmpeg
-        timeout-minutes: 5
+      # Only from Ubuntu's own packages: the runner also lists other sources.
+      # A failure ends the job, so the check never runs without it here.
+      - name: Install ffmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends ffmpeg
+          list=/etc/apt/sources.list.d/ubuntu.sources
+          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=-)
+          source_failed() {
+            echo "::error title=Package source of the runner::Not caused by our code: $1 ffmpeg was not tested."
+            exit 1
+          }
+          [ -s "$list" ] || source_failed "$list is missing or empty."
+          sudo timeout --kill-after=10s 2m apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
+            source_failed "Ubuntu's package list could not be fetched (limit: 2 minutes)."
+          sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
+            --download-only ffmpeg ||
+            source_failed "ffmpeg could not be fetched (limit: 4 minutes)."
+          sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --yes \
+            --no-install-recommends --no-download ffmpeg
+          test -x /usr/bin/ffmpeg
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Decode with limits, and start the player

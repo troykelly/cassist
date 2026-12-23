@@ -238,6 +238,17 @@ fn decoder_filter(lifelines: &[RawFd]) -> Option<BpfProgram> {
     if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
         std::process::exit(NOT_POSSIBLE);
     }
+    let unknown = SeccompAction::Errno(u32::try_from(libc::ENOSYS).ok()?);
+    let target = TargetArch::try_from(std::env::consts::ARCH).ok()?;
+    let rules = decoder_rules(lifelines)?;
+    SeccompFilter::new(rules, unknown, SeccompAction::Allow, target)
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+/// Everything that is allowed. A call without rules is allowed with any arguments.
+fn decoder_rules(lifelines: &[RawFd]) -> Option<BTreeMap<libc::c_long, Vec<SeccompRule>>> {
     let mut rules = BTreeMap::new();
     for call in PLAIN.iter().chain(OLDER) {
         rules.insert(*call, Vec::new());
@@ -305,13 +316,7 @@ fn decoder_filter(lifelines: &[RawFd]) -> Option<BpfProgram> {
         false => vec![SeccompRule::new(closing).ok()?],
     };
     rules.insert(libc::SYS_close, closing);
-
-    let unknown = SeccompAction::Errno(u32::try_from(libc::ENOSYS).ok()?);
-    let target = TargetArch::try_from(std::env::consts::ARCH).ok()?;
-    SeccompFilter::new(rules, unknown, SeccompAction::Allow, target)
-        .ok()?
-        .try_into()
-        .ok()
+    Some(rules)
 }
 
 /// On the lower half of an argument, which is all that the kernel looks at in
@@ -345,7 +350,7 @@ mod tests {
 
     /// A second list, so that nothing is allowed by a slip. Whoever adds a call has
     /// to say here why it can neither change a file, start or reach another process,
-    /// nor use a socket. The calls with rules on their arguments are not in it.
+    /// nor use a socket.
     #[test]
     fn nothing_else_is_allowed_without_a_rule() {
         let expected = [
@@ -407,5 +412,24 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let older: [libc::c_long; 0] = [];
         assert_eq!(OLDER, older);
+
+        // And these only with rules on their arguments.
+        let limited = [
+            libc::SYS_clone,
+            libc::SYS_close,
+            libc::SYS_fcntl,
+            libc::SYS_ioctl,
+            libc::SYS_openat,
+            libc::SYS_prctl,
+            libc::SYS_prlimit64,
+            libc::SYS_tgkill,
+        ];
+        let rules = decoder_rules(&[7]).unwrap();
+        let mut all = [&expected[..], &older, &limited].concat();
+        all.sort_unstable();
+        assert_eq!(rules.keys().copied().collect::<Vec<_>>(), all);
+        for (call, rules) in &rules {
+            assert_eq!(rules.is_empty(), !limited.contains(call), "{call}");
+        }
     }
 }
