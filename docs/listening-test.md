@@ -42,6 +42,8 @@ with `su`.
    aplay -l
    ```
 
+   The check should say `is complete and fits this computer`. Nothing is installed yet.
+
    Use a cable or USB output if you can. HDMI often needs a longer name: take the line that
    begins with `plughw:` and names your screen from `aplay -L`.
 
@@ -57,8 +59,10 @@ with `su`.
    If a name has `$`, `` ` ``, `"` or `\` in it, here or below, put a `\` in front of it. If it
    has `!`, run `set +H` first.
 
-   It is done when it says `is installed and healthy`. If it says `Not done:`, the list says
-   what to change.
+   It is done when it says `is installed and healthy` somewhere in the text. The rest is for
+   later. If it says `Not done:`, the list says what to change.
+
+   **Keep this folder:** you need it to look at the player or to remove it.
 
 **If you hear nothing later,** `./install status` in this folder says why. If you built the
 player yourself, run `tools/private-install/private_install.py status` in `~/cassist`. Check
