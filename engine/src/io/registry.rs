@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::{Format, Input, Output, Reason};
+use super::{Control, Format, Input, Output, Reason};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+/// Both sides of one input or output. Dropping `stream` ends it, and `control` then only says
+/// so.
+pub struct Opened<T: ?Sized> {
+    pub stream: Box<T>,
+    pub control: Arc<dyn Control>,
+}
 
 /// Makes inputs of one kind.
 pub trait InputKind: Send + Sync {
     /// Begins to connect and returns at once, with `Starting`. Fails only for what is known
     /// without asking anybody, such as wrong settings. The settings are of this kind alone;
     /// they can hold secrets, so never log them.
-    fn open(&self, settings: &Value) -> Result<Box<dyn Input>, Reason>;
+    fn open(&self, settings: &Value) -> Result<Opened<dyn Input>, Reason>;
 }
 
 /// Makes outputs of one kind.
 pub trait OutputKind: Send + Sync {
-    /// The same. `format` is what the programme has. An output that needs another one
-    /// says so in its own `format`, and gets that if the core can convert it.
-    fn open(&self, settings: &Value, format: Format) -> Result<Box<dyn Output>, Reason>;
+    /// The same. `format` is what the core would like to give. An output that needs another
+    /// one says so in its own `format`, and gets that if the core can convert it.
+    fn open(&self, settings: &Value, format: Format) -> Result<Opened<dyn Output>, Reason>;
+    /// Whether it takes a device from others, such as a speaker that somebody else could use.
+    /// Then the core opens it only when an input that plays is routed to it, by somebody's
+    /// wish, and drops it after that. All others stay open while they are enabled.
+    fn takes_a_device(&self) -> bool {
+        false
+    }
 }
 
 const UNKNOWN: Reason = Reason::new("kind_unknown");
@@ -54,7 +67,7 @@ impl Registry {
         self.outputs.keys().copied()
     }
 
-    pub fn open_input(&self, kind: &str, settings: &Value) -> Result<Box<dyn Input>, Reason> {
+    pub fn open_input(&self, kind: &str, settings: &Value) -> Result<Opened<dyn Input>, Reason> {
         self.inputs.get(kind).ok_or(UNKNOWN)?.open(settings)
     }
 
@@ -63,10 +76,16 @@ impl Registry {
         kind: &str,
         settings: &Value,
         format: Format,
-    ) -> Result<Box<dyn Output>, Reason> {
+    ) -> Result<Opened<dyn Output>, Reason> {
         self.outputs
             .get(kind)
             .ok_or(UNKNOWN)?
             .open(settings, format)
+    }
+
+    pub fn takes_a_device(&self, kind: &str) -> bool {
+        self.outputs
+            .get(kind)
+            .is_some_and(|kind| kind.takes_a_device())
     }
 }

@@ -1,8 +1,11 @@
 # Inputs and outputs
 
-[`engine/src/io.rs`](src/io.rs) is what every live input and every output has in common. A live
-input feeds a programme just as a file does, and any output can play it. First version: traits, types
-and registration. **Nothing in the engine uses it yet**, and no kind exists.
+The engine is a router. **Inputs** and **outputs** exist on their own, and **routes** lead from any
+input to any outputs, or nowhere. [`engine/src/io.rs`](src/io.rs) is what every kind of them has in
+common: traits, types and registration. **Nothing in the engine uses it yet**, and no kind exists.
+
+Each has two sides. `Input` or `Output` is for the renderer alone, and never waits. `Control` is for the
+API: the state, the settings in force, changes, listeners and volume.
 
 ## Adding a kind
 
@@ -22,42 +25,54 @@ pub(super) fn register(registry: &mut Registry) {
    is lost for you alone.
 2. **One local time:** nanoseconds of `CLOCK_MONOTONIC`, not of the raw one. Convert PTP, RTP and device
    times before you pass them on, with their possible error.
-3. **An input says what it has,** with the time in its packets and the frames that it lost. It makes up no
-   silence, and does not change the rate: the core does both. If the format is not known at first, or
-   changes, say `NewFormat`.
-4. **An output keeps the time.** `begin` gives a line: this frame at this time, and from there on evenly.
-   Whoever puts a sample count into packets counts from `reference_ns`, never from `due_ns`. A new line
-   means: drop what it replaces, and start again. `lead_ns` says how early you need the frames; if nobody
-   answers you, make it a setting and send that much earlier.
+3. **An input runs whether or not it is routed.** It says what it has, with the time in its packets and
+   the frames that it lost. It makes up no silence, and does not change the rate: the core does both. If
+   the format is not known at first, or changes, say `NewFormat`.
+4. **An output keeps the time.** `begin` gives a line: this frame at this time, and from there on
+   evenly. Whoever puts a sample count into packets counts from `reference_ns`, never from `due_ns`. A
+   new line means: drop what it replaces, and start again. `lead_ns` says how early you need the frames;
+   if nobody answers you, make it a setting and send that much earlier.
 5. **`listeners` is evidence.** An output can have many, each with what it heard and when. Without a
-   measurement that is `None`, never a guess from the time of sending. Encode once for all of them. If you
-   cannot know whether anybody listens, return `false`: clients then say "sending", not "connected".
+   measurement that is `None`, never a guess from the time of sending. Encode once for all of them. If
+   you cannot know whether anybody listens, return `false`: clients then say "sending", not "connected".
 6. **AES3 is never touched.** It goes only from an input to an output for AES3 with the same rate,
    channels and clock. The core refuses everything else, and never mixes it.
-7. **An input waits for its sender.** If the sound stops, it is `Suspended` with a reason, the programme is
-   silent, and the sound returns with the sender, once its clock is locked. That ends only when somebody
-   stops the programme or plays something else. **An output that took a device does not come back:** if that
-   is lost or taken, it has `Ended`. One that only offers a stream is `Suspended` while it has no listener
-   or no reservation. After a restart of the engine nothing starts.
-8. **One input, many programmes:** the core reads an input once and shares it. Do not open it twice.
-9. **Settings are yours:** each kind brings its own, such as address, format and clock, as JSON. Refuse what
-   is wrong at once, with a word.
-10. Words for reasons and kinds are open: `[a-z][a-z0-9_]{0,63}`. No names, addresses or secrets in them.
+7. **An input waits for its sender.** If the sound stops, it is `Suspended` with a reason, its routes
+   are silent, and the sound returns with the sender, once its clock is locked. That ends only when
+   somebody removes the input or the route. **An output that took a device does not come back:** if that
+   is lost or taken, it has `Ended`. One that only offers a stream is `Suspended` while it has no
+   listener or no reservation. **Say `takes_a_device`** if others could use the device, such as a
+   speaker: the core then opens it only when an input that plays is routed to it, and drops it after
+   that. After a restart of the engine, no player starts and no device is taken.
+8. **One input, many routes:** the core reads an input once and shares it. Do not open it twice.
+9. **Settings are yours:** each kind brings its own, such as address, format and clock, as JSON. Refuse
+   what is wrong at once, with a word. `Control::settings` gives what is in force, with nothing left
+   open and without secrets. `Control::apply` changes everything or nothing; if you cannot do that while
+   it runs, leave it out, and the core opens another one. You can keep one object for both sides, behind
+   an `Arc`.
+10. Words for reasons and kinds are open: `[a-z][a-z0-9_]{0,63}`. No names, addresses or secrets in
+    them.
 
 ## What the core will do
 
-- **It holds the delay** that evens out late packets. An input passes frames on as soon as they are in order,
-  and calls a hole `Lost` after a short wait of its own.
+- **It holds the delay** that evens out late packets. An input passes frames on as soon as they are in
+  order, and calls a hole `Lost` after a short wait of its own.
 - **An output with a shared clock gets its frames without a hole,** already at the speed of that clock.
-- **One speed for each programme:** that of PTP or gPTP if one of its inputs or outputs uses it, or else of
-  this computer. `due_ns` follows it. For every other clock, the core adapts the rate, by the
-  `Adapter` of speaker-sync. That also goes for a second domain in one programme.
+- **Routes and mixing:** by the graph in [graph.md](graph.md). Each route has a gain. Several inputs to
+  one output are mixed. Changes to several routes are one step. AES3 has direct routes only: one input,
+  no gain, no mixing.
+- **Players** are inputs that the engine makes: files, a queue, play, pause, seek. So are announcements,
+  and later a mix. Only a player has a transport.
+- **One speed for all that are joined by routes:** that of PTP or gPTP if one of them uses it, or else
+  of this computer. `due_ns` follows it. For every other clock, a second domain too, the core adapts the
+  rate, by the `Adapter` of speaker-sync.
 - **A longer lead** counts from the next line, so that all outputs get a short gap together.
-- **The owner's correction** for one output glides by at most 1 ms a second within `due_ns`. For more, or with
-  `reference_ns`, that output alone gets a new line.
-- **Commands** from devices, OSC and NMOS go through one place in the engine, so that rights and rules are
-  the same for all.
+- **The owner's correction** for one output glides by at most 1 ms a second within `due_ns`. For more,
+  or with `reference_ns`, that output alone gets a new line.
+- **One API** for the app, Home Assistant, OSC, NMOS and agents, with lasting ids. Enabling, disabling,
+  and staged changes are its matter, not that of a kind.
 
 ## Not decided yet
 
-Finding devices and streams, how settings are changed and read back (NMOS needs one step that works or changes nothing), and video. Tell the owner of this file what you need, before you work around it.
+Finding devices and streams, and video. Tell the owner of this file what you need, before you work
+around it.

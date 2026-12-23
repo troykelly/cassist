@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What every kind of live input and output has in common. See `engine/io.md`.
 //!
-//! A programme has one clock and one endless count of frames. It takes sound from inputs and
-//! gives it to outputs. All times here are nanoseconds of `CLOCK_MONOTONIC` on this
+//! The engine is a router. Inputs and outputs exist on their own, and routes lead from any
+//! input to any outputs, or nowhere. The engine has one clock and one endless count of
+//! frames for all of them. All times here are nanoseconds of `CLOCK_MONOTONIC` on this
 //! computer, as in [`crate::broadcast_clock`]. Whoever has another clock converts it.
 //!
-//! **Nothing here waits.** The renderer calls these methods, so each does its network, its
-//! files and its devices elsewhere, on its own thread or task, and only passes on what is
-//! there already.
+//! Each has two sides. [`Input`] and [`Output`] belong to the renderer alone. **There,
+//! nothing waits:** network, files and devices are on a thread or task of their own.
+//! [`Control`] is for everybody else, at any time and from any thread.
 
 mod kinds;
 mod registry;
 
-pub use registry::{InputKind, OutputKind, Registry};
+pub use registry::{InputKind, Opened, OutputKind, Registry};
 
 use crate::broadcast_clock::Domain;
+use serde_json::Value;
 use std::{
     num::{NonZeroU16, NonZeroU32},
     sync::atomic::{AtomicU64, Ordering},
@@ -49,8 +51,9 @@ pub struct Format {
 /// Whose clock counts the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Clock {
-    /// The one of the programme itself, for example an output that is told when to play.
-    Programme,
+    /// The one of the engine itself: a player for files, or an output that is told when to
+    /// play.
+    Engine,
     /// A shared one, such as PTP or gPTP. Equal domains run at the same speed.
     Reference(Domain),
     /// The clock of one stream, such as CRF in Milan. Its times are written in those of the
@@ -164,14 +167,13 @@ pub enum Read {
     NewFormat,
 }
 
-/// One reader. If several programmes play the same input, the core reads it once and shares
-/// what it gets.
+/// What the renderer reads. It reads each input once, however many routes it has, and also if
+/// it has none.
 pub trait Input: Send {
     /// `None` until it is known. Changes only together with [`Read::NewFormat`].
     fn format(&self) -> Option<Format>;
     /// `None` until it is known, for example before a lock. Fixed within an epoch.
     fn clock(&self) -> Option<Clock>;
-    fn state(&self) -> State;
     /// Gives the next frames, at most as many as fit. Must not wait, allocate or fail: what
     /// is not there is [`Read::Empty`]. `into` has the coding of the format, and whole
     /// frames.
@@ -183,7 +185,7 @@ pub trait Input: Send {
 /// with an earlier line, is dropped unheard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Line {
-    /// The number of a frame in the programme. It only grows, over all lines.
+    /// The number of a frame of the engine. It only grows, over all lines.
     pub first: u64,
     /// When that frame is to be heard. A correction by the owner is in it already.
     pub due_ns: u64,
@@ -226,36 +228,58 @@ pub struct Listener {
     pub gaps: Option<u64>,
 }
 
-/// One for all that get the same sound, so that it is encoded once. It lasts while nobody
-/// listens, if others can come.
+/// What the renderer writes to. One for all that get the same sound, so that it is encoded
+/// once. It lasts while nobody listens, if others can come. Without a route it gets silence,
+/// or no blocks at all with AES3; see also [`OutputKind::takes_a_device`].
 pub trait Output: Send {
     fn format(&self) -> Format;
     fn clock(&self) -> Clock;
-    fn state(&self) -> State;
     /// How long before their time the frames must be here, for example the buffer of the
-    /// device. The programme waits for the slowest of its outputs. If it grows, that counts
-    /// only from the next line on.
+    /// device. Outputs that play the same input wait for the slowest of them. If it grows,
+    /// that counts only from the next line on.
     fn lead_ns(&self) -> u64;
     /// Comes before the first block, and whenever the even count breaks: after a pause, a
     /// jump of the clock, or a longer lead. Must not wait. `false` if it cannot follow.
     fn begin(&mut self, line: Line) -> bool;
     /// Must not wait, allocate or fail. `false` if there is no room: these frames are lost
-    /// for this output, and the programme and all others go on.
+    /// for this output, and all others go on.
     fn write(&mut self, block: Block<'_>) -> bool;
-    /// Passes on each listener that is there now. `false` if it cannot know whether anybody
-    /// listens, as with a plain multicast stream: it only sends.
+}
+
+/// The side for everybody but the renderer: the API, and whatever shows a state. May take a
+/// lock for a moment, but only `apply` may wait.
+pub trait Control: Send + Sync {
+    fn state(&self) -> State;
+    /// What is in force now, with everything filled in that was left open, such as an address
+    /// or a port. **Without secrets:** clients get it.
+    fn settings(&self) -> Value {
+        Value::Null
+    }
+    /// Changes to these settings while it runs. All or nothing, within about a second: after
+    /// an error, everything goes on as before. The same settings again start it anew. With
+    /// [`REOPEN`], the core opens another one, and then drops this one. So a kind that holds
+    /// something that exists once, such as a port, must do it here.
+    fn apply(&self, _settings: &Value) -> Result<(), Reason> {
+        Err(REOPEN)
+    }
+    /// For an output: passes on each listener that is there now. `false` if it cannot know
+    /// whether anybody listens, as with a plain multicast stream: it only sends.
     fn listeners(&self, _each: &mut dyn FnMut(Listener)) -> bool {
         false
     }
-    /// Of the device itself, from 0 to 1. `None` if it has none or it is not known.
+    /// Of the device itself, from 0 to 1. `None` if it has none or it is not known. The gain
+    /// of a route is another matter, and the core's.
     fn volume(&self) -> Option<f32> {
         None
     }
     /// Only passes on the wish. Whether it worked, `volume` shows. `false` if it cannot.
-    fn set_volume(&mut self, _volume: f32) -> bool {
+    fn set_volume(&self, _volume: f32) -> bool {
         false
     }
 }
+
+/// This kind cannot change while it runs.
+pub const REOPEN: Reason = Reason::new("reopen_needed");
 
 const CODING: Reason = Reason::new("coding_mismatch");
 const RATE: Reason = Reason::new("rate_mismatch");
@@ -279,7 +303,7 @@ pub fn is_transparent(
     }
     match (input_clock, output_clock) {
         // It takes the speed of whoever feeds it.
-        (_, Clock::Programme) => Ok(()),
+        (_, Clock::Engine) => Ok(()),
         (input, output) if input == output => Ok(()),
         _ => Err(CLOCK),
     }

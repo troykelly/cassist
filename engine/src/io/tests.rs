@@ -33,12 +33,6 @@ impl Input for Counting {
     fn clock(&self) -> Option<Clock> {
         self.is_known.then_some(PTP)
     }
-    fn state(&self) -> State {
-        match self.next {
-            12.. => State::Suspended(Reason::new("no_signal")),
-            _ => State::Running,
-        }
-    }
     fn read(&mut self, into: SamplesMut<'_>) -> Read {
         if !std::mem::replace(&mut self.is_known, true) {
             return Read::NewFormat;
@@ -87,14 +81,27 @@ impl Output for Keeping {
     fn clock(&self) -> Clock {
         PTP
     }
-    fn state(&self) -> State {
-        State::Running
-    }
     fn lead_ns(&self) -> u64 {
         1_000_000
     }
     fn begin(&mut self, line: Line) -> bool {
         self.0.lock().unwrap().is_empty() && line.reference_ns.is_some()
+    }
+    fn write(&mut self, block: Block<'_>) -> bool {
+        let Samples::Aes3(words) = block.samples else {
+            return false;
+        };
+        self.0.lock().unwrap().push((block.first, words.to_vec()));
+        true
+    }
+}
+
+/// The other side of both.
+struct Standing;
+
+impl Control for Standing {
+    fn state(&self) -> State {
+        State::Running
     }
     fn listeners(&self, each: &mut dyn FnMut(Listener)) -> bool {
         for id in 1..=2 {
@@ -107,31 +114,30 @@ impl Output for Keeping {
         }
         true
     }
-    fn write(&mut self, block: Block<'_>) -> bool {
-        let Samples::Aes3(words) = block.samples else {
-            return false;
-        };
-        self.0.lock().unwrap().push((block.first, words.to_vec()));
-        true
-    }
 }
 
 struct Maker(Got);
 
 impl InputKind for Maker {
-    fn open(&self, settings: &Value) -> Result<Box<dyn Input>, Reason> {
+    fn open(&self, settings: &Value) -> Result<Opened<dyn Input>, Reason> {
         let next = settings["first"].as_u64();
         let next = next.ok_or(Reason::new("settings_invalid"))?;
-        Ok(Box::new(Counting {
-            next,
-            is_known: false,
-        }))
+        Ok(Opened {
+            stream: Box::new(Counting {
+                next,
+                is_known: false,
+            }),
+            control: Arc::new(Standing),
+        })
     }
 }
 
 impl OutputKind for Maker {
-    fn open(&self, _: &Value, _: Format) -> Result<Box<dyn Output>, Reason> {
-        Ok(Box::new(Keeping(Arc::clone(&self.0))))
+    fn open(&self, _: &Value, _: Format) -> Result<Opened<dyn Output>, Reason> {
+        Ok(Opened {
+            stream: Box::new(Keeping(Arc::clone(&self.0))),
+            control: Arc::new(Standing),
+        })
     }
 }
 
@@ -151,14 +157,20 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
 
     let mut input = registry
         .open_input("test_67", &json!({"first": 0}))
-        .unwrap();
+        .unwrap()
+        .stream;
     assert_eq!(input.format(), None);
     let mut words = [0; 8];
     assert_eq!(input.read(SamplesMut::Aes3(&mut words)), Read::NewFormat);
     let format = input.format().unwrap();
-    let mut output = registry
+    assert!(!registry.takes_a_device("test_67"));
+    let Opened {
+        stream: mut output,
+        control,
+    } = registry
         .open_output("test_67", &Value::Null, format)
         .unwrap();
+    assert_eq!(control.apply(&json!({})), Err(REOPEN));
     let ends = |of: Format, clock| (of, clock);
     let route = is_transparent(
         ends(format, input.clock().unwrap()),
@@ -170,8 +182,12 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
         due_ns: 0,
         reference_ns: Some(1),
     }));
-    while input.state() == State::Running {
-        if let Read::Frames { first, frames, .. } = input.read(SamplesMut::Aes3(&mut words)) {
+    loop {
+        let read = input.read(SamplesMut::Aes3(&mut words));
+        if read == Read::Empty {
+            break;
+        }
+        if let Read::Frames { first, frames, .. } = read {
             let block = Block {
                 first,
                 due_ns: 0,
@@ -181,7 +197,7 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
         }
     }
     let mut listeners = Vec::new();
-    assert!(output.listeners(&mut |one| listeners.push(one.id)));
+    assert!(control.listeners(&mut |one| listeners.push(one.id)));
     assert_eq!(listeners, [1, 2]);
     let expected = [(0, (0..8).collect()), (8, (16..24).collect())];
     assert_eq!(*got.lock().unwrap(), expected);
@@ -196,7 +212,7 @@ fn aes3_goes_only_where_nothing_changes_it() {
         is_transparent(aes3, output).map_err(Reason::word)
     };
     assert_eq!(other(|_| ()), Ok(()));
-    assert_eq!(other(|to| to.1 = Clock::Programme), Ok(()));
+    assert_eq!(other(|to| to.1 = Clock::Engine), Ok(()));
     assert_eq!(
         other(|to| to.0.coding = Coding::Pcm),
         Err("coding_mismatch")
