@@ -46,7 +46,7 @@ the network to the player is not there.
 
 1. It asks the player for [the time](../engine/shared-time.md) five times a second.
 2. The card plays all the time, silence if there is nothing else. The speaker reads the
-   position of the card from `/proc/asound` about 50 times a second. So it knows when the next
+   position of the card from `/proc/asound` about 50 times a second, twice each time. So it knows when the next
    sample that it writes will be heard.
 3. It writes the sample that is due at that moment. How fast a program or a card starts
    does not matter.
@@ -60,7 +60,13 @@ the network to the player is not there.
 - If the sound is more than 5 ms off, for example after the network was away, the speaker
   jumps to the right sample, which can be heard.
 - The samples that reach the card are calculated between those of the file. They are not
-  the same bits.
+  the same bits. **High tones get a little quieter, and that comes and goes** several times
+  a second: up to 0.5 dB at 10 kHz and 2.5 dB at 15 kHz. Nobody has listened for it yet. A
+  better calculation can follow.
+- Some cards tell their position only in steps, for example once in 30 ms, or estimate it,
+  as USB cards do. The sound can then be off by a few milliseconds.
+- If the address of the player changes, start the speaker again with the new one. If only
+  this computer gets another address, the speaker finds the player again within seconds.
 - The position in `/proc/asound` ends at the card's driver. Delays after it, in the card,
   an amplifier or a wireless speaker, are unknown and not corrected.
 - It is silent while the time can be wrong by more than 10 ms.

@@ -1,7 +1,7 @@
 //! Cards, clocks and networks are made up here. Only the time questions use real
 //! sockets, on loopback. No sound card and no real timing is tested.
 use super::{
-    card::{has_stream_rate, is_owner, read_status, Status},
+    card::{is_owner, read_parameters, read_status, Status},
     *,
 };
 use crate::{
@@ -19,7 +19,7 @@ const RUNNING: &str = "state: RUNNING\nowner_pid   : 4711\n\
 
 #[test]
 fn reads_what_the_kernel_writes() {
-    let status = read_status(RUNNING).unwrap();
+    let status = read_status(RUNNING, RUNNING).unwrap();
     assert_eq!(status.played, 48_192);
     assert!(status.began.starts_with(b"519543.495415543\0"));
     assert!(is_owner(RUNNING, 4_711));
@@ -32,12 +32,24 @@ fn reads_what_the_kernel_writes() {
         RUNNING.replace("appl_ptr", "other"),
         RUNNING.replace("519543.495415543", &"5".repeat(33)),
     ] {
-        assert_eq!(read_status(&text), None, "{text}");
+        assert_eq!(read_status(&text, &text), None, "{text}");
     }
-    let parameters = "access: RW_INTERLEAVED\nformat: S16_LE\nrate: 48000 (48000/1)\n";
-    assert!(has_stream_rate(parameters));
-    assert!(!has_stream_rate(&parameters.replace("48000", "44100")));
-    assert!(!has_stream_rate("closed\n"));
+    let parameters = "access: RW_INTERLEAVED\nformat: S16_LE\nrate: 48000 (48000/1)\n\
+        period_size: 1440\nbuffer_size: 5760\n";
+    assert_eq!(read_parameters(parameters), Some((48_000, 1_440)));
+    assert_eq!(read_parameters("closed\n"), None);
+    assert_eq!(read_parameters(""), None);
+}
+
+#[test]
+fn a_reading_disturbed_by_a_write_is_not_used() {
+    // `aplay` wrote a period between the two values of one of the readings.
+    let torn = RUNNING.replace("appl_ptr    : 55488", "appl_ptr    : 56928");
+    let after = torn.replace("7296", "8736");
+    assert_eq!(read_status(RUNNING, &torn), None);
+    assert_eq!(read_status(&torn, &after).unwrap().played, 48_192);
+    let again = RUNNING.replace("519543.", "519544.");
+    assert_eq!(read_status(RUNNING, &again), None);
 }
 
 #[test]
@@ -45,6 +57,7 @@ fn steps_of_a_driver_do_not_shift_the_position() {
     let mut position = Position::default();
     let status = |began: u8, played| Status {
         began: [began; 32],
+        given: 0,
         played,
     };
     // The first frame was heard at one second. The driver moves by 192 frames.
@@ -68,6 +81,7 @@ fn a_slow_or_fast_card_is_found_where_it_is() {
             let played = now as f64 / 1e9 * rate;
             let status = Status {
                 began: [1; 32],
+                given: 0,
                 played: played as u64 / 192 * 192,
             };
             assert!(position.add(status, now));
@@ -214,8 +228,10 @@ impl Imitation {
     /// By how many frames each audible sample is late. Leaves out the few around
     /// the start of a climb, where the curve overshoots.
     fn late(&self) -> Vec<(f64, f64)> {
+        // Between silence and the first sound, the curve belongs to neither.
+        let first = self.heard.iter().position(|(_, value)| *value != 0);
         let mut late = Vec::new();
-        for &(at, value) in &self.heard {
+        for &(at, value) in &self.heard[first.unwrap_or(0) + 8..] {
             let due = (at - LEAD_NS as f64) * 48_000.0 / 1e9;
             let place = due.rem_euclid(CLIMB as f64);
             let edge = !(300.0..CLIMB as f64 - 300.0).contains(&place);
@@ -239,7 +255,8 @@ fn run(responder: &Responder, speakers: &mut [&mut Imitation], seconds: usize, l
                 speaker.ask(responder, player);
             }
             if !lost.contains(&index) {
-                speaker.insert(bytes);
+                let now = u64::try_from(player + speaker.ahead).unwrap();
+                speaker.stream.take(&Packet::parse(bytes).unwrap(), now);
             }
             speaker.play(player);
         }
@@ -318,4 +335,88 @@ fn silence_while_anything_is_unknown() {
     speaker.stream.fill(Some(later as i64), later, &mut block);
     assert_eq!(block, [0; BLOCK_BYTES]);
     assert_eq!(speaker.stream.cursor, None);
+}
+
+/// Any one packet of the stream, silent, by its place in it.
+fn packet_at(index: u64) -> Vec<u8> {
+    let frames = index * PACKET_FRAMES as u64;
+    let start = RtpStart {
+        ssrc: TIMELINE.ssrc,
+        sequence: 7_u16.wrapping_add(index as u16),
+        timestamp: TIMELINE.timestamp.wrapping_add(frames as u32),
+    };
+    let mut packetizer = Packetizer::new(format().unwrap(), 0, start);
+    let mut packet = Vec::new();
+    let pcm = [0.25; PACKET_FRAMES * 2];
+    let keep = |bytes: &[u8]| packet = bytes.to_vec();
+    packetizer
+        .push(0..PACKET_FRAMES as u64, &pcm, keep)
+        .unwrap();
+    packet
+}
+
+#[test]
+fn music_returns_after_a_pause_of_any_length() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    let mut packet = 0;
+    // The timestamps look older than the last ones for half of each day.
+    for hours in [0, 1, 12, 13, 24, 25, 100] {
+        packet += hours * 3_600 * 200;
+        let now = packet * 5 * MS;
+        speaker.ask(&responder, now as i64);
+        for next in packet..packet + 20 {
+            let bytes = packet_at(next);
+            speaker.stream.take(&Packet::parse(&bytes).unwrap(), now);
+        }
+        let mut block = [0; BLOCK_BYTES];
+        let heard = (now + LEAD_NS + 10 * MS) as i64;
+        speaker.stream.fill(Some(heard), now, &mut block);
+        assert!(speaker.stream.cursor.is_some(), "after {hours} hours");
+        assert_eq!(block[..2], 8_192_i16.to_le_bytes(), "after {hours} hours");
+        speaker.stream.cursor = None;
+    }
+}
+
+#[test]
+fn a_forged_packet_leads_nowhere() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    let first = 200_000;
+    let now = first * 5 * MS;
+    speaker.ask(&responder, now as i64);
+    // Seconds, hours and half a round of the timestamp ahead or behind.
+    for away in [200, 720_000, 8_900_000] {
+        for index in [first + away, first - away.min(first)] {
+            let bytes = packet_at(index);
+            speaker.stream.take(&Packet::parse(&bytes).unwrap(), now);
+            assert_eq!(speaker.stream.buffer.latest(TIMELINE.ssrc), None);
+        }
+    }
+    let bytes = packet_at(first);
+    speaker.stream.take(&Packet::parse(&bytes).unwrap(), now);
+    assert!(speaker.stream.buffer.latest(TIMELINE.ssrc).is_some());
+}
+
+#[test]
+fn two_speakers_on_one_computer_both_get_the_music() {
+    let sender = loop {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        if let Some(address) = Address::new(socket.local_addr().unwrap()) {
+            drop(socket);
+            break address;
+        }
+    };
+    let follower = Follower::connect(sender.time()).unwrap();
+    let mut speakers = [join(sender, &follower), join(sender, &follower)].map(Result::unwrap);
+    let group = sender.group(Ipv4Addr::LOCALHOST).unwrap();
+    let music = group.sender(sender.music(), 0, true).unwrap();
+    music.send(&packet_at(0)).unwrap();
+    for speaker in &mut speakers {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while speaker.receive_packet().unwrap().is_none() {
+            assert!(std::time::Instant::now() < end, "nothing arrived");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 }

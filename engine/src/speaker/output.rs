@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `aplay`, and the files in which the kernel describes the card it plays on.
 
-use super::card::{has_stream_rate, is_owner, read_status, Position};
-use crate::shared_time::RawClock;
+use super::card::{is_owner, read_parameters, read_status, Position};
+use crate::shared_time::{RawClock, SAMPLE_RATE};
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use std::{
     fs,
@@ -20,12 +20,16 @@ const PATIENCE: u32 = 100;
 /// One page: 21 ms. With what `aplay` holds, about 170 ms are on their way, so
 /// packets have more than 300 ms for the network.
 const PIPE_BYTES: i32 = 4_096;
+/// The kernel gives at least one page of its own size. With more than 85 ms in the
+/// pipe, too little of the time by which packets come early would be left.
+const MAX_PIPE_BYTES: i32 = 16_384;
 
 pub(super) struct Output {
     child: Child,
     pipe: ChildStdin,
-    /// The folder of the card, once found.
-    card: Option<PathBuf>,
+    pipe_frames: u64,
+    /// The folder of the card, once it is set up, and the length of its period.
+    card: Option<(PathBuf, u64)>,
     missed: u32,
 }
 
@@ -46,15 +50,20 @@ impl Output {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
         // From here on, dropping it ends the child.
-        let output = Self {
+        let mut output = Self {
             child,
             pipe,
+            pipe_frames: 0,
             card: None,
             missed: 0,
         };
         let flags = OFlag::from_bits_retain(fcntl(&output.pipe, FcntlArg::F_GETFL)?);
         fcntl(&output.pipe, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-        fcntl(&output.pipe, FcntlArg::F_SETPIPE_SZ(PIPE_BYTES))?;
+        let bytes = fcntl(&output.pipe, FcntlArg::F_SETPIPE_SZ(PIPE_BYTES))?;
+        if !(PIPE_BYTES..=MAX_PIPE_BYTES).contains(&bytes) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        output.pipe_frames = bytes as u64 / 4;
         Ok(output)
     }
 
@@ -66,9 +75,12 @@ impl Output {
         self.pipe.write(bytes)
     }
 
-    /// Reads where the card is.
+    /// Reads where the card is. `written` frames were given to `aplay` so far, or up
+    /// to `unsure` fewer.
     pub(super) fn look(
         &mut self,
+        written: u64,
+        unsure: u64,
         clock: &RawClock,
         position: &mut Position,
     ) -> Result<(), &'static str> {
@@ -76,23 +88,27 @@ impl Output {
             return Err("output_failed");
         }
         if self.card.is_none() {
-            self.card = find(Path::new(CARDS), self.child.id());
-            if let Some(card) = &self.card {
-                let parameters = fs::read_to_string(card.join("hw_params")).unwrap_or_default();
-                if parameters.starts_with("closed") || parameters.starts_with("no setup") {
-                    // Opened, but not ready yet.
-                    self.card = None;
-                } else if !has_stream_rate(&parameters) {
-                    return Err("card_rate_unsupported");
-                }
-            }
+            self.card = find(Path::new(CARDS), self.child.id())
+                .and_then(|card| {
+                    let text = fs::read_to_string(card.join("hw_params")).ok()?;
+                    let (rate, period) = read_parameters(&text)?;
+                    Some((card, rate, period))
+                })
+                .map(|(card, rate, period)| {
+                    if rate == SAMPLE_RATE {
+                        Ok((card, u64::from(period)))
+                    } else {
+                        Err("card_rate_unsupported")
+                    }
+                })
+                .transpose()?;
         }
-        let status = self
-            .card
-            .as_ref()
-            .and_then(|card| fs::read_to_string(card.join("status")).ok());
+        let status = self.card.as_ref().and_then(|(card, _)| {
+            let read = || fs::read_to_string(card.join("status")).ok();
+            read_status(&read()?, &read()?)
+        });
         let now = clock.now().map_err(|_| "output_failed")?;
-        let Some(status) = status.as_deref().and_then(read_status) else {
+        let Some(status) = status else {
             self.missed += 1;
             return if self.missed > PATIENCE {
                 Err("card_position_unknown")
@@ -101,6 +117,13 @@ impl Output {
             };
         };
         self.missed = 0;
+        // What is not in the card yet is in the pipe or in `aplay`. If more is
+        // missing, the card ran dry before the first look, and counts anew.
+        let period = self.card.as_ref().map_or(0, |(_, period)| *period);
+        let on_the_way = written.checked_sub(status.given);
+        if on_the_way.is_none_or(|frames| frames > self.pipe_frames + 2 * period + unsure) {
+            return Err("card_interrupted");
+        }
         if position.add(status, now) {
             Ok(())
         } else {

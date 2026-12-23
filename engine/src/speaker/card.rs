@@ -8,12 +8,25 @@ use crate::shared_time::SAMPLE_RATE;
 pub(super) struct Status {
     /// When it began to play, as text. Another value means that it began again.
     pub(super) began: [u8; 32],
-    /// Frames heard since then, as far as the driver knows.
+    /// Frames that `aplay` has given to it since then.
+    pub(super) given: u64,
+    /// Of these, the frames heard, as far as the driver knows.
     pub(super) played: u64,
 }
 
-/// `None` if the card does not play or the text is not understood.
-pub(super) fn read_status(text: &str) -> Option<Status> {
+/// Takes two readings, one straight after the other. `None` if the card does not
+/// play, the text is not understood, or `aplay` wrote to the card in between.
+///
+/// The kernel notes `delay` first and `appl_ptr` a little later. If `aplay` writes
+/// just then, they do not belong together, and the card seems a whole period
+/// further. `appl_ptr` only grows. So if both readings show the same, it was that
+/// also when the second `delay` was noted.
+pub(super) fn read_status(first: &str, second: &str) -> Option<Status> {
+    let (first, second) = (read_once(first)?, read_once(second)?);
+    ((first.began, first.given) == (second.began, second.given)).then_some(second)
+}
+
+fn read_once(text: &str) -> Option<Status> {
     let field = |name: &str| {
         text.lines().find_map(|line| {
             let (key, value) = line.split_once(':')?;
@@ -31,7 +44,11 @@ pub(super) fn read_status(text: &str) -> Option<Status> {
     // more than was given only for a moment after the start.
     let waiting: i64 = field("delay")?.parse().ok()?;
     let played = given.checked_add_signed(waiting.checked_neg()?)?;
-    Some(Status { began, played })
+    Some(Status {
+        began,
+        given,
+        played,
+    })
 }
 
 /// Whether the program with this number opened the card.
@@ -43,14 +60,16 @@ pub(super) fn is_owner(status: &str, process: u32) -> bool {
     })
 }
 
-/// Whether the card itself runs at the rate of the stream.
-pub(super) fn has_stream_rate(parameters: &str) -> bool {
-    parameters.lines().any(|line| {
-        line.strip_prefix("rate:")
-            .and_then(|value| value.split_whitespace().next())
-            .and_then(|value| value.parse().ok())
-            == Some(SAMPLE_RATE)
-    })
+/// Rate and length of a period in frames, from the file `hw_params`. `None` if the
+/// card is not set up yet.
+pub(super) fn read_parameters(text: &str) -> Option<(u32, u32)> {
+    let field = |name: &str| {
+        text.lines().find_map(|line| {
+            let value = line.strip_prefix(name)?;
+            value.split_whitespace().next()?.parse().ok()
+        })
+    };
+    Some((field("rate:")?, field("period_size:")?))
 }
 
 /// Looks kept: about half a second. The best one can be the oldest if the card is

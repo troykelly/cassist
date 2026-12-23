@@ -10,6 +10,9 @@ use crate::{
 /// that the place of a packet follows from its number across the wrap of that.
 const PACKETS: usize = 128;
 const BYTES: usize = PACKET_FRAMES * 4;
+const REACH: u32 = (PACKETS * PACKET_FRAMES) as u32;
+/// The same as a time.
+pub(super) const REACH_NS: i64 = PACKETS as i64 * 5_000_000;
 
 struct Slot {
     timestamp: u32,
@@ -43,21 +46,23 @@ impl Buffer {
         (own == ssrc).then_some(timestamp)
     }
 
-    /// Takes packets in any order. One of another stream begins anew.
+    /// Takes packets in any order. One of another stream begins anew, and so does one
+    /// far from the latest: the caller takes only what is due soon, so then nothing
+    /// came for a while.
     pub(super) fn insert(&mut self, packet: &Packet<'_>) {
         if packet.payload_type != PAYLOAD_TYPE || packet.payload.len() != BYTES {
             return;
         }
-        let same = self.latest.filter(|latest| latest.2 == packet.ssrc);
+        let ahead = |latest: u32| packet.timestamp.wrapping_sub(latest) as i32;
+        let same = self
+            .latest
+            .filter(|latest| latest.2 == packet.ssrc && ahead(latest.1).unsigned_abs() < REACH);
         if same.is_none() {
             self.slots.iter_mut().for_each(|slot| slot.used = false);
         }
-        // An old packet must neither lead the stream back nor replace a new one.
-        let ahead = same.map_or(1, |latest| packet.timestamp.wrapping_sub(latest.1) as i32);
-        if ahead > 0 {
+        // An older packet must not lead the stream back.
+        if same.is_none_or(|latest| ahead(latest.1) > 0) {
             self.latest = Some((packet.sequence, packet.timestamp, packet.ssrc));
-        } else if ahead.unsigned_abs() as usize >= PACKETS * PACKET_FRAMES {
-            return;
         }
         let slot = &mut self.slots[usize::from(packet.sequence) % PACKETS];
         slot.timestamp = packet.timestamp;

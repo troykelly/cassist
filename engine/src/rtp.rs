@@ -795,6 +795,16 @@ impl Group {
     /// This is a filter, not an authentication mechanism. Bind to the group,
     /// never to a wildcard (including on platforms where group bind fails).
     pub fn join(self, peer: SocketAddr) -> io::Result<MulticastReceiver> {
+        self.open(peer, false)
+    }
+
+    /// The same, but other sockets on this computer that also ask for it can join
+    /// the same group and port. Each of them then gets every datagram.
+    pub fn join_shared(self, peer: SocketAddr) -> io::Result<MulticastReceiver> {
+        self.open(peer, true)
+    }
+
+    fn open(self, peer: SocketAddr, shared: bool) -> io::Result<MulticastReceiver> {
         if peer.is_ipv4() != self.destination.is_ipv4()
             || peer.ip().is_multicast()
             || peer.ip().is_unspecified()
@@ -819,6 +829,7 @@ impl Group {
         } else {
             socket.set_multicast_all_v6(false)?;
         }
+        socket.set_reuse_address(shared)?;
         socket.bind(&self.destination.into())?;
         socket.set_nonblocking(true)?;
         match (self.destination, self.interface) {

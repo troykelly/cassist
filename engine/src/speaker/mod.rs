@@ -12,11 +12,11 @@ mod output;
 mod speed;
 
 use crate::{
-    rtp::MulticastReceiver,
+    rtp::{MulticastReceiver, Packet},
     shared_time::{Follower, Heard, RawClock, SAMPLE_RATE},
     speaker_stream::{Address, PACKET_FRAMES},
 };
-use buffer::Buffer;
+use buffer::{Buffer, REACH_NS};
 use card::Position;
 use nix::{
     errno::Errno,
@@ -39,6 +39,9 @@ const ASK_EVERY: u64 = 200 * MS;
 /// could come at the same moment of a step.
 const LOOK_EVERY: u64 = 21 * MS;
 const RETRY_AFTER: u64 = 1_000 * MS;
+/// After so long without an answer, the way to the player is looked for again: this
+/// computer may have another address by now, or a new network interface.
+const REJOIN_AFTER: u64 = 5_000 * MS;
 /// Written to the card at once: 21 ms, one page of the pipe.
 const BLOCK_FRAMES: usize = 1_024;
 const BLOCK_BYTES: usize = BLOCK_FRAMES * 4;
@@ -119,6 +122,20 @@ struct Stream {
 }
 
 impl Stream {
+    /// Takes a packet only if it is due soon. Otherwise one forged packet could lead
+    /// the stream to where no true one ever follows.
+    fn take(&mut self, packet: &Packet<'_>, now: u64) {
+        let due = self.follower.due(packet.ssrc, packet.timestamp, now);
+        let soon = due.zip(i64::try_from(now).ok()).is_some_and(|(due, now)| {
+            due.ns
+                .checked_sub(now)
+                .is_some_and(|wait| (0..REACH_NS).contains(&wait))
+        });
+        if soon {
+            self.buffer.insert(packet);
+        }
+    }
+
     /// The place in the stream that is due at local time `heard`.
     fn due_at(&self, heard: i64, now: u64) -> Option<Place> {
         let ssrc = self.follower.ssrc()?;
@@ -197,6 +214,8 @@ struct Speaker {
     ask_at: u64,
     look_at: u64,
     start_at: u64,
+    /// When to look for the way to the player again. Put off by each answer.
+    rejoin_at: u64,
     /// What was reported last, so that each change is reported once.
     reported: &'static str,
 }
@@ -204,15 +223,9 @@ struct Speaker {
 impl Speaker {
     fn new(options: Options) -> io::Result<Self> {
         let follower = Follower::connect(options.from.time())?;
-        // The kernel has chosen the interface that leads to the player.
-        let IpAddr::V4(local) = follower.socket().local_addr()?.ip() else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        let music = options.from.group(local)?.join(options.from.music())?;
+        let music = join(options.from, &follower)?;
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
-        let readable = |token| EpollEvent::new(EpollFlags::EPOLLIN, token);
-        epoll.add(music.socket(), readable(MUSIC))?;
-        epoll.add(follower.socket(), readable(TIME))?;
+        listen(&epoll, &music, &follower)?;
         Ok(Self {
             options,
             clock: RawClock::new()?,
@@ -228,6 +241,7 @@ impl Speaker {
             ask_at: 0,
             look_at: 0,
             start_at: 0,
+            rejoin_at: REJOIN_AFTER,
             reported: "",
         })
     }
@@ -235,8 +249,13 @@ impl Speaker {
     fn serve(&mut self) -> io::Result<()> {
         loop {
             let now = self.clock.now()?;
-            self.keep_time(now)?;
-            self.take_music();
+            self.keep_time(now);
+            if now >= self.rejoin_at {
+                self.rejoin_at = now + REJOIN_AFTER;
+                // Without a network, this fails until there is one again.
+                let _ = self.rejoin();
+            }
+            self.take_music(now);
             if let Err(category) = self.play(now) {
                 // The card or `aplay` failed. Everything else goes on.
                 self.stop_playing();
@@ -257,6 +276,15 @@ impl Speaker {
         }
     }
 
+    /// New sockets for the way that leads to the player now. Everything known about
+    /// its clock stays: only the answers may have been missing.
+    fn rejoin(&mut self) -> io::Result<()> {
+        self.stream.follower.reconnect()?;
+        self.music = join(self.options.from, &self.stream.follower)?;
+        // The old ones left `epoll` when they were closed.
+        listen(&self.epoll, &self.music, &self.stream.follower)
+    }
+
     fn tell(&mut self, category: &'static str) {
         if self.reported != category {
             self.reported = category;
@@ -264,13 +292,18 @@ impl Speaker {
         }
     }
 
-    fn keep_time(&mut self, now: u64) -> io::Result<()> {
+    fn keep_time(&mut self, now: u64) {
         for _ in 0..MAX_DATAGRAMS {
             let clock = &self.clock;
             match self.stream.follower.hear(|| clock.now()) {
                 Ok(Heard::Nothing) => break,
-                Ok(Heard::Answer { restarted: true }) => self.stream.cursor = None,
-                Ok(_) => {}
+                Ok(Heard::Answer { restarted }) => {
+                    self.rejoin_at = now + REJOIN_AFTER;
+                    if restarted {
+                        self.stream.cursor = None;
+                    }
+                }
+                Ok(Heard::Dropped) => {}
                 // The network is away. The next question shows whether it is back.
                 Err(_) => break,
             }
@@ -280,17 +313,13 @@ impl Speaker {
             let clock = &self.clock;
             let _ = self.stream.follower.ask(|| clock.now());
         }
-        Ok(())
     }
 
-    fn take_music(&mut self) {
-        let ssrc = self.stream.follower.ssrc();
+    fn take_music(&mut self, now: u64) {
         for _ in 0..MAX_DATAGRAMS {
             match self.music.receive_packet() {
-                Ok(Some(Ok(packet))) if Some(packet.ssrc) == ssrc => {
-                    self.stream.buffer.insert(&packet);
-                }
-                Ok(Some(_)) => {}
+                Ok(Some(Ok(packet))) => self.stream.take(&packet, now),
+                Ok(Some(Err(_))) => {}
                 Ok(None) | Err(_) => break,
             }
         }
@@ -328,7 +357,10 @@ impl Speaker {
         };
         if now >= self.look_at {
             self.look_at = now + LOOK_EVERY;
-            playing.output.look(&self.clock, &mut playing.position)?;
+            let unsure = BLOCK_FRAMES as u64;
+            playing
+                .output
+                .look(playing.written, unsure, &self.clock, &mut playing.position)?;
         }
         loop {
             if playing.given == BLOCK_BYTES {
@@ -352,6 +384,21 @@ impl Speaker {
         }
         Ok(())
     }
+}
+
+/// The kernel has chosen the interface that leads to the player.
+fn join(from: Address, follower: &Follower) -> io::Result<MulticastReceiver> {
+    let IpAddr::V4(local) = follower.socket().local_addr()?.ip() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    from.group(local)?.join_shared(from.music())
+}
+
+fn listen(epoll: &Epoll, music: &MulticastReceiver, follower: &Follower) -> io::Result<()> {
+    let readable = |token| EpollEvent::new(EpollFlags::EPOLLIN, token);
+    epoll.add(music.socket(), readable(MUSIC))?;
+    epoll.add(follower.socket(), readable(TIME))?;
+    Ok(())
 }
 
 #[cfg(test)]

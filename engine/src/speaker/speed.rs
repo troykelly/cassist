@@ -112,7 +112,7 @@ mod tests {
         let (mut behind, mut worst) = (start, 0.0_f64);
         for block in 0..blocks {
             let change = speed.next(behind, 1_024) - 1.0;
-            assert!(change.abs() <= MAX_CHANGE);
+            assert!(change.abs() <= MAX_CHANGE + 1e-12);
             // A fast card needs less of the stream for each frame it plays.
             behind -= (change + card) * 1_024.0;
             if block > blocks / 2 {

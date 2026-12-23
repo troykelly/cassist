@@ -434,6 +434,7 @@ struct Question {
 /// The speaker's side: follows the clock and the stream of one sender.
 pub struct Follower {
     socket: UdpSocket,
+    sender: SocketAddr,
     question: Option<Question>,
     /// Chosen by the sender when it starts. Another one is another clock.
     clock: Option<u64>,
@@ -443,6 +444,25 @@ pub struct Follower {
 
 impl Follower {
     pub fn connect(sender: SocketAddr) -> io::Result<Self> {
+        Ok(Self {
+            socket: Self::open(sender)?,
+            sender,
+            question: None,
+            clock: None,
+            estimator: Estimator::default(),
+            anchor: None,
+        })
+    }
+
+    /// Finds the way to the same sender again, for example from a new address of
+    /// this computer. Keeps what is known about its clock.
+    pub fn reconnect(&mut self) -> io::Result<()> {
+        self.socket = Self::open(self.sender)?;
+        self.question = None;
+        Ok(())
+    }
+
+    fn open(sender: SocketAddr) -> io::Result<UdpSocket> {
         let sender = local(sender)?;
         let any: IpAddr = if sender.is_ipv4() {
             Ipv4Addr::UNSPECIFIED.into()
@@ -453,13 +473,7 @@ impl Follower {
         // The kernel then drops whatever comes from another address or port.
         socket.connect(sender)?;
         socket.set_nonblocking(true)?;
-        Ok(Self {
-            socket,
-            question: None,
-            clock: None,
-            estimator: Estimator::default(),
-            anchor: None,
-        })
+        Ok(socket)
     }
 
     /// For waiting until it is readable.
