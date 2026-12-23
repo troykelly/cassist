@@ -259,6 +259,31 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         }
     }
 
+    @Test public void theTimeThatThePlayerAsksForCountsAlsoWhenAnUpdateIsNeeded() {
+        create(true).start();
+        connect("one");
+        link.lose(true);
+        cancelAtOnce = false;
+        advance(900_000);
+        player.stop();
+        player.start();
+        access(Access.UPDATE_NEEDED);
+        assertEquals(900_000, delay());
+        refuse(Refusal.UNAVAILABLE, 3_600_000);
+        assertEquals(3_600_000, delay());
+        cancelAtOnce = true;
+    }
+
+    /** After an unknown outcome the app asks again for the state, and still shows the old one. */
+    @Test public void aMalformedAnswerToASecondWatchIsNotLive() {
+        live();
+        unknown();
+        access(Access.LIVE);
+        link.lose(true);
+        access(Access.UPDATE_NEEDED);
+        assertEquals(900_000, delay());
+    }
+
     @Test public void aPlayerThatNeverWorkedAndCannotBeReadIsLeftAlone() {
         create(false).start();
         connect("one");

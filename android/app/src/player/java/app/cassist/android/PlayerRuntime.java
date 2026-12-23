@@ -330,7 +330,7 @@ final class PlayerRuntime {
         if (cause(error) instanceof Player.NotConnected refused && refused.retryAfterMs > 0) {
             askedToWait(refused.retryAfterMs);
             boolean later = notBefore == null || engineNotBefore - notBefore > 0;
-            if (trying || started && access == Access.WAITING && later) {
+            if (trying || started && later && (access == Access.WAITING || updateLater && access == Access.UPDATE_NEEDED)) {
                 trying = false;
                 waitForEngine();
             } else if (later) {
@@ -589,7 +589,7 @@ final class PlayerRuntime {
                 if (opening != null) {
                     dead = true;
                     this.malformed = malformed;
-                } else if (malformed && (trying || access == Access.LIVE)) cannotRead(access == Access.LIVE);
+                } else if (malformed && (trying || access == Access.LIVE)) cannotRead(!trying);
                 else if (malformed) { // the delay goes on
                     dropLink();
                     forgetState();
