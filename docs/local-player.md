@@ -235,7 +235,8 @@ Start the player, or run this as the user who started it.
 ```text
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT. Its --device must begin with plughw:.
+--lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
+Its --device must begin with plughw:.
 ```
 
 ```text
@@ -407,8 +408,8 @@ With `--state`, both run with limits, `aplay` only with a `--device` that begins
   also record from a microphone on this computer.
 
 If the limits for `aplay` cannot be set, there is no sound, and `status` says `output_limits`.
-Start the player again. If that does not help, start it without `--state` and `--lan-address`
-to hear music at once; read below first what that means for your key.
+Start the player again. If that does not help, start it without `--state`, `--lan-address` and
+`--lan-listener` to hear music at once; read below first what that means for your key.
 
 **What was tried with `aplay`:** version 1.2.14 on Debian 13, x86-64, with ALSA's virtual
 loopback card, also while ALSA converted the sound. Nothing was refused. **Not tried:** any
@@ -421,7 +422,7 @@ that fails, network control stays off until the next start: `lan_helpers_unclear
 computer may just have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
 took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
 tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution, or start the
-player without `--state` and `--lan-address` to hear music at once.
+player without `--state`, `--lan-address` and `--lan-listener` to hear music at once.
 
 The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64-bit ARM and
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
@@ -455,9 +456,9 @@ limits. Other programs may rely on exactly these keys: any change gets another `
 `--lan-listener none`, and without `--lan-address`. It opens no port and makes no key, keeps a
 state folder with a key shut. `aplay` needs a `plughw:` device for its limits here too. That is
 better than a start without `--state` for as long as there is a key. `status` mentions network
-control then only if the key may be in reach. It says `off` and the reason: one of those below,
-`state_directory_not_closed` if the folder could not be shut, or `state_directory_not_ready` or
-`lan_unavailable` if the player does not know.
+control then only if the key may be in reach. It says `off` and the worst reason:
+`state_directory_not_closed` if the folder could not be shut, `state_directory_not_ready` or
+`lan_unavailable` if the player does not know, or else one of those below.
 
 In two cases music plays without limits although `--state` is given. Network control is off in
 both, and `status` names them:
@@ -535,7 +536,7 @@ file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the stat
    If `cassist-state-old` already exists, use another unused name.
 3. Could such a file have left a program behind that runs as your user, now or later? It
    could read the new key too. If you cannot rule that out, start the player without
-   network control (without `--state` and `--lan-address`), only remove the player on each
+   network control (without `--state`, `--lan-address` and `--lan-listener`), only remove the player on each
    device, and stop here: skip steps 4 and 5.
 4. Start the player, for the installer's service with
    `systemctl --user start cassist-player`. It makes a new key, and no device is paired.

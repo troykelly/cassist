@@ -989,7 +989,7 @@ fn an_open_key_is_told_but_keeps_no_music_from_playing_without_network_control()
     };
     block_on(async {
         for (system, device, is_limited, expected) in [
-            (never, "plughw:0", false, HELPERS_NOT_PROTECTED),
+            (never, "plughw:0", false, "state_directory_not_closed"),
             (FREE, "default", true, "state_directory_not_closed"),
             (FREE, "plughw:0", true, "state_directory_not_closed"),
         ] {
@@ -1007,15 +1007,46 @@ fn an_open_key_is_told_but_keeps_no_music_from_playing_without_network_control()
         assert!(lan.off(&audio("plughw:0")).is_none());
 
         // Nothing lies open here, as there is no key.
-        for (device, expected) in [("plughw:0", None), ("default", Some(SOUND_NOT_DIRECT))] {
-            let lan = without_network_control(&home, FREE);
+        for (system, device, expected) in [
+            (FREE, "plughw:0", None),
+            (FREE, "default", Some(SOUND_NOT_DIRECT)),
+            (never, "plughw:0", Some(HELPERS_NOT_PROTECTED)),
+            (never, "default", Some(HELPERS_NOT_PROTECTED)),
+        ] {
+            let lan = without_network_control(&home, system);
             let helpers = lan.claim(&audio(device)).await;
             assert_eq!(off_reason(&lan, device, helpers).as_deref(), expected);
         }
     });
 }
 
-/// Also when nobody knows, for example because the disk hangs.
+/// The music does not wait for it any longer, but nobody knows whether the key lies open.
+#[test]
+fn a_start_that_takes_too_long_is_told_without_network_control() {
+    static HANGS: AtomicBool = AtomicBool::new(true);
+    let home = Home::new();
+    let hang = System {
+        try_limits: |_| {
+            while HANGS.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Trial::Work
+        },
+        ..FREE
+    };
+    block_on(async {
+        let lan = without_network_control(&home, hang);
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert!(helpers.limits.apply());
+        let locks = Arc::downgrade(&helpers.lifelines);
+        let reason = off_reason(&lan, "plughw:0", helpers);
+        assert_eq!(reason.as_deref(), Some(STATE_NOT_READY));
+        HANGS.store(false, Ordering::Relaxed);
+        until("the end of the slow start", || locks.strong_count() == 0).await;
+    });
+}
+
+/// Every way in which that can come about.
 #[test]
 fn a_folder_that_may_be_open_is_told_without_network_control() {
     let home = Home::new();

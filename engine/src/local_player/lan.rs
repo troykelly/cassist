@@ -356,13 +356,13 @@ pub(super) struct Off {
 }
 
 impl Off {
-    /// `None` if the key is out of reach of the helpers.
+    /// `None` only if it is known that the key is out of reach of the helpers.
     pub(super) fn report(&self) -> Option<LanReport> {
-        // An open folder comes before the sound: every program could get in there.
-        let reason = if !self.limits.apply() {
-            HELPERS_NOT_PROTECTED
-        } else if let Some(category) = self.open {
+        // The worst first: every program could get into an open folder.
+        let reason = if let Some(category) = self.open {
             category
+        } else if !self.limits.apply() {
+            HELPERS_NOT_PROTECTED
         } else if !self.is_direct {
             SOUND_NOT_DIRECT
         } else {

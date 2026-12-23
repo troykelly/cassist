@@ -788,7 +788,8 @@ To hear music again at once:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Start the player without the options --state and --lan-address.
+2. Start the player without the options --state, --lan-address and
+   --lan-listener.
 Then treat the key as exposed: on each device, remove the player. Network
 control cannot be used on this system, so do not pair again.",
             ),
@@ -809,9 +810,9 @@ busy, and starting the player again is enough.",
 Only if tracks fail and \"status\" shows decoder_limits: install the ffmpeg
 package of your distribution, then do steps 1 and 2 again.
 If that does not help, you can hear music without network control: do step 1,
-and start the player without the options --state and --lan-address. The key then
-counts as exposed: on each device, remove the player. Before you use network
-control again, restart this computer and use a new, empty state folder.",
+and start the player without --state, --lan-address and --lan-listener. The key
+then counts as exposed: on each device, remove the player. Before you use
+network control again, restart this computer and use a new, empty state folder.",
             ),
         ),
         "lan_sound_not_direct" => (
