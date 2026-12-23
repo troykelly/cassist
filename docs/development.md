@@ -196,6 +196,13 @@ later and `ANDROID_HOME` with platform 36 and build-tools 36.0.0. The Gradle wra
 every file that Gradle downloads must match a recorded SHA-256. The
 [Android app job](../.github/workflows/android-app.yml) runs the same script.
 
+`android/check-player PATH/cassist-engine` runs the app's pairing and connection code
+against the real player, without Android. It needs Linux, JDK 17 or later, Python and Perl.
+It uses a private network if the computer allows one, or else 127.0.0.1, and says which.
+The sound card is a stand-in, and so is the decoder unless you add
+`--ffmpeg /usr/bin/ffmpeg`, which makes and plays real FLAC, MP3 and M4A files. It ends with
+`CASSIST_ANDROID_REAL_PLAYER_OK` and the number of cases, or with an error.
+
 On ARM Linux, Gradle downloads its own `aapt2` for ARM, but the one in the SDK is for
 x86-64. The script needs one to read the finished APK. So unpack all of
 `aapt2-9.5.3-16666295-linux_arm64.jar` from Google Maven, make its `aapt2` executable, and
@@ -213,7 +220,8 @@ cd android
 The app has its sources in two places. `android/app/src/main/java` holds plain Java that
 compiles without Android resources, because the packaging probe below compiles every file
 there. `android/app/src/player` holds the manifest, the resources and all new code.
-The app is not usable yet: it cannot connect to a player. Its name in the repository,
+The app pairs with the [local player](local-player.md#pairing-devices), shows what plays, controls
+it and browses its folders. There is only a debug build so far. Its name in the repository,
 `example.synthetic.cassist`, is made up.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
@@ -373,7 +381,7 @@ It also runs the tests of the [local player](home-assistant.md):
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
 | `test_unreadable_file.py` | 4 | A pairing file that cannot be read: the way out and its repair |
 | `test_orphaned_key.py` | 10 | Cassist's files deleted before the player: the key goes later, and a repair says so |
-| `test_sound.py` | 2 | The judgement about sound in `test_real_engine.py` notices wrong, missing and repeated tracks |
+| `test_sound.py` | 7 | The judgement about sound in `test_real_engine.py` notices wrong, missing and repeated tracks |
 | `test_plugin_setup.py` | 1 | Core loads the real manifest and platforms. Plugin profile only |
 
 `bin/ha-client-check` names every test file with its smallest number of tests.

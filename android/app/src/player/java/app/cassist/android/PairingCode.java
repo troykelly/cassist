@@ -33,11 +33,14 @@ final class PairingCode {
     final byte[] envelope;
     final LocalOrigin origin;
     final String pin;
+    /** For {@link PairingFile#beginAttempt}. */
+    final String mark;
 
-    private PairingCode(byte[] envelope, LocalOrigin origin, String pin) {
+    private PairingCode(byte[] envelope, LocalOrigin origin, String pin, String mark) {
         this.envelope = envelope;
         this.origin = origin;
         this.pin = pin;
+        this.mark = mark;
     }
 
     /** The address must be the one in the code, so that a mistake in either is found here. */
@@ -73,10 +76,10 @@ final class PairingCode {
             var body = WatchJson.parse(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(envelope)).toString());
             WatchJson.fields(body, "version", "origin", "spkiSha256", "grant");
             WatchJson.number(body.get("version"), 1, 1);
-            WatchJson.string(body.get("grant"), PairingClient.SECRET);
+            String grant = WatchJson.string(body.get("grant"), PairingClient.SECRET);
             return new PairingCode(envelope,
                     LocalOrigin.parse(URI.create(WatchJson.string(body.get("origin"), "https://[a-z0-9.\\[\\]:-]+"))),
-                    WatchJson.string(body.get("spkiSha256"), PairingClient.SECRET));
+                    WatchJson.string(body.get("spkiSha256"), PairingClient.SECRET), PairingFile.grantHash(grant));
         } catch (IOException | IllegalArgumentException invalid) {
             throw new Invalid(Problem.CODE);
         }

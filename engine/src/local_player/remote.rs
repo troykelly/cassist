@@ -64,7 +64,7 @@ impl RemotePlayer {
                 .zip(status.track)
                 .map(|(instance, path)| TrackView {
                     instance,
-                    title: title_of_file(&path).to_owned(),
+                    title: title_of_track(&path).to_owned(),
                     position_ms: status.rendered_position_ms.min(MAX_POSITION_MS),
                     duration_ms: status.duration_ms,
                 }),
@@ -75,7 +75,7 @@ impl RemotePlayer {
             }),
             skipped: status.last_skipped.map(|(path, error)| SkippedView {
                 count: status.skipped,
-                last_title: title_of_file(&path).to_owned(),
+                last_title: title_of_track(&path).to_owned(),
                 last_error: error,
             }),
             error: status.error,
@@ -229,10 +229,14 @@ impl RemotePlayer {
 /// The copy of what a server has, or one file of it. If it is not copied yet, this
 /// begins that and refuses. Nothing plays by itself later.
 fn open_copy(library: &Library, path: &str) -> Result<Selection, &'static str> {
-    let (name, number) = service::ready(path)?;
+    let service::Copy { name, file, start } = service::ready(path)?;
     let folder = format!("{COPIES}{name}");
-    let opened = library.open_listed(&folder, true)?;
-    let (Some(number), Selection::Folder(files, _)) = (number, &opened) else {
+    let mut opened = library.open_listed(&folder, true)?;
+    let Selection::Folder(files, _) = &mut opened else {
+        return Ok(opened);
+    };
+    let Some(number) = file else {
+        files.begin_at(start);
         return Ok(opened);
     };
     // The names begin with their numbers, so they are in the server's order.
@@ -508,6 +512,22 @@ impl fmt::Debug for Entry {
             .debug_struct("Entry")
             .field("kind", &self.kind)
             .finish_non_exhaustive()
+    }
+}
+
+/// As the list shows it. The name of a copy begins with a number, which only keeps the
+/// order of the server.
+fn title_of_track(path: &str) -> &str {
+    let title = title_of_file(path);
+    match title.split_once(' ') {
+        Some((number, rest))
+            if path.starts_with(COPIES)
+                && !rest.is_empty()
+                && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => title,
     }
 }
 
@@ -1105,6 +1125,16 @@ mod tests {
             swap("aside", &path("track.flac"));
             assert_eq!(failure(&track).await, None);
         });
+    }
+
+    #[test]
+    fn only_a_copy_is_shown_without_its_number() {
+        let copy = |name: &str| title_of_track(&format!("{COPIES}0a/{name}")).to_owned();
+        assert_eq!(copy("1 Long.mp3"), "Long");
+        assert_eq!(copy("01 01 Part 1.mp3"), "01 Part 1");
+        assert_eq!(copy("1.mp3"), "1");
+        assert_eq!(title_of_track("album/1 first.flac"), "1 first");
+        assert_eq!(title_of_track("source/0a/1 first.flac"), "1 first");
     }
 
     #[test]

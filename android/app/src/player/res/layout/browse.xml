@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Boards 02, 03 and 08 of the library, commit f26c6054, without pictures: the player has none. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical">
+
+    <ListView
+        android:id="@+id/list"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:divider="@null"
+        android:fadeScrollbars="false"
+        android:listSelector="@android:color/transparent" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/edge" />
+
+    <!-- Below the list, so that it is always seen and no row moves when a text comes. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="20dp"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:id="@+id/message"
+            style="@style/Text"
+            android:layout_marginTop="12dp"
+            android:accessibilityLiveRegion="polite"
+            android:textColor="@color/ink"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/cancel_play"
+            style="@style/Button"
+            android:drawableStart="@drawable/ic_stop"
+            android:text="@string/stop"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/reconnect"
+            style="@style/Button.Primary"
+            android:text="@string/try_again"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/to_player"
+            style="@style/Button.Quiet"
+            android:layout_marginTop="4dp"
+            android:text="@string/back_to_player" />
+    </LinearLayout>
+</LinearLayout>

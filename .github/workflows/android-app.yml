@@ -5,11 +5,17 @@ on:
     paths:
       - '.github/workflows/android-app.yml'
       - 'android/**'
+      # The unit tests read these.
+      - 'api/app-wire/local-player.examples.json'
+      - 'custom_components/cassist/tests/upgrade_denial.json'
   push:
     branches: [main]
     paths:
       - '.github/workflows/android-app.yml'
       - 'android/**'
+      # The unit tests read these.
+      - 'api/app-wire/local-player.examples.json'
+      - 'custom_components/cassist/tests/upgrade_denial.json'
 
 permissions:
   contents: read

@@ -11,7 +11,7 @@ use crate::audiobookshelf::{Client, Error, Id, MediaType, Target};
 use account::Account;
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     io::{self, Write as _},
     net::IpAddr,
@@ -37,21 +37,31 @@ cassist-engine player source list --account FILE
 cassist-engine player source list --account FILE LIBRARY [PAGE]
 cassist-engine player source episodes --account FILE PODCAST
 cassist-engine player source fetch --account FILE --into FOLDER ITEM [EPISODE]
-\"add\" also takes --address IP and --ca CERTIFICATES.
+\"add\" also takes --address IP and --ca CERTIFICATES,
+and --allow-plain-http for a server in your own network that has only http://.
 Or keep one running, and then leave out --account:
 cassist-engine player source serve --account FILE --cache FOLDER [--limit GIB]
-cassist-engine player source play ITEM [EPISODE]";
+cassist-engine player source play [--from-start] ITEM [EPISODE]";
 const NOT_SHARED: Problem = "\
 The player does not find the copy. Start it with --source-cache and the same folder
 that the source service has after --cache. If it has that, run this again: the copy
 may just have been removed.";
+const OLD_PLAYER: Problem = "\
+The player is of an older version than this command. Restart the player.";
 const NOT_PLAYED: Problem = "\
 The copy is ready, but the player did not start it. To check the player, run:
 cassist-engine player status";
+const FROM_START: &str = "--from-start";
+const PLAIN_HTTP: &str = "--allow-plain-http";
+const FLAGS: [&str; 2] = [FROM_START, PLAIN_HTTP];
 /// In GiB.
 const DEFAULT_LIMIT: u64 = 20;
 const MAX_LIMIT: u64 = 16 * 1024;
 const INTERNAL: Problem = "This command could not start. Run it again.";
+const IN_THE_CLEAR: &str = "\
+Without encryption, anybody in your network can read the API key and what you play,
+and can use the key as you. Best give it to a user who may only read.
+";
 const STOPPED: Problem = "Stopped. Nothing was kept.";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -70,18 +80,25 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 struct Args {
     options: HashMap<String, String>,
     names: Vec<String>,
+    flags: HashSet<String>,
 }
 
 impl Args {
-    /// Each of `known` takes a value, and none may come twice.
+    /// Each of `known` takes a value, but for `FLAGS`. None may come twice.
     fn read(mut args: impl Iterator<Item = OsString>, known: &[&str]) -> Option<Self> {
         let mut read = Self {
             options: HashMap::new(),
             names: Vec::new(),
+            flags: HashSet::new(),
         };
         while let Some(arg) = args.next() {
             let arg = arg.into_string().ok()?;
-            if known.contains(&arg.as_str()) {
+            let is_known = known.contains(&arg.as_str());
+            if is_known && FLAGS.contains(&arg.as_str()) {
+                if !read.flags.insert(arg) {
+                    return None;
+                }
+            } else if is_known {
                 let value = args.next()?.into_string().ok()?;
                 if value.is_empty() || read.options.insert(arg, value).is_some() {
                     return None;
@@ -122,11 +139,11 @@ fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Cow<'st
     let command = args.next().ok_or(USAGE)?;
     let command = command.to_str().ok_or(USAGE)?;
     let known: &[&str] = match command {
-        "add" => &["--account", "--url", "--address", "--ca"],
+        "add" => &["--account", "--url", "--address", "--ca", PLAIN_HTTP],
         "list" | "episodes" => &["--account"],
         "fetch" => &["--account", "--into"],
         "serve" => &["--account", "--cache", "--limit"],
-        "play" => &[],
+        "play" => &[FROM_START],
         _ => return Err(USAGE.into()),
     };
     let args = Args::read(args, known).ok_or(USAGE)?;
@@ -201,29 +218,34 @@ fn with_account(command: &str, args: &Args, file: &Path) -> Result<String, Probl
 fn with_service(command: &str, args: &Args) -> Result<String, Cow<'static, str>> {
     use service::Request;
     let first = || args.library().map(|id| id.as_str().to_owned());
-    let request = match (command, args.names.len()) {
-        ("list", 0) => Request::Libraries {},
-        ("list", _) => Request::Items {
+    match (command, args.names.len()) {
+        ("list", 0) => service::ask(&Request::Libraries {}),
+        ("list", _) => service::ask(&Request::Items {
             library: first()?,
             page: args.page()?,
-        },
-        ("episodes", 1) => Request::Episodes { podcast: first()? },
-        ("play", 1 | 2) => Request::Copy {
-            item: first()?,
-            episode: args.id(1)?.map(|id| id.as_str().to_owned()),
-        },
-        _ => return Err(USAGE.into()),
-    };
-    let answer = service::ask(&request)?;
-    if command != "play" {
-        return Ok(answer);
+        }),
+        ("episodes", 1) => service::ask(&Request::Episodes { podcast: first()? }),
+        ("play", 1 | 2) => {
+            let episode = args.id(1)?.map(|id| id.as_str().to_owned());
+            let copy = service::copy(first()?, episode)?;
+            play(
+                &copy.name,
+                copy.start.filter(|_| !args.flags.contains(FROM_START)),
+            )
+        }
+        _ => Err(USAGE.into()),
     }
-    let path = format!("{COPIES}{answer}");
-    let played = super::client::ask(&protocol::Request::Play { path });
+}
+
+fn play(name: &str, start: Option<(usize, u64)>) -> Result<String, Cow<'static, str>> {
+    let path = format!("{COPIES}{name}");
+    let played = super::client::ask(&protocol::Request::Play { path, start });
     let error = played.map(|response| response.error);
     match error.as_ref().map(Option::as_deref) {
         Ok(None) => Ok(String::new()),
         Ok(Some("not_found")) => Err(NOT_SHARED.into()),
+        // It does not know the start.
+        Ok(Some("malformed_request")) => Err(OLD_PLAYER.into()),
         _ => Err(NOT_PLAYED.into()),
     }
 }
@@ -238,10 +260,15 @@ fn new_account(args: &Args) -> Result<Account, Problem> {
                 .map_err(|_| "--address needs an IP address.")
         })
         .transpose()?;
-    Account::new(url, address, args.path("--ca").as_deref())
+    let plain_http = args.flags.contains(PLAIN_HTTP);
+    Account::new(url, address, args.path("--ca").as_deref(), plain_http)
 }
 
 async fn add(client: &Client, account: &Account, file: &Path) -> Result<String, Problem> {
+    if account.is_plain_http() {
+        // Before the key is sent for the first time, also if the server refuses it.
+        let _ = io::stderr().write_all(IN_THE_CLEAR.as_bytes());
+    }
     // Before anything is saved, so that a wrong key is noticed now.
     let found = client.libraries().await.map_err(explain)?;
     account.save(file)?;
@@ -336,7 +363,7 @@ IDs of the podcast and of the episode."
         Error::Redirect => {
             "\
 The server sent this command to another address, which it does not follow.
-Add the account again with the final https address."
+Add the account again with the final address."
         }
         Error::Busy => "The server is still answering another request. Run this again.",
         Error::RateLimited => "The server asks to wait. Run this again in a few minutes.",
