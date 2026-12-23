@@ -140,7 +140,7 @@ for (['sockets', $sockets], ['pids', $$], ['ffmpeg.log', "@ARGV"]) {
 }
 my %arg = map { $ARGV[$_] => $ARGV[$_ + 1] } 0 .. $#ARGV - 1;
 open(my $track, '<', $arg{'-i'} =~ s/^file://r) or exit 1;
-my $end = <$track>;
+my $end = <$track> =~ s/^fLaC //r;
 # A real sample, with which the player tries out its decoder.
 $end = 1 if $end !~ /^\d+$/;
 my $frame = int(($arg{'-ss'} // 0) * 48000 + 0.5);
