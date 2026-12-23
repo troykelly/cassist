@@ -313,13 +313,17 @@ class PlayerLink:
             # The command of a cancelled caller has no answer yet. The engine
             # would refuse this one in the same way.
             return Reply("error", "rate_limited")
-        if slot != "stop" and self._messages.pace.delay(_PACE_MESSAGES) > 0:
+        if slot != "stop" and self.command_delay() > 0:
             # Not sent, but the same as if the engine had refused it.
             return Reply("error", "rate_limited")
         request = self._start(slot, wire.COMMAND, body)
         if request is None:
             return Reply("not_sent")
         return await self._wait(request)
+
+    def command_delay(self) -> float:
+        """How long until a command, apart from a stop, is not refused here."""
+        return self._messages.pace.delay(_PACE_MESSAGES)
 
     async def browse(self, id: str | None = None, cursor: str | None = None) -> Page:
         """Fetch one page of a folder; without ``id`` that is the library root.
