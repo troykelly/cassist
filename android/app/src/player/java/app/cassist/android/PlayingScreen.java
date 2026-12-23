@@ -1,6 +1,8 @@
 package app.cassist.android;
 
+import android.os.SystemClock;
 import android.view.View;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -8,7 +10,7 @@ import java.util.Locale;
 
 /** Shows one state of the player and reports what the user wants. It decides nothing itself. */
 final class PlayingScreen {
-    private static final int TICK_MS = 500;
+    private static final int TICK_MS = 1000;
     /** TalkBack and a keyboard move in steps and never say when they are done. */
     private static final int SETTLE_MS = 700;
 
@@ -53,6 +55,13 @@ final class PlayingScreen {
         previous.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.PREVIOUS)));
         next.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.NEXT)));
         stop.setOnClickListener(v -> home.command(Player.Command.of(Player.Kind.STOP)));
+        // Said when somebody asks. Setting it on the view would make TalkBack speak every second.
+        seek.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setStateDescription(times.getText());
+            }
+        });
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             private boolean touching;
             @Override public void onStartTrackingTouch(SeekBar bar) {
@@ -138,6 +147,8 @@ final class PlayingScreen {
         else if (snapshot.state() == Player.State.STOPPED) { title = R.string.nothing_title; body = R.string.nothing_text; }
         else if (model.viewOnly()) { title = R.string.view_only_title; body = R.string.view_only_text; }
         shown(root.findViewById(R.id.notice), title != 0);
+        boolean problem = snapshot != null && (model.stale() || model.unconfirmed() || snapshot.state() == Player.State.FAILED);
+        noticeTitle.setTextColor(root.getContext().getColor(problem ? R.color.warning : R.color.accent));
         text(noticeTitle, title == 0 ? null : root.getContext().getString(title));
         text(noticeText, body == 0 ? null : root.getContext().getString(body));
     }
@@ -177,7 +188,7 @@ final class PlayingScreen {
         var snapshot = model.snapshot();
         if (movingIn != 0 || snapshot == null || snapshot.track() == null) return;
         // Without a connection the estimate would run on without any evidence.
-        long at = !model.stale() ? PlayerPosition.estimate(snapshot, System.nanoTime()) : snapshot.track().positionMs();
+        long at = !model.stale() ? PlayerPosition.estimate(snapshot, SystemClock.elapsedRealtimeNanos()) : snapshot.track().positionMs();
         seek.setProgress((int) at);
         showTimes(at);
     }
@@ -187,8 +198,7 @@ final class PlayingScreen {
         if (song == null) return;
         String length = song.durationMs() == null
                 ? root.getContext().getString(R.string.position_unknown_length) : time(song.durationMs());
-        times.setText(root.getContext().getString(R.string.position_spoken, time(at), length));
-        seek.setStateDescription(times.getText());
+        text(times, root.getContext().getString(R.string.position_spoken, time(at), length));
     }
 
     static String time(long ms) {

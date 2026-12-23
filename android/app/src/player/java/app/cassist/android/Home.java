@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.ConnectivityManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import java.net.URI;
 import java.util.ArrayDeque;
 import java.util.concurrent.Executor;
@@ -81,7 +82,7 @@ final class Home {
                 if (pairing != null) {
                     var origin = LocalOrigin.parse(URI.create(pairing.origin()));
                     runtime = new PlayerRuntime(new PlayerLink.Opener(origin, pairing.pin(), pairing.bearer(), () -> binding,
-                            lane, new AndroidSilence()), new PlayerRuntime.Around(System::nanoTime, System::currentTimeMillis,
+                            lane, new AndroidSilence(), SystemClock::elapsedRealtimeNanos), new PlayerRuntime.Around(SystemClock::elapsedRealtimeNanos, System::currentTimeMillis,
                             Math::random, (delay, work) -> {
                                 handler.postDelayed(work, delay);
                                 return () -> handler.removeCallbacks(work);

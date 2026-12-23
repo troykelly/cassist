@@ -3,8 +3,10 @@ package app.cassist.android;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.pm.ApplicationInfo;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -26,6 +28,10 @@ public final class MainActivity extends Activity {
         // made-up data and can be photographed.
         if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0)
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        // The theme says so too, but Android can keep the old colour when the theme changes while the app runs.
+        boolean light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES;
+        int bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        getWindow().getDecorView().getWindowInsetsController().setSystemBarsAppearance(light ? bars : 0, bars);
         home = ((CassistApp) getApplication()).home();
         render();
     }
