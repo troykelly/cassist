@@ -21,6 +21,7 @@
   "tested": [
     "Every build plays a sound on Debian 12, for ARM and for x86-64, and compares every sample.",
     "The installed player was tested on Debian 13 with a virtual sound card: FLAC, MP3, M4A and WAV files, a folder without gaps, pause, seek and a restart.",
+    "With network control on, the sound was compared on Debian 13 with a virtual sound card. The player was started by hand there, not by the installer.",
     "The integration was tested with the real player on Home Assistant 2026.12.2 and 2026.10.4."
   ],
   "not_tested": [
