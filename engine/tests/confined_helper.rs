@@ -79,6 +79,9 @@ fn decoder(lifeline: &str) -> Command {
     helper("decoder", std::process::id(), lifeline)
 }
 
+/// The limits for `aplay`, which the player does not use yet.
+const OUTPUT: &str = "unmeasured-output";
+
 fn text(output: &Output) -> &str {
     std::str::from_utf8(&output.stdout).unwrap()
 }
@@ -90,6 +93,12 @@ fn pass_on(file: &impl AsFd) {
 
 #[test]
 fn a_helper_cannot_do_what_opens_the_key() {
+    for kind in ["decoder", OUTPUT] {
+        cannot_do_what_opens_the_key(kind);
+    }
+}
+
+fn cannot_do_what_opens_the_key(kind: &str) {
     let scratch = Scratch::new();
     let file = scratch.path("file");
     fs::write(&file, "x").unwrap();
@@ -101,9 +110,12 @@ fn a_helper_cannot_do_what_opens_the_key() {
     let process = number(libc::CLONE_NEWUSER | libc::SIGCHLD);
     let no_tmpfile = number(libc::O_TMPFILE | libc::O_RDWR);
     let folder = scratch.0.to_str().unwrap();
+    // SNDRV_CTL_IOCTL_ELEM_WRITE and SNDRV_PCM_IOCTL_READI_FRAMES.
+    let [volume, record] = [0xc4c8_5513_u32, 0x8018_4151].map(|request| request.to_string());
     // All of one type, for the lists below.
     let (here, file, new, player) = (&*here, &*file, &*new, &*player);
     let (process, no_tmpfile) = (&*process, &*no_tmpfile);
+    let (volume, record) = (&*volume, &*record);
     #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut attacks: Vec<(&str, libc::c_long, Vec<&str>)> = vec![
         // The mode of a closed folder, in every way there is.
@@ -191,6 +203,9 @@ fn a_helper_cannot_do_what_opens_the_key() {
             vec!["0", "4", "8192"],
         ),
         ("type", libc::SYS_ioctl, vec!["0", "21522", "a"]),
+        // A sound card: change a setting, such as the volume, and record.
+        ("volume", libc::SYS_ioctl, vec!["0", volume, "0"]),
+        ("record", libc::SYS_ioctl, vec!["0", record, "0"]),
         // PR_SET_PDEATHSIG and PR_SET_DUMPABLE, and unlocking.
         (
             "outlive the player",
@@ -226,19 +241,22 @@ fn a_helper_cannot_do_what_opens_the_key() {
     ];
     let mut calls = Vec::new();
     let mut expected = String::new();
+    // `aplay` opens the sound card like this. A filter cannot tell it from a file.
+    let is_open = |name: &str| name == "open to change" && kind == OUTPUT;
     let refused = attacks.iter().map(|attack| (attack, libc::ENOSYS));
     for ((name, call, arguments), error) in refused.chain(allowed.iter().map(|call| (call, 0))) {
         let mut parts = vec![(*name).to_owned(), call.to_string()];
         parts.extend(arguments.iter().map(|argument| (*argument).to_owned()));
         calls.push(parts.join(","));
+        let error = if is_open(name) { 0 } else { error };
         expected.push_str(&format!("{name} {error}\n"));
     }
-    let output = decoder("no-lifeline")
+    let output = helper(kind, std::process::id(), "no-lifeline")
         .args([PERL, "-e", CALLS])
         .arg(calls.join(";"))
         .output()
         .unwrap();
-    assert_eq!(text(&output), expected);
+    assert_eq!(text(&output), expected, "{kind}");
     assert!(output.status.success());
     assert_eq!(fs::read(file).unwrap(), b"x");
     assert_eq!(mode(file), 0o600);
@@ -247,6 +265,75 @@ fn a_helper_cannot_do_what_opens_the_key() {
 
 fn mode(path: &str) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// **A known gap, not a protection.** Whoever takes over `aplay` can change what its
+/// user can read and write, such as `~/.bashrc`. Only the installed service closes
+/// that, because the home is read-only there. This does not test the service.
+#[test]
+fn an_output_can_change_a_file_but_neither_make_nor_empty_one() {
+    let scratch = Scratch::new();
+    let (file, new) = (scratch.path(".bashrc"), scratch.path("new"));
+    // Like the file in memory that a backup goes through.
+    let shut = scratch.path("backup");
+    for (path, mode) in [(&file, 0o644), (&shut, 0o200)] {
+        fs::write(path, "original").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let script = r#"use Fcntl;
+        my ($file, $new, $shut) = @ARGV;
+        my $open;
+        print sysopen($open, $file, O_RDWR) && syswrite($open, 'changed!') ? 1 : 0;
+        print sysopen($open, $file, O_WRONLY) ? 1 : 0;
+        print sysopen($open, $file, O_RDWR | O_TRUNC) ? 1 : 0;
+        print sysopen($open, $new, O_RDWR | O_CREAT, 0600) ? 1 : 0;
+        print sysopen($open, $shut, O_WRONLY) ? 1 : 0;"#;
+    let run = |mut command: Command| {
+        let output = command.args([PERL, "-e", script, &file, &new, &shut]);
+        text(&output.output().unwrap()).to_owned()
+    };
+    assert_eq!(
+        run(helper(OUTPUT, std::process::id(), "no-lifeline")),
+        "10000"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"changed!");
+    assert!(!Path::new(&new).exists());
+    fs::write(&file, "original").unwrap();
+    assert_eq!(run(decoder("no-lifeline")), "00000");
+    assert_eq!(fs::read(&file).unwrap(), b"original");
+    // Without limits, all of it works, so the script itself is right.
+    assert_eq!(run(Command::new("/usr/bin/env")), "11111");
+}
+
+/// Nothing here is a sound card, so an allowed request is refused by the file.
+#[test]
+fn an_output_gets_the_requests_of_a_sound_card() {
+    // Version, the card's name, settings, position, start and play.
+    let allowed = [
+        0x8004_4100_u32,
+        0x8178_5501,
+        0xc260_4111,
+        0xc088_4123,
+        0x4142,
+        0x4018_4150,
+    ];
+    let name = |request: &u32| format!("{request:x}");
+    let calls: Vec<_> = allowed
+        .iter()
+        .map(|request| format!("{},{},0,{request},0", name(request), libc::SYS_ioctl))
+        .collect();
+    for (kind, error) in [(OUTPUT, libc::ENOTTY), ("decoder", libc::ENOSYS)] {
+        let output = helper(kind, std::process::id(), "no-lifeline")
+            .args([PERL, "-e", CALLS])
+            .arg(calls.join(";"))
+            .output()
+            .unwrap();
+        let expected: String = allowed
+            .iter()
+            .map(|request| format!("{} {error}\n", name(request)))
+            .collect();
+        assert_eq!(text(&output), expected, "{kind}");
+    }
 }
 
 /// Otherwise the attacks above could all be refused for another reason.
@@ -297,18 +384,20 @@ fn a_helper_gets_no_other_open_file_and_keeps_its_lifeline() {
         format!("range,{},3,1000,0", libc::SYS_close_range),
         format!("close another,{close},0"),
     ];
-    let output = decoder(&format!("{lifeline},{second}"))
-        .args([PERL, "-e", CALLS])
-        .arg(calls.join(";"))
-        .output()
-        .unwrap();
     let (bad, unknown) = (libc::EBADF, libc::ENOSYS);
     let expected = format!(
         "secret {bad}\nclose lifeline {unknown}\ndrop lifeline {unknown}\n\
          close second {unknown}\ndrop second {unknown}\n\
          copy lifeline {unknown}\nreplace lifeline {unknown}\nrange {unknown}\nclose another 0\n"
     );
-    assert_eq!(text(&output), expected);
+    for kind in ["decoder", OUTPUT] {
+        let output = helper(kind, std::process::id(), &format!("{lifeline},{second}"))
+            .args([PERL, "-e", CALLS])
+            .arg(calls.join(";"))
+            .output()
+            .unwrap();
+        assert_eq!(text(&output), expected, "{kind}");
+    }
 }
 
 /// A known gap, not a protection: a helper without limits can free the locks for
