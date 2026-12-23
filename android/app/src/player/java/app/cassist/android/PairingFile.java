@@ -1,0 +1,307 @@
+package app.cassist.android;
+
+import java.io.File;
+import java.io.IOException;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
+import javax.crypto.Cipher;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+/**
+ * The private file with at most one pairing, and with marks for the codes that may have been sent.
+ *
+ * <p>Every method blocks on the disk and on the key store. Call them on one worker thread, never on
+ * the main thread. Use one object per folder.
+ *
+ * <p>The marks are for a crash or a lost answer: the player may then hold a pairing that this app
+ * does not know. A code is marked before it is sent, and a marked code is never sent again.
+ *
+ * <p>Each change replaces the whole file, or leaves the old one as it was. A file that cannot be
+ * read is never taken for an empty one and never overwritten: only {@link #forget} removes it.
+ */
+class PairingFile {
+    /** Where the key lives. It never leaves this interface in a readable form on a real device. */
+    interface Key {
+        /** Returns null if there is no key and none is to be created. An error is not "no key". */
+        SecretKey get(boolean create) throws GeneralSecurityException, IOException;
+        /** No error if there is no key. */
+        void delete() throws GeneralSecurityException, IOException;
+    }
+
+    enum State { EMPTY, PAIRED, UNREADABLE }
+
+    /**
+     * What is stored. The pairing is null unless the state is PAIRED.
+     *
+     * <p>With an open attempt, a pairing that this app does not know may be on the player. Nobody
+     * can rule that out for an unreadable file, so its attempt always counts as open.
+     */
+    record Stored(State state, Pairing pairing, boolean attemptOpen) {}
+
+    /** Checked on creation, and without private content in its errors and its text. */
+    record Pairing(String origin, String pin, String bearer, String permission, long expiresAtUnixSeconds,
+                   long pairedAtUnixSeconds, boolean wasLive) {
+        Pairing {
+            if (!isOrigin(origin) || !matches(pin, PairingClient.SECRET) || !matches(bearer, PairingClient.SECRET) ||
+                    !matches(permission, "read|control") || expiresAtUnixSeconds < 1 || expiresAtUnixSeconds > MAX_TIME ||
+                    pairedAtUnixSeconds < 0 || pairedAtUnixSeconds > MAX_TIME)
+                throw new IllegalArgumentException("Invalid pairing");
+        }
+
+        private static boolean isOrigin(String text) {
+            if (text == null) return false;
+            try {
+                LocalOrigin.parse(URI.create(text));
+                return true;
+            } catch (IllegalArgumentException invalid) {
+                return false; // Without the cause, which quotes the input.
+            }
+        }
+
+        private Pairing live() {
+            return new Pairing(origin, pin, bearer, permission, expiresAtUnixSeconds, pairedAtUnixSeconds, true);
+        }
+
+        @Override public String toString() { return "Pairing"; }
+    }
+
+    /** A change that was refused, or that is not proven to be on disk. */
+    static final class Failed extends Exception {
+        private static final long serialVersionUID = 1L;
+        enum Reason {
+            /** This code may have been sent before. */
+            SENT_BEFORE,
+            /** The owner has not yet confirmed what an earlier attempt may have left behind. */
+            ATTEMPT_OPEN,
+            /** The file cannot be read, so it was not replaced. */
+            UNREADABLE,
+            /** The disk or the key store failed. {@link #load} tells what is stored now. */
+            NOT_SAVED
+        }
+        final Reason reason;
+        // Without the cause: its text can hold a path.
+        private Failed(Reason reason) {
+            super("Pairing file: " + reason.name().toLowerCase(Locale.ROOT));
+            this.reason = reason;
+        }
+    }
+
+    /** The points at which a test can stop a change. */
+    enum Step { WRITE, SYNC, RENAME, SYNC_FOLDER, DELETE_FILE, DELETE_KEY }
+
+    private static final long MAX_TIME = 9_007_199_254_740_991L;
+    private static final int VERSION = 1, IV = 12, TAG = 16, SENT_LIMIT = 8, SIZE_LIMIT = 4096;
+    private static final String HASH = "[0-9a-f]{64}";
+    private static final byte[] PURPOSE =
+            ("app.cassist.android/pairing/" + VERSION).getBytes(StandardCharsets.US_ASCII);
+
+    /** The newest mark is the last one, and the only one that can be open. */
+    private record Content(Pairing pairing, List<String> sent, boolean open) {}
+
+    private final Path folder, file, temporary;
+    private final Key key;
+
+    /** The app gives its folder without backup: a copy on another device would lack the key. */
+    PairingFile(File folder, Key key) {
+        this.folder = folder.toPath();
+        this.file = this.folder.resolve("pairing");
+        this.temporary = this.folder.resolve("pairing.new");
+        this.key = key;
+    }
+
+    /** The mark for a code: safe to store, because the grant is a long random value. */
+    static String grantHash(String grant) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(grant.getBytes(StandardCharsets.UTF_8));
+            var text = new StringBuilder(2 * hash.length);
+            for (byte b : hash) text.append(Character.forDigit(b >> 4 & 15, 16)).append(Character.forDigit(b & 15, 16));
+            return text.toString();
+        } catch (GeneralSecurityException missing) {
+            throw new IllegalStateException("No SHA-256");
+        }
+    }
+
+    /** Never fails: damage of any kind is UNREADABLE. */
+    synchronized Stored load() {
+        try {
+            Files.deleteIfExists(temporary); // Left by a crash. Its change never happened.
+        } catch (IOException | RuntimeException ignored) {
+            // It is never read, and the next change needs it gone and reports it.
+        }
+        try {
+            Content content = read();
+            return new Stored(content.pairing == null ? State.EMPTY : State.PAIRED, content.pairing, content.open);
+        } catch (Failed unreadable) {
+            return new Stored(State.UNREADABLE, null, true);
+        }
+    }
+
+    /** Call before a code is sent, and send it only if this returns. The old pairing stays valid. */
+    synchronized void beginAttempt(String grantHash) throws Failed {
+        if (!matches(grantHash, HASH)) throw new IllegalArgumentException("Invalid mark");
+        Content old = read();
+        if (old.sent.contains(grantHash)) throw new Failed(Failed.Reason.SENT_BEFORE);
+        if (old.open) throw new Failed(Failed.Reason.ATTEMPT_OPEN);
+        var sent = new ArrayList<>(old.sent);
+        sent.add(grantHash);
+        if (sent.size() > SENT_LIMIT) sent.remove(0);
+        write(new Content(old.pairing, sent, true));
+    }
+
+    /**
+     * The attempt left nothing on the player, or the owner has chosen "Done" for what it may have
+     * left. Its code stays marked as sent.
+     */
+    synchronized void endAttempt() throws Failed {
+        Content old = read();
+        if (old.open) write(new Content(old.pairing, old.sent, false));
+    }
+
+    /** Replace the old pairing and close the attempt, in one write. */
+    synchronized void save(Pairing pairing) throws Failed {
+        java.util.Objects.requireNonNull(pairing);
+        write(new Content(pairing, read().sent, false));
+    }
+
+    /** Note that the pairing has worked. Writes once per pairing. */
+    synchronized void markLive() throws Failed {
+        Content old = read();
+        if (old.pairing != null && !old.pairing.wasLive) write(new Content(old.pairing.live(), old.sent, old.open));
+    }
+
+    /**
+     * Delete everything, also an unreadable file and all marks. Safe to repeat after a failure.
+     *
+     * <p>If the file cannot be deleted, the key still goes, and the file is of no use without it.
+     */
+    synchronized void forget() throws Failed {
+        boolean failed = false;
+        try {
+            before(Step.DELETE_FILE);
+            Files.deleteIfExists(temporary);
+            Files.deleteIfExists(file);
+            syncFolder();
+        } catch (IOException | RuntimeException failure) { failed = true; }
+        try {
+            before(Step.DELETE_KEY);
+            key.delete();
+        } catch (IOException | GeneralSecurityException | RuntimeException failure) { failed = true; }
+        if (failed) throw new Failed(Failed.Reason.NOT_SAVED);
+    }
+
+    /** For tests: throw here to fail or to crash. */
+    void before(Step step) throws IOException {}
+
+    private Content read() throws Failed {
+        byte[] plain = null;
+        try {
+            byte[] bytes;
+            try {
+                if (Files.size(file) > SIZE_LIMIT) throw new IOException("Too long");
+                bytes = Files.readAllBytes(file);
+            } catch (NoSuchFileException nothing) {
+                return new Content(null, List.of(), false);
+            }
+            if (bytes.length < 1 + IV + TAG || bytes[0] != VERSION) throw new IOException("Unknown format");
+            SecretKey secret = key.get(false);
+            if (secret == null) throw new IOException("No key");
+            var cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(8 * TAG, bytes, 1, IV));
+            cipher.updateAAD(PURPOSE);
+            plain = cipher.doFinal(bytes, 1 + IV, bytes.length - 1 - IV);
+            return decode(plain);
+        } catch (IOException | GeneralSecurityException | RuntimeException damaged) {
+            throw new Failed(Failed.Reason.UNREADABLE);
+        } finally {
+            if (plain != null) Arrays.fill(plain, (byte) 0);
+        }
+    }
+
+    /** Callers have read the file before, so a missing key here means that there is no file. */
+    private void write(Content content) throws Failed {
+        byte[] plain = encode(content);
+        try {
+            var cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key.get(true)); // The cipher makes a new random IV.
+            cipher.updateAAD(PURPOSE);
+            byte[] secret = cipher.doFinal(plain), iv = cipher.getIV();
+            if (iv.length != IV) throw new GeneralSecurityException("Unexpected IV");
+            var bytes = ByteBuffer.allocate(1 + IV + secret.length).put((byte) VERSION).put(iv).put(secret);
+            bytes.flip();
+            Files.deleteIfExists(temporary);
+            try (var out = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                before(Step.WRITE);
+                while (bytes.hasRemaining()) out.write(bytes);
+                before(Step.SYNC);
+                out.force(true);
+            }
+            before(Step.RENAME);
+            Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE);
+            syncFolder();
+        } catch (IOException | GeneralSecurityException | RuntimeException failure) {
+            try { Files.deleteIfExists(temporary); }
+            catch (IOException | RuntimeException ignored) {} // load() tries again.
+            throw new Failed(Failed.Reason.NOT_SAVED);
+        } finally {
+            Arrays.fill(plain, (byte) 0);
+        }
+    }
+
+    /** Without this, a power failure can take back a rename or a deletion. */
+    private void syncFolder() throws IOException {
+        before(Step.SYNC_FOLDER);
+        try (var opened = FileChannel.open(folder, StandardOpenOption.READ)) { opened.force(true); }
+    }
+
+    /** No value needs an escape: each one has passed its pattern. */
+    private static byte[] encode(Content content) {
+        var text = new StringBuilder("{\"sent\":[");
+        for (int i = 0; i < content.sent.size(); i++)
+            text.append(i == 0 ? "\"" : ",\"").append(content.sent.get(i)).append('"');
+        text.append("],\"open\":").append(content.open).append(",\"pairing\":");
+        Pairing p = content.pairing;
+        if (p == null) text.append("null");
+        else text.append("{\"origin\":\"").append(p.origin).append("\",\"pin\":\"").append(p.pin)
+                .append("\",\"bearer\":\"").append(p.bearer).append("\",\"permission\":\"").append(p.permission)
+                .append("\",\"expiresAt\":").append(p.expiresAtUnixSeconds).append(",\"pairedAt\":").append(p.pairedAtUnixSeconds)
+                .append(",\"wasLive\":").append(p.wasLive).append('}');
+        return text.append('}').toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static Content decode(byte[] plain) throws IOException {
+        var body = WatchJson.parse(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(plain)).toString());
+        WatchJson.fields(body, "sent", "open", "pairing");
+        var sent = new ArrayList<String>();
+        for (Object mark : WatchJson.list(body.get("sent"), SENT_LIMIT)) sent.add(WatchJson.string(mark, HASH));
+        boolean open = flag(body.get("open"));
+        if (open && sent.isEmpty()) throw WatchJson.bad();
+        if (body.get("pairing") == null) return new Content(null, sent, open);
+        var p = WatchJson.obj(body.get("pairing"));
+        WatchJson.fields(p, "origin", "pin", "bearer", "permission", "expiresAt", "pairedAt", "wasLive");
+        return new Content(new Pairing(WatchJson.string(p.get("origin"), ".+"), WatchJson.string(p.get("pin"), ".+"),
+                WatchJson.string(p.get("bearer"), ".+"), WatchJson.string(p.get("permission"), ".+"),
+                WatchJson.number(p.get("expiresAt"), 1, MAX_TIME), WatchJson.number(p.get("pairedAt"), 0, MAX_TIME),
+                flag(p.get("wasLive"))), sent, open);
+    }
+
+    private static boolean flag(Object value) throws IOException {
+        if (!(value instanceof Boolean flag)) throw WatchJson.bad();
+        return flag;
+    }
+
+    private static boolean matches(String text, String pattern) { return text != null && text.matches(pattern); }
+}
