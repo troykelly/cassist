@@ -31,14 +31,13 @@ content and library information. The controller does not send those services
 your provider credentials. Playback does not pass through Cassist cloud
 services.
 
-## Planned offline simulation
+## Simulated player
 
-The planned app will offer a clearly labeled simulated connection to all users.
-It will show synthetic sessions, queue entries, and library data. It will not
-need an account, credentials, devices, network access, or an entitlement. The
-design calls for explicit entry, reset to the synthetic starting state, and
-exit without carrying simulated data into a real connection. These are plans,
-not features of the reviewed controller code.
+This part was added after the reviewed source revision that the rest of this text describes.
+
+People without a player can try the app with a simulated one. It shows made-up folders and
+tracks, and makes no sound. It needs no account, player, network or permission. It stores nothing,
+sends nothing, and shares no data with a real connection.
 
 ## Sign-in, remote features, payments, and diagnostics
 

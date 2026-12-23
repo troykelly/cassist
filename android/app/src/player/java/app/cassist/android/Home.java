@@ -14,7 +14,7 @@ import java.util.function.Supplier;
 
 /** The one paired player, and what the user is doing. Everything runs on the main thread. */
 final class Home {
-    enum Page { PLAYER, PAIR, BROWSE, OPTIONS, REMOVE }
+    enum Page { PLAYER, PAIR, BROWSE, OPTIONS, REMOVE, SIMULATION }
 
     /** What the user saw last of a folder. */
     private record Level(String id, int row, int offset) { }
@@ -62,16 +62,20 @@ final class Home {
     /** The first row that is visible in the open folder. <code>opened</code> changes when a screen must go there. */
     int row, offset, opened;
 
+    static PlayerRuntime.Around around(Handler handler) {
+        return new PlayerRuntime.Around(SystemClock::elapsedRealtimeNanos, System::currentTimeMillis, Math::random,
+                (delay, work) -> {
+                    handler.postDelayed(work, delay);
+                    return () -> handler.removeCallbacks(work);
+                });
+    }
+
     Home(Context context) { this(context, new Handler(Looper.getMainLooper()), context.getSystemService(ConnectivityManager.class)); }
 
     private Home(Context context, Handler handler, ConnectivityManager connectivity) {
         this(new PairingFile(context.getNoBackupFilesDir(), new AndroidKeyStoreKey()), new HomeNetwork(connectivity, handler),
                 new HomeNetwork(connectivity, handler), Executors.newSingleThreadExecutor(task -> new Thread(task, "Cassist pairing")),
-                handler::post, new PlayerRuntime.Around(SystemClock::elapsedRealtimeNanos, System::currentTimeMillis, Math::random,
-                        (delay, work) -> {
-                            handler.postDelayed(work, delay);
-                            return () -> handler.removeCallbacks(work);
-                        }),
+                handler::post, around(handler),
                 (pairing, binding) -> new PlayerLink.Opener(origin(pairing), pairing.pin(), pairing.bearer(), binding,
                         handler::post, new AndroidSilence(), SystemClock::elapsedRealtimeNanos));
     }
