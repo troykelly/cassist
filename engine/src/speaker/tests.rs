@@ -152,8 +152,12 @@ fn the_largest_corrections_still_find_their_music() {
     for shift in [-MAX_SHIFT_MS, -30, 30, MAX_SHIFT_MS] {
         let shift = shift * MS as i64;
         let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
-        speaker.earlier = shift;
+        speaker.stream.earlier_ns = shift;
         run(&responder, &mut [&mut speaker], 5, &[]);
+        // Without a correction, the music begins half a second after the player did.
+        let first = speaker.heard.iter().find(|(_, value)| *value != 0);
+        let begins = LEAD_NS as f64 - shift as f64;
+        assert!((first.unwrap().0 - begins).abs() < 1e6, "{shift}");
         let late = speaker.late();
         assert!(late.len() > 3 * 47_000, "{}", late.len());
         for (at, late) in late {
@@ -201,8 +205,6 @@ struct Imitation {
     /// Local time minus the player's time.
     ahead: i64,
     card_began: i64,
-    /// As the owner corrects it.
-    earlier: i64,
     /// Real length of each frame of the card, in nanoseconds.
     frame_ns: f64,
     written: u64,
@@ -217,6 +219,7 @@ impl Imitation {
             stream: Stream {
                 follower,
                 buffer: Buffer::new(),
+                earlier_ns: 0,
                 cursor: None,
                 error_ns: 0,
                 speed: Speed::default(),
@@ -224,7 +227,6 @@ impl Imitation {
             },
             ahead,
             card_began,
-            earlier: 0,
             frame_ns: 1e9 / 48_000.0 / (1.0 + card_ppm / 1e6),
             written: 0,
             heard: Vec::new(),
@@ -256,7 +258,7 @@ impl Imitation {
                 return;
             }
             let mut block = [0; BLOCK_BYTES];
-            let local = heard as i64 + self.ahead + self.earlier;
+            let local = heard as i64 + self.ahead;
             self.stream.fill(Some(local), now, &mut block);
             for (index, frame) in block.as_chunks::<4>().0.iter().enumerate() {
                 assert_eq!(frame[..2], frame[2..]);
@@ -268,14 +270,14 @@ impl Imitation {
         }
     }
 
-    /// By how many frames each audible sample is late, apart from the correction. Leaves out the few around
-    /// the start of a climb, where the curve overshoots.
+    /// By how many frames each audible sample is late, apart from the correction. Leaves
+    /// out the few around the start of a climb, where the curve overshoots.
     fn late(&self) -> Vec<(f64, f64)> {
         // The first sound fades in, and so does a climb at its start.
         let first = self.heard.iter().position(|(_, value)| *value != 0);
         let mut late = Vec::new();
         for &(at, value) in &self.heard[first.unwrap_or(0) + 80..] {
-            let due = (at + self.earlier as f64 - LEAD_NS as f64) * 48_000.0 / 1e9;
+            let due = (at + self.stream.earlier_ns as f64 - LEAD_NS as f64) * 48_000.0 / 1e9;
             let place = due.rem_euclid(CLIMB as f64);
             let edge = !(300.0..CLIMB as f64 - 300.0).contains(&place);
             if value != 0 && !edge {

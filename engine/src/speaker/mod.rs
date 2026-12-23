@@ -155,6 +155,8 @@ fn report(category: &str) {
 struct Stream {
     follower: Follower,
     buffer: Buffer,
+    /// By how much the sound leaves the card before it is due. Negative for later.
+    earlier_ns: i64,
     /// Place of the next frame to be written. `None` while silent.
     cursor: Option<Place>,
     /// How far the time of the latest block can be wrong.
@@ -220,9 +222,11 @@ impl Stream {
         (frames.abs() < f64::from(i32::MAX)).then(|| known.plus(frames))
     }
 
-    /// Fills `block`, the first frame of which is heard at local time `heard`.
+    /// Fills `block`, the first frame of which leaves the card at local time `heard`.
     fn fill(&mut self, heard: Option<i64>, now: u64, block: &mut [u8; BLOCK_BYTES]) {
         block.fill(0);
+        // What comes after the card takes time too. The owner says how much.
+        let heard = heard.and_then(|heard| heard.checked_add(self.earlier_ns));
         let Some(due) = heard.and_then(|heard| self.due_at(heard, now)) else {
             self.cursor = None;
             self.fade.reset();
@@ -311,6 +315,7 @@ impl Speaker {
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
         let repeated = Follower::open(options.from.time())?;
         listen(&epoll, &music, follower.socket(), &repeated)?;
+        let earlier_ns = options.earlier_ns;
         Ok(Self {
             options,
             clock: RawClock::new()?,
@@ -322,6 +327,7 @@ impl Speaker {
             stream: Stream {
                 follower,
                 buffer: Buffer::new(),
+                earlier_ns,
                 cursor: None,
                 error_ns: 0,
                 speed: Speed::default(),
@@ -511,9 +517,7 @@ impl Speaker {
         }
         for _ in 0..MAX_WRITES {
             if playing.given == BLOCK_BYTES {
-                // What comes after the card takes time too. The owner says how much.
                 let heard = playing.position.heard_at(playing.written);
-                let heard = heard.and_then(|heard| heard.checked_add(self.options.earlier_ns));
                 let now = self.clock.now().map_err(|_| "output_failed")?;
                 self.stream.fill(heard, now, &mut playing.block);
                 playing.written += BLOCK_FRAMES as u64;

@@ -45,7 +45,12 @@ and wireless boxes add delays that no clock can see. Add one of these to its com
 - `--earlier 40` for a speaker that is heard 40 ms too late
 - `--later 40` for one that is heard 40 ms too early
 
-Wireless boxes can need more than 200. Then also use `--later` on all the other speakers.
+To find the number, play something with sharp drums, stand equally far from both speakers, and
+change it in steps of 10 until they sound like one.
+
+`--earlier` leaves less time for the network and for lost music. If a speaker needs more than
+100, or gets gaps, use `--later` on all the other speakers instead. For a wireless box that
+needs more than 200, use both.
 
 It prints one word on standard error whenever this changes. A better word about the time
 comes only after it has been true for 10 seconds, a worse one at once:
