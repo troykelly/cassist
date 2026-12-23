@@ -358,6 +358,7 @@ impl Sender {
         let mut slot = self.shared.lock();
         let Some(feed) = &mut slot.feed else {
             drop(slot);
+            self.dry = None;
             self.idle += 1;
             return Some(SILENCE);
         };

@@ -263,15 +263,28 @@ fn stop_next_and_previous_discard_what_waits_and_keep_the_stream() {
     fixture.accept(&["play", "album"]);
     fixture.wait_for_signal();
     for (command, position) in [("next", 2), ("previous", 1)] {
+        // Later than three seconds into a track, `previous` would stay there.
+        fixture.accept(&["pause"]);
         let before = fixture.runs(0).len();
         fixture.accept(&[command]);
+        fixture.accept(&["resume"]);
         assert_eq!(fixture.status()["queuePosition"], position);
         fixture.wait("the other track", |fixture| fixture.runs(0).len() > before);
         assert_eq!(fixture.runs(0).last().unwrap().start, 0);
     }
+    // Only two seconds of silence follow, so count from before the command.
+    let before = fixture.heard_frames();
     fixture.accept(&["stop"]);
+    fixture.wait("silence", |fixture| {
+        let heard = fixture.heard(before);
+        heard
+            .iter()
+            .rev()
+            .take_while(|frame| frame.is_none())
+            .count()
+            >= 48_000
+    });
     assert_eq!(fixture.status(), stopped());
-    fixture.wait_for_silence();
     recorder.assert_one_stream();
 }
 

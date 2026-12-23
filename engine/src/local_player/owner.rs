@@ -815,7 +815,8 @@ one. Network control works only with a sound card that the player uses directly.
                 "\
 To see the cards, run: aplay -L
 Start the player with --device and a name from that list that begins with
-plughw:. Other programs cannot use that card at the same time.",
+plughw:. Other programs cannot use that card at the same time. A player that
+sends to speakers on the network, with --speakers, needs no card.",
             ),
         ),
         "lan_unavailable" => ("The cause is not known.", Check),
