@@ -261,6 +261,7 @@ class PlayerLink:
         self._unasked = _Quota(_MAX_UNASKED, _UNASKED_SECONDS)
         self._browsing = False
         self._over = False
+        self.malformed = False  # it ended because the engine broke the contract
         self._ended = self._loop.create_future()
         self._task = self._loop.create_task(self._run(), name="cassist player link")
 
@@ -269,12 +270,13 @@ class PlayerLink:
 
         Without an answer in time the whole connection ends, because a late
         answer would start a watch that nobody knows of. That is ``lost`` too.
+        ``ProtocolFailure`` means that it ended because of a malformed message.
         """
         self._check_slot("watch")
         self._close_watch()
         request = self._start("watch", wire.WATCH, {})
         if request is None:
-            raise RequestFailed("lost")
+            raise self._loss()
         try:
             start = await asyncio.shield(request.done)
         except asyncio.CancelledError:
@@ -282,11 +284,11 @@ class PlayerLink:
             if self._watch is not None and not self._watch.accepted:
                 self._close_watch()
             raise
-        if isinstance(start, RequestFailed):
+        if isinstance(start, client.ClientError):
             raise start
         current = self._watch
         if self._over or current is None or current.id != start.watch:
-            raise RequestFailed("lost")
+            raise self._loss()
         if current.ended is not None:
             self._watch = None
             raise RequestFailed(current.ended)
@@ -456,7 +458,9 @@ class PlayerLink:
                     self._handle(wire.message(raw, self._loop.time()))
                     # Read no more while the engine does not take our answers.
                     await self._messages.writer.drain()
-        except (OSError, TimeoutError, ProtocolError, client.ProtocolFailure):
+        except (ProtocolError, client.ProtocolFailure):
+            self.malformed = not self._over
+        except (OSError, TimeoutError):
             pass
         except Exception as error:  # noqa: BLE001 - its text could hold a title
             _LOGGER.error("The player connection stopped: %s", type(error).__name__)
@@ -527,6 +531,9 @@ class PlayerLink:
 
     # The end
 
+    def _loss(self) -> client.ClientError:
+        return client.ProtocolFailure() if self.malformed else RequestFailed("lost")
+
     def _finish(self) -> None:
         self._over = True
         self._ended.set_result(None)
@@ -534,7 +541,8 @@ class PlayerLink:
         for number in list(self._requests):
             request = self._take(number)
             request.done.set_result(
-                Reply("unknown") if request.operation == wire.COMMAND else RequestFailed("lost")
+                Reply("unknown") if request.operation == wire.COMMAND
+                else self._loss() if request.operation == wire.WATCH else RequestFailed("lost")
             )
 
     def _lose(self) -> None:

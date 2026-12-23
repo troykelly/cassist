@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from homeassistant import bootstrap, loader
 from homeassistant.auth import auth_manager_from_config
@@ -31,7 +31,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
-from custom_components.cassist import runtime
+from custom_components.cassist import config_flow, runtime
 from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.tests.fake_engine import FakeEngine
 from custom_components.cassist.tests.runtime_fixture import DAY, FakeTime
@@ -378,6 +378,31 @@ class EndToEndTest(WholeCase):
         await self.until(lambda: old not in self.stored()["pairings"])
         self.assertEqual(self.stored()["pairings"].keys(), {entry.data["pairing"]})
 
+    async def test_a_forgotten_window_does_not_hide_that_access_ended(self):
+        entry = await self.pair()
+        flows = self.hass.config_entries.flow
+
+        def asked():
+            return [flow["step_id"] for flow in flows.async_progress()]
+
+        form = await self.start_flow(entry)
+        await self.pairings_are_removed()
+        await self.shows("reconnecting")
+        self.time.advance(2)
+        await self.shows("pair_again")
+        await self.hass.async_block_till_done()
+        self.assertEqual(asked(), ["reconfigure"])  # Core allows no other window
+        flows.async_abort(form["flow_id"])
+        await self.hass.async_block_till_done()
+        self.assertEqual(asked(), ["reauth_removed"])
+        window, = flows.async_progress()
+        self.assertEqual((await self.submit(window["flow_id"]))["reason"], "reauth_successful")
+        await self.shows("working")
+        # While access works, a closed window asks for nothing.
+        flows.async_abort((await self.start_flow(entry))["flow_id"])
+        await self.hass.async_block_till_done()
+        self.assertEqual(asked(), [])
+
     async def test_a_lost_pairing_leaves_a_repair_until_it_is_done(self):
         self.engine.pairing = "lose_reply"
         form = await self.start_flow()
@@ -413,6 +438,30 @@ class EndToEndTest(WholeCase):
         await self.shows("working")
         self.assertNotEqual(entry.data["pairing"], first)
         self.assertEqual(self.issues(), {})
+
+    async def test_a_renewal_that_was_begun_and_left_is_asked_for_again(self):
+        entry = await self.pair()
+        flows = self.hass.config_entries.flow
+        self.time.advance(23 * DAY + 60)
+        await self.fix("approval_ending")
+        left, = flows.async_progress()
+        self.assertEqual(left["step_id"], "reconfigure")  # and now nobody touches it
+        self.time.advance(7 * DAY)
+        await self.pairings_are_removed()  # what the end looks like from here
+        await self.shows("reconnecting")
+        self.time.advance(2)
+        await self.shows("pair_again")
+        await self.hass.async_block_till_done()
+        self.time.advance(299)
+        await self.hass.async_block_till_done()
+        self.assertEqual([flow["flow_id"] for flow in flows.async_progress()], [left["flow_id"]])
+        # The window compares with the real clock; let it use the test's.
+        with patch.object(config_flow, "time", Mock(time=lambda: self.time.wall)):
+            self.time.advance(1)
+            await self.hass.async_block_till_done()
+        window, = flows.async_progress()
+        self.assertEqual(window["step_id"], "reauth_expired")
+        self.assertEqual(entry.runtime_data.access, runtime.Access.EXPIRED)
 
     async def test_removing_the_player_deletes_its_token(self):
         entry = await self.pair()

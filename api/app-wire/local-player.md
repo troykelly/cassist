@@ -158,6 +158,11 @@ use or acknowledge it. It closes the connection, drops all player state, treats 
 unanswered command as unknown, and may [reconnect](#reconnection) after the usual
 delay. A duplicate or older event is not malformed; the client ignores it.
 
+Such a message can mean that the engine is newer. If it comes before the watch is live,
+or a second time before a watch has been live for 60 seconds, trying again soon does not
+help. The client then says that both sides need an update, and waits at least 15 minutes
+before each attempt, with the same random part, so that it finds an updated engine.
+
 ### End of a watch
 
 | `watchEnd` code | Cause | Client |

@@ -18,8 +18,10 @@ from typing import Any
 
 import probatio
 from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
     SOURCE_USER,
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     UnknownEntry,
@@ -46,6 +48,7 @@ from .const import (
     WATCH_RETRY_CODES,
 )
 from .handoff import Handoff, InvalidAddress, read_address, read_code
+from .runtime import PlayerRuntime
 from .storage import CodeUsed, PairingFile, StorageFailed
 
 _LOGGER = logging.getLogger(__name__)
@@ -351,6 +354,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         """Core calls this at every end, also when the window closes."""
         self._removed = True
         self._expect_end(False)
+        self._ask_again()
         if self._attempt is None:
             self.hass.async_create_task(self._async_settle(), "cassist pairing file")
             return
@@ -386,6 +390,17 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if (entry_id := self.context.get("entry_id")) is None:
             return None
         return self.hass.config_entries.async_get_entry(entry_id)
+
+    @callback
+    def _ask_again(self) -> None:
+        """Access can have ended while this window kept Core from saying so."""
+        entry = self._entry()
+        if self.source != SOURCE_RECONFIGURE or entry is None or self._in_use() or self.hass.is_stopping:
+            return
+        if entry.state is ConfigEntryState.LOADED and isinstance(
+            runtime := getattr(entry, "runtime_data", None), PlayerRuntime
+        ):
+            runtime.ask_for_code()
 
     async def _async_recover(self) -> None:
         """Set aside a pairing file that nothing can use; often there is none.

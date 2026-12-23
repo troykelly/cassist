@@ -21,28 +21,39 @@ on.
 1. On the computer that plays the music, open a terminal as the user who runs the player, and run `cassist-engine player pair`. It shows an address and a code. The code works once, for 5 minutes. Do not share it.
 2. In Home Assistant, go to **Settings > Devices & services**, select **Add integration** and choose **Cassist**.
 3. Copy the address and the whole code into the form, then select **Pair**. On a phone, it is easier to open Home Assistant in a browser on the computer where you see the code.
+4. Home Assistant then asks for a name and a room. You can select **Skip and finish**: the player is paired.
+
+On the page **Settings > Devices & services > Cassist**, your player's name appears in two lines, each with three dots at its end. This guide always means **the upper three dots**. The lower line says "entities", and its menu has no **Reload**, **Reconfigure** or **Delete**.
 
 If adding Cassist right after removing it shows an unknown error, wait a moment and try again.
 
-If your browser closed or lost its connection while the player was being added, look under **Settings > Devices & services > Cassist**. If the player is there but does not work, open the three dots next to it and select **Reload**. If it is not there, add Cassist again with a new code. If a repair says that a pairing may be left on the player, do what it says.
+If your browser closed or lost its connection while the player was being added, look under **Settings > Devices & services > Cassist**. If the player is there but does not work, open the upper three dots beside its name and select **Reload**. If it is not there, add Cassist again with a new code. If a repair says that a pairing may be left on the player, do what it says.
 
 To let Home Assistant look but not control, run `cassist-engine player pair --view-only` instead.
 
 ## Pair again
 
-Approval usually lasts 30 days. Home Assistant reminds you 7 days before it ends. To renew it, or to change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request.
+Approval usually lasts 30 days. Home Assistant reminds you 7 days before it ends. To renew it, or to change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request. On **Settings > Devices & services** it appears under **Discovered**, with the player's name and a **Reconfigure** button. Select that button. If you had opened a window to pair again and left it, the request can take about 5 minutes longer.
 
 Give the music computer a fixed address, for example with a reservation in your router. If the address changes anyway, see the [player's guide](local-player.md#pairing-devices) first. To go on with the new address, run `cassist-engine player pair` again, select **Reconfigure** as above, and enter the new address and code.
 
 ## What you see
 
+To open the player, go to **Settings > Devices & services > Cassist**, select **1 device**, and then select the player under **Controls**. You can also add it to a dashboard. After Stop there is no Play button: select Browse media, the icon with a triangle, and choose music.
+
+With a view-only pairing there are no buttons. The position bar is still shown, but you cannot move it.
+
 | Entity | Shows |
 | --- | --- |
 | Media player | What is playing, the buttons, and your folders under Browse media |
 | Status | In words, how the player is and, if something is wrong, what to do |
-| Approval ends | The day the approval ends |
+| Approval ends | The day the approval ends, in the time zone of Home Assistant |
 
-If Status says there is no answer and asks you to reload, check the player first. Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reload**.
+If you remove the pairing on the player, Status can first say that there is no connection. It says "No access. Pair again" as soon as the player has refused Home Assistant once. That usually takes a few seconds, and up to about a minute and a half if the connection was lost several times just before.
+
+If Status says that the versions do not match, update both sides: the player on the music computer and Cassist in Home Assistant. Then restart Home Assistant. In some cases Home Assistant also finds an updated player by itself, within about 25 minutes.
+
+If Status says there is no answer and asks you to reload, check the player first. Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reload**.
 
 ## Who can see your file names
 
@@ -194,8 +205,8 @@ the title and status look right, [pair again](#pair-again) with control.
 **Remove the player first, then the files.** Home Assistant deletes the key only while
 Cassist is installed.
 
-1. Go to **Settings > Devices & services > Cassist**, open the three dots next to the
-   player and select **Delete**. Do this for every Cassist player.
+1. Go to **Settings > Devices & services > Cassist**, open the upper three dots beside
+   the player's name and select **Delete**. Do this for every Cassist player.
 2. Look under **Settings > System > Repairs** and do what any Cassist repair says. Then
    delete the folder `custom_components/cassist`, and restart Home Assistant.
 3. On the music computer, remove the pairing, as shown under
@@ -229,6 +240,12 @@ If you deleted the files first, Home Assistant reports "Integration cassist not 
 ### What was tried
 
 Installing, updating and both orders of removal were tried with Home Assistant Core
-2026.12.2 and 2026.10.4, in a Python environment and with a test player. Not tried:
-Operating System, Container, the download of the Python packages, a browser, two separate
-computers, and real sound.
+2026.12.2 and 2026.10.4, in a Python environment and with a test player.
+
+In a browser, also in a window as small as a phone, these were tried once with Core
+2026.12.2 and the real player: pairing with view only and with control, the buttons, Browse
+media, a player that ends and starts again, pairing again, and removal. Both ran on one
+computer, with synthetic music and without real sound.
+
+Not tried: Operating System, Container, the download of the Python packages, two separate
+computers, a real phone, and real sound.

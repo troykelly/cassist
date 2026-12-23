@@ -29,7 +29,7 @@ from custom_components.cassist.tests.real_engine import (
 )
 
 DONE = "CASSIST_HA_REAL_PLAYER_OK"
-MINIMUM = 26
+MINIMUM = 28
 # Only the fake engine can do what these need. Every other test runs here too,
 # also one that is added later.
 FAKE_ONLY = {

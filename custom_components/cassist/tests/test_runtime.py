@@ -281,6 +281,75 @@ class ConnectionTest(RuntimeCase):
                 await self.unload(self.entry)
                 self.assertEqual(self.issues(), set())
 
+    def newer_player(self):
+        """It adds a field to every snapshot, without having negotiated it."""
+        seen = self.engine._seen
+        return patch.object(self.engine, "_seen", lambda: seen() | {"fromTheFuture": 1})
+
+    async def test_a_newer_player_is_tried_only_rarely(self):
+        player = await self.live()
+        with self.newer_player():
+            await self.engine.publish(self.engine.snapshot)
+            self.assertEqual(await self.retry_delay(), 2)
+            self.assertIs(player.access, Access.WAITING)
+            self.assertEqual(self.issues(), {"update_needed"})
+            self.time.advance(2)
+            for _ in range(3):
+                await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+                self.assertEqual(await self.retry_delay(), 900)
+                await self.until(lambda: not self.engine.connections)
+                self.assertEqual(self.issues(), {"update_needed"})
+                links = self.links
+                self.time.advance(899)
+                await self.idle()
+                self.assertEqual(self.links, links)
+                self.time.advance(1)
+                await self.until(lambda links=links: self.links == links + 1)
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+        # One side was updated. Nobody has to do anything here.
+        self.time.advance(await self.retry_delay())
+        await self.until(lambda: player.access is Access.LIVE)
+        self.assertEqual(self.issues(), {"update_needed"})
+        self.time.advance(60)
+        await self.idle()
+        self.assertEqual(self.issues(), set())
+        await self.engine.drop()
+        self.assertEqual(await self.retry_delay(), 2)
+
+    async def test_an_attempt_that_finds_nobody_goes_back_to_the_usual_delays(self):
+        player = await self.live()
+        with self.newer_player():
+            await self.engine.publish(self.engine.snapshot)
+            self.time.advance(await self.retry_delay())
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+        self.engine.upgrade = "503"  # it is being updated
+        self.time.advance(await self.retry_delay())
+        await self.until(lambda: player.access is Access.WAITING)
+        self.assertLess(await self.retry_delay(), 60)
+
+    async def test_a_newer_player_that_was_never_live_is_not_tried_again(self):
+        with self.newer_player():
+            self.entry = await self.add_entry(watched=False)
+            player = await self.set_up(self.entry)
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+        self.assertNotIn("retry", player._timers)
+        self.assertEqual(self.issues(), {"update_needed"})
+
+    async def test_one_unreadable_folder_does_not_end_access(self):
+        player = await self.live()
+
+        async def newer(connection, number, _body):
+            await connection.send({"type": "result", "id": number, "body": {"fromTheFuture": 1}})
+
+        with patch.object(self.engine, "_browse", newer), self.assertRaises(RequestFailed):
+            await player.browse_folder(None)
+        self.assertEqual(self.issues(), {"update_needed"})
+        self.time.advance(await self.retry_delay())
+        await self.until(lambda: player.access is Access.LIVE)
+        self.time.advance(60)
+        await self.idle()
+        self.assertEqual((player.access, self.issues()), (Access.LIVE, set()))
+
     async def test_a_reload_that_works_withdraws_the_request_for_a_code(self):
         self.reauth.side_effect = lambda *a: REAUTH(self.entry, *a)
         self.engine.upgrade = "401"

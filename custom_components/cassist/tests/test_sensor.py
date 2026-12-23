@@ -74,7 +74,7 @@ class SensorTest(PlayerCase):
     async def test_approval_stays_without_the_player(self):
         self.runtime.publish(access=Access.WAITING, snapshot=None)
         await self.add_sensors()
-        self.assertEqual(self.state(APPROVAL).state, "2027-01-21T12:00:00+00:00")
+        self.assertEqual(self.state(APPROVAL).state, "2027-01-21")
         self.assertEqual(self.state(STATUS).state, "reconnecting")
 
     async def test_only_changes_are_written(self):
