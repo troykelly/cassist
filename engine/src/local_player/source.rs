@@ -179,10 +179,15 @@ fn with_account(command: &str, args: &Args, file: &Path) -> Result<String, Probl
         let mut hangup = signal(SignalKind::hangup()).map_err(|_| INTERNAL)?;
         // Dropping the work removes what is incomplete.
         tokio::select! {
-            result = work => result,
-            _ = interrupt.recv() => Err(STOPPED),
-            _ = terminate.recv() => Err(STOPPED),
-            _ = hangup.recv() => Err(STOPPED),
+            result = work => return result,
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        match command {
+            // This is how a service ends.
+            "serve" => Ok(String::new()),
+            _ => Err(STOPPED),
         }
     })
 }
@@ -333,7 +338,8 @@ Add the account again with the final https address."
         Error::Transport(crate::url_source::Error::Transport) => {
             "\
 The server could not be reached, the connection broke, or its certificate is not
-trusted. If the server has a certificate of your own, add the account with --ca."
+trusted. If the server has a certificate of your own, add the account with --ca.
+One that the server signed itself must say CA:FALSE: see the player's guide."
         }
         _ => "The server gave an answer that this command cannot use.",
     }

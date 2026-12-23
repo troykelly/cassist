@@ -384,6 +384,18 @@ impl Service {
     }
 }
 
+impl Service {
+    /// As systemd does it, which takes any other status for a failure.
+    fn stop(mut self) {
+        kill(
+            Pid::from_raw(self.0.id().try_into().unwrap()),
+            Signal::SIGTERM,
+        )
+        .unwrap();
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
 impl Drop for Service {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -441,7 +453,7 @@ fn a_service_copies_for_a_player_with_network_control() {
     assert_eq!(copies(), 1);
 
     // The player goes on without the service, which leaves no way in.
-    drop(service);
+    service.stop();
     let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
     assert!(!played && stderr.contains("No source service"), "{stderr}");
     assert_eq!(fixture.status()["state"], "stopped");

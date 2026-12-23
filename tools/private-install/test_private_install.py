@@ -103,10 +103,12 @@ backup_disk_failed backup_disk_full backup_disk_without_modes backup_file_exists
 backup_disk_in_memory backup_file_missing backup_file_unreadable backup_inside_state restore_clock_wrong restore_folder_not_empty backup_not_noted
 backup_pairings_damaged backup_pairings_newer
 address_changed identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
+source_cache_unavailable
 '''.split())
 # Found by the same search, but not error names: states, a warning from "list", an
-# instruction to serde, and two words in the list of pairings.
-NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's'}
+# instruction to serde, two words in the list of pairings, and words of "player source".
+NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's',
+              'audiobookshelf', 'books', 'podcasts', 'source'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player status" ] || exit 64

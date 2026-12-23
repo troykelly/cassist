@@ -580,7 +580,9 @@ cassist-engine player source add --account "$HOME/books.account" \
 ```
 
 Then delete `KEYFILE`. If the server has a certificate of your own, name it with `--ca`, in
-PEM format. The name of the server is looked up only now, or you give its address with
+PEM format. `--ca` takes the certificate of the authority that signed the server's, or the
+server's own if it signed itself. The latter must not be an authority too, as `openssl req
+-x509` makes it: add `-addext basicConstraints=critical,CA:FALSE` there. The name of the server is looked up only now, or you give its address with
 `--address`. If the address changes, delete the account file and add the account again.
 
 ```sh
@@ -637,7 +639,8 @@ service removes only folders that it made. Use a cache folder for nothing else.
 The service has the key and the network, and never opens the player's state folder. The
 player has neither key nor network. The installer does not start the service yet.
 
-This was tested with a synthetic server only.
+This was tried by hand with Audiobookshelf 2.39.0 and synthetic files. The automatic tests use
+a synthetic server.
 
 ## Formats
 
