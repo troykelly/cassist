@@ -6,8 +6,9 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.net.ProtocolException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -19,13 +20,18 @@ public final class PlayerWireTest {
     private static final List<String> ENGINE = List.of("watchResult", "watchEvent", "watchEnd", "commandResult", "browseResult");
     private static final List<String> CLIENT = List.of("watchRequest", "watchAck", "watchClose", "commandRequest", "browseRequest");
 
-    private static Map<String, Object> examples() throws IOException {
-        return WatchJson.parse(Files.readString(Path.of("../../api/app-wire/local-player.examples.json")));
+    /** One section at a time: the whole file has more parts than one message may have. */
+    private static Map<String, Object> examples(String kind) throws IOException {
+        String all = new String(Files.readAllBytes(Paths.get("../../api/app-wire/local-player.examples.json")), StandardCharsets.UTF_8);
+        String name = "\n \"" + kind + "\": ";
+        int start = all.indexOf(name) + name.length();
+        assertTrue(kind, start > name.length());
+        return WatchJson.parse(all.substring(start, all.indexOf("\n }", start) + 3));
     }
 
     private static List<Map<String, Object>> frames(String kind, String which) throws IOException {
         var result = new ArrayList<Map<String, Object>>();
-        for (Object one : (List<?>) WatchJson.obj(examples().get(kind)).get(which))
+        for (Object one : (List<?>) examples(kind).get(which))
             result.add(WatchJson.obj(WatchJson.obj(one).get("frame")));
         assertTrue(kind + " has examples", !result.isEmpty());
         return result;
@@ -37,7 +43,7 @@ public final class PlayerWireTest {
             map.forEach((key, one) -> parts.add(text(key) + ":" + text(one)));
             return "{" + String.join(",", parts) + "}";
         }
-        if (value instanceof List<?> list) return "[" + String.join(",", list.stream().map(PlayerWireTest::text).toList()) + "]";
+        if (value instanceof List<?> list) return "[" + String.join(",", list.stream().map(PlayerWireTest::text).collect(java.util.stream.Collectors.toList())) + "]";
         if (value instanceof WatchJson.Num number) return number.token();
         if (!(value instanceof String string)) return String.valueOf(value);
         var result = new StringBuilder("\"");
