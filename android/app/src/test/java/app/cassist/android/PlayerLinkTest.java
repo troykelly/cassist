@@ -1,7 +1,6 @@
 package app.cassist.android;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -280,7 +279,7 @@ public final class PlayerLinkTest {
             result(asked, "{\"watchId\":\"" + watch + "\",\"sequence\":0,\"snapshot\":" + playing(track) + "}");
         }
 
-        @Override public void close() throws IOException { tls.close(); }
+        @Override public void close() { try { tls.close(); } catch (IOException gone) { /* The app was first. */ } }
     }
 
     /** The number of the track tells the snapshots apart. */
@@ -300,11 +299,11 @@ public final class PlayerLinkTest {
         final String pin;
         /** What happened, in the order in which the lane saw it. */
         final LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
-        DirectLocalSession.Binding binding;
-        boolean noticesSilence = true;
-        Runnable inSnapshot = () -> { };
+        volatile DirectLocalSession.Binding binding;
+        volatile boolean noticesSilence = true;
+        volatile Runnable inSnapshot = () -> { };
         CompletableFuture<Player.Link> opening;
-        Player.Link link;
+        volatile Player.Link link;
 
         Client(Engine engine) throws IOException { this(engine.server.getLocalPort(), engine.identity.pin, SocketFactory.getDefault()); }
 
@@ -488,7 +487,7 @@ public final class PlayerLinkTest {
         try (var peer = engine.handshake()) {
             peer.request();
             peer.write(response);
-            peer.tls.shutdownOutput();
+            try { peer.tls.shutdownOutput(); } catch (IOException gone) { /* The app has seen enough. */ }
             client.refused(refusal, retryAfterMs);
         }
     }
@@ -645,5 +644,599 @@ public final class PlayerLinkTest {
         beforeHello.open();
         engine.handshake().upgrade();
         for (var client : List.of(inTls, inUpgrade, beforeHello)) client.refused(Refusal.UNAVAILABLE, 0);
+    }
+
+    // 3. Commands
+
+    @Test public void sendsEachCommandOnceAndTellsItsOutcome() throws Exception {
+        var engine = new Engine(valid);
+        var bodies = Map.of(Player.Command.play(TRACK), "{\"kind\":\"play\",\"id\":\"" + TRACK + "\"}",
+                Player.Command.seek(90_000, 7), "{\"kind\":\"seek\",\"positionMs\":90000,\"trackInstance\":7}",
+                Player.Command.of(Kind.PAUSE), "{\"kind\":\"pause\"}", Player.Command.of(Kind.RESUME), "{\"kind\":\"resume\"}",
+                Player.Command.of(Kind.NEXT), "{\"kind\":\"next\"}", Player.Command.of(Kind.PREVIOUS), "{\"kind\":\"previous\"}",
+                Player.Command.of(Kind.STOP), "{\"kind\":\"stop\"}");
+        assertEquals(Kind.values().length, bodies.size());
+        for (String outcome : List.of("ACCEPTED", "REJECTED not_active", "ERROR forbidden", "ERROR rate_limited", "UNKNOWN")) {
+            var client = new Client(engine);
+            var peer = engine.connect(client);
+            for (var command : bodies.entrySet()) {
+                client.send(command.getKey());
+                var asked = peer.command(command.getValue());
+                switch (outcome) {
+                    case "ACCEPTED" -> peer.accept(asked);
+                    case "REJECTED not_active" -> peer.result(asked, "{\"outcome\":\"rejected\",\"reason\":\"not_active\"}");
+                    case "ERROR forbidden" -> peer.error(asked, "forbidden", 0);
+                    case "ERROR rate_limited" -> peer.error(asked, "rate_limited", 1);
+                    default -> peer.result(asked, "{\"outcome\":\"unknown\"}");
+                }
+                client.expect(command.getKey().kind() + ": " + outcome);
+            }
+            client.end();
+            assertEquals("nothing was sent twice", List.of("close 1000"), peer.rest());
+        }
+    }
+
+    @Test public void refusesByItselfWhatCannotBeSent() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.send(Player.Command.play("../album"));
+        client.send(Player.Command.seek(-1, 7));
+        client.send(Player.Command.seek(604_800_001, 7));
+        client.browse("..", null);
+        client.browse(FOLDER, "next");
+        client.expect("PLAY: REJECTED not_found", "SEEK: REJECTED invalid_position", "SEEK: REJECTED invalid_position",
+                "browse: not_found", "browse: cursor_expired");
+        client.on(() -> {
+            assertThrows(IllegalArgumentException.class, () -> client.link.command(Player.Command.seek(0, 0)));
+            return assertThrows(IllegalArgumentException.class, () -> client.link.browse(null, CURSOR));
+        });
+        client.end();
+        assertEquals(List.of("close 1000"), peer.rest());
+    }
+
+    @Test public void silenceIsUnknownAndTheLateReplyIsIgnored() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.send(Kind.NEXT);
+        var command = peer.command("{\"kind\":\"next\"}");
+        client.expect("NEXT: UNKNOWN");
+        client.browse(null, null);
+        var browse = peer.asked(PlayerWire.BROWSE);
+        client.expect("browse: deadline_exceeded");
+        peer.accept(command);
+        peer.result(browse, page(ROOT, null, null));
+        client.send(Kind.PAUSE);
+        var next = peer.command("{\"kind\":\"pause\"}");
+        peer.error(command, "unavailable", 1); // A second reply to an old request is late too.
+        peer.accept(next);
+        client.expect("PAUSE: ACCEPTED");
+        client.quiet();
+    }
+
+    @Test public void aLostConnectionIsUnknownAndThenNothingIsSent() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.watch();
+        client.browse(null, null);
+        client.send(Player.Command.play(TRACK));
+        client.send(Kind.STOP);
+        for (String operation : List.of(PlayerWire.WATCH, PlayerWire.BROWSE, PlayerWire.COMMAND, PlayerWire.COMMAND)) peer.asked(operation);
+        peer.close();
+        client.expect("lost");
+        var outcomes = new ArrayList<String>();
+        for (int i = 0; i < 4; i++) outcomes.add(client.events.poll(PATIENCE_MS, TimeUnit.MILLISECONDS));
+        Collections.sort(outcomes);
+        assertEquals(List.of("PLAY: UNKNOWN", "STOP: UNKNOWN", "browse: lost", "watch: lost"), outcomes);
+        client.send(Player.Command.play(TRACK));
+        client.send(Kind.STOP);
+        client.browse(null, null);
+        client.watch();
+        client.expect("PLAY: NOT_SENT", "STOP: NOT_SENT", "browse: lost", "watch: lost");
+        client.quiet();
+    }
+
+    /** Sends commands until one is held back, and notes when each arrived. */
+    private void fillThePace(Client client, Peer peer, List<Long> arrived) throws Exception {
+        long due = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PATIENCE_MS);
+        while (System.nanoTime() - due < 0) {
+            var reply = client.on(() -> client.link.command(Player.Command.of(Kind.NEXT)));
+            if (client.on(reply::isDone)) {
+                assertEquals(new Player.Reply(Player.Outcome.ERROR, "rate_limited"), reply.get());
+                return;
+            }
+            var asked = peer.command("{\"kind\":\"next\"}");
+            arrived.add(System.nanoTime());
+            peer.accept(asked);
+            assertEquals(Player.Outcome.ACCEPTED, reply.get(PATIENCE_MS, TimeUnit.MILLISECONDS).outcome());
+        }
+        fail("No command was held back");
+    }
+
+    @Test public void aStopGoesBesideAnOpenPlay() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.send(Player.Command.play(FOLDER));
+        client.send(Kind.STOP);
+        var play = peer.command("{\"kind\":\"play\",\"id\":\"" + FOLDER + "\"}");
+        var stop = peer.command("{\"kind\":\"stop\"}");
+        assertTrue(play.id() < stop.id());
+        peer.accept(stop);
+        client.expect("STOP: ACCEPTED");
+        peer.error(play, "cancelled", 0);
+        client.expect("PLAY: ERROR cancelled");
+    }
+
+    @Test public void aSecondRequestOfAKindIsAMistake() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.send(Kind.NEXT);
+        client.send(Kind.STOP);
+        client.watch();
+        client.browse(null, null);
+        client.on(() -> {
+            assertThrows(IllegalStateException.class, () -> client.link.command(Player.Command.of(Kind.PAUSE)));
+            assertThrows(IllegalStateException.class, () -> client.link.command(Player.Command.of(Kind.STOP)));
+            assertThrows(IllegalStateException.class, () -> client.link.watch());
+            return assertThrows(IllegalStateException.class, () -> client.link.browse(FOLDER, null));
+        });
+        peer.accept(peer.command("{\"kind\":\"next\"}"));
+        peer.accept(peer.command("{\"kind\":\"stop\"}"));
+        peer.started(WATCH, 1);
+        peer.result(peer.asked(PlayerWire.BROWSE), page(ROOT, null, null));
+        client.expect("NEXT: ACCEPTED", "STOP: ACCEPTED", "watch: track 1", "browse: 1 items");
+        peer.ack(WATCH, 0);
+    }
+
+    @Test public void aReplyToNothingEndsTheLink() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.send(Kind.NEXT);
+        var asked = peer.command("{\"kind\":\"next\"}");
+        peer.accept(new Asked(asked.id() + 1, "", 0, ""));
+        client.expect("lost", "NEXT: UNKNOWN");
+    }
+
+    // 4. Watch
+
+    @Test public void watchingAgainClosesTheOldWatch() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        peer.watching(client, WATCH, 1);
+        client.watch();
+        assertEquals("{\"type\":\"watchClose\",\"watchId\":\"" + WATCH + "\"}", peer.read());
+        peer.event(WATCH, 1, 2); // It was on its way.
+        peer.started(WATCH_2, 3);
+        client.expect("watch: track 3");
+        peer.ack(WATCH_2, 0);
+        peer.event(WATCH, 2, 4);
+        peer.end(WATCH, "resync_required");
+        peer.event(WATCH_2, 1, 5);
+        client.expect("track 5");
+        peer.ack(WATCH_2, 1);
+        client.quiet();
+    }
+
+    @Test public void theEndOfAWatchKeepsTheConnection() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        peer.watching(client, WATCH, 1);
+        peer.end(WATCH, "resync_required");
+        client.expect("ended resync_required");
+        client.send(Kind.NEXT);
+        peer.accept(peer.command("{\"kind\":\"next\"}"));
+        client.expect("NEXT: ACCEPTED");
+        client.watch();
+        peer.error(peer.asked(PlayerWire.WATCH), "rate_limited", 250);
+        client.expect("watch: rate_limited 250");
+        peer.watching(client, WATCH_2, 2);
+    }
+
+    @Test public void ignoresADuplicateAndEndsAtAGap() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        peer.watching(client, WATCH, 1);
+        peer.event(WATCH, 1, 2);
+        peer.event(WATCH, 1, 3);
+        peer.event(WATCH, 2, 4);
+        client.expect("track 2", "track 4");
+        peer.ack(WATCH, 1);
+        peer.ack(WATCH, 2);
+        peer.event(WATCH, 4, 5);
+        client.expect("lost");
+        assertEquals(List.of(), peer.rest());
+        client.quiet();
+    }
+
+    @Test public void anEventOfAnUnknownWatchEndsTheLink() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        peer.watching(client, WATCH, 1);
+        peer.event(WATCH_2, 1, 2);
+        client.expect("lost");
+        assertEquals(List.of(), peer.rest());
+    }
+
+    @Test public void everyInvalidExampleEndsTheLinkUnacknowledged() throws Exception {
+        var engine = new Engine(valid);
+        for (String kind : List.of("watchResult", "watchEvent", "watchEnd", "commandResult", "browseResult"))
+            for (var frame : PlayerWireTest.frames(kind, "invalid")) {
+                var client = new Client(engine);
+                var peer = engine.connect(client);
+                String outcome = null;
+                Asked asked = null;
+                switch (kind) {
+                    case "watchResult" -> { client.watch(); asked = peer.asked(PlayerWire.WATCH); outcome = "watch: lost"; }
+                    case "commandResult" -> { client.send(Kind.NEXT); asked = peer.asked(PlayerWire.COMMAND); outcome = "NEXT: UNKNOWN"; }
+                    case "browseResult" -> { client.browse(null, null); asked = peer.asked(PlayerWire.BROWSE); outcome = "browse: lost"; }
+                    default -> peer.watching(client, WATCH, 1);
+                }
+                if (asked != null) frame.put("id", new WatchJson.Num("" + asked.id()));
+                peer.send(PlayerWireTest.text(frame));
+                client.expect("lost");
+                if (outcome != null) client.expect(outcome);
+                assertEquals(kind, List.of(), peer.rest());
+                client.quiet();
+                client.close();
+            }
+    }
+
+    @Test public void aWatchWithoutAnAnswerEndsTheConnection() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.watch();
+        peer.asked(PlayerWire.WATCH);
+        client.expect("lost", "watch: lost");
+        assertEquals(List.of(), peer.rest());
+        client.quiet();
+    }
+
+    // 5. Browse
+
+    private static String page(String id, String title, String cursor) {
+        return "{\"id\":\"" + id + "\",\"title\":" + (title == null ? null : "\"" + title + "\"") + ",\"items\":[{\"id\":\"" + TRACK
+                + "\",\"kind\":\"track\",\"title\":\"Synthetic tone\"}],\"nextCursor\":" + (cursor == null ? null : "\"" + cursor + "\"")
+                + ",\"truncated\":false}";
+    }
+
+    @Test public void browsesPageByPage() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.browse(null, null);
+        var asked = peer.asked(PlayerWire.BROWSE);
+        assertEquals("{}", asked.body());
+        peer.result(asked, page(ROOT, null, null));
+        client.expect("browse: 1 items");
+        client.browse(FOLDER, null);
+        asked = peer.asked(PlayerWire.BROWSE);
+        assertEquals("{\"id\":\"" + FOLDER + "\"}", asked.body());
+        peer.result(asked, page(FOLDER, "Synthetic album", CURSOR));
+        client.expect("browse: 1 items and more");
+        client.browse(FOLDER, CURSOR);
+        asked = peer.asked(PlayerWire.BROWSE);
+        assertEquals("{\"id\":\"" + FOLDER + "\",\"cursor\":\"" + CURSOR + "\"}", asked.body());
+        peer.error(asked, "cursor_expired", 0);
+        client.expect("browse: cursor_expired");
+    }
+
+    @Test public void asksOnceMoreAfterTheWait() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.browse(FOLDER, CURSOR);
+        var first = peer.asked(PlayerWire.BROWSE);
+        long refused = System.nanoTime();
+        peer.error(first, "rate_limited", 300);
+        // Nothing else waits meanwhile.
+        client.send(Kind.STOP);
+        peer.accept(peer.command("{\"kind\":\"stop\"}"));
+        client.expect("STOP: ACCEPTED");
+        var second = peer.asked(PlayerWire.BROWSE);
+        assertTrue("after the wait", System.nanoTime() - refused >= 300_000_000L);
+        assertEquals(first.body(), second.body());
+        assertTrue("the wait is part of its time", second.timeoutMs() <= 4700);
+        peer.result(second, page(FOLDER, "Synthetic album", null));
+        client.expect("browse: 1 items");
+
+        client.browse(null, null);
+        for (int i = 1; i <= 2; i++) peer.error(peer.asked(PlayerWire.BROWSE), "rate_limited", i);
+        client.expect("browse: rate_limited 2");
+        client.browse(null, null);
+        peer.error(peer.asked(PlayerWire.BROWSE), "rate_limited", 5000);
+        client.expect("browse: rate_limited 5000");
+        client.end();
+        assertEquals("not a third time, and never too late", List.of("close 1000"), peer.rest());
+    }
+
+    /**
+     * Each request waits for the reply to the one before. So even if messages are delayed, at most
+     * one more than was sent arrives in the same time, and this needs no exact timing.
+     */
+    private static void atMost(int limit, List<Long> arrived) {
+        for (int i = limit; i < arrived.size(); i++)
+            assertTrue("more than " + limit + " in a second", arrived.get(i) - arrived.get(i - limit) >= 1_000_000_000L);
+    }
+
+    @Test public void pacesItsBrowsing() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        var arrived = new ArrayList<Long>();
+        for (int i = 0; i < 40; i++) {
+            client.browse(FOLDER, null);
+            var asked = peer.asked(PlayerWire.BROWSE);
+            arrived.add(System.nanoTime());
+            peer.result(asked, page(FOLDER, "Synthetic album", null));
+            client.expect("browse: 1 items");
+        }
+        atMost(16, arrived);
+    }
+
+    @Test public void holdsCommandsBackButNeverAStop() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        var arrived = new ArrayList<Long>();
+        for (int round = 0; round < 3; round++) {
+            fillThePace(client, peer, arrived);
+            client.send(Kind.STOP);
+            var stop = peer.command("{\"kind\":\"stop\"}");
+            arrived.add(System.nanoTime());
+            peer.accept(stop);
+            client.expect("STOP: ACCEPTED");
+        }
+        atMost(24, arrived);
+    }
+
+    @Test public void aBrowseThatWaitsEndsWithTheLink() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.browse(null, null);
+        peer.error(peer.asked(PlayerWire.BROWSE), "rate_limited", 4000);
+        client.send(Kind.NEXT); // Its reply shows that the refusal was handled.
+        peer.accept(peer.command("{\"kind\":\"next\"}"));
+        client.expect("NEXT: ACCEPTED");
+        peer.close();
+        client.expect("lost", "browse: lost");
+
+        client = new Client(engine);
+        peer = engine.connect(client);
+        client.browse(null, null);
+        peer.error(peer.asked(PlayerWire.BROWSE), "rate_limited", 4000);
+        client.send(Kind.NEXT);
+        peer.accept(peer.command("{\"kind\":\"next\"}"));
+        client.expect("NEXT: ACCEPTED");
+        client.end();
+        client.expect("browse: lost", "close: done");
+        client.quiet();
+    }
+
+    // 6. The end
+
+    @Test public void closesPolitelyAndForGood() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        peer.watching(client, WATCH, 1);
+        client.send(Player.Command.play(TRACK));
+        peer.asked(PlayerWire.COMMAND);
+        client.end(); // The engine is silent.
+        client.expect("PLAY: UNKNOWN", "close: done");
+        assertEquals(List.of("close 1000"), peer.rest());
+        client.end();
+        client.send(Kind.STOP);
+        client.watch();
+        client.browse(null, null);
+        client.expect("close: done", "STOP: NOT_SENT", "watch: lost", "browse: lost");
+        client.quiet();
+        // The network is free for the next connection.
+        engine.connect(client);
+    }
+
+    @Test public void closesAfterALoss() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        engine.connect(client).close();
+        client.expect("lost");
+        client.end();
+        client.expect("close: done");
+        client.quiet();
+        engine.connect(client);
+    }
+
+    @Test public void theEndOfTheNetworkEndsTheLink() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.send(Kind.NEXT);
+        peer.asked(PlayerWire.COMMAND);
+        client.binding.invalidate();
+        client.expect("lost", "NEXT: UNKNOWN");
+        assertEquals(List.of(), peer.rest());
+        client.quiet();
+    }
+
+    @Test public void anIdleLinkHasNoTimer() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        peer.watching(client, WATCH, 1);
+        long due = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4000); // Less than any time limit here.
+        while (left().size() > 2 && System.nanoTime() - due < 0) Thread.sleep(5);
+        var left = left();
+        Collections.sort(left);
+        assertEquals(List.of("Cassist player", "Cassist player writer"), left);
+        client.quiet();
+    }
+
+    /** A network whose send buffer the test can fill. Closing the socket frees the writer. */
+    private static final class Clogged extends SocketFactory {
+        volatile boolean full;
+        final CountDownLatch waits = new CountDownLatch(1), closed = new CountDownLatch(1);
+
+        @Override public Socket createSocket() {
+            return new Socket() {
+                @Override public OutputStream getOutputStream() throws IOException {
+                    return new FilterOutputStream(super.getOutputStream()) {
+                        @Override public void write(byte[] data, int offset, int length) throws IOException {
+                            if (full) {
+                                waits.countDown();
+                                try { closed.await(); } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+                                throw new SocketException("Closed");
+                            }
+                            out.write(data, offset, length);
+                        }
+                    };
+                }
+                @Override public synchronized void close() throws IOException { closed.countDown(); super.close(); }
+            };
+        }
+        @Override public Socket createSocket(String host, int port) { throw new UnsupportedOperationException(); }
+        @Override public Socket createSocket(String host, int port, InetAddress local, int from) { throw new UnsupportedOperationException(); }
+        @Override public Socket createSocket(InetAddress host, int port) { throw new UnsupportedOperationException(); }
+        @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int from) { throw new UnsupportedOperationException(); }
+    }
+
+    @Test public void aFullBufferEndsTheConnectionAndNeverHoldsTheLane() throws Exception {
+        var engine = new Engine(valid);
+        var network = new Clogged();
+        var client = new Client(engine.server.getLocalPort(), valid.pin, network);
+        var peer = engine.connect(client);
+        peer.watching(client, WATCH, 1);
+        network.full = true;
+        client.send(Kind.NEXT);
+        assertTrue(network.waits.await(PATIENCE_MS, TimeUnit.MILLISECONDS));
+        peer.frame(0x89, new byte[0]); // The reader waits behind the writer now.
+        client.send(Kind.STOP);
+        client.on(() -> null);
+        assertEquals("nothing ended yet", 1, network.closed.getCount());
+        // Both have a limit of 5 seconds, so either can be first.
+        var events = new ArrayList<String>();
+        for (int i = 0; i < 3; i++) events.add(client.events.poll(PATIENCE_MS, TimeUnit.MILLISECONDS));
+        Collections.sort(events);
+        assertEquals(List.of("NEXT: UNKNOWN", "STOP: UNKNOWN", "lost"), events);
+        client.quiet();
+    }
+
+    @Test public void closesAlsoWithAFullBuffer() throws Exception {
+        var engine = new Engine(valid);
+        var network = new Clogged();
+        var client = new Client(engine.server.getLocalPort(), valid.pin, network);
+        engine.connect(client);
+        network.full = true;
+        client.send(Kind.NEXT);
+        assertTrue(network.waits.await(PATIENCE_MS, TimeUnit.MILLISECONDS));
+        client.end();
+        client.expect("NEXT: UNKNOWN", "close: done");
+        client.quiet();
+    }
+
+    @Test public void aFewControlFramesAreFineAndAFloodIsNot() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        for (int i = 0; i < 4; i++) {
+            peer.frame(0x89, new byte[]{1, 2, 3});
+            assertEquals("pong", peer.read());
+            peer.frame(0x8a, new byte[0]);
+        }
+        client.send(Kind.NEXT);
+        peer.accept(peer.command("{\"kind\":\"next\"}"));
+        client.expect("NEXT: ACCEPTED");
+        peer.frame(0x89, new byte[0]);
+        client.expect("lost");
+        assertEquals(List.of("close 1002"), peer.rest());
+    }
+
+    private interface Sending { void send(int number) throws IOException; }
+
+    /** Sends until the app has ended the connection. */
+    private static void flood(Client client, int most, Sending sending) throws Exception {
+        try { for (int i = 0; i < most; i++) sending.send(i); } catch (IOException ended) { /* As it should. */ }
+        client.expect("lost");
+        client.quiet();
+    }
+
+    @Test public void aFloodOfMessagesEndsTheLink() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        peer.watching(client, WATCH, 1);
+        peer.event(WATCH, 1, 2);
+        client.expect("track 2");
+        flood(client, 100, i -> peer.event(WATCH, 1, 2));
+
+        var other = new Client(engine);
+        var late = engine.connect(other);
+        other.send(Kind.NEXT);
+        var asked = late.command("{\"kind\":\"next\"}");
+        late.accept(asked);
+        other.expect("NEXT: ACCEPTED");
+        flood(other, 100, i -> late.accept(asked));
+    }
+
+    @Test public void repliesAreNoFlood() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        for (int i = 0; i < 70; i++) {
+            client.send(Kind.STOP);
+            peer.accept(peer.command("{\"kind\":\"stop\"}"));
+            client.expect("STOP: ACCEPTED");
+        }
+    }
+
+    @Test public void joinsFragmentsWithinLimits() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.send(Kind.NEXT);
+        long id = peer.command("{\"kind\":\"next\"}").id();
+        byte[] reply = ("{\"type\":\"result\",\"id\":" + id + ",\"body\":{\"outcome\":\"accepted\"}}").getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < reply.length; i++) {
+            peer.frame((i == 0 ? 1 : 0) | (i == reply.length - 1 ? 0x80 : 0), new byte[]{reply[i]});
+            if (i == 5) { peer.frame(0x89, new byte[0]); assertEquals("pong", peer.read()); }
+        }
+        client.expect("NEXT: ACCEPTED");
+        flood(client, 1000, i -> peer.frame(i == 0 ? 1 : 0, new byte[0]));
+
+        var other = new Client(engine);
+        var large = engine.connect(other);
+        flood(other, 1000, i -> large.frame(i == 0 ? 1 : 0, new byte[8000]));
+    }
+
+    @Test public void framesOutsideTheContractEndTheLink() throws Exception {
+        var engine = new Engine(valid);
+        // Binary, a continuation of nothing, compressed, an unknown control frame, a long ping, not UTF-8, masked.
+        for (byte[] frame : new byte[][]{{(byte) 0x82, 0}, {(byte) 0x80, 0}, {(byte) 0xc1, 0}, {(byte) 0x8b, 0}, {(byte) 0x89, 126, 0, 126},
+                {(byte) 0x81, 1, (byte) 0xff}, {(byte) 0x81, (byte) 0x80, 0, 0, 0, 0}, {(byte) 0x88, 1, 3}}) {
+            var client = new Client(engine);
+            var peer = engine.connect(client);
+            peer.write(frame);
+            client.expect("lost");
+            client.quiet();
+            client.close();
+        }
+    }
+
+    @Test public void anUnfinishedMessageEndsTheLink() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        peer.write(new byte[]{(byte) 0x81, 100, '{'});
+        client.expect("lost");
+        client.quiet();
     }
 }

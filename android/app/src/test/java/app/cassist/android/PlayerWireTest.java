@@ -29,7 +29,7 @@ public final class PlayerWireTest {
         return WatchJson.parse(all.substring(start, all.indexOf("\n }", start) + 3));
     }
 
-    private static List<Map<String, Object>> frames(String kind, String which) throws IOException {
+    static List<Map<String, Object>> frames(String kind, String which) throws IOException {
         var result = new ArrayList<Map<String, Object>>();
         for (Object one : (List<?>) examples(kind).get(which))
             result.add(WatchJson.obj(WatchJson.obj(one).get("frame")));
