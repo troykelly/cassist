@@ -78,7 +78,7 @@ fn a_list_and_a_play_come_from_the_real_player() {
         assert!(tracks.iter().all(|track| !track.is_folder()));
 
         for entry in [&tracks[0], album] {
-            let preparing = player.prepare(entry, call(&orders, Slot::Play));
+            let preparing = player.prepare(entry, call(&orders, Slot::Play), false);
             let prepared = preparing.await.ok().expect("something to play");
             assert!(orders.is_open(Slot::Play), "kept until the handover");
             let (given, kept) = prepared.play(call(&orders, Slot::Command));
@@ -102,12 +102,16 @@ fn an_error_of_storage_or_the_player_gets_the_name_of_the_contract() {
         assert!(is_rejected(&pause.ok().expect("taken").await, "not_active"));
 
         fixture.remove("1.flac");
-        let play = player.prepare(&track[0], call(&orders, Slot::Play)).await;
+        let play = player
+            .prepare(&track[0], call(&orders, Slot::Play), false)
+            .await;
         assert!(matches!(play, Err(Refusal::Rejected("not_found"))));
         assert!(!orders.is_open(Slot::Play), "closed before the result");
 
         fixture.end();
-        let play = player.prepare(&track[0], call(&orders, Slot::Play)).await;
+        let play = player
+            .prepare(&track[0], call(&orders, Slot::Play), false)
+            .await;
         assert!(matches!(play, Err(Refusal::Error("unavailable"))));
         let browse = player.browse(&player.root(), call(&orders, Slot::Browse));
         assert_eq!(browse.await.err(), Some("unavailable"));
@@ -132,7 +136,7 @@ fn a_watch_sees_what_the_real_player_does_and_its_end() {
         assert!(player.snapshot().unwrap().event == first.event);
 
         let track = list(player, &orders, &player.root()).await.page(0, 1);
-        let preparing = player.prepare(&track[0], call(&orders, Slot::Play));
+        let preparing = player.prepare(&track[0], call(&orders, Slot::Play), false);
         let prepared = preparing.await.ok().expect("something to play");
         let (given, _kept) = prepared.play(call(&orders, Slot::Command));
         assert!(matches!(
@@ -174,6 +178,7 @@ fn an_error_that_the_contract_does_not_know_is_an_internal_one() {
             }),
             error: Some(name),
             jumps: 0,
+            preparing: None,
         })
         .event;
         (event.error.unwrap(), event.skipped.unwrap().last_error)
@@ -268,7 +273,7 @@ fn a_call_that_was_given_up_keeps_its_place_until_storage_answers() {
         let hang = fixture.hang_storage();
         let mut browsing = player.browse(&player.root(), call(&orders, Slot::Browse));
         begin(&mut browsing).await;
-        let mut preparing = player.prepare(&track[0], call(&orders, Slot::Play));
+        let mut preparing = player.prepare(&track[0], call(&orders, Slot::Play), false);
         begin(&mut preparing).await;
         drop(browsing);
         drop(preparing);
@@ -287,7 +292,7 @@ fn a_call_that_never_began_ends_where_it_is_dropped() {
         let _hang = fixture.hang_storage();
         drop(player.browse(&player.root(), call(&orders, Slot::Browse)));
         assert!(!orders.is_open(Slot::Browse));
-        drop(player.prepare(&player.root(), call(&orders, Slot::Play)));
+        drop(player.prepare(&player.root(), call(&orders, Slot::Play), false));
         assert!(!orders.is_open(Slot::Play));
     });
 }
@@ -298,7 +303,7 @@ fn a_refused_play_drops_no_call() {
         fixture.file("1.flac");
         let player: &dyn Player = &player;
         let track = list(player, &orders, &player.root()).await.page(0, 1);
-        let preparing = player.prepare(&track[0], call(&orders, Slot::Play));
+        let preparing = player.prepare(&track[0], call(&orders, Slot::Play), false);
         let prepared = preparing.await.ok().expect("something to play");
         let busy = fixture.hold();
         let others: Vec<Arc<Orders>> = (0..4).map(|_| Arc::default()).collect();

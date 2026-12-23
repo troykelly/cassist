@@ -3,7 +3,7 @@
 //! Nothing here polls: the player wakes the watch, and the only timers are the
 //! limits for the acknowledgement and for one event per second.
 
-use super::flight::Work;
+use super::{flight::Work, Entry};
 use crate::{lan::ControllerId, lan_service::ws::MAX_SOCKETS};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
@@ -48,6 +48,18 @@ pub(in crate::lan_service) struct Event {
     /// Rises when the position differs from what a client would estimate. A
     /// client sees only the new position.
     pub(in crate::lan_service) jumps: u64,
+    /// Only for clients that negotiated it.
+    pub(in crate::lan_service) preparing: Option<Preparing>,
+}
+
+/// What is copied first, and then starts by itself.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
+pub(in crate::lan_service) struct Preparing {
+    pub(in crate::lan_service) entry: Arc<Entry>,
+    pub(in crate::lan_service) state: &'static str,
+    pub(in crate::lan_service) percent: Option<u8>,
+    pub(in crate::lan_service) error: Option<&'static str>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -94,6 +106,7 @@ impl Snapshot {
             skipped,
             error,
             jumps: _,
+            preparing: _,
         } = &self.event;
         Some(json!({
             "state": state,

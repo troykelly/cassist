@@ -140,12 +140,17 @@ impl Engine {
 
     /// The app socket, with the player extension that the reply must confirm.
     fn open(&self, token: &str) -> Device {
+        self.open_with(token, "")
+    }
+
+    /// `more` is one more header line that the engine must echo.
+    fn open_with(&self, token: &str, more: &str) -> Device {
         let mut tls = self.connect(&self.pin).unwrap();
         write!(
             tls,
             "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Protocol: cassist.app.v1\r\nCassist-Local-Player: 1\r\n\
+             Sec-WebSocket-Protocol: cassist.app.v1\r\nCassist-Local-Player: 1\r\n{more}\
              Authorization: Bearer {token}\r\n\r\n",
             self.address
         )
@@ -159,6 +164,8 @@ impl Engine {
         let head = String::from_utf8(head).unwrap();
         assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
         assert_eq!(head.matches("\r\nCassist-Local-Player: 1\r\n").count(), 1);
+        assert_eq!(head.contains("Cassist-Player-Preparing"), !more.is_empty());
+        assert!(head.contains(more));
         let mut device = Device {
             socket: WebSocket::from_raw_socket(tls, Role::Client, None),
             last: 0,
@@ -289,13 +296,17 @@ fn code(fixture: &Fixture, address: &str, command: &[&str]) -> String {
 
 /// A new device that may control the player and watches it.
 pub(super) fn paired(fixture: &Fixture, address: &str) -> Device {
+    paired_with(fixture, address, "")
+}
+
+pub(super) fn paired_with(fixture: &Fixture, address: &str, more: &str) -> Device {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
     let engine = Engine::from_code(&code(fixture, address, &["pair"]));
     let (status, receipt) = engine.pair();
     assert_eq!(status, 201);
-    let mut device = engine.open(receipt["accessToken"].as_str().unwrap());
+    let mut device = engine.open_with(receipt["accessToken"].as_str().unwrap(), more);
     device.start_watch();
     device
 }

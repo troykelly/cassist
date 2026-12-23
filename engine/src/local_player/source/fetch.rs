@@ -31,12 +31,12 @@ const BAD_NAME: Problem = "The player could not show a folder with this name. Ch
 const NO_FOLDER: Problem = "\
 The new folder cannot be made. The folder around it must exist, and you must be
 allowed to write there.";
-const DISK: Problem = "The files could not be written. Nothing was kept.";
-const FULL: Problem = "The disk is full. Nothing was kept.";
-const TYPE: Problem = "\
+pub(super) const DISK: Problem = "The files could not be written. Nothing was kept.";
+pub(super) const FULL: Problem = "The disk is full. Nothing was kept.";
+pub(super) const TYPE: Problem = "\
 At least one file is of a type that the player cannot play. It plays FLAC, MP3,
 M4A, M4B, AAC and WAV. Nothing was kept.";
-const TOO_LARGE: Problem = "This is larger than 32 GiB. Nothing was kept.";
+pub(super) const TOO_LARGE: Problem = "This is larger than 32 GiB. Nothing was kept.";
 const NOT_SENT: Problem = "\
 The server did not send a file. The user of this API key may not be allowed to
 have it. Nothing was kept.";

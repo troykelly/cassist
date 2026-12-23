@@ -817,7 +817,8 @@ it whose names look like its own.
 
 Paired devices see the server as the folder `Audiobookshelf` in the root of your music. A book or
 an episode is copied when somebody plays it there for the first time. The device then says that
-the player is busy: play it again when the copy is done. It does not start by itself. Books that
+the player is busy: play it again when the copy is done. A device that knows how shows the copy
+instead, and the item then starts by itself: not after a pause, and not later than 15 minutes. Books that
 are already copied can be played meanwhile. **Everybody who uses a paired device sees the titles
 of your books and podcasts there, and the device can keep what was played,** as the history of
 Home Assistant does. If the source service does not run, the folder is still there but cannot be

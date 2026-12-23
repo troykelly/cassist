@@ -523,13 +523,16 @@ pub(super) async fn serve<'a, S: Connection>(
                 // negotiate. Other sockets stay as they are.
                 let probed = handshake.local_player_offered() && stream.keep_alive().is_ok();
                 let admission = admission.with_local_player(probed);
+                let echoes = state.local_player.echoes(&admission);
+                let admission = admission.with_preparing(echoes && handshake.preparing_offered());
                 handshake
                     .accept(
                         stream,
                         admission.watch,
                         admission.commands,
                         admission.detail,
-                        state.local_player.echoes(&admission),
+                        echoes,
+                        admission.preparing,
                     )
                     .await?;
                 Ok(Some(admission))

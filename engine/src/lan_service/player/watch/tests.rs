@@ -29,6 +29,7 @@ fn event() -> Event {
         }),
         error: None,
         jumps: 3,
+        preparing: None,
     }
 }
 

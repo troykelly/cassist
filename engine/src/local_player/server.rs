@@ -7,6 +7,7 @@ use super::{
     confirm::{self, Challenge},
     lan::{helpers_without_network_control, Lan, Off},
     library::{Library, Listing, Selection},
+    preparing::{self, Preparing},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
         IO_LIMIT, MAX_REQUEST, SOCKET,
@@ -62,6 +63,7 @@ pub(super) struct Shared {
     /// Empty once shutdown has begun. Locked only to hand over a command or to
     /// read the status, neither of which waits.
     player: Mutex<Option<Player>>,
+    pub(super) preparing: Preparing,
     left_open: LeftOpen,
     /// Held by the one storage call that closes what was left open.
     closing: Mutex<()>,
@@ -127,6 +129,7 @@ impl Shared {
             library,
             library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
             player: Mutex::new(Some(player)),
+            preparing: Preparing::default(),
             left_open: LeftOpen(Mutex::new(Vec::new())),
             closing: Mutex::new(()),
             user,
@@ -409,6 +412,7 @@ async fn serve(
     // A command still running finishes first; those behind it never run. The
     // lock is free again before the player is dropped, which can take long.
     let stop = spawn_blocking(move || {
+        shared.preparing.forget();
         let player = lock_player(&shared).take();
         drop(player);
     });
@@ -678,15 +682,10 @@ async fn carry_out(
     permit: &Arc<OwnedSemaphorePermit>,
     command: Command,
 ) -> Result<(), Error> {
-    let handed = match lock_player(shared).as_ref() {
-        Some(player) => player
-            .hand_over(command)
-            .map_err(|refused| (Error::from(refused.refusal), refused.command)),
-        None => Err((Error::ShuttingDown, command)),
-    };
-    let mut completion = match handed {
+    let mut completion = match preparing::hand_over(shared, command) {
         Ok(completion) => completion,
-        Err((error, command)) => {
+        Err((refusal, command)) => {
+            let error = refusal.map_or(Error::ShuttingDown, Error::from);
             // It may hold a file. The connection's permit is kept until that is
             // closed.
             shared.close(command, Arc::clone(permit));

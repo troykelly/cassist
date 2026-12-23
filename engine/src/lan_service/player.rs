@@ -56,6 +56,20 @@ pub(super) enum Entry {
     Absent,
 }
 
+impl Entry {
+    /// The same place once more, to give out an identifier for it.
+    pub(super) fn again(&self) -> Self {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Player(entry) => Self::Player(entry.clone()),
+            #[cfg(test)]
+            Self::Test(item) => Self::Test(item.again()),
+            #[cfg(not(any(target_os = "linux", test)))]
+            Self::Absent => Self::Absent,
+        }
+    }
+}
+
 impl Stored for Entry {
     fn memory(&self) -> Memory {
         match self {

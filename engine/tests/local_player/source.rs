@@ -896,3 +896,99 @@ fn a_server_without_encryption_needs_a_word_of_the_owner() {
     assert!(!saved && stderr.contains("only for an address"), "{stderr}");
     assert!(shelf.asked.lock().unwrap().is_empty());
 }
+
+/// The first press is enough, unless somebody wishes otherwise meanwhile.
+#[test]
+fn a_book_starts_by_itself_when_its_copy_is_ready() {
+    let shelf = Shelf::open();
+    let (mut fixture, address) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.track("own.flac", LONG);
+    fixture.start();
+    let hangs = |bytes: usize| {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {bytes}\r\n{HOLD}\r\n");
+        Answer {
+            head,
+            body: b"fLaC 1".to_vec(),
+        }
+    };
+    let sound = || answer("200 OK", format!("fLaC {LONG}"));
+    shelf.book(&[("11", "one.flac", "audio/flac")]);
+    shelf.file("11", hangs(5_000));
+
+    let offer = "Cassist-Player-Preparing: 1\r\n";
+    let mut device = network::paired_with(&fixture, &address, offer);
+    assert_eq!(device.shown["preparing"], Value::Null);
+    let mut items = |id: Option<&Value>| {
+        let body = id.map_or(json!({}), |id| json!({ "id": id }));
+        device.ask("localplayer.browse", &body)["items"].take()
+    };
+    let root = items(None);
+    let own = json!({"kind": "play", "id": root[1]["id"]});
+    let libraries = items(Some(&root[0]["id"]));
+    let books = items(Some(&libraries[0]["id"]));
+    let book = json!({"kind": "play", "id": books[0]["id"]});
+    let accepted = json!({"outcome": "accepted"});
+    let command =
+        |device: &mut network::Device, body: &Value| device.ask("localplayer.command", body);
+    let kind = |kind: &str| json!({ "kind": kind });
+    let state = |state: &'static str| move |shown: &Value| shown["preparing"]["state"] == state;
+
+    // Its own music goes on while the book is copied.
+    assert_eq!(command(&mut device, &own), accepted);
+    assert_eq!(command(&mut device, &book), accepted);
+    device.until("a copy", state("copying"));
+    let preparing = &device.shown["preparing"];
+    assert_eq!(preparing["title"], "A Book");
+    assert_eq!(preparing["id"], books[0]["id"]);
+    assert_eq!(preparing["error"], Value::Null);
+    device.until("the own file", |shown| shown["track"]["title"] == "own");
+    fixture.wait("the copy", |_| {
+        let asked = shelf.asked.lock().unwrap();
+        asked.iter().any(|path| path.ends_with("/file/11"))
+    });
+
+    // A pause, and pressed again. The copy is not begun anew.
+    assert_eq!(command(&mut device, &kind("pause")), accepted);
+    device.until("no start by itself", state("held"));
+    assert_eq!(command(&mut device, &book), accepted);
+    device.until("a start by itself", state("copying"));
+    let asked = shelf.asked.lock().unwrap().clone();
+    let files = asked.iter().filter(|path| path.ends_with("/file/11"));
+    assert_eq!(files.count(), 1);
+
+    // Only the waiting ends, and with it the copy.
+    let cancel = kind("cancelPreparing");
+    assert_eq!(command(&mut device, &cancel), accepted);
+    device.until("nothing to wait for", |shown| shown["preparing"].is_null());
+    assert_eq!(device.shown["track"]["title"], "own");
+    fixture.wait("the end of the copy", |fixture| {
+        fs::read_dir(fixture.path("cache")).unwrap().count() == 0
+    });
+    let none = json!({"outcome": "rejected", "reason": "not_active"});
+    assert_eq!(command(&mut device, &cancel), none);
+
+    // A failure stays until somebody plays or stops something.
+    shelf.file("11", answer("404 Not Found", ""));
+    assert_eq!(command(&mut device, &book), accepted);
+    device.until("a failure", state("failed"));
+    assert_eq!(device.shown["preparing"]["error"], "source_unavailable");
+    assert_eq!(command(&mut device, &kind("stop")), accepted);
+    device.until("nothing", |shown| {
+        shown["preparing"].is_null() && shown["state"] == "stopped"
+    });
+
+    // One press, and the music comes. Nobody sends anything more.
+    shelf.file("11", sound());
+    assert_eq!(command(&mut device, &book), accepted);
+    device.until("the book", |shown| {
+        shown["state"] == "playing"
+            && shown["track"]["title"] == "one"
+            && shown["preparing"].is_null()
+    });
+    assert_eq!(device.shown["queue"]["length"], 1);
+}

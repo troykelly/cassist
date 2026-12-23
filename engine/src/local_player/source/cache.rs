@@ -5,10 +5,11 @@
 //! player only reads here. While it plays a copy, it holds a shared lock on that
 //! folder, and nothing here removes a folder without the exclusive one.
 
-use super::{fetch, Problem};
+use super::{fetch, service::UNREACHABLE, shelf, Problem};
 use crate::audiobookshelf::{Originals, Target};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fs::File,
     io,
     os::unix::fs::MetadataExt,
@@ -89,18 +90,24 @@ impl Cache {
     }
 
     /// Copies it unless it is here already. Returns the name of its folder. Call it only
-    /// once at a time: each call counts on the room that it found.
+    /// once at a time: each call counts on the room that it found. `done` counts bytes.
     pub(super) async fn get(
         &self,
         target: &Target,
         originals: &Originals<'_>,
+        done: &Cell<u64>,
     ) -> Result<String, Problem> {
         let name = name(target, originals);
-        self.keep(originals, &name).await?;
+        self.keep(originals, &name, done).await?;
         Ok(name)
     }
 
-    async fn keep(&self, originals: &Originals<'_>, name: &str) -> Result<(), Problem> {
+    async fn keep(
+        &self,
+        originals: &Originals<'_>,
+        name: &str,
+        done: &Cell<u64>,
+    ) -> Result<(), Problem> {
         let path = self.folder.join(name);
         self.lock_recent().take_if(|(_, at)| at.elapsed() >= RECENT);
         if !path.exists() {
@@ -108,7 +115,10 @@ impl Cache {
             if originals.bytes().is_some_and(|bytes| bytes > room.most) {
                 return Err(NO_ROOM);
             }
-            let room = async |bytes| room.take(bytes).await;
+            let room = async |bytes| {
+                done.set(done.get() + bytes);
+                room.take(bytes).await
+            };
             fetch::copy(originals, &path, &self.folder, room).await?;
         }
         self.hand_out(&path)
@@ -154,6 +164,16 @@ impl Cache {
         let mut copies: Vec<_> = folders.flat_map(copy).collect();
         copies.sort_by_key(|copy| std::cmp::Reverse(copy.used));
         Ok(copies)
+    }
+}
+
+/// Why there is no copy, in the words for devices.
+pub(super) fn refusal(problem: Problem) -> shelf::Refusal {
+    match problem {
+        NO_ROOM | fetch::FULL | fetch::TOO_LARGE => "source_no_space",
+        fetch::TYPE => "unsupported_type",
+        UNUSABLE | fetch::DISK => shelf::FAILED,
+        _ => UNREACHABLE,
     }
 }
 

@@ -6,13 +6,13 @@
 //! gets the key, the address or a connection from it: only names, and copies.
 
 use super::{
-    cache::Cache,
+    cache::{self, Cache},
     episodes, explain, items, libraries, plain,
     shelf::{self, Rows},
     Problem, INTERNAL, USAGE,
 };
 use crate::{
-    audiobookshelf::{Client, Error, Id, Originals, Target},
+    audiobookshelf::{Client, Error, Id, Originals, Target, Track},
     local_player::{
         owner::NO_RUNTIME,
         protocol::{current_user, socket_directory, IO_LIMIT, MAX_REQUEST, MAX_RESPONSE},
@@ -21,11 +21,18 @@ use crate::{
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{borrow::Cow, fs::File, path::PathBuf, sync::PoisonError, time::Duration};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    fs::File,
+    path::PathBuf,
+    sync::PoisonError,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
-    sync::{mpsc, Mutex, MutexGuard},
+    sync::{mpsc, oneshot, Mutex, MutexGuard},
     time::{sleep, timeout},
 };
 
@@ -45,6 +52,9 @@ version than this command. Restart it.";
 const DEVICE_LIMIT: Duration = Duration::from_secs(3);
 /// The part of it for others who ask the server.
 const ASKING_LIMIT: Duration = Duration::from_secs(1);
+/// While somebody follows a copy.
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+pub(super) const UNREACHABLE: shelf::Refusal = "source_unavailable";
 const COPYING: Problem = "Another copy is being made. Wait until it is done.";
 
 #[derive(Deserialize, Serialize)]
@@ -68,9 +78,15 @@ pub(super) enum Request {
     Browse {
         path: String,
     },
-    /// The copy for a path of `shelf`. If there is none yet, it is begun and goes on
-    /// after the answer, which is a refusal.
+    /// The copy for a path of `shelf`. If there is none yet and it is to `begin`, it
+    /// goes on after the answer, which is a refusal.
     Ready {
+        path: String,
+        begin: bool,
+    },
+    /// The same, but answered once the copy is complete, with its progress before. It
+    /// ends if the client leaves.
+    Follow {
         path: String,
     },
 }
@@ -82,6 +98,9 @@ enum Answer {
     Problem(String),
     Rows(Rows),
     Copy(Copy),
+    /// It is not copied yet.
+    Missing {},
+    Percent(u8),
     /// A name that the player knows.
     Refused(String),
 }
@@ -186,6 +205,9 @@ impl Service<'_> {
         let Ok(Some(request)) = read.await else {
             return;
         };
+        if let Request::Follow { path } = &request {
+            return self.follow(stream.into_inner(), path).await;
+        }
         let mut more = [0];
         let result = tokio::select! {
             result = self.carry_out(request) => result,
@@ -217,7 +239,10 @@ impl Service<'_> {
     async fn copy(&self, target: Target) {
         let _copying = self.copying.lock().await;
         let copied = match self.originals(&target).await {
-            Ok(originals) => self.cache.get(&target, &originals).await.is_ok(),
+            Ok(originals) => {
+                let copied = self.cache.get(&target, &originals, &Cell::default());
+                copied.await.is_ok()
+            }
             Err(_) => false,
         };
         if !copied {
@@ -229,7 +254,77 @@ impl Service<'_> {
         self.failed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn ready(&self, path: &str) -> Result<Answer, shelf::Refusal> {
+    async fn follow(&self, stream: UnixStream, path: &str) {
+        let (mut read, mut write) = stream.into_split();
+        let (done, total) = (Cell::new(0_u64), Cell::new(None));
+        let mut copy = std::pin::pin!(self.copy_for(path, &done, &total));
+        let mut told: Option<(u8, Instant)> = None;
+        let mut more = [0];
+        let mut send = async |answer: &Answer| {
+            let Ok(mut line) = serde_json::to_vec(answer) else {
+                return false;
+            };
+            line.push(b'\n');
+            matches!(timeout(IO_LIMIT, write.write_all(&line)).await, Ok(Ok(())))
+        };
+        loop {
+            tokio::select! {
+                copied = &mut copy => {
+                    let answer = copied.map_or_else(
+                        |name| Answer::Refused(name.to_owned()),
+                        Answer::Copy,
+                    );
+                    send(&answer).await;
+                    return;
+                }
+                _ = read.read(&mut more) => return,
+                () = sleep(Duration::from_secs(1)) => {
+                    let Some(total) = total.get().filter(|total| *total > 0) else {
+                        continue;
+                    };
+                    let percent = (done.get().saturating_mul(100) / total).min(100) as u8;
+                    let due = told.is_none_or(|(last, at)| {
+                        last != percent && at.elapsed() >= PROGRESS_EVERY
+                    });
+                    if due {
+                        if !send(&Answer::Percent(percent)).await {
+                            return;
+                        }
+                        told = Some((percent, Instant::now()));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn copy_for(
+        &self,
+        path: &str,
+        done: &Cell<u64>,
+        total: &Cell<Option<u64>>,
+    ) -> Result<Copy, shelf::Refusal> {
+        let (target, file) = shelf::target(path)?;
+        let originals = {
+            let _asking = self.asking.lock().await;
+            self.client.resumable(target.clone()).await
+        };
+        let originals = originals.map_err(|error| match shelf::refusal(error) {
+            shelf::BUSY | shelf::FAILED => UNREACHABLE,
+            refusal => refusal,
+        })?;
+        let file = chosen(originals.tracks(), file)?;
+        shelf::check(originals.tracks())?;
+        total.set(originals.bytes());
+        let _copying = self.copying.lock().await;
+        let name = self.cache.get(&target, &originals, done).await;
+        Ok(Copy {
+            name: name.map_err(cache::refusal)?,
+            file,
+            start: place(&originals),
+        })
+    }
+
+    async fn ready(&self, path: &str, begin: bool) -> Result<Answer, shelf::Refusal> {
         let (target, file) = shelf::target(path)?;
         let originals = {
             let _asking = self.asking().await.ok_or(shelf::BUSY)?;
@@ -237,13 +332,7 @@ impl Service<'_> {
         };
         let originals = originals.map_err(shelf::refusal)?;
         let tracks = originals.tracks();
-        let number = match file {
-            Some(file) => {
-                let index = tracks.iter().position(|track| track.id == file);
-                Some(index.ok_or("not_found")? + 1)
-            }
-            None => None,
-        };
+        let number = chosen(tracks, file)?;
         shelf::check(tracks)?;
         if let Some(name) = self.cache.find(&target, &originals) {
             let start = place(&originals);
@@ -252,6 +341,9 @@ impl Service<'_> {
                 file: number,
                 start,
             }));
+        }
+        if !begin {
+            return Ok(Answer::Missing {});
         }
         let failed = self.lock_failed().take_if(|failed| *failed == target);
         if failed.is_some() {
@@ -274,7 +366,9 @@ impl Service<'_> {
                 let list = shelf::list(self.client, &path).await;
                 list.map_or_else(refused, Answer::Rows)
             }
-            Request::Ready { path } => self.ready(&path).await.unwrap_or_else(refused),
+            Request::Ready { path, begin } => {
+                self.ready(&path, begin).await.unwrap_or_else(refused)
+            }
             Request::Copy { item, episode } => Answer::Copy(self.copy_now(item, episode).await?),
             request => Answer::Text(self.text(request).await?),
         })
@@ -287,7 +381,10 @@ impl Service<'_> {
             Request::Libraries {} => libraries(self.client).await,
             Request::Items { library, page } => items(self.client, &id(&library)?, page).await,
             Request::Episodes { podcast } => episodes(self.client, &id(&podcast)?).await,
-            Request::Copy { .. } | Request::Browse { .. } | Request::Ready { .. } => Err(INTERNAL),
+            Request::Copy { .. }
+            | Request::Browse { .. }
+            | Request::Ready { .. }
+            | Request::Follow { .. } => Err(INTERNAL),
         }
     }
 
@@ -308,7 +405,9 @@ impl Service<'_> {
             Some(name) => name,
             None => {
                 let _copying = self.copying.try_lock().map_err(|_| COPYING)?;
-                self.cache.get(&target, &originals).await?
+                self.cache
+                    .get(&target, &originals, &Cell::default())
+                    .await?
             }
         };
         Ok(Copy {
@@ -317,6 +416,15 @@ impl Service<'_> {
             start: place(&originals),
         })
     }
+}
+
+/// Counted from 1.
+fn chosen(tracks: &[Track], file: Option<Id>) -> Result<Option<usize>, shelf::Refusal> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let index = tracks.iter().position(|track| track.id == file);
+    Ok(Some(index.ok_or("not_found")? + 1))
 }
 
 fn place(originals: &Originals<'_>) -> Option<(usize, u64)> {
@@ -370,26 +478,90 @@ pub(in crate::local_player) fn browse(path: &str) -> Result<Rows, &'static str> 
 }
 
 /// The copy for such a path. See `Request::Ready`.
-pub(in crate::local_player) fn ready(path: &str) -> Result<Copy, &'static str> {
+pub(in crate::local_player) fn ready(
+    path: &str,
+    begin: bool,
+) -> Result<Option<Copy>, &'static str> {
     let path = path.to_owned();
-    match exchange(&Request::Ready { path }, Some(DEVICE_LIMIT)) {
-        Ok(Answer::Copy(copy)) => Ok(copy),
+    match exchange(&Request::Ready { path, begin }, Some(DEVICE_LIMIT)) {
+        Ok(Answer::Copy(copy)) => Ok(Some(copy)),
+        Ok(Answer::Missing {}) => Ok(None),
         answer => Err(refused(answer)),
     }
+}
+
+/// Waits for the copy of such a path, however long that takes, and tells of its progress
+/// or every 5 seconds. `None` if the sender of `ended` was dropped, which also ends the
+/// copy.
+pub(in crate::local_player) fn follow(
+    path: &str,
+    mut ended: oneshot::Receiver<()>,
+    tell: impl Fn(Option<u8>),
+) -> Option<Result<Copy, &'static str>> {
+    let lost = Some(Err(UNREACHABLE));
+    let (Ok(user), Ok(folder)) = (current_user(), folder()) else {
+        return lost;
+    };
+    let path = path.to_owned();
+    let Ok(mut line) = serde_json::to_vec(&Request::Follow { path }) else {
+        return lost;
+    };
+    line.push(b'\n');
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let Ok(runtime) = runtime else {
+        return lost;
+    };
+    let talk = async {
+        let mut stream = UnixStream::connect(folder.join(SOCKET)).await.ok()?;
+        if !stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
+            return None;
+        }
+        stream.write_all(&line).await.ok()?;
+        let mut lines = BufReader::new(stream.take(MAX_RESPONSE)).lines();
+        loop {
+            let line = tokio::select! {
+                line = lines.next_line() => line.ok()??,
+                () = sleep(PROGRESS_EVERY) => {
+                    tell(None);
+                    continue;
+                }
+            };
+            match serde_json::from_str(&line).ok()? {
+                Answer::Percent(percent) => tell(Some(percent.min(100))),
+                Answer::Copy(copy) => return Some(Ok(copy)),
+                Answer::Refused(name) => return Some(Err(known(&name).unwrap_or(UNREACHABLE))),
+                _ => return None,
+            }
+        }
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            _ = &mut ended => None,
+            copied = talk => copied.or(lost),
+        }
+    })
 }
 
 fn refused(answer: Result<Answer, Problem>) -> &'static str {
     let Ok(Answer::Refused(name)) = answer else {
         return shelf::FAILED;
     };
+    known(&name).unwrap_or(shelf::FAILED)
+}
+
+fn known(name: &str) -> Option<&'static str> {
     let known = [
         "not_found",
         "nothing_playable",
         "unsupported_type",
+        "source_no_space",
+        UNREACHABLE,
         shelf::BUSY,
+        shelf::FAILED,
     ];
-    let found = known.into_iter().find(|known| *known == name);
-    found.unwrap_or(shelf::FAILED)
+    known.into_iter().find(|known| *known == name)
 }
 
 /// Not inside a runtime: see `current_user`.
