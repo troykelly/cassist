@@ -3,6 +3,10 @@
 An addition to the [local player extension](local-player.md). A paired client sees what the file that
 plays says about itself. Without this addition, everything stays as the local player extension says.
 
+**Privacy:** the names in a file can be personal, like the name of the file. Whoever grants a device access
+must be told of them first, [as of everything else that it sees](local-player.md). Clients and engines must
+not put them in logs, diagnostics or telemetry.
+
 ## Negotiation
 
 The client offers exactly one `Cassist-Player-Tags: 1` header beside `Cassist-Local-Player: 1`. An

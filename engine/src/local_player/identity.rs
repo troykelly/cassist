@@ -68,6 +68,10 @@ const CERTIFICATE: &str = "certificate.der";
 const BACKED_UP: &str = "backup.time";
 /// Not `TEMPORARY`: the service can renew its certificate at the same moment.
 const NEW_BACKED_UP: &str = "backup.tmp";
+/// Of the player. Here because this folder outlasts a restart of the computer.
+const VOLUME: &str = "volume";
+/// For the same reason as `NEW_BACKED_UP`.
+const NEW_VOLUME: &str = "volume.tmp";
 /// One name is enough: the lock on the directory admits a single writer.
 const TEMPORARY: &str = "new.tmp";
 /// What the LAN service accepts, and far more than either file needs.
@@ -550,6 +554,23 @@ impl Folder {
         let note = format!("{time} {}\n", fingerprint(pairings));
         let note = note.as_bytes();
         replace_private(&self.identity, NEW_BACKED_UP, BACKED_UP, self.owner, note)
+    }
+
+    pub(super) fn save_volume(&self, percent: u8) -> Result<(), Error> {
+        let text = format!("{percent}\n");
+        replace_private(
+            &self.identity,
+            NEW_VOLUME,
+            VOLUME,
+            self.owner,
+            text.as_bytes(),
+        )
+    }
+
+    /// `None` if there is none, or nothing that can be used.
+    pub(super) fn volume(&self) -> Option<u8> {
+        let text = self.read(VOLUME).ok()??;
+        std::str::from_utf8(&text).ok()?.trim_end().parse().ok()
     }
 
     /// The time of the last backup, and whether the pairings were changed since.

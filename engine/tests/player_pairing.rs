@@ -189,8 +189,9 @@ fn pair_says_what_is_shared_before_the_code() {
     let expected = |control: &str| {
         format!(
             "\
-A device that you pair sees the names of your music folders and files. If you
-connected a music server, it also sees the titles there.
+A device that you pair sees the names of your music folders and files, and the
+title, artist and album in each file that plays. If you connected a
+music server, it also sees the titles there.
 {control}
 A pairing usually lasts 30 days.
 

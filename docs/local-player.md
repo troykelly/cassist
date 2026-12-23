@@ -33,9 +33,10 @@ cassist-engine player status
 ```
 
 With several speakers, a new volume is heard after a little more than half a second. The volume
-applies to everything that is played, and stays after an update or a restart of the player. After a restart of the
-computer it is 100 again, which leaves the sound exactly as it is. The same happens after you log
-out, unless your services go on then. The volume of the sound card is not touched.
+applies to everything that is played, and stays after an update or a restart of the player. With
+network control on, it also stays after a restart of the computer. Without it, the volume is then
+100 again, which leaves the sound exactly as it is, and also after you log out, unless your
+services go on then. The volume of the sound card is not touched.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits
@@ -142,8 +143,9 @@ closed standard output, as with `>&-` in a shell, is not noticed: nothing is sho
 `pair` prints the address and one code. All values here are made up:
 
 ```text
-A device that you pair sees the names of your music folders and files. If you
-connected a music server, it also sees the titles there.
+A device that you pair sees the names of your music folders and files, and the
+title, artist and album in each file that plays. If you connected a
+music server, it also sees the titles there.
 It can also control the player.
 A pairing usually lasts 30 days.
 
@@ -367,6 +369,8 @@ replaced.
 - `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
   player on each device, and pair it again.
 
+A backup does not hold the volume. So after a restore it can be 100: set it before you play music.
+
 If a restore is interrupted, run it again with the same file and the same options: that also
 closes the file of the backup, which can stay readable then. Until it has
 ended, no player starts network control with that folder. Then start the player. The installer's
@@ -516,6 +520,8 @@ mkdir -m 700 "$HOME/cassist-state"
 If the name with `-old` already exists, use another one. On each device, remove the player
 first, then pair it again: until then, the device trusts the old key. In Home Assistant, check
 your automations and dashboards afterwards. Do not use the old folder or a backup of it again.
+
+The new folder does not have the old volume, so it can be 100 again: set it before you play music.
 
 ### Several speakers
 
