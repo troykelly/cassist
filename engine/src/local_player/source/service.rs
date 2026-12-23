@@ -6,7 +6,7 @@
 //! gets the key, the address or a connection from it: only names, and copies.
 
 use super::{
-    cache::{self, Cache},
+    cache::{self, Cache, Label},
     episodes, explain, items, libraries, plain,
     shelf::{self, Rows},
     Problem, INTERNAL, USAGE,
@@ -55,6 +55,8 @@ const ASKING_LIMIT: Duration = Duration::from_secs(1);
 /// While somebody follows a copy.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 pub(super) const UNREACHABLE: shelf::Refusal = "source_unavailable";
+/// And the part for the server itself. Better a copy without its place than nothing.
+const SERVER_LIMIT: Duration = Duration::from_millis(1_700);
 const COPYING: Problem = "Another copy is being made. Wait until it is done.";
 
 #[derive(Deserialize, Serialize)]
@@ -324,13 +326,88 @@ impl Service<'_> {
         })
     }
 
-    async fn ready(&self, path: &str, begin: bool) -> Result<Answer, shelf::Refusal> {
-        let (target, file) = shelf::target(path)?;
-        let originals = {
-            let _asking = self.asking().await.ok_or(shelf::BUSY)?;
-            self.client.resumable(target.clone()).await
+    async fn browse(&self, path: &str) -> Result<Rows, shelf::Refusal> {
+        if let Some(copies) = shelf::list_copies(&self.cache, path).await {
+            return copies;
+        }
+        let copies = !self.cache.labels().await.is_empty();
+        let listed = match self.asking().await {
+            Some(_asking) => {
+                let list = shelf::list(self.client, path, copies);
+                let list = timeout(SERVER_LIMIT, list).await;
+                list.unwrap_or(Err(shelf::FAILED))
+            }
+            None => Err(shelf::BUSY),
         };
-        let originals = originals.map_err(shelf::refusal)?;
+        match listed {
+            Err(refusal) if is_away(refusal) => {
+                let known = shelf::list_without_server(&self.cache, path).await;
+                known.ok_or(refusal)
+            }
+            listed => listed,
+        }
+    }
+
+    /// Asked in time for a device, or not at all.
+    async fn resumable(&self, target: &Target) -> Result<Originals<'_>, shelf::Refusal> {
+        let _asking = self.asking().await.ok_or(shelf::BUSY)?;
+        let asked = timeout(SERVER_LIMIT, self.client.resumable(target.clone())).await;
+        asked.map_or(Err(shelf::FAILED), |found| found.map_err(shelf::refusal))
+    }
+
+    /// A copy that was chosen as such, or because the server does not answer.
+    fn copy_of(
+        &self,
+        (name, label): &(String, Label),
+        file: Option<Id>,
+        start: Option<(usize, u64)>,
+    ) -> Result<Answer, shelf::Refusal> {
+        let file = match file {
+            Some(file) => {
+                let mut files = label.files.iter();
+                let index = files.position(|(id, _)| id == file.as_str());
+                Some(index.ok_or("not_found")? + 1)
+            }
+            None => None,
+        };
+        if !self.cache.is_here(name) {
+            return Err("not_found");
+        }
+        Ok(Answer::Copy(Copy {
+            name: name.clone(),
+            file,
+            start,
+        }))
+    }
+
+    async fn ready(&self, path: &str, begin: bool) -> Result<Answer, shelf::Refusal> {
+        if let Some((name, file)) = shelf::copy(path) {
+            let labels = self.cache.labels().await;
+            let mut labels = labels.into_iter();
+            let found = labels
+                .find(|(known, _)| *known == name)
+                .ok_or("not_found")?;
+            // Only for the place at which the account stopped.
+            let start = match found.1.target().filter(|_| file.is_none()) {
+                Some(target) => self.resumable(&target).await.ok().and_then(|originals| {
+                    let same = Cache::is_of(&name, &target, &originals);
+                    place(&originals).filter(|_| same)
+                }),
+                None => None,
+            };
+            return self.copy_of(&found, file, start);
+        }
+        let (target, file) = shelf::target(path)?;
+        let originals = match self.resumable(&target).await {
+            Ok(originals) => originals,
+            Err(refusal) if is_away(refusal) => {
+                let labels = self.cache.labels().await;
+                let mut labels = labels.iter();
+                let found = labels.find(|(_, label)| label.is_for(&target));
+                return self.copy_of(found.ok_or(refusal)?, file, None);
+            }
+            Err(refusal) => return Err(refusal),
+        };
         let tracks = originals.tracks();
         let number = chosen(tracks, file)?;
         shelf::check(tracks)?;
@@ -359,13 +436,7 @@ impl Service<'_> {
     async fn carry_out(&self, request: Request) -> Result<Answer, Problem> {
         let refused = |refusal: shelf::Refusal| Answer::Refused(refusal.to_owned());
         Ok(match request {
-            Request::Browse { path } => {
-                let Some(_asking) = self.asking().await else {
-                    return Ok(refused(shelf::BUSY));
-                };
-                let list = shelf::list(self.client, &path).await;
-                list.map_or_else(refused, Answer::Rows)
-            }
+            Request::Browse { path } => self.browse(&path).await.map_or_else(refused, Answer::Rows),
             Request::Ready { path, begin } => {
                 self.ready(&path, begin).await.unwrap_or_else(refused)
             }
@@ -416,6 +487,11 @@ impl Service<'_> {
             start: place(&originals),
         })
     }
+}
+
+/// The server does not answer, or not now.
+fn is_away(refusal: shelf::Refusal) -> bool {
+    refusal == shelf::FAILED || refusal == shelf::BUSY
 }
 
 /// Counted from 1.

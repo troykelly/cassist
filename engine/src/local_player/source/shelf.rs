@@ -5,7 +5,11 @@
 //! and an ID of the server. No path in the library begins with a slash. Only the
 //! service reads these paths; the player gets titles, kinds and names of copies.
 
-use super::{fetch::may_play, plain};
+use super::{
+    cache::{self, Cache, Label},
+    fetch::may_play,
+    plain,
+};
 use crate::audiobookshelf::{Client, Error, Id, MediaType, Target, Track};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,6 +55,18 @@ pub(in crate::local_player) struct Rows {
 }
 
 impl Rows {
+    fn add_copies(&mut self) {
+        self.add('c', "copies", Some("Already copied"), true);
+    }
+
+    fn add_files(&mut self, label: &Label) {
+        for (id, title) in &label.files {
+            if !self.add('t', id, Some(title), false) {
+                break;
+            }
+        }
+    }
+
     /// `false` if there is no room for it. What is there already is left out: a page of
     /// the server can repeat the end of the one before, if something was just added.
     fn add(&mut self, kind: char, id: &str, title: Option<&str>, directory: bool) -> bool {
@@ -58,10 +74,7 @@ impl Rows {
         if self.seen.contains(&name) {
             return true;
         }
-        let title = clean(
-            title.unwrap_or_default(),
-            MAX_NAME.saturating_sub(name.len()),
-        );
+        let title = cut(title, MAX_NAME.saturating_sub(name.len()));
         let bytes = self.bytes + name.len() + title.len();
         if self.rows.len() == MAX_ROWS || bytes > MAX_BYTES {
             self.truncated = true;
@@ -80,7 +93,12 @@ impl Rows {
 
 /// One name, as devices accept it: not empty, and with nothing that a file name could
 /// not have or that could mislead a reader.
-fn clean(title: &str, most: usize) -> String {
+pub(super) fn clean(title: Option<&str>) -> String {
+    cut(title, MAX_NAME)
+}
+
+fn cut(title: Option<&str>, most: usize) -> String {
+    let title = title.unwrap_or_default();
     // A tab or a line break still separates two words.
     let spaced: String = title
         .chars()
@@ -108,6 +126,10 @@ enum Place {
     /// With one of its files. Not with its number, which could mean another file once
     /// the server has changed.
     Item(Target, Option<Id>),
+    /// Those that are copied already. They need no server.
+    Copies,
+    /// The name of its folder, and one of its files.
+    Copy(String, Option<Id>),
 }
 
 fn place(path: &str) -> Option<Place> {
@@ -123,6 +145,13 @@ fn place(path: &str) -> Option<Place> {
     let kinds: Vec<_> = parts.iter().map(|(kind, _)| *kind).collect();
     let id = |index: usize| parts[index].1.clone();
     Some(match kinds.as_slice() {
+        ["c"] => Place::Copies,
+        ["c", "x"] if cache::is_name(id(1).as_str()) => {
+            Place::Copy(id(1).as_str().to_owned(), None)
+        }
+        ["c", "x", "t"] if cache::is_name(id(1).as_str()) => {
+            Place::Copy(id(1).as_str().to_owned(), Some(id(2)))
+        }
         ["b"] => Place::Books(id(0)),
         ["p"] => Place::Podcasts(id(0)),
         ["b", "i"] => Place::Item(Target::book(id(1)), None),
@@ -147,6 +176,52 @@ pub(super) fn target(path: &str) -> Result<(Target, Option<Id>), Refusal> {
     }
 }
 
+/// The copy that a play means, if it names one.
+pub(super) fn copy(path: &str) -> Option<(String, Option<Id>)> {
+    match place(path)? {
+        Place::Copy(name, file) => Some((name, file)),
+        _ => None,
+    }
+}
+
+/// `None` if the server is needed, or at least asked first.
+pub(super) async fn list_copies(cache: &Cache, path: &str) -> Option<Result<Rows, Refusal>> {
+    let mut found = Rows::default();
+    match place(path)? {
+        Place::Copies => {
+            for (name, label) in cache.labels().await {
+                if !found.add('x', &name, Some(&label.title), true) {
+                    break;
+                }
+            }
+        }
+        Place::Copy(name, None) => {
+            let labels = cache.labels().await;
+            let Some((_, label)) = labels.iter().find(|(known, _)| *known == name) else {
+                return Some(Err(NOT_FOUND));
+            };
+            found.add_files(label);
+        }
+        _ => return None,
+    }
+    Some(Ok(found))
+}
+
+/// What can be shown without the server, if it does not answer.
+pub(super) async fn list_without_server(cache: &Cache, path: &str) -> Option<Rows> {
+    let labels = cache.labels().await;
+    let mut found = Rows::default();
+    match place(path)? {
+        Place::Root if !labels.is_empty() => found.add_copies(),
+        Place::Item(target, None) => {
+            let (_, label) = labels.iter().find(|(_, label)| label.is_for(&target))?;
+            found.add_files(label);
+        }
+        _ => return None,
+    }
+    Some(found)
+}
+
 pub(super) fn check(tracks: &[Track]) -> Result<(), Refusal> {
     let playable = |track: &Track| may_play(track.mime_type.as_deref());
     tracks
@@ -156,11 +231,16 @@ pub(super) fn check(tracks: &[Track]) -> Result<(), Refusal> {
         .ok_or("unsupported_type")
 }
 
-pub(super) async fn list(client: &Client, path: &str) -> Result<Rows, Refusal> {
+/// `copies` says whether there are any.
+pub(super) async fn list(client: &Client, path: &str, copies: bool) -> Result<Rows, Refusal> {
     let mut found = Rows::default();
     match place(path).ok_or(NOT_FOUND)? {
         Place::Root => {
-            for library in client.libraries().await.map_err(refusal)? {
+            let libraries = client.libraries().await.map_err(refusal)?;
+            if copies {
+                found.add_copies();
+            }
+            for library in libraries {
                 let kind = match library.media_type {
                     MediaType::Book => 'b',
                     MediaType::Podcast => 'p',
@@ -215,13 +295,13 @@ pub(super) async fn list(client: &Client, path: &str) -> Result<Rows, Refusal> {
                 }
             }
         }
-        Place::Item(_, Some(_)) => return Err(NOT_FOUND),
+        Place::Item(_, Some(_)) | Place::Copies | Place::Copy(..) => return Err(NOT_FOUND),
     }
     Ok(found)
 }
 
 /// The title of a file in a book is its name.
-fn without_extension(title: &str) -> &str {
+pub(super) fn without_extension(title: &str) -> &str {
     match title.rsplit_once('.') {
         Some((stem, end)) if !stem.is_empty() && (3..=4).contains(&end.len()) => stem,
         _ => title,
@@ -251,9 +331,9 @@ mod tests {
             ("", "Untitled"),
             (" \n\u{202e} ", "Untitled"),
         ] {
-            assert_eq!(clean(title, MAX_NAME), expected, "{title:?}");
+            assert_eq!(clean(Some(title)), expected, "{title:?}");
         }
-        let long = clean(&"\u{3042}".repeat(100), MAX_NAME);
+        let long = clean(Some(&"\u{3042}".repeat(100)));
         assert_eq!(long, "\u{3042}".repeat(85));
         let mut rows = Rows::default();
         assert!(rows.add('i', &"x".repeat(128), Some(&"\u{3042}".repeat(100)), true));
@@ -299,7 +379,7 @@ mod tests {
             played("/p-1/i-2/e-4/t-1"),
             Ok(("2".into(), Some("1".into())))
         );
-        for path in ["", "/b-1", "/p-1", "/p-1/i-2"] {
+        for path in ["", "/b-1", "/p-1", "/p-1/i-2", "/c-copies"] {
             assert_eq!(played(path), Err("nothing_playable"), "{path}");
         }
         for path in [
@@ -312,6 +392,18 @@ mod tests {
             "/b-1//i-2",
         ] {
             assert_eq!(played(path), Err(NOT_FOUND), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_copy_is_named_only_by_its_folder() {
+        let name = "0a".repeat(16);
+        let copied = |path: &str| copy(&format!("{ROOT}{path}"));
+        assert!(copied(&format!("/c-copies/x-{name}")) == Some((name.clone(), None)));
+        let file = Some(Id::new("11").unwrap());
+        assert!(copied(&format!("/c-copies/x-{name}/t-11")) == Some((name.clone(), file)));
+        for path in ["/c-copies", "/c-copies/x-..", "/c-copies/x-0A", "/b-1/i-2"] {
+            assert!(copied(path).is_none(), "{path}");
         }
     }
 }

@@ -822,7 +822,10 @@ instead, and the item then starts by itself: not after a pause, and not later th
 are already copied can be played meanwhile. **Everybody who uses a paired device sees the titles
 of your books and podcasts there, and the device can keep what was played,** as the history of
 Home Assistant does. If the source service does not run, the folder is still there but cannot be
-opened. The same is true while the server is away, also for books that are already copied.
+opened.
+
+What is copied is also in the folder `Already copied` there. It can be played while the server is
+away, but then begins at the start. A copy from an older version is not in that folder.
 
 The service has the key and the network, and never opens the player's state folder. The
 player does not have that key and never connects to the server. The installer does not start

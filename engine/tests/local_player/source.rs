@@ -752,10 +752,15 @@ fn a_device_browses_the_server_and_plays_a_book() {
         let asked = shelf.asked.lock().unwrap();
         asked.iter().any(|path| path.contains("slow-1"))
     });
-    let reply = device.ask("localplayer.command", &whole);
-    assert_eq!(reply, refusal("library_busy"));
-    let reply = device.answer("localplayer.browse", &json!({"id": server["id"]}));
+    let folder = json!({"id": books["id"]});
+    let reply = device.answer("localplayer.browse", &folder);
     assert_eq!(reply["code"], "rate_limited", "{reply}");
+    let other = play(&books["items"][1]["id"]);
+    let reply = device.ask("localplayer.command", &other);
+    assert_eq!(reply, refusal("library_busy"));
+    // What is copied needs no answer of the server.
+    let reply = device.ask("localplayer.command", &whole);
+    assert_eq!(reply, json!({"outcome": "accepted"}));
     slow.kill().unwrap();
     slow.wait().unwrap();
     device.until("the copied book", |shown| shown["queue"]["length"] == 3);
@@ -991,4 +996,71 @@ fn a_book_starts_by_itself_when_its_copy_is_ready() {
             && shown["preparing"].is_null()
     });
     assert_eq!(device.shown["queue"]["length"], 1);
+}
+
+/// The server is there first, and then away.
+#[test]
+fn a_copied_book_plays_without_the_server() {
+    let shelf = Shelf::open();
+    let (mut fixture, address) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.start();
+    shelf.set(
+        BOOK,
+        json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+               "media": {"metadata": {"title": "Either/Or"}, "tracks": [
+                   {"ino": "11", "title": "one.flac", "mimeType": "audio/flac"},
+                   {"ino": "12", "title": "two.flac", "mimeType": "audio/flac"}]}}),
+    );
+    for ino in ["11", "12"] {
+        shelf.file(ino, answer("200 OK", format!("fLaC {LONG}")));
+    }
+    let mut device = network::paired(&fixture, &address);
+    let list = |device: &mut network::Device, id: &Value| {
+        device.ask("localplayer.browse", &json!({ "id": id }))["items"].take()
+    };
+    let titles = |items: &Value| -> Vec<String> {
+        let items = items.as_array().unwrap().iter();
+        items
+            .map(|item| item["title"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let play = |id: &Value| json!({"kind": "play", "id": id});
+    let accepted = json!({"outcome": "accepted"});
+    let root = device.ask("localplayer.browse", &json!({}));
+    let server = root["items"][0]["id"].clone();
+    // Nothing is copied yet, so there is no folder for it.
+    let libraries = list(&mut device, &server);
+    assert_eq!(titles(&libraries), ["Stories", "Talks"]);
+    let books = list(&mut device, &libraries[0]["id"]);
+    let (copied, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(copied, "{stderr}");
+    let there = list(&mut device, &server);
+    assert_eq!(titles(&there), ["Already copied", "Stories", "Talks"]);
+
+    // From now on, it has no answer for anybody.
+    for known in shelf.answers.lock().unwrap().values_mut() {
+        *known = answer("503 Service Unavailable", "");
+    }
+    let away = list(&mut device, &server);
+    assert_eq!(titles(&away), ["Already copied"]);
+    let copies = list(&mut device, &away[0]["id"]);
+    assert_eq!(titles(&copies), ["Either-Or"]);
+    let files = list(&mut device, &copies[0]["id"]);
+    assert_eq!(titles(&files), ["one", "two"]);
+    let reply = device.ask("localplayer.command", &play(&files[1]["id"]));
+    assert_eq!(reply, accepted);
+    device.until("one file", |shown| {
+        shown["track"]["title"] == "two" && shown["queue"].is_null()
+    });
+    let reply = device.ask("localplayer.command", &play(&copies[0]["id"]));
+    assert_eq!(reply, accepted);
+    device.until("all of it", |shown| {
+        shown["track"]["title"] == "one" && shown["queue"]["length"] == 2
+    });
+    assert_eq!(books[0]["title"], "A Book");
 }
