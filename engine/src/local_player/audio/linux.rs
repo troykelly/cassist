@@ -765,8 +765,8 @@ impl Owner {
 
     /// Discards what the old output still holds, which would otherwise be heard first. It
     /// is gone before the next one needs the device. One that was given nothing yet has
-    /// nothing to discard. It is kept, so that a burst of commands does not start one each.
-    /// While paused, each does, because silence is sent at once.
+    /// nothing to discard. It is kept, so that a burst of seeks or plays does not start one
+    /// each. While paused, each seek does, because silence is sent at once.
     fn begin_output(&mut self, paused: bool, old: Option<Active>) -> Result<(), Error> {
         self.decoded.clear();
         self.block.clear();
