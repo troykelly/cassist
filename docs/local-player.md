@@ -398,7 +398,7 @@ made earlier stays in the state folder, and an `aplay` that was taken over could
 #### Limits of ffmpeg and aplay
 
 With `--state`, both run with limits, `aplay` only with a `--device` that begins with
-`plughw:`. Network control needs such a device anyway.
+`plughw:`. Network control needs such a device, or `--speakers`.
 
 - **`ffmpeg`** can read files and decode, but not write, use the network, start programs, or
   reach the player.
@@ -572,7 +572,7 @@ The player then plays nothing itself. It sends:
 
 - **The music** by multicast from that port to `239.255.67.83`, the same port: RTP, L16
   stereo at 48 kHz, 5 ms in each packet, payload type 96, about 1.6 Mbit/s. Each packet
-  leaves half a second before it is due. It does not pass a router.
+  leaves about half a second before it is due. It does not pass a router.
 - **Answers about [the time](../engine/shared-time.md)** from the next port, here 5005.
   They tell a speaker when each sample is due.
 
@@ -593,7 +593,8 @@ What to know before you turn it on:
   many questions of a stranger can keep your speakers from getting an answer.
 - A firewall on this computer must let UDP in on the second port.
 - A paused player goes on sending silence.
-- The player starts no `aplay` then, so only the limits of `ffmpeg` matter for its key.
+- The player starts no `aplay` then, so what is said about `aplay` and the key does not
+  apply.
 - If the network fails, the player goes on and the packets are lost.
 - If the address does not belong to this computer, or a port is taken, the player does
   not start: `speakers_unavailable`.

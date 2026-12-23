@@ -240,6 +240,28 @@ impl Error {
     }
 }
 
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_card_by_its_own_name_and_speakers_are_direct() {
+        let config = |sink| Config {
+            ffmpeg: "/nonexistent".into(),
+            sink,
+            helpers: Helpers::default(),
+        };
+        let card = |device: &str| Sink::Card {
+            aplay: "/nonexistent".into(),
+            device: device.into(),
+        };
+        let speakers = Address::new("127.0.0.1:5004".parse().unwrap()).unwrap();
+        assert!(config(Sink::Speakers(speakers)).is_direct());
+        assert!(config(card("plughw:0")).is_direct());
+        assert!(!config(card("default")).is_direct());
+    }
+}
+
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use linux::{Player, MAX_POSITION_MS};
