@@ -237,13 +237,24 @@ the running main process, not only from the check at the start. The test covers:
 - the protection: a network of its own with nothing in it, and no way to other
   programs' sockets, terminals or shared memory, or to write to the home, install or
   music folder;
-- a TCP listener that systemd passes to the service, and a start without one;
-- stopping, crashing, and a start that must fail because a protection is missing.
+- the same with network control on: also no way to other files of the home folders, no
+  core files, and a system call filter that the player can set for `ffmpeg`;
+- the TCP listener of the installer's own socket unit, and a start without one;
+- stopping, crashing, and a start that must fail because a protection is missing;
+- what the installer finds when it looks at the running player from outside, also with
+  the music on a drive or behind a link.
+
+On 24.04 the job also builds the engine and runs its launcher in the service: it must be
+able to limit `ffmpeg`, and the installer's own trial before network control must agree.
+A control shows whether that needs the `seccomp` line in the unit there. It covers
+neither `aplay` nor the running player with network control.
 
 It needs no secrets and refuses to run anywhere else. Before the test, the job installs
-`ffmpeg` and `aplay` from Ubuntu's own packages. It fails if that fails. The service starts
-both, and `ffmpeg` must not reach the network. No sound is played. The run page names
-the sound variant that was tested: `pulse` if the runner has no sound card.
+`ffmpeg` and `aplay` from Ubuntu's own packages, with one second try. It fails if that
+fails too, and says that nothing was tested. The service starts
+both, and `ffmpeg` must not reach the network. Runners have no sound card, so the job
+makes an empty `/dev/snd`, which is all the service looks for. No sound is played. A
+small file system below `/run/media` stands in for a stick with music.
 
 Ubuntu 24.04 and later limit user namespaces through AppArmor, and the player's
 service needs one. So the first step runs the installer's own check on the unchanged
@@ -252,6 +263,11 @@ warning: **the player cannot be installed there as the system is**. Only then do
 job lift the limit on its throwaway machine. A pass does not show that the
 installer works on a stock Ubuntu 24.04 or later, and it covers neither Debian,
 Raspberry Pi OS, a sound card, sound nor the engine itself.
+
+The [Debian 12 check](../.github/workflows/debian-12.yml) runs the same test in a virtual
+machine with Debian's own cloud image, kernel and systemd 252. It is not a required
+check. Debian does not sign that image: it is pinned by its SHA-512, which detects a
+later change, but not a bad original. The engine and its launcher are not tested there.
 
 ## Home Assistant
 

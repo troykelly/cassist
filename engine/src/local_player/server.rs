@@ -5,7 +5,7 @@
 use super::{
     audio::{Command, Error, Opener, Player, State},
     confirm::{self, Challenge},
-    lan::Lan,
+    lan::{helpers_without_network_control, Lan},
     library::{Library, Listing, Selection},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
@@ -335,6 +335,8 @@ async fn serve(
             _ = interrupt.recv() => return Ok(()),
             _ = hangup.recv() => return Ok(()),
         };
+    } else {
+        options.audio.helpers = helpers_without_network_control(runtime);
     }
     let library = Arc::new(library);
     let opener = opener(&library);
