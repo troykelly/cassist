@@ -140,27 +140,27 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
 ### Before you start
 
 - Make a backup of Home Assistant, and keep a copy of it somewhere else.
-- Home Assistant must reach the address and port that you give the player with
-  `--lan-address`. If the music computer has a firewall, allow that TCP port from your
+- Home Assistant must reach the address and port that you give to `lan on`, or to the player
+  with `--lan-address`. If the music computer has a firewall, allow that TCP port from your
   home network only. **Never forward the port in your router**, and never open it to the
   internet.
-- **Better wait until the [private installer](private-install.md) offers network control.**
-  Its service cannot be reached over the network yet. Starting the player by hand with
-  network control is possible, but **not recommended**, because it then runs without the
-  protection of that service. The program that decodes your music has limits, so a damaged or
-  hostile music file that takes it over cannot reach the player's secret key or pair a
-  device. It could still read your other files. The program that plays the sound has limits
-  too, if you use a `plughw:` device. But if that one is taken over, it could change other
-  files of your user, and what it leaves there may later run without limits and reach the
-  secret key. Read the security limit in the
-  [player's guide](local-player.md#pairing-devices) first.
-- If you do it anyway: only one player can run for your user. So stop the service with
-  `systemctl --user stop cassist-player`, and start the player by hand as that guide
+- **Use the [private installer](private-install.md#network-control) and its command
+  `lan on`.** Starting the player by hand with network control is possible, but **not
+  recommended**, because it then runs without the protection of that service. The program
+  that decodes your music has limits, so a damaged or hostile music file that takes it over
+  cannot reach the player's secret key or pair a device. It could still read your other
+  files. The program that plays the sound has limits too, if you use a `plughw:` device. But
+  if that one is taken over, it could change other files of your user, and what it leaves
+  there may later run without limits and reach the secret key. Read the security limit in
+  the [player's guide](local-player.md#pairing-devices) first.
+- If you start it by hand anyway: only one player can run for your user. So stop the service
+  with `systemctl --user stop cassist-player`, and start the player by hand as that guide
   shows. It ends with its terminal. After the trial, press Ctrl+C there and run
   `systemctl --user start cassist-player`. The service also starts by itself at your next
   login or restart.
 - The player must come from the same commit. If you use the installer, update it from that
-  commit before you stop its service, because an update starts the service again.
+  commit first. If you start the player by hand instead, stop the service after that,
+  because an update starts it again.
 - Home Assistant needs the internet when you first add Cassist, because it then downloads
   the Python packages that Cassist needs. It needs them again in a new container, and
   after an update of Home Assistant on Operating System.

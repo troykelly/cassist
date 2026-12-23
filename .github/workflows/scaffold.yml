@@ -168,13 +168,20 @@ jobs:
           env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$node_path" cloud/backend/native-do/acquire.mjs "$peer"
       - name: Check Java transport against the Rust LAN service
         run: android/check-library-engine engine all
+      - name: Check the Android app's connection code against the real player
+        # bin/check built this program: Cargo builds a package's programs for its
+        # integration tests, which start it as CARGO_BIN_EXE_cassist-engine.
+        # Replace the step shell so that cancellation reaches the script.
+        timeout-minutes: 12
+        run: exec android/check-player target/release/cassist-engine
       - name: ShellCheck
         run: |
           shellcheck -x bin/* .devcontainer/android-sdk .devcontainer/post-*.sh \
             .devcontainer/test-tools.sh api/v1/tests/check api/v2/tests/check \
             api/app-wire/tests/check android/check-routing android/check-watch \
             android/check-watch-engine android/check-library-engine android/check-native-debug android/check-simulation-debug \
-            android/check-platform-adapter android/platform/check android/check-app
+            android/check-platform-adapter android/platform/check android/check-app android/check-player \
+            android/player-tests/check-processes android/player-tests/processes.sh
       - name: Observe cross-linked Linux ARM64 engine
         run: python3 -B -m release.rights.link --target aarch64-unknown-linux-gnu
       - name: Observe native Linux x64 link and synthetic activation

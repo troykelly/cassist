@@ -27,6 +27,7 @@ on:
       - 'release/*.py'
       - 'release/inventory/preflight.py'
       - 'release/rights/**'
+      - 'tools/private-install/private_install.py'
 
 permissions:
   contents: read
@@ -105,7 +106,7 @@ jobs:
               cd /home/listener
               runuser -u listener -- tar -xf "/files/$ASSET"
               exec runuser -u listener -- timeout --kill-after=10s 5m \
-                python3 -B /src/release/engine_trial.py "${ASSET%.tar}/cassist-engine"
+                env PYTHONPATH=/src python3 -B -m release.engine_trial "${ASSET%.tar}/cassist-engine"
             '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.version

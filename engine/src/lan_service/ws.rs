@@ -62,6 +62,11 @@ const SEND_TIME: Duration = Duration::from_secs(2);
 /// is kept free of watches, see `player::watch`.
 pub(super) const MAX_SOCKETS: usize = 9;
 const ACK_TIME: Duration = Duration::from_secs(10);
+/// How long a player client may take to show that it is still there, once its
+/// controller has asked for another connection.
+const PROBE_TIME: Duration = Duration::from_secs(3);
+/// Between two such questions. Clients take at most eight pings in a minute.
+const PROBE_PAUSE: Duration = Duration::from_secs(10);
 /// Messages in one second, more of which end the connection.
 const MAX_MESSAGES: u32 = 32;
 /// Browse requests among them that a player connection may make. More are refused,
@@ -286,6 +291,8 @@ struct Entry {
 struct Revocation {
     invalid: AtomicBool,
     notify: Notify,
+    /// The same controller wants another connection. Only the player loop listens.
+    wanted: Notify,
 }
 impl Registry {
     #[cfg(test)]
@@ -382,11 +389,14 @@ impl<'a> Admission<'a> {
                 .as_ref()
                 .is_some_and(|library| library.detail_available(&user));
         let mut entries = state.app.0.lock().map_err(|_| Problem::Unavailable)?;
-        if entries
+        if let Some(entry) = entries
             .iter()
             .flatten()
-            .any(|entry| entry.controller == controller)
+            .find(|entry| entry.controller == controller)
         {
+            // Never taken over: two clients with one credential would end each other
+            // for ever. But if nobody is there any more, the next attempt gets in.
+            entry.wake.wanted.notify_one();
             return Err(Problem::RateLimited);
         }
         let slot = entries
@@ -530,6 +540,23 @@ impl<'a> Admission<'a> {
         if !self.wake.invalid.load(Ordering::Acquire) {
             tokio::select! { _ = self.wake.notify.notified() => {}, _ = time::sleep_until(self.deadline) => {} }
         }
+    }
+}
+
+/// Whether the client of a player connection is still there. A network can keep TCP
+/// alive for a device that has gone, so only an answer from the client counts.
+#[derive(Default)]
+struct Life {
+    asked: Option<Instant>,
+    /// Until when anything has to arrive.
+    due: Option<Instant>,
+}
+impl Life {
+    async fn wanted(asked: Option<Instant>, admission: &Admission<'_>) {
+        if let Some(asked) = asked {
+            time::sleep_until(asked + PROBE_PAUSE).await;
+        }
+        admission.wake.wanted.notified().await;
     }
 }
 
@@ -2030,6 +2057,7 @@ async fn serve_player<'a, S: AsyncRead + AsyncWrite + Unpin>(
         pages: None,
         watch: None,
         browses: (Instant::now(), 0),
+        life: Life::default(),
     }
     .run()
     .await;
@@ -2059,6 +2087,7 @@ struct PlayerSocket<'s, 'a, S> {
     watch: Option<Watch>,
     /// How many browse requests came since this second began.
     browses: (Instant, u32),
+    life: Life,
 }
 
 impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
@@ -2074,6 +2103,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             let due = self.flight.due();
             let pages_end = self.pages.as_ref().map(Pages::until);
             let stop_waits = self.flight.stop_waits();
+            let (asked, life_due) = (self.life.asked, self.life.due);
             let open = tokio::select! {
                 biased;
                 () = self.admission.invalidated() => Err(End::Silent),
@@ -2098,8 +2128,14 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                     if per_second > MAX_MESSAGES || self.admission.check(self.state).is_err() {
                         return End::Silent;
                     }
+                    if matches!(message, Some(Ok(_))) {
+                        self.life.due = None;
+                    }
                     self.message(message, &mut last, now).await
                 }
+                // After the messages, so that an answer that is there counts.
+                () = when_due(life_due) => Err(End::Silent),
+                () = Life::wanted(asked, self.admission) => self.ask_for_life().await,
                 (job, done) = self.flight.done() => self.finish(job, done).await,
                 index = watch_changed(&self.base.watches) => {
                     or_end(self.base.watch_event(self.ws, index).await)
@@ -2135,6 +2171,14 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
 
     async fn fail(&mut self, id: u32, code: &'static str) -> Open {
         self.tell(error(id, code)).await
+    }
+
+    async fn ask_for_life(&mut self) -> Open {
+        let now = Instant::now();
+        self.life.asked = Some(now);
+        self.life.due = Some(now + PROBE_TIME);
+        let ping = Message::Ping(Vec::new().into());
+        or_end(write_now(self.ws, ping, now + SEND_TIME).await)
     }
 
     async fn message(
@@ -2788,13 +2832,21 @@ async fn send<S: AsyncRead + AsyncWrite + Unpin>(
     if message.len() > MAX_OUTPUT || Instant::now() >= deadline || admission.check(state).is_err() {
         return false;
     }
+    write_now(ws, Message::Text(message.into()), deadline).await
+}
+
+async fn write_now<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<Timed<'_, S>>,
+    message: Message,
+    deadline: Instant,
+) -> bool {
     // Recheck before releasing a payload. Once bytes have entered the transport
     // they cannot be recalled; revocation aborts any still-pending write.
     ws.get_mut().write_deadline = Some(deadline);
     // Never retain a protected reply behind transport backpressure. A ready
     // write is ordered after the biased receive branch; if it would block,
     // close instead of letting a queued result race a subsequently read cancel.
-    let mut write = std::pin::pin!(ws.send(Message::Text(message.into())));
+    let mut write = std::pin::pin!(ws.send(message));
     let sent = std::future::poll_fn(|cx| {
         use std::future::Future;
         Poll::Ready(matches!(write.as_mut().poll(cx), Poll::Ready(Ok(()))))

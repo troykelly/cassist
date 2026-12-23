@@ -31,10 +31,11 @@ _LOGGER = logging.getLogger(__name__)
 _CHUNK = 8192
 _CLOSE_SECONDS = 2
 _MAX_FRAGMENTS = 512  # the engine needs one; more would only cost time
-# The contract has no WebSocket ping: the kernel watches the connection. The
-# engine sends no ping, and a pong only for a ping, which this link never sends.
-# So it needs none of these. At most this many may come in any such time, and
-# inside one unfinished message. An idle connection has no limit in total.
+# The kernel watches the connection. The engine sends a ping only if another
+# connection asks for this one's place, at most every 10 seconds, and a pong
+# only for a ping, which this link never sends. At most this many may come in
+# any such time, and inside one unfinished message. An idle connection has no
+# limit in total.
 _MAX_CONTROLS = 8
 _CONTROL_SECONDS = 60
 # Messages that answer no open request. The engine sends at most one event per

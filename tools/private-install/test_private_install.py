@@ -979,7 +979,7 @@ class PrivateInstallTest(unittest.TestCase):
     def knows_lan(self, *labels):
         for label in labels:
             path = self.root / 'versions' / self.commits[label] / 'manifest.json'
-            path.write_text(json.dumps({**json.loads(path.read_text()), 'network_control': True}))
+            path.write_text(json.dumps({**json.loads(path.read_text()), 'network_control': private_install.KNOWS_LAN}))
 
     def port_as_held(self, lan):
         return 'open' if (self.state / 'port-held').exists() else 'closed'
@@ -1176,11 +1176,151 @@ class PrivateInstallTest(unittest.TestCase):
         tool.lan('on', address, port)
         return tool
 
-    def test_network_control_is_not_offered_yet(self):
+    def test_network_control_is_offered_and_off_by_default(self):
         self.install()
-        self.assertFalse(private_install.LAN_OFFERED)
-        self.refuse('not offered yet.*aplay, which plays the sound, away from its key', self.turn_on)
+        self.assertTrue(private_install.LAN_OFFERED)
         self.assertIn('Network control: off', '\n'.join(self.healthy_output()))
+        with unittest.mock.patch.object(private_install, 'LAN_OFFERED', False):
+            self.refuse('does not offer network control', self.turn_on)
+
+    def test_the_record_of_a_key_that_is_kept(self):
+        self.install()
+        active = {**self.record()['active'], 'sound': 'direct'}
+        key = '/home/u/.local/state/cassist-player'
+        self.save_world('no key')
+        for change, damaged in (
+                ({'key': key}, False), ({'key': None}, False), ({'key': 'relative'}, True), ({'key': '/a\0b'}, True),
+                ({'key': {'state': key}}, True), ({'key': key, 'lan': self.LAN}, True),
+                ({'key': key, 'sound': 'pulse'}, False)):
+            self.load_world('no key')
+            self.edit_record(active={**active, **change})
+            with self.subTest(change):
+                if damaged:
+                    self.refuse('is damaged', lambda: self.installer().load())
+                else:
+                    self.assertEqual(self.installer().load()['active']['key'], change['key'])
+        for schema in (5, 4):  # An older record has no key to name.
+            self.load_world('no key')
+            older = {name: value for name, value in active.items() if name != 'key'}
+            self.edit_record(active=older, schema=schema)
+            self.assertIsNone(self.installer().load()['active']['key'])
+        self.edit_record(schema=6)
+        self.refuse('is damaged', lambda: self.installer().load())
+
+    def test_only_the_unit_with_a_kept_key_differs(self):
+        entry = {'commit': 'a' * 40, 'version': '', 'library': '/m', 'mount': '', 'place': '', 'device': 'plughw:0',
+                 'sound': 'direct', 'ffmpeg': '/f', 'aplay': '/a', 'lan': None}
+        engine = Path('/root/x/current/cassist-engine')
+        plain = unit_text(engine, {**entry, 'key': None}).splitlines()
+        self.assertEqual(plain, unit_text(engine, entry).splitlines())
+        kept = unit_text(engine, {**entry, 'key': '/home/u/a b'}).splitlines()
+        self.assertEqual([line for line in kept if line not in plain and not line.startswith('ExecStart=')],
+                         ['SystemCallFilter=seccomp', 'BindPaths="-/home/u/a b"'])
+        self.assertEqual([line for line in plain if line not in kept and not line.startswith('ExecStart=')], [])
+        self.assertEqual(kept.index('SystemCallFilter=seccomp'), kept.index('SystemCallFilter=@system-service') + 1)
+        words = command_words('\n'.join(kept))
+        self.assertEqual(words[:-4], command_words('\n'.join(plain)))
+        self.assertEqual(words[-4:], ['--state', '/home/u/a b', '--lan-listener', 'none'])
+        self.assertFalse(private_install.listens(words))
+        self.assertTrue(private_install.listens([*words[:-1], 'systemd']))
+        self.assertNotIn('Wants=', '\n'.join(kept))
+
+    def test_the_port_is_kept_if_none_is_given(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+
+        def ports():
+            return self.record()['active']['lan']['port']
+        self.turn_on(port=None)
+        self.assertEqual(ports(), 8443)
+        self.turn_on(port=9443)
+        self.turn_on(address='192.168.1.21', port=None)
+        self.assertEqual((ports(), self.record()['active']['lan']['address']), (9443, '192.168.1.21'))
+        self.installer().lan('off')
+        self.turn_on(port=None)
+        self.assertEqual(ports(), 9443)
+        self.turn_on(port=8443)
+        self.assertEqual(ports(), 8443)
+        self.assertIsNone(vars(private_install.parser().parse_args(['lan', 'on', '--address', 'x']))['port'])
+
+    def guards(self, folder):
+        words = command_words(self.unit.read_text())
+        return words[-4:] == ['--state', str(folder), '--lan-listener', 'none'] and not self.socket.exists()
+
+    def test_after_lan_off_the_player_guards_the_key(self):
+        folder, _ = self.with_lan()
+        self.both_know_lan()
+        said = '\n'.join(self.off_tool().output)
+        self.assertIn('The key and the paired devices were kept.', said)
+        self.assertNotIn('exposed', said)
+        self.assertTrue(self.guards(folder))
+        self.assertEqual((self.record()['active']['lan'], self.record()['active']['key']), (None, str(folder)))
+        self.healthy_output()
+        self.assertIn('Nothing to do', '\n'.join(self.install().output))
+        self.installer().rollback()
+        self.assertTrue(self.guards(folder))
+        self.upgrade_to('three')  # That version does not know the option, and would not start with it.
+        self.assertNotIn('--state', self.unit.read_text())
+        self.healthy_output()
+        self.load_world('both know')
+        self.off_tool()
+        manifest = self.root / 'versions' / self.commits['one'] / 'manifest.json'  # From before that option.
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'network_control': True}))
+        self.installer().rollback()
+        self.assertNotIn('--state', self.unit.read_text())
+        self.load_world('both know')
+        self.off_tool()
+        folder.rename(folder.with_name('set aside'))  # For a new key, as the guide says.
+        with unittest.mock.patch.object(Installer, 'address_problems', return_value=[]), \
+                unittest.mock.patch.object(Installer, 'lan_failure', return_value=''):
+            self.turn_on()
+        self.assertEqual((self.record()['active']['key'], self.record()['active']['lan']['state']), (None, str(folder)))
+        self.assertTrue(folder.is_dir())
+        self.installer().uninstall(delete_pairings=True)
+        self.assertFalse(folder.exists())
+
+    def off_tool(self):
+        tool = self.installer()
+        tool.lan('off')
+        return tool
+
+    def test_a_player_that_cannot_guard_the_key_says_so(self):
+        folder, _ = self.with_lan()
+        real_probe = Installer.probe
+        for lan, text in (({'state': 'off', 'reason': 'lan_helpers_not_protected'}, 'lan_helpers_not_protected'),
+                          ({}, 'no reason given'), ('x', 'no reason given')):
+            self.load_world('with lan')
+
+            def probe(tool, entry, timeout, lan=lan):
+                good, said, report = real_probe(tool, entry, timeout)
+                return good, said, {**report, 'lan': lan}
+            with self.subTest(lan), unittest.mock.patch.object(Installer, 'probe', probe):
+                said = '\n'.join(self.off_tool().output)
+                self.assertIn(f'Treat the key as exposed: the player could not show that ffmpeg and aplay are kept away '
+                              f'from it ({text}).', said)
+                self.assertFalse((self.state / 'port-held').exists())
+                self.assertIn('Treat the key as exposed', '\n'.join(self.healthy_output()))
+        self.assertTrue(self.guards(folder))
+
+    def test_the_players_own_words_are_shown_with_network_control(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        self.turn_on()
+        for state in ('starting', 'failed', 'off'):
+            self.replace_answer({'state': 'stopped', 'lan': {'state': state, 'reason': 'x'}}, 'Do this and that.')
+            with self.subTest(state):
+                self.assertIn('Do this and that.', self.status_output())
+
+    def test_limits_that_could_not_be_set_are_explained(self):
+        self.install()
+        for error, program in (('decoder_limits', 'ffmpeg'), ('output_limits', 'aplay')):
+            self.replace_answer({'state': 'failed', 'error': error})
+            with self.subTest(error):
+                said = self.status_output()
+                self.assertIn(f'could not limit what {program} may do, so it did not start it', said)
+                self.assertNotIn('If there is no sound', said)
 
     def test_turning_network_control_on_and_off(self):
         self.install()
@@ -1514,7 +1654,7 @@ class PrivateInstallTest(unittest.TestCase):
                         command()
                         self.assertFalse(self.socket.exists() or (self.state / 'port-held').exists())
                         self.assertNotIn(f'start {private_install.SOCKET}', (self.state / 'calls').read_text()[calls:])
-                        self.assertNotIn('--state', self.unit.read_text())
+                        self.assertTrue(self.guards(folder))
                         self.assertTrue((self.state / 'active').exists() and (folder / 'identity/key').exists())
 
     def test_repairing_an_interrupted_run_opens_no_port(self):
@@ -1572,7 +1712,7 @@ class PrivateInstallTest(unittest.TestCase):
         def refuses(place, entry, *words):
             return (95, '') if private_install.LIMITS in words else real(place, entry, *words)
         tool.sandboxed, tool.knows_lan = refuses, lambda commit: True
-        with self.assertRaisesRegex(Failed, 'ffmpeg could reach the key.*run lan off first'):
+        with self.assertRaisesRegex(Failed, 'ffmpeg or aplay could reach the key.*run lan off first'):
             tool.upgrade()
         self.assertEqual((self.state / 'pid').read_text(), pid)  # The music did not even stop.
         self.assertEqual(self.record()['active']['commit'], self.commits['one'])
@@ -1585,7 +1725,8 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_limits_that_do_not_work_are_explained(self):
         tool = self.installer()
-        for code, text in ((93, 'can never limit ffmpeg'), (94, 'busy: try again'), (95, 'in spite of its limits')):
+        for code, text in ((93, 'can never limit ffmpeg and aplay'), (94, 'busy: try again'),
+                           (95, 'in spite of its limits'), (99, 'does not have the network control')):
             self.assertIn(text, tool.explain(code))
             self.assertNotIn('The cause is not known', tool.explain(code))  # The service itself is protected.
 
@@ -2303,20 +2444,16 @@ os.{0} = broken
         self.assertEqual(self.record()['active']['commit'], self.commits['one'])
         self.assertIn('runs, but without network control', '\n'.join(tool.output))
 
-    def test_a_version_without_limits_for_ffmpeg_has_no_network_control(self):
+    def test_only_a_version_that_knows_the_options_gets_them(self):
         folder = self.checkout / 'engine/src/local_player'
         folder.mkdir(parents=True)
-        for text, known in (('', False), ('const MODE: &str = "confined-helper";', True)):
-            (folder / 'mod.rs').write_text('"--lan-listener"')
-            (folder / 'confine.rs').write_text(text)
+        for text, known in (('', False), ('"--lan-listener"', False), ('"--lan-listener" "none"', True)):
+            (folder / 'mod.rs').write_text(text)
             self.commit_all()
             self.install()
-            commit = self.record()['active']['commit']
-            self.assertEqual(self.installer().knows_lan(commit), known)
-        (folder / 'confine.rs').unlink()
-        self.commit_all()
-        self.install()
-        self.assertFalse(self.installer().knows_lan(self.record()['active']['commit']))
+            self.assertEqual(self.installer().knows_lan(self.record()['active']['commit']), known)
+        source = (Path(private_install.__file__).parents[2] / 'engine/src/local_player/mod.rs').read_text()
+        self.assertTrue('"--lan-listener"' in source and '"none"' in source)
 
     def test_lan_on_again_makes_a_lost_state_folder(self):
         self.install()
@@ -2374,12 +2511,13 @@ os.{0} = broken
             found, = re.findall(rf'^(?:pub\(super\) )?const {name}: [^=]+= "?([^";]+)"?;$', source, re.M)
             return found
         self.assertEqual([value(name) for name in (
-            'MODE', 'DECODER', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
-                         ['confined-helper', 'decoder', 'no-lifeline', '124', '125', '126'])
+            'MODE', 'DECODER', 'OUTPUT', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
+                         ['confined-helper', 'decoder', 'output', 'no-lifeline', '124', '125', '126'])
         function = source[source.index('fn arguments(kind'):]
         order = re.search(r'^    \[(.*?)\]\n\}', function, re.M | re.S)[1]
         self.assertEqual(re.sub(r'\.into\(\)|\s', '', order), '"player",MODE,kind,player,lifelines')
-        for text in ('"player", "confined-helper", "decoder", str(os.getpid()), "no-lifeline"', '== 124: sys.exit(93)'):
+        for text in ('"player", "confined-helper", limited, str(os.getpid()), "no-lifeline"', '== 124: sys.exit(93)',
+                     'kinds = "decoder", "output"'):
             self.assertIn(text, private_install.LIMITS)
         self.assertIn('getppid() != player', source)
         calls = set()
@@ -2403,7 +2541,8 @@ os.{0} = broken
                 if word in text:
                     readers.setdefault(word, set()).add(function.name)
         self.assertEqual(readers["['lan']"], {'recorded_lan', 'valid_entry', 'newer'})
-        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'lan_failure'})  # The last two: the player's.
+        # But for the first: the player's.
+        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'say_key', 'lan_failure'})
         self.assertEqual(readers['LAN_OFFERED'], {'lan_verdict', 'lan_on', 'status'})
         self.assertIn('lan, why = self.lan_verdict(entry)', ast.get_source_segment(source, next(
             node for node in ast.walk(ast.parse(source)) if getattr(node, 'name', '') == 'apply')))
@@ -2660,7 +2799,7 @@ os.{0} = broken
             (self.root / 'state.json').write_text(json.dumps({**record, 'schema': schema}))
             self.assertIsNone(self.installer().load()['active']['lan'])
         self.installer().rollback()
-        self.assertEqual((self.record()['schema'], self.record()['active']['lan']), (5, None))
+        self.assertEqual((self.record()['schema'], self.record()['active']['lan']), (6, None))
         (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 4}))
         self.refuse('is damaged', lambda: self.installer().status())  # Schema 4 always has it.
 
@@ -2677,7 +2816,7 @@ os.{0} = broken
         self.upgrade_to('two')
         self.save_world('two versions')
         active = self.record()['active']
-        for change in ({'future': None}, {'schema': 6}, {'active': {**active, 'future': 'x'}},
+        for change in ({'future': None}, {'schema': 7},  {'active': {**active, 'future': 'x'}},
                        {'pending': {**active, 'future': 'x'}}):
             self.load_world('two versions')
             self.edit_record(**change)
@@ -2865,7 +3004,7 @@ os.{0} = broken
     def test_a_record_of_the_first_schema_is_read_and_renewed(self):
         self.install()
         self.upgrade_to('two')
-        self.assertEqual(self.record()['schema'], 5)  # So that older tools say that it is newer.
+        self.assertEqual(self.record()['schema'], 6)  # So that older tools say that it is newer.
         self.edit_record(schema=1)
         self.save_world('first schema')
         for name, active, previous in (('install', 'two', 'one'), ('rollback', 'one', 'two')):
@@ -2874,7 +3013,7 @@ os.{0} = broken
             self.assertEqual(self.record()['schema'], 1)
             (self.state / 'active').unlink()  # So that install has something to do.
             self.commands()[name]()
-            self.assertEqual(self.record()['schema'], 5)
+            self.assertEqual(self.record()['schema'], 6)
             self.assert_running(active, previous)
         self.load_world('first schema')
         self.installer().uninstall()
@@ -3108,10 +3247,10 @@ os.{0} = broken
                          'new in the player: see the comment at ERRORS')
         self.assertFalse(private_install.BUSY & (ERRORS | NOT_ERRORS))
 
-    def replace_answer(self, answer):
+    def replace_answer(self, answer, words=''):
         engine = self.root / 'current/cassist-engine'
         engine.chmod(0o700)
-        engine.write_text(f'#!/bin/sh\necho {shlex.quote(json.dumps(answer))}\n')
+        engine.write_text(f'#!/bin/sh\necho {shlex.quote(words)} >&2\necho {shlex.quote(json.dumps(answer))}\n')
         manifest = engine.with_name('manifest.json')
         manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
         return self.record()['active']
@@ -3530,7 +3669,7 @@ os.{0} = broken
             self.load_world(f'schema {schema}')
             self.healthy_output()
             self.installer().rollback()
-            self.assertEqual((self.record()['active']['sound'], self.record()['schema']), ('any', 5))
+            self.assertEqual((self.record()['active']['sound'], self.record()['schema']), ('any', 6))
             self.assertTrue(set(private_install.SOUND['any'][0]) <= set(self.unit.read_text().splitlines()))
             self.assertIn('can reach a sound server', '\n'.join(self.healthy_output()))
             self.sounds('ALSA <-> PulseAudio PCM I/O Plugin')
@@ -4586,7 +4725,7 @@ os.{0} = broken
         self.assertIn(f'/blob/{self.RELEASE}/docs/private-install.md', tool.output[-1])
         self.assertFalse((self.state / 'cargo').exists() or (self.root / 'build').exists())
         active = self.record()['active']
-        self.assertEqual((active['version'], active['commit'], self.record()['schema']), (self.RELEASE, 'c' * 64, 5))
+        self.assertEqual((active['version'], active['commit'], self.record()['schema']), (self.RELEASE, 'c' * 64, 6))
         self.assertEqual(os.readlink(self.root / 'current'), f'versions/{self.RELEASE}-{"c" * 64}')
         said = '\n'.join(self.healthy_output())
         self.assertIn(f'Active version: {self.RELEASE}, commit {"c" * 64}', said)
@@ -4938,7 +5077,7 @@ os.{0} = broken
         (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 4}))
         self.healthy_output()
         self.installer().rollback()
-        self.assertEqual((self.record()['schema'], self.record()['active']['version']), (5, ''))
+        self.assertEqual((self.record()['schema'], self.record()['active']['version']), (6, ''))
         (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 5}))
         self.refuse('is damaged', lambda: self.installer().status())  # Schema 5 always has it.
 
@@ -5084,7 +5223,7 @@ os.{0} = broken
 
     def test_a_blocked_first_install_leaves_nothing(self):
         (self.state / 'rehearsal-exit').write_text('217')
-        self.refuse('new version was not installed', self.install)
+        self.refuse('so nothing was changed', self.install)
         self.assert_removed()
 
     def limit_namespaces(self, name, value):
@@ -5121,7 +5260,7 @@ os.{0} = broken
             for code in private_install.CHECK_FAILURES:
                 (self.state / 'rehearsal-exit').write_text(str(code))
                 with self.subTest(limit=limit, code=code):
-                    problem, = self.refuse('so the new version was not installed', self.install)
+                    problem, = self.refuse('so nothing was changed', self.install)
                     self.assertNotIn('{', problem)
                     named = limit and code in private_install.NEED_NAMESPACES
                     for _, _, text in limits:
@@ -5701,7 +5840,7 @@ class RealProtectionTest(unittest.TestCase):
         return [*lines, 'syscall-allow-list=yes', *(f'syscall-filter={number} -1' for number in sorted(numbers))]
 
     def start(self, *words, change=lambda settings: settings, network=True, times=1, sound='any', watch='', check=True,
-              lan=False, port=False, name='', drive='', music='', mount='', place='', home='/home/player',
+              lan=False, key=False, port=False, name='', drive='', music='', mount='', place='', home='/home/player',
               disk=False):
         """Run the unit's own command with other words in place of the player. Returns the last exit code and output.
 
@@ -5715,6 +5854,7 @@ class RealProtectionTest(unittest.TestCase):
                  'sound': sound, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
         entry['lan'] = {'address': '192.168.1.20', 'port': 8443, 'state': f'{home}/.local/state/cassist-player'
                         } if lan else None
+        entry['key'] = f'{home}/.local/state/cassist-player' if key else None
         if port:
             entry['ffmpeg'] = entry['aplay'] = f'{home}/shows-open-files'
         engine = root / 'current/cassist-engine'
@@ -5959,7 +6099,7 @@ class RealProtectionTest(unittest.TestCase):
                               lan=True, check=False,
                               change=lambda settings: [*change(settings), ('BindReadOnlyPaths', path)])
 
-    def test_the_limits_for_ffmpeg_are_tried_inside_the_service(self):
+    def test_the_limits_for_both_programs_are_tried_inside_the_service(self):
         self.assertEqual(self.tries_limits(), (0, 'probe\n'), self.said)
         load = 'if kernel.prctl(38, 1, 0, 0, 0) or kernel.syscall('
         apply = LAUNCHER[LAUNCHER.index(load):LAUNCHER.index('try:\n    os.execv')]
@@ -5967,13 +6107,66 @@ class RealProtectionTest(unittest.TestCase):
         for name, text, code in (
                 ('never possible', LAUNCHER.replace(apply, 'os._exit(124)\n'), 93),
                 ('not this time', LAUNCHER.replace('for n in os.listdir', 'os._exit(125)\nfor n in os.listdir'), 94),
-                ('another program', '#!/bin/sh\nexit 1\n', 94), ('no program', '', 94),
+                ('another program', '#!/bin/sh\nexit 1\n', 99), ('no program', '', 99),
                 ('runs nothing', LAUNCHER.replace('os.execv(sys.argv[6], sys.argv[6:])', 'os._exit(126)'), 94),
                 ('no limits', LAUNCHER.replace(apply, ''), 95),
                 ('changes modes', LAUNCHER.replace('# more\n', "rule('fchmodat'); rule('fchmodat2')\n"), 95),
                 ('uses sockets', LAUNCHER.replace('# more\n', f'for name in {sockets}: rule(name)\n'), 95)):
             with self.subTest(name):
+                self.assertNotEqual(text, LAUNCHER)
                 self.assertEqual(self.tries_limits(text or ' ')[0], code, self.said)
+
+    def test_the_exit_code_of_an_attack_proves_nothing(self):
+        """With the limits for aplay, chmod and cat fail at their end whatever they did: they may not close output."""
+        opens = LAUNCHER.replace('# more\n', "if KIND == 'output': rule('fchmodat'); rule('fchmodat2')\n")
+        script = ('import os, subprocess, sys, tempfile\n'
+                  'with tempfile.TemporaryDirectory() as d:\n'
+                  '    os.mkdir(d + "/shut", 0o400)\n'
+                  '    def run(*words):\n'
+                  '        return subprocess.run([sys.argv[1], "player", "confined-helper", "output", str(os.getpid()),\n'
+                  '                               "no-lifeline", *words], capture_output=True).returncode\n'
+                  '    print(run("/bin/true"), run("/bin/cat", "/dev/null"), run("/bin/chmod", "0700", d + "/shut"),\n'
+                  '          oct(os.stat(d + "/shut").st_mode & 0o777))\n')
+        with unittest.mock.patch.object(private_install, 'LIMITS', script):
+            self.assertEqual(self.tries_limits(opens), (0, '0 1 1 0o700\n'), self.said)
+        self.assertEqual(self.tries_limits(opens)[0], 95, self.said)
+
+    def test_a_fault_in_the_limits_of_one_program_is_noticed(self):
+        for kind in ('decoder', 'output'):
+            for name, more, code in (
+                    ('changes modes', "rule('fchmodat'); rule('fchmodat2')", 95),
+                    ('uses sockets', "[rule(n) for n in ('socket', 'connect', 'sendto', 'sendmsg', 'setsockopt', "
+                                     "'getsockopt')]", 95),
+                    ('never possible', 'os._exit(124)', 93), ('not this time', 'os._exit(125)', 94)):
+                with self.subTest(name, kind=kind):
+                    text = LAUNCHER.replace('# more\n', f'if KIND == {kind!r}: {more}\n')
+                    self.assertNotEqual(text, LAUNCHER)
+                    self.assertEqual(self.tries_limits(text)[0], code, self.said)
+
+    def test_only_the_exact_answer_of_the_player_counts(self):
+        answer = {'schema': 2, 'lanListener': True, 'helperLimits': {'decoder': True, 'output': True}}
+        limits = answer['helperLimits']
+        line = '''print('{"schema":2,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}')'''
+        self.assertIn(line, LAUNCHER)
+        for found, code in (
+                (answer, 0), ({**answer, 'schema': 1}, 99), ({**answer, 'schema': 3}, 99),
+                ({**answer, 'schema': 2.0}, 99), ({**answer, 'lanListener': False}, 99),
+                ({**answer, 'lanListener': 1}, 99), ({**answer, 'more': True}, 99),
+                ({'schema': 2, 'helperLimits': limits}, 99), ({'schema': 2, 'lanListener': True}, 99),
+                ({**answer, 'helperLimits': {'decoder': True}}, 99),
+                ({**answer, 'helperLimits': {**limits, 'more': True}}, 99),
+                ({**answer, 'helperLimits': {**limits, 'output': 1}}, 99), ({**answer, 'helperLimits': None}, 99),
+                ([], 99), (None, 99),
+                # It says no, and the trial would have worked: perhaps only this time.
+                ({**answer, 'helperLimits': {**limits, 'decoder': False}}, 94),
+                ({**answer, 'helperLimits': {**limits, 'output': False}}, 94)):
+            with self.subTest(found):
+                self.assertEqual(self.tries_limits(LAUNCHER.replace(line, f'print({json.dumps(found)!r})'))[0], code,
+                                 self.said)
+        for name, text, code in (('no JSON', "print('x')", 99), ('fails', f'{line}; sys.exit(1)', 99),
+                                 ('an engine from before', "print('invalid_arguments', file=sys.stderr); os._exit(1)", 99)):
+            with self.subTest(name):
+                self.assertEqual(self.tries_limits(LAUNCHER.replace(line, text))[0], code, self.said)
 
     def test_an_attempt_that_never_works_is_no_answer(self):
         for word in ('/usr/bin/logger', '/bin/chmod'):
@@ -5983,10 +6176,13 @@ class RealProtectionTest(unittest.TestCase):
 
     def test_a_launcher_that_hangs_is_no_answer(self):
         """Its own 124 means never. That of a time limit must not look like it."""
-        short = private_install.LIMITS.replace('timeout=15', 'timeout=1')
-        self.assertNotEqual(short, private_install.LIMITS)
+        short = private_install.LIMITS.replace('timeout=15', 'timeout=1').replace('timeout=10', 'timeout=1')
+        self.assertEqual(short.count('timeout=1,') + short.count('timeout=1)'), 2)
+        hangs = LAUNCHER.replace('KIND = sys.argv[3]\n', 'KIND = sys.argv[3]\nimport time; time.sleep(30)\n')
+        self.assertNotEqual(hangs, LAUNCHER)
         with unittest.mock.patch.object(private_install, 'LIMITS', short):
-            self.assertEqual(self.tries_limits('#!/bin/sh\nexec sleep 30\n')[0], 94, self.said)
+            for text in ('#!/bin/sh\nexec sleep 30\n', hangs):  # At the question, and at the limits.
+                self.assertEqual(self.tries_limits(text)[0], 94, self.said)
 
     def test_systemd_that_does_not_count_seccomp_to_its_group(self):
         """As the list of systemd 252 and 255. This shows the effect of the list, not those versions."""
@@ -6021,6 +6217,37 @@ class RealProtectionTest(unittest.TestCase):
                                   'ls -l /proc/$$/fd | grep -c " 3 -> socket:"', port=True)
         self.assertEqual((code, output.split()),
                          (0, ['seen--version', '0', 'seen---version', '0', 'player', '1']))
+
+    def test_a_player_that_only_guards_the_key(self):
+        """It may change its folder, to keep it closed, and nothing else in the home. The check before it passes."""
+        folder = '/home/player/.local/state/cassist-player'
+        script = (
+            'import json, os\n'
+            'def attempt(call, *words):\n'
+            '    try: call(*words)\n'
+            '    except OSError as error: return error.strerror\n'
+            '    return "ok"\n'
+            f'folder = {folder!r}\n'
+            'print(json.dumps([attempt(os.chmod, folder, 0o400), attempt(os.chmod, folder, 0o700),\n'
+            '    attempt(os.mkdir, folder + "/identity"), attempt(os.mkdir, folder + "/../x"),\n'
+            '    attempt(os.mkdir, "/home/player/x"), attempt(os.chmod, "/home/player/.ssh", 0o700),\n'
+            '    os.path.exists("/home/player/.ssh"), attempt(os.rename, folder, folder + "-x")]))\n')
+        code, output = self.start(sys.executable, '-I', '-S', '-c', script, key=True, sound='direct')
+        self.assertEqual(code, 0, self.said)
+        closed = 'Read-only file system'
+        self.assertEqual(json.loads(output)[:7], ['ok', 'ok', 'ok', closed, closed, closed, True])
+        self.assertNotEqual(json.loads(output)[7], 'ok')
+
+    def test_a_player_that_only_guards_the_key_is_no_weakness(self):
+        wait = 'import time; print("up", flush=True); time.sleep(60)'
+        folder = '/home/player/.local/state/cassist-player'
+        words = ('--library', '/home/player/Music', '--state', folder, '--lan-listener', 'none')
+        for more, weak in (((), []), ((('ReadWritePaths', '/home/player/.ssh'),), ['ProtectHome']),
+                           ((('BindPaths', '/home/player/.local/share'),), ['ProtectHome'])):
+            _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words, watch=WATCH, key=True,
+                                   sound='direct', check=False, change=lambda settings: [*settings, *more])
+            with self.subTest(more):
+                self.assertEqual(json.loads(output.split('\n')[1])[0], weak)
 
     def test_without_the_state_folder_the_player_still_starts(self):
         code, output = self.start('/bin/sh', '-c', '[ -e "$HOME/.local/state" ] || echo gone', lan='missing')

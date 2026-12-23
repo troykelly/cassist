@@ -73,35 +73,21 @@ out, standard error says how many and why, in a line that begins with
 ### Pairing devices
 
 With network control on, the player's `serve` command has the options `--state` and
-`--lan-address`. You can then pair a device, such as Home Assistant, that may control
-the player or only view it.
+`--lan-address`. The [installer](private-install.md#network-control) sets this up with its
+command `lan on`; that is the recommended way, because its service protects the key better.
+You can then pair a device, such as Home Assistant, that may control the player or only view
+it.
 
-**Known security limit: turn this on only if you trust where your music files come
-from.** The player keeps a private key and the list of pairings in its state folder.
-Whoever has the key can pretend to be your player.
+**Turn this on only in your home network, and play only files from sources that you trust.**
+Never forward the port in your router. The player keeps a private key and the list of paired
+devices in its state folder; whoever has the key can pretend to be your player. `ffmpeg`, which
+reads your music files, and `aplay`, which plays the sound, run
+[with limits](#limits-of-ffmpeg-and-aplay) that keep them away from the key. Any other program
+that you run can read it. If you think that somebody has the key,
+[make a new one](#if-the-key-may-be-known-to-others).
 
-| | Can it reach the key or pair a device? |
-| --- | --- |
-| `ffmpeg`, which reads your music files | Not while [its limits](#limits-of-ffmpeg-and-aplay) apply, even if a music file takes it over. They apply only when the player is started with `--state` |
-| `aplay`, which plays the sound | Not directly while [its limits](#limits-of-ffmpeg-and-aplay) apply. They apply only with `--state` and a `plughw:` device: **[with `default` or a sound server](#if-you-used-default-or-a-sound-server), it could reach a key that is there.** **But if it is taken over, it could change other files of your user,** and what it leaves there may later run without limits. It could also listen to a microphone on this computer. It gets only plain sound from the player, never a music file |
-| Any other program of your user | **Yes.** The player cannot prevent that |
-
-A music file that takes over `ffmpeg` can also still read your other files. **Without
-`--state`, neither program has limits, and such a file can do anything that your user may do.** The
-installer's service narrows that for `ffmpeg` and `aplay`. A player started by hand does not
-have that, and the installer does not offer network control yet.
-
-What you should do:
-
-- Play only files from sources that you trust.
-- If you start the player by hand, restart the computer before you turn network control on:
-  the first time, and after an update from an earlier version. That ends programs that a
-  music file left behind and that are still running. It does not help against one that was
-  set up to start again. Do this before you make a new key.
-- Did you use network control with an earlier version? `ffmpeg` had no limits then, so treat
-  the key as exposed: [make a new key](#if-the-key-may-be-known-to-others) before you go on.
-- Does the installer's service run too? It starts again with the computer. Stop it before you
-  start the player by hand: `systemctl --user stop cassist-player`
+Only one player can run for your user. If you start one by hand, stop the installer's service
+first: `systemctl --user stop cassist-player`
 
 Network control needs a sound card that the player uses directly, or
 [speakers on the network](#several-speakers). For a card, list the names, and choose one that begins with `plughw:`:
@@ -236,7 +222,8 @@ Start the player, or run this as the user who started it.
 
 ```text
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on, start the player with the options --state FOLDER and
+With the installer, turn it on with its command "lan on --address ADDRESS".
+Otherwise start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
 Its --device must begin with plughw:. With --speakers, it needs no --device.
 ```
@@ -259,14 +246,18 @@ Remove one first. To see them, run: cassist-engine player paired
 ```
 
 Keep this computer's address the same, for example with a reservation in your router. If
-it changes, start the player with the new one. All pairings stay valid, because they
-belong to the player's key and not to its address. But no device follows by itself.
+it changes, start the player with the new one; with the installer, run
+`lan on --address NEW`. All pairings stay valid, because they belong to the player's key and
+not to its address. But no device follows by itself.
 Enter the new address on each one that lets you change it, and pair the others again. In
 Home Assistant, that is **Reconfigure** with a new code. Each new code makes another
 pairing, so remove the old one with `unpair` afterwards.
 
 After an address change, `paired` shows a note about it until the player stops. No later
 start repeats it, and it can be missing if a start was interrupted or failed.
+
+If you use the installer, only its own `status` notices that this computer has lost its address.
+`cassist-engine player status` still says that network control is on.
 
 Never run two players with copies of the same state folder. They have the same key, so a
 device cannot tell them apart, and a device that you remove from one stays paired with the
@@ -275,14 +266,18 @@ other.
 Some messages ask you to begin a new list of pairings. Every device must then be paired
 again, and IDs start at 1 again. Stop the player itself, which `player stop` does not
 do: press Ctrl+C where `serve` runs, or use `systemctl --user stop cassist-player` for
-the installer's service. Rename the folder `pairings` in its state folder, and start the
-player, for that service with `systemctl --user start cassist-player`. With the state
-folder from the example above:
+the installer's service. Rename the folder `pairings` in its state folder, and close the state
+folder again. Then start the player, for that service with
+`systemctl --user start cassist-player`. With the state folder from the example above:
 
 ```sh
 chmod 700 "$HOME/cassist-state"
 mv -T "$HOME/cassist-state/pairings" "$HOME/cassist-state/pairings-old"
+chmod 400 "$HOME/cassist-state"
 ```
+
+With the installer's service, the state folder is `~/.local/state/cassist-player`, or
+`cassist-player` below `XDG_STATE_HOME` if you set that.
 
 If `pairings-old` already exists, use another unused name. Change nothing else in the
 state folder. Its folder `identity` holds the player's key.
@@ -366,8 +361,9 @@ replaced.
 
 If a restore is interrupted, run it again with the same file and the same options: that also
 closes the file of the backup, which can stay readable then. Until it has
-ended, no player starts network control with that folder. Afterwards, start the player by hand
-with `--state` and `--lan-address`: the installer's service does not use them yet.
+ended, no player starts network control with that folder. Then start the player. The installer's
+service finds the key only in `~/.local/state/cassist-player`, or below `XDG_STATE_HOME` if you
+set that. A player that you start by hand needs `--state` and `--lan-address`.
 
 Use a backup only if the old player is gone. Two players with the same key cannot be told apart,
 and a device that you remove from one stays paired with the other. **If the file or the computer
@@ -375,27 +371,11 @@ was stolen, do not restore it:** [make a new key](#if-the-key-may-be-known-to-ot
 
 #### If you used `default` or a sound server
 
-If you used network control with `default` or a sound server, it goes off with this version:
-`status` says `lan_sound_not_direct`. The music goes on, and your pairings are kept. **But `aplay`
-runs without limits then,** because it could not reach a sound server with them. The key that you
-made earlier stays in the state folder, and an `aplay` that was taken over could read it.
-
-- **If you stay with `default` or a sound server,** keep the options `--state` and
-  `--lan-address`. They keep the limits of `ffmpeg`, which reads your music files.
-- **Before you use network control again,** restart the computer. Then
-  [make a new key](#if-the-key-may-be-known-to-others), start the player with a `plughw:`
-  device, and pair your devices again.
-- **If you never want network control again,** remove the player on each paired device first.
-  Then stop the player, and delete the key and the pairings. With the example above:
-
-  ```sh
-  chmod 700 "$HOME/cassist-state"
-  rm -r "$HOME/cassist-state"
-  mkdir -m 700 "$HOME/cassist-state"
-  ```
-
-  Start the player with the same options as before. It makes no new key while it uses such a
-  device.
+Network control then goes off with this version, and `status` says `lan_sound_not_direct`. The
+music goes on. To stay with that device, change nothing. To use network control,
+[make a new key](#if-the-key-may-be-known-to-others), and use a `plughw:` device: with the
+installer, run `install` with your music folder and that device after `lan off`. By hand, start
+the player with it.
 
 #### Limits of ffmpeg and aplay
 
@@ -410,8 +390,9 @@ With `--state`, both run with limits, `aplay` only with a `--device` that begins
   also record from a microphone on this computer.
 
 If the limits for `aplay` cannot be set, there is no sound, and `status` says `output_limits`.
-Start the player again. If that does not help, start it without `--state`, `--lan-address` and
-`--lan-listener` to hear music at once; read below first what that means for your key.
+Start the player again. If that does not help and you start it by hand, start it without
+`--state`, `--lan-address` and `--lan-listener`: then neither program has limits, and both could
+read a key that is there.
 
 **What was tried with `aplay`:** version 1.2.14 on Debian 13, x86-64, with ALSA's virtual
 loopback card, also while ALSA converted the sound. Nothing was refused. **Not tried:** any
@@ -423,8 +404,7 @@ At its start, the player tries out the limits of `ffmpeg` with its own samples o
 that fails, network control stays off until the next start: `lan_helpers_unclear`. The
 computer may just have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
 took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
-tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution, or start the
-player without `--state`, `--lan-address` and `--lan-listener` to hear music at once.
+tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution.
 
 The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64-bit ARM and
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
@@ -456,39 +436,20 @@ limits. Other programs may rely on exactly these keys: any change gets another `
 
 **To keep the limits without network control,** start the player with `--state` and
 `--lan-listener none`, and without `--lan-address`. It opens no port, makes no key, and keeps a
-state folder with a key shut. `aplay` needs a `plughw:` device for its limits here too. That is
-better than a start without `--state` for as long as there is a key. `status` mentions network
-control then only if the key may be in reach. It says `off` and the worst reason:
-`state_directory_not_closed` if the folder could not be shut, `state_directory_not_ready` or
-`lan_unavailable` if the player does not know, or else one of those below. It tells how it was
-at the start, and only about the programs of this player: so restart the computer after a start
-without limits here too.
+state folder with a key closed. The installer's `lan off` does this if it can. `status` mentions
+network control then only if the key may be in reach, with the state `off` and the reason.
 
-In two cases music plays without limits although `--state` is given. Network control is off in
-both, and `status` names them:
+In two cases music plays without all limits although `--state` is given. Network control is off
+in both, and `status` names them:
 
 - `lan_helpers_not_protected`: neither program has limits, because this system can never limit
   one. That is any processor other than 64-bit ARM and x86-64, or a kernel or container that
-  refuses such a filter.
+  refuses such a filter. If the player cannot close a state folder with a key there either, no
+  music plays, and `status` says `lan_key_unprotected` and how to get music back.
 - `lan_sound_not_direct`: `aplay` has none, because the device does not begin with `plughw:`.
 
-If such a system also keeps the player from closing a state folder with a key there, no music
-plays at all, and `status` says `lan_key_unprotected` and how to get music back. With
-`--lan-listener none`, the music plays all the same.
-
-**Without limits, a damaged music file can read a key that is already there.** That goes for
-every start without `--state`, and for `lan_helpers_not_protected`. With `lan_sound_not_direct`,
-only `aplay` has no limits, but it could read the key too. In all these cases, treat that key as
-exposed: restart the computer, and then
+A damaged music file could then read a key that is there. So
 [make a new key](#if-the-key-may-be-known-to-others) before you use network control again.
-
-If you start the player by hand, a helper without limits can also outlive it, hide, and remove
-the locks. So restart the computer before you turn network control on: the first time, after
-an update from an earlier version, and after every start without limits. That ends what is
-still running, but not a program that was set up to start again. Do this before you make a
-new key, which such a program could read too. The installed service does not need
-this, because systemd ends all its processes together. That has not been tested on a real
-machine yet.
 
 Network control works only if the player uses a sound card directly, with a `--device`
 that begins with `plughw:`, or [sends to speakers](#several-speakers). With PulseAudio, PipeWire or `default` it stays off and says
@@ -522,39 +483,31 @@ https://192.168.1.20:8443
 
 #### If the key may be known to others
 
-Do this if `ffmpeg` or `aplay` ran without limits while there was a key, if you suspect that a music
-file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the state folder:
+Make a new key if somebody may have copied the state folder, if a music file seems to have done
+something on your computer, or if `ffmpeg` or `aplay` ran without limits while there was a key.
+Delete a suspicious file first, and restart the computer.
 
-1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs. If the
-   installer's service runs it, use `systemctl --user stop cassist-player`. The command
-   `cassist-engine player stop` only ends the music and is not enough. Remove a
-   suspicious file from your music. If you start the player by hand, restart the computer
-   now: that ends programs that such a file left behind and that are still running. It does
-   not help against one that was set up to start again: see step 3. After the restart, stop
-   the installer's service again if you use it.
-2. Rename the state folder and make a new, empty one. With the example above:
+With the installer, run its command `lan off`, then:
 
-   ```sh
-   mv -T "$HOME/cassist-state" "$HOME/cassist-state-old"
-   mkdir -m 700 "$HOME/cassist-state"
-   ```
+```sh
+systemctl --user stop cassist-player
+mv -T ~/.local/state/cassist-player ~/.local/state/cassist-player-old
+systemctl --user start cassist-player
+```
 
-   If `cassist-state-old` already exists, use another unused name.
-3. Could such a file have left a program behind that runs as your user, now or later? It
-   could read the new key too. If you cannot rule that out, start the player without
-   network control (without `--state`, `--lan-address` and `--lan-listener`), only remove the player on each
-   device, and stop here: skip steps 4 and 5.
-4. Start the player, for the installer's service with
-   `systemctl --user start cassist-player`. It makes a new key, and no device is paired. If you
-   start it by hand with `--lan-listener none`, use `--lan-address` instead: it makes no key
-   otherwise.
-5. On each device, remove the player first, then pair it as a new one. This matters:
-   until you remove it, the device still trusts the old key. In Home Assistant, check your
-   automations and dashboards afterwards.
+Then run `lan on --address ADDRESS`. If you set `XDG_STATE_HOME`, the folder is there instead.
 
-Never use the old folder or a backup of it again: they hold the old key. These steps only
-replace the key and the pairings. They do not undo anything else that such a file did as
-your user.
+If you start the player by hand, stop it with Ctrl+C. With the example above, run this, and
+start the player again with `--state` and `--lan-address`:
+
+```sh
+mv -T "$HOME/cassist-state" "$HOME/cassist-state-old"
+mkdir -m 700 "$HOME/cassist-state"
+```
+
+If the name with `-old` already exists, use another one. On each device, remove the player
+first, then pair it again: until then, the device trusts the old key. In Home Assistant, check
+your automations and dashboards afterwards. Do not use the old folder or a backup of it again.
 
 ### Several speakers
 
@@ -581,7 +534,8 @@ The player then plays nothing itself. It sends:
   speakers together.
 
 While the player runs, it is one stream: `pause`, `seek`, `next` and the next file change
-only its content. Up to half a second that was already sent is still heard after a command,
+only its content. Up to half a second that was already sent is still heard after a command
+(with `--later` on a speaker, by that much longer),
 and `status` runs ahead of the sound by as much. Two seconds after the music ends, the
 player sends nothing until it plays again.
 

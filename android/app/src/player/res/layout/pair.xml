@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Boards 02, 05 and 07 of the LAN controller, commit 15c50bd0. The code holds the fingerprint, so it has no field. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/form"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fadeScrollbars="false"
+    android:fillViewport="true"
+    android:fitsSystemWindows="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <include layout="@layout/header" />
+
+        <TextView
+            android:id="@+id/title"
+            style="@style/Text.Title"
+            android:text="@string/pair_title" />
+
+        <TextView
+            style="@style/Text"
+            android:layout_marginTop="12dp"
+            android:lineHeight="23sp"
+            android:text="@string/pair_text" />
+
+        <TextView
+            style="@style/Text"
+            android:layout_marginTop="8dp"
+            android:fontFamily="monospace"
+            android:text="@string/pair_command"
+            android:textColor="@color/ink"
+            android:textSize="14sp"
+            android:textIsSelectable="true" />
+
+        <TextView
+            style="@style/Text"
+            android:layout_marginTop="8dp"
+            android:lineHeight="23sp"
+            android:text="@string/pair_safety" />
+
+        <TextView
+            style="@style/Text"
+            android:layout_marginTop="20dp"
+            android:labelFor="@id/address"
+            android:text="@string/pair_address"
+            android:textColor="@color/ink"
+            android:textStyle="bold" />
+
+        <EditText
+            android:id="@id/address"
+            style="@style/Field"
+            android:imeOptions="actionNext|flagNoPersonalizedLearning"
+            android:importantForAutofill="no"
+            android:inputType="textUri|textNoSuggestions"
+            android:saveEnabled="false" />
+
+        <TextView
+            android:id="@+id/address_error"
+            style="@style/Text"
+            android:layout_marginTop="6dp"
+            android:accessibilityLiveRegion="polite"
+            android:textColor="@color/error"
+            android:visibility="gone" />
+
+        <TextView
+            style="@style/Text"
+            android:layout_marginTop="20dp"
+            android:labelFor="@id/code"
+            android:text="@string/pair_code"
+            android:textColor="@color/ink"
+            android:textStyle="bold" />
+
+        <EditText
+            android:id="@id/code"
+            style="@style/Field"
+            android:imeOptions="actionDone|flagNoPersonalizedLearning"
+            android:importantForAutofill="no"
+            android:inputType="textPassword"
+            android:saveEnabled="false" />
+
+        <TextView
+            android:id="@+id/code_error"
+            style="@style/Text"
+            android:layout_marginTop="6dp"
+            android:accessibilityLiveRegion="polite"
+            android:textColor="@color/error"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/problem"
+            style="@style/Text"
+            android:background="@drawable/notice_problem"
+            android:padding="14dp"
+            android:layout_marginTop="16dp"
+            android:accessibilityLiveRegion="polite"
+            android:lineHeight="23sp"
+            android:textColor="@color/ink"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/progress"
+            style="@style/Text"
+            android:layout_marginTop="16dp"
+            android:accessibilityLiveRegion="polite"
+            android:text="@string/pair_progress"
+            android:textColor="@color/accent"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/submit"
+            style="@style/Button.Primary"
+            android:text="@string/pair_submit" />
+
+        <Button
+            android:id="@+id/cancel"
+            style="@style/Button"
+            android:text="@string/cancel" />
+    </LinearLayout>
+</ScrollView>

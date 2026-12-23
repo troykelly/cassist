@@ -68,6 +68,9 @@ const MAX_DATAGRAMS: usize = 64;
 /// Writes to the output before that. A real card is far slower, but nothing else could
 /// go on beside a program that takes everything at once.
 const MAX_WRITES: usize = 16;
+/// More would leave too little time for the network, or reach back to packets that are
+/// not kept any more.
+const MAX_SHIFT_MS: i64 = 200;
 
 const MUSIC: u64 = 0;
 const TIME: u64 = 1;
@@ -78,15 +81,20 @@ struct Options {
     from: Address,
     aplay: PathBuf,
     device: String,
+    /// By how much the sound leaves the card before it is due. Negative for later.
+    earlier_ns: i64,
 }
 
 fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, &'static str> {
     let (mut from, mut aplay, mut device) = (None, None, None);
+    let (mut earlier, mut later) = (None, None);
     while let Some(name) = args.next() {
         let slot = match name.to_str() {
             Some("--from") => &mut from,
             Some("--aplay") => &mut aplay,
             Some("--device") => &mut device,
+            Some("--earlier") => &mut earlier,
+            Some("--later") => &mut later,
             _ => return Err(USAGE),
         };
         let value = args.next().ok_or(USAGE)?;
@@ -103,7 +111,20 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, &'static
     {
         return Err("unsupported_device");
     }
+    let milliseconds = |value: Option<OsString>| match value {
+        None => Ok(None),
+        Some(value) => {
+            let value = value.to_str().and_then(|value| value.parse().ok());
+            let value = value.filter(|value| (0..=MAX_SHIFT_MS).contains(value));
+            value.map(Some).ok_or("shift_refused")
+        }
+    };
+    let shift = match (milliseconds(earlier)?, milliseconds(later)?) {
+        (Some(_), Some(_)) => return Err(USAGE),
+        (earlier, later) => earlier.unwrap_or(0) - later.unwrap_or(0),
+    };
     Ok(Options {
+        earlier_ns: shift * MS as i64,
         from: from.ok_or("speakers_address_refused")?,
         aplay: aplay
             .map(PathBuf::from)
@@ -134,6 +155,8 @@ fn report(category: &str) {
 struct Stream {
     follower: Follower,
     buffer: Buffer,
+    /// By how much the sound leaves the card before it is due. Negative for later.
+    earlier_ns: i64,
     /// Place of the next frame to be written. `None` while silent.
     cursor: Option<Place>,
     /// How far the time of the latest block can be wrong.
@@ -199,9 +222,11 @@ impl Stream {
         (frames.abs() < f64::from(i32::MAX)).then(|| known.plus(frames))
     }
 
-    /// Fills `block`, the first frame of which is heard at local time `heard`.
+    /// Fills `block`, the first frame of which leaves the card at local time `heard`.
     fn fill(&mut self, heard: Option<i64>, now: u64, block: &mut [u8; BLOCK_BYTES]) {
         block.fill(0);
+        // What comes after the card takes time too. The owner says how much.
+        let heard = heard.and_then(|heard| heard.checked_add(self.earlier_ns));
         let Some(due) = heard.and_then(|heard| self.due_at(heard, now)) else {
             self.cursor = None;
             self.fade.reset();
@@ -290,6 +315,7 @@ impl Speaker {
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
         let repeated = Follower::open(options.from.time())?;
         listen(&epoll, &music, follower.socket(), &repeated)?;
+        let earlier_ns = options.earlier_ns;
         Ok(Self {
             options,
             clock: RawClock::new()?,
@@ -301,6 +327,7 @@ impl Speaker {
             stream: Stream {
                 follower,
                 buffer: Buffer::new(),
+                earlier_ns,
                 cursor: None,
                 error_ns: 0,
                 speed: Speed::default(),

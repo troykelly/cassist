@@ -403,6 +403,7 @@ impl Rig {
             pages: None,
             watch: None,
             browses: (Instant::now(), 0),
+            life: Life::default(),
         }
     }
 
@@ -1657,6 +1658,54 @@ fn a_player_watch_keeps_a_silent_connection_open() {
             assert!(closed.elapsed() >= limit / 2);
         };
         tokio::join!(unconstrained(serve), script);
+    });
+}
+
+/// Asks for another connection of the same controller.
+fn is_refused(rig: &Rig) -> bool {
+    let bearer = Secret::parse(rig.pair.access_token.expose()).unwrap();
+    let admission = Admission::new(&rig.service.state, bearer, true, false, false);
+    matches!(admission, Err(Problem::RateLimited))
+}
+
+/// The network of a phone can keep its old connection open after the phone has gone.
+#[test]
+fn another_connection_gets_in_once_the_old_client_does_not_answer() {
+    let (rig, _events) = Rig::new();
+    rig.connect(async |peer| {
+        // A watch, or it would end by itself.
+        let (watch, _) = peer.watch(1).await;
+        peer.ack(&watch, 0).await;
+        peer.quiet(2).await;
+        assert!(is_refused(&rig));
+        time::sleep(PROBE_TIME / 2).await;
+        assert!(is_refused(&rig));
+        time::sleep(PROBE_TIME).await;
+        assert!(!is_refused(&rig));
+        let ping = peer.0.next().await.unwrap().unwrap();
+        assert_eq!(ping, Message::Ping(Vec::new().into()));
+        peer.gone().await;
+    });
+}
+
+#[test]
+fn a_client_that_answers_keeps_its_connection_however_often_another_asks() {
+    let (rig, _events) = Rig::new();
+    rig.connect(async |peer| {
+        let (watch, _) = peer.watch(1).await;
+        peer.ack(&watch, 0).await;
+        peer.quiet(2).await;
+        assert!(is_refused(&rig));
+        let ping = peer.0.next().await.unwrap().unwrap();
+        assert_eq!(ping, Message::Ping(Vec::new().into()));
+        // The answer, and nothing else.
+        peer.0.flush().await.unwrap();
+        for _ in 0..4 {
+            time::sleep(PROBE_TIME / 2).await;
+            assert!(is_refused(&rig));
+        }
+        // Without another ping so soon, or this would not be the next message.
+        peer.quiet(3).await;
     });
 }
 
