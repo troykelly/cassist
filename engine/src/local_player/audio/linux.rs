@@ -758,7 +758,7 @@ impl Owner {
         // so that a burst of seeks does not start one each. While paused, each does,
         // because silence is sent at once.
         let fed = active.fed;
-        let output = Some((active.output, fed)).filter(|_| !fed);
+        let output = (!fed).then_some((active.output, fed));
         if let Err(error) = self
             .begin_output(active.paused, output)
             .and_then(|()| self.begin(track, position_ms))
