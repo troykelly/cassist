@@ -108,10 +108,13 @@ backup_disk_in_memory backup_file_missing backup_file_unreadable backup_inside_s
 backup_pairings_damaged backup_pairings_newer
 address_changed identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
 speakers_address_refused speakers_or_device speakers_unavailable
+source_cache_unavailable
 '''.split())
 # Found by the same search, but not error names: states, a warning from "list", an
 # instruction to serde, two words in the list of pairings, and the two kinds of helper.
-NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's', 'decoder', 'output'}
+NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's', 'decoder', 'output',
+              # Words of "player source".
+              'audiobookshelf', 'books', 'podcasts', 'source'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player status" ] || [ "$*" = "player list" ] || exit 64
