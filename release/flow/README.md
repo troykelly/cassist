@@ -2,8 +2,7 @@
 
 Prepares, publishes and checks one release under the [release policy](../../docs/releases.md).
 Nothing can be published today: the four first targets are still `planned` in the
-[inventory](../inventory/targets.json), one of the [two test jobs](#two-test-jobs) is not connected yet,
-and the repository settings are missing.
+[inventory](../inventory/targets.json), and the repository settings are missing.
 
 ## One release
 
@@ -48,8 +47,7 @@ approves every change to them, and `.github/CODEOWNERS` must name exactly the sa
 - Python then gets only the listed modules, from the commit and not from the checkout. A file
   that Python would load instead, such as `release/versions/__init__.py`, stops the release.
   So does a new import of an unlisted file.
-- Any file under `.github/actions/` stops a release until it is on the list. So do the other files of
-  the engine build and both test workflows, once they are there.
+- Any file under `.github/actions/` stops a release until it is on the list.
 - Data files on the list, such as `release/rights/selections.json`, are compared in the same way:
   they must be there and must not change between the two commits. **What the first step cannot
   notice** is a new data file outside the list that a program of the build starts to read. Whoever
@@ -106,13 +104,12 @@ The owner sees both in the text that he approves.
 ## Two test jobs
 
 Two test jobs must have run on exactly the released commit. **"Did not run" counts as
-failed.** `installed_player` is not connected yet, so every real run is refused and a
-rehearsal says so.
+failed.** A rehearsal runs them too.
 
 | Job name in `release.yml` | Tests | Workflow |
 | --- | --- | --- |
 | `integration_with_player` | The Home Assistant integration against the real player, once for each listed version of Home Assistant | `ha-real-player.yml` |
-| `installed_player` | End to end with the installed player | `real-player.yml`, not on `main` yet |
+| `installed_player` | End to end with the installed player | `real-player.yml` |
 
 Both build their own player from the commit, so they do not test the released files. The
 owner's text says so.

@@ -161,7 +161,7 @@ class StartTest(unittest.TestCase):
                 self.refused_before(self.commit({".github/CODEOWNERS": text}), "CODEOWNERS and the list .* differ")
 
     def test_file_that_belongs_on_the_list(self):
-        for path in (*sorted(set(start.MUST_FOLLOW) - start.OWNED), ".github/actions/x/action.yml", ".github/actions/y.sh"):
+        for path in (".github/actions/x/action.yml", ".github/actions/y.sh"):
             with self.subTest(path=path):
                 self.assertNotIn(path, start.OWNED)
                 self.refused_before(self.commit({path: "x"}), f"decides about a release, but is not on the list .*: {path}")

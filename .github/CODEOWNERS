@@ -3,6 +3,7 @@
 # See docs/releases.md.
 /.github/CODEOWNERS @troykelly
 /.github/workflows/ha-real-player.yml @troykelly
+/.github/workflows/real-player.yml @troykelly
 /.github/workflows/release-build.yml @troykelly
 /.github/workflows/release-publish.yml @troykelly
 /.github/workflows/release.yml @troykelly
@@ -10,6 +11,9 @@
 /release/__init__.py @troykelly
 /release/authority/__init__.py @troykelly
 /release/authority/policy.py @troykelly
+/release/engine_archive.py @troykelly
+/release/engine_build.py @troykelly
+/release/engine_trial.py @troykelly
 /release/flow/__init__.py @troykelly
 /release/flow/github.py @troykelly
 /release/flow/hosted-tests.json @troykelly

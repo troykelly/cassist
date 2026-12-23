@@ -28,15 +28,14 @@ PACKAGES = {"release", "release.authority", "release.inventory", "release.flow"}
 # .github/CODEOWNERS must name exactly them. Both are compared at every start.
 OWNER = "@troykelly"
 # What release-build.yml runs or reads from release/. A path with "/" at its end is a whole folder.
-BUILD = {"release/ha_integration.py", "release/rights/__init__.py", "release/rights/engine.py",
+BUILD = {"release/engine_archive.py", "release/engine_build.py", "release/engine_trial.py",
+         "release/ha_integration.py", "release/rights/__init__.py", "release/rights/engine.py",
          "release/rights/selections.json", "release/rights/upstream/"}
-# These come with other pull requests. Once one is there, a release stops until it is in OWNED too.
-MUST_FOLLOW = ("release/engine_build.py", "release/engine_archive.py", "release/engine_trial.py",
-               ".github/workflows/real-player.yml")
 OWNED = BUILD | {path for path in MODULES.values() if path} | {
     "hacs.json", "release/flow/start.py", "release/flow/hosted-tests.json", "release/inventory/targets.json", "release/releases/",
     ".github/CODEOWNERS", ".github/workflows/release.yml", ".github/workflows/release-build.yml",
-    ".github/workflows/release-publish.yml", ".github/workflows/ha-real-player.yml"}
+    ".github/workflows/release-publish.yml", ".github/workflows/ha-real-player.yml",
+    ".github/workflows/real-player.yml"}
 FOLDERS = {  # Exactly these files, and no others.
     "release/authority/": {"README.md", "__init__.py", "policy.py", "test_policy.py"},
     "release/inventory/": {"README.md", "preflight.py", "staged.py", "targets.json", "test_preflight.py",
@@ -94,12 +93,12 @@ def check_files(paths):
 
 def check_list(root, commit):
     """Every listed file is there, and nothing that belongs on the list is missing from it."""
-    found = set(git(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", *sorted(OWNED), *MUST_FOLLOW,
+    found = set(git(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", *sorted(OWNED),
                     ".github/actions").decode().split("\0")[:-1])
     missing = sorted(owned for owned in OWNED - found
                      if not owned.endswith("/") or not any(path.startswith(owned) for path in found))
     require(not missing, f"missing: {', '.join(missing)}")
-    unlisted = sorted(path for path in found - OWNED if path in MUST_FOLLOW or path.startswith(".github/actions/"))
+    unlisted = sorted(path for path in found - OWNED if path.startswith(".github/actions/"))
     require(not unlisted, f"decides about a release, but is not on the list of release/flow/start.py: {', '.join(unlisted)}")
 
 
