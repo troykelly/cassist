@@ -26,10 +26,26 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Write},
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
 };
 
 const USAGE: &str = "invalid_arguments";
+
+/// `aplay` with the same limits as in the player, for the speaker program. Only for a
+/// `plughw:` device. It ends with the thread that starts it.
+pub(crate) fn limited_aplay(aplay: &Path) -> Command {
+    let mut command = Command::new(confine::THIS_PROGRAM);
+    command
+        .args(confine::arguments(confine::OUTPUT, &[]))
+        .arg(aplay);
+    command
+}
+
+/// Why it is gone, in the words of the player.
+pub(crate) fn aplay_failure(status: Option<ExitStatus>) -> &'static str {
+    audio::output_error(status).category()
+}
 
 /// Runs one `player` command. Failures print one short category, never a path.
 /// The commands about pairing print sentences for the owner instead.

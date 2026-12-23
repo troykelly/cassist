@@ -418,6 +418,8 @@ fn a_packet_that_waited_beside_an_answer_is_not_lost() {
         device: "plughw:none".into(),
     };
     let mut speaker = Speaker::new(options).unwrap();
+    // No output: the launcher of `aplay` is the engine, not this test program.
+    speaker.start_at = u64::MAX;
     let clock = RawClock::new().unwrap();
     let timeline = Timeline {
         starts: 0,

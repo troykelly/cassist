@@ -387,7 +387,7 @@ impl Speaker {
                 Ok(count) if count > 0 => playing.given += count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                _ => return Err("output_failed"),
+                _ => return Err(playing.output.failure()),
             }
         }
         if self.stream.cursor.is_some() {

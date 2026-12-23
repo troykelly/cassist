@@ -353,7 +353,7 @@ fn lifelines(config: &Config) -> Vec<RawFd> {
 }
 
 /// Why `aplay` is gone. `None` if that is not known.
-fn output_error(status: Option<ExitStatus>) -> Error {
+pub(in crate::local_player) fn output_error(status: Option<ExitStatus>) -> Error {
     match status {
         Some(status) if confine::has_no_program(status) => Error::OutputUnavailable,
         Some(status) if confine::did_not_start(status) => Error::OutputLimits,

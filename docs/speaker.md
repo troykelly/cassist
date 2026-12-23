@@ -35,11 +35,12 @@ It prints one word on standard error whenever this changes:
 | `waiting_for_player` | The card plays silence: there is no music, or the time is not known well enough |
 | `output_unavailable` | `aplay` cannot be started, or this kernel uses memory pages of more than 16 KiB |
 | `output_failed` | `aplay` ended, for example because the card is in use |
+| `output_limits` | The [limits of `aplay`](local-player.md#limits-of-ffmpeg-and-aplay) cannot be set, so it was not started |
 | `card_interrupted` | The card ran out of sound and began again |
 | `card_position_unknown` | The kernel does not say where the card is |
 | `card_rate_unsupported` | The card does not run at 48 kHz |
 
-After the last five, it tries again every second. `speaker_unavailable` ends the program:
+After the last six, it tries again every second. `speaker_unavailable` ends the program:
 the network to the player is not there.
 
 ## How it works
@@ -73,4 +74,6 @@ the network to the player is not there.
 - It is silent while the time can be wrong by more than 10 ms.
 - Nothing is encrypted or authenticated. Anyone in the local network can listen and can
   forge the music or the time. Use it only in a network that you trust.
-- `aplay` and the speaker have all rights of the user who starts them.
+- `aplay` runs with [the same limits](local-player.md#limits-of-ffmpeg-and-aplay) as in the
+  player. The speaker itself has all rights of the user who starts it, and reads what
+  comes from the network.

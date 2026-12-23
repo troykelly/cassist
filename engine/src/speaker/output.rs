@@ -2,14 +2,17 @@
 //! `aplay`, and the files in which the kernel describes the card it plays on.
 
 use super::card::{is_owner, read_parameters, read_status, Position};
-use crate::shared_time::{RawClock, SAMPLE_RATE};
+use crate::{
+    local_player::{aplay_failure, limited_aplay},
+    shared_time::{RawClock, SAMPLE_RATE},
+};
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use std::{
     fs,
     io::{self, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -35,7 +38,7 @@ pub(super) struct Output {
 
 impl Output {
     pub(super) fn start(aplay: &Path, device: &str) -> io::Result<Self> {
-        let mut command = Command::new(aplay);
+        let mut command = limited_aplay(aplay);
         command
             .env_clear()
             .current_dir("/")
@@ -75,6 +78,18 @@ impl Output {
         self.pipe.write(bytes)
     }
 
+    /// Why it takes no more sound. Its pipe closes a moment before its exit status is
+    /// there.
+    pub(super) fn failure(&mut self) -> &'static str {
+        let end = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.child.try_wait() {
+                Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(1)),
+                status => return aplay_failure(status.ok().flatten()),
+            }
+        }
+    }
+
     /// Reads where the card is. `written` frames were given to `aplay` so far, or up
     /// to `unsure` fewer.
     pub(super) fn look(
@@ -84,8 +99,9 @@ impl Output {
         clock: &RawClock,
         position: &mut Position,
     ) -> Result<(), &'static str> {
-        if !matches!(self.child.try_wait(), Ok(None)) {
-            return Err("output_failed");
+        match self.child.try_wait() {
+            Ok(None) => {}
+            status => return Err(aplay_failure(status.ok().flatten())),
         }
         if self.card.is_none() {
             self.card = find(Path::new(CARDS), self.child.id())
