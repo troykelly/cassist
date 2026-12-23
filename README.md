@@ -14,7 +14,7 @@ own, never tried against a program or device of others.
 | Protocol | Today |
 | --- | --- |
 | **Now (MVP)** | |
-| Google Cast, in and out | Parts: reading discovery records, and the screens of a receiver. Nothing is found in a network, and nothing is cast |
+| Google Cast, in and out | Parts: code that can keep a list of discovered devices, a decoder used only in tests, and a receiver's screens as a web page, not yet a Cast app. Nothing is found in a network, and nothing is cast |
 | RTP / RTSP | Parts: sending and receiving RTP by multicast between our own programs. No RTSP |
 | AES67 | Parts: packets, session descriptions and clock calculation |
 | RAVENNA, SMPTE ST 2110-30 and ST 2110-31, AVB / TSN, Milan | Not started, but for names of their clocks |

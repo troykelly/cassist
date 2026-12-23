@@ -3,7 +3,8 @@
 **Every task, branch and pull request names the item of the [binding
 scope](docs/README.md#binding-scope) that it serves,** or the part of the product
 that several items need (control, sources, timing, build, safety). If it brings
-none of them closer, do not start it. The scope wins over every other text here.
+none of them closer, do not start it. On what to build, the scope wins over every
+other text here. The rules on safety, licences, privacy and publishing stay.
 
 Read the [requirements](docs/README.md), [architecture](docs/architecture.md)
 and the nearest component instructions before editing. More specific instructions

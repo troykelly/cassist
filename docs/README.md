@@ -6,8 +6,8 @@
 speakers and sends multicast. The sound card of its own computer is not an output.
 
 The items below are the owner's list of 24 December 2026, word for word, in his
-two groups. It wins over every other text in this repository. Do not move an MVP
-item to a later version.
+two groups. On what to build, it wins over every other text in this repository.
+Do not move an MVP item to a later version.
 
 **In addition to Google Cast *both in and out*** we must support:
 
@@ -39,9 +39,10 @@ item to a later version.
 Also the owner's, in our words: many different casts run at once, bound only by
 resources and never by a fixed number. Sonos and video come later.
 
-How we read it: every item is an input **and** an output. An item is done only
-when each direction works against an independent implementation, with
-[evidence](broadcast-mvp.md). The [start page](../README.md) says what works today.
+How we read it: Google Cast belongs to the MVP too, and every item is an input
+**and** an output. An item is done only when each direction works against an
+independent implementation, with [evidence](broadcast-mvp.md). The
+[start page](../README.md) says what works today.
 
 Everything on this page is a target, not a claim of implementation. See
 [architecture](architecture.md) for non-negotiable behavior,
