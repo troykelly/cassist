@@ -62,6 +62,9 @@ const SHORT_CONNECTIONS: usize = 8;
 const MAX_CONNECTIONS: usize = ws::MAX_SOCKETS + SHORT_CONNECTIONS;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
+/// How often an open connection counts as a use of its pairing. Requests count by
+/// themselves, so this is only for a client that watches and says nothing.
+const USE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Check a staged public listener identity without binding, a wall-clock check,
 /// or private-key access. The active service independently validates all live
@@ -295,6 +298,17 @@ impl State {
                 }
                 true
             }
+        }
+    }
+
+    /// The registry is locked after the authority, as everywhere.
+    fn count_open_connections(&self, sample: Result<ClockSample, PairingError>) {
+        let (Ok(mut authority), Ok(now)) = (self.authority(), sample) else {
+            return;
+        };
+        if self.identity.valid_at(now.unix_seconds) && authority.maintain(now).is_ok() {
+            self.app
+                .each_open(|id, revision| authority.use_binding(id, revision));
         }
     }
 
@@ -739,6 +753,8 @@ async fn run(
     let mut admissions = Admissions::new();
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut uses = time::interval(USE_INTERVAL);
+    uses.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut expiry = state.output_deadline();
     loop {
         let now = Instant::now();
@@ -757,6 +773,7 @@ async fn run(
                     expiry = state.output_deadline();
                 }
             },
+            _ = uses.tick() => state.count_open_connections(ClockSample::now()),
             _ = async { match expiry {
                 Some(at) => time::sleep_until(at.into()).await,
                 None => std::future::pending::<()>().await,

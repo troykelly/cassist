@@ -1783,9 +1783,9 @@ fn gives_no_code_while_the_clock_is_behind_the_pairings() {
         let lan = home.lan(home.passed(), QUICK);
         with_running(&lan, async {
             until_running(&lan).await;
-            service(&lan).pretend_clock_was_ahead(DAYS * 22);
+            service(&lan).pretend_clock_was_ahead(DAYS * 82);
             assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
-            service(&lan).pretend_clock_was_ahead(DAYS * 24);
+            service(&lan).pretend_clock_was_ahead(DAYS * 84);
             let refused = json!({"error": "clock_behind"});
             assert_eq!(seen(&lan.pair(false)), refused);
             assert_eq!(seen(&lan.pair(true)), refused);

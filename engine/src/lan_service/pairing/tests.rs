@@ -1435,7 +1435,7 @@ fn the_owner_sees_why_the_last_pairing_failed() {
 fn the_owner_sees_that_the_clock_stops_pairings() {
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
-    service.pretend_clock_was_ahead(Duration::from_secs(24 * 24 * 60 * 60));
+    service.pretend_clock_was_ahead(Duration::from_secs(84 * 24 * 60 * 60));
     assert!(service.pairing_health().unwrap().clock_behind);
     let grant = player(&service);
     assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
@@ -1650,4 +1650,56 @@ fn a_passed_listener_serves_again_after_a_shutdown() {
     let copy = fixture.listener.try_clone().unwrap();
     let result = start(copy, format!("https://127.0.0.1:{port}"));
     assert!(matches!(result, Err(PairingStartError::Listener(_))));
+}
+
+#[test]
+fn a_silent_connection_counts_as_a_use_until_it_is_told_to_close() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let bearer = Secret::parse(&pair(&service, &grant)).unwrap();
+    let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+    let ends = || service.paired_controllers().unwrap()[0].expires_at_unix_seconds;
+    let paired = ends();
+
+    let days = Duration::from_secs(10 * 24 * 60 * 60);
+    let later = |days: Duration| {
+        ClockSample::now().map(|mut now| {
+            now.unix_seconds += days.as_secs();
+            now
+        })
+    };
+    service
+        .state
+        .count_open_connections(Err(PairingError::Unavailable));
+    assert_eq!(ends(), paired);
+    service.state.count_open_connections(later(days));
+    assert!(ends() >= paired + days.as_secs());
+
+    let used = ends();
+    service.state.app.invalidate(|_, _| true);
+    service.state.count_open_connections(later(days * 2));
+    assert_eq!(ends(), used, "a connection that closes is no use");
+    drop(socket);
+}
+
+/// A client forgets its pairing after a 401, so only a token that is really not
+/// valid may get one.
+#[test]
+fn a_valid_token_never_gets_a_401_while_the_player_has_a_problem() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let token = pair(&service, &player(&service));
+    assert_eq!(upgrade(&service, &token), 101);
+    let unknown = Secret::parse(&URL_SAFE_NO_PAD.encode([7; 32])).unwrap();
+    assert_eq!(upgrade(&service, unknown.expose()), 401);
+
+    // The disk hangs.
+    let held = pairings(&service).store.hold_disk();
+    assert_ne!(upgrade(&service, &token), 401);
+    drop(held);
+    // A thread failed while it changed the pairings.
+    panic_holding(|| service.state.authority.lock().unwrap());
+    assert_eq!(upgrade(&service, &token), 503);
+    assert_eq!(upgrade(&service, unknown.expose()), 503);
 }

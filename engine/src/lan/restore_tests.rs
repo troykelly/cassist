@@ -233,6 +233,14 @@ impl Player {
         self.allows(token, Operation::ReadLocalPlayer).is_ok()
     }
 
+    /// Whether it is still valid, without using it.
+    fn lives(&self, token: &Secret) -> bool {
+        let mut authority = self.authority.lock().unwrap();
+        authority.maintain(self.now()).unwrap();
+        let digests = authority.controllers.iter().map(|c| &c.digest);
+        find_digest(digests, &token.digest()).is_some()
+    }
+
     /// The numbers in the owner's list.
     fn numbers(&self) -> Vec<u32> {
         let list = self.authority.lock().unwrap().paired_controllers();
@@ -754,14 +762,14 @@ fn a_restart_keeps_the_original_expiry() {
     let player = disk.start(expiry - 10).unwrap();
     // Time passes on the monotonic clock only: the wall clock is stuck.
     player.now.lock().unwrap().monotonic += Duration::from_secs(9);
-    assert!(player.accepts(&receipt.access_token));
+    assert!(player.lives(&receipt.access_token));
     player.now.lock().unwrap().monotonic += Duration::from_secs(1);
-    assert!(!player.accepts(&receipt.access_token));
+    assert!(!player.lives(&receipt.access_token));
 
     let disk = Fake::default();
     let (_, receipt) = disk.start(START).unwrap().pair(Permission::Read);
     let player = disk.start(expiry).unwrap();
-    assert!(!player.accepts(&receipt.access_token));
+    assert!(!player.lives(&receipt.access_token));
     assert_eq!(disk.count(), 0, "expired records are dropped on disk too");
 }
 
@@ -831,11 +839,11 @@ fn a_pairing_expires_even_if_every_start_is_in_1970() {
     let (_, receipt) = disk.start(START).unwrap().pair(Permission::Control);
     for boot in 1..=6 {
         let player = disk.start(UNSET).unwrap();
-        assert!(player.accepts(&receipt.access_token));
-        player.advance(5 * DAY);
-        assert_eq!(player.accepts(&receipt.access_token), boot < 6);
+        assert!(player.lives(&receipt.access_token));
+        player.advance(15 * DAY);
+        assert_eq!(player.lives(&receipt.access_token), boot < 6);
         player.stop().unwrap();
-        assert_eq!(disk.wall(), START + boot * 5 * DAY);
+        assert_eq!(disk.wall(), START + boot * 15 * DAY);
     }
     assert_eq!(disk.count(), 0);
 }
@@ -881,7 +889,7 @@ fn only_a_clock_over_an_hour_behind_saves_hourly() {
 
 #[test]
 fn pairing_stops_only_if_less_than_seven_days_would_remain() {
-    for (back, behind) in [(23 * DAY, false), (23 * DAY + 1, true)] {
+    for (back, behind) in [(83 * DAY, false), (83 * DAY + 1, true)] {
         let disk = Fake::default();
         let player = disk.start(START).unwrap();
         player.set_wall(START - back);
@@ -904,9 +912,9 @@ fn pairing_stops_only_if_less_than_seven_days_would_remain() {
         if !behind {
             let (_, last) = player.pair(Permission::Read);
             player.run(Duration::from_secs(7 * DAY - 1));
-            assert!(player.accepts(&last.access_token));
+            assert!(player.lives(&last.access_token));
             player.run(Duration::from_secs(1));
-            assert!(!player.accepts(&last.access_token));
+            assert!(!player.lives(&last.access_token));
         }
     }
 }
@@ -926,7 +934,8 @@ fn pair_after_correction(disk: &Fake, real: u64) -> (Player, IssuedGrant, Pairin
 fn a_clock_ten_hours_ahead_at_every_start_never_stops_pairing() {
     let disk = Fake::default();
     let mut first = None;
-    for day in 0..60 {
+    // Every third day, because the store has only 32 places.
+    for day in (0..100).step_by(3) {
         let real = START + day * DAY;
         let (player, _, receipt) = pair_after_correction(&disk, real);
         assert!(!player.clock_behind());
@@ -937,30 +946,30 @@ fn a_clock_ten_hours_ahead_at_every_start_never_stops_pairing() {
         let narrow = player.redeem(&narrow, 1).unwrap();
         assert_eq!(narrow.expires_at_unix_seconds, real + CREDENTIAL_SECS);
         let first = first.get_or_insert(receipt);
-        assert_eq!(player.accepts(&first.access_token), day < 30);
-        player.advance(DAY - AHEAD);
+        assert_eq!(player.lives(&first.access_token), day < 90);
+        player.advance(3 * DAY - AHEAD);
         player.stop().unwrap();
     }
 }
 
 #[test]
-fn a_pairing_after_a_correction_runs_for_less_than_thirty_days() {
+fn an_unused_pairing_after_a_correction_runs_for_less_than_ninety_days() {
     let disk = Fake::default();
     let (player, _, receipt) = pair_after_correction(&disk, START);
     player.advance(CREDENTIAL_SECS - AHEAD - 1);
-    assert!(player.accepts(&receipt.access_token));
+    assert!(player.lives(&receipt.access_token));
     player.advance(1);
-    assert!(!player.accepts(&receipt.access_token));
+    assert!(!player.lives(&receipt.access_token));
 }
 
 #[test]
 fn a_pairing_after_a_correction_survives_a_restart_with_any_clock() {
-    let later = START + 29 * DAY;
+    let later = START + 89 * DAY;
     for (wall, left, pairs) in [
         (START, CREDENTIAL_SECS - AHEAD, true),
         (START + AHEAD, CREDENTIAL_SECS - AHEAD, true),
         (UNSET, CREDENTIAL_SECS - AHEAD, false),
-        // The same after 29 days switched off, which 1970 does not show.
+        // The same after 89 days switched off, which 1970 does not show.
         (later, DAY, true),
         (later + AHEAD, DAY - AHEAD, true),
     ] {
@@ -972,9 +981,9 @@ fn a_pairing_after_a_correction_survives_a_restart_with_any_clock() {
         let grant = player.issue(Permission::Read);
         assert_eq!(player.redeem(&grant, 1).is_ok(), pairs);
         player.run(Duration::from_secs(left - 1));
-        assert!(player.accepts(&receipt.access_token));
+        assert!(player.lives(&receipt.access_token));
         player.run(Duration::from_secs(1));
-        assert!(!player.accepts(&receipt.access_token));
+        assert!(!player.lives(&receipt.access_token));
     }
 }
 
@@ -1377,4 +1386,170 @@ fn a_paired_controller_does_not_print_its_name() {
     let printed = format!("{list:?}");
     assert!(!printed.contains("Kitchen"), "{printed}");
     assert!(printed.contains("REDACTED"), "{printed}");
+}
+
+#[test]
+fn a_pairing_in_use_never_ends_and_an_unused_one_does() {
+    let disk = Fake::default();
+    let mut player = disk.start(START).unwrap();
+    let (_, used) = player.pair(Permission::Control);
+    let (_, unused) = player.pair(Permission::Control);
+    for day in 1..=400 {
+        player.advance(DAY);
+        assert!(player.accepts(&used.access_token), "day {day}");
+        assert_eq!(player.lives(&unused.access_token), day < 90, "day {day}");
+        if day % 7 == 0 {
+            player.stop().unwrap();
+            player = disk.start(START + day * DAY).unwrap();
+        }
+    }
+    player.stop().unwrap();
+    let end = START + 400 * DAY + CREDENTIAL_SECS;
+    let player = disk.start(end - 1).unwrap();
+    assert!(player.lives(&used.access_token));
+    player.advance(1);
+    assert!(!player.accepts(&used.access_token), "a use comes too late");
+    assert!(!disk.start(end).unwrap().accepts(&used.access_token));
+}
+
+/// Before uses counted, a pairing ended 30 days after it was made.
+#[test]
+fn a_use_also_extends_a_pairing_from_before_uses_counted() {
+    let disk = Fake::default();
+    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Control);
+    disk.0.lock().unwrap().records[0].expires_at = START + 30 * DAY;
+
+    let player = disk.start(START + 29 * DAY).unwrap();
+    let list = player.authority.lock().unwrap().paired_controllers();
+    let shown = last_used(
+        list[0].paired_at_unix_seconds,
+        list[0].expires_at_unix_seconds,
+    );
+    assert_eq!(shown, START, "no use is known yet");
+    assert!(player.accepts(&receipt.access_token));
+    assert_eq!(player.maintain(), Ok(true));
+    assert_eq!(
+        disk.0.lock().unwrap().records[0].expires_at,
+        START + 29 * DAY + CREDENTIAL_SECS
+    );
+    let player = disk.start(START + 100 * DAY).unwrap();
+    assert!(player.lives(&receipt.access_token));
+
+    // Without a use, the old end holds.
+    disk.0.lock().unwrap().records[0].expires_at = START + 130 * DAY;
+    let player = disk.start(START + 130 * DAY).unwrap();
+    assert!(!player.accepts(&receipt.access_token));
+}
+
+#[test]
+fn many_requests_need_one_save_a_day() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (_, receipt) = player.pair(Permission::Control);
+    // The first day began with the pairing itself.
+    for expected in [0, 1, 1] {
+        let saves = disk.saves();
+        for _ in 0..1_440 {
+            assert!(player.accepts(&receipt.access_token));
+            assert!(player.accepts(&receipt.access_token));
+            player.maintain().unwrap();
+            player.advance(60);
+        }
+        assert_eq!(disk.saves() - saves, expected);
+    }
+}
+
+#[test]
+fn only_an_accepted_use_counts() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (grant, receipt) = player.pair(Permission::Read);
+    player.advance(2 * DAY);
+    player.time();
+    player.numbers();
+    assert!(!player.accepts(&Secret::from_raw(&[9; 32])));
+    let other = player.issue(Permission::Read);
+    player.redeem(&other, 2).unwrap();
+    let mut authority = player.authority.lock().unwrap();
+    let (id, revision) = (receipt.controller_id, 0);
+    authority.use_binding(id, revision + 1);
+    let expiry = |authority: &LanAuthority| {
+        let mut all = authority.controllers.iter();
+        all.find(|c| c.id == id).unwrap().expires_at_unix_seconds
+    };
+    assert_eq!(expiry(&authority), START + CREDENTIAL_SECS);
+    // An open connection does, without a request.
+    authority.use_binding(id, revision);
+    assert_eq!(expiry(&authority), START + 2 * DAY + CREDENTIAL_SECS);
+
+    assert!(authority.revoke_grant_immediately(grant.id));
+    authority.use_binding(id, revision);
+    assert_eq!(authority.controllers.len(), 1, "nothing removed comes back");
+}
+
+#[test]
+fn a_use_during_a_removal_does_not_bring_it_back() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (grant, receipt) = player.pair(Permission::Control);
+    player.advance(2 * DAY);
+    assert!(player.accepts(&receipt.access_token));
+    let busy = player.clone();
+    let token = Secret::parse(receipt.access_token.expose()).unwrap();
+    disk.during(move || assert!(!busy.accepts(&token)));
+    assert_eq!(player.revoke(grant.id).saved, Ok(()));
+    assert_eq!(player.maintain(), Ok(false));
+    assert_eq!(disk.count(), 0);
+    let player = disk.start(START + 2 * DAY).unwrap();
+    assert!(!player.accepts(&receipt.access_token));
+}
+
+#[test]
+fn a_use_that_was_not_saved_ends_a_pairing_earlier_never_later() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (_, receipt) = player.pair(Permission::Control);
+    player.advance(3 * DAY);
+    assert!(player.accepts(&receipt.access_token));
+    // The power fails here, before the next save.
+    let player = disk.start(START + CREDENTIAL_SECS - 1).unwrap();
+    assert!(player.lives(&receipt.access_token));
+    player.advance(1);
+    assert!(!player.accepts(&receipt.access_token));
+
+    // A save that fails is tried again.
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (_, receipt) = player.pair(Permission::Control);
+    player.advance(DAY / 2);
+    player.maintain().unwrap();
+    player.advance(DAY / 2);
+    assert!(player.accepts(&receipt.access_token));
+    disk.plan(&[FAILURES[0]]);
+    assert!(player.maintain().is_err());
+    assert_eq!(player.maintain(), Ok(true));
+    let saved = disk.0.lock().unwrap().records[0].expires_at;
+    assert_eq!(saved, START + DAY + CREDENTIAL_SECS);
+}
+
+#[test]
+fn a_use_counts_by_the_time_that_never_goes_back() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (_, receipt) = player.pair(Permission::Control);
+    player.advance(10 * DAY);
+    player.stop().unwrap();
+    // Every start is in 1970, but the pairing is used.
+    for _ in 0..20 {
+        let player = disk.start(UNSET).unwrap();
+        player.advance(30 * DAY);
+        assert!(player.accepts(&receipt.access_token));
+        player.stop().unwrap();
+    }
+    // The largest time that the interface can express is no way around the end.
+    let mut authority = player.authority.lock().unwrap();
+    authority.last.unix_seconds = MAX_WIRE_INTEGER - 1;
+    let before = authority.controllers[0].expires_at_unix_seconds;
+    authority.use_binding(receipt.controller_id, 0);
+    assert_eq!(authority.controllers[0].expires_at_unix_seconds, before);
 }

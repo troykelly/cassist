@@ -73,7 +73,7 @@ pub(super) struct Record {
     pub(super) control: bool,
     /// Unix seconds, by the wall clock at that moment.
     pub(super) paired_at: u64,
-    /// Unix seconds. Always the original expiry, never one extended by a load.
+    /// Unix seconds. A use moves it, a load never does.
     pub(super) expires_at: u64,
 }
 
