@@ -397,9 +397,9 @@ fn decoder_rules(lifelines: &[RawFd]) -> Option<Rules> {
 /// **Known gaps** of an `aplay` that was taken over:
 /// - It can change an existing file of its user by mapping it, as the library does with
 ///   the sound device. That includes memory which running programs of the user share,
-///   and there it takes effect at once. It cannot open the closed state folder, but what it leaves in
-///   such a file may run later without limits, and that can. The home is read-only in
-///   the installed service.
+///   and there it takes effect at once. It cannot open the closed state folder, but
+///   what it leaves in such a file may run later without limits, and that can. The
+///   home is read-only in the installed service.
 /// - It can listen to a microphone of this computer. A filter cannot tell that from
 ///   the device that plays.
 fn output_rules(lifelines: &[RawFd]) -> Option<Rules> {
