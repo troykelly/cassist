@@ -58,6 +58,7 @@ COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 # file is alone in a release, so it cannot use that module; a test compares the two.
 VERSION = re.compile(r'(\d{4})\.(\d\d)\.(\d\d)\.([1-9]\d{0,19})(?:-preview\.([1-9]\d{0,19}))?', re.ASCII)
 RELEASE_FILE = 'release.json'  # Beside this tool in a release folder, and never in a checkout.
+RELEASE_PAPERS = ('LICENSE', 'THIRD-PARTY-NOTICES.txt', 'rust-sbom.json')
 RELEASE_KEYS = {'schema', 'version', 'commit', 'target', 'sha256', 'network_control', 'installer_sha256'}
 REPOSITORY = 'https://github.com/troykelly/cassist'
 KEEP = 3  # Active, rollback and one more.
@@ -939,7 +940,8 @@ class Installer:
 
     # Durable files. All temporary names are fixed; the lock makes that safe.
 
-    def write(self, path, data, mode=0o600):
+    def write(self, path, data, mode=0o600, expected=None):
+        """Replace path in one step. expected: the digest that must have arrived on the disk before that."""
         self.step(f'write {path.name}')
         temporary = path.with_name(f'.{path.name}.tmp')
         self.unlink(temporary)
@@ -951,6 +953,9 @@ class Installer:
                 shutil.copyfileobj(data, stream, 1 << 20)
             stream.flush()
             os.fsync(stream.fileno())
+        if expected and digest(temporary) != expected:
+            self.unlink(temporary)
+            raise Failed('The stored player does not match the one it was copied from. The disk may be faulty.')
         self.step(f'replace {path.name}')
         os.replace(temporary, path)
         sync_directory(path.parent)
@@ -1192,6 +1197,14 @@ class Installer:
             if not same:
                 problems.append(f'{name} in this folder is missing, or is not the one of this release. Download and '
                                 'unpack the release again.')
+        for name in RELEASE_PAPERS:  # release.json has no digests for these. SHA256SUMS covers them.
+            try:
+                there = stat.S_ISREG(os.lstat(Path(self.checkout, name)).st_mode)
+            except OSError:
+                there = False
+            if not there:
+                problems.append(f'{name} in this folder is missing, or is not an ordinary file. Unpack the release '
+                                'again.')
         try:
             open_to_others = [path for path in (Path(self.checkout), *Path(self.checkout).iterdir())
                               if not path.is_symlink() and path.stat().st_mode & 0o022]
@@ -1201,11 +1214,29 @@ class Installer:
             self.say(f'Warning: other accounts of this computer may change {shown(str(open_to_others[0]))}, and so '
                      'what you run here.')
         if not problems:
-            _, _, err = self.run([os.path.join(self.checkout, BINARY), 'player', 'status'], 30)
+            # Needs no running player and changes nothing. What it answers does not matter here, only that it does.
+            code, out, err = self.run([os.path.join(self.checkout, BINARY), 'player', 'capabilities'], 30)
+            try:
+                started = code == 0 and type(json.loads(out)['schema']) is int
+            except (ValueError, KeyError, TypeError):
+                started = False
             if 'GLIBC_' in err:
                 problems.append('The C library of this system is too old for this release. It needs Debian 12 or '
                                 'newer, or Ubuntu 24.04 or newer.')
+            elif not started:
+                said = ' '.join(err.split())[:200] or ('no answer' if code == 0 else f'exit {code}')
+                problems.append(f'{BINARY} in this folder does not start on this computer: {shown(said)}. Unpack the '
+                                'release again with tar, on a drive that allows programs to run.')
         return problems
+
+    def refuse_other_bytes(self, entry):
+        """One release never exists with two different players. The stored one works, so it is not replaced."""
+        if self.from_release and self.intact(stored_name(entry)) and self.other_bytes(entry):
+            raise Refused(f'Version {label(entry)} is already stored, with another player than the one in this folder. '
+                          'That never happens with genuine releases, so one of the two is damaged or forged. Nothing '
+                          f'was changed. Download the release again from {REPOSITORY}/releases and check it as the '
+                          'guide says. If that one is refused too, do not trust the stored one: run uninstall, then '
+                          'install from the new download.')
 
     def guide(self):
         """Where the guide for this very tool is, or the newest one if this release does not say which it is."""
@@ -1909,7 +1940,7 @@ class Installer:
 
     def other_bytes(self, entry):
         """Whether the release here has another player than the stored one of the same version and commit."""
-        return self.from_release and digest(self.binary(entry)) != self.release['sha256']
+        return digest(self.binary(entry)) != self.release['sha256']
 
     def knows_lan(self, name):
         """Whether a stored version has network control. An older player would refuse its options and not start."""
@@ -2137,11 +2168,10 @@ class Installer:
         folder = self.versions / stored_name(about)
         self.step('create version')
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.unlink(folder / 'manifest.json')  # The manifest goes last: it marks a complete version.
+        # A version is complete when both fit together: see intact(). So what is there stays until it is replaced,
+        # and a damaged version is never made worse by an interruption.
         with open(engine, 'rb') as stream:
-            self.write(folder / BINARY, stream, 0o500)
-        if digest(folder / BINARY) != expected:
-            raise Failed('The stored player does not match the one it was copied from. The disk may be faulty.')
+            self.write(folder / BINARY, stream, 0o500, expected)
         self.write(folder / 'manifest.json', json.dumps(
             {**about, 'sha256': expected, **facts}, indent=1, sort_keys=True).encode() + b'\n')
         sync_directory(self.versions)
@@ -3123,6 +3153,7 @@ class Installer:
         if not lan_fits(entry):
             raise Refused('Network control is on, and it is not possible with a sound server: that could be used to '
                           'reach its key. Use a plughw: device, or run lan off first.')
+        self.refuse_other_bytes(entry)
         self.refuse_drop_ins('The new version was not installed.')
         self.rehearse(entry)
         version = f'Version {label(entry)}'
@@ -3130,9 +3161,10 @@ class Installer:
             self.guard()
             self.unchanged(expected)
             self.recover()
+            self.refuse_other_bytes(entry)  # Again: another run may have stored it since.
             state = self.load()
             if (state['active'] == entry and not state['pending'] and self.intact(stored_name(entry))
-                    and not self.other_bytes(entry) and self.applied(entry)):
+                    and self.applied(entry)):
                 changed, doubt = self.drop_ins()
                 self.say(f'{version} is already installed and running.' + ('' if doubt else ' Nothing to do.'))
             else:
@@ -3152,7 +3184,7 @@ class Installer:
 
     def renew(self, entry):
         """Build entry if needed and switch to it. A build that then does not work is not kept."""
-        new = not self.intact(stored_name(entry)) or self.other_bytes(entry)
+        new = not self.intact(stored_name(entry))
         if not new:
             self.say(f'Version {label(entry)} is already {"stored" if self.from_release else "built"} and its digest '
                      'matches.')
@@ -3736,8 +3768,8 @@ class Installer:
         problems = self.release_problems()
         if problems:
             raise Refused(*problems)
-        self.say(f'Release {self.version} is complete and fits this computer. Commit {self.commit}. This finds a '
-                 'damaged download, not a forged one. Nothing was installed.')
+        self.say(f'Release {self.version} is complete and fits this computer: the player starts here. Commit '
+                 f'{self.commit}. This finds a damaged download, not a forged one. Nothing was installed.')
 
     def status(self):
         """Read-only. True only when the installed player is healthy."""

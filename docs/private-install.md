@@ -25,10 +25,22 @@ There are two ways:
    cd cassist-engine-VERSION-linux-arm64
    ```
 
-   The first command must say `OK`. In the new folder, `./install check` tests all files
-   once more and whether they fit this computer. It installs nothing. Both find a damaged
-   download, **not a forged one**. How to check that this project built it will be here
-   with the first release.
+   The first command must say `OK`. In the new folder, `./install check` tests that all
+   files are there, that the player and the installer are undamaged, and that the player
+   starts on this computer. It installs nothing. Both find a damaged download,
+   **not a forged one**.
+
+   To check that this project built and approved it, you need
+   [GitHub CLI](https://cli.github.com), signed in to any GitHub account. Run this beside
+   the archive, before you unpack it, and keep every option:
+
+   ```sh
+   gh attestation verify cassist-engine-VERSION-linux-arm64.tar --repo troykelly/cassist \
+     --signer-workflow troykelly/cassist/.github/workflows/release-publish.yml \
+     --source-ref refs/heads/main --deny-self-hosted-runners
+   ```
+
+   There is no release yet, so nobody has tried this command on one.
 3. Install, with your music folder and sound card from `aplay -l`:
 
    ```sh
@@ -461,9 +473,10 @@ reboot or target machine.
 
 **Drives.** Tried by hand with the real player on a virtual Debian 13 machine, with
 virtual removable drives: pulled out while playing, swapped for another one, connected
-late, and a drive that hangs. Not tried: a physical USB stick, a desktop that mounts
-drives by itself, network folders (NFS, SMB), encrypted or RAID drives, and drives that
-mount on demand.
+late, and a drive that hangs. On a drive that mounts on demand, installing and playing
+worked, but it was never seen what happens when such a drive is put away after idling. Not
+tried: a physical USB stick, a desktop that mounts drives by itself, network folders (NFS,
+SMB), and encrypted or RAID drives.
 
 So trust your ears more than `status`. If it finds nothing wrong but you hear nothing, or
 the wrong music, check that you can open a song from the drive with another program. Then

@@ -113,6 +113,7 @@ address_changed identity_key_created lan_service_failed pairing_directory_in_use
 NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's', 'decoder', 'output'}
 ENGINE = r'''#!/bin/sh
 # {label}
+[ "$*" = "player capabilities" ] && {{ echo '{{"schema":2}}'; exit 0; }}
 [ "$*" = "player status" ] || [ "$*" = "player list" ] || exit 64
 [ -e {active} ] || {{ echo not_running >&2; exit 1; }}
 if [ "$2" = list ]; then
@@ -4556,6 +4557,8 @@ os.{0} = broken
         shutil.copy(private_install.__file__, installer)
         for path in (engine, installer):
             path.chmod(0o755)
+        for name in private_install.RELEASE_PAPERS:
+            (folder / name).write_text('synthetic')
         about = {'schema': 1, 'version': version, 'commit': commit, 'target': 'aarch64-unknown-linux-gnu',
                  'sha256': private_install.digest(engine), 'network_control': False,
                  'installer_sha256': private_install.digest(installer), **changes}
@@ -4563,8 +4566,8 @@ os.{0} = broken
             name: value for name, value in about.items() if value is not ...}))
         return folder
 
-    def from_release(self, folder, **options):
-        tool = self.installer(**options)
+    def from_release(self, folder, at=None, action=None, **options):
+        tool = self.installer(at, action, **options)
         tool.checkout, tool.from_release = str(folder), True
         return tool
 
@@ -4712,7 +4715,7 @@ os.{0} = broken
         before = self.tree()
         said = check()
         self.assertEqual((said.returncode, said.stderr), (0, ''))
-        self.assertIn('Release 2026.01.09.1 is complete and fits this computer.', said.stdout)
+        self.assertIn('Release 2026.01.09.1 is complete and fits this computer: the player starts here.', said.stdout)
         for change, text in (({'target': 'x'}, 'other archive'), ({'installer_sha256': None}, 'incomplete'),
                              ({'sha256': '0' * 64}, 'cassist-engine in this folder'),
                              ({'installer_sha256': '0' * 64}, 'install in this folder'),
@@ -4751,15 +4754,136 @@ os.{0} = broken
         self.assertIn('see "Sound" in https://github.com/troykelly/cassist/blob/main/docs/private-install.md',
                       '\n'.join(tool.output))
 
-    def test_the_same_version_with_another_player_replaces_it(self):
+    def test_the_same_version_with_another_player_is_refused(self):
+        """There is no such genuine release, and the stored player works."""
+        folder = self.release_folder()
+        for before in ((), ('one',)):
+            with self.subTest(before=before):
+                if before:
+                    self.install()
+                self.install(self.from_release(folder))
+                state, tree, pid = self.record(), self.tree(), (self.state / 'pid').read_text()
+                calls = (self.state / 'calls').read_text()
+                shutil.move(folder, self.world / 'genuine')
+                other = self.release_folder(label='other bytes')
+                for command in (lambda: self.install(self.from_release(other)),
+                                lambda: self.install(self.from_release(other), device='plughw:CARD=Other'),
+                                lambda: self.from_release(other).upgrade()):
+                    self.refuse('with another player than the one in this folder.*Nothing was changed', command)
+                self.assertEqual((self.record(), self.tree(), (self.state / 'pid').read_text()), (state, tree, pid))
+                self.assertNotIn('restart', (self.state / 'calls').read_text()[len(calls):])
+                self.healthy_output()
+                # The way out that is named, for the case that the stored one is the wrong one.
+                self.from_release(other).uninstall()
+                self.install(self.from_release(other))
+                self.assertIn('# other bytes', (self.root / 'current/cassist-engine').read_text())
+                self.healthy_output()
+                self.installer().uninstall()
+                shutil.rmtree(other)
+                shutil.move(self.world / 'genuine', folder)
+
+    def test_another_player_stored_by_a_run_in_between_is_refused_too(self):
+        self.install()
+        before = self.record()
+        other = self.release_folder(label='other bytes')
+        tool, real_locked = self.from_release(other), Installer.locked
+
+        def locked(this):
+            stored = self.root / 'versions' / f'{self.RELEASE}-{"c" * 64}'
+            stored.mkdir(parents=True)
+            (stored / 'cassist-engine').write_text('stored in between')
+            (stored / 'manifest.json').write_text(json.dumps({
+                'commit': 'c' * 64, 'version': self.RELEASE,
+                'sha256': private_install.digest(stored / 'cassist-engine')}))
+            return real_locked(this)
+        with unittest.mock.patch.object(Installer, 'locked', locked):
+            with self.assertRaisesRegex(Refused, 'with another player than the one in this folder'):
+                self.install(tool)
+        self.assertEqual(self.record(), before)
+        self.assertEqual((self.root / 'versions' / f'{self.RELEASE}-{"c" * 64}/cassist-engine').read_text(),
+                         'stored in between')
+        self.healthy_output()
+
+    def test_a_damaged_version_is_replaced_from_its_release(self):
         folder = self.release_folder()
         self.install(self.from_release(folder))
-        shutil.rmtree(folder)
-        folder = self.release_folder(label='other bytes')
-        self.assertNotIn('Nothing to do', '\n'.join(self.install(self.from_release(folder)).output))
-        self.assertIn('# other bytes', (self.root / 'current/cassist-engine').read_text())
+        name = os.readlink(self.root / 'current')
+        engine, manifest = self.root / name / 'cassist-engine', self.root / name / 'manifest.json'
+        good = engine.read_bytes()
+        for number, harm in enumerate((lambda: engine.write_bytes(good + b'# damaged\n'),
+                                       lambda: manifest.write_text('{'))):
+            for path in (engine, manifest):
+                path.chmod(0o700)
+            harm()
+            self.save_world(f'damaged {number}')
+            probe = self.from_release(folder)
+            self.install(probe)
+            self.assertEqual(engine.read_bytes(), good)
+            self.healthy_output()
+            for step, title in enumerate(probe.steps):
+                self.load_world(f'damaged {number}')
+                pid = self.forked(lambda: self.install(self.from_release(
+                    folder, step, lambda: os._exit(9))))
+                self.assertEqual(self.finish(pid), 9)
+                with self.subTest(title, number=number):
+                    self.assertTrue(engine.read_bytes().startswith(good))  # Never gone or cut short.
+                    self.install(self.from_release(folder))
+                    self.assertEqual(engine.read_bytes(), good)
+                    self.healthy_output()
+
+    def test_a_player_that_changes_while_it_is_copied_is_not_stored(self):
+        folder = self.release_folder()
+        engine = folder / 'cassist-engine'
+        self.install()
+        before = self.record()
+
+        def swap():
+            engine.write_text(engine.read_text() + '# swapped\n')
+        steps = self.steps_of_a_release()
+        with self.assertRaisesRegex(Failed, 'does not match the one it was copied from'):
+            self.install(self.from_release(folder, steps.index('create version'), swap))
+        self.assertEqual({**self.record(), 'unit_digest': None}, {**before, 'unit_digest': None})
+        self.assertEqual([path.name for path in (self.root / 'versions').iterdir()], [self.commits['one']])
         self.healthy_output()
-        self.assertIn('Nothing to do', '\n'.join(self.install(self.from_release(folder)).output))
+
+    def steps_of_a_release(self):
+        self.save_world('before the release')
+        tool = self.install(self.from_release(self.release_folder('2026.03.01.1')))
+        self.load_world('before the release')
+        return tool.steps
+
+    def test_a_link_in_the_place_of_a_file_of_the_release(self):
+        folder = self.release_folder()
+        for name in ('release.json', *private_install.RELEASE_PAPERS):
+            (folder / name).rename(self.world / 'moved')
+            for there in (False, True):
+                if there:
+                    (folder / name).symlink_to(self.world / 'moved')
+                with self.subTest(name, link=there):
+                    self.refuse(f'{re.escape(name)} in this folder is missing', self.from_release(folder).check)
+                    self.refuse(f'{re.escape(name)} in this folder is missing',
+                                lambda: self.install(self.from_release(folder)))
+            (folder / name).unlink()
+            (self.world / 'moved').rename(folder / name)
+        self.from_release(folder).check()
+
+    def test_a_player_that_does_not_start_here_is_named(self):
+        folder = self.release_folder()
+        engine, about = folder / 'cassist-engine', json.loads((folder / 'release.json').read_text())
+        good = engine.read_bytes()
+        library = b"#!/bin/sh\necho 'error while loading shared libraries: libx.so.1' >&2; exit 127\n"
+        for name, content, mode, text in (
+                ('not executable', good, 0o644, 'Permission denied'), ('garbage', b'\x00\x01garbage', 0o755, 'does not'),
+                ('a missing library', library, 0o755, 'libx.so.1'), ('empty', b'', 0o755, 'does not start'),
+                ('says nothing', b'#!/bin/sh\n', 0o755, 'no answer'),
+                ('fails', b'#!/bin/sh\necho \'{"schema":2}\'; exit 1\n', 0o755, 'exit 1'),
+                ('says something else', b'#!/bin/sh\necho 1\n', 0o755, 'no answer')):
+            engine.write_bytes(content)
+            engine.chmod(mode)
+            (folder / 'release.json').write_text(json.dumps({**about, 'sha256': private_install.digest(engine)}))
+            with self.subTest(name):
+                self.refuse(f'does not start on this computer: .*{text}' if text not in ('does not', 'does not start')
+                            else 'does not start on this computer', self.from_release(folder).check)
 
     def test_a_release_folder_that_others_can_change_is_named(self):
         folder = self.release_folder()
