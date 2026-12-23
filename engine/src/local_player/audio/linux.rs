@@ -1027,10 +1027,10 @@ impl Owner {
     /// not yet heard, is taken for a bad file.
     fn trouble(&mut self, error: Error) {
         let stalled = error == Error::DecoderStalled;
+        // With limits that may not work, it can still be only this file.
+        let one = matches!(error, Error::DecoderFailed | Error::DecoderLimits);
         let index = match &mut self.queue {
-            Some(queue)
-                if error == Error::DecoderFailed || stalled && !queue.reached && !queue.stalled =>
-            {
+            Some(queue) if one || stalled && !queue.reached && !queue.stalled => {
                 queue.stalled |= stalled;
                 queue.current
             }
@@ -1212,6 +1212,7 @@ impl Owner {
             .fill(&mut source.decoder)
             .map_err(|_| Error::DecoderFailed)?;
         if self.decoded.free() < free {
+            source.decoder.heard();
             source.decoder_limit = self.timing.decoder_stall;
             if let Some(starved) = &mut source.starved {
                 starved.silent = Instant::now();
@@ -1366,7 +1367,8 @@ impl Owner {
                                 Ok(None) if ended.elapsed() < DECODER_EXIT_LIMIT => {
                                     return Ok(Next::Wait(EXIT_POLL));
                                 }
-                                _ => return Err(Error::DecoderFailed),
+                                Ok(status) => return Err(source.decoder.failure(status)),
+                                Err(_) => return Err(Error::DecoderFailed),
                             }
                         }
                         frames == 0

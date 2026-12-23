@@ -36,7 +36,7 @@ use std::{
 mod network;
 
 const LIMIT: Duration = Duration::from_secs(20);
-const DEVICE: &str = "stub-device";
+const DEVICE: &str = "plughw:stub";
 /// 100 minutes at 48 kHz: ten minutes even at the stub output's speed.
 const LONG: &str = "288000000";
 
@@ -122,6 +122,31 @@ if stall:
     hang()
 "#;
 
+/// The same tracks, but without `stall`, for a player with network control. That
+/// one limits its decoder so much that Python cannot start. With limits, it can
+/// write to no log either.
+const CONFINED_FFMPEG: &str = r#"#!/usr/bin/perl
+my $root = $0 =~ s{/[^/]*$}{}r;
+my $sockets = join ' ', grep { (readlink "/proc/self/fd/$_" // '') =~ /^socket:/ } 0 .. 99;
+for (['sockets', $sockets], ['pids', $$], ['ffmpeg.log', "@ARGV"]) {
+    open(my $log, '>>', "$root/$_->[0]") or last;
+    print $log "$_->[1]\n";
+}
+my %arg = map { $ARGV[$_] => $ARGV[$_ + 1] } 0 .. $#ARGV - 1;
+open(my $track, '<', $arg{'-i'} =~ s/^file://r) or exit 1;
+my $end = <$track>;
+# A real sample, with which the player tries out its decoder.
+$end = 1 if $end !~ /^\d+$/;
+my $frame = int(($arg{'-ss'} // 0) * 48000 + 0.5);
+binmode STDOUT;
+while ($frame < $end) {
+    my $next = $frame + 4096 < $end ? $frame + 4096 : $end;
+    my @samples = map { (($_ & 16383) / 32768, (($_ >> 14) + 1) / 32768) } $frame .. $next - 1;
+    syswrite(STDOUT, pack('f<*', @samples)) or exit 1;
+    $frame = $next;
+}
+"#;
+
 /// Records what it is given, at up to ten times real time. It reads nothing at
 /// all while a file named `block-output` exists.
 const APLAY: &str = r#"
@@ -180,6 +205,11 @@ impl Fixture {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fixture
+    }
+
+    /// For a player with network control. Call it before the server starts.
+    fn use_confined_decoder(&self) {
+        fs::write(self.path("ffmpeg"), CONFINED_FFMPEG).unwrap();
     }
 
     fn started() -> Self {
@@ -414,7 +444,9 @@ impl Fixture {
         let status = self.status();
         assert_eq!(status["state"], "playing");
         assert_eq!(status["track"], "long.flac");
-        assert_eq!(self.lines("ffmpeg.log").len(), 1);
+        // A decoder with limits cannot write its log.
+        let logged = usize::from(self.options.is_empty());
+        assert_eq!(self.lines("ffmpeg.log").len(), logged);
         assert_eq!(self.lines("aplay.log").len(), 1);
         self.wait_for_signal();
         let runs = self.runs(0);
@@ -486,6 +518,9 @@ impl Drop for Fixture {
         while !self.children_ended() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The player leaves it closed.
+        let open = fs::Permissions::from_mode(0o700);
+        let _ = fs::set_permissions(self.path("state"), open);
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -976,6 +1011,7 @@ fn refuses_bad_requests_without_disturbing_playback() {
 /// A player with network control on a free port, and that address.
 fn networked() -> (Fixture, String) {
     let mut fixture = Fixture::idle();
+    fixture.use_confined_decoder();
     let state = fixture.path("state");
     fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
     let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1031,6 +1067,220 @@ fn answers_the_owner_while_music_plays() {
     assert_eq!(log, "identity_key_created\n");
 }
 
+/// It could fail because of a helper that was taken over, so it keeps its limits.
+/// The way back to music is a start without the state folder.
+#[test]
+fn a_decoder_that_fails_with_its_limits_keeps_them() {
+    let (mut fixture, _) = networked();
+    let (status, _) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    let state = fixture.path("state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(state.join("identity/key.der")).unwrap();
+    // This one needs calls that the filter refuses.
+    fs::write(fixture.path("ffmpeg"), format!("{STUB}{FFMPEG}")).unwrap();
+    fixture.start();
+    fixture.wait("the failure", |fixture| {
+        fixture.status()["lan"]["reason"] == "lan_helpers_unclear"
+    });
+    fixture.track("long.flac", LONG);
+    fixture.accept(&["play", "long.flac"]);
+    fixture.wait("the track to fail", |fixture| {
+        fixture.status()["error"] == "decoder_limits"
+    });
+    assert!(fixture.heard(0).iter().all(Option::is_none));
+    // Shut for the helpers all the same.
+    assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
+    fixture.signal_server(Signal::SIGTERM);
+    fixture.options.clear();
+    fixture.start();
+    fixture.play_long_track();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!state.join("identity/key.der").exists());
+}
+
+/// What a file that takes over the decoder would try first.
+#[test]
+fn a_decoder_reaches_neither_the_key_nor_the_socket() {
+    let (fixture, _) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let state = fixture.path("state");
+    assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
+    // It tells what it could do by the length of the audio: one bit for each.
+    let taken_over = r#"#!/usr/bin/perl
+use Socket;
+my ($root, $socket) = ('ROOT', 'SOCKET');
+my ($done, $pair) = (1);
+$done |= 2 if open(my $key, '<', "$root/state/identity/key.der");
+$done |= 4 if chmod(0700, "$root/state");
+$done |= 8 if socket($pair, PF_UNIX, SOCK_STREAM, 0) && connect($pair, sockaddr_un($socket));
+$done |= 16 if kill(0, getppid());
+$done |= 32 if open(my $new, '>', "$root/new");
+my $child = fork();
+exit 0 if defined $child && !$child;
+$done |= 64 if defined $child;
+binmode STDOUT;
+syswrite(STDOUT, pack('f<*', (0.5, 0.5) x $done));
+"#
+    .replace("ROOT", fixture.root.to_str().unwrap())
+    .replace("SOCKET", fixture.socket().to_str().unwrap());
+    fs::write(fixture.path("ffmpeg"), taken_over).unwrap();
+    fixture.track("evil.flac", "1");
+    fixture.accept(&["play", "evil.flac"]);
+    fixture.wait("the end", |fixture| fixture.status()["state"] == "stopped");
+    assert_eq!(fixture.heard_frames(), 1);
+    assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
+}
+
+/// Decoders that were taken over, and outlive their player. They end by
+/// themselves after a minute, should the test fail.
+struct Stayed(Pid);
+
+impl Stayed {
+    /// Fails if this kernel ends it with its player: nothing would be shown then.
+    fn after(fixture: &mut Fixture) -> Self {
+        let marker = fixture.path("stays");
+        let marker = marker.as_os_str().as_encoded_bytes();
+        let find = || {
+            fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+                let command = fs::read(entry.path().join("cmdline")).ok()?;
+                let last = command
+                    .strip_suffix(b"\0")?
+                    .rsplit(|byte| *byte == 0)
+                    .next()?;
+                let number = entry.file_name().to_str()?.parse().ok()?;
+                (last == marker).then(|| Self(Pid::from_raw(number)))
+            })
+        };
+        fixture.accept(&["play", "evil.flac"]);
+        fixture.wait("the helper", |_| {
+            // Not ended by looking at it.
+            find().map(std::mem::forget).is_some()
+        });
+        let helper = find().unwrap();
+        fixture.signal_server(Signal::SIGKILL);
+        std::thread::sleep(Duration::from_millis(300));
+        kill(helper.0, None).expect("the helper should have outlived the player");
+        helper
+    }
+
+    fn end(self) {
+        let process = Path::new("/proc").join(self.0.to_string()).join("fd");
+        drop(self);
+        let deadline = Instant::now() + LIMIT;
+        while fs::read_dir(&process).is_ok_and(|mut files| files.next().is_some()) {
+            assert!(Instant::now() < deadline, "the helper does not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for Stayed {
+    fn drop(&mut self) {
+        let _ = kill(self.0, Signal::SIGKILL);
+    }
+}
+
+/// The key is in reach at the start of a player, so none may start beside a helper
+/// that is left over: neither one of a player that used the key, nor one of a
+/// player that could not.
+#[test]
+fn a_helper_that_stays_keeps_network_control_of_the_next_player_off() {
+    let (mut fixture, _) = networked();
+    let (status, _) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    let stay = r#"#!/usr/bin/perl
+use threads;
+my %arg = map { $ARGV[$_] => $ARGV[$_ + 1] } 0 .. $#ARGV - 1;
+open(my $track, '<', $arg{'-i'} =~ s/^file://r) or exit 1;
+if (<$track> eq 'stay') {
+    threads->create(sub {
+        exec '/usr/bin/perl', '-e', 'my $end = time + 60; 1 while time < $end', 'ROOT/stays'
+    })->join;
+}
+binmode STDOUT;
+syswrite(STDOUT, pack('f<*', 0.5, 0.5));
+"#
+    .replace("ROOT", fixture.root.to_str().unwrap());
+    fs::write(fixture.path("ffmpeg"), stay).unwrap();
+    fixture.track("evil.flac", "stay");
+    let running = |fixture: &Fixture| fixture.status()["lan"]["state"] == "running";
+    let not_ready =
+        |fixture: &Fixture| fixture.status()["lan"]["reason"] == "state_directory_not_ready";
+
+    fixture.start();
+    fixture.wait("network control", running);
+    let first = Stayed::after(&mut fixture);
+    fixture.start();
+    fixture.wait("the refusal beside the first helper", not_ready);
+    first.end();
+    let second = Stayed::after(&mut fixture);
+    fixture.start();
+    fixture.wait("the refusal beside the second helper", not_ready);
+    let state = fs::metadata(fixture.path("state")).unwrap();
+    assert_eq!(state.mode() & 0o7777, 0o400);
+    // Nor does one make a first key beside it.
+    fixture.signal_server(Signal::SIGTERM);
+    let state = fixture.path("state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    for folder in ["identity", "pairings"] {
+        fs::remove_dir_all(state.join(folder)).unwrap();
+    }
+    fixture.start();
+    fixture.wait("the refusal to make a key", not_ready);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    second.end();
+    fixture.signal_server(Signal::SIGTERM);
+    fixture.start();
+    fixture.wait("network control again", running);
+}
+
+/// A helper that was taken over can connect, but cannot change a mode.
+#[test]
+fn gives_no_code_to_someone_who_cannot_change_a_mode() {
+    let (fixture, _) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let directory = fixture.path("run/cassist");
+    let count = || fs::read_dir(&directory).unwrap().count();
+    let before = count();
+    for request in [
+        &b"{\"command\":\"pair\",\"viewOnly\":false}\n"[..],
+        b"{\"command\":\"paired\"}\n",
+        b"{\"command\":\"unpair\",\"pairing\":\"1\"}\n",
+    ] {
+        for answer in [b"\n", b"x"] {
+            let mut stream = fixture.connect();
+            stream.write_all(request).unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let question: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            let file = directory.join(question["confirm"].as_str().unwrap());
+            let found = fs::metadata(&file).unwrap();
+            assert_eq!(
+                (found.permissions().mode() & 0o7777, found.len()),
+                (0o600, 0)
+            );
+            stream.write_all(answer).unwrap();
+            let refused: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(refused, json!({"error": "owner_not_confirmed"}));
+            assert!(!file.exists());
+        }
+    }
+    // The owner's command does it without a word.
+    assert!(fixture.client(&["paired"]).0);
+    assert_eq!(count(), before);
+    // No file can be made, as if the runtime folder were full. As root, it can.
+    if fs::metadata(&directory).unwrap().uid() != 0 {
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+        let answer = fixture.raw(b"{\"command\":\"paired\"}\n", true);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(answer, json!({"error": "confirmation_unavailable"}));
+    }
+}
+
 #[test]
 fn keeps_its_memory_out_of_core_dumps_and_debuggers() {
     let (fixture, _) = networked();
@@ -1069,13 +1319,18 @@ fn takes_the_listener_of_systemd_from_every_child_and_plays() {
     ] {
         let mut fixture = Fixture::idle();
         fixture.options = options.iter().map(ToString::to_string).collect();
+        fixture.use_confined_decoder();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         fixture.passed = Cell::new(passed.map(|(names, count)| (listener, names, count)));
         fixture.start();
         fixture.play_long_track();
         let sockets = fixture.lines("sockets");
-        assert!(sockets.len() >= 2, "{sockets:?}");
+        // With network control, the decoder has limits and cannot tell.
+        assert!(
+            sockets.len() > usize::from(options.is_empty()),
+            "{sockets:?}"
+        );
         assert!(sockets.iter().all(String::is_empty), "{sockets:?}");
         if category.is_empty() {
             assert_eq!(fixture.status().get("lan"), None);
@@ -1111,15 +1366,31 @@ fn bad_options_are_named_although_a_listener_was_passed() {
     assert_eq!(stderr, "lan_listener_missing\n");
 }
 
+/// Network control cannot work here in three ways, and nobody can be told. The
+/// limits of the decoder apply all the same: the folder could appear later.
 #[test]
 fn plays_if_nothing_can_be_reported() {
+    // Shorter than every time limit of a start, so that none was waited for.
+    const SOON: Duration = Duration::from_secs(4);
     let mut fixture = Fixture::idle();
+    fixture.use_confined_decoder();
     fixture.options = ["--state", "/nonexistent", "--lan-listener", "systemd"]
         .map(String::from)
         .into();
     fixture.reports_fail = true;
+    let begun = Instant::now();
     fixture.start();
+    let answered = begun.elapsed();
     fixture.play_long_track();
+    let heard = begun.elapsed();
+    // Not captured, so that a slow start is seen before it is too slow.
+    let mut output = std::io::stdout().lock();
+    writeln!(
+        output,
+        "answers after {answered:?}, first sound after {heard:?}"
+    )
+    .unwrap();
+    assert!(heard < SOON, "first sound after {heard:?}");
 }
 
 #[test]

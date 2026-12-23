@@ -30,7 +30,7 @@ use super::{
     length,
     linux::Timing,
     process::decoder_command,
-    Config, Error, Folder, Format, Opener, Player, State, Status, Track,
+    Config, Error, Folder, Format, Limits, Opener, Player, State, Status, Track,
 };
 
 /// Only reached by a broken build; no test passes by waiting this long.
@@ -194,6 +194,7 @@ impl Rig {
             ffmpeg: self.0.join("ffmpeg"),
             aplay: self.0.join("aplay"),
             device: device.into(),
+            helpers: Default::default(),
         }
     }
 
@@ -1003,6 +1004,19 @@ fn child_failures_are_reported_and_recovered() {
         drop(speaker);
         assert_recovers(&rig, &player);
     }
+}
+
+/// A file is only called damaged if its format is known to work with the limits.
+#[test]
+fn a_failure_names_the_limits_only_while_they_can_be_the_reason() {
+    let limits = Limits::default();
+    assert!(!limits.apply());
+    limits.wanted.store(true, Ordering::SeqCst);
+    assert!(limits.apply() && limits.may_be_why(Format::Flac));
+    limits.hear(Format::Flac);
+    assert!(!limits.may_be_why(Format::Flac) && limits.may_be_why(Format::Wav));
+    limits.work.store(true, Ordering::SeqCst);
+    assert!(!limits.may_be_why(Format::Wav));
 }
 
 #[test]

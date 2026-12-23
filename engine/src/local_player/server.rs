@@ -4,6 +4,7 @@
 
 use super::{
     audio::{Command, Error, Opener, Player, State},
+    confirm::{self, Challenge},
     lan::Lan,
     library::{Library, Listing, Selection},
     protocol::{
@@ -20,7 +21,7 @@ use std::{
     io,
     net::TcpListener,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError},
     time::Duration,
 };
@@ -265,6 +266,7 @@ impl Shared {
             ffmpeg: "/nonexistent".into(),
             aplay: "/nonexistent".into(),
             device: "none".into(),
+            helpers: Default::default(),
         };
         let player = Player::start(config, opener(&library)).unwrap();
         Self::new(library, player, current_user().unwrap(), None)
@@ -288,6 +290,7 @@ pub(super) fn run(
             "socket_unavailable"
         }
     })?;
+    confirm::remove_old(&directory);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -304,7 +307,7 @@ pub(super) fn run(
 }
 
 async fn serve(
-    options: ServeOptions,
+    mut options: ServeOptions,
     passed: Result<Option<TcpListener>, &'static str>,
     library: Library,
     user: u32,
@@ -319,6 +322,20 @@ async fn serve(
     // exit status of every child.
     let _child = handler(SignalKind::child())?;
 
+    // Without network control, a passed listener is closed right here.
+    let runtime = path.parent().ok_or("server_io")?;
+    let lan = options
+        .lan
+        .map(|options| Lan::new(options, passed, user, runtime));
+    if let Some(lan) = &lan {
+        options.audio.helpers = tokio::select! {
+            helpers = lan.claim(&options.audio) => helpers,
+            // No helper runs yet. The next start closes what may still be open.
+            _ = terminate.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
+            _ = hangup.recv() => return Ok(()),
+        };
+    }
     let library = Arc::new(library);
     let opener = opener(&library);
     let start = spawn_blocking(move || Player::start(options.audio, opener));
@@ -327,8 +344,6 @@ async fn serve(
         .map_err(|_| "timed_out")?
         .map_err(|_| "server_io")?
         .map_err(|error| error.category())?;
-    // Without network control, a passed listener is closed right here.
-    let lan = options.lan.map(|options| Lan::new(options, passed, user));
     let shared = Shared::new(library, player, user, lan.clone());
 
     let result = match Socket::bind(path) {
@@ -479,9 +494,12 @@ async fn connection(
         .await
         .unwrap_or(Err("request_timed_out"));
     let outcome = match request {
-        Ok(request) => timeout(COMMAND_LIMIT, execute(&shared, &permit, request))
-            .await
-            .unwrap_or(Err("timed_out")),
+        Ok(request) => match confirmed(&mut stream, &shared, &request).await {
+            Ok(()) => timeout(COMMAND_LIMIT, execute(&shared, &permit, request))
+                .await
+                .unwrap_or(Err("timed_out")),
+            Err(error) => Err(error),
+        },
         Err(error) => Err(error),
     };
     let response = outcome.unwrap_or_else(|error| Response {
@@ -492,6 +510,41 @@ async fn connection(
     if serde_json::to_writer(&mut *line, &response).is_ok() {
         line.push(b'\n');
         let _ = timeout(IO_LIMIT, stream.write_all(&line)).await;
+    }
+}
+
+/// Makes sure that the commands about pairing do not come from a helper program
+/// of this player. See `confirm`.
+async fn confirmed(
+    stream: &mut UnixStream,
+    shared: &Shared,
+    request: &Request,
+) -> Result<(), &'static str> {
+    let about_pairing = matches!(
+        request,
+        Request::Pair { .. } | Request::Paired {} | Request::Unpair { .. }
+    );
+    // Without network control, all of them are refused anyway.
+    if !about_pairing || shared.lan.is_none() {
+        return Ok(());
+    }
+    let socket = stream.local_addr().map_err(|_| "server_io")?;
+    let directory = socket.as_pathname().and_then(Path::parent);
+    // For example, the runtime folder is full.
+    let (challenge, question) =
+        Challenge::new(directory.ok_or("server_io")?).map_err(|_| "confirmation_unavailable")?;
+    let mut line = serde_json::to_vec(&question).map_err(|_| "server_io")?;
+    line.push(b'\n');
+    let mut answer = [0];
+    let exchange = async {
+        stream.write_all(&line).await?;
+        stream.read_exact(&mut answer).await
+    };
+    let answered = matches!(timeout(IO_LIMIT, exchange).await, Ok(Ok(_)));
+    if answered && answer == *b"\n" && challenge.is_confirmed() {
+        Ok(())
+    } else {
+        Err("owner_not_confirmed")
     }
 }
 
@@ -699,7 +752,7 @@ mod tests {
     use super::*;
     use crate::local_player::Scratch;
     use serde_json::{json, Value};
-    use std::{future::Future, path::Path};
+    use std::future::Future;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     async fn send(socket: &Path, request: &Value) -> UnixStream {

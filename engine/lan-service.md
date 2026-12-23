@@ -125,22 +125,26 @@ revocation:
 ### Known limit: helpers of the same user
 
 The service does not protect the key and the store from other processes of its user. The
-[local player](../docs/local-player.md#pairing-devices) starts `ffmpeg` and `aplay` as
-that user, and `ffmpeg` parses files that nobody has checked. If one takes it over, it can
-read or change the key and `controllers.json`, and use the player's private socket, for
-example to pair a device. The checksum does not help, as [the store's
-limits](lan.md#stored-controller-records) say. Switching core dumps off protects only the
-memory of the player.
+[local player](../docs/local-player.md#limits-of-ffmpeg) closes its state directory and
+starts `ffmpeg`, which parses files that nobody has checked, with a filter for system calls.
+A taken-over `ffmpeg` can then see the names in that directory, but reaches nothing inside.
+It cannot use a socket or start a process, also not through systemd or D-Bus, and it cannot
+change a file. The commands for pairing ask for something that it cannot do. On a system that
+has no such filters, the service does not start, and `ffmpeg` runs without one, unless a key
+lies open: then no music plays.
 
-Until the helpers can reach neither the state directory nor the private socket, the
-owner must be told to turn this on only with files from trusted sources, and the
-installer must not offer it. Indirect ways count too: a helper that is shut out of both
-could still ask the user's systemd or D-Bus to start a process outside its isolation
-(not tested), or change a file that this user runs later, such as the engine or a shell
-profile. After a suspicion, only a new key helps, and every client must drop the old
-pin: the [owner's guide](../docs/local-player.md#if-the-key-may-be-known-to-others) has
-the steps. Remove this section and the owner's warning together with the change that
-isolates the helpers.
+`aplay` has no such filter yet. It gets only decoded sound, but if it is taken over, it can
+open the directory again, read or change the key and `controllers.json`, and use the private
+socket. Indirect ways count too: it could ask the user's systemd or D-Bus to start a process
+(not tested), or change a file that this user runs later. So can every other program of this
+user. The checksum does not help, as [the store's limits](lan.md#stored-controller-records)
+say. Switching core dumps off protects only the memory of the player.
+
+Until `aplay` has a filter too, the owner must be told to turn this on only with files from
+trusted sources, and the installer must not offer it. After a suspicion, only a new key
+helps, and every client must drop the old pin: the
+[owner's guide](../docs/local-player.md#if-the-key-may-be-known-to-others) has the steps.
+Rewrite this section and the owner's warning together with the change that limits `aplay`.
 
 ### What the owner should see
 
@@ -459,6 +463,10 @@ check. On other systems it remains a test dependency.
 `sd-listen-fds` 0.2.0 (MIT or Apache-2.0, MIT selected) is a runtime dependency on
 Linux only. It takes over the listener that systemd passes to the local player, which
 needs unsafe code that the engine forbids in its own source. It has no dependencies.
+
+`seccompiler` 0.5.0 (Apache-2.0 or BSD-3-Clause, Apache-2.0 selected) is a runtime
+dependency on Linux only. It limits the system calls that `ffmpeg` can make for the
+local player, which also needs unsafe code. It depends only on `libc`.
 It trusts the numbers it is given, so the player first checks that they are open.
 
 The raw WebSocket codec pins `tokio-tungstenite` and `tungstenite` 0.30.0,

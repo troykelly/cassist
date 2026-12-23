@@ -116,6 +116,11 @@ fn carry_out(
     args: impl Iterator<Item = OsString>,
 ) -> Result<Zeroizing<String>, String> {
     let request = command.request(args)?;
+    // This process will hold the code, and a helper of the player could read the
+    // memory of another program of this user.
+    if matches!(request, Request::Pair { .. }) && nix::sys::prctl::set_dumpable(false).is_err() {
+        return Err(refused(command, "internal"));
+    }
     // The answer to `unpair` has only the ID. This tells which one it was. If it
     // fails, the removal must still be tried.
     let before = match &request {
@@ -352,7 +357,8 @@ If they are already right, the clock was ahead before. Then:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. In its state folder, rename the folder \"pairings\" to an unused name, such as
+2. Run chmod 700 FOLDER, where FOLDER is what the option --state names.
+   In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
 3. Start the player, and pair every device again.
    With the installer's service: systemctl --user start cassist-player";
@@ -504,7 +510,7 @@ fn refused(command: Command, error: &str) -> String {
             return "\
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT."
+--lan-address ADDRESS:PORT. Its --device must begin with plughw:."
                 .into()
         }
         "lan_starting" => {
@@ -564,6 +570,21 @@ Wait 5 minutes. Then run this again."
             return "\
 This computer's clock is not set, so no device can be paired.
 Correct the date and time. Then run this again."
+                .into()
+        }
+        "owner_not_confirmed" => {
+            return "\
+The player could not make sure that this command comes from you.
+Run it in a normal terminal of the user who started the player, on the same
+computer and outside any container. Nothing was changed."
+                .into()
+        }
+        "confirmation_unavailable" => {
+            return "\
+The player could not check that this command comes from you. It makes a small
+file for that in the folder that XDG_RUNTIME_DIR names, such as /run/user/1000.
+That folder may be full. Delete what you do not need there, but not its folder
+\"cassist\". Then run this again. Nothing was changed."
                 .into()
         }
         "timed_out" => "The player did not answer in time.".into(),
@@ -645,7 +666,12 @@ fn lan_reason(reason: &str) -> Option<(Cow<'static, str>, Step)> {
     use Step::{Check, Follow, Restart, Retries};
 
     const PRIVATE: &str = "\
-Only you may have access to it: mode 0700 for the folder, 0600 for its files.";
+Only you may have access to it: mode 0700 for the folder, 0600 for its files.
+To look inside, stop the player itself (\"player stop\" only ends the music).
+Then run chmod 700 FOLDER, where FOLDER is what the option --state names.
+If there is a folder in its folders \"identity\" or \"pairings\", move it out.
+Mount nothing in it, and give the folder's real path, not a link to it.
+Until this is solved, a damaged music file could reach the player's key.";
     const BACKUP: &str = "\
 Restore the folder from a backup. Without one, use a new, empty state folder
 and pair your devices again. After a restore, check the list of pairings:
@@ -691,6 +717,71 @@ To check, run: cassist-engine player status",
             "The system did not let the player protect its key in memory.",
             Check,
         ),
+        "lan_helpers_not_protected" => (
+            "\
+This computer's system cannot limit what ffmpeg may do, so music plays without
+these limits. If there is already a key in the player's state folder, treat it
+as exposed from now on: a damaged music file could have read it.",
+            Follow(
+                "\
+The music plays, and you need to do nothing to keep it playing. If you had
+paired devices, remove the player on each of them now: they still trust the key.
+To stop this message, start the player without --state and --lan-address.
+Network control needs 64-bit Linux on an ARM or Intel/AMD processor, and a
+container or service must allow programs to limit themselves. Once that is so:
+1. Restart this computer. That ends programs that are left over and still run.
+2. Start the player with a new, empty state folder, and pair each device again.",
+            ),
+        ),
+        "lan_key_unprotected" => (
+            "\
+No music plays. This system cannot limit what ffmpeg may do, and the player
+could not close its state folder. Without limits, a damaged music file could
+read the player's key there.",
+            Follow(
+                "\
+To hear music again at once:
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. Start the player without the options --state and --lan-address.
+Then treat the key as exposed: on each device, remove the player. Network
+control cannot be used on this system, so do not pair again.",
+            ),
+        ),
+        "lan_helpers_unclear" => (
+            "\
+The music plays. Network control is off, because at its start the player could
+not check that ffmpeg works with its limits. Often this computer was only too
+busy, and starting the player again is enough.",
+            Follow(
+                "\
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. Wait until this computer is less busy, then start the player.
+   With the installer's service: systemctl --user start cassist-player
+Only if tracks fail and \"status\" shows decoder_limits: install the ffmpeg
+package of your distribution, then do steps 1 and 2 again.
+If that does not help, you can hear music without network control: do step 1,
+and start the player without the options --state and --lan-address. The key then
+counts as exposed: on each device, remove the player. Before you use network
+control again, restart this computer and use a new, empty state folder.",
+            ),
+        ),
+        "lan_sound_not_direct" => (
+            "\
+The music plays. The player uses a sound server, or a device that can lead to
+one. Network control works only with a sound card that the player uses directly.",
+            Restart(
+                "\
+To see the cards, run: aplay -L
+Start the player with --device and a name from that list that begins with
+plughw:. Other programs cannot use that card at the same time.",
+            ),
+        ),
         "lan_unavailable" => ("The cause is not known.", Check),
         "lan_listener_not_passed" => (
             "The player should get its port from systemd, but got none.",
@@ -725,6 +816,51 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
             "Another player uses the same state folder, or has not ended yet.",
             Retries("Stop the other player, if there is one."),
         ),
+        "state_directory_not_ready" => (
+            "The player's state folder was not ready when the player started.",
+            Restart(
+                "\
+The music plays. Often this computer was only busy, and starting the player
+again is enough. If this message stays, restart this computer: that ends what
+is left over from an earlier player. If it still stays, check the disk with that
+folder, and every network drive that this computer uses.",
+            ),
+        ),
+        "lan_lock_unavailable" => (
+            "The player could not make the lock that protects its key at a start.",
+            Restart(
+                "\
+The music plays. Free some space in the folder that XDG_RUNTIME_DIR names, such
+as /run/user/1000. Delete what you do not need there, but not its folder
+\"cassist\".",
+            ),
+        ),
+        "state_directory_entered" => (
+            "Another program of yours is inside the player's state folder.",
+            Restart(
+                "\
+The music plays. Close that program, or leave the folder in it (in a
+terminal, run: cd). It can be a terminal or a file manager.",
+            ),
+        ),
+        "state_directory_opened" => (
+            "The player's state folder was opened or changed while the player ran.",
+            Restart(
+                "\
+The music plays. Change nothing there while the player runs, and keep backup
+programs away from it. The player closes the folder when it starts. If you do
+not know who opened it, make a new key: see the player's guide.",
+            ),
+        ),
+        "state_directory_not_closed" => (
+            "The player could not close its state folder to other programs of yours.",
+            Restart(
+                "\
+Do not run the player as root. Put the folder on a disk of this computer with
+an ordinary Linux file system, such as ext4 or btrfs. The music plays on, but a
+damaged music file could reach the player's key until this is solved.",
+            ),
+        ),
         "identity_key_missing" => (
             "The player's key is missing from its state folder.",
             Restart(BACKUP),
@@ -747,10 +883,11 @@ Usually, only a part of that folder was restored or replaced.",
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. To keep the pairings, restore the whole folder that the option --state names
-   from one backup. Its folders \"identity\" and \"pairings\" belong together.
-   Only if you cannot do that, rename \"pairings\" in that folder to an unused
-   name, such as \"pairings-old\". Every device must then be paired again.
+2. Open the folder that the option --state names, with: chmod 700 FOLDER
+   To keep the pairings, restore that whole folder from one backup. Its folders
+   \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
+   \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
+   must then be paired again.
 3. Start the player.
    With the installer's service: systemctl --user start cassist-player
    After a restore, check the list of pairings: devices that you removed since
@@ -778,8 +915,9 @@ again:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. In the folder that the option --state names, rename the folder \"pairings\" to
-   an unused name, such as \"pairings-old\". Change nothing else there.
+2. Open the folder that the option --state names, with: chmod 700 FOLDER
+   In it, rename the folder \"pairings\" to an unused name, such as
+   \"pairings-old\". Change nothing else there.
 3. Start the player.
    With the installer's service: systemctl --user start cassist-player",
             ),
@@ -807,7 +945,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 41] = [
+    const REASONS: [&str; 50] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -817,13 +955,22 @@ mod tests {
         "pairing_right_not_storable",
         "lan_service_ended",
         "lan_process_not_protected",
+        "lan_helpers_not_protected",
+        "lan_helpers_unclear",
+        "lan_key_unprotected",
+        "lan_sound_not_direct",
         "lan_unavailable",
+        "lan_lock_unavailable",
         "lan_listener_not_passed",
         "lan_listener_invalid",
         "lan_address_not_private",
         "lan_port_refused",
         "state_directory_missing",
         "state_directory_refused",
+        "state_directory_not_closed",
+        "state_directory_not_ready",
+        "state_directory_entered",
+        "state_directory_opened",
         "identity_unsafe_directory",
         "identity_unsafe_file",
         "identity_in_use",

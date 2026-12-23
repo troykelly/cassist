@@ -219,10 +219,14 @@ CHECK = '; '.join((
     'if [ -n "$8" ] && [ -n "$3" ]; then { m=$(sed -n "s/^mnt_id:[^0-9]*//p" /proc/self/fdinfo/3); } 3<"$2"; p=; '
     'while read -r a b c r d; do [ "$a" != "$m" ] || p=$r; done < /proc/self/mountinfo; '
     '[ -n "$p" ] && [ "$p" = "$9" ] || exit 72; fi',
-    'if [ -n "$8" ]; then [ "$(stat -f -c %T "$HOME" 2>/dev/null)" = tmpfs ] || exit 92; '
-    'for f in "$HOME"/* "$HOME"/.[!.]* /home/* /home/.[!.]* /root/* /root/.[!.]*; do [ -e "$f" ] || continue; '
+    # Every folder on the way to a shown one must be an empty one of ours, with only the next step in it.
+    'if [ -n "$8" ]; then for t in /root/x "$HOME/x" "$1" "$2" "$8"; do d=${t%/*}; '
+    'while case "$d" in /home|/home/*|/root|/root/*) ;; *) false ;; esac; do '
+    '[ "$(stat -f -c %T "$d" 2>/dev/null)" = tmpfs ] || exit 92; '
+    'for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$f" ] || continue; '
     'case "$HOME/" in "$f"/*) continue ;; esac; case "$1/" in "$f"/*) continue ;; esac; '
-    'case "$2/" in "$f"/*) continue ;; esac; case "$8/" in "$f"/*) continue ;; esac; exit 92; done; fi',
+    'case "$2/" in "$f"/*) continue ;; esac; case "$8/" in "$f"/*) continue ;; esac; exit 92; done; '
+    'd=${d%/*}; done; done; fi',
     '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70',
     # Shown below /run is whatever folder has the drive's name, perhaps an empty leftover.
     'case "$3" in /run/*) [ "$(stat -f -c %T "$3")" != tmpfs ] || exit 72 ;; esac',
@@ -630,12 +634,19 @@ def real(path):
     return Path(os.path.realpath(path))
 
 
+def as_listed(path):
+    """A path as the kernel writes it in its lists of mounts."""
+    return re.sub(r'[ \t\n\\]', lambda match: f'\\{ord(match[0]):03o}', str(path))
+
+
 class Mount(NamedTuple):
     number: bytes
     parent: bytes
     device: bytes
     base: Path  # The folder within that filesystem.
     point: Path
+    options: tuple
+    kind: bytes  # The type of the filesystem.
 
 
 class Installer:
@@ -1075,6 +1086,9 @@ class Installer:
                    for where in (home, Path(self.home))):
             problems.append(f'Your home folder {shown(self.home)} is not below /home, so systemd cannot hide it from '
                             'the player. That is needed for network control.')
+        if home != Path(self.home) and not problems:
+            problems.append(f'Your home folder {shown(self.home)} is a link to {shown(str(home))}. With network '
+                            f'control on, systemd cannot hide it reliably. HOME must be {shown(str(home))}.')
         if library == home or library in home.parents:
             problems.append(f'The music folder {shown(entry["library"])} contains your whole home folder. With network '
                             'control the player must not see that. Choose a folder that holds only music.')
@@ -1086,9 +1100,10 @@ class Installer:
         # Tried with systemd 257: the service does not find such a folder. The cause is not known.
         for what, path in (('The music folder', entry['library']), ('The install folder', str(self.root)),
                            ('The folder for the key', recorded_lan(entry)['state'])):
-            if re.search(r'["\'\\]', path):
-                problems.append(f'{what} {shown(path)} has a quote or a backslash in its name. With network control '
-                                'on, systemd cannot show such a folder to the player.')
+            if re.search(r'["\'\\\x00-\x1f\x7f]', path):
+                problems.append(f'{what} {shown(path)} has a quote, a backslash, a line break or another control '
+                                'character in its name. With network control on, systemd cannot show such a folder to '
+                                'the player.')
         return problems
 
     # Preflight: read-only, and collects every problem before refusing.
@@ -1418,14 +1433,15 @@ class Installer:
                     return 'removed'
         return 'unsure'
 
-    def mounts(self):
-        """Every mount, in the kernel's order."""
+    def mounts(self, table=None):
+        """Every mount, in the kernel's order. table: that of another process."""
         def path(field):
             return Path(os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda match: bytes([int(match[1], 8)]), field)))
         try:
-            rows = [line.split(b' ') for line in self.mountinfo.read_bytes().splitlines()]
-            result = [Mount(row[0], row[1], row[2], path(row[3]), path(row[4])) for row in rows]
-        except (OSError, IndexError):
+            rows = [line.split(b' ') for line in (table or self.mountinfo).read_bytes().splitlines()]
+            result = [Mount(row[0], row[1], row[2], path(row[3]), path(row[4]), tuple(row[5].split(b',')),
+                            row[row.index(b'-', 6) + 1]) for row in rows]
+        except (OSError, IndexError, ValueError):
             result = []
         if not result:
             raise Refused('The list of mounted drives could not be read, so folders cannot be compared safely.')
@@ -1508,7 +1524,7 @@ class Installer:
             place = str(mount.base / library.relative_to(mount.point))
         except ValueError:
             return ''
-        return re.sub(r'[ \t\n\\]', lambda match: f'\\{ord(match[0]):03o}', place)
+        return as_listed(place)
 
     def is_drive(self, place):
         try:
@@ -1781,8 +1797,11 @@ class Installer:
         # As in the unit: one command, in which the check becomes the player. Here a probe
         # takes the player's place.
         probe = ('-I', '-S', '-c', PROBE, str(os.stat('/proc/self/ns/net').st_ino))
-        engine = self.versions / entry['commit'] / BINARY if 'commit' in entry else None
-        limits = ('-I', '-S', '-c', LIMITS, str(engine)) if recorded_lan(entry) and engine.is_file() else ()
+        limits = ()
+        if recorded_lan(entry) and 'commit' in entry:
+            engine = self.versions / entry['commit'] / BINARY
+            if engine.is_file():  # A new version is tried again once it is built: see renew().
+                limits = ('-I', '-S', '-c', LIMITS, str(engine))
         code, err = self.sandboxed(place, entry, '/bin/sh', '-c', START, *check_words(place, entry)[1:],
                                    sys.executable, *limits, *probe)
         if code != 0 and self.runtime_full():
@@ -1883,7 +1902,9 @@ class Installer:
             raise Failed(f'The exported commit could not be unpacked: {error}') from error
         self.verify_source(source)
         options = source / 'engine/src/local_player/mod.rs'
-        knows_lan = options.is_file() and '"--lan-listener"' in options.read_text(errors='replace')
+        limits = options.with_name('confine.rs')  # Without limits for ffmpeg, it must not have a key.
+        knows_lan = all(path.is_file() and word in path.read_text(errors='replace') for path, word in (
+            (options, '"--lan-listener"'), (limits, '"confined-helper"')))
         # Cargo reads configuration from CARGO_HOME and from every folder above its
         # working folder. Give it an empty home and start it at the top.
         for name in ('config', 'config.toml'):
@@ -2177,9 +2198,12 @@ class Installer:
             return False
 
     def key_is_open(self, lan):
-        """What would let another program of this user reach the key of the running player: a list, None if unknown.
+        """What would let a program in the service reach the key of the running player: a list, None if unknown.
 
-        Both are made by the player itself once it runs, so no check before the start can see them.
+        Both are made by the player itself once it runs, so no check before the start can see
+        them. This is about programs that a music file took over. Other programs of this user
+        outside the service can reach both anyway: the kernel gives whoever started a user
+        namespace every right in it, so even a player that closed its memory can be read.
         """
         pid = self.service().get('MainPID', '0')
         try:
@@ -2191,8 +2215,69 @@ class Installer:
         return [what for what, is_open in (('the memory of the player', memory),
                                            ('the folder with its key', folder & 0o300)) if is_open]
 
-    def running_weakness(self):
-        """Protection that the running player visibly lacks; None if that cannot be told.
+    def unexpected_mounts(self, process, words, entry):
+        """The settings whose effect is missing in a running player, by its complete list of mounts.
+
+        Compared is what is there with everything that the unit gives, not with a list of
+        dangers: whatever else shows below these folders was added by another file, which
+        may be gone by now.
+        """
+        def original(path):
+            """Where the machine itself has this: the device, and the folder there."""
+            mount = self.visible(path, outside)
+            return mount.device, mount.base / path.relative_to(mount.point)
+
+        def below(path, folders):
+            return any(folder in (path, *path.parents) for folder in folders)
+        outside, inside = self.mounts(), self.mounts(process / 'mountinfo')
+        there = {(mount.point, mount.device, mount.base) for mount in outside}
+        devices = {mount.device for mount in outside}
+        run, lan = real(self.run_folder), '--lan-listener' in words
+        homes = {real(path) for path in self.home_folders}
+        hidden = {real(path) for path in HIDDEN} | {run} | ({*homes, Path('/run/user')} if lan else set())
+        own = {name: Path(words[words.index(name) + 1]) for name in ('--library', '--state') if name in words}
+        shown_folders = [*(Path('/dev') / name for name in ('null', 'zero', 'full', 'random', 'urandom', 'snd')),
+                         *(run / name for name in (RUNTIME, 'pulse', 'pipewire-0'))]
+        if entry:
+            sound = SOUND[entry['sound']][1]
+            shown_folders = [path for path in shown_folders if path.name not in {'pulse', 'pipewire-0'} - set(sound)]
+        drive = entry['mount'] if entry else ''
+        if drive.startswith('/run/'):
+            shown_folders.append(Path(drive))
+        if lan:
+            shown_folders += [self.root, *own.values()]
+        shown_folders = {real(path) for path in shown_folders}
+        library = real(own['--library']) if '--library' in own else None
+        missing = set()
+        for mount in inside:
+            place = mount.point
+            at_home = below(place, homes)
+            special = not at_home and below(place, hidden)
+            if self.visible(place, inside).number != mount.number:
+                continue  # Covered by a later one.
+            if place in hidden:
+                # A new empty one, not one that the machine has, such as /run in the place of /tmp.
+                expected = mount.kind == b'tmpfs' and mount.device not in devices
+            elif place in shown_folders:
+                device, base = original(place)
+                # The kernel adds '//deleted' to a folder that was made anew outside: see stale_sound().
+                expected = mount.device == device and mount.base in (base, base / 'deleted')
+                if drive and place in (library, real(drive)):  # It may be gone, or back as another device.
+                    expected = (mount.base == base if self.is_drive(drive) else
+                                place != library or not entry['place'] or as_listed(mount.base) == entry['place'])
+            elif special or lan and at_home:  # What is mounted in a shown folder comes with it.
+                expected = below(place, shown_folders) and (place, mount.device, mount.base) in there
+            elif mount.device not in devices:
+                expected = True  # A new empty folder, or a drive that was removed: nothing that the machine has now.
+            else:  # Everywhere else: the same as the machine has there, and read-only unless it was mounted later.
+                expected = ((mount.device, mount.base) == original(place)
+                            and (b'ro' in mount.options or any(place == point for point, _, _ in there)))
+            if not expected:
+                missing.add('ProtectHome' if at_home else 'TemporaryFileSystem' if special else 'ProtectSystem')
+        return missing
+
+    def running_weakness(self, entry=None):
+        """Protection that the running player visibly lacks; None if that cannot be told. entry: what it should run.
 
         A file that weakened it may be gone by now, while the player goes on as it was
         started. What cannot be seen from outside, such as single system calls, the
@@ -2211,16 +2296,19 @@ class Installer:
             root = [row[5].split(',') for row in rows if row[4] == '/'][-1]  # The last one shows.
             os.stat(process / 'root')
             seen = [path for path in {real(path) for path in (*HIDDEN, self.run_folder)} if self.sees(process, path)]
-            home = b'--lan-listener' in (process / 'cmdline').read_bytes().split(b'\0') and self.sees(
-                process, real(self.home))
-        except (OSError, ValueError, IndexError):
+            words = [os.fsdecode(word) for word in (process / 'cmdline').read_bytes().split(b'\0')]
+            home = '--lan-listener' in words and self.sees(process, real(self.home))
+            more = self.unexpected_mounts(process, words, entry or self.load(any_unit=True)['active'])
+        except (OSError, ValueError, IndexError, Refused):
             return None
         weak = [name for name, missing in (
             ('NoNewPrivileges', status.get('NoNewPrivs', '').strip() != '1'),
             ('SystemCallFilter', status.get('Seccomp', '').strip() != '2'),
             ('LimitCORE', not re.search(r'^Max core file size +0 +0 ', limits, re.M)),
             ('PrivateUsers', users[2:3] != ['1']), ('PrivateNetwork', network),
-            ('ProtectSystem', 'ro' not in root), ('TemporaryFileSystem', seen), ('ProtectHome', home)) if missing]
+            ('ProtectSystem', 'ro' not in root or 'ProtectSystem' in more),
+            ('TemporaryFileSystem', seen or 'TemporaryFileSystem' in more),
+            ('ProtectHome', home or 'ProtectHome' in more)) if missing]
         return weak
 
     def stale_sound(self, entry):
@@ -2288,7 +2376,7 @@ class Installer:
         """Whether everything already matches, so a repeat need not stop the music."""
         return (self.as_written(entry) and self.load()['unit_digest'] != RESTART_DUE
                 and not self.started_before_a_change() and not self.stale_sound(entry)
-                and not self.running_weakness()
+                and not self.running_weakness(entry)
                 and self.service().get('NeedDaemonReload') == 'no'
                 and (not recorded_lan(entry) or self.describe(SOCKET).get('ActiveState') == 'active')
                 and self.systemctl('is-enabled', UNIT)[0] == 0 and not self.healthy(entry, fresh=False))
@@ -2652,6 +2740,8 @@ class Installer:
                 changed, doubt = self.drop_ins()
                 self.say(f'{version} is already installed and running.' + ('' if doubt else ' Nothing to do.'))
             else:
+                if state['active']:
+                    self.say('The player will be restarted, so the music stops for a moment.')
                 self.renew(entry)
                 changed, _ = self.drop_ins()
                 self.say(f'{version} is installed and healthy. ffmpeg and aplay can run inside the service. '
@@ -2680,7 +2770,7 @@ class Installer:
                     self.rehearse(entry)
                 except Refused as error:
                     raise Failed(f'{error} To install it without network control, run lan off first.') from error
-            self.activate(entry)
+            self.activate(entry, confirm=lambda: self.exposed(entry))
         except Failed:
             state = self.load()
             kept = {state[key]['commit'] for key in ('active', 'previous') if state[key]}
@@ -2788,7 +2878,7 @@ class Installer:
             self.guard()
             self.unchanged(state)
             self.recover()
-            self.activate(target)
+            self.activate(target, confirm=lambda: self.exposed(target))
             self.say(f'Went back to version {target["commit"][:12]}. '
                      + ('Run rollback again to undo this.' if self.usable(state['active']) else
                         'The version it replaced is damaged, so rollback cannot undo this.')
@@ -3056,7 +3146,7 @@ class Installer:
         report = report if isinstance(report, dict) else {}
         unshut = self.key_is_open(lan) if report.get('state') == 'running' else []
         if unshut:
-            return [f'The key of the running player is not closed to other programs ({", ".join(unshut)}). '
+            return [f'The key of the running player is not closed to programs in the service ({", ".join(unshut)}). '
                     'Run lan off.']
         if report.get('state') == 'running' and port == 'open':
             self.say('Network control runs. This does not show whether other devices get through a firewall.')
@@ -3135,29 +3225,40 @@ class Installer:
             return  # Judged before. The player judges it again, and makes what is in it.
         sync_directory(folder.parent)
 
-    def lan_failure(self, entry):
-        """Wait until the player says that network control runs. Returns why it does not, or ''."""
+    def lan_failure(self, entry, needed=True):
+        """Wait until the player says that network control runs. Returns why it does not, or ''.
+
+        If it is not needed, only what would expose the key counts: the music goes on without network control.
+        """
         deadline = self.clock() + self.lan_seconds
         while True:
             opened = self.describe(SOCKET)
-            if opened.get('ActiveState') == 'failed':
-                return f'{SOCKET} failed. For details: journalctl --user -u {SOCKET}'
             _, _, report = self.probe(entry, self.status_seconds)
             shown_lan = report.get('lan')
             shown_lan = shown_lan if isinstance(shown_lan, dict) else {}
             if shown_lan.get('state') == 'running':
                 # The check at the start has passed, or the player would not run. Look from outside too.
-                weak = self.running_weakness()
+                weak = self.running_weakness(entry)
                 if weak != []:
                     return ('the protection of the running player could not be confirmed '
                             f'({", ".join(weak or ["no answer"])})')
                 unshut = self.key_is_open(recorded_lan(entry))
-                return ('' if unshut == [] else 'the key of the running player is not closed to other programs '
-                        f'({", ".join(unshut or ["no answer"])})')
-            reason = f'network control does not run ({shown(str(shown_lan.get("reason") or "no answer yet"))})'
-            if shown_lan.get('state') == 'failed' or self.clock() >= deadline:
-                return reason
+                return ('' if unshut == [] else 'the key of the running player is not closed to programs in the '
+                        f'service ({", ".join(unshut or ["no answer"])})')
+            failed = opened.get('ActiveState') == 'failed'
+            if failed or shown_lan.get('state') == 'failed' or self.clock() >= deadline:
+                reason = (f'{SOCKET} failed. For details: journalctl --user -u {SOCKET}' if failed else
+                          'network control does not run '
+                          f'({shown(str(shown_lan.get("reason") or "no answer yet"))})')
+                if needed:
+                    return reason
+                self.say(f'The player runs, but without network control: {reason}. Run status.')
+                return ''
             self.sleep(self.poll_seconds)
+
+    def exposed(self, entry):
+        """Why a version that is being switched to must not run with network control, or ''."""
+        return self.lan_failure(entry, needed=False) if self.lan_verdict(entry)[0] else ''
 
     def delete_state_folder(self, folder):
         """Delete the key and the pairings. The player must have stopped, because it keeps the folder closed."""
