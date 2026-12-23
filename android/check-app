@@ -16,8 +16,11 @@ printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cda
 # Compare all of the output: there is more than one kind of permission element.
 apk=app/build/outputs/apk/debug/app-debug.apk
 permissions=$("$aapt2" dump permissions "$apk")
-if [[ $permissions != 'package: example.synthetic.cassist' ]]; then
-    printf 'Unexpected permission:\n%s\n' "$permissions" >&2
+expected="package: example.synthetic.cassist
+uses-permission: name='android.permission.INTERNET'
+uses-permission: name='android.permission.ACCESS_NETWORK_STATE'"
+if [[ $permissions != "$expected" ]]; then
+    printf 'Unexpected permissions:\n%s\n' "$permissions" >&2
     exit 1
 fi
 manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
