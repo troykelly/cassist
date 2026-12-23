@@ -48,15 +48,17 @@ forgets it when it is restarted.
   book or an episode begins where the account stopped on its server.
 - **After a `pause` from anybody, nothing starts by itself:** `copying` becomes `held`. That is so for
   every `pause` that the player receives, also one that is rejected because nothing plays. A `resume`
-  does not change it back. The same happens 15 minutes after the `play`.
+  does not change it back. The same happens 15 minutes after the `play`. A pause from before the
+  `play` does not count: somebody who pauses and then chooses a book wants to hear it.
 - The last choice wins. A `play` of anything else, or a `stop`, from any controller or from the owner's
   command line, ends the waiting, and the copy too unless it is complete. That `stop` is `accepted`
   also when nothing plays, as always. `seek`, `next`, `previous` and `resume` do not end it.
 - A `play` of the same item while it is `copying` or `held` keeps its copy: the state is `copying`, and
   the 15 minutes begin again. When it is `ready`, a `play` starts it. When it has `failed`, a `play`
   tries again.
-- `localplayer.command` also takes `{kind: "cancelPreparing"}`. It ends only the waiting, and leaves the
-  music alone. Without anything to end it is rejected with `not_active`. Without this addition it is an
+- `localplayer.command` also takes `{kind: "cancelPreparing"}`. It makes `preparing` null in
+  every state, so it also puts away a `ready` or a `failed`, and leaves the music alone. If it is null
+  already, it is rejected with `not_active`. Without this addition it is an
   `invalid_request`.
 - `library_busy` then only means that too many calls wait for storage.
 - A choice that was accepted stays, also if the controller that made it loses its connection or its

@@ -982,12 +982,14 @@ fn a_book_starts_by_itself_when_its_copy_is_ready() {
     assert_eq!(command(&mut device, &book), accepted);
     device.until("a failure", state("failed"));
     assert_eq!(device.shown["preparing"]["error"], "source_unavailable");
-    assert_eq!(command(&mut device, &kind("stop")), accepted);
-    device.until("nothing", |shown| {
-        shown["preparing"].is_null() && shown["state"] == "stopped"
-    });
+    // It can be put away, and the music stays as it is.
+    assert_eq!(command(&mut device, &cancel), accepted);
+    device.until("no failure", |shown| shown["preparing"].is_null());
+    assert_eq!(device.shown["track"]["title"], "own");
+    assert_eq!(device.shown["state"], "paused");
 
-    // One press, and the music comes. Nobody sends anything more.
+    // One press, and the music comes, although somebody paused before. Nobody sends
+    // anything more.
     shelf.file("11", sound());
     assert_eq!(command(&mut device, &book), accepted);
     device.until("the book", |shown| {
