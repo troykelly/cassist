@@ -27,8 +27,8 @@ final class AndroidKeyStoreKey implements PairingFile.Key {
     }
 
     @Override public void delete() throws GeneralSecurityException, IOException {
-        var store = open();
-        if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS);
+        // Android accepts a missing key here. Do not ask containsAlias first: it says "no" after any error.
+        open().deleteEntry(ALIAS);
     }
 
     private static KeyStore open() throws GeneralSecurityException, IOException {
