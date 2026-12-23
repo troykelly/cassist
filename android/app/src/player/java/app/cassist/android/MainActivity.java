@@ -1,5 +1,6 @@
 package app.cassist.android;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.pm.ApplicationInfo;
 import android.os.Build;
@@ -45,6 +46,8 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
 
+    /** Android 12 only: later versions use handleBack(). */
+    @SuppressLint("GestureBackNavigation")
     @Override @SuppressWarnings("deprecation") public void onBackPressed() {
         if (home.canGoBack()) home.back(); else super.onBackPressed();
     }
