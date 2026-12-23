@@ -82,7 +82,7 @@ Whoever has the key can pretend to be your player.
 | | Can it reach the key or pair a device? |
 | --- | --- |
 | `ffmpeg`, which reads your music files | Not while [its limits](#limits-of-ffmpeg) apply, even if a music file takes it over. They apply only when the player is started with `--state` |
-| `aplay`, which plays the sound | **Yes, if it is taken over:** it has no limits yet. It gets only plain sound from the player, never a music file |
+| `aplay`, which plays the sound | **Yes, if it is taken over:** it has no limits yet. It could also listen to a microphone on this computer. It gets only plain sound from the player, never a music file |
 | Any other program of your user | **Yes.** The player cannot prevent that |
 
 A music file that takes over `ffmpeg` can also still read your other files. **Without network

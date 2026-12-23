@@ -250,8 +250,9 @@ const SET: u32 = 1;
 const GET: u32 = 2;
 
 /// For `aplay` with a device that begins with `plughw:`. **Not measured**, but read in
-/// `aplay` 1.2.14 and in the ALSA library 1.2.8 and 1.2.14. None of these records,
-/// or changes a volume or another setting of the card.
+/// `aplay` 1.2.14 and in the ALSA library 1.2.8 and 1.2.14. None of these changes a
+/// volume or another setting of the card. **They do not prevent recording:** a device
+/// that was set up with them also records on a plain `read`.
 const SOUND: [i32; 28] = [
     // The card: version, name, a setting (for HDMI), its devices, which one is wanted.
     sound(GET, b'U', 0x00, 4),
@@ -381,13 +382,26 @@ fn decoder_rules(lifelines: &[RawFd]) -> Option<Rules> {
 /// What `aplay` may do besides. It never gets a music file, but the sound that a
 /// program made of one.
 ///
-/// **A gap:** it opens sound devices for reading and writing, and a filter cannot see
-/// which file is meant. So one that was taken over can change any existing file that
-/// its user can read and write, and the memory of the user's other programs where the
-/// system allows that. The home is read-only in the installed service. The closed
-/// state folder and the file of a backup stay shut.
+/// It opens sound devices for reading and writing, and a filter cannot see which file
+/// is meant. Whoever could also write to `/proc/PID/mem` would take over the next
+/// launcher before that has its limits: `exec` makes every process open to others of
+/// its user. So it writes only its messages, and nothing else can get their numbers.
+///
+/// **Known gaps** of an `aplay` that was taken over:
+/// - It can change an existing file of its user by mapping it, as the library does with
+///   the sound device. It cannot open the closed state folder, but what it leaves in
+///   such a file may run later without limits, and that can. The home is read-only in
+///   the installed service.
+/// - It can listen to a microphone of this computer. A filter cannot tell that from
+///   the device that plays.
 fn output_rules(lifelines: &[RawFd]) -> Option<Rules> {
-    let mut rules = decoder_rules(lifelines)?;
+    // The player always opens both, so no other file ever has one of these numbers.
+    let messages = [1, 2];
+    let mut rules = decoder_rules(&[&messages[..], lifelines].concat())?;
+    for call in [libc::SYS_write, libc::SYS_writev] {
+        let to = messages.map(|number| one_of(0, number));
+        rules.insert(call, to.into_iter().collect::<Option<_>>()?);
+    }
     // The names in a folder: the library's settings are in several files.
     rules.insert(libc::SYS_getdents64, Vec::new());
     // Not for writing alone: the player's file for a backup in memory allows that.
@@ -558,11 +572,17 @@ mod tests {
     }
 
     /// Reading the names in a folder, opening for reading and writing, and the
-    /// requests above. All other rules are those of the decoder.
+    /// requests above. It writes less, and keeps 1 and 2 like a lifeline. All other
+    /// rules are those of the decoder.
     #[test]
     fn the_output_gets_only_three_things_more() {
-        let decoder = decoder_rules(&[7]).unwrap();
+        let mut decoder = decoder_rules(&[1, 2, 7]).unwrap();
         let mut output = output_rules(&[7]).unwrap();
+        for call in [libc::SYS_write, libc::SYS_writev] {
+            assert_eq!(decoder.remove(&call), Some(Vec::new()));
+            let messages = vec![one_of(0, 1).unwrap(), one_of(0, 2).unwrap()];
+            assert_eq!(output.remove(&call), Some(messages));
+        }
         assert_eq!(output.remove(&libc::SYS_getdents64), Some(Vec::new()));
         for (call, more) in [(libc::SYS_openat, 1), (libc::SYS_ioctl, SOUND.len())] {
             let rules = output.get_mut(&call).unwrap();
