@@ -51,6 +51,17 @@ public final class ShownTest {
         assertEquals(R.string.unconfirmed_title, shown(view(Access.LIVE, PLAYING, true, false, false)).title());
     }
 
+    @Test public void theBarKeepsItsPlaceWhileTheLengthIsUnknown() {
+        for (var state : new Player.State[]{Player.State.PLAYING, Player.State.PAUSED}) {
+            for (Long length : new Long[]{null, 0L}) {
+                var track = new Player.Track(7, "Made up", 0, 0, length);
+                assertEquals(Shown.Bar.WAITING, Shown.bar(new Player.Snapshot(state, true, track, null, null, null, 0)));
+            }
+            assertEquals(Shown.Bar.THERE, Shown.bar(snapshot(state, true)));
+        }
+        for (var none : new Player.Snapshot[]{null, STOPPED, FAILED}) assertEquals(Shown.Bar.NONE, Shown.bar(none));
+    }
+
     @Test public void aRunningCommandKeepsTheButtonsInPlace() {
         assertEquals(Press.READY, shown(live(PLAYING)).transport());
         var busy = shown(view(Access.LIVE, PLAYING, false, false, true));

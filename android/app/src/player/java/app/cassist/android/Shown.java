@@ -19,6 +19,15 @@ record Shown(int title, int text, boolean problem, boolean offline, int answer, 
      */
     enum Press { HIDDEN, DISABLED, BUSY, READY }
 
+    /** WAITING: there is a track, but its length comes only a moment later. The bar keeps its place, so that no button moves. */
+    enum Bar { NONE, WAITING, THERE }
+
+    static Bar bar(Player.Snapshot snapshot) {
+        if (snapshot == null || snapshot.track() == null || snapshot.state() == Player.State.FAILED) return Bar.NONE;
+        Long length = snapshot.track().durationMs();
+        return length == null || length <= 0 ? Bar.WAITING : Bar.THERE;
+    }
+
     /** The network that leads to the player. */
     enum Network { FOUND, SEARCHING, NONE }
 

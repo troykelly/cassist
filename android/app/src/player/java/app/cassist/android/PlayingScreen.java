@@ -109,11 +109,10 @@ final class PlayingScreen {
         text(state, !active ? null : root.getContext().getString(snapshot.state() == Player.State.PLAYING
                 ? latest.stale() ? R.string.state_last_playing : R.string.state_playing
                 : latest.stale() ? R.string.state_last_paused : R.string.state_paused));
-        boolean bar = active && song.durationMs() != null && song.durationMs() > 0;
+        var bar = Shown.bar(snapshot);
         shown(times, active);
-        // The length comes a moment after the track. The place stays, or a second tap on Next could hit Stop.
-        seek.setVisibility(bar ? View.VISIBLE : active ? View.INVISIBLE : View.GONE);
-        if (bar) {
+        seek.setVisibility(bar == Shown.Bar.THERE ? View.VISIBLE : bar == Shown.Bar.WAITING ? View.INVISIBLE : View.GONE);
+        if (bar == Shown.Bar.THERE) {
             int length = song.durationMs().intValue();
             seek.setMax(length);
             // setMax() makes the step of a key longer for a long track, and never shorter again.
@@ -214,9 +213,9 @@ final class PlayingScreen {
     private void showTimes(long at) {
         var song = model.snapshot() == null ? null : model.snapshot().track();
         if (song == null) return;
-        String length = song.durationMs() == null
-                ? root.getContext().getString(R.string.position_unknown_length) : time(song.durationMs());
-        text(times, root.getContext().getString(R.string.position_spoken, time(at), length));
+        // Only the time without a length: words for it could need a second line, and move the buttons.
+        text(times, song.durationMs() == null ? time(at)
+                : root.getContext().getString(R.string.position_spoken, time(at), time(song.durationMs())));
     }
 
     static String time(long ms) {

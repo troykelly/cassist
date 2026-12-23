@@ -5,19 +5,25 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
+import android.graphics.Point;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityManager;
+import android.widget.AdapterView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
+import java.util.HashMap;
+import java.util.Map;
 
 /** The window of the app. It chooses the screen; {@link Home} holds the state. */
 public class MainActivity extends Activity {
@@ -25,6 +31,7 @@ public class MainActivity extends Activity {
     private Object screen;
     private String shown;
     private OnBackInvokedCallback back;
+    private final Steady steady = new Steady();
 
     Home home() { return ((CassistApp) getApplication()).home(); }
     /** The screens show something private. */
@@ -43,10 +50,28 @@ public class MainActivity extends Activity {
         boolean light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES;
         int bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         getWindow().getDecorView().getWindowInsetsController().setSystemBarsAppearance(light ? bars : 0, bars);
+        getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+            var places = new HashMap<View, Point>();
+            places(findViewById(android.R.id.content), 0, 0, places);
+            steady.places(places, SystemClock.uptimeMillis());
+        });
         home = home();
         home.answerMillis = getSystemService(AccessibilityManager.class).getRecommendedTimeoutMillis(10_000,
                 AccessibilityManager.FLAG_CONTENT_TEXT);
         render();
+    }
+
+    /** The rows of a list are left out: they move when somebody scrolls. {@link BrowseScreen} tells when they change. */
+    private static void places(View view, int x, int y, Map<View, Point> places) {
+        if (view.getVisibility() != View.VISIBLE) return;
+        var place = new Point(x + view.getLeft(), y + view.getTop());
+        if (view.isClickable()) places.put(view, place);
+        if (view instanceof ViewGroup group && !(view instanceof AdapterView))
+            for (int i = 0; i < group.getChildCount(); i++) places(group.getChildAt(i), place.x, place.y, places);
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        return steady.drops(event.getActionMasked() == MotionEvent.ACTION_DOWN, event.getEventTime()) || super.dispatchTouchEvent(event);
     }
 
     @Override protected void onStart() {
@@ -175,7 +200,8 @@ public class MainActivity extends Activity {
             if (renew) screen.primary(R.string.pair_again, () -> home.go(Home.Page.PAIR));
             screen.other(R.string.options, () -> home.go(Home.Page.OPTIONS));
         } else if (home.page == Home.Page.BROWSE) {
-            if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home, this::header);
+            if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home, this::header,
+                    () -> steady.moved(SystemClock.uptimeMillis()));
             ((BrowseScreen) screen).show(view, Shown.of(view, home.answer, home.network()));
         } else {
             if (fresh("playing", R.layout.playing, R.string.playing_title)) {

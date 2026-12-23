@@ -12,7 +12,6 @@
     <string name="state_last_playing">Last known: playing</string>
     <string name="state_last_paused">Last known: paused</string>
     <string name="position">Position</string>
-    <string name="position_unknown_length">Length unknown</string>
     <string name="position_spoken">%1$s of %2$s</string>
     <string name="play">Play</string>
     <string name="pause">Pause</string>
