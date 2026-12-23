@@ -35,10 +35,15 @@ private_install = load(Path(__file__).resolve().parents[1] / 'private_install.py
 probe = load(PAYLOAD)
 quote = private_install.quote
 OWN = RUN / private_install.RUNTIME  # The only place where the service can leave its report.
-# Runners have no sound card, and a service that plays directly must not start without one.
-CARD = Path('/dev/snd').is_dir()
-SOUND = 'direct' if CARD else 'pulse'
-SEEN = {private_install.RUNTIME, *private_install.SOUND[SOUND][1]}  # What the service may see in the runtime folder.
+# With network control, the installer allows only a sound card that is used directly. Runners have
+# none, so the workflow makes an empty /dev/snd. That is all the service looks for: nothing is played.
+CARDS = Path('/dev/snd')
+
+
+def seen(sound):
+    """What the service may see in the runtime folder."""
+    return {private_install.RUNTIME, *private_install.SOUND[sound][1]}
+
 
 # The service runs both. The workflow installs them; elsewhere one that is missing gets a stand-in.
 TOOLS = {name: path if os.path.exists(path) else '/bin/true' for name, path in (
@@ -67,8 +72,8 @@ def installer_check(network_control):
         state_folder = Path(folder, 'state')
         state_folder.mkdir()
         # A version that is not built yet, as before a first install. So the player's launcher is not tried.
-        entry = {'commit': '0' * 40, 'library': str(library), 'mount': '', 'place': '', 'sound': SOUND, **TOOLS,
-                 'lan': None}
+        entry = {'commit': '0' * 40, 'library': str(library), 'mount': '', 'place': '', 'lan': None,
+                 'sound': 'direct' if network_control else 'pulse', **TOOLS}
         if network_control:
             entry['lan'] = {'address': '192.0.2.77', 'port': 8443, 'state': str(state_folder)}
         environment = {**os.environ, 'XDG_DATA_HOME': f'{folder}/data'}
@@ -144,6 +149,8 @@ class Stock(unittest.TestCase):
 class Listener(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not CARDS.is_dir():
+            raise AssertionError(f'{CARDS} is missing. The workflow makes an empty one.')
         for network_control in (False, True):
             refusal = installer_check(network_control)
             if refusal:
@@ -152,15 +159,21 @@ class Listener(unittest.TestCase):
     def setUp(self):
         self.outside = tempfile.TemporaryDirectory(dir='/tmp')  # Must not be visible in the service.
         self.addCleanup(self.outside.cleanup)
-        self.install = tempfile.TemporaryDirectory(dir=Path.home())  # Stands in for the install folder.
+        # Like ~/.local with its share and state. The player's own folders lie below, beside those of others.
+        local = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(local.cleanup)
+        self.local = Path(local.name)
+        self.share, self.states = self.local / 'share', self.local / 'state'
+        self.share.mkdir()
+        self.states.mkdir()
+        self.install = tempfile.TemporaryDirectory(dir=self.share)  # Stands in for the install folder.
         self.addCleanup(self.install.cleanup)
         # Not in the install folder: with network control, the service sees it only if the unit names it.
         music = tempfile.TemporaryDirectory(dir=Path.home())
         self.addCleanup(music.cleanup)
         self.library = Path(music.name)
         Path(self.library, 'track.flac').touch()
-        # As in a real install, the player's state lies elsewhere in the home folder.
-        state_folder = tempfile.TemporaryDirectory(dir=Path.home())
+        state_folder = tempfile.TemporaryDirectory(dir=self.states)
         self.addCleanup(state_folder.cleanup)
         self.state_folder = state_folder.name
         for name, kind in (('UNIT', 'service'), ('SOCKET', 'socket')):  # Never the names of a real player.
@@ -183,11 +196,11 @@ class Listener(unittest.TestCase):
         self.report_path.unlink(missing_ok=True)
 
     def units(self, lan=True, address='127.0.0.1', socket_unit=lambda text: text, stdin='null', changes=(),
-              library=None, sound=SOUND):
+              library=None, sound='direct'):
         """Write the installer's own units, with or without network control, and a drop-in for this test."""
         folder = UNITS / f'{NAME}.service.d'
         folder.mkdir(parents=True, exist_ok=True)
-        entry = {'library': library or str(self.library), 'mount': '', 'place': '', 'device': 'default',
+        self.entry = entry = {'library': library or str(self.library), 'mount': '', 'place': '', 'device': 'default',
                  'sound': sound, **TOOLS,
                  'lan': {'address': address, 'port': self.port, 'state': self.state_folder} if lan else None}
         binary = Path(self.install.name, 'current', private_install.BINARY)
@@ -195,7 +208,7 @@ class Listener(unittest.TestCase):
         payload = binary.with_name(PAYLOAD.name)  # The checkout may be hidden with the home folder.
         shutil.copy(PAYLOAD, payload)
         words = ('/usr/bin/python3', '-B', str(payload), str(self.report_path), json.dumps(self.given))
-        binary.write_text(f'#!/bin/sh\nexec {shlex.join(words)}\n')
+        binary.write_text(f'#!/bin/sh\nexec {shlex.join(words)} "$@"\n')  # With the player's own words behind.
         binary.chmod(0o700)
         (UNITS / f'{NAME}.service').write_text(private_install.unit_text(binary, entry))
         if lan and socket_unit:
@@ -236,7 +249,7 @@ class Listener(unittest.TestCase):
         self.assertTrue(accepted.pop('cloexec'))
         self.assertEqual(set(accepted.values()), {'ok'})
 
-    def outside_sockets(self):
+    def outside_sockets(self, sound):
         """Sockets of other programs that answer this user, by the way they would be reached."""
         found = {'in /tmp': [f'{self.outside.name}/other'], 'without a file': [f'@{NAME}']}
         for (address,) in found.values():
@@ -250,7 +263,7 @@ class Listener(unittest.TestCase):
                         if len(row) == 8 and row[3] == '00010000' and row[7].startswith('/run/')})
         own = f'{RUN}/'
         found['in the runtime folder'] = [path for path in paths if path.startswith(own)
-                                          and path[len(own):].partition('/')[0] not in SEEN]
+                                          and path[len(own):].partition('/')[0] not in seen(sound)]
         found['in /run'] = [path for path in paths if not path.startswith(own)]
         found = {place: [path for path in items if probe.attempt(lambda: probe.connect(path)) == 'ok']
                  for place, items in found.items()}
@@ -268,14 +281,17 @@ class Listener(unittest.TestCase):
         return number
 
     def test_the_running_player_is_protected(self):
-        self.protected(lan=False)
+        self.protected(lan=False, sound='direct')
+
+    def test_the_running_player_is_protected_with_a_sound_server(self):
+        self.protected(lan=False, sound='pulse')
 
     def test_the_running_player_is_protected_with_network_control(self):
-        self.protected(lan=True)
+        self.protected(lan=True, sound='direct')
 
-    def protected(self, lan):
+    def protected(self, lan, sound):
         """Everything here is measured in the main process. That the check at the start passed is not enough."""
-        sockets = self.outside_sockets()
+        sockets = self.outside_sockets(sound)
         read_only = [str(Path.home()), self.install.name, str(self.library), str(RUN)]
         for folder in read_only:
             self.assertEqual(probe.attempt(lambda: probe.create_in(folder)), 'ok', folder)
@@ -285,17 +301,21 @@ class Listener(unittest.TestCase):
         terminals = [os.ttyname(device), '/dev/ptmx']
         for path in terminals:
             self.assertEqual(probe.attempt(lambda: probe.open_device(path)), 'ok', path)
-        private = tempfile.NamedTemporaryFile(dir=Path.home())  # Like any other file of the owner.
-        self.addCleanup(private.close)
-        self.assertEqual(probe.attempt(lambda: probe.read_file(private.name)), 'ok')
-        homes = [folder for folder in ('/home', str(Path.home())) if lan and os.path.isdir(folder)]
+        private = []  # Like any other files of the owner, also right beside the player's own folders.
+        for folder in (Path.home(), self.local, self.share, self.states):
+            file = tempfile.NamedTemporaryFile(dir=folder)
+            self.addCleanup(file.close)
+            self.assertEqual(probe.attempt(lambda: probe.read_file(file.name)), 'ok')
+            private.append(file.name)
+        homes = [str(folder) for folder in ('/home', Path.home(), self.local, self.share, self.states)
+                 if lan and os.path.isdir(folder)]
         self.given = {'write': [*read_only, str(OWN), self.state_folder], 'connect': sum(sockets.values(), []),
-                      'open': terminals, 'memory': self.shared_memory(), 'read': [private.name],
+                      'open': terminals, 'memory': self.shared_memory(), 'read': private,
                       'list': [*homes, str(self.library)]}
-        self.units(lan=lan)
+        self.units(lan=lan, sound=sound)
         report = self.start()
 
-        mode = f'network control {"on" if lan else "off"}'
+        mode = f'network control {"on" if lan else "off"}, {sound}'
 
         def claim(name, value, good):
             with self.subTest(name):
@@ -318,18 +338,21 @@ class Listener(unittest.TestCase):
         claim('the music is there', music, music == ['track.flac'])
         claim('no core files', report['core'], report['core'] == [0, 0])
         if lan:
-            claim('no other file of the home folder', report['read'], report['read'] == {private.name: 'ENOENT'})
-            wanted = {str(Path.home()): {Path(path).name for path in (
-                self.install.name, self.state_folder, self.library)}}
+            claim('no other file of the home folder', report['read'],
+                  report['read'] == dict.fromkeys(private, 'ENOENT'))
+            wanted = {str(Path.home()): {self.local.name, self.library.name}, str(self.local): {'share', 'state'},
+                      str(self.share): {Path(self.install.name).name},
+                      str(self.states): {Path(self.state_folder).name}}
             if Path('/home') in Path.home().parents:
                 wanted['/home'] = {Path.home().relative_to('/home').parts[0]}
             claim('home folders with only its own', report['list'],
                   {folder: set(names) for folder, names in report['list'].items()} == wanted)
             claim('can limit ffmpeg', report['limit_itself'], report['limit_itself'] == 'ok')
         else:  # Known and documented: without network control it can read, but not send.
-            claim('home folder can be read', report['read'], report['read'] == {private.name: 'ok'})
+            claim('home folder can be read', report['read'], report['read'] == dict.fromkeys(private, 'ok'))
         names = set(report['runtime_folder'])
-        claim('runtime folder with only what is needed', sorted(names), {private_install.RUNTIME} <= names <= SEEN)
+        claim('runtime folder with only what is needed', sorted(names),
+              {private_install.RUNTIME} <= names <= seen(sound))
         for folder, (identity, names) in report['temporary'].items():
             claim(f'own empty {folder}', names, not names and identity != probe.folder_identity(folder))
         claim('only local sockets', report['socket'], report['socket'] == {
@@ -360,6 +383,8 @@ class Listener(unittest.TestCase):
         installer = private_install.Installer('/')
         other = Path(tempfile.mkdtemp(dir=Path.home()))  # Any other folder of the owner.
         self.addCleanup(other.rmdir)
+        beside = self.share / 'other'
+        beside.mkdir()
         cases = [
             (70, ['ProtectHome=no'], {}),
             (71, ['SystemCallFilter=', 'SystemCallFilter=~' + ' '.join(
@@ -371,6 +396,7 @@ class Listener(unittest.TestCase):
             (77, ['BindReadOnlyPaths=%t/systemd'], {}),
             (78, without('TemporaryFileSystem', '=/tmp:'), {}),
             (79, ['PrivateNetwork=no'], {}),
+            (80, ['BindPaths=', *(line for line in private_install.SANDBOX if line.startswith('BindPaths='))], {}),
             (81, without('TemporaryFileSystem', '=/dev:'), {}),
             (82, ['BindReadOnlyPaths=/run/systemd'], {}),
             (83, ['ProtectSystem=no'], {}),
@@ -383,9 +409,10 @@ class Listener(unittest.TestCase):
             (91, ['LimitCORE=infinity'], {}),
             (91, ['LimitCORE=infinity'], {'lan': True}),
             (92, ['ProtectHome=read-only'], {'lan': True}),
-            (92, ['BindReadOnlyPaths=' + quote(str(other))], {'lan': True})]
-        if not CARD:
-            cases.append((80, [], {'sound': 'direct'}))
+            (92, ['BindReadOnlyPaths=' + quote(str(other))], {'lan': True}),
+            (92, ['BindReadOnlyPaths=' + quote(str(self.local))], {'lan': True}),
+            (92, ['BindReadOnlyPaths=' + quote(str(self.share))], {'lan': True}),
+            (92, ['BindReadOnlyPaths=' + quote(str(beside))], {'lan': True})]
         for code, changes, entry in cases:
             with self.subTest(code, changes=changes, **entry):
                 self.fails_to_start(['Restart=no', *changes], **{'lan': False, **entry})
@@ -413,6 +440,23 @@ class Listener(unittest.TestCase):
         self.assertEqual(self.start()['limit_itself'], 'ok' if listed else 'EPERM')
         note('notice', 'This systemd allows seccomp to services by itself, so the line is not needed here.' if listed
              else 'This systemd does not allow seccomp to services by itself. The line is needed here.')
+
+    def from_outside(self):
+        """What the installer, looking at the running player, finds missing of its protection."""
+        installer = private_install.Installer('/')
+        installer.root = Path(self.install.name)
+        return installer.running_weakness(self.entry)
+
+    def test_the_installer_sees_the_protection_from_outside(self):
+        for lan, sound in ((False, 'pulse'), (False, 'direct'), (True, 'direct')):
+            with self.subTest(lan=lan, sound=sound):
+                self.units(lan=lan, sound=sound)
+                self.start()
+                self.assertEqual(self.from_outside(), [])
+                # The check at the start does not look there, so this service runs.
+                self.units(lan=lan, sound=sound, changes=['BindReadOnlyPaths=/usr/share:/mnt'])
+                self.start()
+                self.assertEqual(self.from_outside(), ['ProtectSystem'])
 
     def test_music_outside_the_home_folders(self):
         library = '/usr/share'  # There on every system, and like a drive in /mnt or /media it is not hidden.
@@ -494,7 +538,7 @@ if __name__ == '__main__':
     if systemctl('is-system-running', '--wait', check=False) not in ('running', 'degraded'):
         sys.exit('No systemd user manager. This is a failure, not a skip.')
     if 'Listener' in sys.argv:
-        note('notice', f'Tested with the sound variant {SOUND!r}. No sound is played.')
+        note('notice', 'Tested with an empty /dev/snd. No sound is played.')
         for tool, path in TOOLS.items():
             if path == '/bin/true':
                 note('warning', f'NOT TESTED: {tool} in the protected service. It is not installed here.')

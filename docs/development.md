@@ -215,12 +215,13 @@ the running main process, not only from the check at the start. The test covers:
 - the same with network control on: also no way to other files of the home folders, no
   core files, and a system call filter that the player can set for `ffmpeg`;
 - the TCP listener of the installer's own socket unit, and a start without one;
-- stopping, crashing, and a start that must fail because a protection is missing.
+- stopping, crashing, and a start that must fail because a protection is missing;
+- what the installer finds when it looks at the running player from outside.
 
 It needs no secrets and refuses to run anywhere else. Before the test, the job installs
 `ffmpeg` and `aplay` from Ubuntu's own packages. It fails if that fails. The service starts
-both, and `ffmpeg` must not reach the network. No sound is played. The run page names
-the sound variant that was tested: `pulse` if the runner has no sound card.
+both, and `ffmpeg` must not reach the network. Runners have no sound card, so the job
+makes an empty `/dev/snd`, which is all the service looks for. No sound is played.
 
 Ubuntu 24.04 and later limit user namespaces through AppArmor, and the player's
 service needs one. So the first step runs the installer's own check on the unchanged
