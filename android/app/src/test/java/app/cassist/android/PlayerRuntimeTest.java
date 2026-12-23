@@ -258,6 +258,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         access(Access.NO_ANSWER);
         nothingLeft();
         player.retry();
+        advance(1000);
         goLive();
         link.lose();
         assertEquals(2000, delay()); // the first live watch permits it
@@ -376,6 +377,51 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         advance(2000);
         player.retry(); // now only our own delay is left
         assertEquals(4, openings.size());
+    }
+
+    @Test public void aFirstConnectionAlsoWaitsAsLongAsTheEngineAsks() {
+        create(false).start();
+        refuse(Refusal.UNAVAILABLE, 30_000);
+        access(Access.NO_ANSWER);
+        nothingLeft();
+        advance(10_000);
+        for (int i = 0; i < 3; i++) {
+            player.retry();
+            player.retry();
+            access(Access.WAITING);
+            assertEquals(20_000, delay());
+            player.stop();
+            nothingLeft();
+            access(Access.NO_ANSWER);
+            player.start();
+            nothingLeft(); // only the user may ask again
+            access(Access.NO_ANSWER);
+        }
+        player.retry();
+        advance(19_999);
+        assertEquals(1, openings.size());
+        advance(1);
+        assertEquals(2, openings.size());
+        goLive();
+    }
+
+    @Test public void aFinalStateKeepsTheTimeThatTheEngineAskedFor() {
+        for (Refusal refusal : new Refusal[]{Refusal.NOT_CONFIRMED, Refusal.UPDATE_NEEDED}) {
+            create(false).start();
+            refuse(Refusal.UNAVAILABLE, 40_000);
+            player.retry();
+            advance(40_000);
+            int attempts = openings.size();
+            refuse(refusal, 0);
+            player.retry(); // that time is over
+            assertEquals(attempts + 1, openings.size());
+            refuse(Refusal.UNAVAILABLE, 7000);
+            Access left = view().access();
+            assertTrue(left == Access.NOT_CONFIRMED || left == Access.NO_ANSWER);
+            player.retry();
+            assertEquals(7000, delay());
+            assertEquals(attempts + 1, openings.size());
+        }
     }
 
     @Test public void aWatchCanAskForTimeThatNothingShortens() {

@@ -196,14 +196,16 @@ final class PlayerRuntime {
                 case WAITING -> {
                     if (lastEarly != null && now() - lastEarly < EARLY_NANOS) return;
                     lastEarly = now();
-                    if (engineNotBefore != null && engineNotBefore - now() > 0) {
-                        // Then it is made as soon as that time is over, also after stop() and start().
-                        lastEarly = notBefore = engineNotBefore;
-                        retry.set(millis(notBefore - now()), this::attempt);
-                        return;
-                    }
                 }
                 default -> { return; }
+            }
+            if (engineNotBefore != null && engineNotBefore - now() > 0) {
+                // Then it is made as soon as that time is over. After stop() and start() too, but
+                // from a final state only if the user asks again.
+                access = Access.WAITING;
+                lastEarly = notBefore = engineNotBefore;
+                retry.set(millis(notBefore - now()), this::attempt);
+                return;
             }
             access = Access.CONNECTING;
             attempt();
@@ -398,6 +400,7 @@ final class PlayerRuntime {
                 case UNAVAILABLE -> retryAfter = refused.retryAfterMs;
             }
         }
+        askedToWait(retryAfter);
         dropLink();
         // A refusal for now comes after the check of the pin, so the player has proven itself.
         // Without one the doubt stays, and only the user may try again.
@@ -407,6 +410,7 @@ final class PlayerRuntime {
 
     /** Plan the next attempt, if one is allowed. The old state stays, but is stale. */
     private void waitFor(long retryAfter) {
+        askedToWait(retryAfter);
         askedFrom = null;
         forgetWatch();
         if (!watched) {
@@ -417,10 +421,6 @@ final class PlayerRuntime {
         access = Access.WAITING;
         long step = RECONNECT_MILLIS[Math.min(failures, RECONNECT_MILLIS.length - 1)];
         failures++;
-        if (retryAfter > 0) {
-            long until = now() + Math.min(retryAfter, LONGEST_MILLIS) * 1_000_000;
-            if (engineNotBefore == null || until - engineNotBefore > 0) engineNotBefore = until;
-        }
         // An earlier wish of the engine can still hold, if a reply to Stop broke the contract meanwhile.
         long asked = engineNotBefore == null ? 0 : millis(engineNotBefore - now());
         lastDelay = (long) (Math.max(step, asked) * (1 + around.chance().getAsDouble() * 0.5));
@@ -429,11 +429,18 @@ final class PlayerRuntime {
         if (started) retry.set(lastDelay, this::attempt);
     }
 
+    /** This holds in every state, until a watch is live. */
+    private void askedToWait(long retryAfter) {
+        if (retryAfter <= 0) return;
+        long until = now() + Math.min(retryAfter, LONGEST_MILLIS) * 1_000_000;
+        if (engineNotBefore == null || until - engineNotBefore > 0) engineNotBefore = until;
+    }
+
     /** Stop until the user acts. */
     private void end(Access why) {
         askedFrom = null;
         lastDelay = 0;
-        notBefore = engineNotBefore = null;
+        notBefore = null;
         retry.clear();
         forgetWatch();
         dropLink();
