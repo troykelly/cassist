@@ -123,6 +123,7 @@ inside setup 'sudo modprobe snd-aloop && sudo usermod -aG audio player' </dev/nu
 step 'Bring the commit and Rust'
 # The installer builds only from a clean checkout of a commit, as an owner has it.
 commit=$(git -C "$repository" rev-parse HEAD)
+[[ $commit =~ ^[0-9a-f]{64}$ ]]
 git -C "$repository" archive --format=tar "$commit" >"$work/source.tar"
 rust=$(sed -n "s/^  RUSTUP_TOOLCHAIN: '\(.*\)'$/\1/p" "$repository/.github/workflows/scaffold.yml")
 [[ $rust =~ ^[0-9.]+$ ]]
@@ -143,9 +144,13 @@ step 'Install the player and listen to it'
 failed=0
 inside player 'CASSIST_THROWAWAY_MACHINE=yes timeout --kill-after=30s 14m python3 -I -B \
   cassist/tools/private-install/real-player/test_real_player.py cassist 2>&1' </dev/null | tee "$work/result" || failed=1
-if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' "$work/result"; then
-  echo '::error::The player was not tested: no test ran in the machine.'
+# The test program's own count, exactly once. Whoever calls this workflow gets it and the commit.
+counted=$(grep -Ex 'tests_run=[1-9][0-9]{0,3} tests_skipped=[0-9]{1,4}' "$work/result") || counted=
+if [[ -z $counted || $counted == *$'\n'* ]]; then
+  echo '::error::No test was counted: the install failed, or the test program did not end.'
   failed=1
+else
+  printf '%s\n' "commit=$commit" "${counted% *}" "${counted#* }" >>"$GITHUB_OUTPUT"
 fi
 if ((failed)); then
   inside player 'journalctl --user -u cassist-player -n 30 --no-pager -o cat' </dev/null || true

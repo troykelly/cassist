@@ -257,6 +257,10 @@ Tests with a small program in the player's place cannot see that the real player
 from its music. That happened once: the install was called healthy and could not play a
 single file.
 
+A release can call this check for its own commit. It then gets the commit and the number of
+tests that ran and were skipped, as the test program counted them. If the machine cannot
+start, or a test is skipped, the check fails.
+
 It is not a required check. Debian does not sign that image: it is pinned by its SHA-512,
 as for Debian 12. A pass says nothing about a physical sound card, network control, a
 sound server, Raspberry Pi OS or a restart of the machine. The loopback card loses up to

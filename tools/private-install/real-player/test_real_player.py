@@ -201,4 +201,6 @@ class RealPlayer(unittest.TestCase):
 if __name__ == '__main__':
     if os.environ.get('CASSIST_THROWAWAY_MACHINE') != 'yes' or CLIENT.exists():
         sys.exit('Runs only in a throwaway machine without an installed player.')
-    unittest.main(argv=sys.argv[:1], verbosity=2)
+    result = unittest.main(argv=sys.argv[:1], verbosity=2, exit=False).result
+    print(f'tests_run={result.testsRun} tests_skipped={len(result.skipped)}', flush=True)  # debian-13-vm reads this.
+    sys.exit(not result.wasSuccessful() or not result.testsRun or bool(result.skipped))
