@@ -125,7 +125,7 @@ impl RemotePlayer {
             let result = if self.is_gone() {
                 Err(NotTaken::Gone)
             } else if preparing::begin(&self.shared, entry) {
-                Ok(Handed::Now(Outcome::Done))
+                Ok(Handed(Answer::Now(Outcome::Done)))
             } else {
                 Err(NotTaken::Full)
             };
@@ -145,16 +145,16 @@ impl RemotePlayer {
 
     fn give(&self, command: Command) -> Result<Handed, (NotTaken, Command)> {
         preparing::hand_over(&self.shared, command)
-            .map(Handed::Player)
+            .map(|completion| Handed(Answer::Player(completion)))
             .map_err(|(refusal, command)| (refusal.map_or(NotTaken::Gone, NotTaken::from), command))
     }
 
     /// Ends only the waiting for a copy, and says whether there was any.
     pub(crate) fn stop_waiting(&self) -> Handed {
-        Handed::Now(match self.shared.preparing.forget() {
+        Handed(Answer::Now(match self.shared.preparing.forget() {
             true => Outcome::Done,
             false => Outcome::NotActive,
-        })
+        }))
     }
 
     fn is_gone(&self) -> bool {
@@ -419,7 +419,9 @@ impl From<Refusal> for NotTaken {
 }
 
 /// A command that was taken. Dropping this cancels nothing.
-pub(crate) enum Handed {
+pub(crate) struct Handed(Answer);
+
+enum Answer {
     Player(Completion),
     /// Carried out already, without the player's thread.
     Now(Outcome),
@@ -429,9 +431,9 @@ impl Handed {
     /// Waits for as long as the player needs. Safe to cancel and call again, so
     /// keep it after the client was told `unknown`.
     pub(crate) async fn finished(&mut self) -> Outcome {
-        match self {
-            Self::Player(completion) => Outcome::of(completion.finished().await),
-            Self::Now(outcome) => *outcome,
+        match &mut self.0 {
+            Answer::Player(completion) => Outcome::of(completion.finished().await),
+            Answer::Now(outcome) => *outcome,
         }
     }
 }
