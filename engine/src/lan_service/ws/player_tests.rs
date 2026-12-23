@@ -1965,3 +1965,54 @@ fn too_many_browse_requests_are_refused_and_end_nothing() {
         assert_eq!(socket.browses.1, 1);
     });
 }
+
+/// A client can be newer than this engine. See "Versions" in the contract.
+#[test]
+fn a_new_field_is_refused_in_every_message_of_a_client() {
+    let examples: Value = serde_json::from_str(include_str!(
+        "../../../../api/app-wire/local-player.examples.json"
+    ))
+    .unwrap();
+    let extensions = Extensions {
+        watch: false,
+        commands: false,
+        detail: false,
+        local_wave: false,
+        player: true,
+    };
+    let read = |frame: &Value| request(&frame.to_string(), Instant::now(), &mut 0, extensions);
+    let mut seen = 0;
+    for (name, group) in examples.as_object().unwrap() {
+        if group["sender"] != "client" {
+            continue;
+        }
+        for case in group["valid"].as_array().unwrap() {
+            let frame = &case["frame"];
+            let asks = frame["type"] == "request";
+            match read(frame) {
+                Ok(Frame::Request(request)) => assert!(asks && request.operation.is_ok(), "{name}"),
+                Ok(Frame::Ack(..) | Frame::Close(_)) => assert!(!asks, "{name}"),
+                _ => panic!("{name}: a valid example was refused"),
+            }
+            for place in ["", "/body"] {
+                let mut changed = frame.clone();
+                let Some(object) = changed.pointer_mut(place).and_then(Value::as_object_mut) else {
+                    assert!(!asks, "{name}");
+                    continue;
+                };
+                object.insert("fromTheFuture".to_owned(), json!(1));
+                match read(&changed) {
+                    Ok(Frame::Request(request)) => {
+                        assert!(asks, "{name}");
+                        assert_eq!(request.operation.err(), Some("invalid_request"), "{name}");
+                    }
+                    Err(CloseCode::Protocol) => assert!(!asks, "{name}"),
+                    _ => panic!("{name}: a new field was accepted"),
+                }
+                seen += 1;
+            }
+        }
+    }
+    // Two places in each of 11 requests, one in watchAck and in watchClose.
+    assert_eq!(seen, 24);
+}

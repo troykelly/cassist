@@ -440,9 +440,13 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                         with patch.object(self.engine, method, reply):
                             if name == "commandResult":
                                 self.assertEqual(await request(), UNKNOWN)
+                            elif name == "watchResult":
+                                with self.assertRaises(client.ProtocolFailure):
+                                    await request()
                             else:
                                 await self.fails(request(), "lost")
                     await self.events.until(lambda: self.events.losses)
+                    self.assertTrue(link.malformed)
                     self.assertEqual(self.events.snapshots, [])
                     await self.engine.until(lambda: not self.engine.connections)
                     count += 1
