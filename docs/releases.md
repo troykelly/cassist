@@ -22,7 +22,9 @@ pull request in that commit.
 commit of the record. Earlier, the tag had to be at the tip of `main`. That would have
 stopped every merge from the build until the owner's answer, and any merge in between
 would have voided his approval. The source commit must be on `main`, have its own green
-checks there, and contain every earlier release. [`release/authority`](../release/authority/README.md)
+checks there, and contain every earlier release. [Two test jobs](../release/flow/README.md#two-test-jobs)
+with the real player must have run on exactly this commit, none of their tests skipped.
+A job that did not run counts as failed. [`release/authority`](../release/authority/README.md)
 checks this.
 
 **What GitHub cannot prevent:** an account with write access can publish a release by

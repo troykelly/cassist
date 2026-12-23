@@ -4,12 +4,13 @@
 import copy
 import io
 import json
+import re
 import tarfile
 import unittest
 from unittest.mock import patch
 
 from release.flow import record as records
-from release.flow.test_flow import CLIENT, ROOT, VERSION, WS, built, engine, notes
+from release.flow.test_flow import CLIENT, EXPECTED, ROOT, VERSION, WS, built, engine, notes
 from release.inventory import preflight as gate
 from release.inventory.preflight import Invalid
 from release.versions import Version
@@ -27,7 +28,10 @@ def example(files=None):
     return {
         "schema": 1, "version": VERSION, "channel": "preview", "commit": COMMIT, "previous": None,
         "targets": sorted(gate.ALWAYS), "not_included": sorted(gate.REQUIRED.keys() - gate.ALWAYS),
-        "player_protocol": PROTOCOL, "cross_version": None, "main_ahead": {"commit": "b" * 64, "commits": 3}, "run": 77,
+        "player_protocol": PROTOCOL, "cross_version": None,
+        "hosted_tests": {job: {"commit": COMMIT, "runs": {
+            suffix: {**row, "tests_run": 12, "tests_skipped": 0} for suffix, row in runs.items()}}
+                         for job, runs in EXPECTED.items()}, "main_ahead": {"commit": "b" * 64, "commits": 3}, "run": 77,
         "checks": ["check", "macos", "receiver"], "notes": notes(),
         "files": {name: {"sha256": records.sha256(data), "size": len(data)}
                   for name, data in (files or complete_files()).items()}}
@@ -49,7 +53,7 @@ class RecordTest(unittest.TestCase):
                 records.parse(records.encode({name: value for name, value in example().items() if name != key}))
         cases = {
             "schema": 2, "version": "v1", "channel": "stable", "commit": "a" * 12, "targets": ["release-assets"],
-            "not_included": ["release-assets"], "player_protocol": {"subprotocol": "x"}, "cross_version": {},
+            "not_included": ["release-assets"], "player_protocol": {"subprotocol": "x"}, "cross_version": {}, "hosted_tests": {},
             "main_ahead": {"commit": "b" * 64, "commits": -1}, "run": True, "checks": [], "notes": {}, "files": {},
             "extra": 1}
         for key, value in cases.items():
@@ -66,6 +70,7 @@ class RecordTest(unittest.TestCase):
                 ({"player_protocol": {"subprotocol": "a b", "local_player": "1"}}, "protocol: invalid"),
                 ({"targets": sorted(gate.ALWAYS, reverse=True)}, "invalid targets"),
                 ({"not_included": ["stripe", "stripe"]}, "invalid not_included"),
+                ({"commit": "a" * 12}, "release record: the full commit"),
                 ({"files": bad_sum["files"]}, "SHA256SUMS: invalid checksum")):
             with self.subTest(reason=reason), self.assertRaisesRegex(Invalid, reason):
                 records.parse(records.encode({**example(), **change}))
@@ -74,6 +79,24 @@ class RecordTest(unittest.TestCase):
         for data in (records.encode(example())[:-1], b" " + records.encode(example()), b"{", b'{"a":1,"a":1}'):
             with self.subTest(data=data[:10]), self.assertRaises(Invalid):
                 records.parse(data)
+
+    def test_recorded_test_results_are_checked_again(self):
+        for job, title in records.HOSTED.items():
+            for change, reason in (({"commit": "b" * 64}, "ran on another commit"), ({"runs": {}}, "no usable list"),
+                                   ({"extra": 1}, "unexpected keys")):
+                bad = example()
+                bad["hosted_tests"][job].update(change)
+                with self.subTest(job=job, change=change), self.assertRaisesRegex(Invalid, f"{title}.*{reason}"):
+                    records.parse(records.encode(bad))
+            for suffix in EXPECTED[job]:
+                for change, reason in (({"tests_run": 9}, "only 9 of at least 10"), ({"tests_run": "12"}, "invalid number"),
+                                       ({"tests_skipped": 1}, "1 tests were skipped"), ({"minimum": 0}, "invalid number"),
+                                       ({"name": "a|b"}, "unusable name"), ({"extra": 1}, "unexpected keys")):
+                    bad = example()
+                    bad["hosted_tests"][job]["runs"][suffix].update(change)
+                    with self.subTest(job=job, suffix=suffix, change=change), \
+                            self.assertRaisesRegex(Invalid, f"{title}.*{reason}"):
+                        records.parse(records.encode(bad))
 
     def test_notes_cannot_be_empty_for_another_version_or_carry_markup(self):
         for change in ({"version": "2026.12.24.1"}, {"limits": []}, {"tested": [""]}, {"tested": ["two\nlines"]},
@@ -194,6 +217,8 @@ class TextTest(unittest.TestCase):
         checked, stated = text.index("What the workflow checked itself"), text.index("What we state")
         self.assertLess(checked, stated)
         self.assertGreater(text.index("Synthetic tested."), stated)
+        limits = text[text.index("**Known limits**"):text.index("**Licences**")]
+        self.assertIn("builds its own player from the same commit. So it does not test the player files", limits)
 
     def test_rehearsal_claims_no_checks(self):
         text = records.pull_request(example(), rehearsal=True)
@@ -259,6 +284,23 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("workflow_dispatch", head)
         for name, before in (("attest", "approved"), ("publish", "attest"), ("check", "publish")):
             self.assertIn(f"    needs: {before}\n", jobs[name])
+
+    def test_hosted_test_jobs_are_called_once_they_have_a_minimum(self):
+        _, jobs = self.jobs(records.PREPARE)
+        self.assertIn("          JOBS: ${{ toJSON(needs) }}\n", jobs["record"])
+        self.assertIn("    if: ${{ !cancelled() && needs.build.result == 'success' }}\n", jobs["record"])
+        needed = re.search(r"    needs: \[(.*)\]\n", jobs["record"])[1].split(", ")
+        # Until then the gate refuses with "did not run", also if a minimum is set.
+        for name in records.parse_expected_tests((ROOT / records.EXPECTED_TESTS).read_bytes()):
+            self.assertEqual(name in jobs, name in needed, name)
+            if name in jobs:
+                path = re.search(r"    uses: \.(/\.github/workflows/[a-z0-9-]+\.yml)\n", jobs[name])[1]
+                self.assertIn(f"\n{path} @troykelly\n", (ROOT / ".github/CODEOWNERS").read_text())
+                self.assertTrue((ROOT / path[1:]).is_file(), path)
+                if name == "installed_player":
+                    self.assertEqual(path, "/.github/workflows/real-player.yml")
+                for part in ("    if:", "    with:", "    strategy:"):
+                    self.assertNotIn(part, jobs[name])
 
     def test_owner_is_code_owner_of_everything_that_decides(self):
         owned = {line.split()[0] for line in (ROOT / ".github/CODEOWNERS").read_text().splitlines()

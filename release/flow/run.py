@@ -78,12 +78,21 @@ def source_state(api, git, version, commit, blockers):
     included = blockers.attempt(gate.scope, targets, released, exists) or gate.ALWAYS | released
     protocol = records.player_protocol(git.file(commit, "engine/src/lan_service/ws.rs").decode(),
                                        git.file(commit, "custom_components/cassist/client.py").decode())
+    expected = blockers.attempt(read_expected_tests, git, commit) or {job: {} for job in records.HOSTED}
+    for job, runs in expected.items():
+        for row in runs.values():
+            if row["minimum"] is None:
+                blockers.add(f"{records.HOSTED[job]}, {row['name']}: no minimum number of tests is confirmed")
     notes = blockers.attempt(read_notes, git, commit, version)
     if notes is None:
         notes = {"schema": 1, "version": str(version), **dict.fromkeys(records.NOTES, ["Text missing."])}
     previous = on_main[max(on_main)] if on_main else None
     return {"targets": sorted(included), "not_included": sorted(targets.keys() - included), "previous": previous,
-            "player_protocol": protocol, "notes": notes}
+            "player_protocol": protocol, "notes": notes, "expected_tests": expected}
+
+
+def read_expected_tests(git, commit):
+    return records.parse_expected_tests(git.file(commit, records.EXPECTED_TESTS))
 
 
 def read_notes(git, commit, version):
@@ -92,22 +101,26 @@ def read_notes(git, commit, version):
     return notes
 
 
-def make_record(state, git, version, commit, files, run, cross, blockers):
+def make_record(state, git, version, commit, files, run, cross, jobs, blockers):
     """Check the built files and write the record of exactly these bytes."""
     for blocker in records.check_files(files, version, commit, state["targets"]):
         blockers.add(blocker)
+    hosted = {job: blockers.attempt(records.hosted_result, job, jobs.get(job), state["expected_tests"][job], commit)
+              for job in sorted(records.HOSTED)}
     previous = state["previous"]
     entry = {
         "schema": 1, "version": str(version), "channel": version.channel, "commit": commit,
         "previous": previous and {key: previous[key] for key in ("version", "commit", "player_protocol")},
         "targets": state["targets"], "not_included": state["not_included"], "player_protocol": state["player_protocol"],
-        "cross_version": cross, "main_ahead": {"commit": git.main(), "commits": git.ahead(commit)}, "run": run,
+        "cross_version": cross, "hosted_tests": hosted, "run": run,
+        "main_ahead": {"commit": git.main(), "commits": git.ahead(commit)},
         "checks": sorted(name for name, _ in github.CHECKS), "notes": state["notes"],
         "files": {name: {"sha256": records.sha256(data), "size": len(data)} for name, data in files.items()}}
     blockers.attempt(records.check_cross_version, cross, version=str(version), commit=commit,
                      protocol=state["player_protocol"], files=records.tried_files(entry), previous=previous,
                      previous_files=previous and records.tried_files(previous))
-    blockers.attempt(records.parse, records.encode(entry))
+    if not blockers:  # Otherwise it only repeats what is known.
+        blockers.attempt(records.parse, records.encode(entry))
     return entry
 
 
@@ -203,6 +216,7 @@ def publish(api, git, merge, collect=github.evidence):
     same_release(row, entry, api.repository)
     ids = same_assets(row, entry)
     check_bytes(entry, {asset["name"]: api.download(asset) for asset in row["assets"]})
+    records.check_expected_tests(entry, read_expected_tests(git, entry["commit"]))
     # Everything that people can change is read again only now.
     evidence = collect(api, git, merge)
     github.check_text(api, merge, entry)
@@ -313,6 +327,9 @@ def main(argv=None):
         if args.step in ("plan", "assemble"):
             blockers = Blockers(environment["REHEARSAL"] != "false")
             version = parse_version(environment["VERSION"])
+            # Every job of this run, also a called one, uses GITHUB_SHA. It must be the commit that was meant.
+            require(environment["SOURCE"] == commit, "main has moved on, or this is not its full commit. This run would "
+                                                     f"build and test {commit}. Start again with the commit that you want")
             if args.step == "plan":
                 if (version.year, version.month, version.day) != datetime.now(timezone.utc).timetuple()[:3]:
                     blockers.add("the version is not of today (UTC)")
@@ -323,7 +340,8 @@ def main(argv=None):
                 cross = files.pop(CROSS_FILE, None)
                 files[records.SUMS] = records.sums(files)
                 entry = make_record(state, git, version, commit, files, int(environment["GITHUB_RUN_ID"]),
-                                    cross and gate.decode(cross, "cross-version evidence"), blockers)
+                                    cross and gate.decode(cross, "cross-version evidence"),
+                                    gate.decode(environment["JOBS"].encode(), "job results"), blockers)
                 text = records.pull_request(entry)
                 if blockers.rehearsal:
                     text = rehearsal_text(blockers) + records.pull_request(entry, rehearsal=True)
@@ -342,6 +360,7 @@ def main(argv=None):
             path, entry, _ = github.merged_record(git, commit)
             authority.verify_approval(github.POLICY, github.evidence(api, git, commit))
             github.check_text(api, commit, entry)
+            records.check_expected_tests(entry, read_expected_tests(git, entry["commit"]))
             verify_attestation(ROOT / path, *signer(records.PREPARE), "--source-digest", entry["commit"])
             write_files(args.output, {"subjects": "".join(f"{row['sha256']}  {name}\n" for name, row
                                                           in sorted(entry["files"].items())).encode()})

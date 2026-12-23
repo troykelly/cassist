@@ -2,7 +2,8 @@
 
 Prepares, publishes and checks one release under the [release policy](../../docs/releases.md).
 Nothing can be published today: the four first targets are still `planned` in the
-[inventory](../inventory/targets.json), and the repository settings are missing.
+[inventory](../inventory/targets.json), [two test jobs](#two-test-jobs) are not connected yet,
+and the repository settings are missing.
 
 ## One release
 
@@ -10,7 +11,8 @@ Nothing can be published today: the four first targets are still `planned` in th
    `schema` (`1`), `version`, and lists of plain sentences in `summary`, `audience`,
    `tested`, `not_tested`, `limits` and `licences`. A text for another version is refused.
 2. **Rehearsal.** Start [Prepare release](../../.github/workflows/release.yml) on `main`
-   with the version. It builds and checks everything, signs nothing, keeps no draft, and
+   with the version and the full commit at the tip of `main`. If `main` has moved on before
+   the run starts, it is refused, because GitHub would build another commit. It builds and checks everything, signs nothing, keeps no draft, and
    lists in its summary everything that forbids publication.
 3. **Prepare.** Start it again with `rehearsal` off. It waits for the commit's checks on
    `main`, builds, and stops at the first problem. The artifact `prepared-release` then
@@ -50,6 +52,39 @@ compares the draft.
 - **A mistake in a public release:** make a new version. Never edit a release.
 - **One at a time:** both workflows share one queue. A second draft is refused.
 
+## Two test jobs
+
+Two test jobs must have run on exactly the released commit. **"Did not run" counts as
+failed.** Neither is connected yet, so every real run is refused and a rehearsal says so.
+
+| Job name in `release.yml` | Tests | Workflow |
+| --- | --- | --- |
+| `integration_with_player` | The Home Assistant integration against the real player, once for each listed version of Home Assistant | Not fixed yet |
+| `installed_player` | End to end with the installed player. It builds its own player from the commit, and the owner's text says so | `real-player.yml`, not on `main` yet |
+
+[`hosted-tests.json`](hosted-tests.json) lists the expected runs of each job. The key of a
+run is the ending of its outputs, `minimum` is the least number of tests that must run.
+`null` means that nobody has confirmed a number yet, and forbids publication.
+
+Each job is a workflow of this repository with `workflow_call`. Its outputs are text:
+
+- `commit`: the full commit that was tested.
+- `tests_run<ending>` and `tests_skipped<ending>` for each run, counted by the test
+  program, for example `tests_run_2026_12_2`. Every run needs its own outputs, because the
+  legs of a matrix overwrite outputs of the same name.
+
+It must fail if a test fails. Its numbers alone are not believed, because they can look good
+after a failure. **To connect one,** once its workflow is on `main` (GitHub refuses a call to
+a missing file), in one pull request that the owner
+approves: add the job to `release.yml` under the name above, with `needs: build` and
+`permissions: contents: read`, without inputs; add its name to `needs` of the job `record`; add its
+workflow file to `.github/CODEOWNERS`. Set the minimums after a rehearsal has shown the
+real numbers. Tests in `bin/check` find a half-connected job.
+
+Refused are a missing, skipped, cancelled or failed job, another commit, a missing or
+unexpected run, too few or uncountable tests, and any skipped test. Runs are never added
+up. The record and the owner's text state the numbers of each run.
+
 ## Later releases
 
 The record names the protocol between player and integration, read from the source of
@@ -86,6 +121,8 @@ passes, also one that was prepared but never approved.
 
 ## Limits
 
+- **The texts come from the code on `main`.** If `release/flow` changes the wording between
+  preparation and publication, the texts no longer match, and publication stops.
 - **The text can be changed for a while.** Publication compares the pull request's text
   with the record. It cannot see a text that was changed before the approval and changed
   back after it. GitHub shows the edits in the pull request.

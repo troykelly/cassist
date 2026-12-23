@@ -44,6 +44,23 @@ def notes(version=VERSION):
     return {"schema": 1, "version": version, **{part: [f"Synthetic {part}."] for part in records.NOTES}}
 
 
+HA = ("_2026_10_4", "_2026_12_2")
+EXPECTED = {"installed_player": {"": {"name": "Installed player", "minimum": 10}},
+            "integration_with_player": {suffix: {"name": f"Home Assistant {suffix[1:].replace('_', '.')}", "minimum": 10}
+                                        for suffix in HA}}
+
+
+def expected_file(jobs=EXPECTED):
+    return json.dumps({"schema": 1, "jobs": jobs})
+
+
+def hosted(commit):
+    """What GitHub's `needs` holds. Outputs are always text."""
+    return {"build": {"result": "success", "outputs": {}}, **{job: {"result": "success", "outputs": {
+        "commit": commit, **{f"tests_run{suffix}": "12" for suffix in runs},
+        **{f"tests_skipped{suffix}": "0" for suffix in runs}}} for job, runs in EXPECTED.items()}}
+
+
 def engine(version, commit, target, *, network_control=True, installer=b"synthetic installer", change=None, extra=None):
     arch, rust = records.ENGINES[target]
     folder, files = f"cassist-engine-{version}-linux-{arch}", {"cassist-engine": b"synthetic " + arch.encode()}
@@ -214,6 +231,7 @@ class FlowCase(unittest.TestCase):
             inventory["targets"][name].update(status="ready", **dict.fromkeys(gate.STEPS, ["step.py"]))
         self.source = self.commit({
             "step.py": "pass\n", "release/notes.json": json.dumps(notes()),
+            records.EXPECTED_TESTS: expected_file(),
             "release/inventory/targets.json": json.dumps(inventory), SCAFFOLD: "on: push\n",
             WS: (ROOT / WS).read_text(), CLIENT: (ROOT / CLIENT).read_text()})
         self.git = github.Git(self.root)
@@ -237,13 +255,14 @@ class FlowCase(unittest.TestCase):
         self.do("commit", "--quiet", "--allow-empty", "-m", "synthetic")
         return self.do("rev-parse", "HEAD")
 
-    def prepare(self, version=VERSION, *, rehearsal=False, cross=None, **options):
+    def prepare(self, version=VERSION, *, rehearsal=False, cross=None, jobs=None, **options):
         blockers = run.Blockers(rehearsal)
         parsed = Version.parse(version)
         state = run.source_state(self.api, self.git, parsed, self.source, blockers)
         files = built(version, self.source, **options)
         files[records.SUMS] = records.sums(files)
-        entry = run.make_record(state, self.git, parsed, self.source, files, 77, cross, blockers)
+        entry = run.make_record(state, self.git, parsed, self.source, files, 77, cross,
+                                hosted(self.source) if jobs is None else jobs, blockers)
         return entry, files, blockers
 
     def approve(self, entry, extra=None, number=7):
@@ -553,6 +572,12 @@ class PublishTest(FlowCase):
                     run.check_bytes(entry, files)
 
 
+    def test_minimums_of_the_record_are_those_of_the_source_commit(self):
+        entry, files, _ = self.prepare()
+        entry["hosted_tests"]["integration_with_player"]["runs"][HA[0]]["minimum"] = 1
+        run.make_draft(self.api, entry, files)
+        self.refuse(self.approve(entry), "other test runs or minimums")
+
     # Answers that do not have the documented form
 
     def test_unexpected_pull_requests_and_merges(self):
@@ -665,7 +690,9 @@ class LaterReleaseTest(FlowCase):
 
     def test_commit_older_than_the_previous_release(self):
         self.api.tags[VERSION] = ("commit", self.source)
-        entry = {**self.first, "commit": self.source}
+        entry = {**copy.deepcopy(self.first), "commit": self.source}
+        for result in entry["hosted_tests"].values():
+            result["commit"] = self.source
         self.commit({records.path_of(VERSION): records.encode(entry).decode()})
         self.source = self.old
         with self.assertRaisesRegex(Invalid, "does not contain an earlier release"):
@@ -680,6 +707,156 @@ class LaterReleaseTest(FlowCase):
         row["tag_name"] = "v1"
         with self.assertRaisesRegex(Invalid, "unknown kind of version"):
             self.prepare("2026.12.24.1", cross=self.cross())
+
+
+class HostedTestsTest(FlowCase):
+    """Two test jobs must have run on the released commit. "Did not run" counts as failed."""
+
+    def refuse_each(self, reason, change):
+        for name, title in records.HOSTED.items():
+            jobs = hosted(self.source)
+            change(jobs, name)
+            with self.subTest(name=name, reason=reason):
+                with self.assertRaisesRegex(Invalid, f"{title}: {reason}"):
+                    self.prepare(jobs=jobs)
+                _, _, blockers = self.prepare(jobs=jobs, rehearsal=True)
+                self.assertRegex(run.rehearsal_text(blockers), f"could not be published(.|\\n)*{title}: {reason}")
+        self.assertEqual(self.api.writes, [])
+
+    def refuse_run(self, reason, kind, value):
+        """Change one output of one run. The others stay good, and must not hide it."""
+        for job, runs in EXPECTED.items():
+            for suffix, row in runs.items():
+                jobs = hosted(self.source)
+                if value is None:
+                    del jobs[job]["outputs"][f"tests_{kind}{suffix}"]
+                else:
+                    jobs[job]["outputs"][f"tests_{kind}{suffix}"] = value
+                with self.subTest(job=job, suffix=suffix, kind=kind, value=value), \
+                        self.assertRaisesRegex(Invalid, f"{records.HOSTED[job]}, {row['name']}: {reason}"):
+                    self.prepare(jobs=jobs)
+
+    def expect(self, jobs):
+        self.source = self.commit({records.EXPECTED_TESTS: expected_file(jobs)})
+        self.api.green(self.source)
+
+    def test_every_result_reaches_the_record_and_the_owner(self):
+        jobs = hosted(self.source)
+        jobs["integration_with_player"]["outputs"]["tests_run_2026_12_2"] = "13"
+        entry, _, _ = self.prepare(jobs=jobs)
+        text = records.pull_request(entry)
+        for title, ran in (("End to end with the installed player, Installed player", 12),
+                           ("Home Assistant integration against the real player, Home Assistant 2026.10.4", 12),
+                           ("Home Assistant integration against the real player, Home Assistant 2026.12.2", 13)):
+            self.assertIn(f"- {title}: {ran} tests ran on this exact commit and passed, 0 were skipped. "
+                          "At least 10 had to run.\n", text)
+        self.assertEqual({job: result["commit"] for job, result in entry["hosted_tests"].items()},
+                         dict.fromkeys(records.HOSTED, self.source))
+
+    def test_missing_job(self):
+        self.refuse_each("did not run", lambda jobs, name: jobs.pop(name))
+
+    def test_skipped_job(self):
+        self.refuse_each("failed, was cancelled or was skipped", lambda jobs, name: jobs[name].update(result="skipped"))
+
+    def test_cancelled_job(self):
+        self.refuse_each("failed, was cancelled or was skipped", lambda jobs, name: jobs[name].update(result="cancelled"))
+
+    def test_failed_job(self):
+        self.refuse_each("failed, was cancelled or was skipped", lambda jobs, name: jobs[name].update(result="failure"))
+
+    def test_failed_job_with_good_numbers(self):
+        # A red test can still leave outputs that look complete.
+        def fail(jobs, name):
+            for key in jobs[name]["outputs"]:
+                if key.startswith("tests_run"):
+                    jobs[name]["outputs"][key] = "10"
+            self.assertEqual(jobs[name]["outputs"]["commit"], self.source)
+            records.hosted_result(name, jobs[name], EXPECTED[name], self.source)  # Good, but for the result.
+            jobs[name]["result"] = "failure"
+        self.refuse_each("failed, was cancelled or was skipped", fail)
+
+    def test_job_without_outputs(self):
+        self.refuse_each("gave no result", lambda jobs, name: jobs[name].pop("outputs"))
+
+    def test_job_on_another_commit(self):
+        for commit in ("1" * 64, "", self.source[:12], None):
+            for job, runs in EXPECTED.items():
+                answer = hosted(commit)[job]
+                with self.assertRaisesRegex(Invalid, "ran on another commit"):
+                    records.hosted_result(job, answer, runs, self.source)
+            self.refuse_each("ran on another commit", lambda jobs, name, commit=commit:
+                             jobs[name]["outputs"].update(commit=commit))
+
+    def test_one_missing_run_is_not_hidden_by_the_other(self):
+        jobs = hosted(self.source)
+        for kind in ("run", "skipped"):
+            del jobs["integration_with_player"]["outputs"][f"tests_{kind}_2026_10_4"]
+        with self.assertRaisesRegex(Invalid, "Home Assistant 2026.10.4: tests_run is missing"):
+            self.prepare(jobs=jobs)
+        self.refuse_run("tests_run is missing", "run", None)
+        self.refuse_run("tests_skipped is missing", "skipped", None)
+
+    def test_too_few_tests(self):
+        self.refuse_run("only 9 of at least 10 tests ran", "run", "9")
+        self.refuse_run("only 0 of at least 10 tests ran", "run", "0")
+
+    def test_uncountable_tests(self):
+        for value in ("", "many", "-1", "12.0", "1e3", " 12", "\u0661\u0662", 12):
+            self.refuse_run("tests_run is missing or not a number", "run", value)
+            self.refuse_run("tests_skipped is missing or not a number", "skipped", value)
+
+    def test_skipped_tests(self):
+        self.refuse_run("1 tests were skipped", "skipped", "1")
+
+    def test_run_that_nobody_expects(self):
+        self.refuse_each("reports a run without a minimum: tests_run_2027_1_0", lambda jobs, name:
+                         jobs[name]["outputs"].update(tests_run_2027_1_0="12"))
+
+    def test_unset_minimum_of_any_run(self):
+        for job, runs in EXPECTED.items():
+            for suffix, row in runs.items():
+                changed = copy.deepcopy(EXPECTED)
+                changed[job][suffix]["minimum"] = None
+                self.expect(changed)
+                reason = f"{records.HOSTED[job]}, {row['name']}: no minimum number of tests is confirmed"
+                with self.subTest(job=job, suffix=suffix):
+                    with self.assertRaisesRegex(Invalid, reason):
+                        self.prepare()
+                    with self.assertRaisesRegex(Invalid, reason):
+                        records.hosted_result(job, hosted("a" * 64)[job], changed[job], "a" * 64)
+                    _, _, blockers = self.prepare(rehearsal=True)
+                    self.assertIn(reason, run.rehearsal_text(blockers))
+
+    def test_unusable_list_of_expected_runs(self):
+        good = EXPECTED["installed_player"]
+        for runs, reason in (({}, "no usable list"), ([], "no usable list"), ({"-x": good[""]}, "no usable list"),
+                             ({"": {"name": "x"}}, "missing minimum"), ({"": {"name": "a|b", "minimum": 1}}, "unusable name"),
+                             ({"": {"name": "x", "minimum": 0}}, "invalid number"),
+                             ({"": {"name": "x", "minimum": "10"}}, "invalid number"),
+                             ({"": {"name": "x", "minimum": True}}, "invalid number")):
+            with self.subTest(runs=runs), self.assertRaisesRegex(Invalid, reason):
+                records.parse_expected_tests(expected_file({**EXPECTED, "installed_player": runs}).encode())
+        for jobs in ({}, {"installed_player": good}, {**EXPECTED, "other": good}):
+            with self.assertRaisesRegex(Invalid, "expected tests: (missing|unexpected)"):
+                records.parse_expected_tests(expected_file(jobs).encode())
+        self.source = self.commit({records.EXPECTED_TESTS: "{}"})
+        self.api.green(self.source)
+        with self.assertRaisesRegex(Invalid, "expected tests"):
+            self.prepare()
+
+    def test_this_repository_refuses_until_every_minimum_is_confirmed(self):
+        jobs = records.parse_expected_tests((ROOT / records.EXPECTED_TESTS).read_bytes())
+        self.assertLessEqual(set(HA), jobs["integration_with_player"].keys())
+        unset = [f"{records.HOSTED[job]}, {row['name']}: no minimum" for job, runs in jobs.items()
+                 for row in runs.values() if row["minimum"] is None]
+        self.expect(jobs)
+        _, _, blockers = self.prepare(rehearsal=True, jobs={"build": {"result": "success", "outputs": {}}})
+        text = run.rehearsal_text(blockers)
+        for reason in unset + [f"{title}: did not run" for title in records.HOSTED.values()]:
+            self.assertIn(reason, text)
+        with self.assertRaises(Invalid):
+            self.prepare(jobs={"build": {"result": "success", "outputs": {}}})
 
 
 class PrepareTest(FlowCase):
@@ -796,7 +973,7 @@ class CommandTest(FlowCase):
     def call(self, step, commit, *options, code=0, **change):
         shown = io.StringIO()
         environment = {**self.environment(commit), "GITHUB_SHA": commit, "GITHUB_REPOSITORY": records.REPOSITORY,
-                       "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "77", "VERSION": VERSION, "REHEARSAL": "false",
+                       "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "77", "JOBS": json.dumps(hosted(commit)), "VERSION": VERSION, "REHEARSAL": "false", "SOURCE": commit,
                        "GITHUB_STEP_SUMMARY": str(self.root.parent / "summary.md"), **change}
         ended = 0
         with patch.dict(os.environ, {**os.environ, **environment}), patch.object(run, "ROOT", self.root), \
@@ -833,6 +1010,10 @@ class CommandTest(FlowCase):
         entry = records.parse((self.output / run.RECORD).read_bytes())
         merge = self.approve(entry)
         self.assertEqual(self.api.pulls[7]["body"].replace("\r\n", "\n"), (self.output / run.TEXT).read_text())
+        with patch.object(run, "read_expected_tests", lambda *args: {}):
+            self.assertIn("other test runs or minimums", self.call("approved", merge, "--output", self.output, code=1))
+        with patch.dict(self.api.pulls[7], body="Something else."):
+            self.assertIn("text of the release PR", self.call("approved", merge, "--output", self.output, code=1))
         # A record that the preparing workflow did not sign is refused.
         self.attested = 1
         approved = self.root.parent / "approved"
@@ -849,6 +1030,17 @@ class CommandTest(FlowCase):
         self.assertIn("no valid attestation", self.call("check", merge, "--output", self.root.parent / "p", code=1))
         self.attested = 0
         self.call("check", merge, "--output", self.root.parent / "p")
+
+    def test_main_moved_on_before_the_run_started(self):
+        later = self.commit({"later.txt": "x"})
+        for step in ("plan", "assemble"):
+            for rehearsal in ("true", "false"):
+                for source in (self.source, later[:12], ""):
+                    with self.subTest(step=step, rehearsal=rehearsal, source=source):
+                        self.assertIn("main has moved on", self.call(step, later, "--files", self.built, "--output",
+                                                                     self.output, code=1, SOURCE=source,
+                                                                     REHEARSAL=rehearsal))
+        self.assertFalse(self.output.exists())
 
     def test_rehearsal_writes_only_its_own_output(self):
         self.api.bypass[1] = 1

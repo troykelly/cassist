@@ -9,6 +9,10 @@ on:
         description: CalVer of the release, for example 2026.12.24.1-preview.1
         required: true
         type: string
+      commit:
+        description: The full source commit. Refused if main has moved on before this run started.
+        required: true
+        type: string
       rehearsal:
         description: Only try it. Signs nothing and creates no draft.
         type: boolean
@@ -24,6 +28,7 @@ concurrency:
 
 env:
   VERSION: ${{ inputs.version }}
+  SOURCE: ${{ inputs.commit }}
   REHEARSAL: ${{ inputs.rehearsal }}
 
 jobs:
@@ -54,9 +59,14 @@ jobs:
     with:
       version: ${{ inputs.version }}
 
+  # Two test jobs belong here, named like the jobs in release/flow/hosted-tests.json. Until they
+  # are connected, every real run is refused. See release/flow/README.md.
+
   record:
     name: Check the files and write the record
-    needs: build
+    needs: [build]
+    # Also runs after a failed test job, to refuse and to say why.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -74,6 +84,7 @@ jobs:
           path: ${{ runner.temp }}/built
       - run: python3 -I -B release/flow/run.py assemble --files "$RUNNER_TEMP/built" --output "$RUNNER_TEMP/release"
         env:
+          JOBS: ${{ toJSON(needs) }}
           GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

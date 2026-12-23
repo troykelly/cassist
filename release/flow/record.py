@@ -18,10 +18,17 @@ SUMS = "SHA256SUMS"
 INTEGRATION = "cassist-home-assistant.zip"
 ENGINES = {"engine-linux-amd64": ("amd64", "x86_64-unknown-linux-gnu"),
            "engine-linux-arm64": ("arm64", "aarch64-unknown-linux-gnu")}
+# Job name in release.yml: what it tests. The runs of each, with minimums, are in hosted-tests.json.
+HOSTED = {"integration_with_player": "Home Assistant integration against the real player",
+          "installed_player": "End to end with the installed player"}
+# True until that job takes the archive of the release. Then remove this.
+OWN_ENGINE = ("The test with the installed player builds its own player from the same commit. "
+              "So it does not test the player files listed above.")
+EXPECTED_TESTS = "release/flow/hosted-tests.json"
 CROSS = ("new_integration_previous_player", "previous_integration_new_player")
 NOTES = ("summary", "audience", "tested", "not_tested", "limits", "licences")
 RECORD = ("version", "channel", "commit", "previous", "targets", "not_included", "player_protocol",
-          "cross_version", "main_ahead", "run", "checks", "notes", "files")
+          "cross_version", "hosted_tests", "main_ahead", "run", "checks", "notes", "files")
 MAX_FILE = 256 * 1024**2
 MAX_JSON = 1024**2
 
@@ -164,6 +171,81 @@ def check_cross_version(evidence, *, version, commit, protocol, files, previous,
             "the cross-version check used other previous files")
 
 
+# The two test jobs that must run on the released commit
+
+def parse_expected_tests(data):
+    """{job: {output suffix: {name, minimum}}}. A minimum is None until a real run has confirmed it."""
+    value = decode(data, "expected tests")
+    schema(value, ("jobs",), "expected tests")
+    object_keys(value["jobs"], HOSTED, "expected tests")
+    for job, runs in value["jobs"].items():
+        _runs(job, runs)
+        for suffix, row in runs.items():
+            object_keys(row, ("name", "minimum"), f"{job}{suffix}")
+            _run_name(row["name"], f"{job}{suffix}")
+            if row["minimum"] is not None:
+                _number(row["minimum"], 1, f"{job}{suffix}: minimum")
+    return value["jobs"]
+
+
+def _runs(job, runs):
+    require(isinstance(runs, dict) and bool(runs) and all(re.fullmatch(r"[a-z0-9_]{0,40}", suffix) for suffix in runs),
+            f"{HOSTED[job]}: no usable list of runs")
+
+
+def _run_name(value, label):
+    require(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 .]{0,60}", value), f"{label}: unusable name")
+
+
+def hosted_result(job, answer, expected, commit):
+    """Turn what GitHub says about one job into its recorded result. Not run is the same as failed."""
+    title = HOSTED[job]
+    require(isinstance(answer, dict), f"{title}: did not run")
+    require(answer.get("result") == "success", f"{title}: failed, was cancelled or was skipped")
+    outputs = answer.get("outputs")
+    require(isinstance(outputs, dict), f"{title}: gave no result")
+    # A run that nobody expects has no minimum, so it is refused too.
+    unknown = {key for key in outputs if key.startswith("tests_")} - {
+        f"tests_{kind}{suffix}" for kind in ("run", "skipped") for suffix in expected}
+    require(not unknown, f"{title}: reports a run without a minimum: {', '.join(sorted(unknown))}")
+    runs = {}
+    for suffix, row in expected.items():
+        counts = {}
+        for kind in ("run", "skipped"):
+            value = outputs.get(f"tests_{kind}{suffix}")
+            require(isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}", value),
+                    f"{title}, {row['name']}: tests_{kind} is missing or not a number")
+            counts[f"tests_{kind}"] = int(value)
+        require(row["minimum"] is not None, f"{title}, {row['name']}: no minimum number of tests is confirmed")
+        runs[suffix] = {**row, **counts}
+    result = {"commit": outputs.get("commit"), "runs": runs}
+    _check_hosted(job, result, commit)
+    return result
+
+
+def _check_hosted(job, result, commit):
+    title = HOSTED[job]
+    object_keys(result, ("commit", "runs"), title)
+    require(result["commit"] == commit, f"{title}: ran on another commit")
+    _runs(job, result["runs"])
+    for row in result["runs"].values():
+        object_keys(row, ("name", "minimum", "tests_run", "tests_skipped"), title)
+        _run_name(row["name"], title)
+        label = f"{title}, {row['name']}"
+        for key, least in (("tests_run", 0), ("tests_skipped", 0), ("minimum", 1)):
+            _number(row[key], least, f"{label}: {key}")
+        require(row["tests_run"] >= row["minimum"],
+                f"{label}: only {row['tests_run']} of at least {row['minimum']} tests ran")
+        require(row["tests_skipped"] == 0, f"{label}: {row['tests_skipped']} tests were skipped")
+
+
+def check_expected_tests(record, expected):
+    """The record must have been judged by the runs and minimums of its own source commit."""
+    require({job: {suffix: {"name": row["name"], "minimum": row["minimum"]} for suffix, row in result["runs"].items()}
+             for job, result in record["hosted_tests"].items()} == expected,
+            "the record has other test runs or minimums than its source commit")
+
+
 def tried_files(record):
     return {name: row["sha256"] for name, row in record["files"].items() if name != SUMS}
 
@@ -209,6 +291,9 @@ def parse(data):
         except (TypeError, ValueError) as error:
             raise Invalid("previous release: invalid version") from error
         require(older, "the previous release is not older")
+    object_keys(record["hosted_tests"], HOSTED, "hosted tests")
+    for job, result in record["hosted_tests"].items():
+        _check_hosted(job, result, record["commit"])
     object_keys(record["main_ahead"], ("commit", "commits"), "main")
     _commit(record["main_ahead"]["commit"], "main")
     _number(record["main_ahead"]["commits"], 0, "main")
@@ -342,8 +427,13 @@ Built from commit `{record['commit']}`.
 
 
 def _checked(record, repository):
+    hosted = "\n".join(f"- {HOSTED[job]}, {row['name']}: {row['tests_run']} tests ran on this exact commit and passed, "
+                       f"{row['tests_skipped']} were skipped. At least {row['minimum']} had to run."
+                       for job, result in sorted(record["hosted_tests"].items())
+                       for _, row in sorted(result["runs"].items()))
     return f"""- On this exact commit, these checks passed: {', '.join(record['checks'])}.
 - The release build of this commit succeeded: [run {record['run']}](https://github.com/{repository}/actions/runs/{record['run']}).
+{hosted}
 - Each file has the version, commit and checksum shown here.
 - Both player files offer network control and contain the installer.
 - Player and integration use the same protocol: {_protocol_text(record)}"""
@@ -396,6 +486,7 @@ The workflow did not check these statements.
 **Known limits**
 
 {_list(notes['limits'])}
+- {OWN_ENGINE}
 
 **Licences**
 
