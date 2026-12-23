@@ -318,9 +318,12 @@ It does **not** protect against
   others on request, that is a way out;
 - a sound server, if you allow one: see [Sound](#sound);
 - signals: it can stop, slow down or disturb your other programs;
-- making a set-user-ID file in its own temporary folders or in `$XDG_RUNTIME_DIR/cassist`.
+- leaving a program that runs with your rights (a set-user-ID file) where it may write.
   systemd could forbid that, but only together with the way in which the player opens
-  music safely. Inside the service such a file gains nothing;
+  music safely, so no music would play. Without network control, such files can only be in
+  folders that other accounts of this computer cannot enter. With network control on, the
+  folder with the key is one more place: a program that took over the player could open
+  that folder, and another account of this computer could then run the file as you;
 - recording: a sound card that can record is within its reach;
 - a drive mounted later, even inside the music folder: it stays writable to the
   service until the service restarts;
