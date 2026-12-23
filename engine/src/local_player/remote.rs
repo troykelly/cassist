@@ -82,6 +82,15 @@ impl RemotePlayer {
             }),
             error: status.error,
             volume: status.volume.get(),
+            modes: ModesView {
+                repeat: match status.modes.repeat {
+                    Repeat::Off => "off",
+                    Repeat::All => "all",
+                    Repeat::One => "one",
+                },
+                shuffle: status.modes.shuffle,
+                applies: !status.queue.is_some_and(|queue| queue.fixed),
+            },
             tags: Some(status.tags).filter(|tags| *tags != Tags::NONE),
             jumps: status.seeks + status.clock_breaks,
             preparing,
@@ -113,6 +122,8 @@ impl RemotePlayer {
                 position_ms,
                 instance: Some(instance),
             },
+            RemoteCommand::Repeat(repeat) => Command::Repeat(repeat),
+            RemoteCommand::Shuffle(on) => Command::Shuffle(on),
             RemoteCommand::Volume(percent) => {
                 Command::Volume(percent.try_into().unwrap_or(Percent::FULL))
             }
@@ -337,6 +348,7 @@ pub(crate) struct Snapshot {
     pub(crate) error: Option<&'static str>,
     /// From 0 to 100, as it was set.
     pub(crate) volume: u8,
+    pub(crate) modes: ModesView,
     /// `None` if the file says nothing about itself, or not yet.
     pub(crate) tags: Option<Tags>,
     /// Rises with each seek, real pause, real resume and lost second. Not for
@@ -372,6 +384,16 @@ pub(crate) struct QueueView {
     pub(crate) truncated: bool,
 }
 
+/// How a folder goes on, as it was set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModesView {
+    /// `off`, `all` or `one`.
+    pub(crate) repeat: &'static str,
+    pub(crate) shuffle: bool,
+    /// Not for a book or an episode that plays.
+    pub(crate) applies: bool,
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) struct SkippedView {
     pub(crate) count: usize,
@@ -397,11 +419,14 @@ impl Snapshot {
             && self.skipped == earlier.skipped
             && self.error == earlier.error
             && self.volume == earlier.volume
+            && self.modes == earlier.modes
             && self.tags == earlier.tags
             && self.jumps == earlier.jumps
             && self.preparing == earlier.preparing
     }
 }
+
+pub(crate) use super::audio::Repeat;
 
 /// All but a play, which [`RemotePlayer::play`] takes.
 pub(crate) enum RemoteCommand {
@@ -417,6 +442,8 @@ pub(crate) enum RemoteCommand {
     },
     /// Above 100 counts as 100.
     Volume(u8),
+    Repeat(Repeat),
+    Shuffle(bool),
 }
 
 /// Not queued: it has no effect, now or later. A file it held is closed on
@@ -1301,6 +1328,11 @@ mod tests {
             }),
             error: None,
             volume: 100,
+            modes: ModesView {
+                repeat: "off",
+                shuffle: false,
+                applies: true,
+            },
             tags: None,
             jumps,
             preparing: None,

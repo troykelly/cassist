@@ -301,7 +301,7 @@ fn finish(shared: &Shared, number: u64, command: Result<Command, &'static str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_player::Scratch;
+    use crate::local_player::{audio::Repeat, Scratch};
 
     /// As after `begin`, but with nobody who copies anything.
     fn wait_for(shared: &Shared, entry: Entry) -> (u64, oneshot::Receiver<()>) {
@@ -390,11 +390,13 @@ mod tests {
         for command in [Command::Stop, track(&shared)] {
             let (number, mut ended) = wait_for(&shared, Entry::root());
             // The player takes only a few at a time.
-            let others: [fn() -> Command; 4] = [
+            let others: [fn() -> Command; 6] = [
                 || Command::Next,
                 || Command::Previous,
                 || Command::Resume,
                 || Command::Volume(40.try_into().unwrap()),
+                || Command::Repeat(Repeat::All),
+                || Command::Shuffle(true),
             ];
             for other in others {
                 until(|| hand_over(&shared, other()).is_ok());

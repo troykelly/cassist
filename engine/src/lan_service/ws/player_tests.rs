@@ -27,6 +27,11 @@ type Listed = Result<Box<dyn Listing>, &'static str>;
 type Ready = Result<Box<dyn Prepared>, Refusal>;
 const PAUSE: Option<Control> = Some(Control::Pause);
 const STOP: Option<Control> = Some(Control::Stop);
+const OFF: Modes = Modes {
+    repeat: "off",
+    shuffle: false,
+    applies: true,
+};
 const PLAY: Option<Control> = None;
 
 /// Whether this thread, or any other for long, has the authority locked.
@@ -99,6 +104,7 @@ impl Default for Show {
                 skipped: None,
                 error: None,
                 volume: Some(100),
+                modes: Some(OFF),
                 tags: None,
                 jumps: 0,
                 preparing: None,
@@ -1599,6 +1605,42 @@ fn only_a_client_that_negotiated_the_volume_knows_it() {
         peer.outcome(2, "accepted").await;
         rig.player.change(|show| show.event.volume = Some(40));
         assert_eq!(peer.event(&watch, 1).await["volume"], 40);
+    });
+}
+
+#[test]
+fn only_a_client_that_negotiated_them_knows_repeat_and_shuffle() {
+    const SHUFFLE: &str = r#"{"kind":"shuffle","on":true}"#;
+    let shuffled = Some(Modes {
+        shuffle: true,
+        ..OFF
+    });
+    let (rig, mut events) = Rig::new();
+    rig.connect(async |peer| {
+        let (watch, first) = peer.watch(1).await;
+        assert_eq!(first.get("modes"), None);
+        peer.ack(&watch, 0).await;
+        rig.player.change(|show| show.event.modes = shuffled);
+        time::sleep(Duration::from_millis(1_100)).await;
+        // Or an event would come before this answer.
+        peer.quiet(2).await;
+        for (id, body) in [(3, SHUFFLE), (4, r#"{"kind":"repeat","mode":"all"}"#)] {
+            peer.request(id, "localplayer.command", body).await;
+            peer.code(id, "invalid_request").await;
+        }
+    });
+    let admission = rig.admission(true).with_modes(true);
+    rig.connect_as(admission, WIDE, async |peer| {
+        let (watch, first) = peer.watch(1).await;
+        let expected = json!({"repeat": "off", "shuffle": true, "applies": true});
+        assert_eq!(first["modes"], expected);
+        peer.ack(&watch, 0).await;
+        peer.request(2, "localplayer.command", SHUFFLE).await;
+        let command = events.recv().await.unwrap();
+        command.answer(Some(Control::Shuffle(true)), Outcome::Accepted);
+        peer.outcome(2, "accepted").await;
+        rig.player.change(|show| show.event.modes = Some(OFF));
+        assert_eq!(peer.event(&watch, 1).await["modes"]["shuffle"], false);
     });
 }
 

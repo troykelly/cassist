@@ -101,6 +101,7 @@ impl Queue {
             position: self.current + 1,
             length: self.len(),
             truncated: self.folder.truncated,
+            fixed: self.folder.in_use.is_some(),
         }
     }
 
@@ -335,6 +336,7 @@ mod tests {
         let mut book = folder(20);
         book.in_use = Some(std::fs::File::open("/dev/null").unwrap());
         let mut queue = Queue::new(book, modes(Repeat::All, true));
+        assert!(queue.status().fixed && !self::queue(1).status().fixed);
         assert_eq!(play(&mut queue, 30), play(&mut self::queue(20), 30));
     }
 

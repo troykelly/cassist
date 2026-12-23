@@ -168,6 +168,7 @@ impl Engine {
             "Cassist-Player-Volume",
             "Cassist-Player-Tags",
             "Cassist-Player-Preparing",
+            "Cassist-Player-Modes",
         ] {
             assert_eq!(head.contains(header), more.contains(header), "{header}");
         }
@@ -342,7 +343,7 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
 
     let mut device = engine.open_with(
         &token,
-        "Cassist-Player-Volume: 1\r\nCassist-Player-Tags: 1\r\n",
+        "Cassist-Player-Volume: 1\r\nCassist-Player-Tags: 1\r\nCassist-Player-Modes: 1\r\n",
     );
     device.start_watch();
     assert_eq!(device.shown["state"], "stopped");
@@ -403,6 +404,12 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     device.until("the volume", |shown| shown["volume"] == 40);
     assert_eq!(device.shown["track"]["trackInstance"], instance);
     assert_eq!(fixture.status()["volume"], 40);
+
+    device.command(&json!({"kind": "repeat", "mode": "all"}));
+    device.until("the repeat", |shown| shown["modes"]["repeat"] == "all");
+    assert_eq!(device.shown["track"]["trackInstance"], instance);
+    assert_eq!(fixture.status()["repeat"], "all");
+    device.command(&json!({"kind": "repeat", "mode": "off"}));
 
     device.command(&json!({"kind": "next"}));
     device.until("the next track", |shown| {
