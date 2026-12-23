@@ -40,10 +40,10 @@ pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
 /// player has no lock at all.
 const NO_LIFELINE: &str = "no-lifeline";
 
-/// The limits for `aplay`, which the player never asks for: which calls it needs was
-/// only read in its sources, and in those of the ALSA library. No sound card has
-/// confirmed it. For tests, and for the measurement that is still missing.
-const UNMEASURED: &str = "unmeasured-output";
+/// The limits for `ffmpeg`.
+pub(super) const DECODER: &str = "decoder";
+/// The limits for `aplay`.
+pub(super) const OUTPUT: &str = "output";
 
 /// This system can never limit a helper. Nothing else ends like this, and a helper
 /// cannot bring it about.
@@ -53,22 +53,16 @@ const NOT_CONFINED: i32 = 125;
 /// It was limited, but its program cannot be run.
 const NOT_STARTED: i32 = 126;
 
-/// What comes before the path of `ffmpeg`. Must be used by the process that
-/// starts it, on a thread that outlives it.
-pub(super) fn decoder_arguments(lifelines: &[RawFd]) -> [String; 5] {
+/// What comes before the path of the program. `kind` is one of the two above. Must be
+/// used by the process that starts it, on a thread that outlives it.
+pub(super) fn arguments(kind: &str, lifelines: &[RawFd]) -> [String; 5] {
     let numbers: Vec<String> = lifelines.iter().map(RawFd::to_string).collect();
     let lifelines = match numbers.is_empty() {
         true => NO_LIFELINE.to_owned(),
         false => numbers.join(","),
     };
     let player = std::process::id().to_string();
-    [
-        "player".into(),
-        MODE.into(),
-        "decoder".into(),
-        player,
-        lifelines,
-    ]
+    ["player".into(), MODE.into(), kind.into(), player, lifelines]
 }
 
 /// Whether the launcher gave up, so that the helper never ran.
@@ -134,9 +128,8 @@ fn prepare(mut args: impl Iterator<Item = OsString>) -> Option<Command> {
     }
     close_all_but(&lifelines)?;
     let filter = match kind.to_str()? {
-        "decoder" => decoder_filter(&lifelines)?,
-        UNMEASURED => output_filter(&lifelines)?,
-        // `output` too, until what `aplay` needs is measured with real sound cards.
+        DECODER => decoder_filter(&lifelines)?,
+        OUTPUT => output_filter(&lifelines)?,
         _ => return None,
     };
     // This also sets `no_new_privs`, so no setuid program can shed the filter.
@@ -250,8 +243,9 @@ const NOTHING: u32 = 0;
 const SET: u32 = 1;
 const GET: u32 = 2;
 
-/// For `aplay` with a device that begins with `plughw:`. **Not measured**, but read in
-/// `aplay` 1.2.14 and in the ALSA library 1.2.8 and 1.2.14. None of these changes a
+/// For `aplay` with a device that begins with `plughw:`. Read in the sources of `aplay`
+/// and the ALSA library, 1.2.8 and 1.2.14. With 1.2.14 and a virtual card, nothing was
+/// refused, also while the library converted. **No physical card was tried.** None of these changes a
 /// volume or another setting of the card. **They do not prevent recording:** a device
 /// that was set up with them also records on a plain `read`.
 ///

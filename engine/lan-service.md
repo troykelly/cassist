@@ -125,11 +125,12 @@ revocation:
 ### Known limit: helpers of the same user
 
 The service does not protect the key and the store from other processes of its user. The
-[local player](../docs/local-player.md#limits-of-ffmpeg) closes its state directory and
+[local player](../docs/local-player.md#limits-of-ffmpeg-and-aplay) closes its state directory and
 starts `ffmpeg`, which parses files that nobody has checked, with a filter for system calls.
 A taken-over `ffmpeg` can then see the names in that directory, but reaches nothing inside.
 It cannot use a socket or start a process, also not through systemd or D-Bus, and it cannot
-change a file. The commands for pairing ask for something that it cannot do. On a system that
+change a file. `aplay` never gets such a file. It has a filter too, but can change existing files
+of its user, because it must open the sound card for writing. The commands for pairing ask for something that it cannot do. On a system that
 has no such filters, the service does not start, and `ffmpeg` runs without one, unless a key
 lies open: then no music plays.
 

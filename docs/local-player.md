@@ -81,12 +81,12 @@ Whoever has the key can pretend to be your player.
 
 | | Can it reach the key or pair a device? |
 | --- | --- |
-| `ffmpeg`, which reads your music files | Not while [its limits](#limits-of-ffmpeg) apply, even if a music file takes it over. They apply only when the player is started with `--state` |
-| `aplay`, which plays the sound | **Yes, if it is taken over:** it has no limits yet. It could also listen to a microphone on this computer. It gets only plain sound from the player, never a music file |
+| `ffmpeg`, which reads your music files | Not while [its limits](#limits-of-ffmpeg-and-aplay) apply, even if a music file takes it over. They apply only when the player is started with `--state` |
+| `aplay`, which plays the sound | Not directly while [its limits](#limits-of-ffmpeg-and-aplay) apply. **But if it is taken over, it could change other files of your user,** and what it leaves there may later run without limits. It could also listen to a microphone on this computer. It gets only plain sound from the player, never a music file |
 | Any other program of your user | **Yes.** The player cannot prevent that |
 
-A music file that takes over `ffmpeg` can also still read your other files. **Without network
-control, `ffmpeg` has no limits, and such a file can do anything that your user may do.** The
+A music file that takes over `ffmpeg` can also still read your other files. **Without
+`--state`, neither program has limits, and such a file can do anything that your user may do.** The
 installer's service narrows that for `ffmpeg` and `aplay`. A player started by hand does not
 have that, and the installer does not offer network control yet.
 
@@ -371,22 +371,40 @@ was stolen, do not restore it:** [make a new key](#if-the-key-may-be-known-to-ot
 #### If you used `default` or a sound server
 
 If you used network control with `default` or a sound server, it goes off with this version:
-`status` says `lan_sound_not_direct`. The music goes on, and your pairings are kept. To get
+`status` says `lan_sound_not_direct`. The music goes on, and your pairings are kept, but `aplay`
+has no limits then: a sound server cannot be reached with them. To get
 network control back, start the player with a `plughw:` device, as in the example above.
 
-#### Limits of ffmpeg
+#### Limits of ffmpeg and aplay
 
-With network control on, `ffmpeg` runs with limits: it can read files and decode, but not
-write, use the network, start programs, or reach the player. `aplay` has no such limits yet.
+With `--state`, both run with limits, `aplay` only with a `--device` that begins with
+`plughw:`. Network control needs such a device anyway.
 
-At its start, the player tries this out with its own samples of silence. If that fails,
-network control stays off until the next start: `lan_helpers_unclear`. The computer may just
-have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
+- **`ffmpeg`** can read files and decode, but not write, use the network, start programs, or
+  reach the player.
+- **`aplay`** can use the sound card, but not use the network, start programs, or reach the
+  player. It can still change existing files of your user, because a sound card is opened in
+  the same way. The installed service makes your home folder read-only against that. It can
+  also record from a microphone on this computer.
+
+If the limits for `aplay` cannot be set, there is no sound, and `status` says `output_limits`.
+Start the player again. If that does not help, start it without `--state` and `--lan-address`
+to hear music at once; read below first what that means for your key.
+
+**What was tried with `aplay`:** version 1.2.14 on Debian 13, x86-64, with ALSA's virtual
+loopback card, also while ALSA converted the sound. Nothing was refused. **Not tried:** any
+physical sound card, USB, HDMI, a Raspberry Pi, and version 1.2.8 of Debian 12, whose source
+needs the same calls. A rare card that takes each channel by itself and cannot be mapped into
+memory stays silent.
+
+At its start, the player tries out the limits of `ffmpeg` with its own samples of silence. If
+that fails, network control stays off until the next start: `lan_helpers_unclear`. The
+computer may just have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
 took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
 tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution, or start the
 player without `--state` and `--lan-address` to hear music at once.
 
-The limits are tested automatically with the `ffmpeg` of Ubuntu 24.04, on 64-bit ARM and
+The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64-bit ARM and
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
 with a real `ffmpeg` on Debian 12, on Debian 13 on x86-64, or on Raspberry Pi OS.
 
@@ -667,8 +685,8 @@ the [broadcast architecture](architecture.md).
 **`ffmpeg` and `aplay` are external programs.** The owner supplies both paths. The
 engine gains no codec or ALSA dependency, and neither program is bundled or distributed.
 Decoder faults stay in a separate process, but that process has the rights of the same
-user. Only with network control on does `ffmpeg` get [limits](#limits-of-ffmpeg) against a
-hostile file, and `aplay` has none yet. The cost is
+user. Only with `--state` do both get [limits](#limits-of-ffmpeg-and-aplay) against a
+hostile file. The cost is
 extra processes, and the installed `ffmpeg` must include decoders for the codecs above.
 
 **The folder queue is private to this player.** The [v1 API](../api/v1/README.md)

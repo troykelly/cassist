@@ -79,8 +79,8 @@ fn decoder(lifeline: &str) -> Command {
     helper("decoder", std::process::id(), lifeline)
 }
 
-/// The limits for `aplay`, which the player does not use yet.
-const OUTPUT: &str = "unmeasured-output";
+/// The limits for `aplay`.
+const OUTPUT: &str = "output";
 
 fn text(output: &Output) -> &str {
     std::str::from_utf8(&output.stdout).unwrap()
@@ -553,8 +553,7 @@ fn what_cannot_be_limited_is_not_started() {
         assert_eq!(text(&output), "", "started: {command:?}");
         output.status.code()
     };
-    // Not measured yet, unknown, not the parent, and no such open file.
-    assert_eq!(run(helper("output", this, "no-lifeline")), NOT_CONFINED);
+    // Unknown, not the parent, and no such open file.
     assert_eq!(run(helper("other", this, "no-lifeline")), NOT_CONFINED);
     assert_eq!(run(helper("decoder", 1, "no-lifeline")), NOT_CONFINED);
     // Number 3 is what the launcher itself opens next.

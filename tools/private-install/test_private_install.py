@@ -97,7 +97,7 @@ pairing_save_invalid pairing_save_no_space pairing_save_too_large pairing_save_u
 clock_behind clock_not_set restart_needed save_failed storage_full
 storage_slow unsaved_removal owner_not_confirmed state_directory_not_closed lan_helpers_not_protected state_directory_entered state_directory_opened state_directory_not_ready lan_sound_not_direct
 confirmation_unavailable lan_lock_unavailable
-decoder_limits lan_helpers_unclear lan_key_unprotected
+decoder_limits output_limits lan_helpers_unclear lan_key_unprotected
 backup_file_damaged backup_file_newer backup_file_unknown restore_key_exists restore_other_begun restore_pairings_present restore_unfinished
 backup_disk_failed backup_disk_full backup_disk_without_modes backup_file_exists backup_folder_missing backup_folder_refused backup_not_made backup_pairings_not_saved backup_spool_failed backup_spool_not_in_memory
 backup_disk_in_memory backup_file_missing backup_file_unreadable backup_inside_state restore_clock_wrong restore_folder_not_empty backup_not_noted
@@ -105,8 +105,8 @@ backup_pairings_damaged backup_pairings_newer
 address_changed identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
 '''.split())
 # Found by the same search, but not error names: states, a warning from "list", an
-# instruction to serde, and two words in the list of pairings.
-NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's'}
+# instruction to serde, two words in the list of pairings, and the two kinds of helper.
+NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's', 'decoder', 'output'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player status" ] || exit 64

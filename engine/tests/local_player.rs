@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use nix::{
+    libc,
     sys::{
         signal::{kill, Signal},
         stat::Mode,
@@ -160,6 +161,45 @@ with open(os.path.join(root, "heard"), "ab", buffering=0) as out:
         time.sleep(0.005)
 "#;
 
+/// The same without `block-output`, for a player with network control. That limits its
+/// output so much that Python cannot start, and that it can write to no file. But it
+/// can map one, so this puts the sound right into `heard`, and into `notes` numbers of
+/// eight bytes: how many bytes that are, how often it was started, how many sockets it
+/// had, and how often it could not make one because of its limits. From the ninth on
+/// come its process numbers.
+const CONFINED_APLAY: &str = r#"#!/usr/bin/perl
+use Fcntl;
+use Socket;
+my ($read, $pread, $mmap, $ppoll) = (READ, PREAD, MMAP, PPOLL);
+my $root = $0 =~ s{/[^/]*$}{}r;
+my $map = sub {
+    my ($name, $place, $size) = @_;
+    sysopen(my $file, "$root/$name", O_RDWR) or exit 3;
+    syscall($mmap, $place, $size, 3, 0x11, fileno($file), 0);
+    return $place;
+};
+my $heard = $map->('heard', 0x200000000, HEARD);
+my $notes = $map->('notes', 0x300000000, 4096);
+open(my $memory, '<', '/proc/self/mem') or exit 4;
+my $get = sub { unpack('Q<', unpack('P8', pack('J', $notes + 8 * shift))) };
+my $put = sub {
+    my ($at, $bytes) = ($_[0], pack('Q<', $_[1]));
+    syscall($pread, fileno($memory), $notes + 8 * $at, 8, unpack('J', pack('p', $bytes)));
+};
+my $starts = $get->(1);
+$put->(8 + $starts, $$);
+$put->(1, $starts + 1);
+$put->(2, $get->(2) + grep { (readlink "/proc/self/fd/$_" // '') =~ /^socket:/ } 0 .. 99);
+$put->(3, $get->(3) + 1) if !socket(my $any, PF_UNIX, SOCK_STREAM, 0) && $! == 38;
+my $total = $get->(0);
+while ((my $count = syscall($read, 0, $heard + $total, 9600)) > 0) {
+    $put->(0, $total += $count);
+    syscall($ppoll, 0, 0, pack('qq', 0, $count * 520), 0, 0);
+}
+"#;
+/// More than twenty minutes of sound. The file has holes, so it takes no such space.
+const HEARD: u64 = 1 << 28;
+
 /// One test at a time: a fork elsewhere could hold a new stub open for writing.
 static SERIAL: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -212,8 +252,46 @@ impl Fixture {
     }
 
     /// For a player with network control. Call it before the server starts.
-    fn use_confined_decoder(&self) {
+    fn use_confined_helpers(&self) {
         fs::write(self.path("ffmpeg"), CONFINED_FFMPEG).unwrap();
+        let mut aplay = CONFINED_APLAY.replace("HEARD", &HEARD.to_string());
+        for (name, number) in [
+            ("PREAD", libc::SYS_pread64),
+            ("READ", libc::SYS_read),
+            ("MMAP", libc::SYS_mmap),
+            ("PPOLL", libc::SYS_ppoll),
+        ] {
+            aplay = aplay.replace(name, &number.to_string());
+        }
+        fs::write(self.path("aplay"), aplay).unwrap();
+        for (name, size) in [("heard", HEARD), ("notes", 4_096)] {
+            let file = fs::File::create(self.path(name)).unwrap();
+            file.set_len(size).unwrap();
+        }
+    }
+
+    /// One of the numbers that `CONFINED_APLAY` keeps. `None` for the other stub.
+    fn note(&self, index: usize) -> Option<u64> {
+        let notes = fs::read(self.path("notes")).ok()?;
+        let (numbers, _) = notes.as_chunks::<8>();
+        Some(u64::from_le_bytes(numbers[index]))
+    }
+
+    /// How often the output was started, and how often with its limits.
+    fn outputs(&self) -> (usize, usize) {
+        let note = |index| self.note(index).map(|number| number as usize);
+        match note(1) {
+            Some(starts) => (starts, note(3).unwrap()),
+            None => (self.lines("aplay.log").len(), 0),
+        }
+    }
+
+    /// Every stub that could say so.
+    fn pids(&self) -> Vec<String> {
+        let mut pids = self.lines("pids");
+        let outputs = self.note(1).unwrap_or_default() as usize;
+        pids.extend((0..outputs).map(|index| self.note(8 + index).unwrap().to_string()));
+        pids
     }
 
     fn started() -> Self {
@@ -345,17 +423,28 @@ impl Fixture {
 
     /// Frames the output has received so far.
     fn heard_frames(&self) -> usize {
-        fs::metadata(self.path("heard")).map_or(0, |file| file.len() as usize / 4)
+        let length = || fs::metadata(self.path("heard")).map_or(0, |file| file.len());
+        self.note(0).unwrap_or_else(length) as usize / 4
+    }
+
+    /// The sound that the output has received after `from` frames.
+    fn received(&self, from: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let start = from as u64 * 4;
+        // Counted before it is read, or the rest of a longer file would be sound too.
+        let end = self.note(0).unwrap_or(u64::MAX);
+        if let Ok(mut file) = fs::File::open(self.path("heard")) {
+            file.seek(SeekFrom::Start(start)).unwrap();
+            let sound = file.take(end.saturating_sub(start));
+            BufReader::new(sound).read_to_end(&mut bytes).unwrap();
+        }
+        bytes
     }
 
     /// The content index of each frame received after `from`, or `None` for
     /// silence. Any sample that is neither fails the test.
     fn heard(&self, from: usize) -> Vec<Option<u64>> {
-        let mut bytes = Vec::new();
-        if let Ok(mut file) = fs::File::open(self.path("heard")) {
-            file.seek(SeekFrom::Start(from as u64 * 4)).unwrap();
-            file.read_to_end(&mut bytes).unwrap();
-        }
+        let bytes = self.received(from);
         let (frames, _) = bytes.as_chunks::<4>();
         frames
             .iter()
@@ -451,7 +540,8 @@ impl Fixture {
         // A decoder with limits cannot write its log.
         let logged = usize::from(self.options.is_empty());
         assert_eq!(self.lines("ffmpeg.log").len(), logged);
-        assert_eq!(self.lines("aplay.log").len(), 1);
+        // The output has limits exactly when the decoder has.
+        assert_eq!(self.outputs(), (1, 1 - logged));
         self.wait_for_signal();
         let runs = self.runs(0);
         assert_eq!((runs.len(), runs[0].start), (1, 0), "{runs:?}");
@@ -459,7 +549,7 @@ impl Fixture {
 
     /// Every stub started so far has exited and been reaped.
     fn children_gone(&self) -> bool {
-        self.lines("pids")
+        self.pids()
             .iter()
             .all(|pid| !Path::new("/proc").join(pid).exists())
     }
@@ -467,7 +557,7 @@ impl Fixture {
     /// Every stub started so far has exited. An orphan may stay a zombie where
     /// nothing reaps on behalf of its dead parent.
     fn children_ended(&self) -> bool {
-        self.lines("pids").iter().all(|pid| {
+        self.pids().iter().all(|pid| {
             let Ok(stat) = fs::read_to_string(Path::new("/proc").join(pid).join("stat")) else {
                 return true;
             };
@@ -1023,7 +1113,7 @@ fn refuses_bad_requests_without_disturbing_playback() {
 /// A player with network control on a free port, and that address.
 fn networked() -> (Fixture, String) {
     let mut fixture = Fixture::idle();
-    fixture.use_confined_decoder();
+    fixture.use_confined_helpers();
     let state = fixture.path("state");
     fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
     let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1117,10 +1207,49 @@ fn a_decoder_that_fails_with_its_limits_keeps_them() {
     assert_eq!(fs::metadata(&state).unwrap().mode() & 0o7777, 0o400);
     fixture.signal_server(Signal::SIGTERM);
     fixture.options.clear();
+    let (before, limited) = fixture.outputs();
     fixture.start();
     fixture.play_long_track();
+    // Neither of them has limits then.
+    assert_eq!(fixture.outputs(), (before + 1, limited));
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!state.join("identity/key.der").exists());
+}
+
+/// Such a device can need a sound server, which nobody reaches with the limits. So the
+/// music goes on without them, and network control stays off.
+#[test]
+fn an_output_that_is_not_direct_plays_without_limits_and_network_control() {
+    let (mut fixture, _) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    let server = fixture.spawn_server("default-children", "default");
+    fixture.server = Some(server);
+    fixture.wait("the reason", |fixture| {
+        let (answered, stdout, _) = fixture.client(&["status"]);
+        answered && stdout.contains("lan_sound_not_direct")
+    });
+    fixture.play_long_track();
+    assert_eq!(fixture.outputs(), (1, 0));
+}
+
+/// The launcher starts, but not what it should become.
+#[test]
+fn an_output_that_is_missing_is_named_also_with_limits() {
+    let (fixture, _) = networked();
+    fs::rename(fixture.path("aplay"), fixture.path("moved")).unwrap();
+    // Longer than the pipe, and over at once.
+    for length in [LONG, "1"] {
+        fixture.track("some.flac", length);
+        fixture.accept(&["play", "some.flac"]);
+        fixture.wait("the failure", |fixture| {
+            fixture.status()["state"] == "failed"
+        });
+        assert_eq!(fixture.status()["error"], "output_unavailable");
+    }
+    assert_eq!(fixture.outputs(), (0, 0));
+    fs::rename(fixture.path("moved"), fixture.path("aplay")).unwrap();
+    fixture.play_long_track();
+    assert_eq!(fixture.outputs(), (1, 1));
 }
 
 /// What a file that takes over the decoder would try first.
@@ -1156,7 +1285,7 @@ syswrite(STDOUT, pack('f<*', (0.5, 0.5) x $done));
     fixture.wait("the end", |fixture| fixture.status()["state"] == "stopped");
     // Silence can follow if the end of the decoder is noticed late.
     const SIGNAL: [u8; 4] = [0, 0x40, 0, 0x40];
-    let heard = fs::read(fixture.path("heard")).unwrap();
+    let heard = fixture.received(0);
     let (frames, rest) = heard.as_chunks::<4>();
     assert!(rest.is_empty());
     let mut told = frames.to_vec();
@@ -1544,19 +1673,17 @@ fn takes_the_listener_of_systemd_from_every_child_and_plays() {
     ] {
         let mut fixture = Fixture::idle();
         fixture.options = options.iter().map(ToString::to_string).collect();
-        fixture.use_confined_decoder();
+        fixture.use_confined_helpers();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         fixture.passed = Cell::new(passed.map(|(names, count)| (listener, names, count)));
         fixture.start();
         fixture.play_long_track();
-        let sockets = fixture.lines("sockets");
-        // With network control, the decoder has limits and cannot tell.
-        assert!(
-            sockets.len() > usize::from(options.is_empty()),
-            "{sockets:?}"
-        );
-        assert!(sockets.iter().all(String::is_empty), "{sockets:?}");
+        // With network control, both have limits. Then the decoder cannot tell.
+        let free = usize::from(options.is_empty());
+        assert_eq!(fixture.lines("sockets"), vec![""; free]);
+        assert_eq!(fixture.note(2), Some(0));
+        assert_eq!(fixture.outputs(), (1, 1 - free));
         if category.is_empty() {
             assert_eq!(fixture.status().get("lan"), None);
         } else {
@@ -1592,13 +1719,13 @@ fn bad_options_are_named_although_a_listener_was_passed() {
 }
 
 /// Network control cannot work here in three ways, and nobody can be told. The
-/// limits of the decoder apply all the same: the folder could appear later.
+/// limits of the helpers apply all the same: the folder could appear later.
 #[test]
 fn plays_if_nothing_can_be_reported() {
     // Shorter than every time limit of a start, so that none was waited for.
     const SOON: Duration = Duration::from_secs(4);
     let mut fixture = Fixture::idle();
-    fixture.use_confined_decoder();
+    fixture.use_confined_helpers();
     fixture.options = ["--state", "/nonexistent", "--lan-listener", "systemd"]
         .map(String::from)
         .into();
@@ -1616,6 +1743,7 @@ fn plays_if_nothing_can_be_reported() {
     )
     .unwrap();
     assert!(heard < SOON, "first sound after {heard:?}");
+    assert_eq!(fixture.outputs(), (1, 1));
 }
 
 #[test]

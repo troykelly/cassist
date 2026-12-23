@@ -48,6 +48,7 @@ OUTCOMES = {
     'list_truncated': ('never', 'no error; sets `truncated`', 'never'),
     **dict.fromkeys(('decoder_failed', 'decoder_unavailable', 'output_failed', 'output_unavailable'),
                     ('never', 'never', SAME)),
+    'output_limits': ('never', 'never', '`output_unavailable`'),
     **dict.fromkeys((
         'malformed_request', 'request_too_large', 'request_timed_out', 'invalid_arguments',
         'invalid_response', 'client_io', 'busy', 'not_running', 'wrong_user', 'already_running',
