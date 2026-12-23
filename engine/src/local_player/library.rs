@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read-only access confined to one library directory opened at startup.
 
-use super::audio::{Folder, Format, Track};
+use super::audio::{Folder, Format, Track, MAX_POSITION_MS};
 use nix::{
     errno::Errno,
     fcntl::{openat2, OFlag, OpenHow, ResolveFlag},
@@ -226,10 +226,21 @@ fn read_folder(directory: &File, path: &str) -> Result<(Folder, Option<Listing>)
         path: path.trim_end_matches('/').to_owned(),
         names,
         truncated: listing.truncated,
+        start: (0, 0),
         in_use,
     };
     let partial = listing.truncated || listing.unsupported_names > 0;
     Ok((folder, partial.then_some(listing)))
+}
+
+impl Folder {
+    /// Ignored if there is no such place: the names are not those that it was made for.
+    pub(super) fn begin_at(&mut self, start: Option<(usize, u64)>) {
+        let fits = |(file, position): &(usize, u64)| {
+            *file < self.names.len() && *position <= MAX_POSITION_MS
+        };
+        self.start = start.filter(fits).unwrap_or_default();
+    }
 }
 
 fn regular(file: File, format: Format, path: &str) -> Result<Track, &'static str> {

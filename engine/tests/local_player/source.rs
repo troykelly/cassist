@@ -27,12 +27,17 @@ fn answer(status: &str, body: impl Into<Vec<u8>>) -> Answer {
 struct Shelf {
     port: u16,
     certificate: Vec<u8>,
+    scheme: &'static str,
     answers: Arc<Mutex<HashMap<String, Answer>>>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Shelf {
     fn open() -> Self {
+        Self::speaking("https")
+    }
+
+    fn speaking(scheme: &'static str) -> Self {
         let made = rcgen::generate_simple_self_signed(vec!["books.invalid".into()]).unwrap();
         let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
         #[allow(deprecated)]
@@ -47,6 +52,7 @@ impl Shelf {
         let shelf = Self {
             port: listener.local_addr().unwrap().port(),
             certificate: made.cert.der().to_vec(),
+            scheme,
             answers: Arc::default(),
             asked: Arc::default(),
         };
@@ -61,7 +67,15 @@ impl Shelf {
                 // Others are answered while one connection is held open. A client that
                 // does not trust the certificate ends it early.
                 std::thread::spawn(move || {
-                    let _ = serve(StreamOwned::new(tls, socket), &answers, &asked);
+                    if scheme == "http" {
+                        let _ = serve(&mut { socket }, &answers, &asked);
+                        return;
+                    }
+                    let mut stream = StreamOwned::new(tls, socket);
+                    if serve(&mut stream, &answers, &asked).is_ok() {
+                        stream.conn.send_close_notify();
+                        let _ = stream.flush();
+                    }
                 });
             }
         });
@@ -129,7 +143,10 @@ impl Shelf {
         let mut command = fixture.command();
         command
             .args(["source", "add", "--address", "127.0.0.1", "--url"])
-            .arg(format!("https://books.invalid:{}/shelf", self.port))
+            .arg(format!(
+                "{}://books.invalid:{}/shelf",
+                self.scheme, self.port
+            ))
             .arg("--account")
             .arg(fixture.path(account))
             .args(more)
@@ -139,7 +156,7 @@ impl Shelf {
 }
 
 fn serve(
-    mut stream: StreamOwned<ServerConnection, TcpStream>,
+    stream: &mut (impl Read + Write),
     answers: &Mutex<HashMap<String, Answer>>,
     asked: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
@@ -154,7 +171,11 @@ fn serve(
     let allowed = head.contains(&format!("authorization: Bearer {KEY}\r\n"));
     let missing = answer("404 Not Found", "");
     let refused = answer("401 Unauthorized", "");
-    let known = answers.lock().unwrap().get(&path).cloned();
+    // Without a position of its own, an item has none.
+    let plain = path.split("&include=progress").next().unwrap();
+    let answers = answers.lock().unwrap();
+    let known = answers.get(&path).or(answers.get(plain)).cloned();
+    drop(answers);
     let answer = match allowed {
         true => known.unwrap_or(missing),
         false => refused,
@@ -166,7 +187,6 @@ fn serve(
         stream.flush()?;
         let _ = stream.read(&mut [0]);
     }
-    stream.conn.send_close_notify();
     stream.flush()
 }
 
@@ -665,14 +685,14 @@ fn a_device_browses_the_server_and_plays_a_book() {
     // It never starts by itself, only when asked again.
     until(&whole, json!({"outcome": "accepted"}));
     device.until("the book", |shown| {
-        shown["state"] == "playing" && shown["track"]["title"] == "1 one"
+        shown["state"] == "playing" && shown["track"]["title"] == "one"
     });
     assert_eq!(device.shown["queue"]["length"], 2);
     let second = play(&files["items"][1]["id"]);
     let reply = device.ask("localplayer.command", &second);
     assert_eq!(reply, json!({"outcome": "accepted"}));
     device.until("the second file", |shown| {
-        shown["track"]["title"] == "2 two" && shown["queue"].is_null()
+        shown["track"]["title"] == "two" && shown["queue"].is_null()
     });
 
     // One more file at the server moves the others, but this is still the same one.
@@ -690,7 +710,13 @@ fn a_device_browses_the_server_and_plays_a_book() {
         }
     };
     until(&second);
-    device.until("the same file", |shown| shown["track"]["title"] == "3 two");
+    // The third one by now, which only the owner sees.
+    fixture.wait("the same file", |fixture| {
+        let status = fixture.status();
+        status["track"]
+            .as_str()
+            .is_some_and(|track| track.ends_with("/3 two.flac"))
+    });
 
     // A copy that hangs keeps only what is not copied yet from being played.
     shelf.set(
@@ -747,4 +773,126 @@ fn a_device_browses_the_server_and_plays_a_book() {
     let root = device.ask("localplayer.browse", &json!({}));
     assert_eq!(root["items"].as_array().unwrap().len(), 2);
     assert_eq!(fixture.status()["state"], "playing");
+}
+
+/// At the place that the server has, which this never changes.
+#[test]
+fn a_book_begins_where_the_account_stopped() {
+    let shelf = Shelf::open();
+    let mut fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.start();
+    // 6,000 seconds each, as the files themselves have it.
+    let tracks: Vec<_> = (0..3)
+        .map(|index| {
+            json!({"ino": format!("1{index}"), "title": format!("{index}.flac"),
+                   "mimeType": "audio/flac", "startOffset": index * 6_000, "duration": 6_000})
+        })
+        .collect();
+    for index in 0..3 {
+        shelf.file(
+            &format!("1{index}"),
+            answer("200 OK", format!("fLaC {LONG}")),
+        );
+    }
+    let stopped_at = |time: f64, finished: bool| {
+        shelf.set(
+            &format!("{BOOK}&include=progress"),
+            json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+                   "media": {"tracks": tracks},
+                   "userMediaProgress": {"libraryItemId": "book-1", "episodeId": null,
+                       "duration": 18_000, "progress": 0.4, "currentTime": time,
+                       "lastUpdate": 1, "isFinished": finished}}),
+        );
+    };
+    let play = |more: &[&str]| {
+        // Otherwise the end of what played before is taken for the beginning.
+        fixture.accept(&["stop"]);
+        fixture.wait("silence", Fixture::children_gone);
+        let before = fixture.heard_frames();
+        let (played, _, stderr) = ask(&fixture, &[&["play"], more, &["book-1"]].concat());
+        assert!(played, "{stderr}");
+        fixture.wait("content", |fixture| {
+            fixture.heard(before).iter().any(Option::is_some)
+        });
+        let status = fixture.status();
+        let first = fixture.heard(before).into_iter().flatten().next().unwrap();
+        (status["queuePosition"].as_u64().unwrap(), first / 48)
+    };
+    stopped_at(7_234.5, false);
+    // The second file, and not from its start.
+    assert_eq!(play(&[]), (2, 1_234_500));
+    assert!(fixture.position() >= 1_234_500);
+    assert_eq!(play(&["--from-start"]), (1, 0));
+    // The next one begins at its start.
+    assert_eq!(play(&[]), (2, 1_234_500));
+    fixture.accept(&["next"]);
+    fixture.wait("the third file", |fixture| {
+        let status = fixture.status();
+        status["queuePosition"] == 3 && status["renderedPositionMs"].as_u64() < Some(1_000_000)
+    });
+    stopped_at(7_234.5, true);
+    assert_eq!(play(&[]), (1, 0));
+    let asked = shelf.asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|path| !path.contains("/me/")));
+}
+
+/// Only if the owner says so, and only within the own network.
+#[test]
+fn a_server_without_encryption_needs_a_word_of_the_owner() {
+    const ALLOW: &str = "--allow-plain-http";
+    let shelf = Shelf::speaking("http");
+    let fixture = Fixture::idle();
+    let account = fixture.path("account");
+    let (saved, _, stderr) = shelf.add_with(&fixture, "account", KEY, &[]);
+    assert!(!saved && stderr.contains(ALLOW), "{stderr}");
+    assert!(stderr.contains("anybody in your network can read the API key"));
+    // An address of nobody, outside every private network.
+    let (saved, _, stderr) = {
+        let mut command = fixture.command();
+        command.args(["source", "add", ALLOW, "--address", "192.0.2.1", "--url"]);
+        command.arg("http://books.invalid").arg("--account");
+        let key = fs::File::open(fixture.path("key")).unwrap();
+        command.arg(&account).stdin(key);
+        texts(command)
+    };
+    assert!(!saved && stderr.contains("not private"), "{stderr}");
+    assert!(shelf.asked.lock().unwrap().is_empty() && !account.exists());
+
+    const WARNING: &str = "Without encryption, anybody in your network can read the API key";
+    // The key is sent before the server can refuse it, so the warning comes first.
+    let (saved, _, stderr) = shelf.add_with(&fixture, "account", "wrong", &[ALLOW]);
+    assert!(!saved && stderr.starts_with(WARNING), "{stderr}");
+    assert!(stderr.contains("refused the API key"), "{stderr}");
+    let (saved, _, stderr) = shelf.add_with(&fixture, "account", KEY, &[ALLOW]);
+    assert!(saved && stderr.starts_with(WARNING), "{stderr}");
+    shelf.book(&[("11", "one.flac", "audio/flac")]);
+    shelf.file("11", answer("200 OK", "fLaC 24000"));
+    let (copied, _, stderr) = fetch(&fixture, "book");
+    assert!(copied, "{stderr}");
+    // Where the server sends it, there is no encryption either.
+    let away = format!("http://127.0.0.1:{}/shelf/other", shelf.port);
+    let head = format!("HTTP/1.1 302 Found\r\nLocation: {away}\r\nContent-Length: 0\r\n\r\n");
+    shelf.file(
+        "11",
+        Answer {
+            head,
+            body: Vec::new(),
+        },
+    );
+    let (copied, _, stderr) = fetch(&fixture, "again");
+    assert!(!copied && stderr.contains("another address"), "{stderr}");
+    let asked = shelf.asked.lock().unwrap().clone();
+    assert!(!asked.iter().any(|path| path == "/shelf/other"));
+    let file = fixture.path("library/book/1 one.flac");
+    assert_eq!(fs::read_to_string(file).unwrap(), "fLaC 24000");
+
+    // Not a way round a certificate, and never a second try after one.
+    let shelf = Shelf::open();
+    let (saved, _, stderr) = shelf.add_with(&fixture, "other", KEY, &[ALLOW]);
+    assert!(!saved && stderr.contains("only for an address"), "{stderr}");
+    assert!(shelf.asked.lock().unwrap().is_empty());
 }

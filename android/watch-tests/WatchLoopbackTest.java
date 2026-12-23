@@ -374,7 +374,7 @@ public final class WatchLoopbackTest {
                 check(sent.await(3, TimeUnit.SECONDS) && lane.isEmpty());
                 binding.invalidate();
                 drain(lane); // Bounded drain timeout is far shorter than Retry-After.
-                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.UNAVAILABLE);
+                check(states.get(states.size() - 1).stage() == ForegroundLibrary.Stage.PAIR_UNCERTAIN);
                 check(!foreground.connect(selection));
             }
             peer.get(4, TimeUnit.SECONDS);

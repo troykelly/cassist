@@ -7,21 +7,33 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import tarfile
+import tempfile
 
 from release.ha_integration import Refused, require, write_new
 from release.versions import Version
 
 PLATFORMS = {"aarch64-unknown-linux-gnu": ("arm64", 183), "x86_64-unknown-linux-gnu": ("amd64", 62)}
-# In this order. The installer will be added here, with `installer_sha256`.
-MODES = {"cassist-engine": 0o755, "release.json": 0o644, "LICENSE": 0o644,
+# In this order.
+MODES = {"cassist-engine": 0o755, "install": 0o755, "release.json": 0o644, "LICENSE": 0o644,
          "THIRD-PARTY-NOTICES.txt": 0o644, "rust-sbom.json": 0o644}
 INPUTS = [name for name in MODES if name != "release.json"]
-# By hand. Later, it is to follow what the packed engine says to `player capabilities`.
-NETWORK_CONTROL = False
+CAPABLE = {"schema": 2, "lanListener": True, "helperLimits": {"decoder": True, "output": True}}
 COMMIT = re.compile(r"[0-9a-f]{64}")
 MAX_FILE = 64 * 1024**2
 BLOCK = 512
+
+
+def network_control(engine):
+    """What this engine says on this computer, which must have its processor. Anything unexpected counts as no."""
+    try:
+        done = subprocess.run([engine, "player", "capabilities"], capture_output=True, text=True, timeout=30)
+        # As text, because Python takes 1 for True.
+        same = json.dumps(json.loads(done.stdout), sort_keys=True) == json.dumps(CAPABLE, sort_keys=True)
+        return done.returncode == 0 and same
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def folder_name(version, target):
@@ -39,19 +51,19 @@ def check_files(files, commit, target):
     require((sbom.get("commit"), sbom.get("target")) == (commit, target), "the SBOM is of another build")
 
 
-def release_json(engine, version, commit, target):
+def release_json(files, version, commit, target, control):
     require(COMMIT.fullmatch(commit) is not None, "the full commit is needed")
     return (json.dumps({
         "schema": 1, "version": str(version), "commit": commit, "target": target,
-        "sha256": hashlib.sha256(engine).hexdigest(), "network_control": NETWORK_CONTROL,
-        "installer_sha256": None}, indent=2) + "\n").encode()
+        "sha256": hashlib.sha256(files["cassist-engine"]).hexdigest(), "network_control": control,
+        "installer_sha256": hashlib.sha256(files["install"]).hexdigest()}, indent=2) + "\n").encode()
 
 
-def pack(files, version, commit, target):
+def pack(files, version, commit, target, control):
     """The same input gives the same bytes."""
     folder = folder_name(version, target)
     check_files(files, commit, target)
-    files = {**files, "release.json": release_json(files["cassist-engine"], version, commit, target)}
+    files = {**files, "release.json": release_json(files, version, commit, target, control)}
     output = io.BytesIO()
 
     def header(name, kind, mode, size=0):
@@ -95,7 +107,9 @@ def unpack(data, version, commit, target):
         files[name] = take(size)
         require(not any(take(-size % BLOCK)), "unexpected padding")
     require(data[position:] == bytes(2 * BLOCK), "unexpected end")
-    require(files.pop("release.json") == release_json(files["cassist-engine"], version, commit, target),
+    about = files.pop("release.json")
+    control = json.loads(about)["network_control"]
+    require(type(control) is bool and about == release_json(files, version, commit, target, control),
             "release.json does not match")
     check_files(files, commit, target)
     return files
@@ -119,12 +133,17 @@ def main():
                     and all((args.input / name).is_file() and not (args.input / name).is_symlink() for name in INPUTS),
                     "not exactly the expected files")
             files = {name: (args.input / name).read_bytes() for name in INPUTS}
-            data = pack(files, version, args.commit, args.target)
+            with tempfile.TemporaryDirectory() as scratch:
+                engine = Path(scratch, "cassist-engine")
+                engine.write_bytes(files["cassist-engine"])
+                engine.chmod(0o755)
+                control = network_control(engine)
+            data = pack(files, version, args.commit, args.target, control)
             require(unpack(data, version, args.commit, args.target) == files, "the archive reads back differently")
             write_new(path, data)
         data = path.read_bytes()
         unpack(data, version, args.commit, args.target)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"Engine archive refused: {error if isinstance(error, Refused) else type(error).__name__}\n")
     print(json.dumps({"asset": path.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}))
 

@@ -21,6 +21,7 @@ from release.ha_integration import require, write_new
 from release.rights.engine import TARGETS, canonical, collect, committed_input, notice_text, require_clean
 
 GLIBC = (2, 36)  # Debian 12
+INSTALLER = "tools/private-install/private_install.py"  # `install` in the archive
 # Code in zune-jpeg comes from stb, on terms that are not settled. The engine does not call it.
 NOT_LINKED = ("zune-core@", "zune-jpeg@")
 # Reviewed for Rust 1.100.0. Its own notices leave out four packages. The texts of `adler2` and
@@ -160,7 +161,7 @@ def third_party(sbom, texts, std):
     require(set(STD_ALSO) <= set(keys) and all(any(key.startswith(name) for key in keys) for name in NOT_LINKED),
             "the engine's packages have changed: review the notices")
     parts = ["Notices for the software in cassist-engine\n\n"
-             "cassist-engine itself is under the Apache License 2.0: see LICENSE.\n\n"
+             "cassist-engine and install are under the Apache License 2.0: see LICENSE.\n\n"
              "Below are the notices of every other package that the build uses, even if little or nothing of it is\n"
              "in the program, and those of Rust's standard library. Where a package offers a choice of licences,\n"
              "'selected' names the one used here.\n\n"
@@ -216,7 +217,7 @@ def main():
 
         notices = third_party(sbom, texts, std_notices(sysroot, read))
         args.output.mkdir()
-        for name, data in {"cassist-engine": engine, "LICENSE": licence, "THIRD-PARTY-NOTICES.txt": notices,
+        for name, data in {"cassist-engine": engine, "install": read(INSTALLER), "LICENSE": licence, "THIRD-PARTY-NOTICES.txt": notices,
                            "rust-sbom.json": canonical(released(sbom))}.items():
             write_new(args.output / name, data)
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:

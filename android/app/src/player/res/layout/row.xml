@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/row"
+    android:drawablePadding="14dp"
+    android:drawableTint="@color/accent"
+    android:gravity="center_vertical"
+    android:minHeight="56dp"
+    android:paddingHorizontal="20dp"
+    android:paddingVertical="10dp"
+    android:textColor="@color/ink"
+    android:textSize="16sp" />

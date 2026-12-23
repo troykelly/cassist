@@ -142,6 +142,8 @@ pub(super) struct Folder {
     pub(super) names: Vec<String>,
     /// The directory holds more than was read into `names`.
     pub(super) truncated: bool,
+    /// Which of the names to begin with, from 0, and at how many milliseconds.
+    pub(super) start: (usize, u64),
     /// Holds a lock that keeps a copy from being removed while it plays.
     #[allow(dead_code, reason = "held for its lock")]
     pub(super) in_use: Option<File>,

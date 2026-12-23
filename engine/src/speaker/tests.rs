@@ -124,6 +124,48 @@ fn takes_only_complete_options() {
     }
 }
 
+#[test]
+fn takes_one_correction_within_limits() {
+    let parse = |more: &[&str]| {
+        let good = ["--from", "192.168.1.20:5004", "--device", "plughw:0,0"];
+        let args = [&good[..], &["--aplay", "/usr/bin/aplay"], more].concat();
+        options(args.iter().map(OsString::from)).map(|options| options.earlier_ns)
+    };
+    let ms = MS as i64;
+    assert_eq!(parse(&[]), Ok(0));
+    assert_eq!(parse(&["--earlier", "35"]), Ok(35 * ms));
+    assert_eq!(parse(&["--later", "200"]), Ok(-200 * ms));
+    assert_eq!(parse(&["--earlier", "0"]), Ok(0));
+    assert_eq!(parse(&["--earlier", "5", "--later", "5"]), Err(USAGE));
+    for refused in ["201", "-1", "1.5", "", "ten"] {
+        assert_eq!(
+            parse(&["--later", refused]),
+            Err("shift_refused"),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn the_largest_corrections_still_find_their_music() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    for shift in [-MAX_SHIFT_MS, -30, 30, MAX_SHIFT_MS] {
+        let shift = shift * MS as i64;
+        let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+        speaker.stream.earlier_ns = shift;
+        run(&responder, &mut [&mut speaker], 5, &[]);
+        // Without a correction, the music begins half a second after the player did.
+        let first = speaker.heard.iter().find(|(_, value)| *value != 0);
+        let begins = LEAD_NS as f64 - shift as f64;
+        assert!((first.unwrap().0 - begins).abs() < 1e6, "{shift}");
+        let late = speaker.late();
+        assert!(late.len() > 3 * 47_000, "{}", late.len());
+        for (at, late) in late {
+            assert!(late.abs() <= 1.5, "{shift}: {late} frames at {at}");
+        }
+    }
+}
+
 const TIMELINE: Timeline = Timeline {
     ssrc: 9,
     // Both wrap during the tests.
@@ -177,6 +219,7 @@ impl Imitation {
             stream: Stream {
                 follower,
                 buffer: Buffer::new(),
+                earlier_ns: 0,
                 cursor: None,
                 error_ns: 0,
                 speed: Speed::default(),
@@ -227,14 +270,14 @@ impl Imitation {
         }
     }
 
-    /// By how many frames each audible sample is late. Leaves out the few around
-    /// the start of a climb, where the curve overshoots.
+    /// By how many frames each audible sample is late, apart from the correction. Leaves
+    /// out the few around the start of a climb, where the curve overshoots.
     fn late(&self) -> Vec<(f64, f64)> {
         // The first sound fades in, and so does a climb at its start.
         let first = self.heard.iter().position(|(_, value)| *value != 0);
         let mut late = Vec::new();
         for &(at, value) in &self.heard[first.unwrap_or(0) + 80..] {
-            let due = (at - LEAD_NS as f64) * 48_000.0 / 1e9;
+            let due = (at + self.stream.earlier_ns as f64 - LEAD_NS as f64) * 48_000.0 / 1e9;
             let place = due.rem_euclid(CLIMB as f64);
             let edge = !(300.0..CLIMB as f64 - 300.0).contains(&place);
             if value != 0 && !edge {
@@ -320,6 +363,7 @@ fn unconnected() -> Speaker {
         from,
         aplay: "/nonexistent".into(),
         device: "plughw:none".into(),
+        earlier_ns: 7,
     };
     Speaker::new(options).unwrap()
 }
@@ -327,6 +371,8 @@ fn unconnected() -> Speaker {
 #[test]
 fn says_a_worse_word_at_once_and_a_better_one_when_it_lasts() {
     let mut speaker = unconnected();
+    // The correction of the owner arrives where it is used.
+    assert_eq!(speaker.stream.earlier_ns, 7);
     speaker.reported = "waiting_for_player";
     let mut told = Vec::new();
     // Seconds, and by how many milliseconds the time can be wrong.
@@ -580,6 +626,7 @@ fn a_packet_that_waited_beside_an_answer_is_not_lost() {
         from,
         aplay: "/nonexistent".into(),
         device: "plughw:none".into(),
+        earlier_ns: 0,
     };
     let mut speaker = Speaker::new(options).unwrap();
     // No output: the launcher of `aplay` is the engine, not this test program.
@@ -628,6 +675,7 @@ fn is_repaired() -> bool {
         from,
         aplay: "/nonexistent".into(),
         device: "plughw:none".into(),
+        earlier_ns: 0,
     };
     let mut speaker = Speaker::new(options).unwrap();
     speaker.start_at = u64::MAX;

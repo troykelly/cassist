@@ -130,6 +130,7 @@ mod tests {
             path: "album".into(),
             names: (0..length).map(|index| format!("{index}.flac")).collect(),
             truncated: false,
+            start: (0, 0),
             in_use: None,
         })
     }

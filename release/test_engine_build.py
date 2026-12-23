@@ -115,6 +115,7 @@ class BuildTests(unittest.TestCase):
         notices = third_party(sbom, texts, b"standard library")
         for key in keys:
             self.assertEqual(f"text of {key}".encode() in notices, not key.startswith("zune"))
+        self.assertIn(b"\n\ncassist-engine and install are under the Apache License 2.0: see LICENSE.\n", notices)
         self.assertTrue(notices.endswith(b"standard library"))
         self.assertIn(b"\nadler2@2.0.1, miniz_oxide@0.9.1, ring@0.17.14; Rust's", notices)
         self.assertIn(b"Scrt1.o is from\nversion 2.41.", notices)
@@ -169,6 +170,7 @@ class BuildTests(unittest.TestCase):
         loaded = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, check=True, capture_output=True, text=True)
         modules = [path.removeprefix(f"{ROOT}/") for path in loaded.stdout.splitlines() if path.startswith(f"{ROOT}/")]
         self.assertIn("release/rights/engine.py", modules)
+        modules.append(engine_build.INSTALLER)
         self.assertEqual([path for path in modules if not any(re.fullmatch(one, path) for one in filters)
                           and (ROOT / path).stat().st_size], [])
 
@@ -189,7 +191,9 @@ class BuildTests(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as scratch, \
                     patch.object(engine_build, "collect", return_value=(sbom, b"licence", dict.fromkeys(keys, {}))), \
-                    patch.object(engine_build, "require_clean"), patch.object(engine_build, "std_notices", return_value=b"std"), \
+                    patch.object(engine_build, "require_clean"), \
+                    patch.object(engine_build, "committed_input", lambda root, commit, name: f"{name} of {commit}".encode()), \
+                    patch.object(engine_build, "std_notices", return_value=b"std"), \
                     patch.object(engine_build.subprocess, "run", run), patch("builtins.print"), \
                     patch.object(engine_build.subprocess, "check_output", lambda command, **_: libc if "dpkg" in command[0] else "/"), \
                     patch.object(sys, "argv", ["x", "--commit", "c", "--target", target, "--output", f"{scratch}/out"]), \
@@ -198,13 +202,15 @@ class BuildTests(unittest.TestCase):
                     engine_build.main()
                 except SystemExit as error:
                     self.assertEqual(error.code, 1)
-                return {path.name for path in Path(scratch).glob("out/*")}
+                return {path.name: path.read_bytes() for path in Path(scratch).glob("out/*")}
 
-        self.assertEqual(build(), {"cassist-engine", "LICENSE", "THIRD-PARTY-NOTICES.txt", "rust-sbom.json"})
+        built = build()
+        self.assertEqual(built.keys(), {"cassist-engine", "install", "LICENSE", "THIRD-PARTY-NOTICES.txt", "rust-sbom.json"})
+        self.assertEqual(built["install"], b"tools/private-install/private_install.py of c")
         for change in ({"libc": "2.36-9+deb12u99"}, {"engine": b"\0_start\0zune"}, {"glibc": "Name: GLIBC_2.37"},
                        {"text": lld_map()[:-9]}):
             with self.subTest(change=str(change)[:60]):
-                self.assertEqual(build(**change), set())
+                self.assertEqual(build(**change), {})
 
     def test_committed_texts(self):
         self.assertEqual({path.name for path in (UPSTREAM / "rust-std-1.100.0").iterdir()}, set(STD_TEXTS))

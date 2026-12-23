@@ -20,6 +20,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import shutil
 import signal
 import ssl
 import struct
@@ -27,6 +28,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from release.engine_archive import network_control
 
 LIMIT = 30
 RATE = 48000
@@ -209,15 +212,37 @@ def trial(engine, root, runtime, run, fault=None):
     print(f"{RUNS[run]}: {len(sound) // 4} frames exact, silence {before:.3f} s before and {after:.3f} s after", flush=True)
 
 
+def check_folder(folder):
+    """The unpacked release, as its user finds it."""
+    promised, found = json.loads((folder / "release.json").read_text())["network_control"], network_control(folder / "cassist-engine")
+    require(promised is found, f"release.json says {promised} about network control, and the engine {found}")
+    print(f"release.json and the engine agree: network control {found}", flush=True)
+
+    def check(where):
+        return subprocess.run(["./install", "check"], cwd=where, capture_output=True, text=True, timeout=2 * LIMIT)
+
+    done = check(folder)
+    require(done.returncode == 0, f"./install check: exit {done.returncode}: {done.stderr.strip()}")
+    print(f"./install check: {done.stdout.strip()}", flush=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        damaged = Path(shutil.copytree(folder, Path(scratch, "damaged")))
+        with (damaged / "cassist-engine").open("r+b") as file:
+            file.seek(-1, os.SEEK_END)
+            last = file.read(1)[0]
+            file.seek(-1, os.SEEK_END)
+            file.write(bytes([last ^ 1]))
+        done = check(damaged)
+        require(done.returncode == 2 and "cassist-engine in this folder is missing, or is not the one" in done.stderr,
+                f"./install check did not notice a damaged engine: exit {done.returncode}")
+    print("./install check noticed a damaged engine", flush=True)
+
+
 def main():
     require(os.getuid() != 0, "run as an ordinary user")
     require('VERSION_ID="12"' in Path("/etc/os-release").read_text(), "Debian 12 is needed")
     engine = os.path.realpath(sys.argv[1])
 
-    # Without a player. This line is only shown: network_control in release.json does not follow it yet.
-    answer = subprocess.run([engine, "player", "capabilities"], capture_output=True, text=True, check=True, timeout=LIMIT)
-    json.loads(answer.stdout)
-    print(f"player capabilities: {answer.stdout.strip()}", flush=True)
+    check_folder(Path(engine).parent)
 
     def play(run, fault=None):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory(dir="/dev/shm") as runtime:

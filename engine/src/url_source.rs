@@ -81,6 +81,15 @@ pub struct OriginRule {
 }
 
 impl OriginRule {
+    /// Whether it is a plain HTTP server in a private network, or on this computer.
+    pub(crate) fn allows_plain_http(&self) -> bool {
+        let private = match self.address.ip() {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+        };
+        private && matches!(&self.origin, Origin::Tuple(scheme, _, _) if scheme == "http")
+    }
+
     pub(crate) fn destination(&self, url: &Url) -> Option<SocketAddr> {
         (self.origin == url.origin()).then_some(self.address)
     }
@@ -233,6 +242,33 @@ impl HttpSource {
         private: PrivateHeaders,
         limits: Limits,
     ) -> Result<Self, Error> {
+        Self::build(initial, origins, tls, private, limits, false)
+    }
+
+    /// Sends the private headers without encryption, so everybody on the way can read
+    /// them. Only for an owner who has agreed to that for this very server, only over
+    /// plain HTTP, only to one private address, and without redirects.
+    pub(crate) fn authorize_in_the_clear(
+        initial: &str,
+        rule: OriginRule,
+        private: PrivateHeaders,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        if !rule.allows_plain_http() {
+            return Err(Error::InvalidPolicy);
+        }
+        let source = Self::build(initial, vec![rule], None, private, limits, true)?;
+        Ok(source.without_redirects())
+    }
+
+    fn build(
+        initial: &str,
+        origins: Vec<OriginRule>,
+        tls: Option<HttpsTrust>,
+        private: PrivateHeaders,
+        limits: Limits,
+        in_the_clear: bool,
+    ) -> Result<Self, Error> {
         let initial = parse_absolute(initial)?;
         if origins.is_empty()
             || origins.len() > MAX_ORIGINS
@@ -244,7 +280,7 @@ impl HttpSource {
                         && matches!(&rule.origin, Origin::Tuple(scheme, _, _) if scheme == "https"))
             })
             || private.emby_token.is_some()
-            || (!private.is_empty() && initial.scheme() != "https")
+            || (!private.is_empty() && initial.scheme() != "https" && !in_the_clear)
             || limits.open.is_zero()
             || limits.open > MAX_WAIT
             || limits.read.is_zero()
@@ -685,16 +721,23 @@ async fn send(
 /// One authenticated, deadline-bounded provider API hop. No redirects, retries,
 /// proxies, DNS or returned headers. Only GET 200 is consumed as JSON bytes;
 /// PATCH status and all error statuses drop the connection without reading bodies.
+///
+/// Without `tls`, the private headers are sent in the clear: see
+/// [`HttpSource::authorize_in_the_clear`].
 pub(crate) async fn provider_json(
     url: &Url,
     rule: &OriginRule,
-    tls: &HttpsTrust,
+    tls: Option<&HttpsTrust>,
     private: &PrivateHeaders,
     patch: Option<Vec<u8>>,
     wait: Duration,
     limit: u64,
 ) -> Result<(StatusCode, Vec<u8>), Error> {
-    if url.scheme() != "https" || wait.is_zero() || wait > MAX_WAIT {
+    let scheme_fits = match tls {
+        Some(_) => url.scheme() == "https",
+        None => url.scheme() == "http" && rule.allows_plain_http(),
+    };
+    if !scheme_fits || wait.is_zero() || wait > MAX_WAIT {
         return Err(Error::InvalidPolicy);
     }
     let address = rule.destination(url).ok_or(Error::Denied)?;
@@ -722,7 +765,7 @@ pub(crate) async fn provider_json(
         HeaderValue::from_static("no-cache, no-store"),
     );
     timeout_at(Instant::now() + wait, async {
-        let (response, driver) = send(url, address, Some(tls), request).await?;
+        let (response, driver) = send(url, address, tls, request).await?;
         let status = response.status();
         let mut bytes = Vec::new();
         if read && status == StatusCode::OK {
@@ -1077,3 +1120,50 @@ impl SourceRead<'_> {
 
 #[cfg(test)]
 mod retained_tests;
+
+#[cfg(test)]
+mod plain_http_tests {
+    use super::*;
+
+    #[test]
+    fn secrets_go_in_the_clear_only_to_a_private_address() {
+        let private = || PrivateHeaders::new(Some("Bearer synthetic"), None).unwrap();
+        let limits = || Limits {
+            open: Duration::from_secs(1),
+            read: Duration::from_secs(1),
+            body_bytes: 1,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (origin, ip, allowed) in [
+            ("http://books.invalid", "192.168.1.20", true),
+            ("http://books.invalid", "10.0.0.2", true),
+            ("http://books.invalid", "127.0.0.1", true),
+            ("http://books.invalid", "fd00::1", true),
+            ("https://books.invalid", "192.168.1.20", false),
+            ("http://books.invalid", "192.0.2.1", false),
+            ("http://books.invalid", "100.64.0.1", false),
+            ("http://books.invalid", "2001:db8::1", false),
+        ] {
+            let rule = OriginRule::new(origin, ip.parse().unwrap()).unwrap();
+            let source =
+                HttpSource::authorize_in_the_clear(origin, rule.clone(), private(), limits());
+            assert_eq!(source.is_ok(), allowed, "{origin} {ip}");
+            if allowed {
+                assert_eq!(source.ok().unwrap().redirects, 0);
+                // The way of everybody else still refuses it.
+                let source = HttpSource::authorize(origin, vec![rule], None, private(), limits());
+                assert_eq!(source.err(), Some(Error::InvalidPolicy));
+                continue;
+            }
+            // Refused before anything is sent.
+            let url = Url::parse(origin).unwrap();
+            let wait = Duration::from_secs(1);
+            let headers = private();
+            let asked = provider_json(&url, &rule, None, &headers, None, wait, 1);
+            assert_eq!(runtime.block_on(asked).err(), Some(Error::InvalidPolicy));
+        }
+    }
+}

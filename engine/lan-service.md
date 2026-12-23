@@ -289,6 +289,8 @@ Separately, both peers use
 [kernel TCP keepalive](../api/app-wire/local-player.md#connections-and-vanished-clients)
 on every connection that negotiated that header, from the first one on and with or
 without a watch. Polling and application keepalives stay forbidden there too. The
+engine sends such a client a WebSocket ping only when its controller asks for another
+connection, to find out whether the old one is still in use. The
 control owner fences each binding;
 local revocation or binding replacement wakes and closes an affected socket.
 Controller monotonic expiry has a one-shot deadline. Existing authority
