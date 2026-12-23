@@ -348,6 +348,24 @@ class ConnectionTest(RuntimeCase):
         self.assertNotIn("retry", player._timers)
         self.assertEqual(self.issues(), {"update_needed"})
 
+    async def test_an_unreadable_message_while_the_watch_begins(self):
+        player = await self.live()
+        await self.engine.end_watch("unavailable")
+        delay = await self.retry_delay()
+        watch = player._link.watch
+
+        async def then_unreadable():
+            snapshot = await watch()
+            with self.newer_player():
+                await self.engine.publish(self.engine.snapshot)
+                await self.until(lambda: player._events.dead)
+            return snapshot
+
+        with patch.object(player._link, "watch", then_unreadable):
+            self.time.advance(delay)
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+        self.assertEqual(await self.retry_delay(), 900)
+
     async def test_one_unreadable_folder_does_not_end_access(self):
         player = await self.live()
 

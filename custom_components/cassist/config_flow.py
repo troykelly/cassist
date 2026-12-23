@@ -400,7 +400,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if entry.state is ConfigEntryState.LOADED and isinstance(
             runtime := getattr(entry, "runtime_data", None), PlayerRuntime
         ):
-            runtime.ask_for_code()
+            runtime.ask_for_code(self.flow_id)
 
     async def _async_recover(self) -> None:
         """Set aside a pairing file that nothing can use; often there is none.

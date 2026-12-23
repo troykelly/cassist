@@ -2,8 +2,9 @@
 
 import json
 import unittest
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from homeassistant.const import EntityCategory
 from homeassistant.helpers import entity_registry as er
@@ -12,6 +13,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.cassist._player_types import PlayerState
 from custom_components.cassist.diagnostics import async_get_config_entry_diagnostics
+from custom_components.cassist.runtime import LAST_DATE
 from custom_components.cassist.sensor import STATUSES
 from custom_components.cassist.tests.player_fixture import (
     APPROVAL,
@@ -76,6 +78,14 @@ class SensorTest(PlayerCase):
         await self.add_sensors()
         self.assertEqual(self.state(APPROVAL).state, "2027-01-21")
         self.assertEqual(self.state(STATUS).state, "reconnecting")
+
+    async def test_the_day_is_that_of_home_assistant(self):
+        self.enterContext(patch.object(dt_util, "DEFAULT_TIME_ZONE", dt_util.get_time_zone("Pacific/Kiritimati")))
+        self.runtime.expires = datetime(2027, 1, 21, 12, tzinfo=UTC)
+        await self.add_sensors()
+        self.assertEqual(self.state(APPROVAL).state, "2027-01-22")
+        self.runtime.publish(expires=datetime.fromtimestamp(LAST_DATE, UTC))
+        self.assertEqual(self.state(APPROVAL).state[:4], "9999")
 
     async def test_only_changes_are_written(self):
         await self.add_sensors()

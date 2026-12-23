@@ -298,10 +298,10 @@ It also runs the tests of the [local player](home-assistant.md):
 | --- | --- | --- |
 | `test_player_wire.py`, `test_player_link.py` | 11, 92 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 9 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes |
-| `test_media_player.py`, `test_sensor.py` | 26, 8 | The entities on a real Core, over a synthetic runtime |
-| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 79, 57 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_media_player.py`, `test_sensor.py` | 26, 9 | The entities on a real Core, over a synthetic runtime |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 80, 58 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
 | `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
-| `test_end_to_end.py` | 12 | All parts together on a real Core, from pairing to removal, against the fake engine |
+| `test_end_to_end.py` | 15 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
 | `test_unreadable_file.py` | 4 | A pairing file that cannot be read: the way out and its repair |
@@ -323,7 +323,7 @@ Home Assistant takes the icon and logo from `custom_components/cassist/brand/`.
 the receiver, two of them made brighter. They are the project's own drawing, under the same licence as the
 integration. The word is set in Liberation Sans Bold; no font file is included.
 
-`test_real_engine.py` runs 28 of the end-to-end tests once more against the real
+`test_real_engine.py` runs 31 of the end-to-end tests once more against the real
 player. The check above builds no engine, so it only says that they did not run.
 With a built engine, run them by hand from the top of the checkout:
 

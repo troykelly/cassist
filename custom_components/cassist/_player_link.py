@@ -459,7 +459,7 @@ class PlayerLink:
                     # Read no more while the engine does not take our answers.
                     await self._messages.writer.drain()
         except (ProtocolError, client.ProtocolFailure):
-            self.malformed = not self._over
+            self.malformed = True
         except (OSError, TimeoutError):
             pass
         except Exception as error:  # noqa: BLE001 - its text could hold a title

@@ -60,7 +60,7 @@ PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
 STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400
-LAST_DATE = 253402300799  # the end of the year 9999
+LAST_DATE = 253402128000  # two days before the year 10000, so in every time zone
 _UNSURE = -1
 SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
 BROWSE_SECONDS = 20
@@ -165,6 +165,7 @@ class PlayerRuntime:
         self._trying = False
         self._failures = 0
         self._misread = False  # a malformed message came, and no live minute since
+        self._windows: set[str] = set()  # they keep Core from asking for a code
         self._cleaned = False
         self._stopped = False
         self._commands: dict[Literal["stop", "other"], asyncio.Task[Reply]] = {}
@@ -466,26 +467,37 @@ class PlayerRuntime:
         self.ask_for_code()
         self._notify()
 
-    def ask_for_code(self) -> None:
+    def ask_for_code(self, closed: str | None = None) -> None:
         """Ask for a new code if access has ended.
 
         Core does nothing while a window to pair this player again is open, and
-        does not notice if somebody just left it. So such a window gets a few
-        minutes. When it ends, for whatever reason, it calls this once more.
+        does not notice if somebody just left it. So the windows in the way get
+        a few minutes, and only they. Each calls this once more when it ends.
         """
+        self._windows.discard(closed)
         if self.access not in (Access.EXPIRED, Access.REMOVED) or self._stopped:
             return
+        open_now = [
+            flow for source in (SOURCE_REAUTH, SOURCE_RECONFIGURE)
+            for flow in self._entry.async_get_active_flows(self._hass, {source})
+        ]
         self._entry.async_start_reauth(self._hass)
-        if any(self._entry.async_get_active_flows(self._hass, {SOURCE_RECONFIGURE})):
+        if not open_now or open_now[0]["context"]["source"] == SOURCE_REAUTH:
+            self._windows.clear()
+            self._cancel("window")
+        elif not self._windows:
+            # A window that was opened later waits for its own turn.
+            self._windows.update(flow["flow_id"] for flow in open_now)
             self._set_timer("window", WINDOW_SECONDS, self._close_windows)
 
     def _close_windows(self) -> None:
-        if self.access not in (Access.EXPIRED, Access.REMOVED):
-            return
+        late = self._windows.copy()
+        self._windows.clear()
         for flow in tuple(self._entry.async_get_active_flows(self._hass, {SOURCE_RECONFIGURE})):
-            # Not while a code is being used.
-            if flow.get("step_id") == "reconfigure":
+            # Not while a code is being used; such a window gets the time again.
+            if flow["flow_id"] in late and flow.get("step_id") == "reconfigure":
                 self._hass.config_entries.flow.async_abort(flow["flow_id"])
+        self.ask_for_code()
 
     def _forget_state(self) -> None:
         self.snapshot = None
@@ -660,6 +672,9 @@ class PlayerRuntime:
         if silent >= SILENT_SAVE_SECONDS or self._silent_saved is not None:
             self._save_silence(self._silent_since)
         self._set_issue(issues.NO_CONNECTION, silent >= DAY)
+        if silent >= DAY:
+            # By now a player that is off is more likely than another version.
+            self._set_issue(issues.UPDATE_NEEDED, False)
 
     def _save_silence(self, since: int | None) -> None:
         """Bring the file to this date, or to none, with one write at a time."""
