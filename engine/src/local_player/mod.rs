@@ -4,6 +4,7 @@
 //! See `docs/local-player.md`. Output is not synchronised with any broadcast.
 
 mod audio;
+mod backup;
 mod client;
 mod confine;
 mod confirm;
@@ -35,6 +36,11 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let command = args.peek().and_then(|name| name.to_str());
     if command == Some(confine::MODE) {
         confine::run(args.skip(1));
+    }
+    match command {
+        Some("backup") => return backup::command::run(args.skip(1)),
+        Some("restore") => return backup::restore::run(args.skip(1)),
+        _ => {}
     }
     if let Some(command) = command.and_then(owner::Command::named) {
         args.next();
@@ -202,9 +208,18 @@ struct Scratch(PathBuf);
 #[cfg(test)]
 impl Scratch {
     fn new() -> Self {
+        Self::below(&std::env::temp_dir())
+    }
+
+    /// As the runtime folder of a user is.
+    fn in_memory() -> Self {
+        Self::below(std::path::Path::new("/dev/shm"))
+    }
+
+    fn below(parent: &std::path::Path) -> Self {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let path = parent.join(format!(
             "cassist-player-unit-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

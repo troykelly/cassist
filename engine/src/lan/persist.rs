@@ -710,7 +710,14 @@ fn seal(body: &[u8]) -> Zeroizing<Vec<u8>> {
     bytes
 }
 
-fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error> {
+/// Only the grant of each record, unchecked.
+pub(super) fn grants(bytes: &[u8]) -> Option<Vec<String>> {
+    let Envelope { body, .. }: Envelope<'_> = serde_json::from_slice(bytes).ok()?;
+    let grant = |entry: &Entry<'_>| entry.grant_id.to_owned();
+    Some(body.records.iter().map(grant).collect())
+}
+
+pub(super) fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error> {
     let header: Header = serde_json::from_slice(bytes).map_err(|_| Error::Damaged)?;
     if header.version != VERSION {
         return Err(Error::UnsupportedVersion);

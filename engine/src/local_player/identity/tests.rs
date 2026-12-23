@@ -12,6 +12,8 @@ use std::{
 };
 use x509_parser::{extensions::GeneralName, x509::X509Version};
 
+mod restoring;
+
 /// Makes one chosen system call of this thread fail, or be the last one.
 pub(super) mod fault {
     use super::super::Step;
@@ -124,9 +126,17 @@ struct Synthetic {
 
 impl Synthetic {
     fn new() -> Self {
-        let state = Self {
-            root: Scratch::new(),
-        };
+        Self::below(Scratch::new())
+    }
+
+    /// For tests that save hundreds of times. On a disk, that would hold up other
+    /// tests, some of which have real time limits for a save.
+    fn in_memory() -> Self {
+        Self::below(Scratch::in_memory())
+    }
+
+    fn below(root: Scratch) -> Self {
+        let state = Self { root };
         fs::create_dir(state.path("")).unwrap();
         state.mode("", 0o700);
         state
@@ -400,7 +410,12 @@ fn refuses_folders_that_are_not_private() {
         for mode in [0o755, 0o750, 0o701, 0o1700, 0o000] {
             let state = Synthetic::seeded();
             state.mode(name, mode);
-            state.fails(Error::UnsafeDirectory);
+            // An unfinished restore leaves the outer folder like that.
+            let expected = match (name, mode) {
+                ("", restore::RESTORING) => Error::RestoreUnfinished,
+                _ => Error::UnsafeDirectory,
+            };
+            state.fails(expected);
             state.mode(name, 0o700);
         }
         let state = Synthetic::seeded();
@@ -618,7 +633,9 @@ fn a_folder_that_is_not_used_is_shut_and_locked() {
     // Also beside a player that uses the folder.
     let (beside, _) = keep_shut(&path, drop);
     assert!(beside.is_some() && folder.is_untouched());
-    // Open for a moment, and closed again before anybody looked.
+    // Open for a moment, and closed again before anybody looked. Older kernels count
+    // the time of a change in steps of up to 10 ms.
+    std::thread::sleep(Duration::from_millis(20));
     state.mode("", 0o700);
     state.mode("", 0o400);
     assert!(!folder.is_untouched());

@@ -18,10 +18,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const NO_PLAYER: &str = "\
+pub(super) const NO_PLAYER: &str = "\
 No player is running for this user.
 Start the player, or run this as the user who started it.";
-const NO_RUNTIME: &str = "\
+pub(super) const NO_RUNTIME: &str = "\
 This command cannot look for a player: this login has no private runtime folder.
 Log in directly as the user who started the player, without sudo or su.
 Then run this again.";
@@ -178,7 +178,7 @@ fn carry_out(
     Ok(Zeroizing::new(text))
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs())
@@ -189,6 +189,12 @@ fn is_address(address: &str) -> bool {
     address
         .strip_prefix("https://")
         .is_some_and(|rest| rest.parse::<std::net::SocketAddr>().is_ok())
+}
+
+/// Whether a name cannot control a terminal, or hide a part of itself.
+pub(super) fn is_plain(name: &str) -> bool {
+    let hides = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    !name.chars().any(|c| c.is_control() || hides(c))
 }
 
 /// A name that this version does not know, safe to print.
@@ -319,7 +325,7 @@ fn dated(relative: &str, time: u64) -> String {
 }
 
 /// The date in UTC, such as `2026-12-22`.
-fn date(unix_seconds: u64) -> String {
+pub(super) fn date(unix_seconds: u64) -> String {
     // The last second of the year 9999.
     if unix_seconds > 253_402_300_799 {
         return "unknown date".into();
@@ -360,8 +366,9 @@ If they are already right, the clock was ahead before. Then:
 2. Run chmod 700 FOLDER, where FOLDER is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
-3. Start the player, and pair every device again.
-   With the installer's service: systemctl --user start cassist-player";
+3. Start the player by hand, with --state and --lan-address as before: only then
+   does it close the folder. The installer's service does not use them yet.
+   Then pair every device again.";
 
 fn clock_wrong(now: u64) -> String {
     let clock = clock_now(now);
@@ -623,12 +630,38 @@ Wait a few seconds. Then run this again."
     if let Some(address) = address {
         let _ = write!(text, "\nIts address is:\n{address}");
     }
+    if lan.state == "running" {
+        let last = lan.last_backup.as_ref();
+        text.push_str(&match last.map(|last| (last.time, last.pairings_changed)) {
+            None => String::new(),
+            Some((None, _)) => "\
+\nThis player knows of no backup of its key. To make one, run:\n\
+                 cassist-engine player backup FILE"
+                .to_owned(),
+            Some((Some(time), true)) => format!(
+                "\nLast backup: {} UTC. The list of pairings has changed since then.\n\
+                 Make a new one: cassist-engine player backup FILE",
+                date(time)
+            ),
+            Some((Some(time), false)) => format!("\nLast backup: {} UTC.", date(time)),
+        });
+    }
     text.push('\n');
     text
 }
 
+/// What is wrong with the state folder, for commands that need no player.
+pub(super) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
+    let (cause, step) = lan_reason(reason)?;
+    let step = match step {
+        Step::Restart(text) | Step::Follow(text) | Step::Retries(text) => text,
+        Step::Check => "Wait a few seconds. Then run this again.",
+    };
+    Some(format!("{cause}\n{step}").into())
+}
+
 /// Why network control does not run, and what to do.
-fn lan_failed(reason: &str) -> String {
+pub(super) fn lan_failed(reason: &str) -> String {
     let (cause, step) = lan_reason(reason).unwrap_or_else(|| {
         let name = unknown(reason);
         (
@@ -673,9 +706,11 @@ If there is a folder in its folders \"identity\" or \"pairings\", move it out.
 Mount nothing in it, and give the folder's real path, not a link to it.
 Until this is solved, a damaged music file could reach the player's key.";
     const BACKUP: &str = "\
-Restore the folder from a backup. Without one, use a new, empty state folder
-and pair your devices again. After a restore, check the list of pairings:
-devices that you removed since that backup may be paired again.";
+Do you have a backup of the player? Stop the player itself, and run:
+cassist-engine player restore FILE
+It explains the next steps. Without a backup, use a new, empty state folder and
+pair your devices again. After a restore, check the list of pairings: devices
+that you removed since that backup may be paired again.";
     const CLOCK: &str = "Correct the date and time.";
     const DISK: &str = "Check the disk with the player's state folder.";
     let (cause, step) = match reason {
@@ -866,6 +901,21 @@ damaged music file could reach the player's key until this is solved.",
             Restart(BACKUP),
         ),
         "identity_key_damaged" => ("The player's key is damaged.", Restart(BACKUP)),
+        "restore_unfinished" => (
+            "The music plays. A backup was not restored completely into the state folder.",
+            Follow(
+                "\
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. Run the same \"player restore\" command again, with the same backup file and
+   the same options. It goes on where it stopped. If it refuses, follow the
+   reason that it gives.
+3. Start the player only once the restore says that everything is back.
+   With the installer's service: systemctl --user start cassist-player",
+            ),
+        ),
         "pairing_store_damaged" | "pairing_store_too_large" | "pairing_store_invalid_identity" => {
             ("The saved pairings are damaged.", Restart(BACKUP))
         }
@@ -888,8 +938,8 @@ Usually, only a part of that folder was restored or replaced.",
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
-3. Start the player.
-   With the installer's service: systemctl --user start cassist-player
+3. Start the player by hand, with --state and --lan-address as before: only then
+   does it close the folder. The installer's service does not use them yet.
    After a restore, check the list of pairings: devices that you removed since
    that backup may be paired again.",
             ),
@@ -918,8 +968,8 @@ again:
 2. Open the folder that the option --state names, with: chmod 700 FOLDER
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\". Change nothing else there.
-3. Start the player.
-   With the installer's service: systemctl --user start cassist-player",
+3. Start the player by hand, with --state and --lan-address as before: only then
+   does it close the folder. The installer's service does not use them yet.",
             ),
         ),
         "identity_no_space" | "pairing_save_no_space" => (
@@ -945,7 +995,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 50] = [
+    const REASONS: [&str; 51] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -976,6 +1026,7 @@ mod tests {
         "identity_in_use",
         "identity_key_missing",
         "identity_key_damaged",
+        "restore_unfinished",
         "identity_clock_wrong",
         "identity_no_space",
         "identity_unavailable",

@@ -54,6 +54,14 @@ pub(super) enum Request {
     Unpair {
         pairing: String,
     },
+    /// `file` is an empty file beside the socket: see `backup::spool`.
+    Backup {
+        file: String,
+    },
+    /// The backup with this time is safely on a disk.
+    BackedUp {
+        time: u64,
+    },
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -106,6 +114,8 @@ pub(super) enum LanAnswer {
         found: bool,
         saved: RemovalSave,
     },
+    /// Everything is in the file.
+    Backup {},
 }
 
 /// Times are in Unix seconds, by the clock of the player.
@@ -212,7 +222,7 @@ pub(super) struct StatusReport {
 
 /// Whether paired devices can reach the player. Holds no secret.
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct LanReport {
     /// `starting`, `running` or `failed`.
     pub(super) state: String,
@@ -222,6 +232,18 @@ pub(super) struct LanReport {
     /// `https://ADDRESS:PORT`, if it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) address: Option<String>,
+    /// Absent if the player could not look in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_backup: Option<LastBackup>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LastBackup {
+    /// In Unix seconds. Null if the player knows of none.
+    pub(super) time: Option<u64>,
+    /// A device was paired or removed since, or a pairing has ended.
+    pub(super) pairings_changed: bool,
 }
 
 /// Keeps null apart from an absent field.

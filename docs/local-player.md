@@ -285,11 +285,12 @@ If `pairings-old` already exists, use another unused name. Change nothing else i
 state folder. Its folder `identity` holds the player's key.
 
 The player closes its state folder (mode 0400) and leaves it so when it stops. Then not
-even your own programs can look inside. To change something in it, or to make a backup,
-stop the player and run `chmod 700` on the folder first. A backup of the closed folder is
-empty, so check that yours has the file `identity/key.der`. Never run `chmod` on it while
-the player runs: network control then ends until the next start. The player closes the
-folder again when it starts.
+even your own programs can look inside. To change something in it,
+stop the player and run `chmod 700` on the folder first. Then any program of yours can read
+the key, until the next start with `--state` closes the folder again. Do not start the player
+without `--state` in between. A backup program saves the closed folder empty, so use
+[`player backup`](#backup). Never run `chmod` on it while the player runs: network control then
+ends until the next start. The player closes the folder again when it starts.
 
 If it cannot close the folder, network control stays off. This happens as root, on a disk
 without file modes, and on network drives. It also stays off if another program of yours,
@@ -297,7 +298,8 @@ such as a terminal, is inside the folder. `status` says which it is. If the play
 even close it again, the music still plays, and a damaged music file could then reach the
 key. A version of the
 player from before this change refuses a closed folder with `identity_unsafe_directory`:
-run `chmod 700` before you go back to it.
+run `chmod 700` before you go back to it. That version runs `ffmpeg` without limits, so treat
+the key as exposed from then on.
 
 If the disk hangs in the very moment in which the player has the folder open at its start,
 the music waits until it answers. This protects the key. In all other cases, a problem
@@ -310,6 +312,61 @@ and says `state_directory_not_ready`. The second lock is for a disk that is too 
 the first one. It does not help if you delete `helpers` or start the next player with
 another `XDG_RUNTIME_DIR`. If it cannot be made, network control stays off and says
 `lan_lock_unavailable`.
+
+#### Backup
+
+Without a backup, a lost disk means a new key: every device must be paired again. Make one
+while the player runs with network control:
+
+```sh
+cassist-engine player backup "$HOME/cassist-player.backup"
+```
+
+If the player is stopped, name its state folder:
+
+```sh
+cassist-engine player backup --state "$HOME/cassist-state" "$HOME/cassist-player.backup"
+```
+
+**The file holds the player's secret key.** Whoever can read it can pretend to be your player.
+Keep it like a password: never in a shared or synced folder, and best not only on this
+computer. It has the mode 0000. So you cannot open it, and neither can `ffmpeg` while its limits
+apply. Without limits, as in every start without `--state`, a hostile music file could change
+that mode.
+
+To copy it, stop the player itself first. A pause is not enough, because `ffmpeg` still runs
+then, and a paired device can start the music again. Run `chmod 400` on the file, copy it, run
+`chmod 000` on both files, and start the player. A USB stick often cannot do that: then keep the
+whole stick like a password.
+
+Make a new backup after you pair or remove a device. `status` shows when the last one was made,
+and whether the pairings were changed since. It cannot know whether that file still exists.
+
+To put a backup back, stop the player itself, and **keep it stopped until the restore has
+ended**. The command opens the file for a moment, and refuses while the player runs. Then run
+this, which only explains and changes nothing:
+
+```sh
+cassist-engine player restore "$HOME/cassist-player.backup"
+```
+
+You then choose one of two ways. The state folder must have no key: an existing one is never
+replaced.
+
+- `--with-pairings`: the devices of the backup may connect again. **That includes a device that
+  you removed after the backup,** so remove it again. Pairings keep their old end, at most 30
+  days after the backup.
+- `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
+  player on each device, and pair it again.
+
+If a restore is interrupted, run it again with the same file and the same options: that also
+closes the file of the backup, which can stay readable then. Until it has
+ended, no player starts network control with that folder. Afterwards, start the player by hand
+with `--state` and `--lan-address`: the installer's service does not use them yet.
+
+Use a backup only if the old player is gone. Two players with the same key cannot be told apart,
+and a device that you remove from one stays paired with the other. **If the file or the computer
+was stolen, do not restore it:** [make a new key](#if-the-key-may-be-known-to-others).
 
 #### If you used `default` or a sound server
 
