@@ -42,7 +42,7 @@ public final class PairingFlowTest {
     @Rule public final TemporaryFolder folder = new TemporaryFolder();
     private final List<Runnable> waiting = new ArrayList<>();
     private PairingFile file;
-    private boolean stopped, keyStoreFails;
+    private boolean stopped, keyStoreFails, networksFail;
     /** This step fails, after it has worked so many times, and then so many times. */
     private PairingFile.Step failing;
     private int good, failures = Integer.MAX_VALUE;
@@ -79,7 +79,11 @@ public final class PairingFlowTest {
             @Override void pause(long milliseconds) { /* No need to wait here. */ }
         };
         flow = new PairingFlow(file, new PairingFlow.Networks() {
-            @Override public void start(LocalOrigin origin, Consumer<DirectLocalSession.Binding> listener) { network = listener; stopped = false; }
+            @Override public void start(LocalOrigin origin, Consumer<DirectLocalSession.Binding> listener) {
+                if (networksFail) throw new SecurityException("synthetic");
+                network = listener;
+                stopped = false;
+            }
             @Override public void stop() { stopped = true; }
         }, Runnable::run, Runnable::run, waiting::add, () -> 1_800_000_000L);
     }
@@ -250,6 +254,14 @@ public final class PairingFlowTest {
         @Override public Socket createSocket(String host, int port, InetAddress local, int from) { throw new UnsupportedOperationException(); }
         @Override public Socket createSocket(InetAddress host, int port) { throw new UnsupportedOperationException(); }
         @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int from) { throw new UnsupportedOperationException(); }
+    }
+
+    @Test public void aSearchThatCannotStartEndsTheRun() throws Exception {
+        networksFail = true;
+        assertEquals(Outcome.NO_LOCAL_NETWORK, now(flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'))));
+        assertFalse(flow.running());
+        networksFail = false;
+        assertEquals(Outcome.CANNOT_REACH, pairWithNobody(closedPort()));
     }
 
     @Test public void cancelBeforeANetworkEndsAtOnce() {

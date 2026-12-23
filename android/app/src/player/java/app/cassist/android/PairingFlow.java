@@ -77,7 +77,7 @@ final class PairingFlow {
         }
         var next = new Run();
         run = next;
-        networks.start(read.origin, binding -> {
+        Consumer<DirectLocalSession.Binding> listener = binding -> {
             if (run != next || next.started || binding == null) return;
             next.started = true;
             try {
@@ -89,7 +89,12 @@ final class PairingFlow {
                     lane.execute(() -> end(next, result));
                 });
             } catch (java.util.concurrent.RejectedExecutionException ending) { end(next, Outcome.CANNOT_REACH); }
-        });
+        };
+        try { networks.start(read.origin, listener); }
+        catch (RuntimeException refused) { // Android has a limit for callbacks, and checks a permission.
+            if (!next.started) end(next, Outcome.NO_LOCAL_NETWORK);
+            return next.result;
+        }
         patience.execute(() -> { if (run == next && !next.started) end(next, Outcome.NO_LOCAL_NETWORK); });
         return next.result;
     }
@@ -104,8 +109,8 @@ final class PairingFlow {
     private void end(Run ended, Outcome outcome) {
         if (run != ended) return;
         run = null;
-        networks.stop();
-        ended.result.complete(outcome);
+        try { networks.stop(); }
+        finally { ended.result.complete(outcome); }
     }
 
     private Outcome redeem(Run run, PairingCode code, DirectLocalSession.Binding binding) {
