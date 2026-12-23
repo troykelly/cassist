@@ -26,6 +26,7 @@ pub mod processing;
 pub mod rtp;
 pub mod session;
 mod session_control;
+pub mod shared_time;
 pub mod sleep_timer;
 pub mod telemetry;
 pub mod url_source;
