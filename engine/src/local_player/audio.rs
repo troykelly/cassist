@@ -201,6 +201,8 @@ pub(super) struct Status {
     pub(super) instance: Option<u64>,
     /// As the file states it. `None` if it does not, or is not yet read.
     pub(super) duration_ms: Option<u64>,
+    /// As the file names itself. Read together with the length.
+    pub(super) tags: Tags,
     /// Seeks accepted since the server started. A difference means that the
     /// position jumped, even if several changes were noticed as one.
     pub(super) seeks: u64,
@@ -279,6 +281,7 @@ impl Error {
 
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
+pub(super) use length::Tags;
 pub(super) use linux::{Player, MAX_POSITION_MS};
 pub(super) use process::{have_limits, output_error, try_limits};
 

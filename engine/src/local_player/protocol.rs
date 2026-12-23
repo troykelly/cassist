@@ -207,6 +207,13 @@ pub(super) struct StatusReport {
         skip_serializing_if = "Option::is_none"
     )]
     pub(super) duration_ms: Option<Option<u64>>,
+    /// What the file itself says. Each is absent if it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) album: Option<String>,
     /// Position from 1 in the folder being played. Absent for a single file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) queue_position: Option<usize>,

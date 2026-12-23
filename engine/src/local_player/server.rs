@@ -816,6 +816,9 @@ fn report(player: &Player) -> StatusReport {
         volume: Some(status.volume).filter(|volume| *volume != Percent::FULL),
         track_instance: status.instance,
         duration_ms: status.instance.map(|_| status.duration_ms),
+        title: status.tags.title,
+        artist: status.tags.artist,
+        album: status.tags.album,
         queue_position: status.queue.map(|queue| queue.position),
         queue_length: status.queue.map(|queue| queue.length),
         queue_truncated: status

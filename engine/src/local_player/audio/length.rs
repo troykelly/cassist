@@ -12,18 +12,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod tags;
+
+pub(super) use tags::{read as tags, Tags};
+
 const MAX_READS: usize = 512;
 /// Looked at between reads. A read that hangs is not interrupted.
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 
 /// `None` if the header does not say, or contradicts the size of the file.
 pub(super) fn milliseconds(file: &File, format: Format) -> Option<u64> {
-    let mut input = Input {
-        file,
-        size: file.metadata().ok()?.len(),
-        reads: MAX_READS,
-        deadline: Instant::now() + TIME_LIMIT,
-    };
+    let mut input = Input::new(file)?;
     let (units, rate) = match format {
         Format::Flac => input.flac(),
         Format::Mp3 => input.mp3(),
@@ -56,16 +55,31 @@ struct Atom {
     end: u64,
 }
 
+impl<'a> Input<'a> {
+    fn new(file: &'a File) -> Option<Self> {
+        Some(Self {
+            file,
+            size: file.metadata().ok()?.len(),
+            reads: MAX_READS,
+            deadline: Instant::now() + TIME_LIMIT,
+        })
+    }
+}
+
 impl Input<'_> {
     fn read<const N: usize>(&mut self, at: u64) -> Option<[u8; N]> {
+        let mut bytes = [0; N];
+        self.read_into(&mut bytes, at)?;
+        Some(bytes)
+    }
+
+    fn read_into(&mut self, bytes: &mut [u8], at: u64) -> Option<()> {
         self.reads = self.reads.checked_sub(1)?;
         if Instant::now() >= self.deadline {
             return None;
         }
-        let mut bytes = [0; N];
         // Reads at an offset leave the cursor of the shared file alone.
-        self.file.read_exact_at(&mut bytes, at).ok()?;
-        Some(bytes)
+        self.file.read_exact_at(bytes, at).ok()
     }
 
     fn u32(&mut self, at: u64) -> Option<u64> {

@@ -29,7 +29,7 @@ use super::{
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
     speakers::Speakers,
-    Config, Error, Folder, Format, Opener, Percent, QueueStatus, Sink, State, Status, Track,
+    Config, Error, Folder, Format, Opener, Percent, QueueStatus, Sink, State, Status, Tags, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -721,6 +721,7 @@ impl Owner {
             self.board.update(|shown| {
                 shown.view.instance = instance;
                 shown.view.duration_ms = None;
+                shown.view.tags = Tags::NONE;
                 shown.frame = 0;
             });
             if let Err(error) = self.replace_output().and_then(|()| self.begin(track, 0)) {
@@ -903,8 +904,9 @@ impl Owner {
                     thread::sleep(Duration::from_millis(1));
                 }
                 let duration = length::milliseconds(&file, format);
-                if let (Some(duration), Some(board)) = (duration, board.upgrade()) {
-                    board.set_duration(instance, duration);
+                let tags = length::tags(&file, format);
+                if let Some(board) = board.upgrade() {
+                    board.describe(instance, duration, tags);
                 }
             });
     }
@@ -1010,6 +1012,7 @@ impl Owner {
                     if instance.is_some() {
                         shown.view.instance = instance;
                         shown.view.duration_ms = None;
+                        shown.view.tags = Tags::NONE;
                     }
                     shown.view.track = Some(track.label.clone());
                     shown.view.queue = Some(queue.status());
@@ -1143,6 +1146,7 @@ impl Owner {
                 shown.view.track = Some(queue.label(index));
                 shown.view.instance = instance;
                 shown.view.duration_ms = None;
+                shown.view.tags = Tags::NONE;
                 shown.view.queue = Some(queue.status());
                 shown.frame = start_frame;
             });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What the owner thread shows to everyone else, and the signal that it changed.
 
-use super::{Error, Percent, QueueStatus, State, Status};
+use super::{Error, Percent, QueueStatus, State, Status, Tags};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
@@ -13,6 +13,7 @@ pub(super) struct View {
     /// Present exactly when `track` is.
     pub(super) instance: Option<u64>,
     pub(super) duration_ms: Option<u64>,
+    pub(super) tags: Tags,
     /// Seeks accepted since the server started.
     pub(super) seeks: u64,
     /// Kept from one playback to the next.
@@ -31,6 +32,7 @@ impl View {
         track: None,
         instance: None,
         duration_ms: None,
+        tags: Tags::NONE,
         seeks: 0,
         volume: Percent::FULL,
         clock_breaks: 0,
@@ -94,11 +96,12 @@ impl Board {
         *self.changes.borrow()
     }
 
-    /// Ignored if another playback began while the length was being read.
-    pub(super) fn set_duration(&self, instance: u64, duration_ms: u64) {
+    /// Ignored if another playback began while they were being read.
+    pub(super) fn describe(&self, instance: u64, duration_ms: Option<u64>, tags: Tags) {
         self.update(|shown| {
             if shown.view.instance == Some(instance) {
-                shown.view.duration_ms = Some(duration_ms);
+                shown.view.duration_ms = duration_ms;
+                shown.view.tags = tags;
             }
         });
     }
@@ -111,6 +114,7 @@ impl Board {
             track: view.track,
             instance: view.instance,
             duration_ms: view.duration_ms,
+            tags: view.tags,
             seeks: view.seeks,
             volume: view.volume,
             clock_breaks: view.clock_breaks,
@@ -241,9 +245,15 @@ mod tests {
     fn a_late_duration_is_not_given_to_another_playback() {
         let board = Board::new();
         board.update(|shown| shown.view.instance = Some(2));
-        board.set_duration(1, 1_000);
+        let tags = |title: &str| Tags {
+            title: Some(title.into()),
+            ..Tags::NONE
+        };
+        board.describe(1, Some(1_000), tags("earlier"));
         assert_eq!(board.status(48).duration_ms, None);
-        board.set_duration(2, 2_000);
+        assert_eq!(board.status(48).tags, Tags::NONE);
+        board.describe(2, Some(2_000), tags("now"));
         assert_eq!(board.status(48).duration_ms, Some(2_000));
+        assert_eq!(board.status(48).tags, tags("now"));
     }
 }
