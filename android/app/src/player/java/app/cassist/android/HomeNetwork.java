@@ -115,7 +115,7 @@ final class HomeNetwork {
             if (choice != null && !NetworkChoice.fits(known, choice)) {
                 report(null);
                 if (!stopped()) search();
-            } else if (choice == null ? again || !known.equals(before) : !vpns(known).equals(vpns(before))) search();
+            } else if (choice == null ? again && !known.isEmpty() || !known.equals(before) : !vpns(known).equals(vpns(before))) search();
         }
 
         /** Names are looked up and permission is tried off the Handler's thread: both can wait for the system. */
@@ -153,7 +153,7 @@ final class HomeNetwork {
             if (!permitted(network)) return accepted;
             try {
                 // A numeric address comes back as it is, without a query.
-                for (var address : network.getAllByName(origin.host())) {
+                for (var address : network.getAllByName(origin.host().replaceAll("[\\[\\]]", ""))) {
                     try { origin.requireAddress(address); accepted.add(address); }
                     catch (IllegalArgumentException notLocal) { /* Not an address of a home network. */ }
                 }

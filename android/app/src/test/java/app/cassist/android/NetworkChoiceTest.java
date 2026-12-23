@@ -146,7 +146,9 @@ public final class NetworkChoiceTest {
     }
 
     @SafeVarargs private static Choice<String> pick(String target, Known<String>... known) {
-        return NetworkChoice.pick(List.of(known), network -> List.of(ip(target)), null);
+        var all = new ArrayList<Known<String>>();
+        for (var network : known) all.add(network);
+        return NetworkChoice.pick(all, network -> List.of(ip(target)), null);
     }
 
     private static Choice<String> again(Choice<String> current, List<Known<String>> known) {
