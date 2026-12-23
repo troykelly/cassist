@@ -42,7 +42,11 @@ def files_at(checkout, commit):
         return subprocess.run(["git", "--no-replace-objects", "-C", str(checkout), *args],
                               check=True, capture_output=True, timeout=30).stdout
 
-    require(git("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip() == commit, "not a commit")
+    try:
+        found = git("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip()
+    except subprocess.CalledProcessError:
+        found = None
+    require(found == commit, "no such commit here")
     files, total = {}, 0
     for entry in git("ls-tree", "-r", "-l", "-z", commit, "--", SOURCE, LICENCE).decode().split("\0")[:-1]:
         info, path = entry.split("\t", 1)
@@ -64,7 +68,8 @@ def with_version(manifest, version):
     data = json.loads(manifest)
     require(data.get("domain") == "cassist" and data.get("version") == PLACEHOLDER,
             f"the committed manifest must keep the version {PLACEHOLDER}")
-    data["version"] = platform_versions(version).home_assistant
+    # Home Assistant refuses "2026.01.09.2-preview.1", and cannot order "2026.01.09.10rc1".
+    data["version"] = platform_versions(version).semver
     return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
 
 
@@ -82,12 +87,19 @@ def package(files, version):
 
 
 def write_new(path, data):
-    # Never replaces a file. An interrupted write leaves one that a retry refuses.
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    with os.fdopen(os.open(path, flags, 0o644), "wb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
+    """Never replaces a file. A failed write leaves none, so that it can be repeated."""
+    try:
+        stream = open(path, "xb")
+    except FileExistsError:
+        raise Refused(f"{path.name} exists already") from None
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        path.unlink()
+        raise
 
 
 def main():
@@ -97,14 +109,17 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help=f"existing folder for {ASSET}")
     args = parser.parse_args()
     try:
-        version = Version.parse(args.version)
+        try:
+            version = Version.parse(args.version)
+        except ValueError:
+            raise Refused("the version must be YYYY.MM.DD.N or YYYY.MM.DD.N-preview.P") from None
         data = package(files_at(Path(__file__).resolve().parents[1], args.commit), version)
         write_new(args.output / ASSET, data)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         reason = error if isinstance(error, Refused) else type(error).__name__
         parser.exit(1, f"Home Assistant package refused: {reason}\n")
     print(json.dumps({"asset": ASSET, "commit": args.commit, "version": str(version),
-                      "integration_version": platform_versions(version).home_assistant,
+                      "integration_version": platform_versions(version).semver,
                       "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}, sort_keys=True))
 
 

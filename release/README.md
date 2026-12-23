@@ -11,9 +11,8 @@ Use `release.versions.platform_versions(version)` for the reversible text mappin
 | Field | Example preview | Example stable | Ordering |
 | --- | --- | --- | --- |
 | Canonical / OCI tag / Android `versionName` | `2026.01.09.2-preview.10` | `2026.01.09.2` | Parse as CalVer; tags and display strings do not define precedence. |
-| `semver` (e.g. Cargo) | `2026.109.2-preview.10` | `2026.109.2` | Core is `year.(100*month+day).candidate`. The numeric preview identifier sorts by number, before stable; dividing the minor by 100 recovers the month and day. |
+| `semver` (e.g. Cargo, and `version` in the Home Assistant integration's `manifest.json`) | `2026.109.2-preview.10` | `2026.109.2` | Core is `year.(100*month+day).candidate`. The numeric preview identifier sorts by number, before stable; dividing the minor by 100 recovers the month and day. |
 | `pep440` (for consumers requiring PEP 440) | `2026.1.9.2rc10` | `2026.1.9.2` | Four numeric release fields plus an RC number for previews. Restore date padding to recover the canonical form. |
-| `home_assistant` (`version` in the integration's `manifest.json`) | `2026.01.09.2rc10` | `2026.01.09.2` | As PEP 440. Home Assistant does not load an integration with `-preview.10` as its version. |
 
 The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax and 128-character limit](https://specs.opencontainers.org/distribution-spec/). Use the mapped strings with a [SemVer](https://semver.org/) or [PEP 440](https://peps.python.org/pep-0440/) parser as appropriate, never lexicographic sort. These are metadata representations, not evidence that any target accepts or serves an artifact: a future target must test its actual version parser and upgrade/distribution path.
 
@@ -22,8 +21,8 @@ The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax
 `python3 -B -m release.ha_integration --version <CalVer> --commit <full commit> --output <existing folder>` writes `cassist-home-assistant.zip`. It publishes nothing, and no workflow calls it yet.
 
 - **Contents:** the integration's runtime files directly at the top of the ZIP, without a folder, plus the Apache-2.0 text as `LICENSE`. Tests and developer notes stay out. A file of a new kind is refused until someone decides in `ha_integration.py` whether it ships.
-- **Source:** the files come from the commit, not from the working copy. Only `manifest.json` changes: it keeps `0.0.0` in the repository and gets the release's version in the ZIP.
-- **Repeatable:** the same commit and version give the same bytes. An existing file is never replaced.
+- **Source:** the files come from the commit, not from the working copy. Only `manifest.json` changes: it keeps `0.0.0` in the repository and gets the release's `semver` form in the ZIP. So Home Assistant shows release `2026.01.09.2` as `2026.109.2`. It refuses the canonical form of a preview, and does not order the `pep440` form from the tenth candidate of a day on.
+- **Repeatable:** the same commit and version give the same bytes. An existing file is never replaced, and a failed write leaves no file.
 - **HACS:** the root [`hacs.json`](../hacs.json) makes HACS install this file from a release and nothing else. Without it, HACS would install the unreleased `main` branch, with its tests, as version 0.0.0. Until a release exists, HACS refuses to install.
 
 ## Bind an Android code to an immutable manifest
