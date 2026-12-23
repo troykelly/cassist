@@ -256,7 +256,21 @@ public final class RealPlayerTest {
         try {
             reply = get(() -> frozen.command(Player.Command.of(Player.Kind.PAUSE)));
             check(reply.outcome() == Player.Outcome.UNKNOWN, "the outcome is not unknown");
+            check(!last.isLost(), "one late reply ended the connection");
+            done();
+
+            begin("watching a frozen player");
+            try {
+                get(frozen::watch);
+                throw new Mistake("a frozen player gave a snapshot");
+            } catch (Player.RequestFailed failed) {
+                check(failed.code.equals("lost"), "the code is " + failed.code);
+            }
+            check(last.isLost(), "the loss was not reported first");
             get(frozen::close);
+            done();
+
+            begin("connecting to a frozen player");
             var other = new Watcher();
             noLink(player.opener(control.origin, control.pin, control.bearer), other, Player.Refusal.UNAVAILABLE);
         } finally {
@@ -265,7 +279,7 @@ public final class RealPlayerTest {
         done();
 
         for (Watcher each : List.of(watcher, viewer, later, again, last)) each.checkCalls();
-        check(watcher.losses == 1 && viewer.losses == 1 && again.losses == 0 && last.losses <= 1, "wrong number of losses");
+        check(watcher.losses == 1 && viewer.losses == 1 && again.losses == 0 && last.losses == 1, "wrong number of losses");
     }
 
     // Steps
