@@ -131,14 +131,14 @@ public final class PairingFileTest {
         fails(Reason.UNREADABLE, () -> file().beginAttempt(hash(1)));
         fails(Reason.UNREADABLE, () -> file().endAttempt());
         fails(Reason.UNREADABLE, () -> file().save(NEW));
-        fails(Reason.UNREADABLE, () -> file().markLive());
+        fails(Reason.UNREADABLE, () -> file().markLive(OLD));
         assertTrue(Arrays.equals(before, Files.readAllBytes(path)));
     }
 
     @Test public void startsEmptyWithoutAKey() throws Exception {
         stored(State.EMPTY, null, false);
         file().endAttempt();
-        file().markLive();
+        file().markLive(OLD);
         assertNull(key.key);
         assertFalse(Files.exists(path));
     }
@@ -191,8 +191,12 @@ public final class PairingFileTest {
         file().save(OLD);
         file().beginAttempt(hash(1));
         writes = 0;
-        file().markLive();
-        file().markLive();
+        file().markLive(NEW); // A late report of another pairing.
+        stored(State.PAIRED, OLD, true);
+        assertEquals(0, writes);
+        file().markLive(OLD);
+        file().markLive(OLD);
+        file().markLive(file().load().pairing());
         assertEquals(1, writes);
         stored(State.PAIRED, new Pairing(ORIGIN, PIN, BEARER, "control", 2_000_000_000L, 1_900_000_000L, true), true);
         file().save(NEW);

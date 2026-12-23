@@ -193,10 +193,11 @@ class PairingFile {
         write(new Content(pairing, read().sent, false));
     }
 
-    /** Note that the pairing has worked. Writes once per pairing. */
-    synchronized void markLive() throws Failed {
+    /** Note that this pairing has worked. Writes once per pairing, and nothing if another one is stored now. */
+    synchronized void markLive(Pairing worked) throws Failed {
         Content old = read();
-        if (old.pairing != null && !old.pairing.wasLive) write(new Content(old.pairing.live(), old.sent, old.open));
+        if (old.pairing != null && !old.pairing.wasLive && old.pairing.live().equals(worked.live()))
+            write(new Content(old.pairing.live(), old.sent, old.open));
     }
 
     /**
