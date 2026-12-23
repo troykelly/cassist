@@ -47,6 +47,8 @@ REQUIRED = {
     "update-feeds": ("channel-feed", "", "", ""),
     "release-assets": ("release-assets checksums signatures sboms provenance", "", "", ""),
 }
+# Every release holds at least these, always together. See docs/releases.md.
+ALWAYS = frozenset({"engine-linux-amd64", "engine-linux-arm64", "home-assistant-integration", "release-assets"})
 HEX = re.compile(r"[0-9a-f]{64}")
 COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]*")
@@ -126,8 +128,44 @@ def relative_path(value):
     )
 
 
-def validate(inventory_bytes, manifest_bytes, evidence_bytes, manifest_pin, expected_commit, phase, exists, has_record):
+def scope(targets, released, exists):
+    """Return the targets of this release: every ready one, and never fewer than before.
+
+    `released` names every target of every earlier release. It must come from the
+    records of the public releases, not from the candidate.
+    """
+    object_keys(targets, REQUIRED, "inventory targets", extra=True)
+    require(isinstance(released, (set, frozenset)), "released targets: expected a set")
+    included = set()
+    for name, row in sorted(targets.items()):
+        require(match(IDENTIFIER, name), "inventory: invalid target identifier")
+        object_keys(row, ("status", *STEPS, *MANIFEST_FIELDS), name)
+        status = row["status"]
+        require(status in ("ready", "planned", "blocked", "unsupported"), f"{name}: unknown status")
+        for index, field in enumerate(MANIFEST_FIELDS):
+            label = f"{name} {field}"
+            unique_list(row[field], lambda key: match(IDENTIFIER, key), label)
+            require(set(REQUIRED.get(name, ("", "", "", ""))[index].split()) <= set(row[field]),
+                    f"{label}: missing policy obligation")
+        for step in STEPS:
+            unique_list(row[step], relative_path, f"{name} {step}")
+        if status != "ready":
+            require(name not in released, f"{name}: status {status} is not ready, but it was released before")
+            require(name not in ALWAYS, f"{name}: status {status} is not ready, but every release needs it")
+            continue
+        for step in STEPS:
+            require(row[step], f"{name} {step}: missing path")
+            require(all(exists(path) for path in row[step]), f"{name} {step}: missing candidate file")
+        included.add(name)
+    require(released <= included, "a released target is missing from the inventory")
+    return frozenset(included)
+
+
+def validate(inventory_bytes, manifest_bytes, evidence_bytes, manifest_pin, expected_commit, phase, exists, has_record,
+             *, released):
     """Validate exact bytes against trusted pins; `exists` checks candidate files.
+
+    `released` names every target of every earlier release, see `scope`.
 
     `has_record` checks the content address of each referenced evidence record.
     The records must come from trusted release automation, not a PR or tag.
@@ -141,38 +179,25 @@ def validate(inventory_bytes, manifest_bytes, evidence_bytes, manifest_pin, expe
     man = decode(manifest_bytes, "manifest")
     ev = decode(evidence_bytes, "evidence")
     schema(inv, ("targets",), "inventory")
-    schema(man, ("version", "channel", "environment", "commit", "inventory_sha256", "targets"), "manifest")
+    schema(man, ("version", "channel", "environment", "commit", "inventory_sha256", "targets", "not_included"),
+           "manifest")
     schema(ev, ("manifest_sha256", "targets"), "evidence")
     require(man["inventory_sha256"] == sha(inventory_bytes), "inventory SHA-256 mismatch")
     require(man["commit"] == expected_commit, "manifest commit mismatch")
     require(ev["manifest_sha256"] == manifest_pin, "evidence manifest SHA-256 mismatch")
     validate_channel(man["version"], man["channel"], man["environment"])
     targets = inv["targets"]
-    object_keys(targets, REQUIRED, "inventory targets", extra=True)
-    object_keys(man["targets"], targets, "manifest targets")
-    object_keys(ev["targets"], targets, "evidence targets")
-    for name, row in sorted(targets.items()):
-        require(match(IDENTIFIER, name), "inventory: invalid target identifier")
-        object_keys(row, ("status", *STEPS, *MANIFEST_FIELDS), name)
-        status = row["status"]
-        known_status = ("ready", "planned", "blocked", "unsupported")
-        require(status in known_status, f"{name}: unknown status")
-        require(status == "ready", f"{name}: status {status} is not ready")
-        for step in STEPS:
-            label = f"{name} {step}"
-            paths = row[step]
-            unique_list(paths, relative_path, label)
-            require(paths, f"{label}: missing path")
-            require(all(exists(path) for path in paths), f"{label}: missing candidate file")
+    included = scope(targets, released, exists)
+    object_keys(man["targets"], included, "manifest targets")
+    object_keys(ev["targets"], included, "evidence targets")
+    require(man["not_included"] == sorted(targets.keys() - included), "manifest must list the targets not included")
+    for name in sorted(included):
+        row = targets[name]
         m = man["targets"][name]
         object_keys(m, MANIFEST_FIELDS, f"{name} manifest")
-        for index, field in enumerate(MANIFEST_FIELDS):
+        for field in MANIFEST_FIELDS:
             label = f"{name} {field}"
-            keys = row[field]
-            unique_list(keys, lambda key: match(IDENTIFIER, key), label)
-            require(set(REQUIRED.get(name, ("", "", "", ""))[index].split()) <= set(keys),
-                    f"{label}: missing policy obligation")
-            object_keys(m[field], keys, label)
+            object_keys(m[field], row[field], label)
             for value in m[field].values():
                 valid = (isinstance(value, str) and bool(value.strip()) if field == "platform_mappings"
                          else match(HEX, value))
@@ -337,13 +362,16 @@ def main(argv=None):
     parser.add_argument("--manifest-sha256", required=True, help="independently persisted manifest SHA-256")
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--records", required=True, type=Path, help="trusted directory of content-addressed evidence")
+    parser.add_argument("--released", required=True, nargs="*", metavar="TARGET",
+                        help="every target of every earlier release; give the option without names for the first")
     parser.add_argument("--reports", type=Path, help="trusted directory of report.<sha256> files (default: --records)")
     args = parser.parse_args(argv)
     try:
         inventory, exists = candidate(args.commit)
         validate(inventory, read_regular(args.manifest, MAX_DOCUMENT_BYTES),
                  read_regular(args.evidence, MAX_DOCUMENT_BYTES), args.manifest_sha256,
-                 args.commit, args.phase, exists, evidence_records(args.records, args.reports))
+                 args.commit, args.phase, exists, evidence_records(args.records, args.reports),
+                 released=frozenset(args.released))
     except (Invalid, OSError, subprocess.CalledProcessError) as err:
         print(f"Inventory gate refused: {err}", file=sys.stderr)
         return 1

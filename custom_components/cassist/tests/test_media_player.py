@@ -365,8 +365,8 @@ class MediaPlayerTest(PlayerCase):
         # What Core puts in front of the person. Core 2026.10 drops the last full stop.
         self.assertEqual(
             str(failure.exception).removesuffix("."),
-            "The folder took too long to open. Check the player's disk or network "
-            "storage, then try again",
+            "The folder took too long to open. Check the player's disk, network "
+            "storage or music server, then try again",
         )
 
     async def test_player_restarts_while_browsing(self):

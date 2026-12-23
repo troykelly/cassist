@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     rtp::{Packet, Packetizer, RtpStart},
-    shared_time::{Answered, Responder, Timeline},
+    shared_time::{Answered, Responder, Timeline, Wanted},
     speaker_stream::{format, LEAD_NS},
 };
 use std::{net::Ipv4Addr, thread, time::Duration};
@@ -124,6 +124,48 @@ fn takes_only_complete_options() {
     }
 }
 
+#[test]
+fn takes_one_correction_within_limits() {
+    let parse = |more: &[&str]| {
+        let good = ["--from", "192.168.1.20:5004", "--device", "plughw:0,0"];
+        let args = [&good[..], &["--aplay", "/usr/bin/aplay"], more].concat();
+        options(args.iter().map(OsString::from)).map(|options| options.earlier_ns)
+    };
+    let ms = MS as i64;
+    assert_eq!(parse(&[]), Ok(0));
+    assert_eq!(parse(&["--earlier", "35"]), Ok(35 * ms));
+    assert_eq!(parse(&["--later", "200"]), Ok(-200 * ms));
+    assert_eq!(parse(&["--earlier", "0"]), Ok(0));
+    assert_eq!(parse(&["--earlier", "5", "--later", "5"]), Err(USAGE));
+    for refused in ["201", "-1", "1.5", "", "ten"] {
+        assert_eq!(
+            parse(&["--later", refused]),
+            Err("shift_refused"),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn the_largest_corrections_still_find_their_music() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    for shift in [-MAX_SHIFT_MS, -30, 30, MAX_SHIFT_MS] {
+        let shift = shift * MS as i64;
+        let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+        speaker.stream.earlier_ns = shift;
+        run(&responder, &mut [&mut speaker], 5, &[]);
+        // Without a correction, the music begins half a second after the player did.
+        let first = speaker.heard.iter().find(|(_, value)| *value != 0);
+        let begins = LEAD_NS as f64 - shift as f64;
+        assert!((first.unwrap().0 - begins).abs() < 1e6, "{shift}");
+        let late = speaker.late();
+        assert!(late.len() > 3 * 47_000, "{}", late.len());
+        for (at, late) in late {
+            assert!(late.abs() <= 1.5, "{shift}: {late} frames at {at}");
+        }
+    }
+}
+
 const TIMELINE: Timeline = Timeline {
     ssrc: 9,
     // Both wrap during the tests.
@@ -177,8 +219,11 @@ impl Imitation {
             stream: Stream {
                 follower,
                 buffer: Buffer::new(),
+                earlier_ns: 0,
                 cursor: None,
+                error_ns: 0,
                 speed: Speed::default(),
+                fade: Fade::default(),
             },
             ahead,
             card_began,
@@ -225,14 +270,14 @@ impl Imitation {
         }
     }
 
-    /// By how many frames each audible sample is late. Leaves out the few around
-    /// the start of a climb, where the curve overshoots.
+    /// By how many frames each audible sample is late, apart from the correction. Leaves
+    /// out the few around the start of a climb, where the curve overshoots.
     fn late(&self) -> Vec<(f64, f64)> {
-        // Between silence and the first sound, the curve belongs to neither.
+        // The first sound fades in, and so does a climb at its start.
         let first = self.heard.iter().position(|(_, value)| *value != 0);
         let mut late = Vec::new();
-        for &(at, value) in &self.heard[first.unwrap_or(0) + 8..] {
-            let due = (at - LEAD_NS as f64) * 48_000.0 / 1e9;
+        for &(at, value) in &self.heard[first.unwrap_or(0) + 80..] {
+            let due = (at + self.stream.earlier_ns as f64 - LEAD_NS as f64) * 48_000.0 / 1e9;
             let place = due.rem_euclid(CLIMB as f64);
             let edge = !(300.0..CLIMB as f64 - 300.0).contains(&place);
             if value != 0 && !edge {
@@ -297,11 +342,171 @@ fn a_lost_packet_is_a_gap_and_moves_nothing() {
         .iter()
         .filter(|(at, value)| (begins..begins + 5e6).contains(at) && *value == 0);
     assert!((236..=240).contains(&silent.count()));
-    let near = |at: f64| (begins - 1e6..begins + 6e6).contains(&at);
+    // With the fades on both sides.
+    let near = |at: f64| (begins - 2e6..begins + 7e6).contains(&at);
     let late = speaker.late();
-    assert!(late.iter().filter(|(at, _)| *at > begins + 6e6).count() > 10_000);
+    assert!(late.iter().filter(|(at, _)| *at > begins + 7e6).count() > 10_000);
     for (at, late) in late {
         assert!(near(at) || late.abs() <= 1.5, "{late} frames at {at}");
+    }
+}
+
+fn unconnected() -> Speaker {
+    // A port that is free just now.
+    let from = loop {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        if let Some(from) = Address::new(socket.local_addr().unwrap()) {
+            break from;
+        }
+    };
+    let options = Options {
+        from,
+        aplay: "/nonexistent".into(),
+        device: "plughw:none".into(),
+        earlier_ns: 7,
+    };
+    Speaker::new(options).unwrap()
+}
+
+#[test]
+fn says_a_worse_word_at_once_and_a_better_one_when_it_lasts() {
+    let mut speaker = unconnected();
+    // The correction of the owner arrives where it is used.
+    assert_eq!(speaker.stream.earlier_ns, 7);
+    speaker.reported = "waiting_for_player";
+    let mut told = Vec::new();
+    // Seconds, and by how many milliseconds the time can be wrong.
+    for (at, error) in [
+        (0, 12),
+        (1, 4),
+        (9, 4),
+        (10, 7),
+        (12, 7),
+        (20, 7),
+        (21, 11),
+        (22, 3),
+        (31, 3),
+        (32, 3),
+        (33, 6),
+        (34, 5),
+        (44, 5),
+        (45, 30),
+        // One good look at the end of ten seconds does not make it the best word.
+        (46, 7),
+        (55, 7),
+        (56, 3),
+    ] {
+        speaker.stream.error_ns = error * MS;
+        speaker.tell_time(at * 1_000 * MS);
+        // Never better than it is.
+        let limit = match speaker.reported {
+            "in_sync_within_5_ms" => 5,
+            "in_sync_within_10_ms" => 10,
+            "playing_within_30_ms" => 30,
+            other => panic!("{other}"),
+        };
+        assert!(error <= limit, "at {at} s: {error} ms");
+        if told.last().map(|(_, known)| *known) != Some(limit) {
+            told.push((at, limit));
+        }
+    }
+    let expected = [
+        (0, 30),
+        (12, 10),
+        (21, 30),
+        (32, 5),
+        (33, 10),
+        (44, 5),
+        (45, 30),
+        (56, 10),
+    ];
+    assert_eq!(told, expected);
+}
+
+/// A steady tone, so that any step in it is an edge of a gap.
+fn steps(block: &[u8; BLOCK_BYTES], before: &mut i32) -> i32 {
+    let mut largest = 0;
+    for frame in block.as_chunks::<4>().0 {
+        let value = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
+        largest = largest.max((value - *before).abs());
+        *before = value;
+    }
+    largest
+}
+
+#[test]
+fn a_packet_that_is_lost_or_late_makes_no_hard_edge() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let lost = usize::MAX;
+    // How many blocks later than all others one packet comes, and which one that is.
+    for (late, which) in (0..6)
+        .chain([lost])
+        .flat_map(|late| (40..56).map(move |which| (late, which)))
+    {
+        let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+        speaker.ask(&responder, 0);
+        for index in (0..100).filter(|index| *index != which) {
+            speaker.insert(&packet_at(index));
+        }
+        let mut before = 0;
+        let mut silent = 0;
+        // From before the first sound until after the last one.
+        for index in 0..26 {
+            // The block with the start of that packet is number 9 or a later one.
+            if late != lost && index == 8 + late {
+                speaker.insert(&packet_at(which));
+            }
+            let begins = 490 * MS as i64 + (index * BLOCK_FRAMES * 1_000_000 / 48) as i64;
+            let mut block = [0; BLOCK_BYTES];
+            speaker.stream.fill(Some(begins), 0, &mut block);
+            let largest = steps(&block, &mut before);
+            assert!(largest <= 400, "{late} {which}: {largest}");
+            silent += block
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|it| **it == [0; 4])
+                .count();
+        }
+        assert_eq!(before, 0);
+        if late == lost {
+            // Only 99 packets were there. The rest is silence, but for a few edges.
+            let expected = 26 * BLOCK_FRAMES - 99 * PACKET_FRAMES;
+            assert!(silent.abs_diff(expected) <= 8, "{which}: {silent}");
+        }
+    }
+}
+
+#[test]
+fn it_begins_within_20_ms_and_goes_on_within_25() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    speaker.ask(&responder, 0);
+    // No more answers. The error grows by half a millisecond in each second.
+    for (seconds, begins, goes_on) in [
+        (8, true, true),
+        (38, true, true),
+        (42, false, true),
+        (48, false, true),
+        (52, false, false),
+    ] {
+        let now = seconds * 1_000 * MS;
+        for next in 0..20 {
+            speaker.insert(&packet_at(now / (5 * MS) + next));
+        }
+        for (before, plays) in [(false, begins), (true, goes_on)] {
+            // Any place counts as playing. A wrong one is replaced.
+            let cursor = Place {
+                frame: 0,
+                part: 0.0,
+            };
+            speaker.stream.cursor = before.then_some(cursor);
+            let mut block = [0; BLOCK_BYTES];
+            let heard = (now + LEAD_NS + 10 * MS) as i64;
+            speaker.stream.fill(Some(heard), now, &mut block);
+            assert_eq!(speaker.stream.cursor.is_some(), plays, "{seconds} s");
+            assert_eq!(block != [0; BLOCK_BYTES], plays, "{seconds} s");
+        }
     }
 }
 
@@ -331,7 +536,7 @@ fn silence_while_anything_is_unknown() {
     assert_eq!(block, [0; BLOCK_BYTES]);
     assert_eq!(speaker.stream.cursor, None);
     // The latest answer is too old to be right about.
-    let later = 40_000 * MS;
+    let later = 60_000 * MS;
     speaker.stream.fill(Some(later as i64), later, &mut block);
     assert_eq!(block, [0; BLOCK_BYTES]);
     assert_eq!(speaker.stream.cursor, None);
@@ -373,7 +578,12 @@ fn music_returns_after_a_pause_of_any_length() {
         let heard = (now + LEAD_NS + 10 * MS) as i64;
         speaker.stream.fill(Some(heard), now, &mut block);
         assert!(speaker.stream.cursor.is_some(), "after {hours} hours");
-        assert_eq!(block[..2], 8_192_i16.to_le_bytes(), "after {hours} hours");
+        // After the fade at the start.
+        assert_eq!(
+            block[800..802],
+            8_192_i16.to_le_bytes(),
+            "after {hours} hours"
+        );
         speaker.stream.cursor = None;
     }
 }
@@ -416,6 +626,7 @@ fn a_packet_that_waited_beside_an_answer_is_not_lost() {
         from,
         aplay: "/nonexistent".into(),
         device: "plughw:none".into(),
+        earlier_ns: 0,
     };
     let mut speaker = Speaker::new(options).unwrap();
     // No output: the launcher of `aplay` is the engine, not this test program.
@@ -448,6 +659,100 @@ fn a_packet_that_waited_beside_an_answer_is_not_lost() {
             counted += 1;
         }
     }
+}
+
+/// One lost packet, asked for and answered through the real loop. `false` if the player
+/// was not asked, or the packet did not come back.
+fn is_repaired() -> bool {
+    let (from, responder) = loop {
+        let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = responder.local_addr().unwrap().port() - 1;
+        if let Some(from) = Address::new((Ipv4Addr::LOCALHOST, port).into()) {
+            break (from, responder);
+        }
+    };
+    let options = Options {
+        from,
+        aplay: "/nonexistent".into(),
+        device: "plughw:none".into(),
+        earlier_ns: 0,
+    };
+    let mut speaker = Speaker::new(options).unwrap();
+    speaker.start_at = u64::MAX;
+    let clock = RawClock::new().unwrap();
+    let timeline = Timeline {
+        starts: 0,
+        ..TIMELINE
+    };
+    // Long enough on a busy machine, and the whole test ends all the same.
+    let soon = |ready: &mut dyn FnMut() -> bool| {
+        (0..400).any(|_| {
+            thread::sleep(Duration::from_millis(1));
+            ready()
+        })
+    };
+    let answered = |answered: &mut Option<Answered>| {
+        let answer = responder.answer(Some(&timeline), || clock.now()).unwrap();
+        *answered = Some(answer).filter(|answer| *answer != Answered::Nothing);
+        answered.is_some()
+    };
+
+    speaker.turn().unwrap();
+    speaker.ask_at = u64::MAX;
+    let mut answer = None;
+    if !soon(&mut || answered(&mut answer)) || answer != Some(Answered::Sent) {
+        return false;
+    }
+    if !soon(&mut || {
+        speaker.turn().unwrap();
+        speaker.stream.follower.ssrc().is_some()
+    }) {
+        return false;
+    }
+
+    // The music from 100 to 400 ms ahead, but for one packet.
+    let first = clock.now().unwrap() / (5 * MS) + 20;
+    let lost = first + 40;
+    for index in (first..first + 60).filter(|index| *index != lost) {
+        let bytes = packet_at(index);
+        speaker
+            .stream
+            .buffer
+            .insert(&Packet::parse(&bytes).unwrap());
+    }
+    let timestamp = |index: u64| {
+        let frames = index * PACKET_FRAMES as u64;
+        TIMELINE.timestamp.wrapping_add(frames as u32)
+    };
+    speaker.stream.cursor = Some(Place {
+        frame: timestamp(first),
+        part: 0.0,
+    });
+    speaker.turn().unwrap();
+    if !soon(&mut || answered(&mut answer)) {
+        return false;
+    }
+    let Some(Answered::Wanted(wanted, to)) = answer else {
+        return false;
+    };
+    let expected = Wanted {
+        ssrc: TIMELINE.ssrc,
+        first: 7_u16.wrapping_add(lost as u16),
+        missing: 1,
+    };
+    assert_eq!(wanted, expected);
+    assert!(speaker.stream.buffer.frame(timestamp(lost)).is_none());
+    responder.repeat(&packet_at(lost), to);
+    soon(&mut || {
+        speaker.turn().unwrap();
+        speaker.stream.buffer.frame(timestamp(lost)).is_some()
+    })
+}
+
+#[test]
+fn a_lost_packet_is_asked_for_and_taken() {
+    // A machine that is held up for long can miss the time for it.
+    assert!((0..20).any(|_| is_repaired()));
 }
 
 #[test]

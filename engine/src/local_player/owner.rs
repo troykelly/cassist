@@ -221,7 +221,10 @@ fn pair_text(
     };
     // Room for everything, so that growing leaves no copy of the code behind.
     let mut text = String::with_capacity(4 * 1024);
-    text.push_str("A device that you pair sees the names of your music folders and files.\n");
+    text.push_str(
+        "A device that you pair sees the names of your music folders and files. If you\n\
+         connected a music server, it also sees the titles there.\n",
+    );
     text.push_str(control);
     text.push_str("\n\n");
     if new_key {
@@ -363,11 +366,16 @@ If they are already right, the clock was ahead before. Then:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Run chmod 700 FOLDER, where FOLDER is what the option --state names.
+2. Open the player's state folder, with: chmod 700 FOLDER
+   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
+   cassist-player in the folder that XDG_STATE_HOME names.
+   Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
-3. Start the player by hand, with --state and --lan-address as before: only then
-   does it close the folder. The installer's service does not use them yet.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
+   With the installer's service: systemctl --user start cassist-player
+   Otherwise: start it with --state and --lan-address as before.
    Then pair every device again.";
 
 fn clock_wrong(now: u64) -> String {
@@ -516,7 +524,8 @@ fn refused(command: Command, error: &str) -> String {
         "lan_off" => {
             return "\
 Network control of this player is off, so it cannot be used from other devices.
-To turn it on, start the player with the options --state FOLDER and
+With the installer, turn it on with its command \"lan on --address ADDRESS\".
+Otherwise start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
 Its --device must begin with plughw:. With --speakers, it needs no --device."
                 .into()
@@ -707,16 +716,20 @@ fn lan_reason(reason: &str) -> Option<(Cow<'static, str>, Step)> {
     const PRIVATE: &str = "\
 Only you may have access to it: mode 0700 for the folder, 0600 for its files.
 To look inside, stop the player itself (\"player stop\" only ends the music).
-Then run chmod 700 FOLDER, where FOLDER is what the option --state names.
+Then run chmod 700 FOLDER. With the installer's service, FOLDER is
+~/.local/state/cassist-player, or cassist-player in the folder that
+XDG_STATE_HOME names. Otherwise it is what the option --state names.
 If there is a folder in its folders \"identity\" or \"pairings\", move it out.
 Mount nothing in it, and give the folder's real path, not a link to it.
+When you are done, run chmod 400 FOLDER, unless the folder is empty.
 Until this is solved, a damaged music file could reach the player's key.";
     const BACKUP: &str = "\
 Do you have a backup of the player? Stop the player itself, and run:
 cassist-engine player restore FILE
-It explains the next steps. Without a backup, use a new, empty state folder and
-pair your devices again. After a restore, check the list of pairings: devices
-that you removed since that backup may be paired again.";
+It explains the next steps. Without a backup, make a new key and pair your
+devices again: see the player's guide.
+After a restore, check the list of pairings: devices that you removed since that
+backup may be paired again.";
     const CLOCK: &str = "Correct the date and time.";
     const DISK: &str = "Check the disk with the player's state folder.";
     let (cause, step) = match reason {
@@ -729,8 +742,10 @@ this computer a new address:
 1. To change nothing on your devices, give it the old one again, for example
    with a reservation in your router. The player then turns network control on
    by itself.
-2. Or start the player with the new address. All pairings stay valid, but you
-   have to enter the new address on each device.
+2. Or give the player the new address. All pairings stay valid, but you have to
+   enter the new address on each device.
+   With the installer, run its command \"lan on --address NEW\".
+   Otherwise start the player with the new address.
 To check, run: cassist-engine player status",
             ),
         ),
@@ -760,38 +775,28 @@ To check, run: cassist-engine player status",
         ),
         "lan_helpers_not_protected" => (
             "\
-This computer's system cannot limit what ffmpeg may do, so music plays without
-these limits. If there is already a key in the player's state folder, treat it
-as exposed from now on: a damaged music file could have read it.",
+The music plays. This computer's system cannot limit what ffmpeg may do, and
+network control needs that. A damaged music file could read the player's key.",
             Follow(
                 "\
-The music plays, and you need to do nothing to keep it playing. If you had
-paired devices, remove the player on each of them now: they still trust the key.
-To stop this message, start the player without --state, --lan-address and
---lan-listener.
+If you had paired devices, remove the player on each of them.
 Network control needs 64-bit Linux on an ARM or Intel/AMD processor, and a
-container or service must allow programs to limit themselves. Once that is so:
-1. Restart this computer. That ends programs that are left over and still run.
-2. Start the player with a new, empty state folder, and pair each device again.
-   If it has --lan-listener none, use --lan-address instead.",
+container or service must allow programs to limit themselves. Once that is so,
+make a new key: see the player's guide. Then start the player again.",
             ),
         ),
         "lan_key_unprotected" => (
             "\
 No music plays. This system cannot limit what ffmpeg may do, and the player
-could not close its state folder. Without limits, a damaged music file could
-read the player's key there.",
+could not close its state folder. A damaged music file could read its key there.",
             Follow(
                 "\
-To hear music again at once:
-1. Stop the player itself.
-   With the installer's service: systemctl --user stop cassist-player
-   Otherwise: press Ctrl+C in the terminal where it runs.
-   The command \"player stop\" only ends the music and is not enough.
-2. Start the player without the options --state, --lan-address and
-   --lan-listener.
-Then treat the key as exposed: on each device, remove the player. Network
-control cannot be used on this system, so do not pair again.",
+To hear music again:
+- With the installer: run its command \"lan off\".
+- Otherwise: press Ctrl+C in the terminal where the player runs.
+  Then start the player without --state, --lan-address and --lan-listener.
+If you had paired devices, remove the player on each of them. Network control
+cannot be used on this system.",
             ),
         ),
         "lan_helpers_unclear" => (
@@ -808,38 +813,36 @@ busy, and starting the player again is enough.",
 2. Wait until this computer is less busy, then start the player.
    With the installer's service: systemctl --user start cassist-player
 Only if tracks fail and \"status\" shows decoder_limits: install the ffmpeg
-package of your distribution, then do steps 1 and 2 again.
-If that does not help, you can hear music without network control: do step 1,
-and start the player without --state, --lan-address and --lan-listener. The key
-then counts as exposed: on each device, remove the player. Before you use
-network control again, restart this computer and use a new, empty state folder.",
+package of your distribution, then do steps 1 and 2 again.",
             ),
         ),
         "lan_sound_not_direct" => (
             "\
-The music plays. The player uses a sound server, or a device that can lead to
-one. Network control works only with a sound card that the player uses directly.
-Until then, aplay runs without limits. A key that is already in the player's
-state folder counts as exposed.",
+The music plays. Network control works only with a sound card that the player
+uses directly, and not with a sound server.",
             Follow(
                 "\
-To stay with this device, change nothing: --state keeps the limits of ffmpeg.
-To use network control again:
-1. Stop the player itself, and restart this computer. That ends programs that
-   are left over and still run.
-2. To see the cards, run: aplay -L
-3. Start the player with a new, empty state folder, and with --device and a name
-   from that list that begins with plughw:. Other programs cannot use that card
+To stay with this device, change nothing. To use network control:
+1. To see the cards, run: aplay -L
+   Choose a name that begins with plughw:. Other programs cannot use that card
    at the same time. A player that sends to speakers on the network, with
-   --speakers, needs no card. If it has --lan-listener none, use --lan-address
-   instead.
-4. On each device, remove the player, then pair it again.",
+   --speakers, needs no card.
+2. With the installer: run its commands \"lan off\", then
+   \"install --library MUSIC --device NAME\" with your music folder and that name.
+3. If you had paired devices before, make a new key now: see the player's guide.
+4. With the installer: run its command \"lan on --address ADDRESS\".
+   Otherwise start the player with that name as --device. If it has
+   --lan-listener none, use --lan-address instead.",
             ),
         ),
         "lan_unavailable" => ("The cause is not known.", Check),
         "lan_listener_not_passed" => (
             "The player should get its port from systemd, but got none.",
-            Restart("Check that the systemd socket of the player is enabled and started."),
+            Restart(
+                "\
+With the installer, run its command \"status\": it looks at the port. Otherwise
+check that the systemd socket of the player is enabled and started.",
+            ),
         ),
         "lan_listener_invalid" => (
             "The port that systemd gave the player cannot be used.",
@@ -850,11 +853,22 @@ The systemd socket needs exactly one ListenStream= with an address and a port.",
         ),
         "lan_address_not_private" | "lan_port_refused" => (
             "The address or port of the player is not allowed.",
-            Restart("Use a private address of this computer and a port from 1024 up."),
+            Restart(
+                "\
+Use a private address of this computer and a port from 1024 up. With the
+installer, run its command \"lan on --address ADDRESS --port PORT\".",
+            ),
         ),
         "state_directory_missing" => (
             "The player's state folder does not exist.",
-            Restart("If it is on another disk, connect that disk. Otherwise create the folder."),
+            Restart(
+                "\
+If it is on another disk, connect that disk. If you have a backup, run:
+cassist-engine player restore FILE
+Otherwise create an empty folder; with the installer, its command
+\"lan on --address ADDRESS\" does that. An empty folder means a new key: every
+device must then be paired again.",
+            ),
         ),
         "state_directory_refused"
         | "identity_unsafe_directory"
@@ -952,13 +966,18 @@ Usually, only a part of that folder was restored or replaced.",
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Open the folder that the option --state names, with: chmod 700 FOLDER
+2. Open the player's state folder, with: chmod 700 FOLDER
+   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
+   cassist-player in the folder that XDG_STATE_HOME names.
+   Otherwise it is what the option --state names.
    To keep the pairings, restore that whole folder from one backup. Its folders
    \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
    \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
    must then be paired again.
-3. Start the player by hand, with --state and --lan-address as before: only then
-   does it close the folder. The installer's service does not use them yet.
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
+   With the installer's service: systemctl --user start cassist-player
+   Otherwise: start it with --state and --lan-address as before.
    After a restore, check the list of pairings: devices that you removed since
    that backup may be paired again.",
             ),
@@ -984,11 +1003,16 @@ again:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Open the folder that the option --state names, with: chmod 700 FOLDER
+2. Open the player's state folder, with: chmod 700 FOLDER
+   With the installer's service, FOLDER is ~/.local/state/cassist-player, or
+   cassist-player in the folder that XDG_STATE_HOME names.
+   Otherwise it is what the option --state names.
    In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\". Change nothing else there.
-3. Start the player by hand, with --state and --lan-address as before: only then
-   does it close the folder. The installer's service does not use them yet.",
+3. Close the folder again, with: chmod 400 FOLDER
+   Then start the player.
+   With the installer's service: systemctl --user start cassist-player
+   Otherwise: start it with --state and --lan-address as before.",
             ),
         ),
         "identity_no_space" | "pairing_save_no_space" => (

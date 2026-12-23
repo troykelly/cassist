@@ -8,21 +8,25 @@
 
 mod buffer;
 mod card;
+mod gap;
 mod output;
+mod repair;
 mod speed;
 
 use crate::{
-    rtp::{MulticastReceiver, Packet},
+    rtp::{MulticastReceiver, Packet, MAX_DATAGRAM},
     shared_time::{Follower, Heard, RawClock, SAMPLE_RATE},
     speaker_stream::{Address, PACKET_FRAMES},
 };
 use buffer::{Buffer, REACH_NS};
 use card::Position;
+use gap::Fade;
 use nix::{
     errno::Errno,
     sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
 };
 use output::Output;
+use repair::Repair;
 use speed::{between, Place, Speed};
 use std::{
     ffi::OsString,
@@ -49,31 +53,48 @@ const BLOCK_FRAMES: usize = 1_024;
 const BLOCK_BYTES: usize = BLOCK_FRAMES * 4;
 /// Further off than this (5 ms), the stream is taken up at the right sample again.
 const MAX_OFF: f64 = 240.0;
-/// Silence is better than music at a time that is known less well than this.
-const MAX_ERROR_NS: u64 = 10 * MS;
+/// Silence is better than music at a time that is known less well than this. Two
+/// speakers can then be twice as far apart, and from about 50 ms on that is an echo.
+const MAX_ERROR_NS: u64 = 25 * MS;
+/// But it begins only below this, or it could go on and off all the time.
+const MAX_START_ERROR_NS: u64 = 20 * MS;
+/// A better word about the time is said only after it has been true for so long.
+const CALM: u64 = 10_000 * MS;
 /// Known this well, the time tells whether a packet belongs here at all. It can be
 /// known better by the time that the packet is due.
 const MAX_TAKE_ERROR_NS: u64 = 50 * MS;
 /// Datagrams taken before anything else gets its turn.
 const MAX_DATAGRAMS: usize = 64;
+/// Writes to the output before that. A real card is far slower, but nothing else could
+/// go on beside a program that takes everything at once.
+const MAX_WRITES: usize = 16;
+/// More would leave too little time for the network, or reach back to packets that are
+/// not kept any more.
+const MAX_SHIFT_MS: i64 = 200;
 
 const MUSIC: u64 = 0;
 const TIME: u64 = 1;
 const CARD: u64 = 2;
+const REPEATED: u64 = 3;
 
 struct Options {
     from: Address,
     aplay: PathBuf,
     device: String,
+    /// By how much the sound leaves the card before it is due. Negative for later.
+    earlier_ns: i64,
 }
 
 fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, &'static str> {
     let (mut from, mut aplay, mut device) = (None, None, None);
+    let (mut earlier, mut later) = (None, None);
     while let Some(name) = args.next() {
         let slot = match name.to_str() {
             Some("--from") => &mut from,
             Some("--aplay") => &mut aplay,
             Some("--device") => &mut device,
+            Some("--earlier") => &mut earlier,
+            Some("--later") => &mut later,
             _ => return Err(USAGE),
         };
         let value = args.next().ok_or(USAGE)?;
@@ -90,7 +111,20 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, &'static
     {
         return Err("unsupported_device");
     }
+    let milliseconds = |value: Option<OsString>| match value {
+        None => Ok(None),
+        Some(value) => {
+            let value = value.to_str().and_then(|value| value.parse().ok());
+            let value = value.filter(|value| (0..=MAX_SHIFT_MS).contains(value));
+            value.map(Some).ok_or("shift_refused")
+        }
+    };
+    let shift = match (milliseconds(earlier)?, milliseconds(later)?) {
+        (Some(_), Some(_)) => return Err(USAGE),
+        (earlier, later) => earlier.unwrap_or(0) - later.unwrap_or(0),
+    };
     Ok(Options {
+        earlier_ns: shift * MS as i64,
         from: from.ok_or("speakers_address_refused")?,
         aplay: aplay
             .map(PathBuf::from)
@@ -121,9 +155,34 @@ fn report(category: &str) {
 struct Stream {
     follower: Follower,
     buffer: Buffer,
+    /// By how much the sound leaves the card before it is due. Negative for later.
+    earlier_ns: i64,
     /// Place of the next frame to be written. `None` while silent.
     cursor: Option<Place>,
+    /// How far the time of the latest block can be wrong.
+    error_ns: u64,
     speed: Speed,
+    fade: Fade,
+}
+
+/// What the owner is told while it plays, from best to worst. Only up to 10 ms is it
+/// called in sync.
+const WORDS: [(u64, &str); 3] = [
+    (5 * MS, "in_sync_within_5_ms"),
+    (10 * MS, "in_sync_within_10_ms"),
+    // The greatest error with which it plays, and what it may be catching up.
+    (u64::MAX, "playing_within_30_ms"),
+];
+
+fn word_for(error_ns: u64) -> &'static str {
+    let found = WORDS.iter().find(|(most, _)| error_ns <= *most);
+    found.map_or(WORDS[2].1, |(_, word)| word)
+}
+
+/// `None` for anything that is not about the time. It is less than every other rank, so
+/// the first word after it is said at once.
+fn rank(word: &str) -> Option<usize> {
+    WORDS.iter().position(|(_, known)| *known == word)
 }
 
 impl Stream {
@@ -141,13 +200,18 @@ impl Stream {
     }
 
     /// The place in the stream that is due at local time `heard`.
-    fn due_at(&self, heard: i64, now: u64) -> Option<Place> {
+    fn due_at(&mut self, heard: i64, now: u64) -> Option<Place> {
         let ssrc = self.follower.ssrc()?;
         let known = self.buffer.latest(ssrc)?;
         let due = self.follower.due(ssrc, known, now)?;
-        if due.error_ns > MAX_ERROR_NS {
+        let most = match self.cursor {
+            Some(_) => MAX_ERROR_NS,
+            None => MAX_START_ERROR_NS,
+        };
+        if due.error_ns > most {
             return None;
         }
+        self.error_ns = due.error_ns;
         let ns = heard.checked_sub(due.ns)?;
         let frames = ns as f64 * f64::from(SAMPLE_RATE) / 1e9;
         // The buffer finds nothing for a time that is far away.
@@ -158,18 +222,24 @@ impl Stream {
         (frames.abs() < f64::from(i32::MAX)).then(|| known.plus(frames))
     }
 
-    /// Fills `block`, the first frame of which is heard at local time `heard`.
+    /// Fills `block`, the first frame of which leaves the card at local time `heard`.
     fn fill(&mut self, heard: Option<i64>, now: u64, block: &mut [u8; BLOCK_BYTES]) {
         block.fill(0);
+        // What comes after the card takes time too. The owner says how much.
+        let heard = heard.and_then(|heard| heard.checked_add(self.earlier_ns));
         let Some(due) = heard.and_then(|heard| self.due_at(heard, now)) else {
             self.cursor = None;
+            self.fade.reset();
             return;
         };
         let start = self
             .cursor
             .filter(|cursor| cursor.after(due).abs() <= MAX_OFF)
             .unwrap_or(due);
-        let step = self.speed.next(due.after(start), BLOCK_FRAMES);
+        let behind = due.after(start);
+        // What it is still catching up counts too.
+        self.error_ns += (behind.abs() * 1e9 / f64::from(SAMPLE_RATE)) as u64;
+        let step = self.speed.next(behind, BLOCK_FRAMES);
         for (index, frame) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *frame = self.sound(start.plus(index as f64 * step));
         }
@@ -181,15 +251,23 @@ impl Stream {
         self.cursor = any.then_some(end);
     }
 
-    /// One frame of S16LE stereo. What is missing is silence.
-    fn sound(&self, place: Place) -> [u8; 4] {
+    /// One frame of S16LE stereo. What is missing is silence, with soft edges.
+    fn sound(&mut self, place: Place) -> [u8; 4] {
+        let whole = |timestamp| self.buffer.frame(timestamp).is_some();
+        // Outside of every packet. Between two frames, the first one counts.
+        let edge = self.buffer.edge().filter(|_| whole(place.frame));
+        let Some(edge) = edge else {
+            self.fade.reset();
+            return [0; 4];
+        };
+        let loudness = self.fade.next(place.frame, edge, whole);
         let near = [u32::MAX, 0, 1, 2].map(|next| {
             let frame = self.buffer.frame(place.frame.wrapping_add(next));
             let [a, b, c, d] = frame.unwrap_or_default();
             [[a, b], [c, d]].map(|sample| f64::from(i16::from_le_bytes(sample)))
         });
         let [left, right] = [0, 1].map(|channel| {
-            let value = between(near.map(|frame| frame[channel]), place.part);
+            let value = loudness * between(near.map(|frame| frame[channel]), place.part);
             // The cast limits what the curve overshoots.
             (value.round() as i16).to_le_bytes()
         });
@@ -213,6 +291,10 @@ struct Speaker {
     clock: RawClock,
     epoll: Epoll,
     music: MulticastReceiver,
+    /// Packets that were lost are asked for here, and come back here.
+    repeated: UdpSocket,
+    repair: Repair,
+    repair_at: u64,
     stream: Stream,
     playing: Option<Playing>,
     ask_at: u64,
@@ -222,6 +304,8 @@ struct Speaker {
     rejoin_at: u64,
     /// What was reported last, so that each change is reported once.
     reported: &'static str,
+    /// Since when a better word about the time would be true, and the worst since then.
+    better_since: Option<(u64, &'static str)>,
 }
 
 impl Speaker {
@@ -229,17 +313,25 @@ impl Speaker {
         let follower = Follower::connect(options.from.time())?;
         let music = join(options.from, follower.socket())?;
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
-        listen(&epoll, &music, follower.socket())?;
+        let repeated = Follower::open(options.from.time())?;
+        listen(&epoll, &music, follower.socket(), &repeated)?;
+        let earlier_ns = options.earlier_ns;
         Ok(Self {
             options,
             clock: RawClock::new()?,
             epoll,
             music,
+            repeated,
+            repair: Repair::new(),
+            repair_at: 0,
             stream: Stream {
                 follower,
                 buffer: Buffer::new(),
+                earlier_ns,
                 cursor: None,
+                error_ns: 0,
                 speed: Speed::default(),
+                fade: Fade::default(),
             },
             playing: None,
             ask_at: 0,
@@ -247,6 +339,7 @@ impl Speaker {
             start_at: 0,
             rejoin_at: REJOIN_AFTER,
             reported: "",
+            better_since: None,
         })
     }
 
@@ -259,7 +352,7 @@ impl Speaker {
             };
             let wait = next.saturating_sub(self.clock.now()?).div_ceil(MS);
             let wait = EpollTimeout::from(u16::try_from(wait).unwrap_or(u16::MAX));
-            let mut events = [EpollEvent::empty(); 3];
+            let mut events = [EpollEvent::empty(); 4];
             match self.epoll.wait(&mut events, wait) {
                 Ok(_) | Err(Errno::EINTR) => {}
                 Err(error) => return Err(error.into()),
@@ -272,7 +365,10 @@ impl Speaker {
         let now = self.clock.now()?;
         self.keep_time(now);
         // Not `now`: nothing is known about a time before the latest answer.
-        self.take_music(self.clock.now()?);
+        let now_later = self.clock.now()?;
+        self.take_music(now_later);
+        self.take_repeated(now_later);
+        self.ask_again(now);
         if now >= self.rejoin_at {
             self.rejoin_at = now + REJOIN_AFTER;
             // Without a network, this fails until there is one again.
@@ -292,10 +388,12 @@ impl Speaker {
     fn rejoin(&mut self) -> io::Result<()> {
         let socket = Follower::open(self.options.from.time())?;
         let music = join(self.options.from, &socket)?;
-        listen(&self.epoll, &music, &socket)?;
+        let repeated = Follower::open(self.options.from.time())?;
+        listen(&self.epoll, &music, &socket, &repeated)?;
         // All of it worked. The old ones leave `epoll` as they are closed.
         self.stream.follower.replace_socket(socket);
         self.music = music;
+        self.repeated = repeated;
         Ok(())
     }
 
@@ -304,6 +402,24 @@ impl Speaker {
             self.reported = category;
             report(category);
         }
+    }
+
+    /// A worse word at once. A better one only after some time, and then the worst that
+    /// was true meanwhile.
+    fn tell_time(&mut self, now: u64) {
+        let mut word = word_for(self.stream.error_ns);
+        if rank(word) < rank(self.reported) {
+            let (since, worst) = self.better_since.get_or_insert((now, word));
+            if rank(word) > rank(worst) {
+                *worst = word;
+            }
+            if now < since.saturating_add(CALM) {
+                return;
+            }
+            word = *worst;
+        }
+        self.better_since = None;
+        self.tell(word);
     }
 
     fn keep_time(&mut self, now: u64) {
@@ -335,6 +451,30 @@ impl Speaker {
                 Ok(Some(Err(_))) => {}
                 Ok(None) | Err(_) => break,
             }
+        }
+    }
+
+    /// Not a sign that the music itself still arrives, so this puts off no rejoin.
+    fn take_repeated(&mut self, now: u64) {
+        let mut bytes = [0; MAX_DATAGRAM + 1];
+        for _ in 0..MAX_DATAGRAMS {
+            // Any error can pass, and there is nothing to be done about it.
+            let Ok(length) = self.repeated.recv(&mut bytes) else {
+                break;
+            };
+            if let Ok(packet) = Packet::parse(&bytes[..length]) {
+                self.stream.take(&packet, now);
+            }
+        }
+    }
+
+    fn ask_again(&mut self, now: u64) {
+        let Some(cursor) = self.stream.cursor.filter(|_| now >= self.repair_at) else {
+            return;
+        };
+        self.repair_at = now + LOOK_EVERY;
+        if let Some(wanted) = self.repair.wanted(&self.stream.buffer, cursor, now) {
+            let _ = self.repeated.send(&wanted.write());
         }
     }
 
@@ -375,7 +515,7 @@ impl Speaker {
                 .output
                 .look(playing.written, unsure, &self.clock, &mut playing.position)?;
         }
-        loop {
+        for _ in 0..MAX_WRITES {
             if playing.given == BLOCK_BYTES {
                 let heard = playing.position.heard_at(playing.written);
                 let now = self.clock.now().map_err(|_| "output_failed")?;
@@ -391,7 +531,7 @@ impl Speaker {
             }
         }
         if self.stream.cursor.is_some() {
-            self.tell("playing");
+            self.tell_time(now);
         } else if playing.position.heard_at(0).is_some() {
             self.tell("waiting_for_player");
         }
@@ -407,10 +547,16 @@ fn join(from: Address, time: &UdpSocket) -> io::Result<MulticastReceiver> {
     from.group(local)?.join_shared(from.music())
 }
 
-fn listen(epoll: &Epoll, music: &MulticastReceiver, time: &UdpSocket) -> io::Result<()> {
+fn listen(
+    epoll: &Epoll,
+    music: &MulticastReceiver,
+    time: &UdpSocket,
+    repeated: &UdpSocket,
+) -> io::Result<()> {
     let readable = |token| EpollEvent::new(EpollFlags::EPOLLIN, token);
     epoll.add(music.socket(), readable(MUSIC))?;
     epoll.add(time, readable(TIME))?;
+    epoll.add(repeated, readable(REPEATED))?;
     Ok(())
 }
 

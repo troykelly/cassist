@@ -61,7 +61,7 @@ class StageTests(unittest.TestCase):
 
     def verify(self, phase="completion", *, path=None, commit=COMMIT):
         staged.verify(path or self.stage, self.inventory, lambda p: p.startswith("synthetic/"),
-                      commit, phase, self.manifest_pin, self.evidence_pin)
+                      commit, phase, self.manifest_pin, self.evidence_pin, released=frozenset())
 
     def test_valid_retries_read_only_and_chunked(self):
         before = {p.name: p.stat().st_mtime_ns for p in self.stage.iterdir()}
@@ -174,7 +174,7 @@ class StageTests(unittest.TestCase):
         path.write_bytes(encoded(manifest) + b" ")
         result = subprocess.run([sys.executable, "-B", "-m", "release.inventory.staged", "preflight",
                                  "--stage", str(self.stage), "--commit", commit, "--manifest-sha256",
-                                 self.manifest_pin, "--evidence-sha256", self.evidence_pin],
+                                 self.manifest_pin, "--evidence-sha256", self.evidence_pin, "--released"],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("manifest SHA-256 mismatch", result.stderr)

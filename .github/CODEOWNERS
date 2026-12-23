@@ -1,0 +1,31 @@
+# The owner approves every change to what decides about a release, once the ruleset for main demands it.
+# These are exactly the paths of OWNED in release/flow/start.py. A release stops if the two lists differ.
+# See docs/releases.md.
+/.github/CODEOWNERS @troykelly
+/.github/workflows/ha-real-player.yml @troykelly
+/.github/workflows/real-player.yml @troykelly
+/.github/workflows/release-build.yml @troykelly
+/.github/workflows/release-publish.yml @troykelly
+/.github/workflows/release.yml @troykelly
+/hacs.json @troykelly
+/release/__init__.py @troykelly
+/release/authority/__init__.py @troykelly
+/release/authority/policy.py @troykelly
+/release/engine_archive.py @troykelly
+/release/engine_build.py @troykelly
+/release/engine_trial.py @troykelly
+/release/flow/__init__.py @troykelly
+/release/flow/github.py @troykelly
+/release/flow/hosted-tests.json @troykelly
+/release/flow/record.py @troykelly
+/release/flow/run.py @troykelly
+/release/flow/start.py @troykelly
+/release/ha_integration.py @troykelly
+/release/inventory/preflight.py @troykelly
+/release/inventory/targets.json @troykelly
+/release/releases/ @troykelly
+/release/rights/__init__.py @troykelly
+/release/rights/engine.py @troykelly
+/release/rights/selections.json @troykelly
+/release/rights/upstream/ @troykelly
+/release/versions.py @troykelly
