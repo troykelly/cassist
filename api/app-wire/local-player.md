@@ -604,11 +604,12 @@ its authority clears titles and identifiers and disables its controls.
 A controller has one connection. While it is registered, another upgrade gets the
 [existing `429`](README.md#authenticated-binding-before-hello) with `Retry-After`.
 A new connection never takes over from an old one, because two clients that shared a
-credential would then disconnect each other forever. But the refused attempt makes the
-engine send the old client one WebSocket ping, at most every 10 seconds. If nothing at
-all arrives from it within 3 seconds, the engine closes the old connection, and the next
-attempt gets in. So a client that lost its network is back with its second attempt that
-reaches the engine, also where the network itself still answers for the old connection. Every client must
+credential would then disconnect each other forever. But if the old connection
+negotiated this extension, the refused attempt makes the engine send it one WebSocket ping,
+at most every 10 seconds. If no complete message arrives from it within 3 seconds, the
+engine closes the old connection, and the next attempt gets in. So a client that lost its
+network is normally back with its second attempt that reaches the engine, also where the
+network itself still answers for the old connection. Every client must
 [answer a ping](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2), and must accept
 eight in 60 seconds.
 
