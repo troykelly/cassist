@@ -1873,6 +1873,36 @@ mod durable {
         Ok(now.max(stored))
     }
 
+    /// Reads what a store has saved, for example from a backup. Returns the
+    /// controllers, newest first, also expired ones, and the latest time that it
+    /// names. Fails if it is damaged or belongs to another `pin`.
+    pub(crate) fn check_stored(
+        bytes: &[u8],
+        pin: [u8; 32],
+    ) -> Result<(Vec<PairedController>, u64), StoreError> {
+        // Any address will do. The next start replaces the stored one.
+        let loaded = persist::decode(bytes, &identity("https://127.0.0.1:1", pin))?;
+        let damaged = |_| StoreError::from(persist::Error::Damaged);
+        let mut list = Vec::with_capacity(loaded.records.len());
+        for record in &loaded.records {
+            list.push(PairedController {
+                number: record.number,
+                name: record.name.clone(),
+                controller_id: ControllerId::parse(&record.controller_id).map_err(damaged)?,
+                grant_id: GrantId::parse(&record.grant_id).map_err(damaged)?,
+                permission: if record.control {
+                    Permission::Control
+                } else {
+                    Permission::Read
+                },
+                paired_at_unix_seconds: record.paired_at,
+                expires_at_unix_seconds: record.expires_at,
+            });
+        }
+        list.sort_by_key(|entry| std::cmp::Reverse(entry.number));
+        Ok((list, loaded.wall_high_water))
+    }
+
     impl LanAuthority {
         /// Whether the disk may still hold a controller that was removed here
         /// before its expiry, also while the save that is to change that runs.
@@ -1986,6 +2016,8 @@ mod durable {
         }
     }
 }
+#[cfg(target_os = "linux")]
+pub(crate) use durable::check_stored;
 #[cfg(target_os = "linux")]
 pub use durable::{
     PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,

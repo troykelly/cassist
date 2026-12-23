@@ -56,6 +56,7 @@ use std::{
 use x509_parser::{parse_x509_certificate, time::ASN1Time};
 use zeroize::Zeroizing;
 
+pub(super) mod restore;
 #[cfg(test)]
 mod tests;
 
@@ -101,6 +102,17 @@ pub(super) enum Error {
     Unavailable(Errno),
     /// The cryptography failed, for example without random numbers.
     Failed,
+    /// `player restore` was stopped before its end. Nothing is made until it is run
+    /// again.
+    RestoreUnfinished,
+    /// There is a key already, which a restore never replaces.
+    KeyExists,
+    /// Only the key was asked for, but there are pairings, which would stay.
+    PairingsPresent,
+    /// An unfinished restore of another file, or with the other choice.
+    OtherRestore,
+    /// The pairings cannot be used, for this reason.
+    Pairings(&'static str),
 }
 
 impl Error {
@@ -118,6 +130,11 @@ impl Error {
             Self::NoSpace => "identity_no_space",
             Self::Unavailable(_) => "identity_unavailable",
             Self::Failed => "identity_failed",
+            Self::RestoreUnfinished => "restore_unfinished",
+            Self::KeyExists => "restore_key_exists",
+            Self::PairingsPresent => "restore_pairings_present",
+            Self::OtherRestore => "restore_other_begun",
+            Self::Pairings(category) => category,
         }
     }
 }
@@ -136,6 +153,8 @@ impl From<Errno> for Error {
 enum Step {
     MakeFolder,
     SetFolderMode,
+    /// Of the state directory itself, by a restore.
+    SetStateMode,
     SyncState,
     OpenFile,
     ReadFile,
@@ -270,6 +289,9 @@ impl Folder {
         })?;
         let stat = fstat(&state)?;
         let is = |mode| is_private(&stat, SFlag::S_IFDIR, mode, owner);
+        if is(restore::RESTORING) {
+            return Err(Error::RestoreUnfinished);
+        }
         if !is(CLOSED) && !is(OPEN) {
             return Err(Error::UnsafeDirectory);
         }
@@ -388,14 +410,7 @@ impl Folder {
                 }
             }
         }
-        // A process that is just being started has everything open for a moment.
-        for _ in 0..10 {
-            if !someone_is_in(&inside)? {
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(true)
+        someone_stays_in(&inside)
     }
 
     /// The directory of the pairings, as the next start will find it.
@@ -422,10 +437,17 @@ impl Folder {
                 let key = Key::parse(bytes)?;
                 // An earlier player may have stopped just before this.
                 self.sync()?;
+                // The key comes last, so the restore had only this left to do.
+                if restore::is_marked(&self.pairings)? {
+                    restore::unmark(&self.pairings, self.owner)?;
+                }
                 check_clock(now)?;
                 key
             }
             None => {
+                if restore::is_marked(&self.pairings)? {
+                    return Err(Error::RestoreUnfinished);
+                }
                 if self.has_pairings()? || self.read(CERTIFICATE)?.is_some() {
                     return Err(Error::KeyMissing);
                 }
@@ -486,78 +508,12 @@ impl Folder {
         Ok(!is_empty(&self.pairings)?)
     }
 
-    /// The content of a private file of ours, with at most one byte more than
-    /// allowed. Neither a key nor a certificate can be that long.
     fn read(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
-        let file = match step(Step::OpenFile, || {
-            // Nonblocking, so that a FIFO is refused instead of waited for.
-            let flags = OFlag::O_RDONLY
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_NONBLOCK
-                | OFlag::O_NOCTTY
-                | OFlag::O_CLOEXEC;
-            openat(&*self.identity, name, flags, Mode::empty())
-        }) {
-            Ok(file) => file,
-            Err(Errno::ENOENT) => return Ok(None),
-            Err(Errno::ELOOP | Errno::ENXIO | Errno::EACCES) => return Err(Error::UnsafeFile),
-            Err(error) => return Err(error.into()),
-        };
-        let stat = fstat(&file)?;
-        if !is_private(&stat, SFlag::S_IFREG, 0o600, self.owner) || stat.st_nlink != 1 {
-            return Err(Error::UnsafeFile);
-        }
-        // Never grows, which would leave a copy of the key behind.
-        let mut bytes = Zeroizing::new(vec![0_u8; MAX_FILE + 1]);
-        let mut length = 0;
-        while length < bytes.len() {
-            let count = step(Step::ReadFile, || read(&file, &mut bytes[length..]))?;
-            if count == 0 {
-                break;
-            }
-            length += count;
-        }
-        bytes.truncate(length);
-        Ok(Some(bytes))
+        read_private(&self.identity, name, self.owner, MAX_FILE)
     }
 
-    /// Returns only once the new content would survive a power cut. After an
-    /// error, the old or the new content is there, never a mixture.
     fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), Error> {
-        self.remove_temporary()?;
-        let replaced = self.write_temporary(bytes).and_then(|()| {
-            step(Step::Rename, || {
-                renameat(&*self.identity, TEMPORARY, &*self.identity, name)
-            })
-        });
-        if let Err(error) = replaced {
-            let _ = self.remove_temporary(); // Else the next start does.
-            return Err(error.into());
-        }
-        self.sync()
-    }
-
-    fn write_temporary(&self, bytes: &[u8]) -> nix::Result<()> {
-        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
-        let file = step(Step::CreateTemporary, || {
-            let flags = OFlag::O_WRONLY
-                | OFlag::O_CREAT
-                | OFlag::O_EXCL
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_CLOEXEC;
-            openat(&*self.identity, TEMPORARY, flags, mode)
-        })?;
-        // The umask may have removed bits that a load requires.
-        step(Step::SetTemporaryMode, || fchmod(&file, mode))?;
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let written = step(Step::WriteTemporary, || write(&file, rest))?;
-            if written == 0 {
-                return Err(Errno::EIO);
-            }
-            rest = &rest[written..];
-        }
-        step(Step::SyncTemporary, || fsync(&file))
+        replace_private(&self.identity, TEMPORARY, name, self.owner, bytes)
     }
 
     fn sync(&self) -> Result<(), Error> {
@@ -566,21 +522,127 @@ impl Folder {
 
     /// Anything under that name that is not ours stays, and is an error.
     fn remove_temporary(&self) -> Result<(), Error> {
-        let stat = match step(Step::StatTemporary, || {
-            fstatat(&*self.identity, TEMPORARY, AtFlags::AT_SYMLINK_NOFOLLOW)
-        }) {
-            Err(Errno::ENOENT) => return Ok(()),
-            other => other?,
-        };
-        // A crash before the mode was set can leave fewer bits, never more.
-        let mode = stat.st_mode & 0o600;
-        if !is_private(&stat, SFlag::S_IFREG, mode, self.owner) {
-            return Err(Error::UnsafeFile);
-        }
-        Ok(step(Step::RemoveTemporary, || {
-            unlinkat(&*self.identity, TEMPORARY, UnlinkatFlags::NoRemoveDir)
-        })?)
+        remove_private(&self.identity, TEMPORARY, self.owner)
     }
+
+    /// What a backup holds of this folder. Never makes anything.
+    pub(super) fn export(&self) -> Result<Exported, Error> {
+        let key = match self.read(KEY)? {
+            Some(key) => Key::parse(key)?.der,
+            None if restore::is_marked(&self.pairings)? => return Err(Error::RestoreUnfinished),
+            None => return Err(Error::KeyMissing),
+        };
+        let certificate = self.read(CERTIFICATE)?;
+        Ok(Exported {
+            key,
+            certificate: certificate.map(|der| der.to_vec()).unwrap_or_default(),
+            pairings: restore::read_pairings(&self.pairings, self.owner)?,
+        })
+    }
+}
+
+/// The content of the files, each as it is stored.
+pub(super) struct Exported {
+    pub(super) key: Zeroizing<Vec<u8>>,
+    /// Empty if there is none. A start makes another one.
+    pub(super) certificate: Vec<u8>,
+    pub(super) pairings: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// The content of a private file of ours, with at most one byte more than
+/// allowed. Neither a key nor a certificate can be that long.
+fn read_private(
+    folder: &OwnedFd,
+    name: &str,
+    owner: u32,
+    most: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+    let file = match step(Step::OpenFile, || {
+        // Nonblocking, so that a FIFO is refused instead of waited for.
+        let flags = OFlag::O_RDONLY
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_NOCTTY
+            | OFlag::O_CLOEXEC;
+        openat(folder, name, flags, Mode::empty())
+    }) {
+        Ok(file) => file,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(Errno::ELOOP | Errno::ENXIO | Errno::EACCES) => return Err(Error::UnsafeFile),
+        Err(error) => return Err(error.into()),
+    };
+    let stat = fstat(&file)?;
+    if !is_private(&stat, SFlag::S_IFREG, 0o600, owner) || stat.st_nlink != 1 {
+        return Err(Error::UnsafeFile);
+    }
+    // Never grows, which would leave a copy of the key behind.
+    let mut bytes = Zeroizing::new(vec![0_u8; most + 1]);
+    let mut length = 0;
+    while length < bytes.len() {
+        let count = step(Step::ReadFile, || read(&file, &mut bytes[length..]))?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    bytes.truncate(length);
+    Ok(Some(bytes))
+}
+
+/// Returns only once the new content would survive a power cut. After an
+/// error, the old or the new content is there, never a mixture.
+fn replace_private(
+    folder: &OwnedFd,
+    temporary: &str,
+    name: &str,
+    owner: u32,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    remove_private(folder, temporary, owner)?;
+    let replaced = write_private(folder, temporary, bytes)
+        .and_then(|()| step(Step::Rename, || renameat(folder, temporary, folder, name)));
+    if let Err(error) = replaced {
+        let _ = remove_private(folder, temporary, owner); // Else the next start does.
+        return Err(error.into());
+    }
+    Ok(step(Step::SyncDirectory, || fsync(folder))?)
+}
+
+fn write_private(folder: &OwnedFd, name: &str, bytes: &[u8]) -> nix::Result<()> {
+    let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+    let file = step(Step::CreateTemporary, || {
+        let flags =
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        openat(folder, name, flags, mode)
+    })?;
+    // The umask may have removed bits that a load requires.
+    step(Step::SetTemporaryMode, || fchmod(&file, mode))?;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let written = step(Step::WriteTemporary, || write(&file, rest))?;
+        if written == 0 {
+            return Err(Errno::EIO);
+        }
+        rest = &rest[written..];
+    }
+    step(Step::SyncTemporary, || fsync(&file))
+}
+
+fn remove_private(folder: &OwnedFd, name: &str, owner: u32) -> Result<(), Error> {
+    let stat = match step(Step::StatTemporary, || {
+        fstatat(folder, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+    }) {
+        Err(Errno::ENOENT) => return Ok(()),
+        other => other?,
+    };
+    // A crash before the mode was set can leave fewer bits, never more.
+    let mode = stat.st_mode & 0o600;
+    if !is_private(&stat, SFlag::S_IFREG, mode, owner) {
+        return Err(Error::UnsafeFile);
+    }
+    Ok(step(Step::RemoveTemporary, || {
+        unlinkat(folder, name, UnlinkatFlags::NoRemoveDir)
+    })?)
 }
 
 const FOLDER: OFlag = OFlag::O_RDONLY
@@ -756,6 +818,18 @@ fn mounted_alone(line: &[u8]) -> Option<PathBuf> {
         }
     }
     Some(OsString::from_vec(path).into())
+}
+
+/// A process that is just being started has everything open for a moment, and does
+/// not count.
+fn someone_stays_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
+    for _ in 0..10 {
+        if !someone_is_in(inside)? {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(true)
 }
 
 /// Whether any other process works in one of these places or has it open.

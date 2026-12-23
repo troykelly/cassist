@@ -710,7 +710,7 @@ fn seal(body: &[u8]) -> Zeroizing<Vec<u8>> {
     bytes
 }
 
-fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error> {
+pub(super) fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error> {
     let header: Header = serde_json::from_slice(bytes).map_err(|_| Error::Damaged)?;
     if header.version != VERSION {
         return Err(Error::UnsupportedVersion);

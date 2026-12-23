@@ -866,6 +866,20 @@ damaged music file could reach the player's key until this is solved.",
             Restart(BACKUP),
         ),
         "identity_key_damaged" => ("The player's key is damaged.", Restart(BACKUP)),
+        "restore_unfinished" => (
+            "A backup was not restored completely into the player's state folder.",
+            Follow(
+                "\
+1. Stop the player itself.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+   The command \"player stop\" only ends the music and is not enough.
+2. Run the same \"player restore\" command again, with the same backup file and
+   the same choice. It goes on where it stopped.
+3. Start the player.
+   With the installer's service: systemctl --user start cassist-player",
+            ),
+        ),
         "pairing_store_damaged" | "pairing_store_too_large" | "pairing_store_invalid_identity" => {
             ("The saved pairings are damaged.", Restart(BACKUP))
         }
@@ -945,7 +959,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 50] = [
+    const REASONS: [&str; 51] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -976,6 +990,7 @@ mod tests {
         "identity_in_use",
         "identity_key_missing",
         "identity_key_damaged",
+        "restore_unfinished",
         "identity_clock_wrong",
         "identity_no_space",
         "identity_unavailable",

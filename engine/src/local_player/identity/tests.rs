@@ -12,6 +12,8 @@ use std::{
 };
 use x509_parser::{extensions::GeneralName, x509::X509Version};
 
+mod restoring;
+
 /// Makes one chosen system call of this thread fail, or be the last one.
 pub(super) mod fault {
     use super::super::Step;

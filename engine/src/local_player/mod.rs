@@ -4,6 +4,8 @@
 //! See `docs/local-player.md`. Output is not synchronised with any broadcast.
 
 mod audio;
+#[allow(dead_code, reason = "the commands come with the next commit")]
+mod backup;
 mod client;
 mod confine;
 mod confirm;
