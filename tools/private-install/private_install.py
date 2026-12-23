@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build this checkout's local player and install it on this computer, for one user.
+"""Install cassist's local player on this computer, for one user.
 
-A developer preview from source, not a release. Read docs/private-install.md first.
+From a release folder it installs the player beside it. From a checkout it builds the
+player first. The guide is docs/private-install.md.
 """
 
 import argparse
 from contextlib import contextmanager
+from datetime import date
 import errno
 import fcntl
 import hashlib
@@ -31,6 +33,7 @@ from typing import NamedTuple
 
 UNIT = 'cassist-player.service'
 SOCKET = 'cassist-player.socket'  # Only with network control. The service pulls it in.
+OLDEST_PYTHON = (3, 11)  # Debian 12 has it. Nothing older was tried.
 OLDEST_SYSTEMD = 252  # Older ones do not promise this protection to user services.
 RUNTIME = 'cassist'  # The player's folder below XDG_RUNTIME_DIR.
 UNIT_HEADER = '# Created by cassist tools/private-install. Changes here are overwritten.\n'
@@ -40,7 +43,7 @@ TARGETS = {'aarch64': 'aarch64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-lin
            'x86_64': 'x86_64-unknown-linux-gnu'}
 PIN_FILE = '.github/workflows/scaffold.yml'
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
-ENTRY_KEYS = {'commit', 'mount', 'place', 'sound', 'lan', *SETTINGS}
+ENTRY_KEYS = {'commit', 'version', 'mount', 'place', 'sound', 'lan', *SETTINGS}
 LAN_KEYS = {'address', 'port', 'state'}
 # Off until the player also limits aplay, which runs beside its key. It has limits for
 # ffmpeg, which reads the music files.
@@ -51,6 +54,13 @@ UNREACHABLE = {**dict.fromkeys(('127.0.0.0/8', '::1/128'), 'only this machine it
                '169.254.0.0/16': 'a machine gives itself such an address, and it can change at any time'}
 LAN_FOLDERS = {'identity', 'pairings'}  # What the player makes in its state folder.
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
+# As release/versions.py reads and writes them: YYYY.MM.DD.N, or a preview of that. This
+# file is alone in a release, so it cannot use that module; a test compares the two.
+VERSION = re.compile(r'(\d{4})\.(\d\d)\.(\d\d)\.([1-9]\d{0,19})(?:-preview\.([1-9]\d{0,19}))?', re.ASCII)
+RELEASE_FILE = 'release.json'  # Beside this tool in a release folder, and never in a checkout.
+RELEASE_PAPERS = ('LICENSE', 'THIRD-PARTY-NOTICES.txt', 'rust-sbom.json')
+RELEASE_KEYS = {'schema', 'version', 'commit', 'target', 'sha256', 'network_control', 'installer_sha256'}
+REPOSITORY = 'https://github.com/troykelly/cassist'
 KEEP = 3  # Active, rollback and one more.
 # 'pending' is None, a version entry or UNINSTALL. 'unit_digest' is None, a digest or
 # RESTART_DUE. A new field, or a new word in either, needs a higher schema: older
@@ -60,8 +70,9 @@ KEEP = 3  # Active, rollback and one more.
 # the port that was open last, and whether it was proven closed; until then, network
 # control must be off, whatever an entry says. 'delete_pairings' is part of an uninstall
 # that has started. 'place' is where the music is on its drive: see music_place(). Older
-# ones are still read, and become 4 when written.
-EMPTY = {'schema': 4, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
+# ones are still read, and become 5 when written. Schema 5 added 'version' in version
+# entries: that of the release, or '' for one that was built from a checkout.
+EMPTY = {'schema': 5, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
          'pending': None, 'lan_off': None, 'delete_pairings': False}
 UNINSTALL = 'uninstall'
 # In place of the unit's digest until a player started from that unit was healthy.
@@ -269,7 +280,7 @@ START = '{ ' + CHECK + '; } ' + ' '.join(f'{number}<&-' for number in range(3, 1
 LAN_START = START.replace(CHECK, LAN_CHECK)
 CHOICES = ('The install is not possible on this machine as it is. The owner can choose a machine that allows it, such '
            'as one with Debian or Raspberry Pi OS, or have an administrator allow user namespaces here, which this '
-           'tool never does. See "Where the install is not possible" in docs/private-install.md')
+           'tool never does. See "Where the install is not possible" in the guide')
 # The engine itself ends only with 0, 1 or 2, so these always come from the check.
 CHECK_FAILURES = {
     70: 'the service could write to your home folder or the install folder, so its file protection is not in force',
@@ -357,7 +368,8 @@ class NewerRecord(NoRecord):
         # Where it says its files are. What is found there must still prove to be ours.
         self.unit, self.command = (state[name] if valid_path(state.get(name)) else None for name in ('unit', 'command'))
         self.what = f'{what} This version may leave things that only the newer one knows about.'
-        Refused.__init__(self, f'{what} Nothing was changed. Use the tool from the checkout that made it, or a newer '
+        Refused.__init__(self, f'{what} Nothing was changed. Use the tool from the checkout or release that '
+                                'made it, or a newer '
                          'one. If you no longer have it, uninstall with this one removes what it can prove is its own, '
                          'but may leave things that only the newer version knows about.')
 
@@ -637,7 +649,29 @@ def valid_entry(entry):
             quote(value)  # Nothing else is ever installed.
     except ValueError:
         return False
-    return bool(COMMIT.match(entry['commit'])) and entry['sound'] in SOUND and lan_fits(entry)
+    return (bool(COMMIT.match(entry['commit'])) and (entry['version'] == '' or valid_version(entry['version']))
+            and entry['sound'] in SOUND and lan_fits(entry))
+
+
+def valid_version(text):
+    """Whether this is a release's version, with a day that exists."""
+    match = VERSION.fullmatch(text) if isinstance(text, str) else None
+    if not match:
+        return False
+    try:
+        date(*map(int, match.groups()[:3]))
+    except ValueError:
+        return False
+    return all(int(count) < 1 << 64 for count in match.groups()[3:] if count)
+
+
+def stored_name(entry):
+    """The folder of a version. Two releases can have the same commit: a preview, and then the stable one."""
+    return f'{entry["version"]}-{entry["commit"]}' if entry.get('version') else entry['commit']
+
+
+def label(entry):
+    return entry['version'] or entry['commit'][:12]
 
 
 def newer(state):
@@ -779,7 +813,10 @@ class Installer:
         self.env = {key: value for key, value in (os.environ if env is None else env).items()
                     if not key.startswith('GIT_')}
         self.env['LC_ALL'] = 'C'
-        self.checkout = str(checkout)
+        self.checkout = str(checkout)  # Or the release folder.
+        self.from_release = os.path.lexists(os.path.join(self.checkout, RELEASE_FILE))
+        self.release = {}  # The checked content of RELEASE_FILE.
+        self.commit = self.version = ''
         self.system = system or platform.system()
         self.machine = machine or platform.machine()
         self.uid = os.geteuid() if uid is None else uid
@@ -903,7 +940,8 @@ class Installer:
 
     # Durable files. All temporary names are fixed; the lock makes that safe.
 
-    def write(self, path, data, mode=0o600):
+    def write(self, path, data, mode=0o600, expected=None):
+        """Replace path in one step. expected: what was written must have this digest."""
         self.step(f'write {path.name}')
         temporary = path.with_name(f'.{path.name}.tmp')
         self.unlink(temporary)
@@ -915,6 +953,9 @@ class Installer:
                 shutil.copyfileobj(data, stream, 1 << 20)
             stream.flush()
             os.fsync(stream.fileno())
+        if expected and digest(temporary) != expected:
+            self.unlink(temporary)
+            raise Failed('The stored player does not match the one it was copied from. The disk may be faulty.')
         self.step(f'replace {path.name}')
         os.replace(temporary, path)
         sync_directory(path.parent)
@@ -926,11 +967,11 @@ class Installer:
         except FileNotFoundError:
             return False
 
-    def switch(self, commit):
+    def switch(self, name):
         self.step('write current')
         temporary = self.root / '.current.tmp'
         self.unlink(temporary)
-        os.symlink(f'versions/{commit}', temporary)
+        os.symlink(f'versions/{name}', temporary)
         self.step('replace current')
         os.replace(temporary, self.current)
         sync_directory(self.root)
@@ -965,7 +1006,9 @@ class Installer:
                 if isinstance(entry, dict) and state.get('schema') in (1, 2, 3):
                     entry.setdefault('lan', None)
                     entry.setdefault('place', '')
-        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3, 4)
+                if isinstance(entry, dict) and state.get('schema') in (1, 2, 3, 4):
+                    entry.setdefault('version', '')
+        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3, 4, 5)
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
@@ -1099,6 +1142,10 @@ class Installer:
 
     def head(self):
         """The commit to check, build and install. It is read once, in case the checkout moves on."""
+        if self.from_release:
+            self.release = self.read_release()
+            self.version = self.release['version']
+            return self.release['commit']
         if not shutil.which('git', path=self.env.get('PATH', '')):
             raise Refused('git was not found. Install it: it is needed to install a new version.')
         code, out, err = self.git('rev-parse', '--verify', 'HEAD^{commit}')
@@ -1106,6 +1153,100 @@ class Installer:
             raise Refused(f'{shown(self.checkout)} is not a usable git checkout with a commit: '
                           f'{err.strip()[-300:]}')
         return out.strip()
+
+    def read_release(self):
+        """What the release folder says it holds. That it really does is checked in release_problems()."""
+        advice = (f'Download the release again from {REPOSITORY}/releases, check it as the guide says, and unpack it '
+                  'into a new folder.')
+        try:
+            path = Path(self.checkout, RELEASE_FILE)
+            if path.is_symlink():
+                raise ValueError
+            found = json.loads(path.read_bytes())
+            good = (isinstance(found, dict) and type(found.get('schema')) is int)
+            if good and found['schema'] > 1:
+                raise Refused('This release was made for a newer installer. Use the one in its own folder.')
+            good = (good and found['schema'] == 1 and set(found) == RELEASE_KEYS
+                    and all(isinstance(found[name], str) for name in RELEASE_KEYS - {'schema', 'network_control'})
+                    and type(found['network_control']) is bool and valid_version(found['version'])
+                    and re.fullmatch(r'[0-9a-f]{64}', found['commit'])
+                    and all(re.fullmatch(r'[0-9a-f]{64}', found[name]) for name in ('sha256', 'installer_sha256')))
+        except (OSError, ValueError):
+            good = False
+        if not good:
+            raise Refused(f'{RELEASE_FILE} in this folder is missing, damaged or incomplete. {advice}')
+        return found
+
+    def release_problems(self):
+        """Whether the files in the release folder are the ones it names, and fit this computer.
+
+        This finds a damaged download, not a forged one: whoever changes the files can
+        change this tool too. The guide says how to check where a release came from.
+        """
+        problems = []
+        if self.release['target'] != TARGETS.get(self.machine):
+            problems.append(f'This release is for {shown(self.release["target"][:60])}, and this computer needs '
+                            f'{TARGETS.get(self.machine, "another one")}. Download the other archive.')
+        for name, expected in ((BINARY, 'sha256'), ('install', 'installer_sha256')):
+            path = Path(self.checkout, name)
+            try:
+                same = (not path.is_symlink() and stat.S_ISREG(path.stat().st_mode)
+                        and digest(path) == self.release[expected])
+            except OSError:
+                same = False
+            if not same:
+                problems.append(f'{name} in this folder is missing, or is not the one of this release. Download and '
+                                'unpack the release again.')
+        for name in RELEASE_PAPERS:  # release.json has no digests for these. SHA256SUMS covers them.
+            try:
+                there = stat.S_ISREG(os.lstat(Path(self.checkout, name)).st_mode)
+            except OSError:
+                there = False
+            if not there:
+                problems.append(f'{name} in this folder is missing, or is not an ordinary file. Unpack the release '
+                                'again.')
+        try:
+            open_to_others = [path for path in (Path(self.checkout), *Path(self.checkout).iterdir())
+                              if not path.is_symlink() and path.stat().st_mode & 0o022]
+        except OSError:
+            open_to_others = []
+        if open_to_others and not problems:
+            self.say(f'Warning: other accounts of this computer may change {shown(str(open_to_others[0]))}, and so '
+                     'what you run here.')
+        if not problems:
+            # Needs no running player and changes nothing. What it answers does not matter here, only that it does.
+            code, out, err = self.run([os.path.join(self.checkout, BINARY), 'player', 'capabilities'], 30)
+            try:
+                started = code == 0 and type(json.loads(out)['schema']) is int
+            except (ValueError, KeyError, TypeError):
+                started = False
+            if 'GLIBC_' in err:
+                problems.append('The C library of this system is too old for this release. It needs Debian 12 or '
+                                'newer, or Ubuntu 24.04 or newer.')
+            elif not started:
+                said = ' '.join(err.split())[:200] or ('no answer' if code == 0 else f'exit {code}')
+                problems.append(f'{BINARY} in this folder does not start on this computer: {shown(said)}. Unpack the '
+                                'release again with tar, on a drive that allows programs to run.')
+        return problems
+
+    def refuse_other_bytes(self, entry):
+        """One release never exists with two different players. The stored one works, so it is not replaced."""
+        if self.from_release and self.intact(stored_name(entry)) and self.other_bytes(entry):
+            raise Refused(f'Version {label(entry)} is already stored, with another player than the one in this folder. '
+                          'That never happens with genuine releases, so one of the two is damaged or forged. The '
+                          'installed version was not replaced. Download the release again from '
+                          f'{REPOSITORY}/releases and check it as the guide says. If that one is refused too, do not '
+                          'trust the stored one: run uninstall, then install from the new download.')
+
+    def guide(self):
+        """Where the guide for this very tool is, or the newest one if this release does not say which it is."""
+        if not self.from_release:
+            return 'docs/private-install.md'
+        try:
+            version = self.version or self.read_release()['version']
+        except Refused:
+            version = 'main'
+        return f'{REPOSITORY}/blob/{version}/docs/private-install.md'
 
     def lan_verdict(self, entry):
         """The one place that decides whether network control may be on: (its settings or None, why not).
@@ -1724,6 +1865,8 @@ class Installer:
 
     def source_problems(self):
         """Check the checkout and toolchain for self.commit; sets pin and build environment."""
+        if self.from_release:
+            return self.release_problems()
         problems = []
         self.pin = ''
         code, out, err = self.git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
@@ -1786,18 +1929,23 @@ class Installer:
 
     # Versions
 
-    def intact(self, commit):
-        folder = self.versions / commit
+    def intact(self, name):
+        folder = self.versions / name
         try:
             manifest = json.loads((folder / 'manifest.json').read_bytes())
-            return manifest['commit'] == commit and manifest['sha256'] == digest(folder / BINARY)
+            return (isinstance(manifest, dict) and stored_name(manifest) == name
+                    and manifest['sha256'] == digest(folder / BINARY))
         except (OSError, ValueError, KeyError, TypeError):
             return False
 
-    def knows_lan(self, commit):
+    def other_bytes(self, entry):
+        """Whether the release here has another player than the stored one of the same version and commit."""
+        return digest(self.binary(entry)) != self.release['sha256']
+
+    def knows_lan(self, name):
         """Whether a stored version has network control. An older player would refuse its options and not start."""
         try:
-            return json.loads((self.versions / commit / 'manifest.json').read_bytes()).get('network_control') is True
+            return json.loads((self.versions / name / 'manifest.json').read_bytes()).get('network_control') is True
         except (OSError, ValueError, AttributeError):
             return False
 
@@ -1871,7 +2019,7 @@ class Installer:
         probe = ('-I', '-S', '-c', PROBE, str(os.stat('/proc/self/ns/net').st_ino))
         limits = ()
         if recorded_lan(entry) and 'commit' in entry:
-            engine = self.versions / entry['commit'] / BINARY
+            engine = self.versions / stored_name(entry) / BINARY
             if engine.is_file():  # A new version is tried again once it is built: see renew().
                 limits = ('-I', '-S', '-c', LIMITS, str(engine))
         code, err = self.sandboxed(place, entry, '/bin/sh', '-c', start_command(entry), *check_words(place, entry)[1:],
@@ -2005,22 +2153,28 @@ class Installer:
         built = output / target / 'release' / BINARY
         if built.is_symlink() or not built.is_file():
             raise Failed('The build finished without producing the player.')
-        expected = digest(built)
-        folder = self.versions / self.commit
+        self.store(built, digest(built), {'target': target, 'toolchain': self.pin, 'network_control': knows_lan})
+        self.clear_build()
+        self.say(f'Built {self.commit[:12]}, SHA-256 {digest(self.versions / self.commit / BINARY)}.')
+
+    def store_release(self):
+        self.store(Path(self.checkout, BINARY), self.release['sha256'], {
+            'target': self.release['target'], 'network_control': self.release['network_control']})
+        self.say(f'Stored release {self.version}, SHA-256 {self.release["sha256"]}.')
+
+    def store(self, engine, expected, facts):
+        """Copy a player into its version folder. What was copied must have the expected digest."""
+        about = {'commit': self.commit, 'version': self.version}
+        folder = self.versions / stored_name(about)
         self.step('create version')
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.unlink(folder / 'manifest.json')  # The manifest goes last: it marks a complete version.
-        with open(built, 'rb') as stream:
-            self.write(folder / BINARY, stream, 0o500)
-        if digest(folder / BINARY) != expected:
-            raise Failed('The stored player does not match the one just built. The disk may be faulty.')
+        # A version is complete when both fit together: see intact(). So what is there stays until it is replaced,
+        # and a damaged version is never made worse by an interruption.
+        with open(engine, 'rb') as stream:
+            self.write(folder / BINARY, stream, 0o500, expected)
         self.write(folder / 'manifest.json', json.dumps(
-            {'commit': self.commit, 'sha256': expected, 'target': target, 'toolchain': self.pin,
-             'network_control': knows_lan},
-            indent=1, sort_keys=True).encode() + b'\n')
+            {**about, 'sha256': expected, **facts}, indent=1, sort_keys=True).encode() + b'\n')
         sync_directory(self.versions)
-        self.clear_build()
-        self.say(f'Built {self.commit[:12]}, SHA-256 {expected}.')
 
     def verify_source(self, source):
         """Compare every exported file with the commit: attributes and filters can alter an export."""
@@ -2053,7 +2207,8 @@ class Installer:
     def stored(self):
         try:
             return [path for path in self.versions.iterdir()
-                    if COMMIT.match(path.name) and path.is_dir() and not path.is_symlink()]
+                    if (COMMIT.match(path.name) or valid_version(path.name[:-65]) and path.name[-65] == '-'
+                        and COMMIT.match(path.name[-64:])) and path.is_dir() and not path.is_symlink()]
         except FileNotFoundError:
             return []
 
@@ -2083,7 +2238,7 @@ class Installer:
     def prune(self):
         """Keep active, rollback and the newest others up to KEEP; drop partial ones."""
         state = self.load()
-        needed = {state[key]['commit'] for key in ('active', 'previous') if state[key]}
+        needed = {stored_name(state[key]) for key in ('active', 'previous') if state[key]}
         spare = []
         for folder in self.stored():
             if folder.name in needed:
@@ -2099,7 +2254,7 @@ class Installer:
     # Service
 
     def binary(self, entry):
-        return self.versions / entry['commit'] / BINARY
+        return self.versions / stored_name(entry) / BINARY
 
     def probe(self, entry, timeout):
         """Ask the player once: (True, False or None if that proves nothing; what it said; its report).
@@ -2206,7 +2361,7 @@ class Installer:
         entry = {**entry, 'lan': lan}  # Whatever the record says.
         self.guard()
         self.refuse_hand_started()
-        self.switch(entry['commit'])
+        self.switch(stored_name(entry))
         text = unit_text(self.current / BINARY, entry).encode()
         # First, so that no failure can leave an older process running unnoticed.
         self.save(unit_digest=RESTART_DUE)
@@ -2220,7 +2375,7 @@ class Installer:
         self.guard()  # systemd must now have loaded this file, not another one.
         dead, silent = self.dead_music(entry)
         if silent:  # Only now, when no port is open any more that must not be.
-            raise Failed(dead)
+            raise Failed(f'{dead} The service was not restarted.')
         if strict:  # Before a first install, systemd did not say which files change the service.
             self.refuse_drop_ins('The version was not changed.')
         self.manage('enable', UNIT)
@@ -2251,7 +2406,7 @@ class Installer:
             text = self.unit.read_bytes()
             # The same folder may have been given under another name; ours() checks it.
             root = Path(json.loads(text.split(b'\n')[1].partition(b': ')[2]))
-            return (self.intact(entry['commit']) and os.readlink(self.current) == f'versions/{entry["commit"]}'
+            return (self.intact(stored_name(entry)) and os.readlink(self.current) == f'versions/{stored_name(entry)}'
                     and text == unit_text(root / 'current' / BINARY, entry).encode()
                     and (self.socket.read_bytes() == socket_text(root, recorded_lan(entry)).encode()
                          if recorded_lan(entry) else
@@ -2265,7 +2420,7 @@ class Installer:
         Compared with what was installed, not with this version's template.
         """
         try:
-            if os.readlink(self.current) != f'versions/{state["active"]["commit"]}':
+            if os.readlink(self.current) != f'versions/{stored_name(state["active"])}':
                 return True
             if state['unit_digest']:
                 return self.units_digest() != state['unit_digest']
@@ -2557,7 +2712,10 @@ class Installer:
             try:
                 if folder in map(Path, self.lan_folders()) and stat.S_IMODE(os.lstat(folder).st_mode) & 0o077:
                     # As the player keeps it once there is a key. Without one, it would take that for a broken copy.
-                    mode = 400 if os.path.lexists(folder / 'identity') else 700
+                    try:  # Its names can be read even while the player keeps it closed.
+                        mode = 400 if 'identity' in os.listdir(folder) else 700
+                    except PermissionError:
+                        mode = 400
                     found.append(f'{shown(str(folder))}, which can hold the key for network control, is open to other '
                                  f'accounts of this computer. Close it: chmod {mode} {shlex.quote(str(folder))}')
                 for place, _, names in os.walk(folder):
@@ -2886,29 +3044,29 @@ class Installer:
             self.remove_service()
             self.save(active=None, previous=state['previous'], pending=None, unit_digest=None)
             return True, 'There was no earlier version, so the service was removed.'
-        if not self.intact(active['commit']):
+        if not self.intact(stored_name(active)):
             raise Failed(self.damaged(state))
         self.apply(active)
         reason = self.healthy(active)
         self.save(active=active, previous=state['previous'], pending=None,
                   unit_digest=RESTART_DUE if reason else self.units_digest())
         if reason:
-            return False, f'Version {active["commit"][:12]} was put back, but {reason}.'
-        return True, f'Version {active["commit"][:12]} was put back and is healthy.'
+            return False, f'Version {label(active)} was put back, but {reason}.'
+        return True, f'Version {label(active)} was put back and is healthy.'
 
     def damaged(self, state):
         """What to say when the active version cannot be used."""
-        text = (f'The stored version {state["active"]["commit"][:12]} is missing or damaged, so this tool will not '
+        text = (f'The stored version {label(state["active"])} is missing or damaged, so this tool will not '
                 'start it. ')
         if self.usable(state['previous']):
-            text += f'Run rollback to use version {state["previous"]["commit"][:12]} instead, or r'
+            text += f'Run rollback to use version {label(state["previous"])} instead, or r'
         else:
             text += 'R'
-        return text + ('un install from this checkout or a newer one to replace it, or run uninstall to '
+        return text + ('un install with this tool or a newer one to replace it, or run uninstall to '
                        'remove the player.')
 
     def usable(self, entry):
-        return bool(entry) and self.intact(entry['commit'])
+        return bool(entry) and self.intact(stored_name(entry))
 
     def settle(self, lan=True):
         """Repair an interrupted run before checking anything a new version needs, and close a port that must not be."""
@@ -2955,8 +3113,8 @@ class Installer:
 
         confirm() gives a further reason to go back, or ''.
         """
-        if not self.intact(target['commit']):
-            raise Failed(f'The stored version {target["commit"][:12]} is missing or damaged.')
+        if not self.intact(stored_name(target)):
+            raise Failed(f'The stored version {label(target)} is missing or damaged.')
         before = self.load()
         old = before['active']
         try:
@@ -2964,7 +3122,7 @@ class Installer:
             self.apply(target, strict=True)
             reason = self.healthy(target) or confirm()
             if reason:
-                raise Failed(f'Version {target["commit"][:12]} did not start properly: {reason}.')
+                raise Failed(f'Version {label(target)} did not start properly: {reason}.')
             self.save(active=target, pending=None, unit_digest=self.units_digest(),
                       lan_off=None if recorded_lan(target) else self.load()['lan_off'],
                       previous=before['previous'] if old is None or but_for_lan(old, target) else old)
@@ -2991,19 +3149,21 @@ class Installer:
     def deploy(self, settings, expected=None):
         self.commit = self.head()
         self.preflight(settings, source=True)
-        entry = {**settings, 'commit': self.commit, 'place': self.music_place(settings)}
+        entry = {**settings, 'commit': self.commit, 'version': self.version, 'place': self.music_place(settings)}
         if not lan_fits(entry):
             raise Refused('Network control is on, and it is not possible with a sound server: that could be used to '
                           'reach its key. Use a plughw: device, or run lan off first.')
         self.refuse_drop_ins('The new version was not installed.')
         self.rehearse(entry)
-        version = f'Version {self.commit[:12]}'
+        version = f'Version {label(entry)}'
         with self.locked():
             self.guard()
             self.unchanged(expected)
             self.recover()
+            self.refuse_other_bytes(entry)  # With the lock held, so that no other run stores one after this.
             state = self.load()
-            if state['active'] == entry and not state['pending'] and self.applied(entry):
+            if (state['active'] == entry and not state['pending'] and self.intact(stored_name(entry))
+                    and self.applied(entry)):
                 changed, doubt = self.drop_ins()
                 self.say(f'{version} is already installed and running.' + ('' if doubt else ' Nothing to do.'))
             else:
@@ -3017,19 +3177,23 @@ class Installer:
                 self.say(changed)
             self.add_command(entry)
         self.explain_linger()
+        if self.from_release:
+            self.say(f'Keep this folder: {shown(self.checkout)}. You need the program "install" in it to see the '
+                     f'status, to go back and to uninstall. The guide: {self.guide()}')
 
     def renew(self, entry):
         """Build entry if needed and switch to it. A build that then does not work is not kept."""
-        new = not self.intact(self.commit)
-        if new:
+        new = not self.intact(stored_name(entry))
+        if not new:
+            self.say(f'Version {label(entry)} is already {"stored" if self.from_release else "built"} and its digest '
+                     'matches.')
+        elif not self.from_release:
             self.warn_if_small()
-        else:
-            self.say(f'Version {self.commit[:12]} is already built and its digest matches.')
         self.save()
         try:
             if new:
-                self.build()
-            if recorded_lan(entry) and not self.knows_lan(entry['commit']):
+                self.store_release() if self.from_release else self.build()
+            if recorded_lan(entry) and not self.knows_lan(stored_name(entry)):
                 raise Failed('This version has no network control, which is on now. Run lan off first. '
                              'The installed version was not changed.')
             if recorded_lan(entry) and new:  # Its own limits for ffmpeg could not be tried before it was built.
@@ -3040,10 +3204,10 @@ class Installer:
             self.activate(entry, confirm=lambda: self.exposed(entry))
         except Failed:
             state = self.load()
-            kept = {state[key]['commit'] for key in ('active', 'previous') if state[key]}
+            kept = {stored_name(state[key]) for key in ('active', 'previous') if state[key]}
             if new and not state['pending']:  # Otherwise the service may still use it.
                 for folder in self.stored():
-                    if folder.name == self.commit and folder.name not in kept:
+                    if folder.name == stored_name(entry) and folder.name not in kept:
                         self.discard(folder)
             raise
         finally:
@@ -3130,14 +3294,14 @@ class Installer:
         target = state['previous']
         if not target:
             raise Refused('There is no earlier version to go back to.')
-        if not self.intact(target['commit']):
-            raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged. '
-                          'To use it, check out that commit and run install. A tool older than this one cannot '
-                          'manage this install, so run uninstall from this checkout first.')
+        if not self.intact(stored_name(target)):
+            raise Refused(f'The earlier version {label(target)} is missing or damaged. '
+                          'To use it, install that version again. A tool older than this one cannot manage '
+                          'this install, so run uninstall with this one first.')
         self.refuse_silent_music(target)
         # Going back never opens a port that is closed now.
         lan = recorded_lan(state['active'])
-        lost = lan and not (self.knows_lan(target['commit']) and target['sound'] == 'direct')
+        lost = lan and not (self.knows_lan(stored_name(target)) and target['sound'] == 'direct')
         target = {**target, 'lan': None if lost else lan, 'place': target['place'] or self.music_place(target)}
         self.preflight(target)
         self.refuse_drop_ins('The version was not changed.')
@@ -3149,10 +3313,10 @@ class Installer:
             self.unchanged(state)
             self.recover()
             self.activate(target, confirm=lambda: self.exposed(target))
-            self.say(f'Went back to version {target["commit"][:12]}. '
+            self.say(f'Went back to version {label(target)}. '
                      + ('Run rollback again to undo this.' if self.usable(state['active']) else
                         'The version it replaced is damaged, so rollback cannot undo this.')
-                     + ' Keep using the tool from this checkout or a newer one: older ones cannot manage this '
+                     + ' Keep using this tool or a newer one: older ones cannot manage this '
                      'install.')
             changed, _ = self.drop_ins()
             if changed:
@@ -3202,7 +3366,7 @@ class Installer:
                           'control. '
                           + self.direct_devices(active) + ' Run install with such a device, then lan on again.')
         self.require_protection()
-        if not self.knows_lan(active['commit']):
+        if not self.knows_lan(stored_name(active)):
             raise Refused('The installed version has no network control. Run upgrade first.')
         current = recorded_lan(active)
         folder = current['state'] if current else next(iter(self.lan_folders()), None)
@@ -3274,7 +3438,7 @@ class Installer:
                 entry = {**active, 'lan': None}
                 self.save(active=entry, unit_digest=RESTART_DUE)
                 try:
-                    if self.intact(active['commit']):
+                    if self.intact(stored_name(active)):
                         self.apply(entry)
                         reason = self.healthy(entry)
                     else:
@@ -3571,14 +3735,14 @@ class Installer:
             return 'An uninstall was interrupted. Run uninstall to finish it.'
         if not state['pending']:
             return ''
-        change = f'A change to version {state["pending"]["commit"][:12]} was interrupted. '
+        change = f'A change to version {label(state["pending"])} was interrupted. '
         if not state['active']:
             return change + 'Run install to try again, or uninstall to remove what is left.'
-        if not self.intact(state['active']['commit']):
+        if not self.intact(stored_name(state['active'])):
             return change + self.damaged(state)
         if but_for_lan(state['pending'], state['previous']):
-            return change + 'Run rollback to finish going back, or upgrade to install the current checkout.'
-        return change + (f'Run rollback to put version {state["active"]["commit"][:12]} back, '
+            return change + 'Run rollback to finish going back, or upgrade to install the version of this tool.'
+        return change + (f'Run rollback to put version {label(state["active"])} back, '
                          'or install or upgrade to try again.')
 
     def running(self):
@@ -3595,6 +3759,17 @@ class Installer:
             os.close(fd)
         return False
 
+    def check(self):
+        """Whether the release folder is complete and fits this computer. Installs nothing."""
+        if not self.from_release:
+            raise Refused(f'There is no {RELEASE_FILE} beside this tool, so this is not a release folder.')
+        self.commit = self.head()
+        problems = self.release_problems()
+        if problems:
+            raise Refused(*problems)
+        self.say(f'Release {self.version} is complete and fits this computer: the player starts here. Commit '
+                 f'{self.commit}. This finds a damaged download, not a forged one. Nothing was installed.')
+
     def status(self):
         """Read-only. True only when the installed player is healthy."""
         state = self.load()
@@ -3610,8 +3785,10 @@ class Installer:
                      f'Not installed, but the command {shown(str(command[0]))} is still there. '
                      'Run uninstall to remove it.' if command else 'Not installed.')
             return False
-        self.say(f'Active version: {active["commit"]}')
-        self.say('Rollback version: ' + (state['previous']['commit'] if state['previous'] else 'none'))
+        def full(entry):
+            return f'{entry["version"]}, commit {entry["commit"]}' if entry['version'] else entry['commit']
+        self.say(f'Active version: {full(active)}')
+        self.say('Rollback version: ' + (full(state['previous']) if state['previous'] else 'none'))
         for name in SETTINGS:
             self.say(f'{name}: {shown(active[name])}')
         (lan, why), raw, last = self.lan_verdict(active), recorded_lan(active), state['lan_off']
@@ -3623,7 +3800,7 @@ class Installer:
         if not raw and LAN_OFFERED and self.lan_folders():
             self.say('The key and the paired devices are kept. To turn it on: lan on --address ADDRESS')
         problems = self.manager_problems()
-        if not problems and not self.intact(active['commit']):
+        if not problems and not self.intact(stored_name(active)):
             problems.append(self.damaged(state))
         if not problems:
             try:
@@ -3661,7 +3838,8 @@ class Installer:
             elif self.service().get('NeedDaemonReload') == 'yes':
                 problems.append('The service files changed after systemd read them. Run install again to apply them.')
             if active['sound'] != 'direct':
-                self.say('The player can reach a sound server. That is a risk: see "Sound" in docs/private-install.md. '
+                self.say('The player can reach a sound server. That is a risk: see "Sound" in '
+                         f'{self.guide()}. '
                          'A plughw: device avoids it.')
             weak = []
             if silent:
@@ -3894,15 +4072,16 @@ def stop(number, _frame):
 def parser():
     result = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = result.add_subparsers(dest='command', required=True)
-    install = commands.add_parser('install', help='install this commit, or change the settings')
+    install = commands.add_parser('install', help='install this version, or change the settings')
     install.add_argument('--library', required=True, help='music folder; only ever read')
     install.add_argument('--device', required=True, help='ALSA device name, for example plughw:CARD=Device')
     install.add_argument('--ffmpeg', help='location of ffmpeg if it is not on PATH')
     install.add_argument('--aplay', help='location of aplay if it is not on PATH')
     install.add_argument('--allow-sound-server', action='store_true',
                          help='accept a device that plays through PulseAudio or PipeWire, and its risk: see the docs')
-    commands.add_parser('upgrade', help='move to this commit, keeping the settings')
+    commands.add_parser('upgrade', help='move to this version, keeping the settings')
     commands.add_parser('rollback', help='go back to the version before')
+    commands.add_parser('check', help='test the files of this release folder, without installing')
     commands.add_parser('status', help='show what is installed and whether it is healthy')
     remove = commands.add_parser('uninstall', help='remove everything this tool created')
     remove.add_argument('--delete-pairings', action='store_true',
@@ -3916,13 +4095,28 @@ def parser():
     return result
 
 
+def home_of_this_tool():
+    """The release folder that this file lies in, or else the checkout."""
+    here = Path(__file__).resolve()
+    if os.path.lexists(here.with_name(RELEASE_FILE)):
+        return here.parent
+    if here.parts[-3:-1] != ('tools', 'private-install'):
+        raise Refused(f'{RELEASE_FILE} is missing beside this tool, so this release folder is not complete. '
+                      f'Download the release again from {REPOSITORY}/releases and unpack it into a new folder.')
+    return here.parents[2]
+
+
 def main(argv=None, installer=None):
     """Exit 0 for success, 1 for failure or unhealthy, 2 for a refusal, 130 if interrupted."""
+    if sys.version_info[:2] < OLDEST_PYTHON:
+        print(f'Not done:\n- This needs Python {".".join(map(str, OLDEST_PYTHON))} or newer, and this is '
+              f'{platform.python_version()}. Debian 12, Ubuntu 24.04 and newer have it.', file=sys.stderr)
+        return 2
     args = vars(parser().parse_args(argv))
     command = args.pop('command')
-    installer = installer or Installer(Path(__file__).resolve().parents[2])
     handlers = {number: signal.signal(number, stop) for number in SIGNALS}
     try:
+        installer = installer or Installer(home_of_this_tool())
         return 1 if getattr(installer, command)(**args) is False else 0
     except Refused as error:
         print('Not done:', *(f'- {problem}' for problem in error.problems), sep='\n', file=sys.stderr)

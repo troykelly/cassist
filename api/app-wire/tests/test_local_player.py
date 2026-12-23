@@ -52,10 +52,11 @@ OUTCOMES = {
     **dict.fromkeys((
         'malformed_request', 'request_too_large', 'request_timed_out', 'invalid_arguments',
         'invalid_response', 'client_io', 'busy', 'not_running', 'wrong_user', 'already_running',
-        'library_unavailable', 'unsupported_device', 'shutdown_incomplete',
+        'library_unavailable', 'source_cache_unavailable', 'unsupported_device', 'shutdown_incomplete',
         'runtime_directory_missing', 'runtime_directory_refused', 'socket_refused',
         'socket_unavailable', 'user_unavailable',
         'lan_address_invalid', 'lan_address_not_private', 'lan_port_refused',
+        'speakers_address_refused', 'speakers_or_device', 'speakers_unavailable',
         'lan_listener_ambiguous', 'lan_listener_missing', 'lan_listener_unknown', 'lan_unavailable',
         'lan_listener_invalid', 'lan_listener_not_passed',
         'lan_player_not_offered',

@@ -142,7 +142,7 @@ do not use it: make a new key instead, see the player's guide.
 const START: &str = "\
 Now start the player by hand, with --state FOLDER and --lan-address, where
 FOLDER is the one that you restored into. The installer's service does not use
-these options.
+these options. If the player had --lan-listener none, leave that out.
 ";
 
 fn done(restored: Restored, with_pairings: bool, listed: &[PairedController]) -> String {

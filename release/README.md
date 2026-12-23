@@ -1,6 +1,6 @@
 # Release identity primitives
 
-This Python 3.10+ library implements the identity part of the [release policy](../docs/releases.md). It does not create tags, approve or publish releases, build or sign artifacts, or access any provider. There are no third-party runtime dependencies.
+This Python 3.10+ library (`release.engine_build` needs 3.11) implements the identity part of the [release policy](../docs/releases.md). It does not create tags, approve or publish releases, sign artifacts, or access any provider. It builds two kinds of artifact: the [Home Assistant package](#build-the-home-assistant-package) and the [engine archives](#build-the-engine-archives). There are no third-party runtime dependencies.
 
 ## Parse and map
 
@@ -11,10 +11,44 @@ Use `release.versions.platform_versions(version)` for the reversible text mappin
 | Field | Example preview | Example stable | Ordering |
 | --- | --- | --- | --- |
 | Canonical / OCI tag / Android `versionName` | `2026.01.09.2-preview.10` | `2026.01.09.2` | Parse as CalVer; tags and display strings do not define precedence. |
-| `semver` (e.g. Cargo) | `2026.109.2-preview.10` | `2026.109.2` | Core is `year.(100*month+day).candidate`. The numeric preview identifier sorts by number, before stable; dividing the minor by 100 recovers the month and day. |
+| `semver` (e.g. Cargo, and `version` in the Home Assistant integration's `manifest.json`) | `2026.109.2-preview.10` | `2026.109.2` | Core is `year.(100*month+day).candidate`. The numeric preview identifier sorts by number, before stable; dividing the minor by 100 recovers the month and day. |
 | `pep440` (for consumers requiring PEP 440) | `2026.1.9.2rc10` | `2026.1.9.2` | Four numeric release fields plus an RC number for previews. Restore date padding to recover the canonical form. |
 
 The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax and 128-character limit](https://specs.opencontainers.org/distribution-spec/). Use the mapped strings with a [SemVer](https://semver.org/) or [PEP 440](https://peps.python.org/pep-0440/) parser as appropriate, never lexicographic sort. These are metadata representations, not evidence that any target accepts or serves an artifact: a future target must test its actual version parser and upgrade/distribution path.
+
+## Build the Home Assistant package
+
+`python3 -B -m release.ha_integration --version <CalVer> --commit <full commit> --output <existing folder>` writes `cassist-home-assistant.zip`. It publishes nothing. The [release build](../.github/workflows/release-build.yml) calls it.
+
+- **Contents:** the integration's runtime files directly at the top of the ZIP, without a folder, plus the Apache-2.0 text as `LICENSE`. Tests and developer notes stay out. A file of a new kind is refused until someone decides in `ha_integration.py` whether it ships.
+- **Source:** the files come from the commit, not from the working copy. Only `manifest.json` changes: it keeps `0.0.0` in the repository and gets the release's `semver` form in the ZIP. So Home Assistant shows release `2026.01.09.2` as `2026.109.2`. It refuses the canonical form of a preview, and, from the tenth candidate of a day on, does not order that candidate's previews and release in the `pep440` form.
+- **Repeatable:** the same commit and version give the same bytes. An existing file is never replaced, and a failed write leaves no file, unless the process is killed; then delete the file before you try again.
+- **HACS:** the root [`hacs.json`](../hacs.json) makes HACS install this file from a release and nothing else. Without it, HACS would install the unreleased `main` branch, with its tests, as version 0.0.0. Until a release exists, HACS refuses to install.
+
+## Build the engine archives
+
+The [release build](../.github/workflows/release-build.yml) makes `cassist-engine-<CalVer>-linux-arm64.tar` and `-linux-amd64.tar`, each on its own type of processor. It publishes nothing. Pull requests run it with a made-up version and keep no files. It passes on the SHA-256 of each file, taken right after packing, and fails if one is missing.
+
+1. **Build:** `release.engine_build` builds the engine in a pinned Debian 12 image with Rust, offline after one fetch. It refuses an engine that needs a C library newer than 2.36.
+2. **Pack:** `release.engine_archive` writes the archive, reads it back with separate code, and never replaces a file. The same input gives the same bytes. Two builds of the engine have not been compared. `network_control` in `release.json` is `false`, set by hand. It does not follow `player capabilities` yet.
+3. **Try:** `release.engine_trial` runs the packed engine on a clean Debian 12 without a sound card. It shows what `player capabilities` says, lists a library, and plays a FLAC file to the end with Debian's own `ffmpeg`, in two runs:
+
+| Run | Network control | Output | What it shows |
+| --- | --- | --- | --- |
+| A | Off | The real `aplay`. ALSA writes to a file, as a card with one fixed format would get it | The real `aplay` passes the sound on unchanged |
+| B | On | The stand-in of the engine's tests, because `aplay` may write to no file now | The player gives an output with the real limits the right sound and format |
+
+In both, the whole track must arrive unchanged and in one piece. Only silence may come before or after it, of any length; the output says how much. Both are repeated with a wrong rate, channel count and byte order, and each must be noticed. With network control, `ffmpeg` must run with one more system-call filter than without, and the stand-in must find itself limited. The stand-in shows that the limits refuse it a socket, not that they refuse everything they should. What the filters forbid is tested in [`engine/tests/confined_helper.rs`](../engine/tests/confined_helper.rs), which `bin/check` runs, and [`confined-ffmpeg.yml`](../.github/workflows/confined-ffmpeg.yml) on both processors. A request without a pairing must be refused.
+
+**What the trial does not show:** the real `aplay` with its limits. Without a card, ALSA has only its null sink, which opens `/dev/null` for writing alone. The limits refuse that, and a real card does not need it. The test of the installed player has to show this with a virtual card. Real cards, timing, other formats, pairing and other systems are not tried here either.
+
+**Licences:** `THIRD-PARTY-NOTICES.txt` has the notices of every package that the build uses, except two (see below), of ring's Fiat code with its `AUTHORS`, and of Rust's standard library. It also has the copyright lines that stand only in source files. The build stops if the toolchain's own notices are not the reviewed ones.
+
+The engine also holds small start-up files of GCC and of the GNU C library, whose terms allow that. For the function `_start` on arm64, glibc does so only since version 2.37. So the arm64 build takes `Scrt1.o` from Debian's glibc 2.41, pinned by hash, and everything else from the Debian 12 image. The build stops if the map shows another `Scrt1.o`, or if the program has that file's constant `_IO_stdin_used`, which has no such permission.
+
+The released `rust-sbom.json` lists the build's packages and does not have the word `blocked`. **That is not a clearance.** The [source check](rights/README.md) still says `blocked`, and no build changes that. A reviewer checks the final commit, and the owner decides about publishing.
+
+`zune-core` and `zune-jpeg` are left out of the notices, because the origin of parts of `zune-jpeg` (stb, libjpeg-turbo) is not settled. The build stops if the linker's map shows any code of theirs, if the map is not complete, or if the program contains their name. Neither can rule out code that the compiler copied into a function of another package. An arm64 build with line tables was searched for that once, on 23 December 2026, and named no source file of theirs. No build repeats that search.
 
 ## Bind an Android code to an immutable manifest
 

@@ -61,10 +61,12 @@ in the checkout.
 CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
 before enabling their checks on `main`.
 
-`bin/check-confined-ffmpeg` runs the two ignored tests that need a real `/usr/bin/ffmpeg`:
-it has to decode a FLAC, MP3, AAC and WAV file, and M4A files with AAC and with ALAC, with the
-player's limits. The player also has to start network control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64
-and 64-bit ARM.
+`bin/check-confined-ffmpeg` runs what depends on the processor. First come the tests in
+`engine/tests/confined_helper.rs`: attacks that the player's limits must refuse. Then come the two
+ignored tests that need a real `/usr/bin/ffmpeg`: it has to decode a FLAC, MP3, AAC and WAV file,
+and M4A files with AAC and with ALAC, with these limits, and the player has to start network
+control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64 and
+64-bit ARM.
 
 `bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`
 in Linux CI, using the release test binary that `bin/check` built. It needs
@@ -82,6 +84,7 @@ python3 -B -m unittest -v release.test_android release.test_versions
 python3 -B -m unittest -v release.authority.test_policy
 python3 -B -m unittest -v release.recovery.test_state
 python3 -B -m unittest -v release.inventory.test_preflight
+python3 -B -m unittest -v release.flow.test_start release.flow.test_flow release.flow.test_record
 python3 -B -m unittest discover -s tools/sync-lab -v
 python3 -B -m unittest discover -s tools/arm-lab -v
 python3 -B docs/emby/check_parity.py
@@ -185,8 +188,33 @@ container (`--device /dev/kvm` and group access). Start `emulator -avd cassist
 -no-window -no-audio` and check `adb devices`. Do not nest virtualisation under
 emulation. On Apple Silicon use a host Android Studio ARM64 AVD or real device;
 run instrumented tests from that host. Prefer real devices for discovery and
-Cast. Generate the Gradle wrapper with the first Android project, then use
-`./gradlew lint test connectedCheck` with the appropriate SDK and device.
+Cast.
+
+`android/check-app` builds the app, runs lint and the JVM tests, and checks that the
+app has no library, and no permission or component that nobody asked for. It needs JDK 17 or
+later and `ANDROID_HOME` with platform 36 and build-tools 36.0.0. The Gradle wrapper and
+every file that Gradle downloads must match a recorded SHA-256. The
+[Android app job](../.github/workflows/android-app.yml) runs the same script.
+
+On ARM Linux, Gradle downloads its own `aapt2` for ARM, but the one in the SDK is for
+x86-64. The script needs one to read the finished APK. So unpack all of
+`aapt2-9.5.3-16666295-linux_arm64.jar` from Google Maven, make its `aapt2` executable, and
+set `CASSIST_AAPT2` to the path of that program.
+
+After a deliberate change of a version, record the new checksums and review them. This
+command records `aapt2` only for the system it runs on. Add the others by hand: Linux on
+x86-64, Linux on ARM, and macOS.
+
+```sh
+cd android
+./gradlew --write-verification-metadata sha256 :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+```
+
+The app has its sources in two places. `android/app/src/main/java` holds plain Java that
+compiles without Android resources, because the packaging probe below compiles every file
+there. `android/app/src/player` holds the manifest, the resources and all new code.
+The app is not usable yet: it cannot connect to a player. Its name in the repository,
+`example.synthetic.cassist`, is made up.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
 packaging probe on a preprovisioned x86-64 runner. It is not an app build, a
@@ -243,6 +271,29 @@ The [Debian 12 check](../.github/workflows/debian-12.yml) runs the same test in 
 machine with Debian's own cloud image, kernel and systemd 252. It is not a required
 check. Debian does not sign that image: it is pinned by its SHA-512, which detects a
 later change, but not a bad original. The engine and its launcher are not tested there.
+
+## The real player, installed and heard
+
+The [real player check](../.github/workflows/real-player.yml) uses no stand-in. In a
+virtual machine with Debian 13 it does what an owner does: the real installer builds the
+engine and installs it, and systemd runs it with the system's `ffmpeg` and `aplay`. The
+sound goes into ALSA's loopback card, and its other end is recorded and compared with the
+source, sample by sample: four formats, a folder without gaps, the part after a jump, and
+a file after a restart of the service. A pause must be silent for about as long as it
+lasted.
+
+Tests with a small program in the player's place cannot see that the real player is kept
+from its music. That happened once: the install was called healthy and could not play a
+single file.
+
+A release can call this check for its own commit. It then gets the commit and the number of
+tests that ran and were skipped, as the test program counted them. If the machine cannot
+start, or a test is skipped, the check fails.
+
+It is not a required check. Debian does not sign that image: it is pinned by its SHA-512,
+as for Debian 12. A pass says nothing about a physical sound card, network control, a
+sound server, Raspberry Pi OS or a restart of the machine. The loopback card loses up to
+50 ms at the end of a file, also with `aplay` alone, so that part is not judged.
 
 ## Home Assistant
 
@@ -312,16 +363,17 @@ It also runs the tests of the [local player](home-assistant.md):
 
 | File | Smallest number of tests | Proves |
 | --- | --- | --- |
-| `test_player_wire.py`, `test_player_link.py` | 10, 92 | The connection, against a fake engine made from the contract's examples |
-| `test_texts.py` | 8 | One text for each outcome, all from `strings.json` |
-| `test_media_player.py`, `test_sensor.py` | 26, 8 | The entities on a real Core, over a synthetic runtime |
-| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 74, 57 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
-| `test_storage.py`, `test_config_flow.py` | 77, 57 | The pairing file and the pairing window |
-| `test_end_to_end.py` | 10 | All parts together on a real Core, from pairing to removal, against the fake engine |
+| `test_player_wire.py`, `test_player_link.py` | 11, 92 | The connection, against a fake engine made from the contract's examples |
+| `test_texts.py` | 10 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
+| `test_media_player.py`, `test_sensor.py` | 26, 9 | The entities on a real Core, over a synthetic runtime |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 80, 58 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
+| `test_end_to_end.py` | 18 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
 | `test_unreadable_file.py` | 4 | A pairing file that cannot be read: the way out and its repair |
 | `test_orphaned_key.py` | 10 | Cassist's files deleted before the player: the key goes later, and a repair says so |
+| `test_sound.py` | 2 | The judgement about sound in `test_real_engine.py` notices wrong, missing and repeated tracks |
 | `test_plugin_setup.py` | 1 | Core loads the real manifest and platforms. Plugin profile only |
 
 `bin/ha-client-check` names every test file with its smallest number of tests.
@@ -334,8 +386,18 @@ Assistant's own validator, from the official image of that Core release, named b
 its digest. The container has no network and a read-only view of the integration.
 None of these tests uses a real engine, a browser or a Home Assistant server.
 
-`test_real_engine.py` runs 26 of the end-to-end tests once more against the real
-player. The check above builds no engine, so it only says that they did not run.
+Home Assistant takes the icon and logo from `custom_components/cassist/brand/`.
+`tools/ha-brand/render.py` draws them again from simple shapes and the colours of
+the receiver, two of them made brighter. They are the project's own drawing, under the same licence as the
+integration. The word is set in Liberation Sans Bold; no font file is included.
+
+`test_real_engine.py` runs 34 of the end-to-end tests once more against the real
+player. One more test plays real FLAC and MP3 files through the installed
+`/usr/bin/ffmpeg` and checks what the sound card would get. The check above builds no
+engine, so it only says that they did not run. The
+[hosted check with the real player](../.github/workflows/ha-real-player.yml) builds one
+and runs them on both Core versions, for every change of the engine, the app protocol or
+the integration. It fails if they cannot start, if one is skipped or if there are too few.
 With a built engine, run them by hand from the top of the checkout:
 
 ```sh
@@ -344,7 +406,8 @@ CASSIST_SYNTHETIC_PLAYER=/path/to/cassist-engine \
 ```
 
 It ends with `CASSIST_HA_REAL_PLAYER_OK` and the number of tests, or with an error.
-It uses one computer, loopback, and stand-ins for the decoder and the sound card.
+It uses one computer, loopback, and stand-ins for the sound card and, in all but the one
+test, the decoder.
 The tests that need a lost reply, a refusal at will or a certain moment inside the
 engine stay with the fake engine; the file lists them.
 

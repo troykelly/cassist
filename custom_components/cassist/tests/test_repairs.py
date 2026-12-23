@@ -482,6 +482,18 @@ class RepairsTest(RuntimeCase):
             await self.until(lambda: not self.player._tasks)
         self.assertEqual((most, self.player._silent_saved), (1, 3))
 
+    async def test_no_connection_replaces_the_advice_to_update(self):
+        await self.live()
+        await self.engine.send_raw({"fromTheFuture": 1})
+        await self.until(lambda: self.issues() == {"update_needed"})
+        self.engine.upgrade = "503"
+        self.time.advance(self.player._timers["retry"].when - self.time.now)
+        await self.attempt_failed()
+        await self.try_after(DAY - 60)
+        self.assertEqual(self.issues(), {"update_needed"})
+        await self.try_after(120)
+        self.assertEqual(self.issues(), {"no_connection"})
+
     async def test_the_repair_goes_when_nothing_tries_again(self):
         cases = (("401", Access.REMOVED, set()), ("no_echo", Access.UPDATE_NEEDED, {"update_needed"}))
         for upgrade, access, repairs_left in cases:

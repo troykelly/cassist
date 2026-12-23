@@ -139,8 +139,10 @@ impl Home {
 fn audio(device: &str) -> audio::Config {
     audio::Config {
         ffmpeg: "/nonexistent".into(),
-        aplay: "/nonexistent".into(),
-        device: device.into(),
+        sink: audio::Sink::Card {
+            aplay: "/nonexistent".into(),
+            device: device.into(),
+        },
         helpers: Helpers::default(),
     }
 }
@@ -932,6 +934,138 @@ fn a_trial_that_fails_keeps_the_limits_and_network_control_off() {
         }
     });
     assert!(!home.path("identity").exists());
+}
+
+/// Network control is off, but its key is still there.
+fn without_network_control(home: &Home, system: System) -> Lan {
+    let mut lan = home.player(&home.runtime.0, system);
+    lan.source = Source::Unusable(OFF);
+    lan
+}
+
+/// What `status` says, if network control is off.
+fn off_reason(lan: &Lan, device: &str, helpers: Helpers) -> Option<String> {
+    let audio = audio::Config {
+        helpers,
+        ..audio(device)
+    };
+    let report = lan.off(&audio).unwrap().report()?;
+    assert_eq!(report.state, "off");
+    report.reason
+}
+
+#[test]
+fn the_locks_and_limits_stay_when_only_they_were_wanted() {
+    let home = Home::new();
+    fs::create_dir(home.path("identity")).unwrap();
+    fs::write(home.path("identity/key.der"), "synthetic").unwrap();
+    let is_locked = |path: &Path| fs::File::open(path).unwrap().try_lock().is_err();
+    let places = [home.scratch.0.clone(), home.runtime.0.join("helpers")];
+    block_on(async {
+        let lan = without_network_control(&home, FREE);
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert_eq!(claim_failure(&lan), Some(OFF));
+        drop(lan);
+        assert!(helpers.limits.apply());
+        assert_eq!(count(&helpers), 2);
+        assert!(places.iter().all(|place| is_locked(place)));
+        let mode = fs::metadata(&home.scratch.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o400);
+        drop(helpers);
+        // A program that another test is starting can have a copy for a moment.
+        until_within(Duration::from_secs(1), "free places", || {
+            !places.iter().any(|place| is_locked(place))
+        })
+        .await;
+    });
+}
+
+/// Nobody can look at a name that is too long, so nobody can tell whether a key lies
+/// open there. With network control, that keeps the music from playing.
+#[test]
+fn an_open_key_is_told_but_keeps_no_music_from_playing_without_network_control() {
+    let home = Home::new();
+    let never = System {
+        try_limits: |_| Trial::NotPossible,
+        ..FREE
+    };
+    block_on(async {
+        for (system, device, is_limited, expected) in [
+            (never, "plughw:0", false, "state_directory_not_closed"),
+            (FREE, "default", true, "state_directory_not_closed"),
+            (FREE, "plughw:0", true, "state_directory_not_closed"),
+        ] {
+            let mut lan = without_network_control(&home, system);
+            lan.state = home.path(&"x".repeat(300));
+            let helpers = lan.claim(&audio(device)).await;
+            assert_eq!(helpers.limits.apply(), is_limited, "{expected}");
+            let reason = off_reason(&lan, device, helpers);
+            assert_eq!(reason.as_deref(), Some(expected));
+        }
+        let mut lan = home.player(&home.runtime.0, never);
+        lan.state = home.path(&"x".repeat(300));
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert!(helpers.limits.apply());
+        assert!(lan.off(&audio("plughw:0")).is_none());
+
+        // Nothing lies open here, as there is no key.
+        for (system, device, expected) in [
+            (FREE, "plughw:0", None),
+            (FREE, "default", Some(SOUND_NOT_DIRECT)),
+            (never, "plughw:0", Some(HELPERS_NOT_PROTECTED)),
+            (never, "default", Some(HELPERS_NOT_PROTECTED)),
+        ] {
+            let lan = without_network_control(&home, system);
+            let helpers = lan.claim(&audio(device)).await;
+            assert_eq!(off_reason(&lan, device, helpers).as_deref(), expected);
+        }
+    });
+}
+
+/// The music does not wait for it any longer, but nobody knows whether the key lies open.
+#[test]
+fn a_start_that_takes_too_long_is_told_without_network_control() {
+    static HANGS: AtomicBool = AtomicBool::new(true);
+    let home = Home::new();
+    let hang = System {
+        try_limits: |_| {
+            while HANGS.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Trial::Work
+        },
+        ..FREE
+    };
+    block_on(async {
+        let lan = without_network_control(&home, hang);
+        let helpers = lan.claim(&audio("plughw:0")).await;
+        assert!(helpers.limits.apply());
+        let locks = Arc::downgrade(&helpers.lifelines);
+        let reason = off_reason(&lan, "plughw:0", helpers);
+        assert_eq!(reason.as_deref(), Some(STATE_NOT_READY));
+        HANGS.store(false, Ordering::Relaxed);
+        until("the end of the slow start", || locks.strong_count() == 0).await;
+    });
+}
+
+/// Every way in which that can come about.
+#[test]
+fn a_folder_that_may_be_open_is_told_without_network_control() {
+    let home = Home::new();
+    for (category, is_told) in [
+        (OFF, false),
+        (HELPERS_UNCLEAR, false),
+        (NOT_PROTECTED, false),
+        (STATE_NOT_READY, true),
+        (UNAVAILABLE, true),
+    ] {
+        let lan = without_network_control(&home, FREE);
+        assert!(lan.claimed.set(Err(category)).is_ok());
+        let helpers = Helpers::default();
+        helpers.limits.wanted.store(true, Ordering::SeqCst);
+        let reason = off_reason(&lan, "plughw:0", helpers);
+        assert_eq!(reason.as_deref(), is_told.then_some(category), "{category}");
+    }
 }
 
 /// The only case in which `ffmpeg` keeps limits that do not work.

@@ -158,6 +158,12 @@ use or acknowledge it. It closes the connection, drops all player state, treats 
 unanswered command as unknown, and may [reconnect](#reconnection) after the usual
 delay. A duplicate or older event is not malformed; the client ignores it.
 
+Such a message can mean that the engine is newer. If it comes before the watch is live,
+or a second time before a watch has been live for 60 seconds, trying again soon does not
+help. The client then says that both sides need an update, and waits at least 15 minutes
+before the next attempt, with the same random part, so that it finds an updated engine.
+An attempt that reaches no engine leads back to the usual delays.
+
 ### End of a watch
 
 | `watchEnd` code | Cause | Client |
@@ -204,7 +210,7 @@ The fixed reasons are:
 | `permission_denied` | The engine's own user may not read it |
 | `not_a_regular_file`, `unsupported_type` | It is no longer something the player plays |
 | `nothing_playable` | The folder has no playable file |
-| `library_busy` | Too many calls are waiting for storage |
+| `library_busy` | Too many calls are waiting for storage, or the item must first be copied from a music server. The engine then copies it after this reply, unless it is already copying another item. Nothing plays by itself later: the user has to ask again |
 | `library_io` | Storage failed |
 | `unsupported_kernel` | The engine's host lacks a needed kernel feature |
 
@@ -374,7 +380,11 @@ folder. The result is `{id, title, items, nextCursor, truncated}`:
 - `truncated` is `true` on every page if the folder has more entries than the
   [limits](#limits) allow. What is missing can then be any part of the folder.
 
-A title is one name: a folder's name, or a file's without its extension. It is
+The engine can also list a music server as a folder. Titles there are the server's own. The
+engine makes one name of each: it replaces or removes what a file name could not have, and
+cuts it if it is too long.
+
+Any other title is one name: a folder's name, or a file's without its extension. A title is
 untrusted text to display, not markup, and need not be unique. The player already
 leaves out names that are not UTF-8, or that contain control or text-direction
 characters. No message or error contains a path, and a client must not build one from
@@ -532,9 +542,10 @@ client, the private socket or startup, and must not reach the wire.
 | `list_truncated` | never | no error; sets `truncated` | never |
 | `malformed_request`, `request_too_large`, `request_timed_out` | never | never | never |
 | `invalid_arguments`, `invalid_response`, `client_io`, `busy`, `not_running`, `wrong_user` | never | never | never |
-| `already_running`, `library_unavailable`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
+| `already_running`, `library_unavailable`, `source_cache_unavailable`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
 | `runtime_directory_missing`, `runtime_directory_refused`, `socket_refused`, `socket_unavailable`, `user_unavailable` | never | never | never |
 | `lan_address_invalid`, `lan_address_not_private`, `lan_port_refused` | never | never | never |
+| `speakers_address_refused`, `speakers_or_device`, `speakers_unavailable` | never | never | never |
 | `lan_listener_ambiguous`, `lan_listener_missing`, `lan_listener_unknown`, `lan_unavailable` | never | never | never |
 | `lan_listener_invalid`, `lan_listener_not_passed` | never | never | never |
 | `lan_player_not_offered` | never | never | never |
@@ -715,6 +726,11 @@ reconnecting.
 - So any new field, value or command needs a new version. A later version uses a header
   name of its own. A client can then offer both on one upgrade, and the engine echoes
   the one it chose.
+- The reason: a client and an engine are often updated at different times. A new field
+  without negotiation breaks every partner that does not know it yet. A client closes
+  the connection. An engine answers a request with `invalid_request`, so that this
+  function fails, and closes the connection after such a `watchAck` or `watchClose`.
+- A missing echo or a refused message does not say which side is older.
 - An engine that gains a new player error name maps it to a listed one until then.
 
 | Client | Engine | Result |

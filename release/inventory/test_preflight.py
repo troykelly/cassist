@@ -40,7 +40,7 @@ def fixture(channel="stable"):
         "schema": 1, "version": "2026.12.17.1" + ("-preview.1" if channel == "preview" else ""),
         "channel": channel, "environment": gate.ENVIRONMENTS[channel],
         "commit": COMMIT, "inventory_sha256": digest(encoded(inventory)),
-        "targets": {},
+        "targets": {}, "not_included": [],
     }
     for name, row in inventory["targets"].items():
         manifest["targets"][name] = {
@@ -62,12 +62,20 @@ class GateTests(unittest.TestCase):
     def setUp(self):
         self.inventory, self.manifest, self.evidence = fixture()
 
-    def validate(self, *, phase="completion", exists=lambda path: True, has_record=lambda *args: True):
+    def leave_out(self, *names, status="planned"):
+        for name in names:
+            self.inventory["targets"][name].update(status=status, delivery=[], verification=[], recovery=[])
+            del self.manifest["targets"][name], self.evidence["targets"][name]
+        self.manifest["not_included"] = sorted([*self.manifest["not_included"], *names])
+
+    def validate(self, *, phase="completion", exists=lambda path: True, has_record=lambda *args: True,
+                 released=frozenset()):
         inv = encoded(self.inventory)
         self.manifest["inventory_sha256"] = digest(inv)
         man = encoded(self.manifest)
         self.evidence["manifest_sha256"] = digest(man)
-        return gate.validate(inv, man, encoded(self.evidence), digest(man), COMMIT, phase, exists, has_record)
+        return gate.validate(inv, man, encoded(self.evidence), digest(man), COMMIT, phase, exists, has_record,
+                             released=released)
 
     def fails(self, message, **kwargs):
         with self.assertRaisesRegex(gate.Invalid, message):
@@ -83,14 +91,71 @@ class GateTests(unittest.TestCase):
         self.inventory = json.loads((ROOT / "targets.json").read_bytes())
         self.fails("planned", phase="preflight")
 
-    def test_real_cloud_backend_alone_blocks_release_activation(self):
-        # Make all other targets synthetically ready; the actual unwired
-        # backend must itself block both release channels before delivery.
-        actual = json.loads((ROOT / "targets.json").read_bytes())["targets"]["cloud-backend"]
+    def test_first_release_scope(self):
+        # The real inventory with only the download targets made ready.
+        actual = json.loads((ROOT / "targets.json").read_bytes())["targets"]
+        others = sorted(actual.keys() - gate.ALWAYS)
+        self.assertEqual(len(actual), 20)
+        self.assertEqual(gate.ALWAYS, {"engine-linux-amd64", "engine-linux-arm64", "home-assistant-integration",
+                                       "release-assets"})
         for channel in ("stable", "preview"):
             self.inventory, self.manifest, self.evidence = fixture(channel)
-            self.inventory["targets"]["cloud-backend"] = actual
-            self.fails("cloud-backend: status planned is not ready", phase="preflight")
+            self.leave_out(*others)
+            for name in others:
+                self.assertEqual(self.inventory["targets"][name], actual[name])
+            for phase in ("preflight", "completion"):
+                self.assertEqual(self.validate(phase=phase)["not_included"], others)
+
+    def test_first_targets_are_always_together(self):
+        for name in sorted(gate.ALWAYS):
+            for status in ("planned", "blocked", "unsupported"):
+                with self.subTest(name=name, status=status):
+                    self.inventory, self.manifest, self.evidence = fixture()
+                    self.leave_out(name, status=status)
+                    self.fails(f"{name}.*every release needs it")
+
+    def test_released_target_can_never_be_left_out(self):
+        self.leave_out("cast-receiver")
+        self.validate(released=gate.ALWAYS)
+        self.fails("cast-receiver.*released before", released=frozenset({"cast-receiver"}))
+        self.fails("released target is missing", released=frozenset({"renamed-target"}))
+        self.fails("expected a set", released=None)
+        with self.assertRaises(TypeError):
+            gate.validate(b"", b"", b"", HEX, COMMIT, "preflight", lambda path: True, lambda *args: True)
+
+    def test_targets_left_out_must_be_listed(self):
+        self.leave_out("cast-receiver", "stripe")
+        for wrong in ([], ["cast-receiver"], ["stripe", "cast-receiver"], ["cast-receiver", "stripe", "x"], None):
+            with self.subTest(wrong=wrong):
+                self.manifest["not_included"] = wrong
+                self.fails("list the targets not included")
+
+    def test_ready_target_cannot_be_left_out(self):
+        for name in ("cast-receiver", "cloud-backend"):
+            self.inventory, self.manifest, self.evidence = fixture()
+            del self.manifest["targets"][name], self.evidence["targets"][name]
+            self.manifest["not_included"] = [name]
+            self.fails(f"manifest targets: missing {name}")
+
+    def test_target_needs_exactly_the_known_fields(self):
+        for change in ({"extra": []}, {"status": None}):
+            self.inventory, self.manifest, self.evidence = fixture()
+            self.inventory["targets"]["cast-receiver"].update(change)
+            self.fails("cast-receiver: (unexpected keys|unknown status)")
+        del self.inventory["targets"]["cast-receiver"]["status"]
+        self.fails("cast-receiver: missing status")
+
+    def test_target_names_must_be_plain(self):
+        self.inventory["targets"]["bad name"] = dict(self.inventory["targets"]["cast-receiver"], artifacts=[])
+        self.fails("invalid target identifier")
+
+    def test_target_left_out_cannot_be_released_or_lose_obligations(self):
+        self.inventory["targets"]["cast-receiver"]["status"] = "planned"
+        self.fails("manifest targets: unexpected")
+        self.inventory, self.manifest, self.evidence = fixture()
+        self.leave_out("cast-receiver")
+        self.inventory["targets"]["cast-receiver"]["artifacts"] = []
+        self.fails("missing policy obligation")
 
     def test_missing_inventory_target(self):
         del self.inventory["targets"]["cast-receiver"]
@@ -149,7 +214,8 @@ class GateTests(unittest.TestCase):
     def test_blocked_unsupported_and_unknown_status(self):
         for status in ("blocked", "unsupported"):
             self.inventory["targets"]["cast-receiver"]["status"] = status
-            self.fails(status)
+            self.fails("manifest targets: unexpected")
+            self.inventory["targets"]["cast-receiver"]["status"] = "ready"
         self.inventory["targets"]["cast-receiver"]["status"] = "disabled"
         self.fails("unknown status")
 
@@ -175,7 +241,8 @@ class GateTests(unittest.TestCase):
         ]:
             with self.subTest(message=message):
                 with self.assertRaisesRegex(gate.Invalid, message):
-                    gate.validate(*args, "completion", lambda path: True, lambda *args: True)
+                    gate.validate(*args, "completion", lambda path: True, lambda *args: True,
+                                  released=frozenset())
 
     def test_channel_version_mismatch(self):
         self.manifest["channel"] = "preview"
@@ -263,7 +330,7 @@ class GateTests(unittest.TestCase):
             (root / "manifest").write_bytes(manifest)
             (root / "evidence").write_bytes(encoded(self.evidence))
             args = ["--commit", COMMIT, "--manifest", str(root / "manifest"), "--manifest-sha256", pin,
-                    "--evidence", str(root / "evidence"), "--records", str(records), "--reports", str(reports)]
+                    "--evidence", str(root / "evidence"), "--records", str(records), "--reports", str(reports), "--released"]
             with patch.object(gate, "candidate", return_value=(inv, lambda _: True)), \
                     redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 for phase in ("preflight", "completion"):

@@ -5,7 +5,7 @@
 use super::{
     audio::{Command, Error, Opener, Player, State},
     confirm::{self, Challenge},
-    lan::{helpers_without_network_control, Lan},
+    lan::{helpers_without_network_control, Lan, Off},
     library::{Library, Listing, Selection},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
@@ -41,6 +41,9 @@ const MAX_CONNECTIONS: usize = 8;
 /// Library calls at once. Fewer than the connections, so that hung storage
 /// always leaves room for commands that do not touch it.
 const LIBRARY_CALLS: usize = 4;
+/// A command that must not run beside a player has the same lock for a moment: see
+/// `backup::stopped`. That must not keep the music from starting.
+const LOCK_LIMIT: Duration = Duration::from_secs(2);
 /// How long a client waits for the player to finish its command. After that the
 /// command may still take effect.
 const ANSWER_LIMIT: Duration = Duration::from_secs(4);
@@ -65,6 +68,8 @@ pub(super) struct Shared {
     user: u32,
     /// `None` if network control is off.
     lan: Option<Arc<Lan>>,
+    /// Only then, and only if there can be a key.
+    off: Option<Off>,
     /// Tests hold this for writing to make closing a refused file hang.
     #[cfg(test)]
     pub(super) hang_closing: tokio::sync::RwLock<()>,
@@ -111,7 +116,13 @@ impl<T> Offer<T> {
 }
 
 impl Shared {
-    fn new(library: Arc<Library>, player: Player, user: u32, lan: Option<Arc<Lan>>) -> Arc<Self> {
+    fn new(
+        library: Arc<Library>,
+        player: Player,
+        user: u32,
+        lan: Option<Arc<Lan>>,
+        off: Option<Off>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             library,
             library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
@@ -120,6 +131,7 @@ impl Shared {
             closing: Mutex::new(()),
             user,
             lan,
+            off,
             #[cfg(test)]
             hang_closing: tokio::sync::RwLock::new(()),
             #[cfg(test)]
@@ -264,12 +276,14 @@ impl Shared {
         let library = Arc::new(Library::open(root).unwrap());
         let config = super::audio::Config {
             ffmpeg: "/nonexistent".into(),
-            aplay: "/nonexistent".into(),
-            device: "none".into(),
+            sink: super::audio::Sink::Card {
+                aplay: "/nonexistent".into(),
+                device: "none".into(),
+            },
             helpers: Default::default(),
         };
         let player = Player::start(config, opener(&library)).unwrap();
-        Self::new(library, player, current_user().unwrap(), None)
+        Self::new(library, player, current_user().unwrap(), None, None)
     }
 }
 
@@ -278,18 +292,28 @@ pub(super) fn run(
     options: ServeOptions,
     passed: Result<Option<TcpListener>, &'static str>,
 ) -> Result<(), &'static str> {
-    let library = Library::open(&options.library)?;
+    let mut library = Library::open(&options.library)?;
+    if let Some(copies) = &options.copies {
+        library = library.with_copies(&options.library, copies)?;
+    }
     let user = current_user()?;
     let directory = socket_directory(true)?;
-    let lock = File::open(&directory).map_err(|_| "socket_unavailable")?;
+    let mut lock = File::open(&directory).map_err(|_| "socket_unavailable")?;
+    let end = std::time::Instant::now() + LOCK_LIMIT;
     // The kernel drops this lock with the process, so it cannot become stale.
-    let _lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
-        if error == nix::errno::Errno::EWOULDBLOCK {
-            "already_running"
-        } else {
-            "socket_unavailable"
+    let _lock = loop {
+        match Flock::lock(lock, FlockArg::LockExclusiveNonblock) {
+            Ok(locked) => break locked,
+            Err((file, nix::errno::Errno::EWOULDBLOCK)) => {
+                if std::time::Instant::now() >= end {
+                    return Err("already_running");
+                }
+                lock = file;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return Err("socket_unavailable"),
         }
-    })?;
+    };
     confirm::remove_old(&directory);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -338,6 +362,9 @@ async fn serve(
     } else {
         options.audio.helpers = helpers_without_network_control(runtime);
     }
+    // From here on, only `status` differs from a player without network control.
+    let off = lan.as_ref().and_then(|lan| lan.off(&options.audio));
+    let lan = lan.filter(|_| off.is_none());
     let library = Arc::new(library);
     let opener = opener(&library);
     let start = spawn_blocking(move || Player::start(options.audio, opener));
@@ -346,7 +373,7 @@ async fn serve(
         .map_err(|_| "timed_out")?
         .map_err(|_| "server_io")?
         .map_err(|error| error.category())?;
-    let shared = Shared::new(library, player, user, lan.clone());
+    let shared = Shared::new(library, player, user, lan.clone(), off);
 
     let result = match Socket::bind(path) {
         Ok(socket) => {
@@ -422,15 +449,15 @@ pub(super) fn lock_player(shared: &Shared) -> MutexGuard<'_, Option<Player>> {
 }
 
 /// The listening socket, removed on drop if it is still the one bound here.
-struct Socket {
-    listener: UnixListener,
+pub(super) struct Socket {
+    pub(super) listener: UnixListener,
     path: PathBuf,
     identity: (u64, u64),
 }
 
 impl Socket {
     /// Call only while holding the directory lock: any socket found is stale.
-    fn bind(path: PathBuf) -> Result<Self, &'static str> {
+    pub(super) fn bind(path: PathBuf) -> Result<Self, &'static str> {
         match std::fs::symlink_metadata(&path) {
             Ok(found) if found.file_type().is_socket() => {
                 std::fs::remove_file(&path).map_err(|_| "socket_unavailable")?;
@@ -599,7 +626,7 @@ async fn execute(
             // the service while it asks the player.
             let lan = match &shared.lan {
                 Some(lan) => lan.full_report().await,
-                None => None,
+                None => shared.off.as_ref().and_then(Off::report),
             };
             let player = lock_player(shared);
             return Ok(Response {

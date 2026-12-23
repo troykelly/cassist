@@ -28,6 +28,7 @@ from . import client
 from .const import CONF_PAIRING, DOMAIN
 
 _KEY = "cassist.pairings"
+# The release reads this line, to say whether an older version can use the file.
 _VERSION = 1
 # The engine forgets an unused code after 5 minutes. A day also covers a clock
 # that was corrected in between.

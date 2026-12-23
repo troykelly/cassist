@@ -184,7 +184,8 @@ fn pair_says_what_is_shared_before_the_code() {
     let expected = |control: &str| {
         format!(
             "\
-A device that you pair sees the names of your music folders and files.
+A device that you pair sees the names of your music folders and files. If you
+connected a music server, it also sees the titles there.
 {control}
 A pairing usually lasts 30 days.
 
@@ -489,7 +490,8 @@ fn refusals_say_what_to_do_next() {
             "\
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT. Its --device must begin with plughw:.
+--lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
+Its --device must begin with plughw:. With --speakers, it needs no --device.
 ",
         ),
         (
@@ -823,6 +825,14 @@ https://192.168.1.20:8443
             json!({"state": "failed", "reason": "new_reason"}),
             "\
 Network control of this player is not running.
+For a reason this command does not know: new_reason
+Restart the player. If this stays, look at the player's own messages.
+",
+        ),
+        (
+            json!({"state": "off", "reason": "new_reason"}),
+            "\
+Network control of this player is off.
 For a reason this command does not know: new_reason
 Restart the player. If this stays, look at the player's own messages.
 ",
