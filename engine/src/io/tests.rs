@@ -20,17 +20,18 @@ fn format(coding: Coding, channels: u16) -> Format {
     }
 }
 
-/// Counts, loses the frames 4 to 7, and has no more after 12.
+/// Says its format late, counts, loses the frames 4 to 7, and has no more after 12.
 struct Counting {
     next: u64,
+    is_known: bool,
 }
 
 impl Input for Counting {
-    fn format(&self) -> Format {
-        format(Coding::Aes3, 2)
+    fn format(&self) -> Option<Format> {
+        self.is_known.then(|| format(Coding::Aes3, 2))
     }
-    fn clock(&self) -> Clock {
-        PTP
+    fn clock(&self) -> Option<Clock> {
+        self.is_known.then_some(PTP)
     }
     fn state(&self) -> State {
         match self.next {
@@ -39,6 +40,9 @@ impl Input for Counting {
         }
     }
     fn read(&mut self, into: SamplesMut<'_>) -> Read {
+        if !std::mem::replace(&mut self.is_known, true) {
+            return Read::NewFormat;
+        }
         let (epoch, first) = (Epoch(1), self.next);
         if first == 4 {
             self.next = 8;
@@ -89,7 +93,10 @@ impl Output for Keeping {
     fn lead_ns(&self) -> u64 {
         1_000_000
     }
-    fn listeners(&self, each: &mut dyn FnMut(Listener)) {
+    fn begin(&mut self, line: Line) -> bool {
+        self.0.lock().unwrap().is_empty() && line.reference_ns.is_some()
+    }
+    fn listeners(&self, each: &mut dyn FnMut(Listener)) -> bool {
         for id in 1..=2 {
             each(Listener {
                 id,
@@ -98,6 +105,7 @@ impl Output for Keeping {
                 gaps: None,
             });
         }
+        true
     }
     fn write(&mut self, block: Block<'_>) -> bool {
         let Samples::Aes3(words) = block.samples else {
@@ -114,7 +122,10 @@ impl InputKind for Maker {
     fn open(&self, settings: &Value) -> Result<Box<dyn Input>, Reason> {
         let next = settings["first"].as_u64();
         let next = next.ok_or(Reason::new("settings_invalid"))?;
-        Ok(Box::new(Counting { next }))
+        Ok(Box::new(Counting {
+            next,
+            is_known: false,
+        }))
     }
 }
 
@@ -141,16 +152,24 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
     let mut input = registry
         .open_input("test_67", &json!({"first": 0}))
         .unwrap();
+    assert_eq!(input.format(), None);
+    let mut words = [0; 8];
+    assert_eq!(input.read(SamplesMut::Aes3(&mut words)), Read::NewFormat);
+    let format = input.format().unwrap();
     let mut output = registry
-        .open_output("test_67", &Value::Null, input.format())
+        .open_output("test_67", &Value::Null, format)
         .unwrap();
     let ends = |of: Format, clock| (of, clock);
     let route = is_transparent(
-        ends(input.format(), input.clock()),
+        ends(format, input.clock().unwrap()),
         ends(output.format(), output.clock()),
     );
     assert_eq!(route, Ok(()));
-    let mut words = [0; 8];
+    assert!(output.begin(Line {
+        first: 0,
+        due_ns: 0,
+        reference_ns: Some(1),
+    }));
     while input.state() == State::Running {
         if let Read::Frames { first, frames, .. } = input.read(SamplesMut::Aes3(&mut words)) {
             let block = Block {
@@ -162,7 +181,7 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
         }
     }
     let mut listeners = Vec::new();
-    output.listeners(&mut |one| listeners.push(one.id));
+    assert!(output.listeners(&mut |one| listeners.push(one.id)));
     assert_eq!(listeners, [1, 2]);
     let expected = [(0, (0..8).collect()), (8, (16..24).collect())];
     assert_eq!(*got.lock().unwrap(), expected);
@@ -186,7 +205,25 @@ fn aes3_goes_only_where_nothing_changes_it() {
     assert_eq!(other(rate), Err("rate_mismatch"));
     let channels = |to: &mut (Format, Clock)| to.0.channels = 4.try_into().unwrap();
     assert_eq!(other(channels), Err("channel_mismatch"));
-    assert_eq!(other(|to| to.1 = Clock::Own), Err("clock_mismatch"));
+    let own = |to: &mut (Format, Clock)| to.1 = Clock::Own(OwnClock::new());
+    assert_eq!(other(own), Err("clock_mismatch"));
+}
+
+/// A media clock runs beside the reference that its times are written in.
+#[test]
+fn only_the_very_same_clock_is_the_same() {
+    let Clock::Reference(reference) = PTP else {
+        panic!();
+    };
+    let media = |stream| Clock::Media { reference, stream };
+    let own = Clock::Own(OwnClock::new());
+    let of = |clock| (format(Coding::Aes3, 2), clock);
+    for clock in [PTP, media(1), own] {
+        assert_eq!(is_transparent(of(clock), of(clock)), Ok(()));
+        for other in [PTP, media(1), media(2), own, Clock::Own(OwnClock::new())] {
+            assert_eq!(is_transparent(of(clock), of(other)).is_ok(), clock == other);
+        }
+    }
 }
 
 #[test]

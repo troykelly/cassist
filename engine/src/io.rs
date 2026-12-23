@@ -15,7 +15,10 @@ mod registry;
 pub use registry::{InputKind, OutputKind, Registry};
 
 use crate::broadcast_clock::Domain;
-use std::num::{NonZeroU16, NonZeroU32};
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// Most frames that are passed at once.
 pub const MAX_BLOCK_FRAMES: usize = 1_024;
@@ -24,9 +27,15 @@ pub const MAX_BLOCK_FRAMES: usize = 1_024;
 pub enum Coding {
     /// Linear sound as `f32`, interleaved, full scale at 1.0. Holds 24 bits exactly.
     Pcm,
-    /// Whole AES3 subframes as in ST 2110-31, one `u32` for each channel and frame. It can
-    /// be sound or anything else. **Nobody may change a bit:** no volume, no mixing, no
-    /// other rate, no silence that is made up.
+    /// Whole AES3 subframes, one `u32` for each channel and frame. It can be sound or
+    /// anything else. **Nobody may change a bit:** no volume, no mixing, no other rate, no
+    /// silence that is made up. Zero is no silence here, but a wrong subframe.
+    ///
+    /// It is the AM824 subframe of ST 2110-31:2022, 5.4, read as a big-endian number. Bits 31
+    /// and 30 are zero, 29 is B (first subframe of a block), 28 is F (first subframe of a
+    /// frame), 27 is P, 26 is C, 25 is U, 24 is V. Bits 23 to 0 are the AES3 time slots 27
+    /// down to 4, so the auxiliary bits are the lowest. The channels are always even, and
+    /// both subframes of a pair stand next to each other.
     Aes3,
 }
 
@@ -44,9 +53,24 @@ pub enum Clock {
     Programme,
     /// A shared one, such as PTP or gPTP. Equal domains run at the same speed.
     Reference(Domain),
-    /// One of its own, such as a sound card or a sender on the network. It always runs a
-    /// little faster or slower, and the core adapts the rate.
-    Own,
+    /// The clock of one stream, such as CRF in Milan. Its times are written in those of the
+    /// reference, but it runs at a speed of its own. Only both together make it the same.
+    Media { reference: Domain, stream: u64 },
+    /// Any other one, such as a sound card or a sender on the network.
+    Own(OwnClock),
+}
+
+/// Different clocks never run equally fast, so the core adapts the rate between them.
+/// Copies are the same clock: use one for all that hangs on one device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnClock(u64);
+
+impl OwnClock {
+    #[allow(clippy::new_without_default, reason = "each is another clock")]
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 /// A word for programs, `[a-z][a-z0-9_]{0,63}`, never a name, an address or a secret. Clients
@@ -77,12 +101,13 @@ pub enum State {
     /// Connecting, waiting for a clock, or filling its buffer.
     Starting,
     Running,
-    /// No sound for now. It goes on by itself once the cause is gone. For an input, also if
-    /// its sender is gone: it goes on waiting for it, for as long as nobody drops it, and the
-    /// programme is silent and says so. For an output, only within the same connection.
+    /// No sound for now, also before the first one. It goes on by itself once the cause is
+    /// gone. An input waits so for its sender, however long, and an output that offers a
+    /// stream waits so for a listener or a reservation.
     Suspended(Reason),
-    /// Over for good. An output ends when its device is lost, or taken by somebody else: it
-    /// never takes it back by itself. An input ends only if waiting is of no use.
+    /// Over for good. An output that took a device ends when that is lost, or taken by
+    /// somebody else: it never takes it back by itself. An input ends only if waiting is of
+    /// no use.
     Ended(Reason),
 }
 
@@ -122,7 +147,8 @@ pub enum Read {
         first: u64,
         frames: usize,
         /// When the first of them is due at the input, by its own clock: for a network
-        /// stream the time in its packets, not the time of arrival. `None` if nobody knows.
+        /// stream the time in its packets. Without a known clock, it can be worked out from
+        /// the times of arrival, with an honest error. `None` if nobody knows.
         at: Option<Moment>,
     },
     /// These were lost and will not come any more. The buffer is as it was.
@@ -133,14 +159,18 @@ pub enum Read {
     },
     /// Nothing is there now.
     Empty,
+    /// The sender changed its format, or it is known only now. Ask for it before the next
+    /// `read`, which begins a new epoch.
+    NewFormat,
 }
 
 /// One reader. If several programmes play the same input, the core reads it once and shares
 /// what it gets.
 pub trait Input: Send {
-    /// Never changes. Another format is another input.
-    fn format(&self) -> Format;
-    fn clock(&self) -> Clock;
+    /// `None` until it is known. Changes only together with [`Read::NewFormat`].
+    fn format(&self) -> Option<Format>;
+    /// `None` until it is known, for example before a lock. Fixed within an epoch.
+    fn clock(&self) -> Option<Clock>;
     fn state(&self) -> State;
     /// Gives the next frames, at most as many as fit. Must not wait, allocate or fail: what
     /// is not there is [`Read::Empty`]. `into` has the coding of the format, and whole
@@ -148,13 +178,28 @@ pub trait Input: Send {
     fn read(&mut self, into: SamplesMut<'_>) -> Read;
 }
 
+/// From here on, frames and times grow evenly: each frame is due one period after the one
+/// before. A new line replaces the last one. Whatever is due from its beginning on, and came
+/// with an earlier line, is dropped unheard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    /// The number of a frame in the programme. It only grows, over all lines.
+    pub first: u64,
+    /// When that frame is to be heard. A correction by the owner is in it already.
+    pub due_ns: u64,
+    /// The same moment, exactly, in the time of the shared clock, if the output has such a
+    /// one. Count on from here for the time stamps in packets: `due_ns` follows a
+    /// measurement and wobbles.
+    pub reference_ns: Option<u64>,
+}
+
 /// Frames for an output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Block<'a> {
-    /// Its number in the programme. It only grows. A hole means that these frames never
-    /// come: play silence, or nothing with AES3.
+    /// A hole after the last block means that these frames never come: play silence, or
+    /// nothing with AES3.
     pub first: u64,
-    /// When the first frame is to be heard. A correction by the owner is in it already.
+    /// When the first frame is to be heard, as well as it is known now.
     pub due_ns: u64,
     pub samples: Samples<'a>,
 }
@@ -188,13 +233,20 @@ pub trait Output: Send {
     fn clock(&self) -> Clock;
     fn state(&self) -> State;
     /// How long before their time the frames must be here, for example the buffer of the
-    /// device. The programme waits for the slowest of its outputs. It may grow.
+    /// device. The programme waits for the slowest of its outputs. If it grows, that counts
+    /// only from the next line on.
     fn lead_ns(&self) -> u64;
+    /// Comes before the first block, and whenever the even count breaks: after a pause, a
+    /// jump of the clock, or a longer lead. Must not wait. `false` if it cannot follow.
+    fn begin(&mut self, line: Line) -> bool;
     /// Must not wait, allocate or fail. `false` if there is no room: these frames are lost
     /// for this output, and the programme and all others go on.
     fn write(&mut self, block: Block<'_>) -> bool;
-    /// Passes on each listener that is known now. A multicast stream may know none.
-    fn listeners(&self, _each: &mut dyn FnMut(Listener)) {}
+    /// Passes on each listener that is there now. `false` if it cannot know whether anybody
+    /// listens, as with a plain multicast stream: it only sends.
+    fn listeners(&self, _each: &mut dyn FnMut(Listener)) -> bool {
+        false
+    }
     /// Of the device itself, from 0 to 1. `None` if it has none or it is not known.
     fn volume(&self) -> Option<f32> {
         None
@@ -228,7 +280,7 @@ pub fn is_transparent(
     match (input_clock, output_clock) {
         // It takes the speed of whoever feeds it.
         (_, Clock::Programme) => Ok(()),
-        (Clock::Reference(input), Clock::Reference(output)) if input == output => Ok(()),
+        (input, output) if input == output => Ok(()),
         _ => Err(CLOCK),
     }
 }
