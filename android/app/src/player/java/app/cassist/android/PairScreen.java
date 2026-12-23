@@ -20,7 +20,7 @@ final class PairScreen {
     private final TextView addressError, codeError, problem, progress;
     private final Button submit, cancel;
     private PairingFlow.Outcome shown;
-    private int keyboard, tries;
+    private int room, tries;
 
     PairScreen(View root, Home home) {
         this.home = home;
@@ -39,12 +39,13 @@ final class PairScreen {
         watch(code, text -> home.code = text);
         submit.setOnClickListener(v -> home.pair());
         cancel.setOnClickListener(v -> home.back());
-        // The keyboard comes a moment after the focus, as padding of the scrolling form. While it is open,
-        // the focus can move, and an error can push the button down.
+        // The keyboard comes a moment after the focus: as padding of the form, or before Android 15 as a lower
+        // form. While it is open, the focus can move, and an error can push the button down.
         form = root.findViewById(R.id.form);
         form.addOnLayoutChangeListener((v, l, top, r, b, ol, ot, or, ob) -> {
-            if (v.getPaddingBottom() == keyboard) return;
-            keyboard = v.getPaddingBottom();
+            int now = b - top - v.getPaddingBottom();
+            if (now == room) return;
+            room = now;
             reveal();
         });
         form.getChildAt(0).addOnLayoutChangeListener((v, l, top, r, b, ol, ot, or, ob) -> { if (b - top != ob - ot) reveal(); });
@@ -72,7 +73,8 @@ final class PairScreen {
             if (!field.hasFocus() || insets == null || !insets.isVisible(WindowInsets.Type.ime())) return;
             int bottom = form.getHeight() - form.getPaddingBottom();
             int y = Math.max(form.getScrollY(), place(submit).bottom - bottom);
-            form.scrollTo(0, Math.min(y, place(field).top - form.getPaddingTop()));
+            // Android may be scrolling to the field already. This takes the place of it.
+            form.smoothScrollTo(0, Math.min(y, place(field).top - form.getPaddingTop()));
         });
     }
 

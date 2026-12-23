@@ -43,7 +43,7 @@ PY
 [[ -z $(git status --porcelain --untracked-files=all) ]] || fail 'The checkout has changes'
 commit=$(git rev-parse HEAD)
 # Until the owner has approved the policy with its contact, only a build with a made-up name is possible.
-if [[ $package != example.synthetic.* ]] && ! grep -q '<b>Questions</b>' android/app/src/player/res/values/privacy.xml; then
+if [[ $package != example.synthetic.* ]] && ! grep -Eq '<b>Questions</b>.*(@|https://)' android/app/src/player/res/values/privacy.xml; then
     fail 'The privacy policy has no contact yet'
 fi
 
