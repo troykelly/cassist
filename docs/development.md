@@ -217,6 +217,11 @@ the running main process, not only from the check at the start. The test covers:
 - the TCP listener of the installer's own socket unit, and a start without one;
 - stopping, crashing, and a start that must fail because a protection is missing.
 
+On 24.04 the job also builds the engine and runs its launcher in the service: it must be
+able to limit `ffmpeg`, and the installer's own trial before network control must agree.
+A control shows whether that needs the `seccomp` line in the unit there. It covers
+neither `aplay` nor the running player with network control.
+
 It needs no secrets and refuses to run anywhere else. Before the test, the job installs
 `ffmpeg` and `aplay` from Ubuntu's own packages. It fails if that fails. The service starts
 both, and `ffmpeg` must not reach the network. No sound is played. The run page names

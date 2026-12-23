@@ -4,6 +4,7 @@
 
 Usage: test_listener.py Stock      what the installer says on this system as it is
        test_listener.py Listener   the listener, where the sandbox can be applied
+       test_listener.py Launcher   the engine in CASSIST_ENGINE limits ffmpeg in the service
 
 The service file is the installer's own text with its own commands. A small program lies where the
 installer puts the player, so everything it reports was measured in the running main process. With network
@@ -18,6 +19,7 @@ import signal, socket, subprocess, sys, tempfile, time, unittest, unittest.mock
 from pathlib import Path
 
 PAYLOAD = Path(__file__).with_name('probe_payload.py').resolve()
+SAMPLE = PAYLOAD.parents[3] / 'engine/src/local_player/audio/silence/silence.flac'
 NAME = f'cassist-probe-{os.getpid()}'
 RUN = Path(os.environ.get('XDG_RUNTIME_DIR', '/nonexistent'))
 UNITS = RUN / 'systemd/user'
@@ -53,8 +55,8 @@ def without(name, *words):
     return [f'{name}=', *kept]
 
 
-def installer_check(network_control):
-    """Run the check that the installer makes before a build. Return its refusal, or ''."""
+def installer_check(network_control, engine=None):
+    """Run the check that the installer makes before a change. Return its refusal, or ''."""
     said = []
 
     class Installer(private_install.Installer):
@@ -66,7 +68,7 @@ def installer_check(network_control):
         library.mkdir()
         state_folder = Path(folder, 'state')
         state_folder.mkdir()
-        # A version that is not built yet, as before a first install. So the player's launcher is not tried.
+        # Without a built engine, as before a first install, the player's launcher is not tried.
         entry = {'commit': '0' * 40, 'library': str(library), 'mount': '', 'place': '', 'sound': SOUND, **TOOLS,
                  'lan': None}
         if network_control:
@@ -74,6 +76,9 @@ def installer_check(network_control):
         environment = {**os.environ, 'XDG_DATA_HOME': f'{folder}/data'}
         installer = Installer(Path(__file__).resolve().parents[3], environment)
         installer.root.mkdir(parents=True)  # As in a real install. The check says nothing about a missing one.
+        if engine:
+            (installer.versions / entry['commit']).mkdir(parents=True)
+            shutil.copy(engine, installer.versions / entry['commit'] / private_install.BINARY)
         try:
             installer.rehearse(entry)
         except private_install.Refused as error:
@@ -141,7 +146,9 @@ class Stock(unittest.TestCase):
             note('notice', 'The sandbox of the player works on this system as it is.')
 
 
-class Listener(unittest.TestCase):
+class Service(unittest.TestCase):
+    """Runs the installer's service with a small program in the player's place."""
+
     @classmethod
     def setUpClass(cls):
         for network_control in (False, True):
@@ -168,7 +175,7 @@ class Listener(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.report_path = OWN / f'{NAME}.json'
-        self.given = {'write': [], 'connect': [], 'open': [], 'memory': -1, 'read': [], 'list': []}
+        self.given = {'write': [], 'connect': [], 'open': [], 'memory': -1, 'read': [], 'list': [], 'launch': {}}
         with socket.create_server(('127.0.0.1', 0)) as free:
             self.port = free.getsockname()[1]
         self.addCleanup(self.remove)
@@ -225,6 +232,8 @@ class Listener(unittest.TestCase):
         with self.assertRaises(ConnectionRefusedError):
             self.ask(2)
 
+
+class Listener(Service):
     def test_passed_to_the_player(self):
         self.units()
         report = self.start()
@@ -289,7 +298,7 @@ class Listener(unittest.TestCase):
         self.addCleanup(private.close)
         self.assertEqual(probe.attempt(lambda: probe.read_file(private.name)), 'ok')
         homes = [folder for folder in ('/home', str(Path.home())) if lan and os.path.isdir(folder)]
-        self.given = {'write': [*read_only, str(OWN), self.state_folder], 'connect': sum(sockets.values(), []),
+        self.given |= {'write': [*read_only, str(OWN), self.state_folder], 'connect': sum(sockets.values(), []),
                       'open': terminals, 'memory': self.shared_memory(), 'read': [private.name],
                       'list': [*homes, str(self.library)]}
         self.units(lan=lan)
@@ -485,6 +494,66 @@ class Listener(unittest.TestCase):
         print('no socket:', systemctl('show', '-p', 'ActiveState,SubState,Result,NRestarts', f'{NAME}.service'))
         self.units(stdin='socket')  # The same service starts once there is one.
         self.assertTrue(self.start()['stdin_is_socket'])
+
+
+
+class Launcher(Service):
+    """The engine's real launcher, which the player uses for ffmpeg with network control on.
+
+    Its exit codes: 126 if it set the limits and then found no program to start, 124 if this system
+    can never set them. The unit names seccomp for this; without that line the result depends on systemd.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.engine = Path(os.environ['CASSIST_ENGINE'])
+        self.assertEqual(TOOLS['ffmpeg'], '/usr/bin/ffmpeg', 'Not with a stand-in.')
+
+    def results(self, changes=()):
+        folder = Path(self.install.name)
+        shutil.copy(self.engine, folder / 'engine')
+        shutil.copy(SAMPLE, folder / 'silence.flac')
+        self.given |= {'launcher': str(folder / 'engine'), 'launch': {
+            'nothing': [None, ['/']],
+            # As decoder_command() in engine/src/local_player/audio/process.rs does it.
+            'ffmpeg': [str(folder / 'silence.flac'), [
+                '/usr/bin/ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'quiet', '-filter_threads', '1',
+                '-threads', '1', '-protocol_whitelist', 'file', '-codec_whitelist', 'flac', '-vn', '-sn', '-dn',
+                '-f', 'flac', '-i', 'file:/proc/self/fd/0', '-map', '0:a:0', '-ac', '2', '-ar', '48000',
+                '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1']]}}
+        self.units(changes=changes)
+        return self.start()['launch']
+
+    def allowed_without_the_line(self):
+        """Whether this systemd allows seccomp to services by itself. Leaves the unit without the line."""
+        lines = [line for line in private_install.SANDBOX if line.startswith('SystemCallFilter=')]
+        changes = ['SystemCallFilter=', *lines]
+        self.units(changes=changes)
+        return changes, 'seccomp' in systemctl(
+            'show', '-p', 'SystemCallFilter', '--value', f'{NAME}.service').split()
+
+    def test_limits_ffmpeg_in_the_service(self):
+        results = self.results()
+        self.assertEqual(results['nothing'], [126, 0])
+        code, decoded = results['ffmpeg']
+        self.assertEqual(code, 0)
+        self.assertGreater(decoded, 0)
+
+    def test_needs_the_line_in_the_unit(self):
+        self.assertEqual(self.results(['SystemCallFilter=~seccomp'])['nothing'], [124, 0])  # So it can tell.
+        changes, allowed = self.allowed_without_the_line()
+        self.assertEqual(self.results(changes)['nothing'], [126 if allowed else 124, 0])
+        note('notice', 'The engine can limit ffmpeg here ' + (
+            'even without the seccomp line in the unit.' if allowed else 'only with the seccomp line in the unit.'))
+
+    def test_the_installer_tries_it_before_network_control(self):
+        _, allowed = self.allowed_without_the_line()
+        for line, works in ((private_install.LAN_SANDBOX[1], True), ('SystemCallFilter=~seccomp', False),
+                            ('SystemCallFilter=read', allowed)):  # The last one changes nothing.
+            with self.subTest(line), unittest.mock.patch.object(
+                    private_install, 'LAN_SANDBOX', (private_install.LAN_SANDBOX[0], line)):
+                refusal = installer_check(True, self.engine)
+                self.assertEqual(refusal, '') if works else self.assertIn(private_install.CHECK_FAILURES[93], refusal)
 
 
 if __name__ == '__main__':

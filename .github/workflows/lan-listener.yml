@@ -5,11 +5,23 @@ on:
     paths:
       - '.github/workflows/lan-listener.yml'
       - 'tools/private-install/**'
+      # What the engine's launcher for ffmpeg depends on. Not the whole engine.
+      - 'engine/src/local_player/confine.rs'
+      - 'engine/src/main.rs'
+      - 'engine/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   push:
     branches: [main]
     paths:
       - '.github/workflows/lan-listener.yml'
       - 'tools/private-install/**'
+      # What the engine's launcher for ffmpeg depends on. Not the whole engine.
+      - 'engine/src/local_player/confine.rs'
+      - 'engine/src/main.rs'
+      - 'engine/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
 
 permissions:
   contents: read
@@ -21,7 +33,7 @@ concurrency:
 jobs:
   listener:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15 # More than all limits below together, so that a step can say what went wrong.
+    timeout-minutes: 23 # More than all limits below together, so that a step can say what went wrong.
     strategy:
       fail-fast: false
       matrix:
@@ -61,3 +73,17 @@ jobs:
           test -x /usr/bin/ffmpeg && test -x /usr/bin/aplay
       - name: Test the passed listener
         run: timeout --kill-after=10s 3m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Listener
+      # systemd 255 does not allow services the call that the engine limits ffmpeg with, unless the
+      # unit names it. So this one system is enough. The engine is used here only, never kept.
+      - name: Build the engine
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.0' # As in scaffold.yml.
+        run: |
+          timeout --kill-after=10s 1m rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          timeout --kill-after=10s 6m cargo build --locked --release --package cassist-engine --bin cassist-engine
+      - name: Limit ffmpeg with the real engine in the service
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          CASSIST_ENGINE: ${{ github.workspace }}/target/release/cassist-engine
+        run: timeout --kill-after=10s 1m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Launcher

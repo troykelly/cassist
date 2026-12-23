@@ -5,7 +5,8 @@
 Usage: probe_payload.py REPORT INPUT
 INPUT is JSON: {"write": folders to try to write to, "connect": Unix sockets to try, "@" for an abstract one,
 "open": devices to try to open, "memory": the number of a shared memory segment to try to attach,
-"read": files to try to read, "list": folders to list}.
+"read": files to try to read, "list": folders to list,
+"launcher": the engine, "launch": {name: [input file or null, command]} to start with its limits for ffmpeg}.
 """
 import ctypes, errno, fcntl, json, mmap, os, resource, select, signal, socket, stat, struct, subprocess, sys
 
@@ -67,6 +68,15 @@ def limit_itself():
     code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
     if code:
         raise OSError(code, 'seccomp')
+
+
+def launch(launcher, source, words):
+    """Start a program as the player starts ffmpeg: [exit code, bytes written]."""
+    first = [launcher, 'player', 'confined-helper', 'decoder', str(os.getpid()), 'no-lifeline']
+    with open(source or os.devnull, 'rb') as given:
+        done = subprocess.run([*first, *words], stdin=given, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env={}, cwd='/', timeout=30)
+    return [done.returncode, len(done.stdout)]
 
 
 def folder_identity(path):
@@ -140,6 +150,7 @@ def main():
         'read': {path: attempt(lambda: read_file(path)) for path in given['read']},
         'list': {folder: sorted(os.listdir(folder)) for folder in given['list']},
         'core': resource.getrlimit(resource.RLIMIT_CORE), 'limit_itself': attempt(limit_itself),
+        'launch': {name: launch(given['launcher'], *what) for name, what in given['launch'].items()},
         'memory': attempt(lambda: attach(given['memory'])),
         'temporary': {folder: [folder_identity(folder), os.listdir(folder)] for folder in ('/tmp', '/var/tmp', '/dev/shm')},
         'runtime_folder': sorted(os.listdir(os.environ['XDG_RUNTIME_DIR'])),
