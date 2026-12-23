@@ -1,6 +1,7 @@
 package app.cassist.android;
 
 import java.util.List;
+import java.util.Objects;
 
 /**
  * What the player screens show and allow, decided from the state alone. Texts are resources, 0 is none.
@@ -54,11 +55,11 @@ record Shown(int title, int text, boolean problem, boolean offline, int answer, 
     }
 
     /** The one line of text below a folder, which is never scrolled away. */
-    int folderText(PlayerView view, CommandResult result, long trackBefore, BrowseResult problemOfList) {
+    int folderText(PlayerView view, CommandResult result, Failure before, BrowseResult problemOfList) {
         if (view.stale()) return title;
         if (view.folderLoading()) return R.string.browse_loading;
         if (result == CommandResult.ACCEPTED)
-            return title == R.string.failed_title && instance(view) != trackBefore ? text : R.string.answer_started;
+            return title == R.string.failed_title && !Objects.equals(failure(view), before) ? text : R.string.answer_started;
         if (answer != 0) return answer;
         if (problemOfList != null) return Texts.browse(problemOfList);
         if (view.unconfirmed()) return R.string.unconfirmed_text;
@@ -69,9 +70,14 @@ record Shown(int title, int text, boolean problem, boolean offline, int answer, 
         return view.viewOnly() && tracks(folder.items()) ? R.string.view_only_text : 0;
     }
 
-    /** The track that is shown, or 0. A failure of the track before says nothing about the new one. */
-    static long instance(PlayerView view) {
-        return view.snapshot() == null || view.snapshot().track() == null ? 0 : view.snapshot().track().instance();
+    /** The player can also fail without a track; that is 0. */
+    record Failure(long track, String error) { }
+
+    /** The failure that is shown, or null. */
+    static Failure failure(PlayerView view) {
+        var snapshot = view.snapshot();
+        if (snapshot == null || snapshot.state() != Player.State.FAILED) return null;
+        return new Failure(snapshot.track() == null ? 0 : snapshot.track().instance(), snapshot.error());
     }
 
     static Press play(PlayerView view) {

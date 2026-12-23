@@ -111,7 +111,7 @@ final class BrowseScreen {
         var context = title.getContext();
         title.setText(folder == null || folder.title() == null ? context.getString(R.string.library) : folder.title());
         PlayingScreen.press(play, folder != null && (folder.more() || Shown.tracks(items)) ? press : Shown.Press.HIDDEN);
-        int text = now.folderText(view, home.answer, home.trackBefore, home.listProblem);
+        int text = now.folderText(view, home.answer, home.failureBefore, home.listProblem);
         top.<TextView>findViewById(R.id.reach).setText(now.offline() ? R.string.offline : R.string.local_only);
         PlayingScreen.text(message, text == 0 ? null : context.getString(text));
         PlayingScreen.shown(stop, now.cancel());

@@ -49,8 +49,8 @@ final class Home {
     CommandResult answer;
     /** How long an answer stays. A reader who needs more time can ask Android for it. */
     int answerMillis = 10_000;
-    /** The track that was shown when the last command was sent. */
-    long trackBefore;
+    /** The failure that was shown when the last command was sent, or null. It says nothing about that command. */
+    Shown.Failure failureBefore;
     /** An old pairing of this phone may still be in the list of the player. */
     boolean pairedAgain;
     boolean leftoverLater;
@@ -290,7 +290,7 @@ final class Home {
         var asked = runtime;
         if (asked == null) return;
         answer(null);
-        trackBefore = Shown.instance(asked.view());
+        failureBefore = Shown.failure(asked.view());
         asked.command(command).thenAccept(result -> {
             if (asked != runtime) return;
             answer(result);
@@ -313,7 +313,8 @@ final class Home {
             if (asked != runtime || result == BrowseResult.REPLACED) return;
             goingBack = false;
             if (result == BrowseResult.BROWSE_GONE && move == Move.BACK) {
-                open("", Move.TOP); // The player has forgotten the way back.
+                above.clear(); // The player has forgotten the way back.
+                open("", Move.TOP);
                 return;
             }
             if (result == BrowseResult.LOADED) {

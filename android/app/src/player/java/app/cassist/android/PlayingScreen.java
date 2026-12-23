@@ -5,6 +5,7 @@ import android.content.res.ColorStateList;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.SeekBar;
@@ -243,6 +244,10 @@ final class PlayingScreen {
         // A disabled view would hand the focus of a keyboard to its neighbour, perhaps Stop.
         // So it only looks and sounds disabled, and tap() ignores it.
         view.setAlpha(press == Shown.Press.READY ? 1f : 0.55f);
-        view.setAccessibilityDelegate(press == Shown.Press.READY ? null : DIMMED);
+        var delegate = press == Shown.Press.READY ? null : DIMMED;
+        if (view.getAccessibilityDelegate() == delegate) return;
+        view.setAccessibilityDelegate(delegate);
+        // Only setEnabled() would tell TalkBack by itself.
+        view.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
     }
 }

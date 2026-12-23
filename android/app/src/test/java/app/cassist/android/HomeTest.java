@@ -286,9 +286,10 @@ public final class HomeTest extends PlayerFixture {
         assertEquals("b/null", asked());
         fail("not_found");
         assertEquals("the library instead", "null/null", asked());
-        answer("root");
+        int before = link.browsed.size();
         home.back();
-        assertEquals(Home.Page.PLAYER, home.page);
+        assertEquals("nobody waits for a slow library", Home.Page.PLAYER, home.page);
+        assertEquals("nor asks for the old way again", before, link.browsed.size());
     }
 
     @Test public void aSecondBackDoesNotWaitForASlowPlayer() throws Exception {

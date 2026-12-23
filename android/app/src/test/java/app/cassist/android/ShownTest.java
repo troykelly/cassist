@@ -109,12 +109,16 @@ public final class ShownTest {
         assertEquals("only folders", 0, line(folder(Access.LIVE, false, true, false, new Player.Item("f", true, "Made up")), null, null));
         var failed = new PlayerView(Access.LIVE, FAILED, plain.folder(), false, false, false, true, true, false);
         var now = shown(failed);
-        assertEquals("accepted, and failed since", R.string.failed_output, now.folderText(failed, CommandResult.ACCEPTED, 6, null));
-        assertEquals("the failure of the track before", R.string.answer_started, now.folderText(failed, CommandResult.ACCEPTED, 7, null));
+        assertEquals("accepted, and failed since", R.string.failed_output, now.folderText(failed, CommandResult.ACCEPTED, null, null));
+        assertEquals("the failure of the track before", R.string.answer_started,
+                now.folderText(failed, CommandResult.ACCEPTED, Shown.failure(failed), null));
+        var bare = new PlayerView(Access.LIVE, new Player.Snapshot(Player.State.FAILED, true, null, null, null, "internal", 0),
+                plain.folder(), false, false, false, true, true, false);
+        assertEquals("without a track", R.string.failed_unexpected, line(bare, CommandResult.ACCEPTED, null));
     }
 
     private static int line(PlayerView view, CommandResult result, BrowseResult problem) {
-        return Shown.of(view, result, Network.FOUND).folderText(view, result, 7, problem);
+        return Shown.of(view, result, Network.FOUND).folderText(view, result, null, problem);
     }
 
     @Test public void aNewAnswerCountsMoreThanAnOldUnknownOne() {
