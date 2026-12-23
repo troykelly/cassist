@@ -199,6 +199,7 @@ else
 fi
 
 step 'Install the player and listen to it'
+machine_speaks
 inside player 'CASSIST_THROWAWAY_MACHINE=yes timeout --kill-after=30s 14m python3 -I -B \
   cassist/tools/private-install/real-player/test_real_player.py cassist 2>&1' </dev/null | tee "$work/result" || failed=1
 we_speak

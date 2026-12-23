@@ -146,6 +146,12 @@ class RealPlayer(unittest.TestCase):
         self.assertEqual((ended['state'], ended['error'], recorder.said), ('stopped', None, ''))
         return recorder.sound
 
+    def wait_for_service(self):
+        end = time.monotonic() + 30
+        while run(CLIENT, 'player', 'status').returncode:
+            self.assertLess(time.monotonic(), end, 'The service does not answer after a start.')
+            time.sleep(.2)
+
     def assert_heard(self, recorded, name, start=0, may_lose=CARD_LOSES):
         """The whole file, every sample. Returns where it ends."""
         sound = self.sounds[name]
@@ -235,10 +241,7 @@ class RealPlayer(unittest.TestCase):
 
     def test_it_plays_again_after_a_restart(self):
         output('systemctl', '--user', 'restart', SERVICE)
-        end = time.monotonic() + 30
-        while run(CLIENT, 'player', 'status').returncode:
-            self.assertLess(time.monotonic(), end, 'It does not answer after a restart.')
-            time.sleep(.2)
+        self.wait_for_service()
         self.assert_heard_alone(self.record('Album/11 four.wav'), '11 four.wav')
 
     @contextlib.contextmanager
@@ -269,8 +272,10 @@ class RealPlayer(unittest.TestCase):
                     server.kill()
                     server.wait(30)
                     raise
-                state.chmod(0o700)  # The player closes it, and then it could not be removed.
-                output('systemctl', '--user', 'start', SERVICE)
+                finally:  # The next test needs the service, whatever happened here.
+                    state.chmod(0o700)  # The player closes it, and then it could not be removed.
+                    output('systemctl', '--user', 'start', SERVICE)
+                    self.wait_for_service()
 
     def test_network_control_plays_with_limits_on_both_programs(self):
         with self.network_control():
