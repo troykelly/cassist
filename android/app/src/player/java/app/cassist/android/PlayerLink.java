@@ -261,7 +261,8 @@ final class PlayerLink implements Player.Link {
         Runnable last = () -> {
             socket.goodbye();
             limit.cancel(false);
-            lane.execute(() -> closing.complete(null));
+            try { lane.execute(() -> closing.complete(null)); }
+            catch (RejectedExecutionException gone) { /* The app is ending. */ }
         };
         // After a loss the writer is already shut down, and there is nobody to say goodbye to.
         try { writer.execute(last); } catch (RejectedExecutionException ended) { limit.cancel(false); socket.close(); closing.complete(null); }

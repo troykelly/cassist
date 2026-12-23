@@ -1070,6 +1070,18 @@ public final class PlayerLinkTest {
         engine.connect(client);
     }
 
+    @Test public void closesWhileTheAppIsEnding() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.on(() -> {
+            client.link.close();
+            client.lane.shutdown(); // Nobody can be told any more, and that is no fault.
+            return null;
+        });
+        assertEquals(List.of("close 1000"), peer.rest());
+    }
+
     @Test public void theEndOfTheNetworkEndsTheLink() throws Exception {
         var engine = new Engine(valid);
         var client = new Client(engine);
