@@ -307,8 +307,9 @@ class SoundEngine(RealEngine):
     """
 
     FFMPEG = Path("/usr/bin/ffmpeg")
-    # Name, pitch in Hz, seconds. The stand-in for the card takes ten seconds of sound in one.
-    TRACKS = (("1 one.flac", 300, 40), ("2 two.mp3", 500, 30), ("3 three.flac", 700, 20), ("4 four.mp3", 900, 10))
+    # Name, pitch in Hz, seconds. The player gives an output that takes everything at
+    # once two seconds of sound in one.
+    TRACKS = (("1 one.flac", 300, 16), ("2 two.mp3", 500, 12), ("3 three.flac", 700, 6), ("4 four.mp3", 900, 4))
     _WINDOW = 2400  # frames, 50 ms
 
     def _fill(self, album):

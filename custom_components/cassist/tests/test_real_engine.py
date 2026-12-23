@@ -141,6 +141,7 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
     async def test_a_folder_of_real_music(self):
         engine, near = self.engine, 0.3  # seconds; the pipe to the card holds a little
         one, two, three, four = (pitch for _, pitch, _ in engine.TRACKS)
+        long = [seconds for _, _, seconds in engine.TRACKS]
 
         def heard(pitch, pieces=None):
             return engine.seconds(engine.sound() if pieces is None else pieces, pitch)
@@ -158,7 +159,7 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         # The first one: a pause sends silence, and nothing is lost or heard twice.
         await self.call("play_media", **choice)
         await self.until(lambda: self.state() == "playing" and heard(one) > 3)
-        self.assertEqual((self.shown("media_title"), self.shown("media_duration")), (names[0], 40))
+        self.assertEqual((self.shown("media_title"), self.shown("media_duration")), (names[0], long[0]))
         await self.call("media_pause")
         await self.until(lambda: self.state() == "paused")
         paused = engine.status()
@@ -171,19 +172,19 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         await self.call("media_play")
         await self.until(lambda: self.state() == "playing" and heard(one) > before + 3)
 
-        # The second one: only its last ten seconds after the seek.
+        # The second one: only its second half after the seek.
         await self.call("media_next_track")
         await self.until(lambda: self.shown("media_title") == names[1] and heard(two) > 0)
-        self.assertEqual(self.shown("media_duration"), 30)
-        await self.call("media_seek", seek_position=20)
+        self.assertEqual(self.shown("media_duration"), long[1])
+        await self.call("media_seek", seek_position=long[1] / 2)
         at = len(engine.sound())
         # It goes on by itself, to the end of the folder.
         await self.until(lambda: engine.status()["state"] == "stopped")
         await self.until(lambda: self.state() == "idle")
         pieces = engine.sound()
-        self.assertAlmostEqual(heard(two, pieces[at:]), 10, delta=near)
-        self.assertAlmostEqual(heard(three, pieces), 20, delta=near)
-        self.assertAlmostEqual(heard(four, pieces), 10, delta=near)
+        self.assertAlmostEqual(heard(two, pieces[at:]), long[1] / 2, delta=near)
+        self.assertAlmostEqual(heard(three, pieces), long[2], delta=near)
+        self.assertAlmostEqual(heard(four, pieces), long[3], delta=near)
         order = [pitch for pitch, last in zip(pieces, [None, *pieces], strict=False) if pitch and pitch != last]
         self.assertEqual(list(dict.fromkeys(order)), [one, two, three, four])
         self.assertLess(pieces.count(None), 20)  # less than a second is neither a tone nor silence
