@@ -28,7 +28,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     fs::File,
     io::{self, Write},
-    net::{IpAddr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     pin::pin,
@@ -684,7 +684,8 @@ impl Lan {
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // Before the store saves the address. It may be mistyped, or systemd
-            // can listen on one that this computer lacks.
+            // can listen on one that this computer lacks. The installed service cannot
+            // tell: there, only the installer looks, at `lan on` and in its `status`.
             if is_ours(address.ip()) == Some(false) {
                 return Err(ADDRESS_MISSING);
             }
@@ -1280,7 +1281,8 @@ fn start_category(error: &PairingStartError) -> &'static str {
 }
 
 /// Whether this computer has the address now. Asks `/proc`, as the player may
-/// not open a network socket. `None` if that does not tell.
+/// not open a network socket. `None` if that does not tell: the installed service
+/// has a network of its own, with nothing but loopback in it.
 fn is_ours(address: IpAddr) -> Option<bool> {
     if address.is_loopback() {
         return Some(true);
@@ -1292,8 +1294,7 @@ fn is_ours(address: IpAddr) -> Option<bool> {
         }
         IpAddr::V6(address) => {
             let table = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
-            let own = format!("{:032x}", u128::from(address));
-            Some(table.lines().any(|line| line.starts_with(&own)))
+            lists_v6(&table, address)
         }
     }
 }
@@ -1301,18 +1302,28 @@ fn is_ours(address: IpAddr) -> Option<bool> {
 /// An own address is a leaf of the tree, followed by its routes:
 /// `|-- 192.168.1.20`, then `/32 host LOCAL`.
 fn lists_v4(table: &str, address: &str) -> Option<bool> {
-    let (mut leaf, mut any) = (None, false);
+    let (mut leaf, mut any) = ("", false);
     for line in table.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix("|-- ") {
-            leaf = Some(name);
+            leaf = name;
         } else if line == "/32 host LOCAL" {
-            any = true;
-            if leaf == Some(address) {
+            if leaf == address {
                 return Some(true);
             }
+            any |= !leaf.starts_with("127.");
         }
     }
-    // Every computer has 127.0.0.1. Without it, this is not the format we know.
+    any.then_some(false)
+}
+
+/// Each line begins with an own address in 32 hexadecimal digits.
+fn lists_v6(table: &str, address: Ipv6Addr) -> Option<bool> {
+    let digits = |address| format!("{:032x}", u128::from(address));
+    let (own, loopback) = (digits(address), digits(Ipv6Addr::LOCALHOST));
+    if table.lines().any(|line| line.starts_with(&own)) {
+        return Some(true);
+    }
+    let any = table.lines().any(|line| !line.starts_with(&loopback));
     any.then_some(false)
 }
 

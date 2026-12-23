@@ -761,6 +761,26 @@ fn seeks_are_exact_and_leave_one_decoder() {
     rig.assert_no_children();
 }
 
+#[test]
+fn another_play_stops_the_old_sound_at_once() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..1_000);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.seek(1_000, 0);
+    speaker.expect(1..1_000);
+    assert_eq!(rig.started("outputs").len(), 2);
+    player.play_folder(rig.album(&[Some(480_000)])).unwrap();
+    speaker.seek(1_000, 0);
+    speaker.expect(1..100_000);
+    // What the old outputs still held went with them, and nothing took its place.
+    assert_eq!(speaker.silent, 0);
+    assert_eq!(rig.started("outputs").len(), 3);
+    assert_eq!((rig.alive("decoders"), rig.alive("outputs")), (1, 1));
+}
+
 /// Seeks that follow each other before anything is heard need one new output, not one
 /// each, and only the last of them is heard.
 #[test]

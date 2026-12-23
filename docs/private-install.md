@@ -1,8 +1,9 @@
 # Private installer
 
 It runs the local player as a service for one ordinary user of one computer. It uploads
-nothing, opens no network listener, and needs no account. It never uses `sudo` and never
-writes to the music folder. Nothing updates by itself. Nobody has tried it with a real
+nothing and needs no account. It opens a port in your home network only if you turn on
+[network control](#network-control). It never uses `sudo` and never writes to the music
+folder. Nothing updates by itself. Nobody has tried it with a real
 sound card yet: [Tests and limits](#tests-and-limits) says what was tested.
 
 There are two ways:
@@ -157,18 +158,16 @@ first, the tool says so and prints the full path. It never edits shell profiles.
 
 ## Network control
 
-**Off, and not offered yet.** `lan on` refuses. With network control on, the player limits
-`ffmpeg` and `aplay`, but this tool does not yet check the limits of `aplay` on your
-computer.
-The rest of this section says how it will work. No real device has used it.
+**Off unless you turn it on.** Then you can control the player from Home Assistant in your
+home network: see [its guide](home-assistant.md).
 
 ```sh
 tools/private-install/private_install.py lan on --address 192.168.1.20
 tools/private-install/private_install.py lan off
 ```
 
-`lan on` opens one port, 8443 unless you give `--port`, at one private address of
-this machine. It needs all of these, or it refuses:
+`lan on` opens one port at one private address of this machine: the one that you give
+with `--port`, or else the one used last, or 8443. It needs all of these, or it refuses:
 
 - a sound card used directly. With a sound server, a hostile music file could get
   outside the protection and reach the key;
@@ -188,20 +187,23 @@ music. What is left of it is empty and read-only. For that,
 - a sound device that only your `~/.asoundrc` defines does not work. Use a `plughw:`
   device.
 
-Before `lan on`, and before a new version while it is on, the tool starts programs with
-the player's own limits for `ffmpeg` and tries what a hostile music file would. If the
-limits do not work or cannot be tried, nothing changes. Later starts do not depend on
+Before `lan on`, and before a new version while it is on, the tool asks the player whether
+it can limit `ffmpeg` and `aplay` on this computer. Then it starts programs with each of
+the two limits and tries what a hostile music file would. If the limits do not work or cannot be tried, nothing changes. Later starts do not depend on
 this: the player itself then keeps network control off, and the music goes on. Once the
 player runs, the tool also looks whether its memory and the folder with its key are
 closed to other programs in the service. Programs that you run outside the service are
-not kept out: they act as you, and can read both. It does not test the limits for
-`aplay` yet.
+not kept out: they act as you, and can read both.
 
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the
 port, then starts it again without it, so the music stops. It then really tries to
 connect, every time you run it, and says "closed" only if that is refused. Otherwise it
-names what still answers, if the system says so, or says that it could not test it. If it
+names what still answers, if the system says so, or says that it could not test it. The
+player goes on with `--lan-listener none`: it opens no port, but still keeps `ffmpeg` and
+`aplay` away from the key. If it cannot, `lan off` and `status` say "Treat the key as
+exposed". An older version may not do this: after going back to one and forward again, run
+`lan on` and `lan off` once. If `lan off`
 is interrupted, the next `install`, `upgrade` or `rollback` finishes it. `rollback` never opens a port
 that is closed, and turns network control off if the earlier version cannot have it.
 A later `upgrade` does not turn it on again: run `lan on`.
@@ -233,7 +235,8 @@ outside the player's protection: `status` reports them, and `lan on`, `install`,
 **The key and the paired devices** are in `~/.local/state/cassist-player`, or below
 `XDG_STATE_HOME`. `lan off` and `uninstall` keep them and `uninstall` names the
 folder. `uninstall --delete-pairings` deletes them: every device must then be paired
-again. If the tool cannot remove the install and prints steps to do by hand, that
+again. If you renamed the folder to get a new key, the old one still holds the old key, and
+no command deletes it. If the tool cannot remove the install and prints steps to do by hand, that
 folder is yours to keep or delete after the player has stopped.
 
 **Before a backup of that folder, stop the player:**

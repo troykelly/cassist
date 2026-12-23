@@ -7,6 +7,9 @@ can dispatch one private stage operation; Linux also has a private native binary
 staging adapter. **Neither enables delivery.** The coordinator
 has no provider adapters, credentials, networking, webhook, scheduler, live
 health checks or publication. The checked-in inventory still fails admission.
+It still demands every target, although a [release](../flow/README.md) may now leave
+out targets. Releases that hold only downloads do not use this store: a public file
+has no installed state here to roll back, and a mistake needs a new version.
 
 ## Authority and state
 

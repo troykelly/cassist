@@ -5,13 +5,15 @@
 //! player only reads here. While it plays a copy, it holds a shared lock on that
 //! folder, and nothing here removes a folder without the exclusive one.
 
-use super::{explain, fetch, Problem};
-use crate::audiobookshelf::{Client, Originals, Target};
+use super::{fetch, Problem};
+use crate::audiobookshelf::{Originals, Target};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -33,7 +35,7 @@ pub(super) struct Cache {
     limit: u64,
     /// The copy that was handed out last, with the lock that the player takes too. So
     /// it is still there when the player gets to it.
-    recent: Option<(File, Instant)>,
+    recent: Mutex<Option<(File, Instant)>>,
     /// Locked for as long as this exists.
     _lock: File,
 }
@@ -55,7 +57,7 @@ impl Cache {
         let cache = Self {
             folder,
             limit,
-            recent: None,
+            recent: Mutex::default(),
             _lock: lock,
         };
         // Left by a service that was killed.
@@ -78,35 +80,29 @@ impl Cache {
         Ok(found)
     }
 
-    /// Copies it unless it is here already. Returns the name of its folder.
-    pub(super) async fn get(&mut self, client: &Client, target: Target) -> Result<String, Problem> {
-        let mut hash = Sha256::new();
-        // Lengths first, so that no two lists look the same.
-        let mut add = |text: &str| {
-            hash.update((text.len() as u64).to_le_bytes());
-            hash.update(text);
-        };
-        add(target.item_id().as_str());
-        add(target.episode_id().map_or("", |id| id.as_str()));
-        let originals = client.originals(target).await.map_err(explain)?;
-        // Other files on the server make another copy.
-        for track in originals.tracks() {
-            add(track.id.as_str());
-            add(track.title.as_deref().unwrap_or_default());
-            add(track.mime_type.as_deref().unwrap_or_default());
-        }
-        let digest = hash.finalize();
-        let name: String = digest[..NAME / 2]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        self.keep(&originals, &name).await?;
+    /// The name of its folder, if it is here already. Works also while something else is
+    /// being copied.
+    pub(super) fn find(&self, target: &Target, originals: &Originals<'_>) -> Option<String> {
+        let name = name(target, originals);
+        self.hand_out(&self.folder.join(&name)).ok()?;
+        Some(name)
+    }
+
+    /// Copies it unless it is here already. Returns the name of its folder. Call it only
+    /// once at a time: each call counts on the room that it found.
+    pub(super) async fn get(
+        &self,
+        target: &Target,
+        originals: &Originals<'_>,
+    ) -> Result<String, Problem> {
+        let name = name(target, originals);
+        self.keep(originals, &name).await?;
         Ok(name)
     }
 
-    async fn keep(&mut self, originals: &Originals<'_>, name: &str) -> Result<(), Problem> {
+    async fn keep(&self, originals: &Originals<'_>, name: &str) -> Result<(), Problem> {
         let path = self.folder.join(name);
-        self.recent = self.recent.take().filter(|(_, at)| at.elapsed() < RECENT);
+        self.lock_recent().take_if(|(_, at)| at.elapsed() >= RECENT);
         if !path.exists() {
             let mut room = Room::new(self)?;
             if originals.bytes().is_some_and(|bytes| bytes > room.most) {
@@ -118,13 +114,24 @@ impl Cache {
         self.hand_out(&path)
     }
 
-    fn hand_out(&mut self, path: &Path) -> Result<(), Problem> {
+    fn lock_recent(&self) -> MutexGuard<'_, Option<(File, Instant)>> {
+        self.recent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hand_out(&self, path: &Path) -> Result<(), Problem> {
         // A removal that nobody waits for any more can still be at it.
         let copy = File::open(path).map_err(|_| CHANGING)?;
         copy.try_lock_shared().map_err(|_| CHANGING)?;
+        // It can have been removed between these two steps. From here on it stays.
+        let id = |file: File| file.metadata().map(|found| (found.dev(), found.ino()));
+        let held = copy.try_clone().and_then(id);
+        let found = File::open(path).and_then(id);
+        if !matches!((held, found), (Ok(held), Ok(found)) if held == found) {
+            return Err(CHANGING);
+        }
         // Only the order of removal depends on this.
         let _ = copy.set_modified(SystemTime::now());
-        self.recent = Some((copy, Instant::now()));
+        *self.lock_recent() = Some((copy, Instant::now()));
         Ok(())
     }
 
@@ -148,6 +155,26 @@ impl Cache {
         copies.sort_by_key(|copy| std::cmp::Reverse(copy.used));
         Ok(copies)
     }
+}
+
+/// Other files on the server make another name.
+fn name(target: &Target, originals: &Originals<'_>) -> String {
+    let mut hash = Sha256::new();
+    // Lengths first, so that no two lists look the same.
+    let mut add = |text: &str| {
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text);
+    };
+    add(target.item_id().as_str());
+    add(target.episode_id().map_or("", |id| id.as_str()));
+    for track in originals.tracks() {
+        add(track.id.as_str());
+        add(track.title.as_deref().unwrap_or_default());
+        add(track.mime_type.as_deref().unwrap_or_default());
+    }
+    let digest = hash.finalize();
+    let digits = digest[..NAME / 2].iter();
+    digits.map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Room for one new copy.
@@ -303,11 +330,11 @@ mod tests {
         let path = scratch.0.join("a".repeat(NAME));
         fs::create_dir(&path).unwrap();
         fs::write(path.join("1.flac"), [0; 10]).unwrap();
-        let mut cache = Cache::open(&scratch.0, 10).unwrap();
+        let cache = Cache::open(&scratch.0, 10).unwrap();
         cache.hand_out(&path).unwrap();
         assert_eq!(Room::new(&cache).unwrap().most, 0);
         assert!(!remove(&path, &scratch.0));
-        cache.recent = None;
+        *cache.lock_recent() = None;
         assert_eq!(Room::new(&cache).unwrap().most, 10);
         let removing = lock(&path).unwrap();
         assert_eq!(cache.hand_out(&path), Err(CHANGING));
