@@ -114,7 +114,9 @@ source_cache_unavailable
 # instruction to serde, two words in the list of pairings, and the two kinds of helper.
 NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's', 'decoder', 'output',
               # Words of "player source".
-              'audiobookshelf', 'books', 'podcasts', 'source'}
+              'audiobookshelf', 'books', 'podcasts', 'source',
+              # A command, and a field of the status.
+              'volume'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player capabilities" ] && {{ echo '{{"schema":2}}'; exit 0; }}
