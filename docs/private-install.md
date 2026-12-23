@@ -9,9 +9,10 @@ sound card yet: [Tests and limits](#tests-and-limits) says what was tested.
 There are two ways:
 
 - **[From a release](#from-a-release):** download the finished player. No Rust, Git or
-  compiler is needed. **There is no release yet.**
-- **From a checkout:** the tool builds the player from the source first. That is an
-  unreleased developer preview.
+  compiler is needed.
+- **From a checkout:** the tool builds the player from the source first. That is a
+  developer preview, and the only way until the first version is on the
+  [releases page](https://github.com/troykelly/cassist/releases).
 
 ## From a release
 
@@ -35,7 +36,7 @@ There are two ways:
      --source-ref refs/heads/main --deny-self-hosted-runners
    ```
 
-   There is no release yet, so nobody has tried this command on one.
+   If it reports an error, do not unpack the archive, and run nothing from it.
 3. Unpack it, and check that it fits this computer:
 
    ```sh
