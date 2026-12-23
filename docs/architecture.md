@@ -53,12 +53,18 @@ work follows this model.
 
 ### The web interface's certificate
 
+The owner decided on HTTPS, ACME, DNS-01 by default and Cloudflare first. The rest is
+our design.
+
 Plain HTTP answers only with the way to HTTPS. At first the engine uses a certificate that
 it made itself. For a name of the user's own, it gets one by
 [ACME](https://www.rfc-editor.org/rfc/rfc8555), with the DNS-01 challenge by default:
 the engine needs no open port to the internet for it. Cloudflare is the first DNS
 provider, behind an interface that lets others be added. The token for the DNS
-provider stays in the engine and may change only the records that it needs.
+provider stays in the engine and gets the narrowest rights that the provider offers.
+With Cloudflare that is a whole zone, so tell the user. Who wants to give less can
+point `_acme-challenge` by CNAME to [a zone of its
+own](https://letsencrypt.org/docs/challenge-types/).
 
 A new certificate must not lock out paired devices: they trust the engine's own key from
 the pairing, not this certificate. If renewing fails, everything goes on, and the web
