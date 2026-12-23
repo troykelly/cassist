@@ -904,9 +904,12 @@ impl Owner {
                     thread::sleep(Duration::from_millis(1));
                 }
                 let duration = length::milliseconds(&file, format);
+                if let (Some(duration), Some(board)) = (duration, board.upgrade()) {
+                    board.set_duration(instance, duration);
+                }
                 let tags = length::tags(&file, format);
                 if let Some(board) = board.upgrade() {
-                    board.describe(instance, duration, tags);
+                    board.set_tags(instance, tags);
                 }
             });
     }

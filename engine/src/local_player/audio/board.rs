@@ -96,11 +96,19 @@ impl Board {
         *self.changes.borrow()
     }
 
-    /// Ignored if another playback began while they were being read.
-    pub(super) fn describe(&self, instance: u64, duration_ms: Option<u64>, tags: Tags) {
+    /// Ignored if another playback began while the length was being read.
+    pub(super) fn set_duration(&self, instance: u64, duration_ms: u64) {
         self.update(|shown| {
             if shown.view.instance == Some(instance) {
-                shown.view.duration_ms = duration_ms;
+                shown.view.duration_ms = Some(duration_ms);
+            }
+        });
+    }
+
+    /// The same.
+    pub(super) fn set_tags(&self, instance: u64, tags: Tags) {
+        self.update(|shown| {
+            if shown.view.instance == Some(instance) {
                 shown.view.tags = tags;
             }
         });
@@ -242,17 +250,19 @@ mod tests {
     }
 
     #[test]
-    fn a_late_duration_is_not_given_to_another_playback() {
+    fn what_was_read_late_is_not_given_to_another_playback() {
         let board = Board::new();
         board.update(|shown| shown.view.instance = Some(2));
         let tags = |title: &str| Tags {
             title: Some(title.into()),
             ..Tags::NONE
         };
-        board.describe(1, Some(1_000), tags("earlier"));
+        board.set_duration(1, 1_000);
+        board.set_tags(1, tags("earlier"));
         assert_eq!(board.status(48).duration_ms, None);
         assert_eq!(board.status(48).tags, Tags::NONE);
-        board.describe(2, Some(2_000), tags("now"));
+        board.set_duration(2, 2_000);
+        board.set_tags(2, tags("now"));
         assert_eq!(board.status(48).duration_ms, Some(2_000));
         assert_eq!(board.status(48).tags, tags("now"));
     }

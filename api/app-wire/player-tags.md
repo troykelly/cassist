@@ -28,5 +28,7 @@ with [exactly these fields](player-tags.schema.json):
   null.
 - Each is untrusted text to display, not markup: at most 255 bytes, longer ones are cut, and without
   control or text-direction characters. Unlike a file name, it may hold a slash.
-- They are read from FLAC, MP3, M4A and WAV files, and from raw AAC files that begin with an ID3 tag.
+- They are read from FLAC, MP3, M4A and WAV files, and from raw AAC files that begin with an ID3 tag. In
+  MP3 and raw AAC, only an ID3 tag of version 2 at the beginning counts, not an older one or an APE tag at
+  the end.
 - Lists of a folder do not have them. There is no artwork.

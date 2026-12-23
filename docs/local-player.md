@@ -32,8 +32,8 @@ cassist-engine player stop
 cassist-engine player status
 ```
 
-With several speakers it takes a little more than half a second. The volume applies to everything
-that is played, and stays after an update or a restart of the player. After a restart of the
+With several speakers, a new volume is heard after a little more than half a second. The volume
+applies to everything that is played, and stays after an update or a restart of the player. After a restart of the
 computer it is 100 again, which leaves the sound exactly as it is. The same happens after you log
 out, unless your services go on then. The volume of the sound card is not touched.
 
