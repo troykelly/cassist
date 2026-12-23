@@ -20,7 +20,7 @@ use super::{
         shelf::{self, Rows},
     },
 };
-use std::{fmt, sync::Arc, time::Instant};
+use std::{collections::HashSet, fmt, sync::Arc, time::Instant};
 use tokio::sync::OwnedSemaphorePermit;
 
 /// The one player of this process. Clones share it. None of them keeps the
@@ -563,11 +563,13 @@ impl FolderList {
         let mut titles = Vec::with_capacity(found.rows.len());
         let mut entries = Vec::with_capacity(found.rows.len());
         let mut truncated = found.truncated;
+        let mut names = HashSet::with_capacity(found.rows.len());
         for row in found.rows {
             // The service sees to all of this. It may be of another version.
             let fits = row.name.len() + row.title.len() <= MAX_NAME;
             let shown = displayable(&row.title) && !row.title.contains('/');
-            if row.title.is_empty() || !fits || !shown || entries.len() == MAX_LISTED {
+            let is_new = names.insert(row.name.clone());
+            if !is_new || row.title.is_empty() || !fits || !shown || entries.len() == MAX_LISTED {
                 truncated = true;
                 continue;
             }

@@ -25,7 +25,7 @@ use std::{borrow::Cow, fs::File, path::PathBuf, sync::PoisonError, time::Duratio
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Mutex, MutexGuard},
     time::{sleep, timeout},
 };
 
@@ -41,6 +41,8 @@ or name the account with --account.";
 const ENDED: Problem = "The source service gave no usable answer. It may have stopped.";
 /// A device waits for 5 seconds, and the player needs a part of them.
 const DEVICE_LIMIT: Duration = Duration::from_secs(3);
+/// The part of it for others who ask the server.
+const ASKING_LIMIT: Duration = Duration::from_secs(1);
 const COPYING: Problem = "Another copy is being made. Wait until it is done.";
 
 #[derive(Deserialize, Serialize)]
@@ -193,6 +195,12 @@ impl Service<'_> {
         self.client.originals(target.clone()).await
     }
 
+    /// For a device, which does not wait long. `None` if the server is still busy with
+    /// somebody else's question.
+    async fn asking(&self) -> Option<MutexGuard<'_, ()>> {
+        timeout(ASKING_LIMIT, self.asking.lock()).await.ok()
+    }
+
     async fn copy(&self, target: Target) {
         let _copying = self.copying.lock().await;
         let copied = match self.originals(&target).await {
@@ -210,7 +218,11 @@ impl Service<'_> {
 
     async fn ready(&self, path: &str) -> Result<Answer, shelf::Refusal> {
         let (target, file) = shelf::target(path)?;
-        let originals = self.originals(&target).await.map_err(shelf::refusal)?;
+        let originals = {
+            let _asking = self.asking().await.ok_or(shelf::BUSY)?;
+            self.client.originals(target.clone()).await
+        };
+        let originals = originals.map_err(shelf::refusal)?;
         let tracks = originals.tracks();
         let number = match file {
             Some(file) => {
@@ -238,7 +250,9 @@ impl Service<'_> {
         let refused = |refusal: shelf::Refusal| Answer::Refused(refusal.to_owned());
         Ok(match request {
             Request::Browse { path } => {
-                let _asking = self.asking.lock().await;
+                let Some(_asking) = self.asking().await else {
+                    return Ok(refused(shelf::BUSY));
+                };
                 let list = shelf::list(self.client, &path).await;
                 list.map_or_else(refused, Answer::Rows)
             }

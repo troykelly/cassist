@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
@@ -121,6 +122,13 @@ impl Cache {
         // A removal that nobody waits for any more can still be at it.
         let copy = File::open(path).map_err(|_| CHANGING)?;
         copy.try_lock_shared().map_err(|_| CHANGING)?;
+        // It can have been removed between these two steps. From here on it stays.
+        let id = |file: File| file.metadata().map(|found| (found.dev(), found.ino()));
+        let held = copy.try_clone().and_then(id);
+        let found = File::open(path).and_then(id);
+        if !matches!((held, found), (Ok(held), Ok(found)) if held == found) {
+            return Err(CHANGING);
+        }
         // Only the order of removal depends on this.
         let _ = copy.set_modified(SystemTime::now());
         *self.lock_recent() = Some((copy, Instant::now()));

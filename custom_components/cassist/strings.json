@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Pair with a Cassist player",
-        "description": "Open a terminal on the computer that plays the music and run:\n\n`{pair_command}`\n\nIt shows an address and a code. The code works once, for 5 minutes.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nPeople who use this Home Assistant will see the names of folders and files in the player's library.",
+        "description": "Open a terminal on the computer that plays the music and run:\n\n`{pair_command}`\n\nIt shows an address and a code. The code works once, for 5 minutes.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nPeople who use this Home Assistant will see the names of folders and files in the player's library, and titles from a music server that is connected to it.",
         "data": {
           "address": "Address",
           "code": "One-time code"
@@ -305,7 +305,7 @@
       "message": "This folder has no music files of its own. Open a folder inside it, or choose another one."
     },
     "storage_busy": {
-      "message": "Not started. The player is busy reading or copying files. A copy from a music server can take minutes. Try again later. It does not start by itself."
+      "message": "Not started. The player is busy reading or copying files, which can take minutes. Try again later: it does not start by itself."
     },
     "storage_failed": {
       "message": "The player could not read its music. Check its disk or network storage. If this came from a music server, check that the server is on and can be reached."

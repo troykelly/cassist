@@ -704,6 +704,25 @@ fn a_device_browses_the_server_and_plays_a_book() {
     });
     let answer = device.ask("localplayer.command", &whole);
     assert_eq!(answer, json!({"outcome": "accepted"}));
+
+    // While the server does not answer somebody else, a device is told to wait. That
+    // is not its fault, and the files are fine.
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n{HOLD}\r\n");
+    let body = b"{".to_vec();
+    shelf.answer("/shelf/api/items/slow-1?expanded=1", Answer { head, body });
+    let mut slow = fixture.command();
+    slow.args(["source", "episodes", "slow-1"]);
+    let mut slow = slow.stderr(Stdio::null()).spawn().unwrap();
+    fixture.wait("the slow question", |_| {
+        let asked = shelf.asked.lock().unwrap();
+        asked.iter().any(|path| path.contains("slow-1"))
+    });
+    let answer = device.ask("localplayer.command", &whole);
+    assert_eq!(answer, refusal("library_busy"));
+    let answer = device.answer("localplayer.browse", &json!({"id": server["id"]}));
+    assert_eq!(answer["code"], "rate_limited", "{answer}");
+    slow.kill().unwrap();
+    slow.wait().unwrap();
     device.until("the copied book", |shown| shown["queue"]["length"] == 3);
 
     // The music goes on without the service, and the library can be browsed.

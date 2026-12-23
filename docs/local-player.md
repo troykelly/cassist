@@ -147,7 +147,8 @@ closed standard output, as with `>&-` in a shell, is not noticed: nothing is sho
 `pair` prints the address and one code. All values here are made up:
 
 ```text
-A device that you pair sees the names of your music folders and files.
+A device that you pair sees the names of your music folders and files. If you
+connected a music server, it also sees the titles there.
 It can also control the player.
 A pairing usually lasts 30 days.
 
@@ -732,7 +733,8 @@ an episode is copied when somebody plays it there for the first time. The device
 the player is busy: play it again when the copy is done. It does not start by itself. Books that
 are already copied can be played meanwhile. **Everybody who uses a paired device sees the titles
 of your books and podcasts there, and the device can keep what was played,** as the history of
-Home Assistant does.
+Home Assistant does. If the source service does not run, the folder is still there but cannot be
+opened.
 
 The service has the key and the network, and never opens the player's state folder. The
 player has neither key nor network. The installer does not start the service yet.
