@@ -21,13 +21,20 @@ It makes no guess about how the delay divides between both ways. `Offset` is the
 middle of the tightest limits, and `error_ns` is half the distance between them.
 
 Older limits stay in use but loosen by 0.5 ms for each second of age. That
-assumes that the two clocks differ in speed by at most 500 parts per million. The
+assumes that the sender's clock runs at most 500 parts per million faster or slower
+than the speaker's, measured by the speaker's. The
 limits hold only while this is true. The error of `Due` also covers the time from
 now until the sample is due, so ask again shortly before it.
 
 If an exchange contradicts the limits, for example after one computer slept, or
 if the sender started again, the old limits are dropped and `restarted` is true.
 The user must then schedule everything again.
+
+**Not every jump of a clock is noticed.** One that is smaller than the error at that
+moment contradicts nothing, and the limits are then wrong by that much until better
+exchanges replace them. An answer that already waited when this computer went to
+sleep is wrong by the whole sleep, and shows no contradiction either. So use nothing
+after a sleep until a question asked after it was answered.
 
 ## Message
 
@@ -61,8 +68,8 @@ any other message is dropped.
   other makers can play the RTP stream, but not in sync by this.
 - **`CLOCK_MONOTONIC_RAW`.** Time services adjust the speed of the ordinary
   monotonic clock, which could break the 500 ppm limit. The raw clock exists only
-  on Linux here. It stands still while the computer sleeps, which the next
-  answers show as a contradiction.
+  on Linux here. It stands still while the computer sleeps, which
+  [later answers usually show](#how-it-works).
 
 ## Trust
 
