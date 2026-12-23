@@ -158,6 +158,12 @@ use or acknowledge it. It closes the connection, drops all player state, treats 
 unanswered command as unknown, and may [reconnect](#reconnection) after the usual
 delay. A duplicate or older event is not malformed; the client ignores it.
 
+Such a message can mean that the engine is newer. If it comes before the watch is live,
+or a second time before a watch has been live for 60 seconds, trying again soon does not
+help. The client then says that both sides need an update, and waits at least 15 minutes
+before the next attempt, with the same random part, so that it finds an updated engine.
+An attempt that reaches no engine leads back to the usual delays.
+
 ### End of a watch
 
 | `watchEnd` code | Cause | Client |
@@ -527,6 +533,7 @@ client, the private socket or startup, and must not reach the wire.
 | `unsupported_kernel` | rejected `unsupported_kernel` | `unavailable` | same name |
 | `decoder_failed`, `decoder_unavailable` | never | never | same name |
 | `output_failed`, `output_unavailable` | never | never | same name |
+| `output_limits` | never | never | `output_unavailable` |
 | `internal` | **unknown** | `unavailable` | same name |
 | `list_truncated` | never | no error; sets `truncated` | never |
 | `malformed_request`, `request_too_large`, `request_timed_out` | never | never | never |
@@ -714,6 +721,11 @@ reconnecting.
 - So any new field, value or command needs a new version. A later version uses a header
   name of its own. A client can then offer both on one upgrade, and the engine echoes
   the one it chose.
+- The reason: a client and an engine are often updated at different times. A new field
+  without negotiation breaks every partner that does not know it yet. A client closes
+  the connection. An engine answers a request with `invalid_request`, so that this
+  function fails, and closes the connection after such a `watchAck` or `watchClose`.
+- A missing echo or a refused message does not say which side is older.
 - An engine that gains a new player error name maps it to a listed one until then.
 
 | Client | Engine | Result |

@@ -9,14 +9,18 @@ The real player tells nobody what it received. So ``commands``, ``pairings`` and
 nothing. What the player itself knows comes from its owner's commands.
 """
 
+import array
 import asyncio
 import base64
+import itertools
 import json
 import os
+import platform
 import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,6 +35,7 @@ VARIABLE = "CASSIST_SYNTHETIC_PLAYER"
 LIMIT = 20
 TITLE = "02 Synthetic tone"
 ALBUM = "01 Synthetic album"
+_BROKEN = "not a track"
 _LONG = "288000000"  # 100 minutes, which the stand-in plays in ten
 _STAND_INS = Path(__file__).resolve().parents[3] / "engine/tests/local_player.rs"
 # Whatever happens to the test, the kernel then ends the player as well.
@@ -42,10 +47,33 @@ os.execv(sys.argv[2], sys.argv[2:])
 """
 
 
-def _stand_in(name):
+def _stand_in(*names):
     text = _STAND_INS.read_text(encoding="utf-8")
-    parts = [re.search(rf'^const {part}: &str = r#"(.*?)"#;$', text, re.MULTILINE | re.DOTALL)[1] for part in ("STUB", name)]
-    return "".join(parts)
+    return "".join(
+        re.search(rf'^const {name}: &str = r#"(.*?)"#;$', text, re.MULTILINE | re.DOTALL)[1] for name in names)
+
+
+def _decoder():
+    """The one that works with the limits of network control; it also fails on our broken file."""
+    text, first = _stand_in("CONFINED_FFMPEG"), "$end = 1 if"
+    assert text.count(first) == 1
+    return text.replace(first, f'exit 1 if $end eq "{_BROKEN}";\n{first}')
+
+
+# Numbers of the kernel's calls, which Perl cannot look up: x86-64 and ARM64.
+_CALLS = {
+    "x86_64": {"PREAD": 17, "READ": 0, "MMAP": 9, "PPOLL": 271},
+    "aarch64": {"PREAD": 67, "READ": 63, "MMAP": 222, "PPOLL": 73},
+}
+_HEARD = 1 << 28  # bytes of sound; the file has holes, so it takes no such space
+
+
+def _output():
+    """The one that works with the limits of network control."""
+    text = _stand_in("CONFINED_APLAY").replace("HEARD", str(_HEARD))
+    for name, number in _CALLS[platform.machine()].items():  # PREAD first, as it holds READ
+        text = text.replace(name, str(number))
+    return text
 
 
 class RealEngine:
@@ -62,20 +90,19 @@ class RealEngine:
         self._writers = []
 
     async def __aenter__(self):
-        self.root = Path(tempfile.mkdtemp(prefix="cassist-player-"))
+        # Short, because the path of the player's socket has a limit.
+        self.root = Path(tempfile.mkdtemp(prefix="p-"))
         try:
             for name in ("run", "state"):
                 (self.root / name).mkdir(mode=0o700)
-            for name in ("ffmpeg", "aplay"):
-                path = self.root / name
-                path.write_text(_stand_in(name.upper()), encoding="utf-8")
-                path.chmod(0o700)
+            self.decoder = self._program("ffmpeg", _decoder())
+            self._program("aplay", _output())
+            for name, size in (("heard", _HEARD), ("notes", 4096)):
+                with (self.root / name).open("xb") as file:
+                    file.truncate(size)
             album = self.root / "library" / ALBUM
             album.mkdir(parents=True)
-            (album / "1 broken.flac").write_text("not a track", encoding="utf-8")
-            for name in ("2 first", "3 second"):
-                (album / f"{name}.flac").write_text(_LONG, encoding="utf-8")
-            (album.parent / f"{TITLE}.flac").write_text(_LONG, encoding="utf-8")
+            self._fill(album)
             with socket.create_server(("127.0.0.1", 0)) as probe:
                 self.address = f"127.0.0.1:{probe.getsockname()[1]}"
             self.origin = f"https://{self.address}"
@@ -87,6 +114,18 @@ class RealEngine:
             raise
         return self
 
+    def _program(self, name, text):
+        path = self.root / name
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o700)
+        return path
+
+    def _fill(self, album):
+        (album / "1 broken.flac").write_text(_BROKEN, encoding="utf-8")
+        for name in ("2 first", "3 second"):
+            (album / f"{name}.flac").write_text(_LONG, encoding="utf-8")
+        (album.parent / f"{TITLE}.flac").write_text(_LONG, encoding="utf-8")
+
     async def __aexit__(self, *_):
         await self._end()
 
@@ -94,16 +133,25 @@ class RealEngine:
         for one in getattr(self, "_patches", ()):
             one.stop()
         clean = await self.stop()
-        pids = self.root / "pids"
-        stand_ins = pids.read_text().split() if pids.exists() else []
-        await self.until(lambda: not any(Path("/proc", pid).exists() for pid in stand_ins))
+        # The decoder cannot write anything down, but it ends with its player.
+        stand_ins = self._notes()[8:]
+        await self.until(lambda: not any(Path(f"/proc/{pid}").exists() for pid in stand_ins))
         log = "".join(path.read_text(errors="replace") for path in self.root.glob("log.*"))
+        for folder in (self.root / "state", self.root / "state/identity", self.root / "state/pairings"):
+            if folder.exists():
+                folder.chmod(0o700)  # the player shuts them
         shutil.rmtree(self.root)
         for secret in (*self.codes, *self._tokens, TITLE, ALBUM):
             if secret in log:
                 raise AssertionError("the player's log holds a code, a token or a name")
         if not clean:
             raise AssertionError("the player did not end cleanly")
+
+    def _notes(self):
+        """What the output noted: bytes, starts, sockets, starts with limits; from the ninth on, its processes."""
+        notes = self.root / "notes"
+        numbers = struct.unpack("<512Q", notes.read_bytes()) if notes.exists() else (0,) * 512
+        return numbers[:8 + numbers[1]]
 
     def _watch_our_side(self):
         """Count connections, commands and tokens; change nothing."""
@@ -151,8 +199,8 @@ class RealEngine:
             # From this thread: the kernel's promise is bound to it.
             self._server = subprocess.Popen(
                 [sys.executable, "-ISB", "-c", _LAUNCH, str(os.getpid()), self.program, "player", "serve",
-                 "--library", self.root / "library", "--device", "stub-device",
-                 "--ffmpeg", self.root / "ffmpeg", "--aplay", self.root / "aplay",
+                 "--library", self.root / "library", "--device", "plughw:stub",
+                 "--ffmpeg", self.decoder, "--aplay", self.root / "aplay",
                  "--lan-address", self.address, "--state", self.root / "state"],
                 env=self._environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
             )
@@ -250,3 +298,78 @@ class RealEngine:
             if time.monotonic() > end:
                 raise TimeoutError
             await asyncio.sleep(0.02)
+
+
+class SoundEngine(RealEngine):
+    """The same with the real ffmpeg and real files; only the sound card is a stand-in.
+
+    Each track is one steady tone of its own pitch, so what arrives at the card
+    tells which track it came from, and for how long.
+    """
+
+    FFMPEG = Path("/usr/bin/ffmpeg")
+    # Name, pitch in Hz, seconds. The player gives an output that takes everything at
+    # once two seconds of sound in one.
+    TRACKS = (("1 one.flac", 300, 16), ("2 two.mp3", 500, 12), ("3 three.flac", 700, 6), ("4 four.mp3", 900, 4))
+    _WINDOW = 2400  # frames, 50 ms
+
+    def _fill(self, album):
+        self.decoder = self.FFMPEG
+        for name, pitch, seconds in self.TRACKS:
+            # Without ffmpeg this raises, so the test fails and is not skipped.
+            subprocess.run(
+                [self.FFMPEG, "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                 "-i", f"sine=frequency={pitch}:sample_rate=48000:duration={seconds}", "-ac", "2", album / name],
+                env=self._environment(), check=True, timeout=LIMIT,
+            )
+
+    def __init__(self):
+        super().__init__()
+        self._pieces = []
+
+    def sound(self):
+        """What the card got so far, in pieces of 50 ms: a pitch, 0 for silence, None for anything else."""
+        size = self._WINDOW * 4
+        # Counted before it is read: the rest of the file is no sound.
+        whole = self._notes()[0] // size
+        with (self.root / "heard").open("rb") as file:
+            file.seek(len(self._pieces) * size)
+            while len(self._pieces) < whole:
+                self._pieces.append(self._pitch(file.read(size)))
+        return self._pieces.copy()
+
+    def _pitch(self, piece):
+        samples = array.array("h", piece)
+        if sys.byteorder == "big":
+            samples.byteswap()
+        left = samples[0::2]
+        if left != samples[1::2]:
+            raise AssertionError("left and right differ")
+        turns = sum((one < 0) != (two < 0) for one, two in itertools.pairwise(left))
+        pitches = [pitch for _, pitch, _ in self.TRACKS if abs(turns - pitch / 10) <= 2]
+        # Quieter than this is no tone but the rest of a coder.
+        loud = max(map(abs, left)) > 1000
+        return pitches[0] if loud and pitches else None if any(left) else 0
+
+    @staticmethod
+    def seconds(pieces, pitch):
+        return pieces.count(pitch) / 20
+
+    @classmethod
+    def faults(cls, pieces, lengths, silence):
+        """What is wrong with all that the card got; nothing if all is well.
+
+        ``lengths`` holds the seconds of each tone, least and most, in the order in
+        which they must come; ``silence`` is the most seconds without a tone.
+        """
+        # A tone that comes back after another one is in the list twice.
+        order = [pitch for pitch, _ in itertools.groupby(piece for piece in pieces if piece)]
+        found = [] if order == list(lengths) else [f"order {order}"]
+        for pitch, (least, most) in lengths.items():
+            if not least <= (got := cls.seconds(pieces, pitch)) <= most:
+                found.append(f"{got} s of {pitch} Hz, not {least} to {most}")
+        if (got := cls.seconds(pieces, 0)) > silence:
+            found.append(f"{got} s of silence, at most {silence}")
+        if (got := cls.seconds(pieces, None)) >= 1:
+            found.append(f"{got} s that are neither a tone nor silence")
+        return found

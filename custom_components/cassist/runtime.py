@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from homeassistant.config_entries import SOURCE_REAUTH
+from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_RECONFIGURE
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 
@@ -42,7 +42,9 @@ from .const import (
     RECONNECT_SECONDS,
     REMINDER_SECONDS,
     REQUEST_SECONDS,
+    UPDATE_RETRY_SECONDS,
     WATCH_RETRY_CODES,
+    WINDOW_SECONDS,
 )
 from .storage import PairingFile, StorageFailed
 
@@ -58,7 +60,7 @@ PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
 STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400
-LAST_DATE = 253402300799  # the end of the year 9999
+LAST_DATE = 253402128000  # two days before the year 10000, so in every time zone
 _UNSURE = -1
 SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
 BROWSE_SECONDS = 20
@@ -162,6 +164,8 @@ class PlayerRuntime:
         self._attempt: asyncio.Task[Attempt] | None = None
         self._trying = False
         self._failures = 0
+        self._misread = False  # a malformed message came, and no live minute since
+        self._windows: set[str] = set()  # they keep Core from asking for a code
         self._cleaned = False
         self._stopped = False
         self._commands: dict[Literal["stop", "other"], asyncio.Task[Reply]] = {}
@@ -331,7 +335,6 @@ class PlayerRuntime:
             self._link = await self._around.open_link(self._credentials, events)
             self.instance = self._link.instance
             self._set_issue(issues.NOT_CONFIRMED, False)
-            self._set_issue(issues.UPDATE_NEEDED, False)
         link, events = self._link, self._events
         events.latest = events.ended = None
         epoch = self._guard.epoch
@@ -339,7 +342,7 @@ class PlayerRuntime:
             raise RequestFailed("lost")
         snapshot = await link.watch()
         if events.dead:
-            raise RequestFailed("lost")
+            raise client.ProtocolFailure if link.malformed else RequestFailed("lost")
         if events.ended is not None:
             raise RequestFailed(events.ended)
         if events.latest is not None and events.latest.received >= snapshot.received:
@@ -358,6 +361,8 @@ class PlayerRuntime:
                 # a clock was wrong; the text for REMOVED allows for that.
                 over = self._around.wall() >= self._ends
                 self._end(Access.EXPIRED if over else Access.REMOVED)
+            case client.ProtocolFailure() if self._link is not None:
+                self._cannot_read(live=False)
             case NotNegotiated() | client.ProtocolFailure():
                 self._end(Access.UPDATE_NEEDED)
             case RequestFailed(code="not_found"):
@@ -404,6 +409,8 @@ class PlayerRuntime:
 
     def _lived(self) -> None:
         self._failures = 0
+        self._misread = False
+        self._set_issue(issues.UPDATE_NEEDED, False)
         if not self._cleaned:
             # By now Core has saved the entry, so an old token can go.
             self._cleaned = True
@@ -429,6 +436,24 @@ class PlayerRuntime:
             self.access = Access.NO_ANSWER
         self._notify()
 
+    def _cannot_read(self, *, live: bool) -> None:
+        """The player sent something that this version does not know.
+
+        It may be newer. One such message on a working connection, for example
+        about one folder, only costs a normal reconnection. If it happens again
+        before a live minute, or already at the start, only an update can help.
+        A rare attempt finds a player that has been updated.
+        """
+        again, self._misread = self._misread, True
+        if live and not again:
+            self._wait(None)
+            self._set_issue(issues.UPDATE_NEEDED, True)
+            return
+        self._end(Access.UPDATE_NEEDED)
+        if self._watched:
+            delay = UPDATE_RETRY_SECONDS * (1 + self._around.chance() * 0.5)
+            self._set_timer("retry", delay, self._start_attempt)
+
     def _end(self, access: Access) -> None:
         """Stop until a person or an administrator acts."""
         self._forget_state()
@@ -439,9 +464,40 @@ class PlayerRuntime:
         self._set_issue(issues.UPDATE_NEEDED, access is Access.UPDATE_NEEDED)
         self._set_issue(issues.NO_CONNECTION, False)  # it says "keeps trying"
         self._check_reminder()
-        if access in (Access.EXPIRED, Access.REMOVED):
-            self._entry.async_start_reauth(self._hass)
+        self.ask_for_code()
         self._notify()
+
+    def ask_for_code(self, closed: str | None = None) -> None:
+        """Ask for a new code if access has ended.
+
+        Core does nothing while a window to pair this player again is open, and
+        does not notice if somebody just left it. So the windows in the way get
+        a few minutes, and only they. Each calls this once more when it ends.
+        """
+        self._windows.discard(closed)
+        if self.access not in (Access.EXPIRED, Access.REMOVED) or self._stopped:
+            return
+        open_now = [
+            flow for source in (SOURCE_REAUTH, SOURCE_RECONFIGURE)
+            for flow in self._entry.async_get_active_flows(self._hass, {source})
+        ]
+        self._entry.async_start_reauth(self._hass)
+        if not open_now or open_now[0]["context"]["source"] == SOURCE_REAUTH:
+            self._windows.clear()
+            self._cancel("window")
+        elif not self._windows:
+            # A window that was opened later waits for its own turn.
+            self._windows.update(flow["flow_id"] for flow in open_now)
+            self._set_timer("window", WINDOW_SECONDS, self._close_windows)
+
+    def _close_windows(self) -> None:
+        late = self._windows.copy()
+        self._windows.clear()
+        for flow in tuple(self._entry.async_get_active_flows(self._hass, {SOURCE_RECONFIGURE})):
+            # Not while a code is being used; such a window gets the time again.
+            if flow["flow_id"] in late and flow.get("step_id") == "reconfigure":
+                self._hass.config_entries.flow.async_abort(flow["flow_id"])
+        self.ask_for_code()
 
     def _forget_state(self) -> None:
         self.snapshot = None
@@ -479,10 +535,14 @@ class PlayerRuntime:
         if self._trying:
             events.dead = True
             return
+        malformed = self._link is not None and self._link.malformed
         self._drop_link()
         # While waiting, this is only the engine closing an idle connection.
         if self.access is Access.LIVE:
-            self._wait(None)
+            if malformed:
+                self._cannot_read(live=True)
+            else:
+                self._wait(None)
 
     # Commands
 
@@ -612,6 +672,9 @@ class PlayerRuntime:
         if silent >= SILENT_SAVE_SECONDS or self._silent_saved is not None:
             self._save_silence(self._silent_since)
         self._set_issue(issues.NO_CONNECTION, silent >= DAY)
+        if silent >= DAY:
+            # By now a player that is off is more likely than another version.
+            self._set_issue(issues.UPDATE_NEEDED, False)
 
     def _save_silence(self, since: int | None) -> None:
         """Bring the file to this date, or to none, with one write at a time."""

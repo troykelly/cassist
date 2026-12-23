@@ -224,9 +224,10 @@ pub(super) struct StatusReport {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct LanReport {
-    /// `starting`, `running` or `failed`.
+    /// `starting`, `running` or `failed`. `off` only if a key may be in reach of helpers
+    /// although `--state` was given.
     pub(super) state: String,
-    /// Only with `failed`: the category, as with `lan_failed`.
+    /// Only with `failed` and `off`: the category, as with `lan_failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<String>,
     /// `https://ADDRESS:PORT`, if it is known.
