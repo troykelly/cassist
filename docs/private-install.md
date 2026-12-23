@@ -140,9 +140,9 @@ first, the tool says so and prints the full path. It never edits shell profiles.
 
 ## Network control
 
-**Off, and not offered yet.** `lan on` refuses. The player has no limits yet for `aplay`,
-which plays the sound and runs beside the key that protects this connection. It has
-limits for `ffmpeg`, which reads your music files.
+**Off, and not offered yet.** `lan on` refuses. With network control on, the player limits
+`ffmpeg` and `aplay`, but this tool does not yet check the limits of `aplay` on your
+computer.
 The rest of this section says how it will work. No real device has used it.
 
 ```sh
@@ -177,7 +177,8 @@ limits do not work or cannot be tried, nothing changes. Later starts do not depe
 this: the player itself then keeps network control off, and the music goes on. Once the
 player runs, the tool also looks whether its memory and the folder with its key are
 closed to other programs in the service. Programs that you run outside the service are
-not kept out: they act as you, and can read both. It does not test limits for `aplay`: there are none yet.
+not kept out: they act as you, and can read both. It does not test the limits for
+`aplay` yet.
 
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the
@@ -299,6 +300,11 @@ could be lost. This was seen in a test with stand-ins for drives, not with a rea
 
 If the drive or the music folder was removed or replaced while the player ran, the player
 goes on with the old one. `status` says so and fails, and `install` restarts the player.
+
+If a drive is pulled out without unmounting it, the computer may go on showing its folders.
+So `status`, `install`, `upgrade` and `rollback` ask for the drive itself and read a little
+of one music file. This can wake up a sleeping disk. If the drive gives no answer within
+20 seconds, they say so and fail. Other drives inside the music folder are not checked.
 
 ## Where things are
 
