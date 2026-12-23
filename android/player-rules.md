@@ -16,7 +16,7 @@ and connects again when you come back. The music goes on.
 | `EXPIRED` | The pairing has ended. Pair again | The player refused, and the saved end date has passed |
 | `REMOVED` | The pairing no longer works. Pair again | The player refused before that date, or took the right away |
 | `NOT_CONFIRMED` | This may not be your player | It could not prove that it is the paired player. The app sent it nothing private |
-| `UPDATE_NEEDED` | The app and the player do not understand each other | One of them needs an update |
+| `UPDATE_NEEDED` | The app and the player do not understand each other. Update both | A message broke the rules before the player was live, or twice within a live minute. Nobody can tell which side is older |
 | `NO_ANSWER` | The player does not answer or is busy | This pairing has never worked yet, so the app does not try again by itself |
 
 "Try again" works in `WAITING`, `NOT_CONFIRMED`, `UPDATE_NEEDED` and `NO_ANSWER`. In
@@ -28,6 +28,10 @@ player asked for. Then the app tries as soon as that time is over. The later wai
 The first wait is 2 seconds. Then the app waits 4, 8, 16, 32 and 60 seconds. It adds a random
 part of up to half, so that many phones do not come back at the same moment. The player can ask
 for a longer wait. The waits start at 2 seconds again after one minute without a problem.
+
+In `UPDATE_NEEDED` the app tries again after 15 minutes plus a random part, if the player has
+worked with this pairing before. So it finds a player that was updated meanwhile. If the player
+does not follow the rules already when the connection opens, only the user can try again.
 
 Leaving the app and coming back does not shorten a wait after a failure. Without a failure, the
 app connects at once.

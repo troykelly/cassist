@@ -185,6 +185,68 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         assertEquals(4000, delay()); // the usual delay
     }
 
+    @Test public void aSecondMalformedMessageMeansThatAnUpdateIsNeeded() {
+        live();
+        link.lose(true);
+        access(Access.WAITING);
+        advance(delay());
+        goLive();
+        advance(59_000);
+        link.lose(true);
+        access(Access.UPDATE_NEEDED);
+        noPrivateState();
+        assertEquals(900_000, delay());
+        int before = openings.size();
+        advance(300_000);
+        player.stop();
+        assertTrue(timers.isEmpty());
+        player.start();
+        access(Access.UPDATE_NEEDED);
+        assertEquals("leaving the app does not shorten it", 600_000, delay());
+        advance(599_999);
+        assertEquals(before, openings.size());
+        advance(1);
+        assertEquals("it finds an updated player by itself", before + 1, openings.size());
+        goLive();
+        advance(60_000);
+        link.lose(true);
+        access(Access.WAITING); // The first one again.
+    }
+
+    @Test public void aMalformedMessageBeforeTheFirstSnapshotIsNoMishap() {
+        create(true).start();
+        chance = 1;
+        connect("one");
+        link.lose(true);
+        access(Access.UPDATE_NEEDED);
+        assertEquals("with a random part", 1_350_000, delay());
+        player.retry();
+        assertEquals("the user need not wait", 2, openings.size());
+        chance = 0;
+        refuse(Refusal.UNAVAILABLE, 0);
+        access(Access.WAITING);
+        assertEquals("no player there: the usual delays", 2000, delay());
+    }
+
+    @Test public void aMalformedMessageWhileTheConnectionIsHandedOver() {
+        create(true).start();
+        opening().events.lost(true);
+        connect("one");
+        access(Access.UPDATE_NEEDED);
+        assertEquals(900_000, delay());
+    }
+
+    @Test public void aPlayerThatNeverWorkedAndCannotBeReadIsLeftAlone() {
+        create(false).start();
+        connect("one");
+        link.lose(true);
+        access(Access.UPDATE_NEEDED);
+        assertTrue(timers.isEmpty());
+        player.stop();
+        player.start();
+        assertEquals(1, openings.size());
+    }
+
     @Test public void theDelayStartsOverOnlyAfterALiveMinute() {
         live();
         long[][] cases = {{0, 2}, {59, 4}, {60, 2}};

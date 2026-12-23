@@ -52,6 +52,8 @@ final class PlayerRuntime {
     private static final long LIVE_MILLIS = 60_000;
     // The engine closes a connection without a watch after this.
     private static final long IDLE_MILLIS = 60_000;
+    // An update of the engine takes longer than any usual delay.
+    private static final long UPDATE_MILLIS = 15 * 60_000;
     // A year. More could overflow the clock, and then there would be no delay at all.
     private static final long LONGEST_MILLIS = 365L * 86_400_000;
     private static final long EARLY_NANOS = 2_000_000_000L;
@@ -94,6 +96,10 @@ final class PlayerRuntime {
     private Access askedFrom;
     private boolean watched;
     private int failures;
+    /** A message broke the contract, and no watch has been live for a minute since. */
+    private boolean misread;
+    /** UPDATE_NEEDED, but a later attempt is planned: the engine may be updated by then. */
+    private boolean updateLater;
     private long lastDelay;
     private Long notBefore;
     /** The end of the time that the engine asked for. Nothing may try earlier, not even the user. */
@@ -154,13 +160,14 @@ final class PlayerRuntime {
         lane(() -> {
             if (started) return;
             started = true;
-            if (access == Access.CONNECTING || access == Access.WAITING) {
+            boolean later = updateLater && access == Access.UPDATE_NEEDED;
+            if (later || access == Access.CONNECTING || access == Access.WAITING) {
                 long left = notBefore == null ? 0 : notBefore - now();
                 if (left > 0) {
-                    access = Access.WAITING;
+                    if (!later) access = Access.WAITING;
                     retry.set(millis(left), this::attempt);
                 } else {
-                    access = Access.CONNECTING;
+                    if (!later) access = Access.CONNECTING;
                     attempt();
                 }
             }
@@ -353,7 +360,8 @@ final class PlayerRuntime {
             forgetState();
         }
         instance = opened.instance();
-        if (mine.dead) failed(new Player.RequestFailed("lost", 0));
+        if (mine.malformed) cannotRead(false);
+        else if (mine.dead) failed(new Player.RequestFailed("lost", 0));
         else register();
     }
 
@@ -384,7 +392,11 @@ final class PlayerRuntime {
         show(now);
         notBefore = engineNotBefore = null;
         lastDelay = 0;
-        live.set(LIVE_MILLIS, () -> failures = 0);
+        updateLater = false;
+        live.set(LIVE_MILLIS, () -> {
+            failures = 0;
+            misread = false;
+        });
         armQuiet();
         if (!watched) {
             watched = true;
@@ -440,6 +452,7 @@ final class PlayerRuntime {
     private void waitFor(long retryAfter) {
         askedToWait(retryAfter);
         askedFrom = null;
+        updateLater = false;
         forgetWatch();
         if (!watched) {
             dropLink();
@@ -467,6 +480,7 @@ final class PlayerRuntime {
     /** Stop until the user acts. */
     private void end(Access why) {
         askedFrom = null;
+        updateLater = false;
         lastDelay = 0;
         notBefore = null;
         retry.clear();
@@ -477,11 +491,32 @@ final class PlayerRuntime {
         access = why;
     }
 
-    /** The engine broke the contract: use nothing of it, and try again after the usual delay. */
-    private void malformed() {
+    /**
+     * The engine broke the contract: use nothing of it. Once, that can be a mishap. If it comes
+     * again, or before a watch was live, the engine may be newer than this app, or older.
+     */
+    private void cannotRead(boolean wasLive) {
+        boolean again = misread || !wasLive;
+        misread = true;
+        trying = false;
         dropLink();
         forgetState();
-        waitFor(0);
+        if (!again) {
+            waitFor(0);
+            return;
+        }
+        if (!watched) {
+            end(Access.UPDATE_NEEDED); // It has never worked, so only the user may try again.
+            return;
+        }
+        askedFrom = null;
+        forgetWatch();
+        access = Access.UPDATE_NEEDED;
+        updateLater = true;
+        long asked = engineNotBefore == null ? 0 : millis(engineNotBefore - now());
+        lastDelay = (long) (Math.max(UPDATE_MILLIS, asked) * (1 + around.chance().getAsDouble() * 0.5));
+        notBefore = now() + lastDelay * 1_000_000;
+        if (started) retry.set(lastDelay, this::attempt);
     }
 
     private void forgetWatch() {
@@ -523,7 +558,7 @@ final class PlayerRuntime {
         // What arrived before the attempt could go on.
         private Player.Snapshot latest;
         private String ended;
-        private boolean dead;
+        private boolean dead, malformed;
 
         @Override public void snapshot(Player.Snapshot next) {
             lane(() -> {
@@ -544,8 +579,10 @@ final class PlayerRuntime {
         @Override public void lost(boolean malformed) {
             lane(() -> {
                 if (events != this) return;
-                if (malformed) forgetState();
-                if (opening != null) dead = true;
+                if (opening != null) {
+                    dead = true;
+                    this.malformed = malformed;
+                } else if (malformed) cannotRead(access == Access.LIVE);
                 else if (trying || access == Access.LIVE) failed(new Player.RequestFailed("lost", 0));
                 else dropLink(); // the engine closed an idle connection; the delay goes on
             });
@@ -585,7 +622,7 @@ final class PlayerRuntime {
             boolean error = reply.outcome() == Outcome.ERROR;
             if (error && "not_found".equals(reply.code())) end(Access.REMOVED);
             else if (error ? !COMMAND_ERRORS.contains(String.valueOf(reply.code()))
-                    : unknown && reply.outcome() == Outcome.REJECTED) malformed();
+                    : unknown && reply.outcome() == Outcome.REJECTED) cannotRead(access == Access.LIVE);
             // Once and at once, on this connection. The old snapshot stays until then.
             else if (unknown && access == Access.LIVE && !trying) attempt();
         }
@@ -637,7 +674,7 @@ final class PlayerRuntime {
                 add(page);
                 endRun(BrowseResult.LOADED);
             } else {
-                malformed();
+                cannotRead(access == Access.LIVE);
             }
         }));
     }

@@ -58,17 +58,16 @@ javac --release 17 -encoding UTF-8 -Xlint:all -Werror -implicit:class -d "$root/
     "$sources/player/java/app/cassist/android/PlayerLink.java" "$repo/android/player-tests/RealPlayerTest.java"
 
 mkdir "$root"/{home,run,state,bin,library} "$root/library"/{album,many}
-cat > "$root/bin/aplay" <<'PY'
-#!/usr/bin/python3 -ISB
-# Stand-in for a sound card: takes sound at its real speed, with 0.2 s of buffer.
-import sys, time
-due = time.monotonic()
-while block := sys.stdin.buffer.read1(9600):
-    now = time.monotonic()
-    due = max(due, now - 0.2) + len(block) / 192000
-    if due - now > 0.2:
-        time.sleep(due - now - 0.2)
-PY
+# The player limits this program: it may read and wait, and not much more. So it is not in Python.
+case $(uname -m) in x86_64) ppoll=271 ;; aarch64) ppoll=73 ;; *) fail 'this processor is not supported' ;; esac
+cat > "$root/bin/aplay" <<PERL
+#!/usr/bin/perl
+# Stand-in for a sound card: takes sound at its real speed.
+my \$block;
+while ((my \$count = sysread(STDIN, \$block, 9600)) > 0) {
+    syscall($ppoll, 0, 0, pack('qq', 0, \$count * 5208), 0, 0);
+}
+PERL
 chmod 700 "$root/bin/aplay"
 names=('album/1 synthetic first.flac' 'album/2 synthetic second.mp3' 'album/3 synthetic third.m4a' 'synthetic single.flac')
 if [ -z "$ffmpeg" ]; then
