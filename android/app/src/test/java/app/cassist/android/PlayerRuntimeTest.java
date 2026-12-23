@@ -902,5 +902,12 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         assertEquals("PlayerView LIVE", view().toString());
         assertEquals("Folder", new PlayerView.Folder("secret", "secret", List.of(), false, false).toString());
         assertFalse(player.toString().contains("rivate"));
+        var item = new Player.Item("secret", false, "secret");
+        assertEquals("Item", item.toString());
+        assertEquals("Page", new Player.Page("secret", "secret", List.of(item), "secret", false).toString());
+        assertEquals("Track", new Player.Track(1, "secret", 0, 0, null).toString());
+        assertEquals("Skipped", new Player.Skipped(1, "secret", "internal").toString());
+        assertEquals("Snapshot PLAYING", view().snapshot().toString());
+        assertEquals("Command PLAY", Player.Command.play("secret").toString());
     }
 }
