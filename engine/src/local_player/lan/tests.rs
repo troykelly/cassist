@@ -1330,7 +1330,39 @@ Main:
     assert_eq!(lists_v4("another format", "192.168.1.20"), None);
     assert_eq!(is_ours("::1".parse().unwrap()), Some(true));
     // Reserved for documentation, so no computer has it.
-    assert_eq!(is_ours("192.0.2.77".parse().unwrap()), Some(false));
+    assert_ne!(is_ours("192.0.2.77".parse().unwrap()), Some(true));
+
+    const TABLE_V6: &str = "\
+00000000000000000000000000000001 01 80 10 80       lo
+fd000000000000000000000000000020 02 40 00 80     eth0
+fe80000000000000000000000000abcd 02 40 20 80     eth0
+";
+    for (address, ours) in [("fd00::20", true), ("fd00::2", false), ("fd00::", false)] {
+        let listed = lists_v6(TABLE_V6, address.parse().unwrap());
+        assert_eq!(listed, Some(ours), "{address}");
+    }
+    assert_eq!(lists_v6("", "fd00::20".parse().unwrap()), None);
+}
+
+/// What the installed service sees, because it has a network of its own. The port
+/// that systemd passes belongs to the real one.
+#[test]
+fn a_network_with_only_loopback_does_not_tell_whose_an_address_is() {
+    const TABLE: &str = "\
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     +-- 127.0.0.0/8 2 0 2
+        +-- 127.0.0.0/31 1 0 0
+           |-- 127.0.0.0
+              /8 host LOCAL
+           |-- 127.0.0.1
+              /32 host LOCAL
+        |-- 127.255.255.255
+           /32 link BROADCAST
+";
+    const TABLE_V6: &str = "00000000000000000000000000000001 01 80 10 80       lo\n";
+    assert_eq!(lists_v4(TABLE, "192.168.1.20"), None);
+    assert_eq!(lists_v6(TABLE_V6, "fd00::20".parse().unwrap()), None);
 }
 
 #[test]
