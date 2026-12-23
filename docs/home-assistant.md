@@ -236,7 +236,7 @@ With a view-only pairing there are no buttons and no slider. The position bar is
 | --- | --- |
 | Media player | What is playing, the buttons, and your folders under Browse media |
 | Status | In words, how the player is and, if something is wrong, what to do |
-| Cancel copy | Only while a book is copied from a music server: a button to stop waiting for it |
+| Cancel copy | A button that cancels the copy of a book or an episode from a music server |
 | Approval ends | The day the approval ends, in the time zone of Home Assistant |
 
 If you remove the pairing on the player, Status can first say that there is no connection. It says "No access. Pair again" as soon as the player has refused Home Assistant once. That usually takes a few seconds, and up to about a minute and a half if the connection was lost several times just before.
@@ -253,9 +253,9 @@ If you connect the player to an [Audiobookshelf server](local-player.md#audioboo
 
 A book or an episode from the server is copied when somebody plays it for the first time. For a long book that can take minutes. **It starts by itself when the copy is ready.** What plays now goes on until then. If nothing plays, the player shows "Buffering" and the title meanwhile. Status says how it stands.
 
-- **A pause stops it from starting by itself,** also one from an automation, for example at the doorbell. So does waiting for more than 15 minutes. Status then says when the copy is ready: choose the book again, or select Play if nothing else is playing or paused.
+- **A pause stops it from starting by itself,** also one from an automation, for example at the doorbell. So does a copy that takes longer than 15 minutes. Status then says "Copy ready" once it is done: choose the book again, or select Play if nothing else is playing or paused.
 - **Tapped the wrong book?** Choose something else, or select **Cancel copy** on the player's page. That button is only available while there is a copy to cancel. It leaves other music alone, and you can add it to a dashboard. Stop ends the copy too, and the music with it.
-- If the copy fails, Status says why.
+- If the copy fails, Status says why. "No room" means that the disk of the music computer or the player's limit for copies is too small, or that the book is larger than 32 GiB.
 - An older player does not do this: Home Assistant then says that the player is busy, and you have to play the book again later.
 
 **Already copied** in the folder Audiobookshelf holds what was copied before. It also works while the server is away, but a book then begins at its start.
