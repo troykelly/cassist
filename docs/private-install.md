@@ -268,7 +268,7 @@ goes on with the old one. `status` says so and fails, and `install` restarts the
 If a drive is pulled out without unmounting it, the computer may go on showing its folders.
 So `status`, `install`, `upgrade` and `rollback` ask for the drive itself and read a little
 of one music file. This can wake up a sleeping disk. If the drive gives no answer within
-20 seconds, they say so and fail.
+20 seconds, they say so and fail. Other drives inside the music folder are not checked.
 
 ## Where things are
 

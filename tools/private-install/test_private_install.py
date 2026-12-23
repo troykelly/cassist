@@ -10,6 +10,7 @@ Nothing here covers a real user manager, a sound card, or an install.
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 import ast
+import contextlib
 import ctypes
 import errno
 import fcntl
@@ -1731,6 +1732,54 @@ class PrivateInstallTest(unittest.TestCase):
                 unittest.mock.patch.object(Installer, 'music_place', side_effect=AssertionError('would wait')):
             self.refuse('No answer.', lambda: self.installer().rollback())
 
+    def never_touched(self):
+        """The music's drive gives no answer, and whatever else touches it fails the test."""
+        def guarded(call):
+            def ask(path, *words, **more):
+                if isinstance(path, (str, bytes, os.PathLike)) and os.fsdecode(path).startswith(str(self.music)):
+                    raise AssertionError(f'{call.__name__} would wait for {path}')
+                return call(path, *words, **more)
+            return ask
+        both = contextlib.ExitStack()
+        both.enter_context(unittest.mock.patch.object(Installer, 'dead_music', return_value=('No answer.', True)))
+        for name in ('stat', 'lstat', 'scandir', 'open', 'access', 'listdir', 'readlink'):
+            both.enter_context(unittest.mock.patch.object(os, name, guarded(getattr(os, name))))
+        return both
+
+    def test_no_command_waits_for_a_drive_that_hangs(self):
+        folder, _ = self.with_lan()
+        self.both_know_lan()
+        commands = (('install', self.install), ('upgrade', lambda: self.installer().upgrade()),
+                    ('rollback', lambda: self.installer().rollback()))
+        for interrupted in (False, True):
+            for name, command in commands:
+                with self.subTest(name, interrupted=interrupted):
+                    self.load_world('both know')
+                    if interrupted:
+                        self.edit_record(pending=self.record()['previous'])
+                    before, unit = self.record(), self.unit.read_bytes()
+                    with self.never_touched():
+                        self.refuse('No answer.', command)
+                        self.assertIn('No answer.', self.status_output())
+                    self.assertEqual((self.record(), self.unit.read_bytes()), (before, unit))
+            with self.subTest('lan off', interrupted=interrupted):  # The port is closed in any case.
+                self.load_world('both know')
+                if interrupted:
+                    self.edit_record(pending=self.record()['previous'])
+                with self.never_touched(), self.assertRaisesRegex(Failed, 'did not start again properly: No answer.'):
+                    self.installer().lan('off')
+                self.assertFalse(self.socket.exists() or (self.state / 'port-held').exists())
+                self.assertTrue(self.record()['lan_off']['proven'])
+                self.assertIsNone(self.record()['active']['lan'])
+                self.install()  # Once the drive answers again.
+                self.healthy_output()
+        self.load_world('both know')
+        with self.never_touched():
+            self.refuse('No answer.', self.turn_on)
+            self.installer().uninstall()
+        self.assertFalse(self.unit.exists())
+        self.assertTrue(folder.exists())
+
     def test_what_is_said_about_a_drive_that_does_not_answer(self):
         tool, entry = self.installer(), {'library': str(self.music)}
         for code, text in ((3, 'was pulled out or switched off'), (4, 'cannot be read')):
@@ -1813,9 +1862,12 @@ class PrivateInstallTest(unittest.TestCase):
         devices = self.state / 'devices'
         devices.mkdir()
 
+        table = self.state / 'mountinfo'
+
         def ask(before=''):
             script = 'import errno, os\n' + before + '\n' + private_install.READ_MUSIC
-            done = subprocess.run([sys.executable, '-I', '-S', '-c', script, str(self.music), str(devices)],
+            done = subprocess.run([sys.executable, '-I', '-S', '-c', script, str(self.music), str(devices),
+                                   str(table)],
                                   capture_output=True, text=True, timeout=LIMIT)
             self.assertEqual(done.stderr, '')
             return done.returncode
@@ -1846,6 +1898,17 @@ os.{0} = broken
                  'st_dev=info.st_dev + (1 < len(asked) < 4))\nos.fstat = other\n')
         self.assertEqual(ask(number + other + fail.format('readv', 'True', 'EIO')), 4)
         self.assertEqual(ask(number + other.replace('< 4', '< 40') + fail.format('readv', 'True', 'EIO')), 0)
+        # Another drive inside the music is not even looked at, whatever its name and wherever a link leads.
+        (self.music / 'usb é 1').mkdir()
+        listed = table.read_bytes()
+        table.write_bytes(listed + b'9 1 0:9 / ' + os.fsencode(self.music).replace(b' ', b'\\040')
+                          + b'/usb\\040\\303\\251\\0401 rw - x x rw\n')
+        touched = '"usb" in str(words[0])'
+        self.assertEqual(ask(number + fail.format('scandir', touched, 'EIO') + fail.format('readv', 'True', 'EACCES')),
+                         0)
+        table.write_bytes(listed)
+        self.assertEqual(ask(number + fail.format('scandir', touched, 'EIO') + fail.format('readv', 'True', 'EACCES')),
+                         4)
         # One bad song is not a dead drive, and not every file system can read past the memory.
         self.assertEqual(ask(number + 'calls = []\n' + fail.format('readv', 'not calls.append(1) and len(calls) < 2',
                                                                    'EIO')), 0)
@@ -2178,6 +2241,14 @@ os.{0} = broken
             self.assertEqual(weakness(*parts, (f'{lan["state"]}/in', '/in', 'rw', 'ext4 98'), last, **shared), [])
             opened = [(*part[:2], 'rw', part[3]) for part in parts]
             self.assertEqual(weakness(parts[0], opened[1], parts[2], last, **shared), ['ProtectHome'])
+        # Also with the state folder on a drive of its own there.
+        table = self.state / 'mountinfo'
+        table.write_text(table.read_text() + f'4 2 0:97 / {escaped(lan["state"])} rw - ext4 x rw\n')
+        parts[0] = lan['state'], '/', 'rw', 'ext4 97'
+        with unittest.mock.patch.object(Installer, 'is_drive', return_value=True):
+            self.assertEqual(weakness(*parts, last, **shared), [])
+            self.assertEqual(weakness((lan['state'], '/.ssh', 'rw', 'ext4 98'), *parts[1:], last, **shared),
+                             ['ProtectHome'])
         # The state folder is there to be written to, also where something is mounted in it.
         (self.state / 'mountinfo').write_text(
             f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:1 /in {escaped(lan["state"])}/in rw - ext4 x rw\n')

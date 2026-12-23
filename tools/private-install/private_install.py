@@ -675,8 +675,8 @@ MUSIC = 'the music folder'
 # Run apart, because a read from a drive that hangs cannot be ended. The computer can go on showing the
 # folders of a drive that was pulled out, from memory. So this asks for the device, and reads past that memory.
 # 3: the device is gone. 4: nothing could be read, and the drive is the cause. 0: neither was found.
-READ_MUSIC = '''import errno, mmap, os, stat, sys
-library, devices = sys.argv[1:]
+READ_MUSIC = '''import errno, mmap, os, re, stat, sys
+library, devices, mounts = sys.argv[1:]
 DEAD = (errno.EIO, errno.ENXIO, errno.ENODEV, errno.ESHUTDOWN, errno.ESTALE, errno.ENOTCONN, errno.ENOMEDIUM,
         errno.ETIMEDOUT, errno.EHOSTDOWN, errno.EREMOTEIO)
 failed, seen, tried = False, 0, 0
@@ -698,7 +698,11 @@ try:
     if os.major(device) and os.path.isdir(devices) and os.listdir(devices):
         if not os.path.lexists(f'{devices}/{os.major(device)}:{os.minor(device)}'):
             sys.exit(3)
-    folders = [library]
+    # Other drives inside the music are not judged, nor touched: they may hang while the music is fine.
+    with open(mounts, 'rb') as table:
+        inner = {re.sub(rb'\\\\([0-7]{3})', lambda match: bytes([int(match[1], 8)]), line.split(b' ')[4])
+                 for line in table}
+    folders = [os.path.realpath(library)]
     while folders and seen < 1000 and tried < 5:
         folder = folders.pop()
         try:
@@ -707,6 +711,8 @@ try:
                     seen += 1
                     if number >= 200 or tried >= 5:
                         break  # Not all of a long list, so that the folders in it get their turn.
+                    if os.fsencode(entry.path) in inner:
+                        continue
                     if entry.is_dir(follow_symlinks=False):
                         folders.append(entry.path)
                     elif entry.is_file(follow_symlinks=False):
@@ -2212,6 +2218,9 @@ class Installer:
             self.remove_socket()
         self.manage('daemon-reload')
         self.guard()  # systemd must now have loaded this file, not another one.
+        dead, silent = self.dead_music(entry)
+        if silent:  # Only now, when no port is open any more that must not be.
+            raise Failed(dead)
         if strict:  # Before a first install, systemd did not say which files change the service.
             self.refuse_drop_ins('The version was not changed.')
         self.manage('enable', UNIT)
@@ -2565,7 +2574,7 @@ class Installer:
     def dead_music(self, entry):
         """(what to say if the music's drive is still shown but cannot be read, whether it gave no answer at all)."""
         code, _, _ = self.run([sys.executable, '-I', '-S', '-c', READ_MUSIC, entry['library'],
-                               str(self.block_devices)], self.music_seconds, leave=True)
+                               str(self.block_devices), str(self.mountinfo)], self.music_seconds, leave=True)
         if code is None:
             return (f'The drive with the music gave no answer within {self.music_seconds:g} seconds. Check the drive, '
                     'or the network if the music is on another computer. Then try again.'), True
@@ -2903,11 +2912,14 @@ class Installer:
 
     def settle(self, lan=True):
         """Repair an interrupted run before checking anything a new version needs, and close a port that must not be."""
-        worked = True
-        if self.load()['pending']:
+        state, worked = self.load(), True
+        if state['pending']:
             problems = self.machine_problems() or self.manager_problems()
             if problems:
                 raise Refused(*problems)
+            # Not before lan off, which must close the port in any case: apply() looks again, after that.
+            if lan and state['active'] and state['pending'] != UNINSTALL:
+                self.refuse_silent_music(state['active'])
             with self.locked():
                 self.guard()
                 worked = self.recover()
@@ -3194,6 +3206,7 @@ class Installer:
             raise Refused('The installed version has no network control. Run upgrade first.')
         current = recorded_lan(active)
         folder = current['state'] if current else next(iter(self.lan_folders()), None)
+        self.refuse_silent_music(active)
         entry = {**active, 'place': self.music_place(active), 'lan': {'address': normal, 'port': port,
                                    'state': folder or str(self.base('XDG_STATE_HOME', '.local/state')
                                                           / 'cassist-player')}}
