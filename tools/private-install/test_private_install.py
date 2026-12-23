@@ -1175,8 +1175,59 @@ class PrivateInstallTest(unittest.TestCase):
     def test_network_control_is_not_offered_yet(self):
         self.install()
         self.assertFalse(private_install.LAN_OFFERED)
-        self.refuse('not offered yet.*aplay, which plays the sound, away from its key', self.turn_on)
+        self.refuse('not offered yet: it has not been tried with a second device', self.turn_on)
         self.assertIn('Network control: off', '\n'.join(self.healthy_output()))
+
+    def test_the_port_is_kept_if_none_is_given(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+
+        def ports():
+            return self.record()['active']['lan']['port']
+        self.turn_on(port=None)
+        self.assertEqual(ports(), 8443)
+        self.turn_on(port=9443)
+        self.turn_on(address='192.168.1.21', port=None)
+        self.assertEqual((ports(), self.record()['active']['lan']['address']), (9443, '192.168.1.21'))
+        self.installer().lan('off')
+        self.turn_on(port=None)
+        self.assertEqual(ports(), 9443)
+        self.turn_on(port=8443)
+        self.assertEqual(ports(), 8443)
+        self.assertIsNone(vars(private_install.parser().parse_args(['lan', 'on', '--address', 'x']))['port'])
+
+    def test_the_player_speaks_about_its_key_without_network_control(self):
+        self.install()
+        words = 'state_directory_not_closed: Close the folder.'
+        for lan, text in (({'state': 'off', 'reason': 'state_directory_not_closed'}, 'state_directory_not_closed'),
+                          ({'state': 'off'}, 'off'), ({}, 'no reason given'), ('x', 'no reason given')):
+            self.replace_answer({'state': 'stopped', 'lan': lan}, words)
+            with self.subTest(lan):
+                said = self.status_output()
+                self.assertIn(f'out of reach of ffmpeg and aplay ({text}). Treat the key as exposed.', said)
+                self.assertIn(words, said)
+        self.replace_answer({'state': 'stopped'})
+        self.healthy_output()
+
+    def test_the_players_own_words_are_shown_with_network_control(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        self.turn_on()
+        for state in ('starting', 'failed', 'off'):
+            self.replace_answer({'state': 'stopped', 'lan': {'state': state, 'reason': 'x'}}, 'Do this and that.')
+            with self.subTest(state):
+                self.assertIn('Do this and that.', self.status_output())
+
+    def test_limits_that_could_not_be_set_are_explained(self):
+        self.install()
+        for error, program in (('decoder_limits', 'ffmpeg'), ('output_limits', 'aplay')):
+            self.replace_answer({'state': 'failed', 'error': error})
+            with self.subTest(error):
+                said = self.status_output()
+                self.assertIn(f'could not limit what {program} may do, so it did not start it', said)
+                self.assertNotIn('If there is no sound', said)
 
     def test_turning_network_control_on_and_off(self):
         self.install()
@@ -2401,7 +2452,7 @@ os.{0} = broken
                 if word in text:
                     readers.setdefault(word, set()).add(function.name)
         self.assertEqual(readers["['lan']"], {'recorded_lan', 'valid_entry', 'newer'})
-        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'lan_failure'})  # The last two: the player's.
+        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'off_report', 'lan_failure'})  # But for the first: the player's.
         self.assertEqual(readers['LAN_OFFERED'], {'lan_verdict', 'lan_on', 'status'})
         self.assertIn('lan, why = self.lan_verdict(entry)', ast.get_source_segment(source, next(
             node for node in ast.walk(ast.parse(source)) if getattr(node, 'name', '') == 'apply')))
@@ -3106,10 +3157,10 @@ os.{0} = broken
                          'new in the player: see the comment at ERRORS')
         self.assertFalse(private_install.BUSY & (ERRORS | NOT_ERRORS))
 
-    def replace_answer(self, answer):
+    def replace_answer(self, answer, words=''):
         engine = self.root / 'current/cassist-engine'
         engine.chmod(0o700)
-        engine.write_text(f'#!/bin/sh\necho {shlex.quote(json.dumps(answer))}\n')
+        engine.write_text(f'#!/bin/sh\necho {shlex.quote(words)} >&2\necho {shlex.quote(json.dumps(answer))}\n')
         manifest = engine.with_name('manifest.json')
         manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sha256': private_install.digest(engine)}))
         return self.record()['active']
@@ -6006,7 +6057,7 @@ class RealProtectionTest(unittest.TestCase):
             with self.subTest(found):
                 self.assertEqual(self.tries_limits(LAUNCHER.replace(line, f'print({json.dumps(found)!r})'))[0], code,
                                  self.said)
-        for name, text, code in (('no JSON', "print('x')", 99), ('fails', f'{line}; os._exit(1)', 99),
+        for name, text, code in (('no JSON', "print('x')", 99), ('fails', f'{line}; sys.exit(1)', 99),
                                  ('an engine from before', "print('invalid_arguments', file=sys.stderr); os._exit(1)", 99)):
             with self.subTest(name):
                 self.assertEqual(self.tries_limits(LAUNCHER.replace(line, text))[0], code, self.said)

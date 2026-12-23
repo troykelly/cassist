@@ -45,8 +45,8 @@ PIN_FILE = '.github/workflows/scaffold.yml'
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 ENTRY_KEYS = {'commit', 'version', 'mount', 'place', 'sound', 'lan', *SETTINGS}
 LAN_KEYS = {'address', 'port', 'state'}
-# Off until the player also limits aplay, which runs beside its key. It has limits for
-# ffmpeg, which reads the music files.
+LAN_PORT = 8443  # Unless the owner gives another one.
+# Off until it was tried with a real second device. The commit that changes this also changes the guides.
 LAN_OFFERED = False
 # Addresses that the player accepts, but that are of no use. Only lan_on() refuses them, so that tests of the units
 # can use 127.0.0.1. No command or option gets past lan_on().
@@ -351,6 +351,10 @@ CHECK_FAILURES = {
 NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 93), 96, 97, 217, 225, 226, 227, 228, 230, 232}
 # Perhaps user namespaces are not allowed.
 NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 96, 97, 217, 225, 226}
+# The player never starts a program without the limits that it should have, so it plays nothing then.
+LIMIT_ERRORS = {error: (f'The player could not limit what {program} may do, so it did not start it. Play again. If '
+                        f'this stays, restart the player: systemctl --user restart {UNIT}')
+                for error, program in (('decoder_limits', 'ffmpeg'), ('output_limits', 'aplay'))}
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
 
@@ -3355,9 +3359,10 @@ class Installer:
 
     def lan_on(self, state, address, port):
         if not LAN_OFFERED:
-            raise Refused('Network control is not offered yet: the player cannot yet keep aplay, which plays '
-                          'the sound, away from its key.')
+            raise Refused('Network control is not offered yet: it has not been tried with a second device.')
         active = state['active']
+        if port is None:  # The one in use, or the last one, so that a new address changes nothing else.
+            port = (recorded_lan(active) or state['lan_off'] or {'port': LAN_PORT})['port']
         normal = lan_address(address, port)
         try:
             usual = str(ipaddress.ip_address(address))
@@ -3607,10 +3612,24 @@ class Installer:
         if report.get('state') == 'running':
             return ['The player says that network control runs, but it cannot be reached. Try again. If this stays, '
                     f'run, which stops the music for a moment: {again}']
-        if report.get('state') in ('starting', 'failed') and self.explained.strip():
-            return [shown(line) for line in self.explained.strip().splitlines()]
+        if report.get('state') in ('starting', 'failed', 'off') and self.explained.strip():
+            return self.own_words()
         return ['The player did not say that network control runs '
                 f'({shown(str(report.get("reason") or report.get("state") or "no answer"))}).']
+
+    def own_words(self):
+        """What the player says to people about network control and its key."""
+        return [shown(line) for line in self.explained.strip().splitlines()]
+
+    def off_report(self, player):
+        """Without network control, a player that knows of a key speaks only if the key may be in reach."""
+        report = player.get('lan')
+        if report is None:
+            return []
+        report = report if isinstance(report, dict) else {}
+        reason = shown(str(report.get('reason') or report.get('state') or 'no reason given'))
+        return ['Network control is off, but the player could not show that its key is out of reach of ffmpeg and '
+                f'aplay ({reason}). Treat the key as exposed.', *self.own_words()]
 
     @staticmethod
     def host(address):
@@ -3835,8 +3854,7 @@ class Installer:
                 good, text, player = self.probe(active, max(1, deadline - self.clock()))
             self.say(f'Player: {text}')
             gone, silent = self.dead_music(active)
-            if lan:
-                problems += self.lan_report(lan, active_state, player)
+            problems += self.lan_report(lan, active_state, player) if lan else self.off_report(player)
             changed, doubt = ('', '') if silent else self.drop_ins()
             if doubt == 'removed':
                 problems.append(changed)
@@ -3911,7 +3929,9 @@ class Installer:
                 problems.append('The player is not healthy.')
             elif player['state'] == 'failed':
                 problems.append('The player runs, but the last playback failed.')
-                if player.get('error') in ('output_unavailable', 'output_failed'):
+                if player.get('error') in LIMIT_ERRORS:
+                    problems.append(LIMIT_ERRORS[player['error']])
+                elif player.get('error') in ('output_unavailable', 'output_failed'):
                     problems += [self.sound_users(), self.sound_help(active)]
             self.say(self.command_help())
             self.explain_linger()
@@ -4108,7 +4128,7 @@ def parser():
     actions = lan.add_subparsers(dest='action', required=True)
     turn_on = actions.add_parser('on', help='open one port at one private address of this machine')
     turn_on.add_argument('--address', required=True, help='for example 192.168.1.20')
-    turn_on.add_argument('--port', type=int, default=8443)
+    turn_on.add_argument('--port', type=int, help=f'if not given: the one used last, or {LAN_PORT}')
     actions.add_parser('off', help='close the port, and keep the paired devices')
     return result
 

@@ -156,18 +156,16 @@ first, the tool says so and prints the full path. It never edits shell profiles.
 
 ## Network control
 
-**Off, and not offered yet.** `lan on` refuses. With network control on, the player limits
-`ffmpeg` and `aplay`, but this tool does not yet check the limits of `aplay` on your
-computer.
-The rest of this section says how it will work. No real device has used it.
+**Off, and not offered yet.** `lan on` refuses, because no real second device has used it.
+The rest of this section says how it will work.
 
 ```sh
 tools/private-install/private_install.py lan on --address 192.168.1.20
 tools/private-install/private_install.py lan off
 ```
 
-`lan on` opens one port, 8443 unless you give `--port`, at one private address of
-this machine. It needs all of these, or it refuses:
+`lan on` opens one port at one private address of this machine: the one that you give
+with `--port`, or else the one used last, or 8443. It needs all of these, or it refuses:
 
 - a sound card used directly. With a sound server, a hostile music file could get
   outside the protection and reach the key;
@@ -187,14 +185,13 @@ music. What is left of it is empty and read-only. For that,
 - a sound device that only your `~/.asoundrc` defines does not work. Use a `plughw:`
   device.
 
-Before `lan on`, and before a new version while it is on, the tool starts programs with
-the player's own limits for `ffmpeg` and tries what a hostile music file would. If the
-limits do not work or cannot be tried, nothing changes. Later starts do not depend on
+Before `lan on`, and before a new version while it is on, the tool asks the player whether
+it can limit `ffmpeg` and `aplay` on this computer. Then it starts programs with each of
+the two limits and tries what a hostile music file would. If the limits do not work or cannot be tried, nothing changes. Later starts do not depend on
 this: the player itself then keeps network control off, and the music goes on. Once the
 player runs, the tool also looks whether its memory and the folder with its key are
 closed to other programs in the service. Programs that you run outside the service are
-not kept out: they act as you, and can read both. It does not test the limits for
-`aplay` yet.
+not kept out: they act as you, and can read both.
 
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the
