@@ -221,7 +221,7 @@ class PairingFile:
         removed what they led to.
         """
 
-        def change(data: dict[str, Any], saved: set[str] | None) -> bool:
+        def change(data: dict[str, Any], saved: set[str] | None, lost: bool) -> bool:
             pairings = data["pairings"]
             # A damaged record has no lineage, but can still hold a token.
             own = {handle, *_lineage(pairings, handle)} - (remaining or set())
@@ -233,7 +233,7 @@ class PairingFile:
                 del pairings[old]
             rest = (
                 remaining is not None and saved is not None
-                and self._drop_unused(data, remaining, saved)
+                and self._drop_unused(data, remaining, saved, lost)
             )
             return bool(ended or gone or rest)
 
@@ -382,15 +382,21 @@ class PairingFile:
         after a restart. The attempt is then the only trace of the pairing.
         """
 
-        def change(data: dict[str, Any], saved: set[str] | None) -> bool:
+        def change(data: dict[str, Any], saved: set[str] | None, lost: bool) -> bool:
             if saved is None:
                 raise StorageFailed
-            return self._drop_unused(data, used, saved)
+            return self._drop_unused(data, used, saved, lost)
 
         await self._change_knowing_entries(change)
 
-    def _drop_unused(self, data: dict[str, Any], used: set[str], saved: set[str]) -> bool:
-        """Keep attempts without a saved entry: each still needs its repair."""
+    def _drop_unused(
+        self, data: dict[str, Any], used: set[str], saved: set[str], lost: bool
+    ) -> bool:
+        """Keep attempts without a saved entry: each still needs its repair.
+
+        If Core has lost its list, keep every key as well: the owner can still
+        restore the list, and the players in it need theirs.
+        """
         proven = used & saved
         ended = _bound(data, _with_replaced(data, proven))
         # Core's file can still name an older token, which counts after a crash,
@@ -399,6 +405,8 @@ class PairingFile:
         keep = saved | _with_replaced(data, used ^ saved)
         for attempt in ended:
             self._forget(data, attempt)
+        if lost:
+            return bool(ended)
         keep |= set(self._open.values())
         unused = [handle for handle in data["pairings"] if handle not in keep]
         for handle in unused:
@@ -547,14 +555,22 @@ class PairingFile:
         await self._finish(self._change_locked(change, may_wait))
 
     async def _change_knowing_entries(
-        self, change: Callable[[dict[str, Any], set[str] | None], bool]
+        self, change: Callable[[dict[str, Any], set[str] | None, bool], bool]
     ) -> None:
-        """Read Core's entries under the same lock, and also if cancelled."""
+        """Read Core's entries under the same lock, and also if cancelled.
+
+        The change also learns whether Core has lost its list of them.
+        """
+        path = self._hass.config.path(STORAGE_DIR, ENTRIES_KEY)
 
         async def work() -> None:
             async with self._lock:
+                # Look before and after: the copy can come or go in between,
+                # and what was read then does not fit it.
+                lost = await self._hass.async_add_executor_job(_list_was_lost, path)
                 saved = await self._saved_handles()
-                await self._change_now(lambda data: change(data, saved), may_wait=True)
+                lost = lost or await self._hass.async_add_executor_job(_list_was_lost, path)
+                await self._change_now(lambda data: change(data, saved, lost), may_wait=True)
 
         await self._finish(work())
 
