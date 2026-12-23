@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from homeassistant.util.ulid import ulid_at_time
 from custom_components.cassist import browse, media_player
 from custom_components.cassist._player_types import (
     Command,
+    Modes,
     PlayerState,
     Queue,
     Refused,
@@ -354,6 +356,46 @@ class MediaPlayerTest(PlayerCase):
         for copies_first, key in ((False, "storage_busy"), (True, "storage_slow")):
             self.runtime.copies_first = copies_first
             await self.assert_refused(key, self.play())
+
+    async def test_repeat_and_shuffle(self):
+        both = Feature.REPEAT_SET | Feature.SHUFFLE_SET
+        self.runtime.snapshot = snapshot(modes=Modes("all", False, True))
+        state = await self.add_player()
+        self.assertEqual((state.attributes["repeat"], state.attributes["shuffle"]), ("all", False))
+        self.assertEqual(state.attributes["supported_features"], ACTIVE | Feature.SEEK | both)
+        for service, data, command in (
+            *(("repeat_set", {"repeat": mode}, Command("repeat", mode=mode)) for mode in ("off", "all", "one")),
+            *(("shuffle_set", {"shuffle": on}, Command("shuffle", on=on)) for on in (True, False)),
+        ):
+            for context, person in ((None, True), (Context(), False)):  # it chooses no music
+                await self.call(service, context, **data)
+                self.assertEqual(self.runtime.commands.pop(), (command, person))
+        # A change alone is shown, also while nothing plays.
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, modes=Modes("one", True, True)))
+        self.assertEqual(self.state().attributes["supported_features"], IDLE | both)
+        self.assertEqual((self.state().attributes["repeat"], self.state().attributes["shuffle"]), ("one", True))
+        for shown in (snapshot(), snapshot(modes=Modes("all", True, True), control_allowed=False)):
+            self.runtime.publish(snapshot=shown)
+            for service, data in (("repeat_set", {"repeat": "off"}), ("shuffle_set", {"shuffle": True})):
+                with self.assertRaises(ServiceNotSupported):
+                    await self.call(service, **data)
+        self.assertEqual(self.runtime.commands, [])
+
+    async def test_repeat_and_shuffle_during_a_book(self):
+        """They change nothing now, and count for the next folder. An automation must not fail."""
+        self.runtime.snapshot = snapshot(modes=Modes("off", False, False))
+        before = await self.add_player()
+        self.assertEqual(
+            before.attributes["supported_features"], ACTIVE | Feature.SEEK | Feature.REPEAT_SET | Feature.SHUFFLE_SET)
+        await self.call("shuffle_set", Context(), shuffle=True)
+        await self.call("repeat_set", Context(), repeat="all")
+        self.assertEqual(self.runtime.commands, [
+            (Command("shuffle", on=True), False), (Command("repeat", mode="all"), False)])
+        self.runtime.publish(snapshot=replace(self.runtime.snapshot, modes=Modes("all", True, False)))
+        after = self.state()
+        self.assertEqual((after.attributes["repeat"], after.attributes["shuffle"]), ("all", True))
+        for name in ("media_title", "queue_position", "queue_length", "media_position"):
+            self.assertEqual(after.attributes[name], before.attributes[name], name)
 
     async def test_quick_volume_steps_add_up(self):
         self.runtime.snapshot = snapshot(volume=75)

@@ -1045,7 +1045,7 @@ class CommandTest(RuntimeCase):
         self.engine.answer(HOLD)
         first = asyncio.create_task(player.command(NEXT, person=True))
         await self.until(lambda: self.engine.commands)
-        self.assertEqual(await player.command(PAUSE, person=True), Reply("error", "rate_limited"))
+        self.assertEqual(await player.command(Command("resume"), person=True), Reply("error", "rate_limited"))
         stops = [asyncio.create_task(player.command(STOP, person=True)) for _ in range(2)]
         await self.until(lambda: len(self.engine.commands) == 2)
         await self.engine.release()
@@ -1480,6 +1480,40 @@ class PauseAfterPlayTest(RuntimeCase):
             await self.engine.release()
             self.assertEqual(await asyncio.gather(play, pause), [Reply("accepted")] * 2)
         self.assertEqual(self.sent(), ["play", "pause"])
+
+    async def test_a_pause_waits_behind_any_command(self):
+        """Somebody taps a button, and the doorbell rings."""
+        self.engine.modes = {"repeat": "off", "shuffle": False, "applies": True}
+        player = await self.live()
+        for number, first in enumerate((NEXT, Command("previous"), Command("resume"), Command("repeat", mode="all"),
+                                        Command("shuffle", on=True)), 1):
+            with self.subTest(kind=first.kind):
+                self.engine.answer(HOLD)
+                button = asyncio.create_task(player.command(first, person=True))
+                await self.until(lambda number=number: len(self.engine.commands) == 2 * number - 1)
+                pause = asyncio.create_task(player.command(PAUSE, person=False))
+                await self.idle()
+                self.assertFalse(pause.done())
+                await self.engine.release()
+                self.assertEqual(await asyncio.gather(button, pause), [Reply("accepted")] * 2)
+                self.assertEqual(self.sent()[-2:], [first.kind, "pause"])
+
+    async def test_two_pauses_are_one(self):
+        """Two automations, or a doorbell and a person."""
+        player, play, pause = await self.held()
+        second = asyncio.create_task(player.command(PAUSE, person=True))
+        await self.idle()
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(play, pause, second), [Reply("accepted")] * 3)
+        self.assertEqual(self.sent(), ["play", "pause"])
+        # Not only while one waits: also behind a pause that is on its way.
+        self.engine.answer(HOLD)
+        pauses = [asyncio.create_task(player.command(PAUSE, person=False)) for _ in range(2)]
+        await self.until(lambda: len(self.engine.commands) == 3)
+        await self.idle()
+        await self.engine.release({"outcome": "rejected", "reason": "not_active"})
+        self.assertEqual(await asyncio.gather(*pauses), [Reply("rejected", "not_active")] * 2)
+        self.assertEqual(self.sent(), ["play", "pause", "pause"])
 
     async def test_it_does_not_outlive_an_unknown_outcome(self):
         _, play, pause = await self.held()
