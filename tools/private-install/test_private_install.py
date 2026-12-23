@@ -1864,9 +1864,9 @@ class PrivateInstallTest(unittest.TestCase):
 
         table = self.state / 'mountinfo'
 
-        def ask(before=''):
+        def ask(before='', library=self.music):
             script = 'import errno, os\n' + before + '\n' + private_install.READ_MUSIC
-            done = subprocess.run([sys.executable, '-I', '-S', '-c', script, str(self.music), str(devices),
+            done = subprocess.run([sys.executable, '-I', '-S', '-c', script, str(library), str(devices),
                                    str(table)],
                                   capture_output=True, text=True, timeout=LIMIT)
             self.assertEqual(done.stderr, '')
@@ -1906,6 +1906,10 @@ os.{0} = broken
         touched = '"usb" in str(words[0])'
         self.assertEqual(ask(number + fail.format('scandir', touched, 'EIO') + fail.format('readv', 'True', 'EACCES')),
                          0)
+        link = self.world / 'link to the music'
+        link.symlink_to(self.music)  # The list of mounts has the folder that it leads to.
+        self.assertEqual(ask(number + fail.format('scandir', touched, 'EIO') + fail.format('readv', 'True', 'EACCES'),
+                             link), 0)
         table.write_bytes(listed)
         self.assertEqual(ask(number + fail.format('scandir', touched, 'EIO') + fail.format('readv', 'True', 'EACCES')),
                          4)
