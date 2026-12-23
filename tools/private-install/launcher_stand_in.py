@@ -12,7 +12,13 @@ getegid geteuid getgid getpid getrandom getrusage gettid getuid lseek madvise mm
 ppoll pread64 read readlinkat readv restart_syscall rseq rt_sigaction rt_sigprocmask rt_sigreturn sched_getaffinity
 sched_yield set_robust_list set_tid_address sigaltstack statfs uname write writev close
 access arch_prctl poll readlink stat'''.split()  # The last line: older calls, on x86-64 only.
-if sys.argv[1:4] != ['player', 'confined-helper', 'decoder'] or sys.argv[5] != 'no-lifeline':
+if sys.argv[1:] == ['player', 'capabilities']:
+    print('{"schema":2,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}')
+    sys.exit()
+if sys.argv[1:3] != ['player', 'confined-helper'] or sys.argv[5] != 'no-lifeline':
+    os._exit(125)
+KIND = sys.argv[3]
+if KIND not in ('decoder', 'output'):
     os._exit(125)
 if os.getppid() != int(sys.argv[4]):
     os._exit(125)
@@ -40,9 +46,17 @@ def rule(name, *args):
 
 
 for name in CALLS:
-    rule(name)
+    if KIND == 'decoder' or name not in ('write', 'writev'):
+        rule(name)
+if KIND == 'output':  # Without the requests to a sound card, which no trial makes.
+    for name in ('write', 'writev'):
+        for n in (1, 2):
+            rule(name, Arg(0, EQUAL, n, 0))
+    rule('getdents64')
 writing = os.O_ACCMODE | os.O_CREAT | os.O_TRUNC | os.O_TMPFILE & ~os.O_DIRECTORY
 rule('openat', Arg(2, MASKED, writing, 0))
+if KIND == 'output':
+    rule('openat', Arg(2, MASKED, writing, os.O_RDWR))
 rule('clone', Arg(0, MASKED, 0x7e020080 | 0x10000, 0x10000))  # Threads, no processes or namespaces.
 rule('prlimit64', Arg(0, EQUAL, 0, 0))
 rule('tgkill', Arg(0, EQUAL, os.getpid(), 0))

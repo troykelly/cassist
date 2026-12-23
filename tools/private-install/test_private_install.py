@@ -1568,7 +1568,7 @@ class PrivateInstallTest(unittest.TestCase):
         def refuses(place, entry, *words):
             return (95, '') if private_install.LIMITS in words else real(place, entry, *words)
         tool.sandboxed, tool.knows_lan = refuses, lambda commit: True
-        with self.assertRaisesRegex(Failed, 'ffmpeg could reach the key.*run lan off first'):
+        with self.assertRaisesRegex(Failed, 'ffmpeg or aplay could reach the key.*run lan off first'):
             tool.upgrade()
         self.assertEqual((self.state / 'pid').read_text(), pid)  # The music did not even stop.
         self.assertEqual(self.record()['active']['commit'], self.commits['one'])
@@ -1581,7 +1581,8 @@ class PrivateInstallTest(unittest.TestCase):
 
     def test_limits_that_do_not_work_are_explained(self):
         tool = self.installer()
-        for code, text in ((93, 'can never limit ffmpeg'), (94, 'busy: try again'), (95, 'in spite of its limits')):
+        for code, text in ((93, 'can never limit ffmpeg and aplay'), (94, 'busy: try again'),
+                           (95, 'in spite of its limits'), (99, 'does not have the network control')):
             self.assertIn(text, tool.explain(code))
             self.assertNotIn('The cause is not known', tool.explain(code))  # The service itself is protected.
 
@@ -2370,12 +2371,13 @@ os.{0} = broken
             found, = re.findall(rf'^(?:pub\(super\) )?const {name}: [^=]+= "?([^";]+)"?;$', source, re.M)
             return found
         self.assertEqual([value(name) for name in (
-            'MODE', 'DECODER', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
-                         ['confined-helper', 'decoder', 'no-lifeline', '124', '125', '126'])
+            'MODE', 'DECODER', 'OUTPUT', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
+                         ['confined-helper', 'decoder', 'output', 'no-lifeline', '124', '125', '126'])
         function = source[source.index('fn arguments(kind'):]
         order = re.search(r'^    \[(.*?)\]\n\}', function, re.M | re.S)[1]
         self.assertEqual(re.sub(r'\.into\(\)|\s', '', order), '"player",MODE,kind,player,lifelines')
-        for text in ('"player", "confined-helper", "decoder", str(os.getpid()), "no-lifeline"', '== 124: sys.exit(93)'):
+        for text in ('"player", "confined-helper", limited, str(os.getpid()), "no-lifeline"', '== 124: sys.exit(93)',
+                     'kinds = "decoder", "output"'):
             self.assertIn(text, private_install.LIMITS)
         self.assertIn('getppid() != player', source)
         calls = set()
@@ -5955,7 +5957,7 @@ class RealProtectionTest(unittest.TestCase):
                               lan=True, check=False,
                               change=lambda settings: [*change(settings), ('BindReadOnlyPaths', path)])
 
-    def test_the_limits_for_ffmpeg_are_tried_inside_the_service(self):
+    def test_the_limits_for_both_programs_are_tried_inside_the_service(self):
         self.assertEqual(self.tries_limits(), (0, 'probe\n'), self.said)
         load = 'if kernel.prctl(38, 1, 0, 0, 0) or kernel.syscall('
         apply = LAUNCHER[LAUNCHER.index(load):LAUNCHER.index('try:\n    os.execv')]
@@ -5963,13 +5965,51 @@ class RealProtectionTest(unittest.TestCase):
         for name, text, code in (
                 ('never possible', LAUNCHER.replace(apply, 'os._exit(124)\n'), 93),
                 ('not this time', LAUNCHER.replace('for n in os.listdir', 'os._exit(125)\nfor n in os.listdir'), 94),
-                ('another program', '#!/bin/sh\nexit 1\n', 94), ('no program', '', 94),
+                ('another program', '#!/bin/sh\nexit 1\n', 99), ('no program', '', 99),
                 ('runs nothing', LAUNCHER.replace('os.execv(sys.argv[6], sys.argv[6:])', 'os._exit(126)'), 94),
                 ('no limits', LAUNCHER.replace(apply, ''), 95),
                 ('changes modes', LAUNCHER.replace('# more\n', "rule('fchmodat'); rule('fchmodat2')\n"), 95),
                 ('uses sockets', LAUNCHER.replace('# more\n', f'for name in {sockets}: rule(name)\n'), 95)):
             with self.subTest(name):
+                self.assertNotEqual(text, LAUNCHER)
                 self.assertEqual(self.tries_limits(text or ' ')[0], code, self.said)
+
+    def test_a_fault_in_the_limits_of_one_program_is_noticed(self):
+        for kind in ('decoder', 'output'):
+            for name, more, code in (
+                    ('changes modes', "rule('fchmodat'); rule('fchmodat2')", 95),
+                    ('uses sockets', "[rule(n) for n in ('socket', 'connect', 'sendto', 'sendmsg', 'setsockopt', "
+                                     "'getsockopt')]", 95),
+                    ('never possible', 'os._exit(124)', 93), ('not this time', 'os._exit(125)', 94)):
+                with self.subTest(name, kind=kind):
+                    text = LAUNCHER.replace('# more\n', f'if KIND == {kind!r}: {more}\n')
+                    self.assertNotEqual(text, LAUNCHER)
+                    self.assertEqual(self.tries_limits(text)[0], code, self.said)
+
+    def test_only_the_exact_answer_of_the_player_counts(self):
+        answer = {'schema': 2, 'lanListener': True, 'helperLimits': {'decoder': True, 'output': True}}
+        limits = answer['helperLimits']
+        line = '''print('{"schema":2,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}')'''
+        self.assertIn(line, LAUNCHER)
+        for found, code in (
+                (answer, 0), ({**answer, 'schema': 1}, 99), ({**answer, 'schema': 3}, 99),
+                ({**answer, 'schema': 2.0}, 99), ({**answer, 'lanListener': False}, 99),
+                ({**answer, 'lanListener': 1}, 99), ({**answer, 'more': True}, 99),
+                ({'schema': 2, 'helperLimits': limits}, 99), ({'schema': 2, 'lanListener': True}, 99),
+                ({**answer, 'helperLimits': {'decoder': True}}, 99),
+                ({**answer, 'helperLimits': {**limits, 'more': True}}, 99),
+                ({**answer, 'helperLimits': {**limits, 'output': 1}}, 99), ({**answer, 'helperLimits': None}, 99),
+                ([], 99), (None, 99),
+                # It says no, and the trial would have worked: perhaps only this time.
+                ({**answer, 'helperLimits': {**limits, 'decoder': False}}, 94),
+                ({**answer, 'helperLimits': {**limits, 'output': False}}, 94)):
+            with self.subTest(found):
+                self.assertEqual(self.tries_limits(LAUNCHER.replace(line, f'print({json.dumps(found)!r})'))[0], code,
+                                 self.said)
+        for name, text, code in (('no JSON', "print('x')", 99), ('fails', f'{line}; os._exit(1)', 99),
+                                 ('an engine from before', "print('invalid_arguments', file=sys.stderr); os._exit(1)", 99)):
+            with self.subTest(name):
+                self.assertEqual(self.tries_limits(LAUNCHER.replace(line, text))[0], code, self.said)
 
     def test_an_attempt_that_never_works_is_no_answer(self):
         for word in ('/usr/bin/logger', '/bin/chmod'):
@@ -5979,10 +6019,13 @@ class RealProtectionTest(unittest.TestCase):
 
     def test_a_launcher_that_hangs_is_no_answer(self):
         """Its own 124 means never. That of a time limit must not look like it."""
-        short = private_install.LIMITS.replace('timeout=15', 'timeout=1')
-        self.assertNotEqual(short, private_install.LIMITS)
+        short = private_install.LIMITS.replace('timeout=15', 'timeout=1').replace('timeout=10', 'timeout=1')
+        self.assertEqual(short.count('timeout=1,') + short.count('timeout=1)'), 2)
+        hangs = LAUNCHER.replace('KIND = sys.argv[3]\n', 'KIND = sys.argv[3]\nimport time; time.sleep(30)\n')
+        self.assertNotEqual(hangs, LAUNCHER)
         with unittest.mock.patch.object(private_install, 'LIMITS', short):
-            self.assertEqual(self.tries_limits('#!/bin/sh\nexec sleep 30\n')[0], 94, self.said)
+            for text in ('#!/bin/sh\nexec sleep 30\n', hangs):  # At the question, and at the limits.
+                self.assertEqual(self.tries_limits(text)[0], 94, self.said)
 
     def test_systemd_that_does_not_count_seccomp_to_its_group(self):
         """As the list of systemd 252 and 255. This shows the effect of the list, not those versions."""

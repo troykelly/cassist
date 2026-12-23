@@ -183,26 +183,42 @@ if c.personality(0x40000) >= 0: sys.exit(71)
 h = (ctypes.c_uint64 * 3)(os.O_DIRECTORY | os.O_CLOEXEC, 0, 14)
 if c.syscall(437, os.open("/", os.O_RDONLY), b".", h, 24) < 0: sys.exit(98)'''
 # Takes the player's place when a change with network control is tried. $1 is the player's
-# program. It starts a program with the player's own limits for ffmpeg, as the player
+# program. First it must say itself that it has network control and limits for ffmpeg and
+# aplay here, in exactly this form: an engine from before that has the same words in its
+# source. Then this starts a program with each of the two limits, as the player
 # does, and tries what a taken-over one would. Each attempt must work without the limits,
 # or a refusal would prove nothing. Not part of the check at each start: there the player
 # itself keeps network control off, and the music goes on.
-LIMITS = '''import os, socket, subprocess, sys, tempfile
-def run(*words, limited=True):
-    first = (sys.argv[1], "player", "confined-helper", "decoder", str(os.getpid()), "no-lifeline") if limited else ()
+LIMITS = '''import json, os, socket, subprocess, sys, tempfile
+def run(*words, limited=""):
+    first = (sys.argv[1], "player", "confined-helper", limited, str(os.getpid()), "no-lifeline") if limited else ()
     try: return subprocess.run([*first, *words], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=15).returncode
     except (OSError, subprocess.SubprocessError): return None
-if run("/") == 124: sys.exit(93)  # Without a program, so that no other exit code can look like this.
-if run("/bin/cat", "/dev/null") != 0: sys.exit(94)
+kinds = "decoder", "output"
+try:
+    asked = subprocess.run([sys.argv[1], "player", "capabilities"], stdin=subprocess.DEVNULL, timeout=10,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    found = json.loads(asked.stdout)
+    good = [found["helperLimits"][kind] for kind in kinds]
+    # As text, because True == 1 and 2 == 2.0. Any other key or value is an engine that this tool does not know.
+    known = asked.returncode == 0 and json.dumps(found, sort_keys=True) == json.dumps({
+        "helperLimits": dict(zip(kinds, good)), "lanListener": True, "schema": 2}, sort_keys=True)
+except subprocess.TimeoutExpired: sys.exit(94)
+except (OSError, ValueError, LookupError, TypeError): sys.exit(99)
+if not known or any(type(one) is not bool for one in good): sys.exit(99)
+for kind in kinds:
+    if run("/", limited=kind) == 124: sys.exit(93)  # Without a program: no other exit code can look like this.
+    if run("/bin/cat", "/dev/null", limited=kind) != 0: sys.exit(94)
+if good != [True, True]: sys.exit(94)
 with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as server:
     server.bind(folder + "/socket")
     server.listen()
     os.mkdir(folder + "/shut", 0o400)
     for words in (("/bin/chmod", "0700", folder + "/shut"),
                   ("/usr/bin/logger", "--socket-errors=on", "-u", folder + "/socket", "x")):
-        if run(*words, limited=False) != 0: sys.exit(94)
-        if run(*words) == 0: sys.exit(95)
+        if run(*words) != 0: sys.exit(94)
+        if any(run(*words, limited=kind) == 0 for kind in kinds): sys.exit(95)
 os.execv(sys.executable, [sys.executable, *sys.argv[2:]])'''
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there. The
@@ -310,15 +326,17 @@ CHECK_FAILURES = {
     91: 'a crash of the player could write its memory to disk',
     92: ('the service sees more of the home folders than its own, although network control is on: whoever takes over '
          'the player could send that out'),
-    93: 'this system can never limit ffmpeg, which network control needs. Without network control the player works',
-    94: ('it could not be tested whether the player can limit ffmpeg, which network control needs. The computer may be '
-         'busy: try again'),
-    95: ('ffmpeg could reach the key or the private socket of the player in spite of its limits, so network control is '
-         'not possible'),
+    93: ('this system can never limit ffmpeg and aplay, which network control needs. Without network control the '
+         'player works'),
+    94: ('it could not be tested whether the player can limit ffmpeg and aplay, which network control needs. The '
+         'computer may be busy: try again'),
+    95: ('ffmpeg or aplay could reach the key or the private socket of the player in spite of its limits, so network '
+         'control is not possible'),
     96: 'the service could write to an empty folder that takes the place of the home folders, which must be read-only',
     97: 'the service could write to the install folder, so its file protection is not in force',
     98: ('the service cannot open music files the way the player does. Either Linux is older than 5.6, or another '
          'systemd file sets RestrictSUIDSGID=yes'),
+    99: 'this version of the player does not have the network control that this tool needs',
     126: 'the player or another program of the service cannot be run (exit {})',
     127: 'the player or another program of the service is missing (exit {})',
     203: 'the service could not run its program (exit {})',
