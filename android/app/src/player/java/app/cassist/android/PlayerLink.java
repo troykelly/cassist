@@ -159,7 +159,7 @@ final class PlayerLink implements Player.Link {
             @Override void failed(String code, long retryAfterMs) { result.completeExceptionally(new Player.RequestFailed(code, retryAfterMs)); }
             @Override void lost() { failed("lost", 0); }
             // Its late result would start a watch that nobody knows of.
-            @Override void expired() { lose(); }
+            @Override void expired() { lose(); lost(); }
         }, "{}", System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PlayerWire.REQUEST_MS));
         if (!sent) result.completeExceptionally(new Player.RequestFailed("lost", 0));
         return result;
@@ -344,7 +344,7 @@ final class PlayerLink implements Player.Link {
                 });
                 handled.acquire();
             }
-        } catch (IOException | RejectedExecutionException ended) {
+        } catch (IOException | RuntimeException ended) {
             // Lost, malformed, or the app is ending: the connection is of no use any more.
         } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
         socket.close();
