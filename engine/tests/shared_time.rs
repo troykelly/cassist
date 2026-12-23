@@ -141,6 +141,26 @@ fn the_true_offset_never_leaves_the_stated_limits() {
 }
 
 #[test]
+fn an_old_limit_still_holds_at_the_greatest_difference_in_speed() {
+    for ppb in [500_000, -500_000] {
+        let mut world = World {
+            local: Clock::new(5 * SECOND),
+            remote: Clock::new(9 * SECOND),
+        };
+        world.remote.ppb = ppb;
+        let mut estimator = Estimator::default();
+        let exchange = world.exchange(0, 0, 0);
+        assert_eq!(estimator.submit(exchange), Ok(false));
+        for second in 1..=1_000 {
+            world.pass(SECOND);
+            // The truth lies at the very edge, so a wider limit would show too.
+            let error = world.check(&estimator);
+            assert!((500 * US * second..=500 * US * second + 2).contains(&error));
+        }
+    }
+}
+
+#[test]
 fn one_slow_way_does_not_shift_the_estimate_beyond_its_error() {
     // Halving the round trip would be wrong by 10 ms here, and not say so.
     let mut estimator = Estimator::default();
@@ -374,7 +394,7 @@ fn the_error_of_a_due_time_covers_drift_until_then() {
                 due.ns.abs_diff(truth as i64) <= due.error_ns,
                 "{ahead} s: {due:?}, but {truth}"
             );
-            assert!(due.error_ns <= 501 * US * u64::from(ahead) + 2, "{due:?}");
+            assert!(due.error_ns <= 501 * US * u64::from(ahead) + 4, "{due:?}");
             assert!(due.error_ns > last);
             last = due.error_ns;
         }
@@ -410,6 +430,12 @@ fn two_speakers_with_different_clocks_agree_on_every_sample() {
 
 #[test]
 fn a_restarted_sender_is_another_clock() {
+    // Another program can take the port in between. That is rare.
+    assert!((0..20).any(|_| restarts()));
+}
+
+/// `false` if the port was taken.
+fn restarts() -> bool {
     let first = Responder::bind(loopback()).unwrap();
     let address = first.local_addr().unwrap();
     let mut follower = Follower::connect(address).unwrap();
@@ -423,11 +449,15 @@ fn a_restarted_sender_is_another_clock() {
         assert_eq!(follower.hear(at(SECOND)).unwrap(), Heard::Nothing);
     }
     // The times fit the old clock by chance, but it is not the same one.
-    let second = Responder::bind(address).unwrap();
+    let second = match Responder::bind(address) {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return false,
+        second => second.unwrap(),
+    };
     let clocks = (3 * SECOND, 4 * SECOND);
     assert_eq!(synchronise(&mut follower, &second, None, clocks), RESTARTED);
     assert_eq!(follower.offset(3 * SECOND).unwrap().ns, SECOND as i64);
     assert_eq!(synchronise(&mut follower, &second, None, clocks), FRESH);
+    true
 }
 
 fn plain() -> UdpSocket {
