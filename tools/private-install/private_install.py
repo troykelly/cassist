@@ -2234,6 +2234,11 @@ class Installer:
         # all that systemd prepared before the start. The empty folders are the last of that.
         last = max((position for position, mount in enumerate(inside)
                     if mount.point in hidden and mount.device not in devices), default=len(inside))
+        # The unit's own empty folders. Before 255, systemd shows a part of one again at its own
+        # place, read-only: /run/user of the empty /run, for ProtectHome=read-only. Read in the
+        # source of 252.39, 253 and 254; 255 passes over a place that was missing at first.
+        empty = {mount.device: mount.point for mount in inside if mount.point in hidden and mount.kind == b'tmpfs'
+                 and mount.base == Path('/') and mount.device not in devices}
         missing = set()
         for position, mount in enumerate(inside):
             place = mount.point
@@ -2245,6 +2250,9 @@ class Installer:
                 # A new empty one, not one that the machine has, such as /run in the place of /tmp.
                 expected = (mount.kind == b'tmpfs' and mount.device not in devices
                             and (b'ro' in mount.options or place in scratch))
+            elif (mount.device in empty and mount.base != Path('/') and b'ro' in mount.options
+                  and place == empty[mount.device] / mount.base.relative_to('/')):
+                expected = True
             elif place in shown_folders:
                 here = real(place)
                 device, base = original(here)

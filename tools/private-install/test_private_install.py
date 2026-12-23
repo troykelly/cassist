@@ -1834,6 +1834,23 @@ class PrivateInstallTest(unittest.TestCase):
                 name = 'ProtectHome' if place == str(home) else 'TemporaryFileSystem'
                 self.assertEqual(weakness((place, '/', 'rw', 'tmpfs')),
                                  [] if place in private_install.WRITABLE_HIDDEN else [name])
+        # What systemd 252 to 254 adds without network control: a part of our empty /run once more, at its own
+        # place. The rows are as measured in a service in which its two mount calls were repeated.
+        again = '/run/user', '/user', 'ro', 'tmpfs 50'
+        ours = '/run', '/', 'ro', 'tmpfs 50'
+        off = {**entry, 'lan': None}
+        gone = ('/run', '/run/user', str(home), str(self.root), str(self.music), lan['state'])
+        rows = [(str(run), '/', 'ro', 'tmpfs 51'), (f'{run}/cassist', f'{run}/cassist', 'rw', 'ext4')]
+        self.assertEqual(weakness(ours, *rows, again, *rows, words=words[:3], entry=off, drop=gone), [])
+        for name, other in (('writable', (*again[:2], 'rw', again[3])),
+                            ('another part', ('/run/user', '/x', 'ro', again[3])),
+                            ('another place', ('/run/lower', '/user', 'ro', again[3])),
+                            ('of the machine', ('/run/user', '/user', 'ro', 'tmpfs 77'))):
+            with self.subTest(name), unittest.mock.patch.object(Installer, 'mounts', lambda tool, table=None, real=(
+                    Installer.mounts): real(tool, table) if table else [*real(tool), real(tool)[0]._replace(
+                        number=b'9', parent=b'1', device=b'0:77', point=Path('/run'), kind=b'tmpfs')]):
+                self.assertEqual(weakness(ours, *rows, other, *rows, words=words[:3], entry=off, drop=gone),
+                                 ['TemporaryFileSystem'])
         # So can /dev/shm be.
         shm = str(self.world / 'shm')
         with unittest.mock.patch.multiple(

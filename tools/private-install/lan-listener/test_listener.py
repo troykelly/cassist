@@ -464,7 +464,13 @@ class Listener(Service):
         """What the installer, looking at the running player, finds missing of its protection."""
         installer = private_install.Installer('/')
         installer.root = Path(self.install.name)
-        return installer.running_weakness(self.entry)
+        weak = installer.running_weakness(self.entry)
+        if weak:  # Name the mounts, so that one run is enough to find the cause.
+            table = Path('/proc', installer.service()['MainPID'], 'mountinfo').read_text().splitlines()
+            for fields in map(str.split, table):
+                if fields[4] == '/' or Path(fields[4]).parts[1] in ('home', 'root', 'run', 'dev', 'tmp', 'var', 'mnt'):
+                    print('MOUNT', *fields[:6], fields[fields.index('-') + 1], file=sys.stderr)
+        return weak
 
     def test_the_installer_sees_the_protection_from_outside(self):
         for lan, sound in ((False, 'pulse'), (False, 'direct'), (True, 'direct')):
