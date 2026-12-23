@@ -8,8 +8,9 @@
 
 use super::{
     audio::{self, try_limits, Helpers, Limits, Trial},
+    backup::{spool, Archive},
     identity::{self, Access, Folder},
-    protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Response},
+    protocol::{LanAnswer, LanReport, LastBackup, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
     LanListener, LanOptions,
 };
@@ -38,7 +39,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::oneshot,
+    sync::{oneshot, Semaphore},
     time::{sleep, timeout, Instant},
 };
 use zeroize::Zeroizing;
@@ -222,6 +223,13 @@ pub(super) struct Lan {
     /// Pairings up to this number may look for an earlier address, or 0. Known
     /// only to the start that changed it, so it is kept until the player ends.
     moved_with: Arc<AtomicU32>,
+    /// The private directory of the socket.
+    runtime: PathBuf,
+    /// The time and the pairings of the backup that was handed over last, until the
+    /// command says that it is on a disk.
+    exported: Mutex<Option<HandedOver>>,
+    /// For `status`: see `full_report`.
+    looks: Arc<Semaphore>,
     /// Locked exclusively while the state folder is opened, and then shared with
     /// every helper. `None` if it could not be made.
     barrier: Option<File>,
@@ -231,6 +239,11 @@ pub(super) struct Lan {
     limits: OnceLock<Arc<Limits>>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
+}
+
+struct HandedOver {
+    time: u64,
+    pairings: Option<Zeroizing<Vec<u8>>>,
 }
 
 enum Phase {
@@ -351,6 +364,7 @@ impl Lan {
         let state = options.state;
         let mut lan = Self::with(source, state, owner, TIMING, SYSTEM, log);
         lan.barrier = identity::open_barrier(runtime).ok();
+        lan.runtime = runtime.to_owned();
         Arc::new(lan)
     }
 
@@ -372,6 +386,9 @@ impl Lan {
             log,
             latest_code: Mutex::default(),
             moved_with: Arc::default(),
+            runtime: PathBuf::new(),
+            exported: Mutex::default(),
+            looks: Arc::new(Semaphore::new(1)),
             barrier: None,
             claimed: OnceLock::new(),
             limits: OnceLock::new(),
@@ -770,6 +787,7 @@ impl Lan {
             state: state.to_owned(),
             reason,
             address: known.map(|address| format!("https://{address}")),
+            last_backup: None,
         })
     }
 
@@ -876,6 +894,108 @@ impl Lan {
                     .collect(),
             })
         }))
+    }
+
+    /// The report with the last backup, which needs the disk. Left out if that is
+    /// slow, as `status` must always answer.
+    pub(super) async fn full_report(&self) -> Option<LanReport> {
+        let mut report = self.report()?;
+        if let Some(Ok(folder)) = self.claimed.get() {
+            let folder = Arc::clone(folder);
+            // One look at a time, or they would pile up on a disk that hangs.
+            let look = Arc::clone(&self.looks)
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| {
+                    on_a_thread(move || {
+                        let found = folder.last_backup();
+                        drop(permit);
+                        found
+                    })
+                });
+            let found = match look {
+                Some(look) => timeout(Duration::from_millis(200), look).await.ok(),
+                None => None,
+            };
+            // Left out if nobody can tell now.
+            report.last_backup = match found.and_then(Result::ok) {
+                Some(Ok(Some((time, pairings_changed)))) => Some(LastBackup {
+                    time: Some(time),
+                    pairings_changed,
+                }),
+                Some(Ok(None)) => Some(LastBackup {
+                    time: None,
+                    pairings_changed: false,
+                }),
+                Some(Err(_)) | None => None,
+            };
+        }
+        Some(report)
+    }
+
+    /// The backup of that time is safely on a disk.
+    pub(super) async fn backed_up(&self, time: u64) -> Response {
+        // Another backup may have been handed over since. That one stays.
+        let made = lock(&self.exported).take_if(|made| made.time == time);
+        let folder = self.with_service(|running| Ok(Arc::clone(&running.folder)));
+        let noted = match (made, folder) {
+            (Some(HandedOver { pairings, .. }), Ok(folder)) => {
+                on_a_thread(move || {
+                    let pairings = pairings.as_ref().map(|bytes| bytes.as_slice());
+                    folder.note_backup(time, pairings).is_ok()
+                })
+                .await
+            }
+            _ => Ok(false),
+        };
+        respond(match noted {
+            Ok(true) => Ok(LanAnswer::Backup {}),
+            _ => Err("backup_not_noted".into()),
+        })
+    }
+
+    /// Writes everything that a restore needs into the file that the command made.
+    pub(super) async fn backup(&self, file: String) -> Response {
+        respond(self.save_and_export(file).await)
+    }
+
+    async fn save_and_export(&self, file: String) -> Result<LanAnswer, Refusal> {
+        const NOT_MADE: &str = "backup_not_made";
+        let end = Instant::now() + REMOVAL_WAIT;
+        // Before the save: whatever is removed after this can be in it.
+        let time = (self.system.now)().ok_or(CLOCK_WRONG)?;
+        // A device that was removed must not be in it.
+        let (save, folder) = self.with_service(|running| {
+            let save = running.service.save_pairings(Self::reopen(running));
+            Ok((save.map_err(refusal)?, Arc::clone(&running.folder)))
+        })?;
+        if !matches!(saved_by(save, end).await, RemovalSave::Saved) {
+            return Err("backup_pairings_not_saved".into());
+        }
+        let (runtime, owner) = (self.runtime.clone(), self.owner);
+        let written = on_a_thread(move || -> Result<_, &'static str> {
+            let archive = Archive {
+                time,
+                content: folder.export().map_err(identity::Error::category)?,
+            };
+            let content = archive.encode()?;
+            let mut file = spool::take(&runtime, &file, owner).map_err(|_| NOT_MADE)?;
+            // For example, the memory is full. The file is gone with this process and
+            // the command, and the command reports nothing.
+            file.write_all(&content)
+                .map_err(|_| "backup_spool_failed")?;
+            Ok(archive.content.pairings)
+        });
+        let left = end.saturating_duration_since(Instant::now()) + SETTLE_WAIT;
+        match timeout(left, written).await {
+            Ok(Ok(Ok(pairings))) => {
+                *lock(&self.exported) = Some(HandedOver { time, pairings });
+                Ok(LanAnswer::Backup {})
+            }
+            // Network control itself still runs.
+            Ok(Ok(Err(category))) => Err(category.into()),
+            Ok(Err(_)) | Err(_) => Err(NOT_MADE.into()),
+        }
     }
 
     pub(super) async fn unpair(&self, pairing: &str) -> Response {

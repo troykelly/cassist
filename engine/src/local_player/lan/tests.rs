@@ -674,10 +674,12 @@ fn waits_for_an_earlier_player_without_calling_that_a_failure() {
         block_on(async {
             let lan = home.lan(home.passed(), timing);
             with_running(&lan, async {
-                sleep(Duration::from_millis(400)).await;
-                assert_eq!(state(&lan), shown);
-                let expected = (shown == "failed").then(|| IDENTITY_IN_USE.to_owned());
-                assert_eq!(reason(&lan), expected);
+                if shown == "failed" {
+                    until_failed(&lan, IDENTITY_IN_USE).await;
+                } else {
+                    sleep(Duration::from_millis(400)).await;
+                    assert_eq!((state(&lan).as_str(), reason(&lan)), (shown, None));
+                }
                 assert!(turned_away(&home).await);
                 drop(earlier);
                 until_running(&lan).await;

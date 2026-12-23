@@ -7,6 +7,7 @@
 //! The filter of every confined helper forbids that. There is no secret here
 //! that a helper could read.
 
+use super::backup::spool;
 use nix::fcntl::OFlag;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -94,10 +95,14 @@ pub(super) fn remove_old(directory: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_str().is_some_and(is_name) {
+        if entry.file_name().to_str().is_some_and(is_ours) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+fn is_ours(name: &str) -> bool {
+    is_name(name) || spool::is_name(name)
 }
 
 fn is_name(name: &str) -> bool {
