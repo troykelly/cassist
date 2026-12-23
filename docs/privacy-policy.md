@@ -13,9 +13,10 @@ It connects only to your own music player, in your local network.
 ## What stays on your phone
 
 When you pair with a player, the app stores its address, the data to recognise it, the key
-for access, what this phone may do, and the dates of the pairing. It also stores marks of
-the last codes you used, so that no code is sent twice. All this is encrypted. Android
-keeps the key for that. It is not part of backups, and it is not copied to a new phone.
+for access, what this phone may do, whether the pairing has worked, and its dates. It also
+stores marks of the last codes you used, so that no code is sent twice. All this is
+encrypted. Android keeps the key for that. It is not part of backups, and it is not copied
+to a new phone.
 
 ## What goes to your player
 
