@@ -121,10 +121,10 @@ impl RemotePlayer {
     pub(crate) fn play<H>(&self, mut prepared: Prepared<H>) -> (Result<Handed, NotTaken>, H) {
         const ONCE: &str = "only taken here or on drop";
         let held = prepared.held.take().expect(ONCE);
-        if let Some(entry) = prepared.later.take() {
+        if let Some((entry, press)) = prepared.later.take().zip(prepared.press.as_ref()) {
             let result = if self.is_gone() {
                 Err(NotTaken::Gone)
-            } else if preparing::begin(&self.shared, entry, &prepared.press) {
+            } else if preparing::begin(&self.shared, entry, press) {
                 Ok(Handed(Answer::Now(Outcome::Done)))
             } else {
                 Err(NotTaken::Full)
@@ -216,26 +216,31 @@ impl RemotePlayer {
             let directory = entry.kind == EntryKind::Folder;
             let opened = if entry.is_of_server() {
                 let Some(copy) = service::ready(&entry.path(), !waits)? else {
-                    return Ok((None, Some(entry), held));
+                    return Ok(Prepared {
+                        opened: None,
+                        later: Some(entry),
+                        held: Some(held),
+                        press: None,
+                    });
                 };
                 open_found(&shared.library, copy)
             } else {
                 shared.library.open_listed(&entry.path(), directory)
             };
-            let opened = Opened {
-                command: command_for(opened?),
-                slot,
-                shared: Arc::clone(shared),
-            };
-            Ok((Some(opened), None, held))
+            Ok(Prepared {
+                opened: Some(Opened {
+                    command: command_for(opened?),
+                    slot,
+                    shared: Arc::clone(shared),
+                }),
+                later: None,
+                held: Some(held),
+                press: None,
+            })
         });
-        let (opened, later, held) = read.await?;
-        Ok(Prepared {
-            opened,
-            later,
-            held: Some(held),
-            press,
-        })
+        let mut prepared = read.await?;
+        prepared.press = Some(press);
+        Ok(prepared)
     }
 
     async fn read<T: Send + 'static, H: Send + 'static>(
@@ -750,7 +755,8 @@ pub(crate) struct Prepared<H> {
     /// Instead of that, something that is to be copied first.
     later: Option<Entry>,
     held: Option<H>,
-    press: preparing::Press,
+    /// Always there once `prepare` has returned this.
+    press: Option<preparing::Press>,
 }
 
 impl<H> Prepared<H> {
