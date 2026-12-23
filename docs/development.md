@@ -377,7 +377,7 @@ It also runs the tests of the [local player](home-assistant.md):
 | --- | --- | --- |
 | `test_player_wire.py`, `test_player_link.py` | 17, 96 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 10 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
-| `test_media_player.py`, `test_sensor.py` | 37, 9 | The entities on a real Core, over a synthetic runtime |
+| `test_media_player.py`, `test_sensor.py` | 38, 9 | The entities on a real Core, over a synthetic runtime |
 | `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 109, 58 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
 | `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 23 | All parts together on a real Core, from pairing to removal, against the fake engine |

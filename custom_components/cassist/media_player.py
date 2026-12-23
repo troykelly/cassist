@@ -276,7 +276,9 @@ def _features(snapshot: Snapshot | None, copies_first: bool) -> Feature:
     # An older player has neither.
     if snapshot.volume is not None:
         features |= Feature.VOLUME_SET
-    if snapshot.modes is not None and snapshot.modes.applies:
+    # Also during a book, to which they do not apply: without the feature, Core would
+    # refuse an automation. The player keeps both for the next folder.
+    if snapshot.modes is not None:
         features |= Feature.REPEAT_SET | Feature.SHUFFLE_SET
     return features
 
