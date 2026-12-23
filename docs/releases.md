@@ -1,7 +1,9 @@
 # ADR 0002 · One release for every target (accepted)
 
 This policy applies to every deployment and publication, including previews.
-It specifies requirements, not capabilities of the scaffold.
+It specifies requirements, not capabilities of the scaffold. Building and installing
+from a checkout on your own computer or a test machine is neither a deployment nor a
+publication.
 
 ## Authority and distribution
 

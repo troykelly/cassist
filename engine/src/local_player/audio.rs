@@ -46,6 +46,18 @@ pub(super) enum Sink {
     Speakers(Address),
 }
 
+impl Config {
+    /// Without a sound server or anything else that can load modules for its clients.
+    /// Those would run without any limits. The player itself sends to speakers, so
+    /// for them there is not even an `aplay`.
+    pub(super) fn is_direct(&self) -> bool {
+        match &self.sink {
+            Sink::Card { device, .. } => device.starts_with("plughw:"),
+            Sink::Speakers(_) => true,
+        }
+    }
+}
+
 /// How helper programs run. By default as without network control.
 #[derive(Default)]
 pub(super) struct Helpers {
@@ -67,7 +79,8 @@ pub(super) enum Trial {
     NotPossible,
 }
 
-/// Whether `ffmpeg` runs with limits, and what is known about that. See `confine`.
+/// Whether `ffmpeg` and `aplay` run with limits, and what is known about that. See
+/// `confine`. Only `ffmpeg` is tried out: for `aplay`, that would open the sound card.
 /// Each of these only ever turns true.
 #[derive(Default)]
 pub(super) struct Limits {
@@ -194,6 +207,8 @@ pub(super) enum Error {
     /// No audio in time. Reported as a failure, but it may be the storage.
     DecoderStalled,
     OutputUnavailable,
+    /// Its limits could not be set, so it was not started.
+    OutputLimits,
     OutputFailed,
     /// The network address for speakers cannot be used.
     SpeakersUnavailable,
@@ -216,6 +231,7 @@ impl Error {
             Self::DecoderLimits => "decoder_limits",
             Self::DecoderFailed | Self::DecoderStalled => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",
+            Self::OutputLimits => "output_limits",
             Self::OutputFailed => "output_failed",
             Self::SpeakersUnavailable => "speakers_unavailable",
             Self::Library(category) => category,
@@ -227,4 +243,4 @@ impl Error {
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use linux::{Player, MAX_POSITION_MS};
-pub(super) use process::try_limits;
+pub(super) use process::{have_limits, try_limits};
