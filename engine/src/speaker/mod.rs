@@ -39,9 +39,11 @@ const ASK_EVERY: u64 = 200 * MS;
 /// could come at the same moment of a step.
 const LOOK_EVERY: u64 = 21 * MS;
 const RETRY_AFTER: u64 = 1_000 * MS;
-/// After so long without an answer, the way to the player is looked for again: this
-/// computer may have another address by now, or a new network interface.
-const REJOIN_AFTER: u64 = 5_000 * MS;
+/// After so long without music, the way to the player is looked for again: this
+/// computer may have another address by now, or a new network interface. Answers
+/// about the time prove nothing: they can go on although the group was left. While
+/// the player sends nothing, this happens again and again, and harms nothing.
+const REJOIN_AFTER: u64 = 10_000 * MS;
 /// Written to the card at once: 21 ms, one page of the pipe.
 const BLOCK_FRAMES: usize = 1_024;
 const BLOCK_BYTES: usize = BLOCK_FRAMES * 4;
@@ -123,9 +125,10 @@ struct Stream {
 
 impl Stream {
     /// Takes a packet only if it is due soon. Otherwise one forged packet could lead
-    /// the stream to where no true one ever follows.
-    fn take(&mut self, packet: &Packet<'_>, now: u64) {
+    /// the stream to where no true one ever follows. Returns whether it was taken.
+    fn take(&mut self, packet: &Packet<'_>, now: u64) -> bool {
         let due = self.follower.due(packet.ssrc, packet.timestamp, now);
+        let due = due.filter(|due| due.error_ns <= MAX_ERROR_NS);
         let soon = due.zip(i64::try_from(now).ok()).is_some_and(|(due, now)| {
             due.ns
                 .checked_sub(now)
@@ -134,6 +137,7 @@ impl Stream {
         if soon {
             self.buffer.insert(packet);
         }
+        soon
     }
 
     /// The place in the stream that is due at local time `heard`.
@@ -214,7 +218,7 @@ struct Speaker {
     ask_at: u64,
     look_at: u64,
     start_at: u64,
-    /// When to look for the way to the player again. Put off by each answer.
+    /// When to look for the way to the player again. Put off by all music taken.
     rejoin_at: u64,
     /// What was reported last, so that each change is reported once.
     reported: &'static str,
@@ -297,13 +301,8 @@ impl Speaker {
             let clock = &self.clock;
             match self.stream.follower.hear(|| clock.now()) {
                 Ok(Heard::Nothing) => break,
-                Ok(Heard::Answer { restarted }) => {
-                    self.rejoin_at = now + REJOIN_AFTER;
-                    if restarted {
-                        self.stream.cursor = None;
-                    }
-                }
-                Ok(Heard::Dropped) => {}
+                Ok(Heard::Answer { restarted: true }) => self.stream.cursor = None,
+                Ok(_) => {}
                 // The network is away. The next question shows whether it is back.
                 Err(_) => break,
             }
@@ -318,7 +317,11 @@ impl Speaker {
     fn take_music(&mut self, now: u64) {
         for _ in 0..MAX_DATAGRAMS {
             match self.music.receive_packet() {
-                Ok(Some(Ok(packet))) => self.stream.take(&packet, now),
+                Ok(Some(Ok(packet))) => {
+                    if self.stream.take(&packet, now) {
+                        self.rejoin_at = now + REJOIN_AFTER;
+                    }
+                }
                 Ok(Some(Err(_))) => {}
                 Ok(None) | Err(_) => break,
             }

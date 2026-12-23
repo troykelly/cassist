@@ -66,7 +66,8 @@ the network to the player is not there.
 - Some cards tell their position only in steps, for example once in 30 ms, or estimate it,
   as USB cards do. The sound can then be off by a few milliseconds.
 - If the address of the player changes, start the speaker again with the new one. If only
-  this computer gets another address, the speaker finds the player again within seconds.
+  this computer gets another address, the speaker looks for the player again after about
+  10 seconds without music.
 - The position in `/proc/asound` ends at the card's driver. Delays after it, in the card,
   an amplifier or a wireless speaker, are unknown and not corrected.
 - It is silent while the time can be wrong by more than 10 ms.
