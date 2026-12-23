@@ -755,6 +755,20 @@ public final class PlayerLinkTest {
         fail("No command was held back");
     }
 
+    @Test public void nothingIsHeldBackAfterTheEnd() throws Exception {
+        var engine = new Engine(valid);
+        for (boolean lost : new boolean[]{true, false}) {
+            var client = new Client(engine);
+            var peer = engine.connect(client);
+            fillThePace(client, peer, new ArrayList<>());
+            if (lost) peer.close(); else client.end();
+            client.expect(lost ? "lost" : "close: done");
+            client.browse(null, null);
+            client.send(Kind.NEXT);
+            client.expect("browse: lost", "NEXT: NOT_SENT");
+        }
+    }
+
     @Test public void aStopGoesBesideAnOpenPlay() throws Exception {
         var engine = new Engine(valid);
         var client = new Client(engine);

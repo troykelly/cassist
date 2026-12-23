@@ -172,7 +172,7 @@ final class PlayerLink implements Player.Link {
         var slot = stop ? Slot.STOP : Slot.COMMAND;
         free(slot);
         // Not sent, but the same as if the engine had refused it. A stop is always sent.
-        if (!stop && delay(messages, PACE_MESSAGES) > 0)
+        if (!stop && !over && delay(messages, PACE_MESSAGES) > 0)
             return CompletableFuture.completedFuture(new Player.Reply(Player.Outcome.ERROR, "rate_limited"));
         var result = new CompletableFuture<Player.Reply>();
         boolean sent = start(new Request(slot, PlayerWire.COMMAND) {
@@ -220,6 +220,7 @@ final class PlayerLink implements Player.Link {
         /** Sends when it may; ends with <code>failure</code> if that is too late. */
         void turn(long earliest, Player.RequestFailed failure) {
             if (browsing != this) return;
+            if (over) { end(new Player.RequestFailed("lost", 0)); return; } // No timer runs any more.
             long now = System.nanoTime();
             long delay = Math.max(earliest - now, Math.max(delay(messages, PACE_MESSAGES), delay(browses, PACE_BROWSES)));
             if (now + delay - due >= 0) end(failure);
