@@ -52,6 +52,8 @@ approves every change to them, and `.github/CODEOWNERS` must name exactly the sa
   they must be there and must not change between the two commits. **What the first step cannot
   notice** is a new data file outside the list that a program of the build starts to read. Whoever
   makes such a change must add the file, and the owner sees the change to that program.
+  The installer, `tools/private-install/private_install.py`, is not on the list: like the engine
+  and the integration, it is content of a release, which the owner approves by commit and checksum.
 - To add a file, change the list, `CODEOWNERS`, and the folder's list in `start.py` together.
 
 **Limits.** These checks are part of the code that they guard. Only the ruleset, which demands
