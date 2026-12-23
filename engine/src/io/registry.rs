@@ -3,8 +3,9 @@ use super::{Control, Format, Input, Output, Reason};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
-/// Both sides of one input or output. Dropping `stream` ends it, and `control` then only says
-/// so.
+/// Both sides of one input or output. Dropping `stream` ends it and frees all that it holds,
+/// also while somebody still has `control`, which then only says so. The core never drops it
+/// on the thread of the renderer.
 pub struct Opened<T: ?Sized> {
     pub stream: Box<T>,
     pub control: Arc<dyn Control>,
@@ -13,7 +14,8 @@ pub struct Opened<T: ?Sized> {
 /// Makes inputs of one kind.
 pub trait InputKind: Send + Sync {
     /// Begins to connect and returns at once, with `Starting`. Fails only for what is known
-    /// without asking anybody, such as wrong settings. The settings are of this kind alone;
+    /// without asking anybody: wrong settings, or something that exists once on this computer
+    /// and is taken, such as a port. Take that here. The settings are of this kind alone;
     /// they can hold secrets, so never log them.
     fn open(&self, settings: &Value) -> Result<Opened<dyn Input>, Reason>;
 }

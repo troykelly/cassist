@@ -72,20 +72,22 @@ impl Input for Counting {
 
 type Got = Arc<Mutex<Vec<(u64, Vec<u32>)>>>;
 
+/// Takes a lock, which only a test may do here.
 struct Keeping(Got);
 
 impl Output for Keeping {
-    fn format(&self) -> Format {
-        format(Coding::Aes3, 2)
+    fn format(&self) -> Option<Format> {
+        Some(format(Coding::Aes3, 2))
     }
-    fn clock(&self) -> Clock {
-        PTP
+    fn clock(&self) -> Option<Clock> {
+        Some(PTP)
     }
     fn lead_ns(&self) -> u64 {
         1_000_000
     }
     fn begin(&mut self, line: Line) -> bool {
-        self.0.lock().unwrap().is_empty() && line.reference_ns.is_some()
+        let is_mine = Some(line.format) == self.format() && Some(line.clock) == self.clock();
+        is_mine && self.0.lock().unwrap().is_empty() && line.reference_ns.is_some()
     }
     fn write(&mut self, block: Block<'_>) -> bool {
         let Samples::Aes3(words) = block.samples else {
@@ -103,6 +105,9 @@ impl Control for Standing {
     fn state(&self) -> State {
         State::Running
     }
+    fn settings(&self) -> Value {
+        json!({"token": SECRET})
+    }
     fn listeners(&self, each: &mut dyn FnMut(Listener)) -> bool {
         for id in 1..=2 {
             each(Listener {
@@ -112,6 +117,13 @@ impl Control for Standing {
                 gaps: None,
             });
         }
+        true
+    }
+    fn report(&self, each: &mut dyn FnMut(Fact)) -> bool {
+        each(Fact::Total {
+            word: Reason::new("frames_lost"),
+            value: 4,
+        });
         true
     }
 }
@@ -170,18 +182,25 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
     } = registry
         .open_output("test_67", &Value::Null, format)
         .unwrap();
-    assert_eq!(control.apply(&json!({})), Err(REOPEN));
+    assert_eq!(control.apply(&json!({})), Err(RESTART));
+    assert_eq!(control.command(), None);
     let ends = |of: Format, clock| (of, clock);
     let route = is_transparent(
         ends(format, input.clock().unwrap()),
-        ends(output.format(), output.clock()),
+        ends(output.format().unwrap(), output.clock().unwrap()),
     );
     assert_eq!(route, Ok(()));
-    assert!(output.begin(Line {
+    let line = |clock| Line {
+        format,
+        clock,
         first: 0,
         due_ns: 0,
         reference_ns: Some(1),
-    }));
+        bus: Some(Bus { id: 1, first: 0 }),
+    };
+    // Made for another clock, for example before a new grandmaster.
+    assert!(!output.begin(line(Clock::Engine)));
+    assert!(output.begin(line(PTP)));
     loop {
         let read = input.read(SamplesMut::Aes3(&mut words));
         if read == Read::Empty {
@@ -196,6 +215,13 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
             assert!(output.write(block));
         }
     }
+    let mut lost = 0;
+    assert!(control.report(&mut |fact| {
+        if let Fact::Total { value, .. } = fact {
+            lost += value;
+        }
+    }));
+    assert_eq!(lost, 4);
     let mut listeners = Vec::new();
     assert!(control.listeners(&mut |one| listeners.push(one.id)));
     assert_eq!(listeners, [1, 2]);
@@ -221,6 +247,9 @@ fn aes3_goes_only_where_nothing_changes_it() {
     assert_eq!(other(rate), Err("rate_mismatch"));
     let channels = |to: &mut (Format, Clock)| to.0.channels = 4.try_into().unwrap();
     assert_eq!(other(channels), Err("channel_mismatch"));
+    let odd = (format(Coding::Aes3, 3), PTP);
+    let refused = is_transparent(odd, odd).map_err(Reason::word);
+    assert_eq!(refused, Err("channel_mismatch"));
     let own = |to: &mut (Format, Clock)| to.1 = Clock::Own(OwnClock::new());
     assert_eq!(other(own), Err("clock_mismatch"));
 }

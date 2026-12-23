@@ -5,7 +5,7 @@ input to any outputs, or nowhere. [`engine/src/io.rs`](src/io.rs) is what every 
 common: traits, types and registration. **Nothing in the engine uses it yet**, and no kind exists.
 
 Each has two sides. `Input` or `Output` is for the renderer alone, and never waits. `Control` is for the
-API: the state, the settings in force, changes, listeners and volume.
+API: the state, the settings in force, changes, listeners, volume and what goes wrong.
 
 ## Adding a kind
 
@@ -45,12 +45,15 @@ pub(super) fn register(registry: &mut Registry) {
    speaker: the core then opens it only when an input that plays is routed to it, and drops it after
    that. After a restart of the engine, no player starts and no device is taken.
 8. **One input, many routes:** the core reads an input once and shares it. Do not open it twice.
-9. **Settings are yours:** each kind brings its own, such as address, format and clock, as JSON. Refuse
-   what is wrong at once, with a word. `Control::settings` gives what is in force, with nothing left
-   open and without secrets. `Control::apply` changes everything or nothing; if you cannot do that while
-   it runs, leave it out, and the core opens another one. You can keep one object for both sides, behind
-   an `Arc`.
-10. Words for reasons and kinds are open: `[a-z][a-z0-9_]{0,63}`. No names, addresses or secrets in
+9. **Settings are yours:** each kind brings its own, such as address, format and clock, as JSON. Refuse what
+   is wrong at once, with a word, and take in `open` what exists once, such as a port. `Control::settings`
+   gives what is in force, with nothing left open and `SECRET` for each secret. `Control::apply` changes
+   everything or nothing. If you leave it out, the core ends yours first and then opens another one, with a gap.
+10. **Say what goes wrong.** `Control::report` gives sums, such as frames lost, and events, such as a lost
+    connection with its reason, so that clients can tell the user. Keep at most `MAX_EVENTS`, and count what
+    you drop. Keeping them must not hold up the renderer. If you notice nothing, return `false`: that is
+    "unknown", not "well".
+11. Words for reasons and kinds are open: `[a-z][a-z0-9_]{0,63}`. No names, addresses or secrets in
     them.
 
 ## What the core will do
@@ -66,7 +69,22 @@ pub(super) fn register(registry: &mut Registry) {
 - **One speed for all that are joined by routes:** that of PTP or gPTP if one of them uses it, or else
   of this computer. `due_ns` follows it. For every other clock, a second domain too, the core adapts the
   rate, by the `Adapter` of speaker-sync.
-- **A longer lead** counts from the next line, so that all outputs get a short gap together.
+- **An output with a clock of its own** is steered ahead, not by its last error, because its buffer lies
+  between: frame `n`, written now, will be heard at `at.ns + (n - frame) / rate`, with the measured speed
+  of the device. The input frame due then, minus the position of the `Adapter`, is what it corrects.
+  `error_ns` serves only to ignore bad readings and to show the state. More than a few milliseconds need a new line.
+- **Health:** the core gathers the facts of `report` for each input and output, adds what it sees itself, and
+  gives clients a plain word and the details. They stay on this computer. Telemetry is a separate choice of the
+  owner, off by default.
+- **Joining:** an output that starts holds up nobody. It joins with the first frame that is due
+  after its own `lead_ns`. With a live input that has less lead than that, it is late at first.
+  Nothing waits for the slowest output, unless a client asks for a common start of several.
+- **A longer lead** of one output gives the others no gap. Files are read ahead for it; with a live input, the
+  common delay glides slowly.
+- **Encoding once:** `Line::bus` names the sound. Outputs of one kind with the same `id` and format get the
+  same frames, bit for bit, and `first` says which belong together. They can share one encoded stream.
+- **What somebody does at a device or a sender** is told by `Control::command`, and decided in one place. At an
+  output, pause and stop act on its route. At a sender, they act on that input.
 - **The owner's correction** for one output glides by at most 1 ms a second within `due_ns`. For more,
   or with `reference_ns`, that output alone gets a new line.
 - **One API** for the app, Home Assistant, OSC, NMOS and agents, with lasting ids. Enabling, disabling,
