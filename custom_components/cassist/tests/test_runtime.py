@@ -316,6 +316,19 @@ class ConnectionTest(RuntimeCase):
         await self.engine.drop()
         self.assertEqual(await self.retry_delay(), 2)
 
+    async def test_a_second_unreadable_message_within_a_live_minute_counts(self):
+        player = await self.live()
+        for live_for, access, delay in ((0, Access.WAITING, 2), (60, Access.WAITING, 2), (59, Access.UPDATE_NEEDED, 900)):
+            with self.subTest(live_for=live_for, access=access):
+                self.time.advance(live_for)
+                await self.idle()
+                with self.newer_player():
+                    await self.engine.publish(self.engine.snapshot)
+                    await self.until(lambda access=access: player.access is access)
+                self.assertEqual((await self.retry_delay(), self.issues()), (delay, {"update_needed"}))
+                self.time.advance(delay)
+                await self.until(lambda: player.access is Access.LIVE)
+
     async def test_an_attempt_that_finds_nobody_goes_back_to_the_usual_delays(self):
         player = await self.live()
         with self.newer_player():
