@@ -162,8 +162,8 @@ class PairingFile {
     /**
      * Call before a code is sent, and send it only if this returns. The old pairing stays valid.
      *
-     * <p>There is one mark for "open". Tell the owner about an open attempt before the next one
-     * starts, because the end of that one closes both.
+     * <p>There is one mark for "open". Ask {@link #load} first whether an attempt is open, and give
+     * the answer to {@link #save} or {@link #unsent} as <code>leftover</code>, so that it stays open.
      */
     synchronized void beginAttempt(String grantHash) throws Failed {
         if (!matches(grantHash, HASH)) throw new IllegalArgumentException("Invalid mark");
@@ -195,10 +195,14 @@ class PairingFile {
         write(new Content(old.pairing, sent, leftover && !sent.isEmpty()));
     }
 
-    /** Replace the old pairing and close the attempt, in one write. */
-    synchronized void save(Pairing pairing) throws Failed {
+    /**
+     * Replace the old pairing and close its attempt, in one write.
+     * <code>leftover</code>: an attempt before it was still open, and stays so until the owner's "Done".
+     */
+    synchronized void save(Pairing pairing, boolean leftover) throws Failed {
         java.util.Objects.requireNonNull(pairing);
-        write(new Content(pairing, read().sent, false));
+        Content old = read();
+        write(new Content(pairing, old.sent, leftover && old.open));
     }
 
     /** Note that this pairing has worked. Writes once per pairing, and nothing if another one is stored now. */

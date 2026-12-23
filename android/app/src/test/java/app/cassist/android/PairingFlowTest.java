@@ -130,7 +130,7 @@ public final class PairingFlowTest {
     }
 
     @Test public void anotherPlayerNeedsTheOldOneRemoved() throws Exception {
-        file.save(new PairingFile.Pairing("https://127.0.0.1:8443", secret('q'), secret('b'), "control", 1_900_000_000L, 0, true));
+        file.save(new PairingFile.Pairing("https://127.0.0.1:8443", secret('q'), secret('b'), "control", 1_900_000_000L, 0, true), false);
         var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
         network.accept(loopback());
         assertEquals(Outcome.OTHER_PLAYER, now(result));

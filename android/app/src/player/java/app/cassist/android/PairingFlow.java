@@ -131,7 +131,7 @@ final class PairingFlow {
         } finally { client.close(); }
         try {
             file.save(new PairingFile.Pairing(credential.origin.toString(), credential.pin, credential.bearer,
-                    credential.permission, credential.expiresAtUnixSeconds, Math.max(0, wallSeconds.getAsLong()), false));
+                    credential.permission, credential.expiresAtUnixSeconds, Math.max(0, wallSeconds.getAsLong()), false), leftover);
             return Outcome.PAIRED;
         } catch (PairingFile.Failed lost) { return Outcome.UNCERTAIN; }
     }

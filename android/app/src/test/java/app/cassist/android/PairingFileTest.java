@@ -138,7 +138,7 @@ public final class PairingFileTest {
         stored(state, null, true);
         fails(reason, () -> file().beginAttempt(hash(1)));
         fails(reason, () -> file().endAttempt());
-        fails(reason, () -> file().save(NEW));
+        fails(reason, () -> file().save(NEW, false));
         fails(reason, () -> file().markLive(OLD));
         assertTrue(Arrays.equals(before, Files.readAllBytes(path)));
     }
@@ -152,9 +152,9 @@ public final class PairingFileTest {
     }
 
     @Test public void keepsThePairingAndAllItsValues() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         stored(State.PAIRED, OLD, false);
-        file().save(NEW);
+        file().save(NEW, false);
         stored(State.PAIRED, NEW, false);
     }
 
@@ -168,14 +168,25 @@ public final class PairingFileTest {
     }
 
     @Test public void oldPairingStaysUntilTheNewOneIsSavedInOneWrite() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         file().beginAttempt(hash(1));
         stored(State.PAIRED, OLD, true);
         writes = 0;
-        file().save(NEW);
+        file().save(NEW, false);
         assertEquals(1, writes);
         stored(State.PAIRED, NEW, false);
         fails(Reason.SENT_BEFORE, () -> file().beginAttempt(hash(1)));
+    }
+
+    @Test public void onlyTheOwnerEndsALeftover() throws Exception {
+        file().beginAttempt(hash(1));
+        file().beginAttempt(hash(2));
+        file().save(NEW, true);
+        stored(State.PAIRED, NEW, true);
+        file().endAttempt();
+        stored(State.PAIRED, NEW, false);
+        file().save(OLD, true); // Nothing was open any more.
+        stored(State.PAIRED, OLD, false);
     }
 
     @Test public void anotherAttemptMayFollowAnOpenOne() throws Exception {
@@ -196,7 +207,7 @@ public final class PairingFileTest {
     }
 
     @Test public void marksLiveOncePerPairing() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         file().beginAttempt(hash(1));
         writes = 0;
         file().markLive(NEW); // A late report of another pairing.
@@ -207,12 +218,12 @@ public final class PairingFileTest {
         file().markLive(file().load().pairing());
         assertEquals(1, writes);
         stored(State.PAIRED, new Pairing(ORIGIN, PIN, BEARER, "control", 2_000_000_000L, 1_900_000_000L, true), true);
-        file().save(NEW);
+        file().save(NEW, false);
         stored(State.PAIRED, NEW, false);
     }
 
     @Test public void forgetsFileAndKeyAlsoIfUnreadable() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         file().forget();
         assertNull(key.key);
         stored(State.EMPTY, null, false);
@@ -220,14 +231,14 @@ public final class PairingFileTest {
         Files.write(path, new byte[] {9});
         file().forget();
         stored(State.EMPTY, null, false);
-        file().save(NEW);
+        file().save(NEW, false);
         stored(State.PAIRED, NEW, false);
     }
 
     @Test public void hidesTheContentAndNeverRepeatsAnIv() throws Exception {
         var ivs = new HashSet<ByteBuffer>();
         for (int i = 0; i < 20; i++) {
-            file().save(OLD);
+            file().save(OLD, false);
             byte[] bytes = Files.readAllBytes(path);
             assertEquals(1, bytes[0]);
             assertTrue(ivs.add(ByteBuffer.wrap(bytes, 1, 12)));
@@ -237,7 +248,7 @@ public final class PairingFileTest {
     }
 
     @Test public void everyCutAndEveryFlippedBitIsUnreadable() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         byte[] good = Files.readAllBytes(path);
         for (int length = 0; length < good.length; length++) {
             Files.write(path, Arrays.copyOf(good, length));
@@ -255,7 +266,7 @@ public final class PairingFileTest {
     }
 
     @Test public void newerVersionAndLongFileAreUnreadable() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         byte[] bytes = Files.readAllBytes(path);
         bytes[0] = 2;
         Files.write(path, bytes);
@@ -265,7 +276,7 @@ public final class PairingFileTest {
     }
 
     @Test public void missingOrWrongKeyIsUnreadable() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         SecretKey right = key.key;
         key.key = null;
         damaged();
@@ -277,7 +288,7 @@ public final class PairingFileTest {
     }
 
     @Test public void aFailingKeyStoreOrDiskIsNoDamage() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         key.failure = new ProviderException(BEARER);
         notRead(State.UNAVAILABLE, Reason.UNAVAILABLE);
         fails(Reason.UNAVAILABLE, () -> file().forget());
@@ -290,7 +301,7 @@ public final class PairingFileTest {
     }
 
     @Test public void triesAgainWhileTheKeyStoreIsBusy() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         key.failure = new ProviderException(BEARER);
         key.failures = 2;
         stored(State.PAIRED, OLD, false);
@@ -302,7 +313,7 @@ public final class PairingFileTest {
         fails(Reason.NOT_SAVED, () -> file().beginAttempt(hash(1)));
         stored(State.EMPTY, null, false);
         key.failure = null;
-        file().save(OLD);
+        file().save(OLD, false);
         stored(State.PAIRED, OLD, false);
     }
 
@@ -320,10 +331,10 @@ public final class PairingFileTest {
     }
 
     @Test public void failedWriteKeepsTheOldContent() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         for (Step step : List.of(Step.WRITE, Step.SYNC, Step.RENAME)) {
             stopAt = step;
-            fails(Reason.NOT_SAVED, () -> file().save(NEW));
+            fails(Reason.NOT_SAVED, () -> file().save(NEW, false));
             fails(Reason.NOT_SAVED, () -> file().beginAttempt(hash(1)));
             assertFalse(Files.exists(leftover));
             stored(State.PAIRED, OLD, false);
@@ -334,12 +345,12 @@ public final class PairingFileTest {
     }
 
     @Test public void failedLastSyncIsReportedAndCanBeRepeated() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         stopAt = Step.SYNC_FOLDER;
-        fails(Reason.NOT_SAVED, () -> file().save(NEW));
+        fails(Reason.NOT_SAVED, () -> file().save(NEW, false));
         stored(State.PAIRED, NEW, false);
         stopAt = null;
-        file().save(NEW);
+        file().save(NEW, false);
         stored(State.PAIRED, NEW, false);
     }
 
@@ -347,12 +358,12 @@ public final class PairingFileTest {
         stopAt = Step.SYNC_FOLDER;
         for (String unsupported : List.of("Invalid argument", "Operation not supported on transport endpoint")) {
             error = unsupported;
-            file().save(NEW);
+            file().save(NEW, false);
             file().forget();
         }
         for (String broken : List.of("Input/output error", "Permission denied", "")) {
             error = broken;
-            fails(Reason.NOT_SAVED, () -> file().save(NEW));
+            fails(Reason.NOT_SAVED, () -> file().save(NEW, false));
         }
     }
 
@@ -360,9 +371,9 @@ public final class PairingFileTest {
         crash = true;
         for (Step step : List.of(Step.WRITE, Step.SYNC, Step.RENAME, Step.SYNC_FOLDER)) {
             stopAt = null;
-            file().save(OLD);
+            file().save(OLD, false);
             stopAt = step;
-            assertThrows(Crash.class, () -> file().save(NEW));
+            assertThrows(Crash.class, () -> file().save(NEW, false));
             assertEquals(step != Step.SYNC_FOLDER, Files.exists(leftover));
             stored(State.PAIRED, step == Step.SYNC_FOLDER ? NEW : OLD, false);
         }
@@ -383,7 +394,7 @@ public final class PairingFileTest {
             for (Step step : List.of(Step.DELETE_FILE, Step.SYNC_FOLDER, Step.DELETE_KEY)) {
                 crash = asCrash;
                 stopAt = null;
-                file().save(OLD);
+                file().save(OLD, false);
                 stopAt = step;
                 if (asCrash) assertThrows(Crash.class, () -> file().forget());
                 else fails(Reason.NOT_SAVED, () -> file().forget());
@@ -401,17 +412,17 @@ public final class PairingFileTest {
     @Test public void ignoresAndRemovesALeftoverTemporaryFile() throws Exception {
         Files.write(leftover, new byte[] {1, 2, 3});
         stored(State.EMPTY, null, false);
-        file().save(OLD);
+        file().save(OLD, false);
         Files.write(leftover, new byte[] {1, 2, 3});
-        file().save(NEW);
+        file().save(NEW, false);
         stored(State.PAIRED, NEW, false);
     }
 
     @Test public void blockedTemporaryFileIsAFailedWriteOnly() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         Files.createDirectory(leftover);
         Files.write(leftover.resolve("x"), new byte[1]);
-        fails(Reason.NOT_SAVED, () -> file().save(NEW));
+        fails(Reason.NOT_SAVED, () -> file().save(NEW, false));
         assertEquals(OLD, file().load().pairing());
     }
 
@@ -433,7 +444,7 @@ public final class PairingFileTest {
     }
 
     @Test public void textShowsNothingPrivate() throws Exception {
-        file().save(OLD);
+        file().save(OLD, false);
         assertEquals("Pairing", OLD.toString());
         assertEquals("Stored[state=PAIRED, pairing=Pairing, attemptOpen=false]", file().load().toString());
     }
