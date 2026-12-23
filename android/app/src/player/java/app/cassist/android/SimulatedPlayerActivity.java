@@ -39,7 +39,12 @@ public final class SimulatedPlayerActivity extends MainActivity {
     @Override void header(View root) {
         View reach = root.findViewById(R.id.reach), header = root.findViewById(R.id.header), options = root.findViewById(R.id.options);
         if (reach != null) reach.setVisibility(View.INVISIBLE);
-        if (header != null && getResources().getConfiguration().screenHeightDp < 480) header.setVisibility(View.GONE);
+        if (header != null && getResources().getConfiguration().screenHeightDp < 480) {
+            header.setVisibility(View.GONE);
+            // The heading keeps its distance from what is above it. Without the first line that is the label.
+            var page = (ViewGroup) header.getParent();
+            page.setPadding(page.getPaddingLeft(), 0, page.getPaddingRight(), page.getPaddingBottom());
+        }
         if (options instanceof TextView button) button.setText(R.string.simulation_options);
     }
 

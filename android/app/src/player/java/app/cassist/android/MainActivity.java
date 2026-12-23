@@ -119,7 +119,9 @@ public class MainActivity extends Activity {
         }
         if (view == null && home.page == Home.Page.SIMULATION) {
             var screen = message("simulation", R.string.simulation_title, R.string.simulation_text);
-            if (screen != null) screen.primary(R.string.simulation_start, () -> {
+            if (screen == null) return;
+            findViewById(R.id.reach).setVisibility(View.INVISIBLE); // "LAN only" is not about a simulation.
+            screen.primary(R.string.simulation_start, () -> {
                 home.go(Home.Page.PLAYER);
                 startActivity(new Intent(this, SimulatedPlayerActivity.class));
             }).other(R.string.back, home::back);
