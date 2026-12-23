@@ -1,26 +1,9 @@
-# Private install on one owner machine
+# Private installer
 
-**This cannot be used on a real machine yet.** The [release policy](releases.md)
-allows deployment only through a GitHub Release. This tool is not a release, so
-it needs the owner's exception for one named machine. No exception exists today.
-
-`install` and `upgrade` refuse to put a version on a machine unless
-`tools/private-install/owner-exception.json` is committed, is identical on
-`origin/main` and in the commit being installed, and names this machine:
-
-| Field | Value |
-| --- | --- |
-| `schema` | `1` |
-| `machine` | The one-way value the refusal prints for this machine, not its machine ID |
-| `owner` | Optional: who granted the exception. This repository is public |
-| `decision` | Where the decision and its limits are recorded |
-| `network_control` | Optional: where the owner's separate decision on [network control](#network-control) is recorded. Without it, network control is refused. Checkouts from before this field call such a record "not valid" and cannot install |
-
-Only the owner can grant it, and it needs the usual review. The tool reads the
-local copy of `origin/main` and never fetches, so it notices a revoked exception
-only after `git fetch`. Repairing an interrupted run, `rollback`, `status` and
-`uninstall` need no exception, Git or network. This guards against mistakes. It is not a security
-boundary: anyone who can edit the tool or the local Git data can get past it.
+**An unreleased developer preview, for one computer and one user.** It builds the
+player from this checkout and installs it for you. There is no release to download,
+and nothing updates by itself. Nobody has tried a whole install with a real sound card
+yet. [Tests and limits](#tests-and-limits) says what was tested.
 
 The tool builds the committed engine and runs its local player as a service for
 one ordinary user. It uploads nothing, opens no network listener, and needs no
@@ -39,7 +22,8 @@ account. It never uses `sudo` and never writes to the music folder.
 - Permission for this account to create user namespaces, which systemd needs to
   protect a user service. Ubuntu 24.04 and 26.04 do not allow it by default: see
   [Where the install is not possible](#where-the-install-is-not-possible).
-- A clean checkout of the commit to install, with no untracked files.
+- A clean checkout of the commit to install, with no uncommitted or untracked files.
+  Any commit will do.
 
 ### Where the install is not possible
 
@@ -133,7 +117,6 @@ tools/private-install/private_install.py lan off
 `lan on` opens one port, 8443 unless you give `--port`, at one private address of
 this machine. It needs all of these, or it refuses:
 
-- the owner's own decision for it, in `network_control` of the exception record;
 - a sound card used directly. With a sound server, a hostile music file could get
   outside the protection and reach the key;
 - an installed service whose full protection is confirmed, before and after;
@@ -170,9 +153,8 @@ that is closed, and turns network control off if the earlier version cannot have
 A later `upgrade` does not turn it on again: run `lan on`.
 
 Every command that changes the install also closes the port if network control is not
-allowed: this version does not offer it, the owner's record does not allow it, or that
-record cannot be read, for example without Git. It says so before and afterwards, with
-the reason. Music and `rollback` do not depend on that record. `status` only reports it.
+allowed, because this version does not offer it, or because turning it off was
+interrupted. It says so before and afterwards, with the reason. `status` only reports it.
 
 While the player cannot start, for example without a sound card, the port is closed. It
 opens for a moment at each retry, every 15 seconds, and stays open once the player runs.
@@ -243,9 +225,8 @@ it only removes the links that start the service, says whether it found any,
 lists what is left and says how to finish.
 
 If the active version is missing or damaged, the tool does not start it. If the
-earlier version is intact, `rollback` uses it, without an exception. Otherwise
-run `install` from this checkout or a newer one, which replaces it and needs the
-owner's exception, or run `uninstall`.
+earlier version is intact, `rollback` uses it. Otherwise run `install` from this checkout
+or a newer one, which replaces it, or run `uninstall`.
 
 Always manage an install with the tool from the checkout that made it, or a newer
 one. An older tool cannot manage it: depending on its age, it says that a newer
@@ -414,5 +395,4 @@ systemd, which answers but protects nothing. Where systemd 257, `bwrap` and user
 namespaces are available, a few tests also run the service's own settings and
 check through systemd's real start program; elsewhere they are skipped as "NOT
 COVERED". No test proves a real build, user service, sound device, late drive,
-reboot or target machine. Check those on the named machine once its
-exception is recorded.
+reboot or target machine.

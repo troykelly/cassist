@@ -34,7 +34,7 @@ import unittest
 import unittest.mock
 
 import private_install
-from private_install import EXCEPTION_FILE, Failed, Installer, Refused, UNIT, quote, unit_text
+from private_install import Failed, Installer, Refused, UNIT, quote, unit_text
 
 TOOLS = ('git', 'sh', 'cat', 'cp', 'rm', 'mkdir', 'grep', 'chmod', 'sleep', 'timeout')
 LIMIT = 60  # Seconds. Bounds a broken test; no passing test depends on it.
@@ -309,7 +309,7 @@ class PrivateInstallTest(unittest.TestCase):
             path.write_text(f'#!/bin/sh\nS={shlex.quote(str(cls.state))}\n{body}\n')
             path.chmod(0o755)
         for name, text in {'pid': '100', 'manager': 'running', 'linger': 'yes', 'rust': '1.2.3',
-                           'machine-id': 'synthetic-machine', 'mountinfo': '1 0 0:1 / / rw - synthetic none rw',
+                           'mountinfo': '1 0 0:1 / / rw - synthetic none rw',
                            'meminfo': 'MemAvailable: 8000000 kB\nSwapFree: 0 kB',
                            'unit-path': json.dumps({'type': 'as', 'data': ['/etc/systemd/user', str(cls.unit.parent)]}),
                            }.items():
@@ -317,12 +317,6 @@ class PrivateInstallTest(unittest.TestCase):
         (cls.music / 'song.flac').write_bytes(b'synthetic music')
         cls.git('init', '--quiet', '--template=')
         (cls.checkout / '.github/workflows/scaffold.yml').write_text("env:\n  RUSTUP_TOOLCHAIN: '1.2.3'\n")
-        cls.exception = cls.checkout / EXCEPTION_FILE
-        cls.exception.parent.mkdir(parents=True)
-        cls.exception.write_text(json.dumps({
-            'schema': 1, 'owner': 'Synthetic Owner', 'decision': 'synthetic test record',
-            'network_control': 'synthetic permission',
-            'machine': hashlib.sha256(b'cassist private install\nsynthetic-machine').hexdigest()}))
         cls.commits = {}
         for label, state, code in (('one', 'stopped', 0), ('two', 'stopped', 0), ('three', 'stopped', 0),
                                    ('four', 'stopped', 0),
@@ -335,7 +329,6 @@ class PrivateInstallTest(unittest.TestCase):
             cls.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                     '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', label)
             cls.commits[label] = cls.git('rev-parse', 'HEAD').strip()
-        cls.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
         cls.git('checkout', '--quiet', '--detach', cls.commits['one'])
         cls.git('repack', '-a', '-d', '--quiet')  # Fewer files to copy for each test.
         cls.save_world('fresh')
@@ -406,7 +399,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool.stable_seconds, tool.health_seconds = 2, 5
         tool.build_seconds = LIMIT * 2
         tool.cgroups, tool.cargo_config = self.state / 'cgroup', self.state / 'cargo-config'
-        tool.machine_id, tool.mountinfo = self.state / 'machine-id', self.state / 'mountinfo'
+        tool.mountinfo = self.state / 'mountinfo'
         # The stub's player started when the stub last wrote this file.
         active = self.state / 'active'
         tool.process_start = lambda _pid: active.stat().st_mtime if active.exists() else None
@@ -1161,16 +1154,6 @@ class PrivateInstallTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def permit(self, **extra):
-        self.exception.parent.mkdir(parents=True, exist_ok=True)
-        self.exception.write_text(json.dumps({
-            'schema': 1, 'decision': 'synthetic', 'machine': hashlib.sha256(
-                b'cassist private install\nsynthetic-machine').hexdigest(), **extra}))
-        self.git('add', '.')
-        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
-                 'commit', '--quiet', '--allow-empty', '-m', 'record')
-        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-
     def answer_lan(self, **lan):
         """What the stub player says of its network control."""
         self.replace_answer({'state': 'stopped', 'lan': lan})
@@ -1297,35 +1280,13 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIsNone(self.record()['active']['lan'])
         self.assertFalse((self.state / 'socket-active').exists())
 
-    def test_network_control_needs_its_own_permission(self):
-        self.install()
-        self.allow_lan()
-        self.answer_lan(state='running')
-        self.permit()  # The exception for the player alone.
-        self.refuse('does not allow network control', self.turn_on)
-        self.permit(network_control=' ')
-        self.refuse('exception is not valid', self.turn_on)
-        self.permit(network_control='yes')
-        self.turn_on()
-        self.permit()  # Taken back: a new version with it is refused, turning it off is not.
-        said = self.status_output()
-        self.assertIn("must be off, because the owner's record was read and does not allow it", said)
-        self.assertIn('Its port is open. Status changes nothing. Run lan off.', said)
-        self.assertTrue((self.state / 'port-held').exists())
-        tool = self.installer()
-        tool.upgrade()
-        self.assertIn("is turned off now, because the owner's record was read and does not allow it", tool.output[0])
-        self.assertIn('lan on --address 192.168.1.20 --port 8443', tool.output[1])
-        self.assertFalse((self.state / 'port-held').exists())
-        self.assertIsNone(self.record()['active']['lan'])
-
     def test_a_version_without_network_control_cannot_get_it(self):
         self.install()
         self.allow_lan()
         self.refuse('installed version has no network control. Run upgrade', self.turn_on)
         self.answer_lan(state='running')
         self.turn_on()
-        self.permit(network_control='yes')  # A new commit, whose player does not have it.
+        self.commit_all()  # A new commit, whose player does not have it.
         with self.assertRaisesRegex(Failed, 'no network control, which is on now. Run lan off first'):
             self.installer().upgrade()
         self.assertTrue(self.record()['active']['lan'] and (self.state / 'socket-active').exists())
@@ -1544,28 +1505,6 @@ class PrivateInstallTest(unittest.TestCase):
                         self.assertNotIn('--state', self.unit.read_text())
                         self.assertTrue((self.state / 'active').exists() and (folder / 'identity/key').exists())
 
-    def test_the_reason_says_whether_the_permission_could_be_read(self):
-        folder, _ = self.with_lan()
-        self.both_know_lan()
-        cases = {
-            'no git': (lambda: (self.stubs / 'git').unlink(), 'it could not be read whether'),
-            'damaged': (lambda: (self.exception.write_text('{'), self.commit_all()), 'it could not be read whether'),
-            'no objects': (lambda: shutil.rmtree(self.checkout / '.git/objects'), 'it could not be read whether'),
-            'not granted': (self.permit, "the owner's record was read and does not allow it"),
-            'no record': (lambda: (self.exception.unlink(), self.commit_all()),
-                          "the owner's record was read and does not allow it")}
-        for name, (harm, reason) in cases.items():
-            self.load_world('both know')
-            harm()
-            tool = self.installer()
-            with self.subTest(name):
-                tool.rollback()  # Neither the music nor going back depends on Git.
-                self.assertIn(f'turned off now, because {reason}', tool.output[0])
-                self.assertIn('lan on --address 192.168.1.20', tool.output[1])
-                self.assertEqual(self.record()['active']['commit'], self.commits['one'])
-                self.assertFalse((self.state / 'port-held').exists())
-                self.assertTrue((folder / 'identity/key').exists() and (self.state / 'active').exists())
-
     def test_repairing_an_interrupted_run_opens_no_port(self):
         self.with_lan()
         self.both_know_lan()
@@ -1588,20 +1527,6 @@ class PrivateInstallTest(unittest.TestCase):
         self.install(tool)
         self.assertNotIn(f'write {private_install.SOCKET}', tool.steps)
         self.assertTrue(self.record()['lan_off']['proven'])
-
-    def test_a_record_that_git_lists_but_cannot_read(self):
-        self.install()
-        tool = self.installer()
-        real = tool.git
-        tool.git = lambda *args: (128, '', 'fatal') if args[0] == 'show' else real(*args)
-        with self.assertRaises(private_install.NotReadable):
-            tool.require_exception(tool.head())
-        self.exception.unlink()
-        self.commit_all()
-        tool = self.installer()
-        with self.assertRaises(Refused) as caught:
-            tool.require_exception(tool.head())
-        self.assertNotIsInstance(caught.exception, private_install.NotReadable)
 
     def test_an_address_that_is_gone_proves_nothing_alone(self):
         tool, lan = self.installer(), {'address': '192.168.1.20', 'port': 8443}
@@ -2042,8 +1967,7 @@ class PrivateInstallTest(unittest.TestCase):
     def commit_all(self):
         self.git('add', '-A', '.')
         self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
-                 'commit', '--quiet', '--allow-empty', '-m', 'record')
-        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+                 'commit', '--quiet', '--allow-empty', '-m', 'change')
 
     def test_only_one_place_decides_about_network_control(self):
         source = Path(private_install.__file__).read_text()
@@ -2643,7 +2567,7 @@ class PrivateInstallTest(unittest.TestCase):
     def test_rollback_replaces_a_damaged_active_version(self):
         def damage():
             (self.root / 'versions' / self.commits['two'] / 'cassist-engine').unlink()
-            self.git('update-ref', '-d', 'refs/remotes/origin/main')  # No exception is needed.
+            shutil.rmtree(self.checkout / '.git')  # Git is not needed.
         self.install()
         self.upgrade_to('two')
         damage()
@@ -4083,73 +4007,51 @@ class PrivateInstallTest(unittest.TestCase):
         self.installer().uninstall()
         self.assertTrue((folder / 'player.sock').exists())
 
-    def test_without_an_owner_exception_nothing_is_deployed(self):
-        good = self.exception.read_text()
+    def test_any_clean_commit_can_be_installed(self):
+        """Also one that exists only here, on no branch and without any remote."""
+        self.assertEqual(self.git('remote') + self.git('for-each-ref', 'refs/remotes'), '')
+        (self.checkout / 'engine.sh').write_text(ENGINE.format(
+            label='mine', state='stopped', code=0, active=shlex.quote(str(self.state / 'active')),
+            held=shlex.quote(str(self.state / 'port-held'))))
+        self.refuse('1 uncommitted or untracked file', self.install)
+        self.commit_all()
+        mine = self.git('rev-parse', 'HEAD').strip()
+        self.assertNotIn(mine, self.commits.values())
         self.install()
+        self.assertEqual(self.record()['active']['commit'], mine)
+        self.assertIn('# mine', (self.root / 'current/cassist-engine').read_text())
         self.upgrade_to('two')
-        self.save_world('permitted')
-        other = json.dumps({**json.loads(good), 'machine': '0' * 64})
-        for pattern, text, merged in (('No owner exception', None, True), ('No owner exception', good, False),
-                                      ('another machine', other, True), ('differs', other, False),
-                                      ('not valid', '{}', True), ('not valid', '[', True)):
-            self.load_world('permitted')
-            for ref, content in (('refs/remotes/origin/main', text if merged else None if text == good else good),
-                                 ('HEAD', text)):
-                if content is None:
-                    self.git('rm', '--quiet', '--ignore-unmatch', '--cached', EXCEPTION_FILE)
-                    self.exception.unlink(missing_ok=True)
-                else:
-                    self.exception.parent.mkdir(exist_ok=True)
-                    self.exception.write_text(content)
-                    self.git('add', '.')
-                self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c',
-                         'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'record')
-                if ref != 'HEAD':
-                    self.git('update-ref', ref, 'HEAD')
-            for name in ('install', 'upgrade'):
-                with self.subTest(pattern=pattern, merged=merged, name=name):
-                    self.refuse(pattern, self.commands()[name])
-            self.assertTrue(self.installer().status())
-            self.installer().rollback()  # Already installed: no permission needed.
-            self.assert_running('one', 'two')
-            self.installer().uninstall()
-            self.assert_removed()
+        self.installer().rollback()
+        self.assertEqual(self.record()['active']['commit'], mine)
+        self.healthy_output()
+        self.installer().uninstall()
+        self.assert_removed()
 
-    def test_recovery_and_rollback_need_no_record_or_git(self):
+    def test_recovery_and_rollback_need_no_git(self):
         self.stopped_during_upgrade()
-        self.git('update-ref', '-d', 'refs/remotes/origin/main')
-        self.save_world('no record')
-        for name in ('install', 'upgrade'):  # The new version is refused, but the old one is repaired first.
-            self.load_world('no record')
-            with self.subTest(name):
-                self.refuse('No owner exception', self.commands()[name], untouched=False)
-                self.assert_running('two', 'one')
-        self.load_world('no record')
         shutil.rmtree(self.checkout)
         (self.stubs / 'git').unlink()
+        self.save_world('no git')
+        for name in ('install', 'upgrade'):  # The new version is refused, but the old one is repaired first.
+            self.load_world('no git')
+            with self.subTest(name):
+                self.refuse('git was not found', self.commands()[name], untouched=False)
+                self.assert_running('two', 'one')
+        self.load_world('no git')
         self.installer().rollback()
         self.assert_running('two', 'one')
         self.installer().rollback()
         self.assert_running('one', 'two')
-        self.refuse('git was not found', lambda: self.installer().upgrade())
-
-    def test_the_owner_name_is_optional(self):
-        record = json.loads(self.exception.read_text())
-        del record['owner']
-        self.exception.write_text(json.dumps(record))
-        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
-                 'commit', '--quiet', '-am', 'record')
-        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-        self.install()
 
     def test_only_the_commit_that_was_checked_is_built(self):
         tool = self.installer()
-        check = tool.require_exception
+        read = tool.head
 
-        def move_on(commit, **options):
-            check(commit, **options)
+        def move_on():
+            commit = read()
             self.use('two')
-        tool.require_exception = move_on
+            return commit
+        tool.head = move_on
         self.install(tool)
         self.assertEqual(self.record()['active']['commit'], self.commits['one'])
         self.assertIn('# one', (self.root / 'current/cassist-engine').read_text())
@@ -4267,9 +4169,7 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'rehearsal-exit').unlink()
         self.install()
         self.assert_running('one')
-        # Said even before an exception is asked for, and if a system upgrade brings the limit later.
-        self.git('update-ref', '-d', 'refs/remotes/origin/main')
-        self.refuse(f'(?s)No owner exception.*AppArmor limits.*{choices}', self.install)
+        # And if a system upgrade brings the limit later.
         (self.state / 'active').unlink()
         (self.state / 'check-exit').write_text('226')
         self.assertRegex(self.status_output(), f'not running: .*AppArmor limits.*{choices}')

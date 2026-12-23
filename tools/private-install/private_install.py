@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Put this checkout's local player on one owner machine, for one user.
+"""Build this checkout's local player and install it on this computer, for one user.
 
-Read docs/private-install.md first. docs/releases.md currently allows deployment
-only through a GitHub Release, so install, upgrade and rollback refuse to run
-unless a reviewed record on main names the owner's exception for this machine.
+A developer preview from source, not a release. Read docs/private-install.md first.
 """
 
 import argparse
@@ -41,11 +39,6 @@ SCRATCH = '.cassist-private-install-scratch'  # Marks the build folder as this t
 TARGETS = {'aarch64': 'aarch64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-linux-gnu',
            'x86_64': 'x86_64-unknown-linux-gnu'}
 PIN_FILE = '.github/workflows/scaffold.yml'
-# The owner's exception. Absent until the owner grants one and it is reviewed.
-EXCEPTION_FILE = 'tools/private-install/owner-exception.json'
-EXCEPTION_KEYS = {'schema', 'machine', 'decision'}
-# 'owner', because the repository is public, and the owner's own words on opening a port.
-EXCEPTION_OPTIONAL = {'owner', 'network_control'}
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 ENTRY_KEYS = {'commit', 'mount', 'place', 'sound', 'lan', *SETTINGS}
 LAN_KEYS = {'address', 'port', 'state'}
@@ -335,10 +328,6 @@ class Refused(Exception):
     def __init__(self, *problems):
         super().__init__('\n'.join(problems))
         self.problems = problems
-
-
-class NotReadable(Refused):
-    """The owner's exception could not be read, so nothing is known about what it allows."""
 
 
 class NoAnswer(Refused):
@@ -695,7 +684,6 @@ class Installer:
     lan_seconds = 30.0
     status_seconds = 20.0  # The player's own client gives up after 18.
     build_seconds = 6 * 3600
-    machine_id = Path('/etc/machine-id')
     kernel = Path('/proc/sys')
     processes = Path('/proc')
     home_folders = tuple(map(Path, HOMES))
@@ -734,7 +722,6 @@ class Installer:
         self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
         self.explained = ''
-        self.lan_refusal = None  # See lan_verdict().
         self.proof = ''  # What the last look at the port has shown, see port_doubt().
         self.proven = False  # Whether a service file of ours names this install folder.
         self.newer_command = None  # From the record of a newer version.
@@ -1029,58 +1016,17 @@ class Installer:
     def head(self):
         """The commit to check, build and install. It is read once, in case the checkout moves on."""
         if not shutil.which('git', path=self.env.get('PATH', '')):
-            raise NotReadable('git was not found. Install it: it is needed to install a new version.')
+            raise Refused('git was not found. Install it: it is needed to install a new version.')
         code, out, err = self.git('rev-parse', '--verify', 'HEAD^{commit}')
         if code != 0 or not COMMIT.match(out.strip()):
-            raise NotReadable(f'{shown(self.checkout)} is not a usable git checkout with a commit: '
-                              f'{err.strip()[-300:]}')
+            raise Refused(f'{shown(self.checkout)} is not a usable git checkout with a commit: '
+                          f'{err.strip()[-300:]}')
         return out.strip()
-
-    def require_exception(self, commit, network=False):
-        try:
-            identity = self.machine_id.read_bytes().strip()
-        except OSError:
-            identity = b''
-        if not identity:
-            raise NotReadable('This machine has no readable machine ID, so no owner exception can name it.')
-        # A one-way value: the repository is public and a machine ID is private.
-        key = hashlib.sha256(b'cassist private install\n' + identity).hexdigest()
-        advice = ('docs/releases.md allows deployment only through a GitHub Release. The owner must grant an '
-                  f'exception, recorded in {EXCEPTION_FILE} and merged to main after review. '
-                  f'This machine is {key}.')
-        if self.namespace_limit():  # Say so before the owner decides anything.
-            advice += (f' {self.namespace_limit()}Unless systemd is excepted, the install will be refused. '
-                       f'{CHOICES}.')
-        places = ('refs/remotes/origin/main', commit)
-        copies = [self.git('show', f'{place}:{EXCEPTION_FILE}') for place in places]
-        if any(code != 0 for code, _, _ in copies):
-            # Git answers with nothing if the file is not there, and with an error if it cannot tell.
-            lists = [self.git('ls-tree', '--name-only', '--full-tree', place, EXCEPTION_FILE) for place in places]
-            absent = all(code == 0 for code, _, _ in lists) and not all(out.strip() for _, out, _ in lists)
-            raise (Refused if absent else NotReadable)(
-                f'No owner exception is recorded on both main and this commit. {advice}')
-        if copies[0][1] != copies[1][1]:
-            raise Refused(f'The owner exception in this commit differs from the one on main. {advice}')
-        try:
-            record = json.loads(copies[0][1])
-        except ValueError:
-            record = None
-        if (not isinstance(record, dict) or set(record) - EXCEPTION_OPTIONAL != EXCEPTION_KEYS
-                or type(record['schema']) is not int or record['schema'] != 1
-                or not all(isinstance(record[name], str) and record[name].strip()
-                           for name in set(record) - {'schema'})):
-            raise NotReadable(f'The recorded owner exception is not valid. {advice}')
-        if record['machine'] != key:
-            raise Refused(f'The recorded owner exception names another machine. {advice}')
-        if network and 'network_control' not in record:
-            raise Refused('The recorded owner exception does not allow network control, which opens a port on this '
-                          "machine. The owner must decide that separately, and the record must say so in "
-                          "'network_control'.")
 
     def lan_verdict(self, entry):
         """The one place that decides whether network control may be on: (its settings or None, why not).
 
-        The version must offer it, the owner's record must allow it, and nobody has turned it off.
+        The version must offer it, and nobody has turned it off.
         """
         lan = recorded_lan(entry)
         if not lan:
@@ -1090,16 +1036,7 @@ class Installer:
             return None, 'turning it off has started and is not finished'
         if not LAN_OFFERED:
             return None, 'this version does not offer it'
-        if self.lan_refusal is None:  # Once for each run.
-            try:
-                self.require_exception(self.head(), network=True)
-                self.lan_refusal = ''
-            except Refused as error:
-                reason = error.problems[0].split('. ')[0].rstrip('.')
-                self.lan_refusal = (
-                    f'it could not be read whether the owner allows it ({reason})' if isinstance(error, NotReadable)
-                    else f'the owner\'s record was read and does not allow it ({reason})')
-        return (None, self.lan_refusal) if self.lan_refusal else (lan, '')
+        return lan, ''
 
     def hidden_problems(self, entry):
         """What the service needs must not be in a folder that is empty for it."""
@@ -2783,7 +2720,6 @@ class Installer:
 
     def deploy(self, settings, expected=None):
         self.commit = self.head()
-        self.require_exception(self.commit, network=bool(recorded_lan(settings)))
         self.preflight(settings, source=True)
         entry = {**settings, 'commit': self.commit, 'place': self.music_place(settings)}
         if not lan_fits(entry):
@@ -2902,7 +2838,7 @@ class Installer:
         self.deploy({name: state['active'][name] for name in (*SETTINGS, 'mount', 'sound', 'lan')}, state)
 
     def rollback(self):
-        """Needs no permission, network or git: both versions are already installed."""
+        """Needs no network or git: both versions are already installed."""
         self.linux_only()
         state = self.load()
         if state['pending'] not in (None, UNINSTALL) and state['active']:
@@ -2985,7 +2921,6 @@ class Installer:
         if last and not last['proven']:
             raise Refused('Network control was turned off, but its last port is not known to be closed. '
                           + self.port_doubt(last))
-        self.require_exception(self.head(), network=True)
         if active['sound'] != 'direct':
             raise Refused('Network control needs a sound card that the player uses directly. '
                           f'{shown(active["device"])} plays, or may play, through a sound server. That can be made to '
