@@ -271,6 +271,11 @@ that `aplay` could not use the device from the service. If the same device works
 with `aplay` in a terminal, the service's protection probably blocks what the
 device needs. Run `install` again with a `plughw:` device from `aplay -L`.
 
+If you have just added your account to the group `audio`, restart the computer first.
+Logging in again is not always enough: the player gets its rights from a part of the system
+that can go on running with the old ones. `install` and `upgrade` refuse then, and `status`
+says so.
+
 If a run is interrupted, run `status` first. It says which command continues or
 undoes the change. Repeating a finished `rollback` would undo it. The next
 `install`, `upgrade` or `rollback` settles the unfinished work before anything
