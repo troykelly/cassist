@@ -2048,6 +2048,23 @@ fn restarts_after_sigkill_while_a_child_hangs() {
     }
 }
 
+/// Somebody who listens quietly must not get full volume after an update.
+#[test]
+fn the_volume_outlasts_a_restart() {
+    let mut fixture = Fixture::started();
+    let file = fixture.runtime.join("cassist/volume");
+    for (percent, signal) in [(40, Signal::SIGKILL), (20, Signal::SIGTERM)] {
+        fixture.accept(&["volume", &percent.to_string()]);
+        // A killed player had to save it before.
+        fixture.wait("the volume to be saved", |_| {
+            fs::read_to_string(&file).is_ok_and(|text| text == format!("{percent}\n"))
+        });
+        fixture.signal_server(signal);
+        fixture.start();
+        assert_eq!(fixture.status()["volume"], percent);
+    }
+}
+
 #[test]
 fn reaps_children_when_started_with_sigchld_ignored() {
     let mut fixture = Fixture::idle();

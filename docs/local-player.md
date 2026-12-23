@@ -32,8 +32,10 @@ cassist-engine player stop
 cassist-engine player status
 ```
 
-The volume applies to everything that is played until the player ends. A new start begins at
-100, which leaves the sound exactly as it is. The volume of the sound card is not touched.
+The volume applies to everything that is played, and stays after an update or a restart of the
+player. After a restart of the computer it is 100 again, which leaves the sound exactly as it is.
+The same happens after you log out, unless your services go on then. The volume of the sound card
+is not touched.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits

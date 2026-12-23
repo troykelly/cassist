@@ -159,7 +159,12 @@ pub(in crate::lan_service) enum Control {
     Next,
     Previous,
     Stop,
-    Seek { position_ms: u64, instance: u64 },
+    Seek {
+        position_ms: u64,
+        instance: u64,
+    },
+    /// From 0 to 100.
+    Volume(u8),
 }
 
 /// A negotiated `localplayer` request with a valid body.
@@ -211,6 +216,9 @@ enum CommandBody {
         #[serde(rename = "trackInstance")]
         instance: u64,
     },
+    Volume {
+        percent: u8,
+    },
 }
 
 impl Operation {
@@ -250,6 +258,8 @@ impl Operation {
                             instance,
                         }
                     }
+                    CommandBody::Volume { percent } if percent <= 100 => Control::Volume(percent),
+                    CommandBody::Volume { .. } => return None,
                 };
                 Some(Self::Control(control))
             }

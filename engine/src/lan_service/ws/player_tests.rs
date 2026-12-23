@@ -98,6 +98,7 @@ impl Default for Show {
                 queue: None,
                 skipped: None,
                 error: None,
+                volume: 100,
                 jumps: 0,
             },
             position_ms: 0,
@@ -1509,7 +1510,7 @@ fn a_player_watch_shows_every_change_once_it_may() {
         assert_eq!(
             first,
             json!({"state":"stopped","controlAllowed":true,"track":null,
-                "queue":null,"skipped":null,"error":null})
+                "queue":null,"skipped":null,"error":null,"volume":100})
         );
         peer.request(2, "localplayer.watch", "{}").await;
         peer.code(2, "rate_limited").await;

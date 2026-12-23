@@ -90,6 +90,7 @@ impl Player for Connected {
             Control::Next => remote::RemoteCommand::Next,
             Control::Previous => remote::RemoteCommand::Previous,
             Control::Stop => remote::RemoteCommand::Stop,
+            Control::Volume(percent) => remote::RemoteCommand::Volume(percent),
             Control::Seek {
                 position_ms,
                 instance,
@@ -126,6 +127,7 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
         queue,
         skipped,
         error,
+        volume,
         jumps,
     } = snapshot;
     watch::Snapshot {
@@ -154,6 +156,7 @@ fn shown(snapshot: remote::Snapshot) -> watch::Snapshot {
                 last_error: playback_error(skipped.last_error),
             }),
             error: error.map(playback_error),
+            volume,
             jumps,
         },
     }

@@ -45,6 +45,8 @@ pub(in crate::lan_service) struct Event {
     pub(in crate::lan_service) queue: Option<Queue>,
     pub(in crate::lan_service) skipped: Option<Skipped>,
     pub(in crate::lan_service) error: Option<&'static str>,
+    /// From 0 to 100.
+    pub(in crate::lan_service) volume: u8,
     /// Rises when the position differs from what a client would estimate. A
     /// client sees only the new position.
     pub(in crate::lan_service) jumps: u64,
@@ -93,6 +95,7 @@ impl Snapshot {
             queue,
             skipped,
             error,
+            volume,
             jumps: _,
         } = &self.event;
         Some(json!({
@@ -116,6 +119,7 @@ impl Snapshot {
                 "lastError": skipped.last_error,
             })),
             "error": error,
+            "volume": volume,
         }))
     }
 }

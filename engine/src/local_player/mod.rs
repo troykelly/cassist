@@ -20,6 +20,7 @@ mod protocol;
 pub(crate) mod remote;
 mod server;
 mod source;
+mod volume;
 
 use crate::speaker_stream::Address;
 use std::{

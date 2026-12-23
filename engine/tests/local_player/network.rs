@@ -377,6 +377,12 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     assert!(device.position() > seek_ms);
     assert_eq!(device.shown["track"]["trackInstance"], instance);
 
+    assert_eq!(device.shown["volume"], 100);
+    device.command(&json!({"kind": "volume", "percent": 40}));
+    device.until("the volume", |shown| shown["volume"] == 40);
+    assert_eq!(device.shown["track"]["trackInstance"], instance);
+    assert_eq!(fixture.status()["volume"], 40);
+
     device.command(&json!({"kind": "next"}));
     device.until("the next track", |shown| {
         shown["track"]["title"] == "2 second"
