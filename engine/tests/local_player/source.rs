@@ -386,6 +386,10 @@ fn does_not_open_the_key_beside_a_player_without_network_control() {
     let shelf = Shelf::open();
     let mut fixture = Fixture::idle();
     added(&shelf, &fixture);
+    // This player has no lock for its helpers, so only its own lock can tell.
+    let folder = fixture.runtime.join("cassist");
+    fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
+    fs::write(folder.join("helpers"), "").unwrap();
     fixture.start();
     let asked = shelf.asked.lock().unwrap().len();
     // Also while nothing plays.
@@ -415,7 +419,8 @@ fn a_player_waits_for_a_command_that_has_its_lock() {
     fixture.play_long_track();
 }
 
-/// Wherever it is killed, neither a lock nor an open file is left for long.
+/// Wherever it is killed, no lock is left, and the next command shuts the file. That
+/// the other signals wait until it is shut is not tested here.
 #[test]
 fn a_killed_command_keeps_nobody_out() {
     let shelf = Shelf::open();
@@ -430,10 +435,13 @@ fn a_killed_command_keeps_nobody_out() {
         std::thread::sleep(Duration::from_millis(wait));
         let _ = child.kill();
         child.wait().unwrap();
+        let mode = || fs::metadata(fixture.path("account")).unwrap().mode() & 0o7777;
+        assert!(matches!(mode(), 0 | 0o400), "{wait}: {:o}", mode());
+        // As if it was killed at the worst moment, which this rarely meets.
+        fs::set_permissions(fixture.path("account"), fs::Permissions::from_mode(0o400)).unwrap();
         let (listed, _, stderr) = source(&fixture, "list", &[]);
         assert!(listed, "{wait}: {stderr}");
-        let mode = fs::metadata(fixture.path("account")).unwrap().mode();
-        assert_eq!(mode & 0o7777, 0);
+        assert_eq!(mode(), 0);
     }
     fixture.start();
 }

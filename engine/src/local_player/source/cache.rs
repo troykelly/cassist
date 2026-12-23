@@ -22,6 +22,7 @@ const IN_USE: Problem = "Another source service uses this cache folder.";
 const NO_ROOM: Problem = "\
 There is no room for this in the cache. Nothing was kept. Start the source service
 with a larger --limit, or stop the copy that plays now and wait a minute.";
+const CHANGING: Problem = "This copy is just being removed. Run this again.";
 /// Longer than the player takes to answer.
 const RECENT: Duration = Duration::from_secs(30);
 /// Half of a SHA-256, in hexadecimal digits.
@@ -114,10 +115,15 @@ impl Cache {
             let room = async |bytes| room.take(bytes).await;
             fetch::copy(originals, &path, &self.folder, room).await?;
         }
-        let copy = File::open(&path).map_err(|_| UNUSABLE)?;
+        self.hand_out(&path)
+    }
+
+    fn hand_out(&mut self, path: &Path) -> Result<(), Problem> {
+        // A removal that nobody waits for any more can still be at it.
+        let copy = File::open(path).map_err(|_| CHANGING)?;
+        copy.try_lock_shared().map_err(|_| CHANGING)?;
         // Only the order of removal depends on this.
         let _ = copy.set_modified(SystemTime::now());
-        copy.try_lock_shared().map_err(|_| UNUSABLE)?;
         self.recent = Some((copy, Instant::now()));
         Ok(())
     }
@@ -173,14 +179,17 @@ impl Room {
 
     async fn take(&mut self, bytes: u64) -> Result<(), Problem> {
         self.taken = self.taken.saturating_add(bytes);
-        if self.taken > self.most {
-            return Err(NO_ROOM);
-        }
-        while self.free < bytes {
+        while self.free < bytes || self.taken > self.most {
+            if self.taken > self.most {
+                return Err(NO_ROOM);
+            }
             let oldest = self.copies.pop().ok_or(NO_ROOM)?;
             let folder = self.folder.clone();
             if fetch::on_disk(move || remove(&oldest.path, &folder)).await? {
                 self.free += oldest.bytes;
+            } else {
+                // It stays, so there can never be that much room.
+                self.most = self.most.saturating_sub(oldest.bytes);
             }
         }
         self.free -= bytes;
@@ -285,5 +294,48 @@ mod tests {
             assert_eq!(room.take(1).await, Err(NO_ROOM));
             assert!(left()[0]);
         });
+    }
+
+    /// The player gets to it a moment later, and takes its own lock then.
+    #[test]
+    fn the_copy_handed_out_last_stays() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("a".repeat(NAME));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("1.flac"), [0; 10]).unwrap();
+        let mut cache = Cache::open(&scratch.0, 10).unwrap();
+        cache.hand_out(&path).unwrap();
+        assert_eq!(Room::new(&cache).unwrap().most, 0);
+        assert!(!remove(&path, &scratch.0));
+        cache.recent = None;
+        assert_eq!(Room::new(&cache).unwrap().most, 10);
+        let removing = lock(&path).unwrap();
+        assert_eq!(cache.hand_out(&path), Err(CHANGING));
+        drop(removing);
+        assert!(remove(&path, &scratch.0));
+        assert_eq!(cache.hand_out(&path), Err(CHANGING));
+    }
+
+    #[test]
+    fn a_copy_that_begins_to_play_costs_no_other_one() {
+        let scratch = Scratch::new();
+        let name = |digit: &str| scratch.0.join(digit.repeat(NAME));
+        for (age, digit) in [(2, "a"), (1, "b")] {
+            fs::create_dir(name(digit)).unwrap();
+            fs::write(name(digit).join("1.flac"), [0; 10]).unwrap();
+            let used = SystemTime::now() - Duration::from_secs(60 * age);
+            let folder = File::open(name(digit)).unwrap();
+            folder.set_modified(used).unwrap();
+        }
+        let cache = Cache::open(&scratch.0, 20).unwrap();
+        let mut room = Room::new(&cache).unwrap();
+        let playing = File::open(name("a")).unwrap();
+        playing.try_lock_shared().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Both would be needed for this.
+        assert_eq!(runtime.block_on(room.take(15)), Err(NO_ROOM));
+        assert!(name("a").exists() && name("b").exists());
     }
 }

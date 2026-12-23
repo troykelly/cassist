@@ -673,8 +673,12 @@ For an episode, `fetch` takes the IDs of the podcast and of the episode. A list 
   `player stop` is not enough. A player that is started in that very moment waits for
   up to 2 seconds, and then ends with `already_running`. The installed service tries again. Run the commands with the same `XDG_RUNTIME_DIR` as the player, which is
   so in every normal login: otherwise they cannot see it.
-- A player without network control runs `ffmpeg` without limits. A damaged music file can then
-  read the key of the server too: see [the limits](#limits-of-ffmpeg).
+- The mode protects the key only from helper programs with [limits](#limits-of-ffmpeg-and-aplay).
+  Without `--state`, with a `--device` that does not begin with `plughw:`, or if `status` says
+  `lan_helpers_not_protected`, a helper that a damaged music file took over can read the key.
+- Keep the account file on a local disk. If its disk hangs, no player can start until the
+  command has ended. If a command was ended with `kill -9`, the file can stay open for you and
+  for helpers: run `source list` with `--account` once before you start the player.
 
 ### Source service
 
