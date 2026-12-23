@@ -720,14 +720,16 @@ fn seeks_are_exact_and_leave_one_decoder() {
     player.play(rig.track(960_000)).unwrap();
     speaker.expect(0..1_000);
     let mut next = 1_000;
-    for target_ms in [15_000, 1_050] {
+    for (seeks, target_ms) in [(1, 15_000), (2, 1_050)] {
         player.seek(target_ms).unwrap();
         let target = target_ms * 48;
         speaker.seek(next, target);
-        let gaps = speaker.gaps;
         next = target + 100_000;
         speaker.expect(target + 1..next);
-        assert_eq!(speaker.gaps, gaps);
+        // What the old output still held went with it, and nothing took its place.
+        assert_eq!(rig.started("outputs").len(), 1 + seeks);
+        assert_eq!(speaker.silent, 0);
+        assert_eq!(rig.alive("outputs"), 1);
         assert_eq!(rig.alive("decoders"), 1);
     }
     for step in 0..20 {
@@ -740,14 +742,14 @@ fn seeks_are_exact_and_leave_one_decoder() {
     speaker.expect(target + 1..target + 100_000);
     assert_eq!(speaker.gaps, gaps);
     assert_eq!(rig.alive("decoders"), 1);
-    // One output, and so one continuous programme, throughout.
-    assert_eq!(rig.started("outputs").len(), 1);
+    assert_eq!(rig.alive("outputs"), 1);
 
     player.pause().unwrap();
     player.seek(2_000).unwrap();
     let status = player.status();
     assert_eq!(status.state, State::Paused);
     assert_eq!(status.rendered_position_ms, 2_000);
+    // The new output gets silence, which keeps the device.
     speaker.silence(target + 100_000);
     let gaps = speaker.gaps;
     player.resume().unwrap();
@@ -757,6 +759,29 @@ fn seeks_are_exact_and_leave_one_decoder() {
     player.seek(60_000).unwrap();
     speaker.until(&player, State::Stopped);
     rig.assert_no_children();
+}
+
+/// Seeks that follow each other before anything is heard need one new output, not one
+/// each, and only the last of them is heard.
+#[test]
+fn quick_seeks_start_one_output_and_only_the_last_is_heard() {
+    let rig = Rig::new();
+    // The decoder never has anything for this one position.
+    let hangs = "[ \"$at\" = 1.000 ] && mode=hang\ncase $mode in\ncorrupt)";
+    rig.install("ffmpeg", &FFMPEG.replace("case $mode in\ncorrupt)", hangs));
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    speaker.expect(0..1_000);
+    for _ in 0..5 {
+        player.seek(1_000).unwrap();
+    }
+    player.seek(5_000).unwrap();
+    speaker.seek(1_000, 240_000);
+    speaker.expect(240_001..300_000);
+    assert_eq!(speaker.silent, 0);
+    assert_eq!(rig.started("outputs").len(), 2);
+    assert_eq!((rig.alive("decoders"), rig.alive("outputs")), (1, 1));
 }
 
 #[test]
