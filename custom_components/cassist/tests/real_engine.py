@@ -31,6 +31,7 @@ VARIABLE = "CASSIST_SYNTHETIC_PLAYER"
 LIMIT = 20
 TITLE = "02 Synthetic tone"
 ALBUM = "01 Synthetic album"
+_BROKEN = "not a track"
 _LONG = "288000000"  # 100 minutes, which the stand-in plays in ten
 _STAND_INS = Path(__file__).resolve().parents[3] / "engine/tests/local_player.rs"
 # Whatever happens to the test, the kernel then ends the player as well.
@@ -42,10 +43,17 @@ os.execv(sys.argv[2], sys.argv[2:])
 """
 
 
-def _stand_in(name):
+def _stand_in(*names):
     text = _STAND_INS.read_text(encoding="utf-8")
-    parts = [re.search(rf'^const {part}: &str = r#"(.*?)"#;$', text, re.MULTILINE | re.DOTALL)[1] for part in ("STUB", name)]
-    return "".join(parts)
+    return "".join(
+        re.search(rf'^const {name}: &str = r#"(.*?)"#;$', text, re.MULTILINE | re.DOTALL)[1] for name in names)
+
+
+def _decoder():
+    """The one that works with the limits of network control; it also fails on our broken file."""
+    text, first = _stand_in("CONFINED_FFMPEG"), "$end = 1 if"
+    assert text.count(first) == 1
+    return text.replace(first, f'exit 1 if $end eq "{_BROKEN}";\n{first}')
 
 
 class RealEngine:
@@ -66,13 +74,13 @@ class RealEngine:
         try:
             for name in ("run", "state"):
                 (self.root / name).mkdir(mode=0o700)
-            for name in ("ffmpeg", "aplay"):
+            for name, text in (("ffmpeg", _decoder()), ("aplay", _stand_in("STUB", "APLAY"))):
                 path = self.root / name
-                path.write_text(_stand_in(name.upper()), encoding="utf-8")
+                path.write_text(text, encoding="utf-8")
                 path.chmod(0o700)
             album = self.root / "library" / ALBUM
             album.mkdir(parents=True)
-            (album / "1 broken.flac").write_text("not a track", encoding="utf-8")
+            (album / "1 broken.flac").write_text(_BROKEN, encoding="utf-8")
             for name in ("2 first", "3 second"):
                 (album / f"{name}.flac").write_text(_LONG, encoding="utf-8")
             (album.parent / f"{TITLE}.flac").write_text(_LONG, encoding="utf-8")
@@ -98,6 +106,9 @@ class RealEngine:
         stand_ins = pids.read_text().split() if pids.exists() else []
         await self.until(lambda: not any(Path("/proc", pid).exists() for pid in stand_ins))
         log = "".join(path.read_text(errors="replace") for path in self.root.glob("log.*"))
+        for folder in (self.root / "state", self.root / "state/identity", self.root / "state/pairings"):
+            if folder.exists():
+                folder.chmod(0o700)  # the player shuts them
         shutil.rmtree(self.root)
         for secret in (*self.codes, *self._tokens, TITLE, ALBUM):
             if secret in log:
@@ -151,7 +162,7 @@ class RealEngine:
             # From this thread: the kernel's promise is bound to it.
             self._server = subprocess.Popen(
                 [sys.executable, "-ISB", "-c", _LAUNCH, str(os.getpid()), self.program, "player", "serve",
-                 "--library", self.root / "library", "--device", "stub-device",
+                 "--library", self.root / "library", "--device", "plughw:stub",
                  "--ffmpeg", self.root / "ffmpeg", "--aplay", self.root / "aplay",
                  "--lan-address", self.address, "--state", self.root / "state"],
                 env=self._environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
