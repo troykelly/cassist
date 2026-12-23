@@ -714,6 +714,11 @@ reconnecting.
 - So any new field, value or command needs a new version. A later version uses a header
   name of its own. A client can then offer both on one upgrade, and the engine echoes
   the one it chose.
+- The reason: a client and an engine are often updated at different times. A new field
+  without negotiation breaks every partner that does not know it yet. A client closes
+  the connection. An engine answers a request with `invalid_request`, so that this
+  function fails, and closes the connection after such a `watchAck` or `watchClose`.
+- A missing echo or a refused message does not say which side is older.
 - An engine that gains a new player error name maps it to a listed one until then.
 
 | Client | Engine | Result |
