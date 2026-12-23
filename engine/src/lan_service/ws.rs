@@ -7,7 +7,7 @@ use super::{
         orders::{Controllers, Denied, Slot},
         pages::Pages,
         watch::{Event, Place as WatchPlace, Shown, Tags, Watch, Watches},
-        Entry as PlayerEntry, Identifier, Identifiers, Linked,
+        Entry as PlayerEntry, Identifier, Identifiers, Linked, Named,
     },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,
@@ -126,9 +126,10 @@ pub(super) struct Handshake(
     bool,
     bool,
     bool,
+    bool,
 );
 impl Handshake {
-    const HEADERS: [&'static str; 12] = [
+    const HEADERS: [&'static str; 13] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
@@ -141,6 +142,7 @@ impl Handshake {
         "Cassist-Local-Player",
         "Cassist-Player-Volume",
         "Cassist-Player-Tags",
+        "Cassist-Player-Preparing",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
@@ -161,13 +163,17 @@ impl Handshake {
     pub(super) fn tags_offered(&self) -> bool {
         self.7
     }
+    pub(super) fn preparing_offered(&self) -> bool {
+        self.8
+    }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 12];
+        let mut values = [None; 13];
         let mut duplicate_detail = false;
         let mut duplicate_local_wave = false;
         let mut duplicate_local_player = false;
         let mut duplicate_volume = false;
         let mut duplicate_tags = false;
+        let mut duplicate_preparing = false;
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
@@ -194,6 +200,10 @@ impl Handshake {
                         duplicate_tags = true;
                         continue;
                     }
+                    if index == 12 {
+                        duplicate_preparing = true;
+                        continue;
+                    }
                     return Err(Problem::Invalid);
                 }
             } else if field
@@ -204,7 +214,7 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave, local_player, volume, tags] =
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave, local_player, volume, tags, preparing] =
             values
         else {
             return Err(Problem::Invalid);
@@ -230,6 +240,7 @@ impl Handshake {
             !duplicate_local_player && local_player == Some(b"1"),
             !duplicate_volume && volume == Some(b"1"),
             !duplicate_tags && tags == Some(b"1"),
+            !duplicate_preparing && preparing == Some(b"1"),
         ))
     }
     /// `local_player` is whether that extension is echoed.
@@ -282,7 +293,12 @@ impl Handshake {
         } else {
             ""
         };
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}{local_player}{volume}{tags}\r\n");
+        let preparing = if admission.preparing {
+            "Cassist-Player-Preparing: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}{local_player}{volume}{tags}{preparing}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -373,6 +389,8 @@ pub(super) struct Admission<'a> {
     pub(super) volume: bool,
     /// Its snapshots show what the file says about itself.
     pub(super) tags: bool,
+    /// Its snapshots have one more field.
+    pub(super) preparing: bool,
     /// Fixed for this binding revision, like every right.
     only_player: bool,
 }
@@ -447,6 +465,7 @@ impl<'a> Admission<'a> {
             local_player: false,
             volume: false,
             tags: false,
+            preparing: false,
             only_player,
         })
     }
@@ -461,6 +480,10 @@ impl<'a> Admission<'a> {
     }
     pub(super) fn with_tags(mut self, offered: bool) -> Self {
         self.tags = offered;
+        self
+    }
+    pub(super) fn with_preparing(mut self, offered: bool) -> Self {
+        self.preparing = offered;
         self
     }
     pub(super) fn with_local_player(mut self, ready: bool) -> Self {
@@ -2286,7 +2309,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     /// The body is valid. Then come the right, the permission and the limits.
     async fn admit(&mut self, id: u32, deadline: Instant, operation: flight::Operation) -> Open {
         use flight::Operation as Asked;
-        if matches!(operation, Asked::Control(Control::Volume(_))) && !self.admission.volume {
+        let known = match operation {
+            Asked::Control(Control::Volume(_)) => self.admission.volume,
+            Asked::Control(Control::CancelPreparing) => self.admission.preparing,
+            _ => true,
+        };
+        if !known {
             // As if this version did not know it, so before any right.
             return self.fail(id, "invalid_request").await;
         }
@@ -2341,16 +2369,19 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     ) -> Result<Option<(Shown, Value)>, Problem> {
         // One is enough, unless this process was stopped just in between.
         for _ in 0..3 {
-            let (snapshot, control) = self.admission.authorized(self.state, |user| {
+            let (mut snapshot, control) = self.admission.authorized(self.state, |user| {
                 user.authorize(Operation::ReadLocalPlayer)?;
                 let control = user.authorize(Operation::ControlLocalPlayer).is_ok();
                 let mut snapshot = player.snapshot().ok_or(Problem::Unavailable)?;
+                // So that a change of them is no event either.
                 if !self.admission.volume {
-                    // So that a change of it is no event either.
                     snapshot.event.volume = None;
                 }
                 if !self.admission.tags {
                     snapshot.event.tags = None;
+                }
+                if !self.admission.preparing {
+                    snapshot.event.preparing = None;
                 }
                 Ok((snapshot, control))
             })?;
@@ -2361,10 +2392,43 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                 if self.admission.tags {
                     json["tags"] = snapshot.event.tags.as_ref().map(Tags::json).into();
                 }
+                if self.admission.preparing {
+                    json["preparing"] = self.show_preparing(&snapshot.event)?;
+                    if json["preparing"].is_null() {
+                        // So that it is shown as soon as there is room for it.
+                        snapshot.event.preparing = None;
+                    }
+                }
                 return Ok(Some(((snapshot.event, control), json)));
             }
         }
         Err(Problem::Unavailable)
+    }
+
+    /// With an identifier that this controller can use for a play.
+    fn show_preparing(&self, event: &Event) -> Result<Value, Problem> {
+        let Some(preparing) = &event.preparing else {
+            return Ok(Value::Null);
+        };
+        let mut entry = Some(preparing.entry.again());
+        // What the table gives back is dropped after unlocking.
+        let (ids, _discarded) = self.admission.authorized(self.state, |user| {
+            user.authorize(Operation::ReadLocalPlayer)?;
+            let entries = entry.take().into_iter().collect();
+            let identifiers = self.state.app.identifiers();
+            Ok(identifiers.issue(self.admission.controller, self.admission.revision, entries))
+        })?;
+        // Without room for an identifier, the rest of the snapshot is still true.
+        let Some(id) = ids.ok().and_then(|ids| ids.first().copied()) else {
+            return Ok(Value::Null);
+        };
+        Ok(json!({
+            "id": id,
+            "title": preparing.entry.title().unwrap_or_default(),
+            "state": preparing.state,
+            "percent": preparing.percent,
+            "error": preparing.error,
+        }))
     }
 
     async fn admit_watch(
@@ -2668,7 +2732,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             id,
             deadline,
             number,
-            stage: Stage::Preparing(player.prepare(&entry, call)),
+            stage: Stage::Preparing(player.prepare(&entry, call, self.admission.preparing)),
             _memory: Some(memory),
         };
         self.flight.put(Place::Command, job);

@@ -31,12 +31,21 @@ class PlayerTags(unittest.TestCase):
             validate_base('snapshot', {**snapshot, 'tags': None})
 
     def test_the_largest_snapshot_fits(self):
+        """With every addition at once: each one's own test cannot tell."""
         # As the engine writes it: only quotes and backslashes take two bytes.
         event, longest = example('watchEvent'), '"' * 255
-        event['snapshot']['track']['title'] = event['snapshot']['skipped']['lastTitle'] = longest
-        event['snapshot']['tags'] = dict.fromkeys(TAGS, longest)
-        event['snapshot']['volume'] = 100
-        self.assertLess(len(json.dumps(event, ensure_ascii=False).encode()), SNAPSHOT_BYTES)
+        event['sequence'] = 2**32 - 1
+        event['snapshot']['track'].update(
+            title=longest, trackInstance=2**53 - 1, positionMs=604_800_000, durationMs=604_800_000)
+        event['snapshot']['skipped']['lastTitle'] = longest
+        event['snapshot'] |= {
+            'tags': dict.fromkeys(TAGS, longest), 'volume': 100,
+            'preparing': {'id': 'R' * 21 + 'A', 'title': longest, 'state': 'failed', 'percent': None,
+                          'error': 'source_unavailable'}}
+        validate(event['snapshot']['tags'])
+        size = len(json.dumps(event, ensure_ascii=False).encode())
+        self.assertGreater(size, 6 * 2 * 255)
+        self.assertLess(size, SNAPSHOT_BYTES)
 
 
 if __name__ == '__main__':

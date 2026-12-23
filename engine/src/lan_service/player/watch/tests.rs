@@ -31,6 +31,7 @@ fn event() -> Event {
         volume: Some(40),
         tags: None,
         jumps: 3,
+        preparing: None,
     }
 }
 

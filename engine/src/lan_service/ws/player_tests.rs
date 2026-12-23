@@ -7,7 +7,7 @@ use crate::{
     lan_service::{
         player::{
             flight::{Browsing, Call, Handover, Listing, NotTaken, Player, Prepared, Preparing},
-            watch, Named as _,
+            watch,
         },
         LocalService, SessionCatalog,
     },
@@ -101,6 +101,7 @@ impl Default for Show {
                 volume: Some(100),
                 tags: None,
                 jumps: 0,
+                preparing: None,
             },
             position_ms: 0,
             ages: Vec::new(),
@@ -228,7 +229,7 @@ impl Player for Fake {
         self.unlocked(async { result.await.unwrap_or(Err("unavailable")) })
     }
 
-    fn prepare(&self, _: &PlayerEntry, call: Call) -> Preparing {
+    fn prepare(&self, _: &PlayerEntry, call: Call, _: bool) -> Preparing {
         let (done, result) = oneshot::channel();
         self.tell(Event::Prepare(done, call, self.clone()));
         self.unlocked(async {

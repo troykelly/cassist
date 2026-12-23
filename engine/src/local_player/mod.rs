@@ -16,6 +16,7 @@ mod lan;
 mod library;
 mod listener;
 mod owner;
+pub(crate) mod preparing;
 mod protocol;
 pub(crate) mod remote;
 mod server;

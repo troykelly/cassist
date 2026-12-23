@@ -76,7 +76,9 @@ pub(in crate::lan_service) trait Player: Send + Sync {
     /// Reads one folder, once.
     fn browse(&self, folder: &Entry, call: Call) -> Browsing;
     /// Opens what a `play` needs. Nothing plays until it is handed over.
-    fn prepare(&self, entry: &Entry, call: Call) -> Preparing;
+    /// With `waits`, something that must be copied first is no refusal: it then starts
+    /// by itself later.
+    fn prepare(&self, entry: &Entry, call: Call, waits: bool) -> Preparing;
     /// Queues a command at once, or refuses it at once. The authority is locked.
     fn hand_over(&self, command: Control, call: Call) -> Handover;
     /// `None` once the player is gone. The authority is locked.
@@ -159,6 +161,8 @@ pub(in crate::lan_service) enum Control {
     Next,
     Previous,
     Stop,
+    /// Ends the waiting for a copy, and nothing else.
+    CancelPreparing,
     Seek {
         position_ms: u64,
         instance: u64,
@@ -210,6 +214,8 @@ enum CommandBody {
     Next {},
     Previous {},
     Stop {},
+    #[serde(rename = "cancelPreparing")]
+    CancelPreparing {},
     Seek {
         #[serde(rename = "positionMs")]
         position_ms: u64,
@@ -246,6 +252,7 @@ impl Operation {
                     CommandBody::Next {} => Control::Next,
                     CommandBody::Previous {} => Control::Previous,
                     CommandBody::Stop {} => Control::Stop,
+                    CommandBody::CancelPreparing {} => Control::CancelPreparing,
                     CommandBody::Seek {
                         position_ms,
                         instance,

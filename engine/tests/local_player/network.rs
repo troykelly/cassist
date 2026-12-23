@@ -164,7 +164,13 @@ impl Engine {
         let head = String::from_utf8(head).unwrap();
         assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
         assert_eq!(head.matches("\r\nCassist-Local-Player: 1\r\n").count(), 1);
-        assert_eq!(head.contains("Cassist-Player-Volume"), !more.is_empty());
+        for header in [
+            "Cassist-Player-Volume",
+            "Cassist-Player-Tags",
+            "Cassist-Player-Preparing",
+        ] {
+            assert_eq!(head.contains(header), more.contains(header), "{header}");
+        }
         assert!(head.contains(more));
         let mut device = Device {
             socket: WebSocket::from_raw_socket(tls, Role::Client, None),
@@ -296,13 +302,17 @@ fn code(fixture: &Fixture, address: &str, command: &[&str]) -> String {
 
 /// A new device that may control the player and watches it.
 pub(super) fn paired(fixture: &Fixture, address: &str) -> Device {
+    paired_with(fixture, address, "")
+}
+
+pub(super) fn paired_with(fixture: &Fixture, address: &str, more: &str) -> Device {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
     let engine = Engine::from_code(&code(fixture, address, &["pair"]));
     let (status, receipt) = engine.pair();
     assert_eq!(status, 201);
-    let mut device = engine.open(receipt["accessToken"].as_str().unwrap());
+    let mut device = engine.open_with(receipt["accessToken"].as_str().unwrap(), more);
     device.start_watch();
     device
 }

@@ -526,6 +526,7 @@ pub(super) async fn serve<'a, S: Connection>(
                 let echoes = state.local_player.echoes(&admission);
                 let admission = admission.with_volume(echoes && handshake.volume_offered());
                 let admission = admission.with_tags(echoes && handshake.tags_offered());
+                let admission = admission.with_preparing(echoes && handshake.preparing_offered());
                 handshake.accept(stream, &admission, echoes).await?;
                 Ok(Some(admission))
             }

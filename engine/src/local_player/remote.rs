@@ -14,6 +14,7 @@ use super::{
     library::{
         self, displayable, natural_order, Library, Listing, Selection, COPIES, MAX_LISTED, MAX_NAME,
     },
+    preparing,
     server::{lock_player, Shared},
     source::{
         service,
@@ -21,7 +22,7 @@ use super::{
     },
 };
 use std::{collections::HashSet, fmt, sync::Arc, time::Instant};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{watch, OwnedSemaphorePermit};
 
 /// The one player of this process. Clones share it. None of them keeps the
 /// player alive, so shutdown need not wait for them. Its futures can be awaited
@@ -43,6 +44,7 @@ impl RemotePlayer {
 
     /// All of it from one step. Only a short lock.
     pub(crate) fn snapshot(&self) -> Result<Snapshot, Gone> {
+        let preparing = self.shared.preparing.view();
         let (sampled_at, status) = {
             let player = lock_player(&self.shared);
             let player = player
@@ -82,6 +84,7 @@ impl RemotePlayer {
             volume: status.volume.get(),
             tags: Some(status.tags).filter(|tags| *tags != Tags::NONE),
             jumps: status.seeks + status.clock_breaks,
+            preparing,
         })
     }
 
@@ -90,7 +93,7 @@ impl RemotePlayer {
         lock_player(&self.shared)
             .as_ref()
             .filter(|player| !player.has_ended())
-            .map(|player| RemoteChanges(player.changes()))
+            .map(|player| RemoteChanges(player.changes(), self.shared.preparing.changes()))
             .ok_or(Gone)
     }
 
@@ -122,8 +125,18 @@ impl RemotePlayer {
     #[must_use = "dropping `held` may take a lock"]
     pub(crate) fn play<H>(&self, mut prepared: Prepared<H>) -> (Result<Handed, NotTaken>, H) {
         const ONCE: &str = "only taken here or on drop";
-        let mut opened = prepared.opened.take().expect(ONCE);
         let held = prepared.held.take().expect(ONCE);
+        if let Some((entry, press)) = prepared.later.take().zip(prepared.press.as_ref()) {
+            let result = if self.is_gone() {
+                Err(NotTaken::Gone)
+            } else if preparing::begin(&self.shared, entry, press) {
+                Ok(Handed(Answer::Now(Outcome::Done)))
+            } else {
+                Err(NotTaken::Full)
+            };
+            return (result, held);
+        }
+        let mut opened = prepared.opened.take().expect(ONCE);
         let result = match self.give(opened.command) {
             Ok(handed) => Ok(handed),
             Err((reason, command)) => {
@@ -136,13 +149,17 @@ impl RemotePlayer {
     }
 
     fn give(&self, command: Command) -> Result<Handed, (NotTaken, Command)> {
-        match lock_player(&self.shared).as_ref() {
-            Some(player) => player
-                .hand_over(command)
-                .map(Handed)
-                .map_err(|refused| (refused.refusal.into(), refused.command)),
-            None => Err((NotTaken::Gone, command)),
-        }
+        preparing::hand_over(&self.shared, command)
+            .map(|completion| Handed(Answer::Player(completion)))
+            .map_err(|(refusal, command)| (refusal.map_or(NotTaken::Gone, NotTaken::from), command))
+    }
+
+    /// Ends only the waiting for a copy, and says whether there was any.
+    pub(crate) fn stop_waiting(&self) -> Handed {
+        Handed(Answer::Now(match self.shared.preparing.forget() {
+            true => Outcome::Done,
+            false => Outcome::NotActive,
+        }))
     }
 
     fn is_gone(&self) -> bool {
@@ -186,28 +203,49 @@ impl RemotePlayer {
         entry: &Entry,
         held: H,
     ) -> Result<Prepared<H>, LibraryError> {
+        self.prepare_or_wait(entry, held, false).await
+    }
+
+    /// The same, but with `waits`, something that is not copied yet is no failure: its
+    /// play then begins the copy, and the music starts by itself later.
+    pub(crate) async fn prepare_or_wait<H: Send + 'static>(
+        &self,
+        entry: &Entry,
+        held: H,
+        waits: bool,
+    ) -> Result<Prepared<H>, LibraryError> {
         let entry = entry.clone();
-        self.read(held, move |shared, slot, held| {
+        // Not part of the call to storage, which can outlive this future.
+        let press = preparing::Press::new(&self.shared);
+        let read = self.read(held, move |shared, slot, held| {
             let directory = entry.kind == EntryKind::Folder;
             let opened = if entry.is_of_server() {
-                open_copy(&shared.library, &entry.path())
+                let Some(copy) = service::ready(&entry.path(), !waits)? else {
+                    return Ok(Prepared {
+                        opened: None,
+                        later: Some(entry),
+                        held: Some(held),
+                        press: None,
+                    });
+                };
+                open_found(&shared.library, copy)
             } else {
                 shared.library.open_listed(&entry.path(), directory)
             };
-            let command = match opened? {
-                Selection::Track(track) => Command::Play(track),
-                Selection::Folder(folder, _) => Command::PlayFolder(folder),
-            };
             Ok(Prepared {
                 opened: Some(Opened {
-                    command,
+                    command: command_for(opened?),
                     slot,
                     shared: Arc::clone(shared),
                 }),
+                later: None,
                 held: Some(held),
+                press: None,
             })
-        })
-        .await
+        });
+        let mut prepared = read.await?;
+        prepared.press = Some(press);
+        Ok(prepared)
     }
 
     async fn read<T: Send + 'static, H: Send + 'static>(
@@ -231,10 +269,18 @@ impl RemotePlayer {
     }
 }
 
-/// The copy of what a server has, or one file of it. If it is not copied yet, this
-/// begins that and refuses. Nothing plays by itself later.
-fn open_copy(library: &Library, path: &str) -> Result<Selection, &'static str> {
-    let service::Copy { name, file, start } = service::ready(path)?;
+pub(super) fn command_for(selection: Selection) -> Command {
+    match selection {
+        Selection::Track(track) => Command::Play(track),
+        Selection::Folder(folder, _) => Command::PlayFolder(folder),
+    }
+}
+
+/// The copy of what a server has, or one file of it.
+pub(super) fn open_found(
+    library: &Library,
+    service::Copy { name, file, start }: service::Copy,
+) -> Result<Selection, &'static str> {
     let folder = format!("{COPIES}{name}");
     let mut opened = library.open_listed(&folder, true)?;
     let Selection::Folder(files, _) = &mut opened else {
@@ -263,13 +309,16 @@ impl Opened {
     }
 }
 
-pub(crate) struct RemoteChanges(Changes);
+pub(crate) struct RemoteChanges(Changes, watch::Receiver<()>);
 
 impl RemoteChanges {
     /// Ends after any change except steady progress; several changes may end one
     /// wait. `Err` once the player is gone, however it ended. Safe to cancel.
     pub(crate) async fn wait(&mut self) -> Result<(), Gone> {
-        self.0.wait().await.then_some(()).ok_or(Gone)
+        tokio::select! {
+            open = self.0.wait() => open.then_some(()).ok_or(Gone),
+            Ok(()) = self.1.changed() => Ok(()),
+        }
     }
 }
 
@@ -293,6 +342,8 @@ pub(crate) struct Snapshot {
     /// Rises with each seek, real pause, real resume and lost second. Not for
     /// the wire.
     pub(crate) jumps: u64,
+    /// What starts by itself once it is copied.
+    pub(crate) preparing: Option<preparing::View>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +399,7 @@ impl Snapshot {
             && self.volume == earlier.volume
             && self.tags == earlier.tags
             && self.jumps == earlier.jumps
+            && self.preparing == earlier.preparing
     }
 }
 
@@ -386,13 +438,22 @@ impl From<Refusal> for NotTaken {
 }
 
 /// A command that was taken. Dropping this cancels nothing.
-pub(crate) struct Handed(Completion);
+pub(crate) struct Handed(Answer);
+
+enum Answer {
+    Player(Completion),
+    /// Carried out already, without the player's thread.
+    Now(Outcome),
+}
 
 impl Handed {
     /// Waits for as long as the player needs. Safe to cancel and call again, so
     /// keep it after the client was told `unknown`.
     pub(crate) async fn finished(&mut self) -> Outcome {
-        Outcome::of(self.0.finished().await)
+        match &mut self.0 {
+            Answer::Player(completion) => Outcome::of(completion.finished().await),
+            Answer::Now(outcome) => *outcome,
+        }
     }
 }
 
@@ -508,7 +569,7 @@ impl Entry {
     }
 
     /// As the library or the server takes it.
-    fn path(&self) -> String {
+    pub(super) fn path(&self) -> String {
         if self.name.is_empty() {
             ".".to_owned()
         } else if self.parent.is_empty() {
@@ -704,7 +765,11 @@ impl FolderList {
 /// elsewhere, use [`discard`](Self::discard).
 pub(crate) struct Prepared<H> {
     opened: Option<Opened>,
+    /// Instead of that, something that is to be copied first.
+    later: Option<Entry>,
     held: Option<H>,
+    /// Always there once `prepare` has returned this.
+    press: Option<preparing::Press>,
 }
 
 impl<H> Prepared<H> {
@@ -1238,6 +1303,7 @@ mod tests {
             volume: 100,
             tags: None,
             jumps,
+            preparing: None,
         };
         let first = snapshot(0, 3, "a", None, 1);
         assert!(snapshot(9_000, 3, "a", None, 1).is_same_event(&first));

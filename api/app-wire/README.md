@@ -36,7 +36,7 @@ The independently negotiated [direct session commands extension](session-command
 
 The separately negotiated [direct Emby Audio detail extension](library-audio-detail.md) adds a connection-local row hint to children pages and enables only the existing detail read for eligible rows. It does not enable general detail or change the HTTP response shapes.
 
-The separately negotiated [direct local player extension](local-player.md) specifies how a paired client browses, watches and controls the engine's private local player. Additions show and set its [volume](player-volume.md), and show the [title, artist and album](player-tags.md) of what plays.
+The separately negotiated [direct local player extension](local-player.md) specifies how a paired client browses, watches and controls the engine's private local player. Additions show and set its [volume](player-volume.md), and show the [title, artist and album](player-tags.md) of what plays. [Another one](player-preparing.md) lets an item start by itself after it was copied.
 
 ## Verification
 
