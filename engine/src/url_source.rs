@@ -1161,7 +1161,8 @@ mod plain_http_tests {
             // Refused before anything is sent.
             let url = Url::parse(origin).unwrap();
             let wait = Duration::from_secs(1);
-            let asked = provider_json(&url, &rule, None, &private(), None, wait, 1);
+            let headers = private();
+            let asked = provider_json(&url, &rule, None, &headers, None, wait, 1);
             assert_eq!(runtime.block_on(asked).err(), Some(Error::InvalidPolicy));
         }
     }
