@@ -38,6 +38,10 @@ final class WatchSocket implements AutoCloseable {
     boolean commandsEcho() { return commands; }
     boolean audioDetailEcho() { return audioDetail; }
     boolean isOpen() { var selected = binding; return !closed && (selected == null || selected.valid()); }
+    private final java.util.function.LongSupplier nanos;
+    WatchSocket() { this(System::nanoTime); }
+    /** <code>nanos</code> is a monotonic clock. The deadlines do not use it. */
+    WatchSocket(java.util.function.LongSupplier nanos) { this.nanos = nanos; }
     static final int MAX_INPUT = 68 * 1024;
     private static final String SUBPROTOCOL = "cassist.app.v1";
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -441,7 +445,7 @@ final class WatchSocket implements AutoCloseable {
 
     // The engine sends no ping to a player client. So a few are fine and a flood is not.
     private void countControl() throws IOException {
-        long now = System.nanoTime();
+        long now = nanos.getAsLong();
         if (controls == 0 || now - controlsSince >= TimeUnit.SECONDS.toNanos(60)) { controls = 0; controlsSince = now; }
         if (++controls > controlLimit) throw protocol();
     }

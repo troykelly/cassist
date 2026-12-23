@@ -19,6 +19,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -38,22 +39,28 @@ final class PlayerLink implements Player.Link {
         private final Supplier<DirectLocalSession.Binding> binding;
         private final Executor lane;
         private final Silence silence;
+        private final LongSupplier nanos;
 
-        /** <code>binding</code> gives the current home network, or null while there is none. */
+        /**
+         * @param binding gives the current home network, or null while there is none
+         * @param nanos the monotonic clock that also {@link PlayerRuntime} has. On Android it must count
+         *              while the phone sleeps, which System.nanoTime() does not
+         */
         Opener(LocalOrigin origin, String pin, String bearer, Supplier<DirectLocalSession.Binding> binding,
-               Executor lane, Silence silence) {
+               Executor lane, Silence silence, LongSupplier nanos) {
             this.origin = origin;
             this.pin = pin;
             this.bearer = bearer;
             this.binding = binding;
             this.lane = lane;
             this.silence = silence;
+            this.nanos = nanos;
         }
 
         @Override public Player.Opening open(Player.Events events) {
             var result = new CompletableFuture<Player.Link>();
             var network = binding.get();
-            var socket = new WatchSocket();
+            var socket = new WatchSocket(nanos);
             thread("Cassist player").newThread(() -> connect(socket, network, events, result)).start();
             return new Player.Opening(result, () -> socket.abandon(CLOSE_MS));
         }
@@ -68,7 +75,7 @@ final class PlayerLink implements Player.Link {
                 String hello;
                 try { hello = socket.read(); } finally { deadline.cancel(false); }
                 if (hello == null) throw new IOException("Closed");
-                var link = new PlayerLink(socket, PlayerWire.hello(hello), events, lane);
+                var link = new PlayerLink(socket, PlayerWire.hello(hello), events, lane, nanos);
                 lane.execute(() -> result.complete(link));
                 link.receive();
                 return;
@@ -105,6 +112,7 @@ final class PlayerLink implements Player.Link {
     private abstract static class Request {
         final Slot slot;
         final String operation;
+        long due;
         ScheduledFuture<?> timer;
         Request(Slot slot, String operation) { this.slot = slot; this.operation = operation; }
         /** Throws if the body breaks the contract. The request is still open then. */
@@ -118,6 +126,7 @@ final class PlayerLink implements Player.Link {
     private final String instance;
     private final Player.Events events;
     private final Executor lane;
+    private final LongSupplier nanos;
     private final ExecutorService writer = Executors.newSingleThreadExecutor(thread("Cassist player writer"));
     /** The reader waits until the lane has handled a message, so that a flood cannot pile up. */
     private final Semaphore handled = new Semaphore(0);
@@ -134,11 +143,12 @@ final class PlayerLink implements Player.Link {
     private boolean over;
     private CompletableFuture<Void> closing;
 
-    private PlayerLink(WatchSocket socket, String instance, Player.Events events, Executor lane) {
+    private PlayerLink(WatchSocket socket, String instance, Player.Events events, Executor lane, LongSupplier nanos) {
         this.socket = socket;
         this.instance = instance;
         this.events = events;
         this.lane = lane;
+        this.nanos = nanos;
     }
 
     @Override public String instance() { return instance; }
@@ -161,7 +171,7 @@ final class PlayerLink implements Player.Link {
             @Override void lost() { failed("lost", 0); }
             // Its late result would start a watch that nobody knows of.
             @Override void expired() { lose(false); lost(); }
-        }, "{}", System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PlayerWire.REQUEST_MS));
+        }, "{}", nanos.getAsLong() + TimeUnit.MILLISECONDS.toNanos(PlayerWire.REQUEST_MS));
         if (!sent) result.completeExceptionally(new Player.RequestFailed("lost", 0));
         return result;
     }
@@ -184,7 +194,7 @@ final class PlayerLink implements Player.Link {
             @Override void failed(String code, long retryAfterMs) { result.complete(new Player.Reply(Player.Outcome.ERROR, code)); }
             @Override void lost() { result.complete(new Player.Reply(Player.Outcome.UNKNOWN, null)); }
             @Override void expired() { lost(); }
-        }, PlayerWire.body(command), System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PlayerWire.REQUEST_MS));
+        }, PlayerWire.body(command), nanos.getAsLong() + TimeUnit.MILLISECONDS.toNanos(PlayerWire.REQUEST_MS));
         if (!sent) result.complete(new Player.Reply(Player.Outcome.NOT_SENT, null));
         return result;
     }
@@ -197,7 +207,7 @@ final class PlayerLink implements Player.Link {
         else if (cursor != null && !PlayerWire.id(cursor)) next.end(new Player.RequestFailed("cursor_expired", 0));
         else {
             browsing = next;
-            next.turn(System.nanoTime(), new Player.RequestFailed("deadline_exceeded", 0));
+            next.turn(nanos.getAsLong(), new Player.RequestFailed("deadline_exceeded", 0));
         }
         return next.result;
     }
@@ -205,7 +215,7 @@ final class PlayerLink implements Player.Link {
     /** One page. It may wait for its turn, and is asked for once more if the engine wants a pause. */
     private final class Browsing {
         final String id, cursor;
-        final long due = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PlayerWire.REQUEST_MS);
+        final long due = nanos.getAsLong() + TimeUnit.MILLISECONDS.toNanos(PlayerWire.REQUEST_MS);
         final CompletableFuture<Player.Page> result = new CompletableFuture<>();
         ScheduledFuture<?> waiting;
         boolean repeated;
@@ -222,7 +232,7 @@ final class PlayerLink implements Player.Link {
         void turn(long earliest, Player.RequestFailed failure) {
             if (browsing != this) return;
             if (over) { end(new Player.RequestFailed("lost", 0)); return; } // No timer runs any more.
-            long now = System.nanoTime();
+            long now = nanos.getAsLong();
             long delay = Math.max(earliest - now, Math.max(delay(messages, PACE_MESSAGES), delay(browses, PACE_BROWSES)));
             if (now + delay - due >= 0) end(failure);
             else if (delay > 0) waiting = later(delay, () -> turn(earliest, failure));
@@ -240,7 +250,7 @@ final class PlayerLink implements Player.Link {
                     if (repeated || !code.equals("rate_limited")) { end(failure); return; }
                     // Such a refusal keeps the list that the cursor belongs to.
                     repeated = true;
-                    turn(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(retryAfterMs), failure);
+                    turn(nanos.getAsLong() + TimeUnit.MILLISECONDS.toNanos(retryAfterMs), failure);
                 }
                 @Override void lost() { end(new Player.RequestFailed("lost", 0)); }
                 @Override void expired() { end(new Player.RequestFailed("deadline_exceeded", 0)); }
@@ -277,9 +287,10 @@ final class PlayerLink implements Player.Link {
 
     /** False if nothing was handed to the writer. */
     private boolean start(Request request, String body, long due) {
-        long id = nextId, left = due - System.nanoTime();
+        long id = nextId, left = due - nanos.getAsLong();
         if (id > LAST_ID || !send(PlayerWire.request(id, request.operation, TimeUnit.NANOSECONDS.toMillis(left), body))) return false;
         nextId++;
+        request.due = due;
         requests.put(id, request);
         slots.put(request.slot, request);
         request.timer = later(left, () -> { if (requests.get(id) == request) { take(id); request.expired(); } });
@@ -317,14 +328,14 @@ final class PlayerLink implements Player.Link {
         watch = null;
     }
 
-    private static void note(ArrayDeque<Long> times, int limit) {
-        times.addLast(System.nanoTime());
+    private void note(ArrayDeque<Long> times, int limit) {
+        times.addLast(nanos.getAsLong());
         if (times.size() > limit) times.removeFirst();
     }
 
     /** How long until fewer than <code>limit</code> were sent in one second. */
-    private static long delay(ArrayDeque<Long> times, int limit) {
-        return times.size() < limit ? 0 : Math.max(0, times.getFirst() + SECOND - System.nanoTime());
+    private long delay(ArrayDeque<Long> times, int limit) {
+        return times.size() < limit ? 0 : Math.max(0, times.getFirst() + SECOND - nanos.getAsLong());
     }
 
     private ScheduledFuture<?> later(long nanos, Runnable work) {
@@ -339,7 +350,7 @@ final class PlayerLink implements Player.Link {
         boolean broken = false;
         try {
             for (String raw; (raw = socket.read()) != null;) {
-                long received = System.nanoTime();
+                long received = nanos.getAsLong();
                 var message = PlayerWire.message(raw, received);
                 lane.execute(() -> {
                     try { if (!over) handle(message, received); }
@@ -363,13 +374,15 @@ final class PlayerLink implements Player.Link {
                 : message instanceof PlayerWire.Failure failure ? failure.id() : 0;
         var request = requests.get(id);
         if (request == null) {
-            long now = System.nanoTime();
+            long now = nanos.getAsLong();
             if (unasked.size() == MAX_UNASKED && now - unasked.removeFirst() < UNASKED_NANOS) throw PlayerWire.malformed();
             unasked.addLast(now);
         }
         if (id != 0) {
             // A late reply is ignored; a reply to nothing is a fault.
             if (request == null) { if (id < firstId || id >= nextId) throw PlayerWire.malformed(); }
+            // The timer stands still while the phone sleeps.
+            else if (received - request.due >= 0) { take(id); request.expired(); }
             else if (message instanceof PlayerWire.Result result) {
                 var done = request.result(result.body(), received);
                 take(id);

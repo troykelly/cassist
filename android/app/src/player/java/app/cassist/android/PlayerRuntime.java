@@ -30,7 +30,8 @@ final class PlayerRuntime {
     /**
      * Time and chance, so that tests need neither.
      *
-     * @param nanos the monotonic clock that also stamps the snapshots
+     * @param nanos the monotonic clock that the opener has too: it stamps the snapshots, and
+     *              {@link PlayerPosition} needs its time
      * @param wallMillis the time since 1970
      * @param chance from 0 to 1
      */

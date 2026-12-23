@@ -40,6 +40,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import javax.net.SocketFactory;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -301,10 +302,12 @@ public final class PlayerLinkTest {
         final LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
         volatile DirectLocalSession.Binding binding;
         volatile boolean noticesSilence = true;
+        volatile LongSupplier clock = System::nanoTime;
         volatile Runnable inSnapshot = () -> { };
         CompletableFuture<Player.Link> opening;
         Runnable cancel;
         volatile Player.Link link;
+        volatile long received;
 
         Client(Engine engine) throws IOException { this(engine.server.getLocalPort(), engine.identity.pin, SocketFactory.getDefault()); }
 
@@ -324,7 +327,7 @@ public final class PlayerLinkTest {
                     () -> binding, lane, socket -> {
                         assertTrue("connected, and before TLS", socket.isConnected() && !(socket instanceof SSLSocket));
                         return noticesSilence;
-                    });
+                    }, () -> clock.getAsLong());
         }
 
         void open() throws Exception {
@@ -336,7 +339,7 @@ public final class PlayerLinkTest {
 
         /** The rules on top of the real connection. No delay ever ends here. */
         PlayerRuntime runtime(boolean wasLive) throws Exception {
-            var around = new PlayerRuntime.Around(System::nanoTime, System::currentTimeMillis, () -> 0, (delay, work) -> () -> { });
+            var around = new PlayerRuntime.Around(() -> clock.getAsLong(), System::currentTimeMillis, () -> 0, (delay, work) -> () -> { });
             return on(() -> {
                 var runtime = new PlayerRuntime(opener(), around, () -> { }, Long.MAX_VALUE, wasLive);
                 runtime.observe(views::add);
@@ -405,6 +408,7 @@ public final class PlayerLinkTest {
         }
 
         @Override public void snapshot(Player.Snapshot snapshot) {
+            received = snapshot.receivedNanos();
             note("track " + snapshot.track().instance());
             inSnapshot.run();
         }
@@ -830,6 +834,27 @@ public final class PlayerLinkTest {
             client.send(Kind.NEXT);
             client.expect("browse: lost", "NEXT: NOT_SENT");
         }
+    }
+
+    @Test public void timeAlsoPassesWhileThePhoneSleeps() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        client.clock = () -> 7;
+        var peer = engine.connect(client);
+        client.watch();
+        peer.started(WATCH, 1);
+        client.expect("watch: track 1");
+        peer.ack(WATCH, 0);
+        client.inSnapshot = () -> assertEquals(7, client.received);
+        peer.event(WATCH, 1, 2);
+        client.expect("track 2");
+        peer.ack(WATCH, 1);
+        client.send(Kind.NEXT);
+        var asked = peer.command("{\"kind\":\"next\"}");
+        client.clock = () -> 7 + 5_000_000_000L; // The reply waited in the phone, and the timer slept.
+        peer.accept(asked);
+        client.expect("NEXT: UNKNOWN");
+        client.quiet();
     }
 
     @Test public void aStopGoesBesideAnOpenPlay() throws Exception {
