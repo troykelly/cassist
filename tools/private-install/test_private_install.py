@@ -1669,6 +1669,7 @@ class PrivateInstallTest(unittest.TestCase):
             tool.uid = os.geteuid() if mine else os.geteuid() + 1  # As if it belonged to root.
             self.assertEqual(tool.key_is_open(lan), expected)
         folder.chmod(0o700)
+        self.assertEqual(tool.key_is_open({**lan, 'state': str(folder / 'gone')}), [])
 
     def test_lan_off_says_what_it_has_really_seen(self):
         self.with_lan()
@@ -1693,6 +1694,16 @@ class PrivateInstallTest(unittest.TestCase):
         self.turn_on()  # At once.
         self.assertIsNone(self.record()['lan_off'])
         self.healthy_output()
+
+    def test_a_long_list_of_mounts_is_read_quickly(self):
+        rows = ['1 0 0:1 / / rw - ext4 x rw', *(f'{number} 1 0:{number} / /m/{number} rw - tmpfs x rw'
+                                                for number in range(2, 4000))]
+        (self.state / 'mountinfo').write_text('\n'.join(rows) + '\n')
+        tool, started = self.installer(), time.monotonic()
+        mounts = tool.mounts()
+        for number in range(2, 4000):
+            self.assertEqual(tool.visible(Path(f'/m/{number}/x'), mounts).number, str(number).encode())
+        self.assertLess(time.monotonic() - started, 10)  # Once 60 s and more: each look read the whole list.
 
     def test_what_a_hidden_home_folder_does_not_allow(self):
         self.install()
@@ -1777,7 +1788,7 @@ class PrivateInstallTest(unittest.TestCase):
         def escaped(path):
             return str(path).replace(' ', '\\040')
 
-        def weakness(*rows, words=words, entry=entry, drop=(), sees=()):
+        def weakness(*rows, words=words, entry=entry, drop=(), sees=(), before=()):
             """rows: (point, base, options, kind). Those of the unit come first."""
             unit = [(place, '/', 'ro', 'tmpfs') for place in (
                 '/run', '/dev', '/dev/shm', '/tmp', '/var/tmp', '/run/user', str(home), str(run))]
@@ -1788,7 +1799,7 @@ class PrivateInstallTest(unittest.TestCase):
                 table.append(f'2 1 0:1 /secret {escaped(home)}/.ssh ro - ext4 x rw')
             points = {'/': 1}
             for number, (point, base, options, kind) in enumerate(
-                    [row for row in unit if row[0] not in drop] + list(rows), 3):
+                    [*before, *(row for row in unit if row[0] not in drop), *rows], 3):
                 above = max((place for place in points if place != point and (str(point) + '/').startswith(
                     place.rstrip('/') + '/')), key=len)
                 parent = points.get(str(point)) or points[above]
@@ -1805,6 +1816,9 @@ class PrivateInstallTest(unittest.TestCase):
 
         def bound(path, base=None, options='ro'):
             return str(path), str(base or path), options, 'ext4'
+        # These folders are wherever the tests put their files, usually in /tmp.
+        temporary = {Path('/tmp'), Path('/var/tmp')} & set(private_install.real(self.music).parents)
+        elsewhere = 'TemporaryFileSystem' if temporary else 'ProtectSystem'
         self.assertEqual(weakness(), [])
         self.assertEqual(weakness(bound('/mnt/other')), [])  # What the machine has there, read-only.
         self.assertEqual(weakness(('/opt', '/', 'rw', 'tmpfs')), [])  # A new empty folder.
@@ -1812,7 +1826,7 @@ class PrivateInstallTest(unittest.TestCase):
                 *((bound(home / more), 'ProtectHome') for more in (
                     '.local', '.local/share', '.local/share/keyrings', '.ssh', 'x')),
                 (bound(Path(lan['state']) / 'inside', home / '.ssh'), 'ProtectHome'),  # In a shown folder.
-                (bound(self.music, home / '.ssh'), 'TemporaryFileSystem'),  # In the place of one; it is in /tmp here.
+                (bound(self.music, home / '.ssh'), elsewhere),  # In the place of one.
                 (bound(lan['state'], home / '.ssh'), 'ProtectHome'), (bound(home), 'ProtectHome'),
                 (bound('/opt', '/run/lower'), 'ProtectSystem'), (bound('/etc', options='rw'), 'ProtectSystem'),
                 (bound('/opt/s', '/run/docker.sock'), 'ProtectSystem'),
@@ -1835,15 +1849,59 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertEqual(weakness(bound(run / 'pulse', f'{run}/pulse//deleted'), entry=sound), [])
         drive = {**entry, 'mount': str(self.music), 'place': '/album'}  # It was removed.
         self.assertEqual(weakness(bound(self.music, '/album'), entry=drive), [])
-        self.assertEqual(weakness(bound(self.music, home / '.ssh'), entry=drive), ['TemporaryFileSystem'])
+        self.assertEqual(weakness(bound(self.music, home / '.ssh'), entry=drive), [elsewhere])
         with unittest.mock.patch.object(Installer, 'is_drive', return_value=True):  # Back, as another device.
             (self.state / 'mountinfo').write_text(
                 f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:99 /album {escaped(self.music)} rw - ext4 x rw\n')
             self.assertEqual(weakness(bound(self.music, '/album'), entry=drive), [])
-            self.assertEqual(weakness(bound(self.music, '/other'), entry=drive), ['TemporaryFileSystem'])
+            self.assertEqual(weakness(bound(self.music, '/other'), entry=drive), [elsewhere])
         (self.state / 'mountinfo').write_text(
             f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:1 /nested {escaped(self.music)}/nested rw - ext4 x rw\n')
         self.assertEqual(weakness(bound(self.music / 'nested', '/nested')), [])
+        # Music below a drive in /run/media, which some desktops use: systemd mounts it once more, read-only.
+        media = '/run/media/u/D'
+        (self.state / 'mountinfo').write_text(f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:98 / {media} rw - ext4 x rw\n')
+        plain = {**entry, 'lan': None, 'mount': media, 'place': '/Music', 'library': f'{media}/Music'}
+        none = (str(home), '/run/user', str(self.root), str(self.music), lan['state'])
+        rows = (media, '/', 'ro', 'ext4 98'), (f'{media}/Music', '/Music', 'ro', 'ext4 98')
+        listed = ('player', '--library', f'{media}/Music')
+        with unittest.mock.patch.object(Installer, 'is_drive', return_value=True):
+            self.assertEqual(weakness(*rows, words=listed, entry=plain, drop=none), [])
+            self.assertEqual(weakness(*rows, (f'{media}/Music', '/Other', 'ro', 'ext4 98'), words=listed, entry=plain,
+                                      drop=none), ['TemporaryFileSystem'])
+        # A drive that was removed, while its device is still mounted elsewhere: the service keeps both mounts.
+        media = '/media/u/D'
+        (self.state / 'mountinfo').write_text('1 0 0:1 / / rw - ext4 x rw\n2 1 0:98 / /mnt/same rw - ext4 x rw\n')
+        gone = {**entry, 'mount': media, 'place': '/Music', 'library': f'{media}/Music'}
+        listed = (*words[:2], f'{media}/Music', *words[3:])
+        kept = f'{media}/Music', '/Music', 'ro', 'ext4 98'
+        for drive_row, weak in (((media, '/', 'ro', 'ext4 98'), []),
+                                ((media, '/x', 'ro', 'ext4 98'), ['ProtectSystem']),
+                                ((media, '/', 'rw', 'ext4 98'), ['ProtectSystem'])):
+            self.assertEqual(weakness(drive_row, kept, words=listed, entry=gone, drop=(str(self.music),)), weak)
+        # The music folder is a link: systemd mounts it there, not where the link leads.
+        (self.state / 'mountinfo').write_text('1 0 0:1 / / rw - ext4 x rw\n')
+        link = self.home / 'Music link'
+        link.symlink_to(self.music)
+        linked = (*words[:2], str(link), *words[3:])
+        self.assertEqual(weakness(bound(link, self.music), words=linked, drop=(str(self.music),)), [])
+        self.assertEqual(weakness(bound(link, home / '.ssh'), words=linked, drop=(str(self.music),)), ['ProtectHome'])
+        # So can /dev/shm be.
+        with unittest.mock.patch.object(private_install, 'HIDDEN', (*private_install.HIDDEN, str(self.world / 'shm'))):
+            (self.world / 'shm').symlink_to('/run/for shared memory')
+            self.assertEqual(weakness(('/run/for shared memory', '/', 'rw', 'tmpfs')), [])
+            self.assertEqual(weakness((str(self.world / 'shm'), '/', 'rw', 'tmpfs')), [])
+        # A drive that was mounted later is writable. One that was so from the start was made so by another file.
+        (self.state / 'mountinfo').write_text(
+            '1 0 0:1 / / rw - ext4 x rw\n2 1 0:1 /disk /mnt/disk rw - ext4 x rw\n3 1 0:1 /proc /proc rw - proc x rw\n'
+            '4 1 0:1 /auto /mnt/auto rw - autofs x rw\n')
+        disk = '/mnt/disk', '/disk', 'rw', 'ext4'
+        self.assertEqual(weakness(disk), [])
+        self.assertEqual(weakness(before=[disk]), ['ProtectSystem'])
+        self.assertEqual(weakness(disk, disk), ['ProtectSystem'])  # Twice, but once on the machine.
+        self.assertEqual(weakness(before=[
+            ('/proc', '/proc', 'rw', 'proc'), ('/mnt/auto', '/auto', 'rw', 'autofs')]), [])
+        (self.state / 'mountinfo').write_text('1 0 0:1 / / rw - ext4 x rw\n')
         # Without network control the home folder can be read, but not changed.
         plain, off = words[:3], {**entry, 'lan': None}
         none = (str(home), '/run/user', str(self.root), str(self.music), lan['state'])
@@ -1884,6 +1942,17 @@ class PrivateInstallTest(unittest.TestCase):
         self.commit_all()
         self.install()
         self.assertFalse(self.installer().knows_lan(self.record()['active']['commit']))
+
+    def test_lan_on_again_makes_a_lost_state_folder(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        self.turn_on()
+        folder = Path(self.record()['active']['lan']['state'])
+        self.assertIn('Nothing to do', self.turn_on().output[-1])
+        folder.rmdir()
+        self.assertNotIn('Nothing to do', self.turn_on().output[-1])
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
 
     def test_a_restart_is_announced(self):
         self.assertNotIn('will be restarted', '\n'.join(self.install().output))
@@ -4536,7 +4605,8 @@ START = '''
 import os, socket, subprocess, sys
 here, home, run = sys.argv[1], os.environ["HOME"], os.environ["XDG_RUNTIME_DIR"]
 root = home + "/.local/share/cassist-private-player"
-for path in (root, home + "/Music/sub", home + "/state", home + "/.ssh", home + "/Other", run + "/pulse",
+for path in (root, home + "/Music/sub", home + "/.local/state/cassist-player", home + "/.ssh", home + "/Other",
+             run + "/pulse",
              home + "/.local/share/keyrings",
              "/home/other"):
     os.makedirs(path, exist_ok=True)
@@ -4566,7 +4636,7 @@ with open(here + "/settings", "r+") as stream:
 import threading
 threading.Timer(0.5, lambda: open("/dev/snd/pcmC1D0p", "x").close()).start()  # A sound card that is plugged in later.
 if os.path.exists(here + "/no-state"):
-    os.rmdir(home + "/state")
+    os.removedirs(home + "/.local/state/cassist-player")  # Before the first "lan on", ~/.local/state is missing too.
 if os.path.exists(here + "/watch"):
     exec(open(here + "/watch").read())
 for _ in range(int(sys.argv[3])):  # On the same network store, as for the commands of one unit.
@@ -4758,7 +4828,8 @@ class RealProtectionTest(unittest.TestCase):
         entry = {'commit': 'a' * 40, 'library': music or f'{home}/Music', 'mount': mount, 'place': place,
                  'device': 'default',
                  'sound': sound, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
-        entry['lan'] = {'address': '192.168.1.20', 'port': 8443, 'state': f'{home}/state'} if lan else None
+        entry['lan'] = {'address': '192.168.1.20', 'port': 8443, 'state': f'{home}/.local/state/cassist-player'
+                        } if lan else None
         if port:
             entry['ffmpeg'] = entry['aplay'] = f'{home}/shows-open-files'
         engine = root / 'current/cassist-engine'
@@ -4802,6 +4873,7 @@ class RealProtectionTest(unittest.TestCase):
                          *(('--bind', f'{here}/disk', '/home') if disk else ('--tmpfs', '/home')),
                          '--tmpfs', '/run', '--dir', '/run/systemd', '--tmpfs', '/tmp', '--tmpfs', '/var/tmp',
                          '--bind', here, here, '--dev', '/dev',
+                         *(('--tmpfs', '/media') if drive.startswith('/media/') else ()),
                          *(('--dir', drive, '--tmpfs', drive) if drive else ()),
                          '--dev-bind', '/dev/zero', '/dev/snd/pcmC0D0p', '--bind', '/proc', '/proc',
                          '--unshare-user', '--die-with-parent', '--clearenv',
@@ -4887,11 +4959,12 @@ class RealProtectionTest(unittest.TestCase):
         self.assertNotEqual(int(inside), os.stat('/proc/self/ns/net').st_ino)
 
     def test_with_network_control_the_home_folder_is_hidden(self):
-        show = ('cd "$HOME"; ls -A . /home | tr "\\n" " "; '
-                'for f in state Music .local/share/cassist-private-player .; do '
+        show = ('cd "$HOME"; ls -A . .local .local/state .local/share /home | tr "\\n" " "; '
+                'for f in .local/state/cassist-player Music .local/share/cassist-private-player .local/state .; do '
                 '[ -r "$f" ] || echo "no $f"; [ -w "$f" ] && echo "writes $f"; done; true')
         self.assertEqual(self.start('/bin/sh', '-c', show, lan=True),
-                         (0, '.: .local Music state  /home: player writes state\n'))
+                         (0, '.: .local Music  .local: share state  .local/share: cassist-private-player  '
+                             '.local/state: cassist-player  /home: player writes .local/state/cassist-player\n'))
         code, output = self.start('/bin/sh', '-c', show)
         self.assertEqual(code, 0)
         self.assertIn('.ssh', output)  # Without network control, as before: it can read, but not write.
@@ -4909,9 +4982,11 @@ class RealProtectionTest(unittest.TestCase):
         for more in ('/home/player/.local/more', '/root/more'):
             self.ends(92, lan=True, change=lambda settings, more=more: [*settings, ('TemporaryFileSystem', more)])
         # Also while there is nothing else in it: files that come later would be seen.
-        bare = START.replace('home + "/.ssh", home + "/Other", ', '').replace(
-            'home + "/.local/share/keyrings",', '').replace(
-            '"/home/other"', 'run').replace('home + "/shows-open-files"', 'run + "/pulse/x"')
+        bare = START
+        for old, new in (('home + "/.ssh", home + "/Other",', ''), ('home + "/.local/share/keyrings",', ''),
+                         ('"/home/other"', 'run'), ('home + "/shows-open-files"', 'run + "/pulse/x"')):
+            self.assertIn(old, bare)  # Or this would test nothing.
+            bare = bare.replace(old, new)
         with unittest.mock.patch.object(sys.modules[__name__], 'START', bare):
             self.ends(0, lan=True, disk=True)
             self.ends(92, lan=True, disk=True, change=instead(hidden, ('ProtectHome', 'read-only')))
@@ -4992,8 +5067,17 @@ class RealProtectionTest(unittest.TestCase):
                          (0, ['seen--version', '0', 'seen---version', '0', 'player', '1']))
 
     def test_without_the_state_folder_the_player_still_starts(self):
-        code, output = self.start('/bin/sh', '-c', '[ -e "$HOME/state" ] || echo gone', lan='missing')
+        code, output = self.start('/bin/sh', '-c', '[ -e "$HOME/.local/state" ] || echo gone', lan='missing')
         self.assertEqual((code, output), (0, 'gone\n'))
+        for gone in ('os.rmdir(home + "/.local/state/cassist-player")',  # Only the last folder.
+                     'import shutil; shutil.rmtree(home + "/.local")'):  # A new system: nothing at all.
+            less = START.replace('os.removedirs(home + "/.local/state/cassist-player")', gone)
+            self.assertNotEqual(less, START)
+            with self.subTest(gone), unittest.mock.patch.object(sys.modules[__name__], 'START', less):
+                self.ends(0, lan='missing')
+        # What else is there is still noticed.
+        self.ends(92, lan='missing', change=lambda settings: [
+            *settings, ('BindReadOnlyPaths', '/home/player/.local/share')])
 
     def test_what_the_service_can_do(self):
         code, output = self.start(sys.executable, '-I', '-S', '-c', INSIDE)
@@ -5029,7 +5113,8 @@ class RealProtectionTest(unittest.TestCase):
     def test_more_of_the_home_folder_is_seen_from_outside(self):
         """The systemd file that showed it may be gone by now."""
         wait = 'import time; print("up", flush=True); time.sleep(60)'
-        words = ('--library', '/home/player/Music', '--state', '/home/player/state', '--lan-listener')
+        words = ('--library', '/home/player/Music', '--state', '/home/player/.local/state/cassist-player',
+                 '--lan-listener')
         for more, weak in (((), []), (('/home/player/.local',), ['ProtectHome']),
                            (('/home/player/.local/share/keyrings',), ['ProtectHome']),
                            (('/home/other',), ['ProtectHome'])):
@@ -5046,11 +5131,38 @@ class RealProtectionTest(unittest.TestCase):
                     check=False, change=lambda settings, add=setting: [*settings, add])
                 with self.subTest(setting, lan=lan):
                     self.assertEqual(json.loads(output.split('\n')[1])[0], weak)
+        for more, weak in (((), []), ((('ReadWritePaths', '/mnt'),), ['ProtectSystem'])):  # Another drive.
+            _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words[:2], watch=WATCH, drive='/mnt',
+                                   check=False, change=lambda settings: [*settings, *more])
+            self.assertEqual(json.loads(output.split('\n')[1])[0], weak)
         _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words, watch=WATCH, lan=True, check=False,
                                change=lambda settings: [
                                    ('ProtectHome', 'read-only') if item[0] == 'ProtectHome' else item
                                    for item in settings])
         self.assertEqual(json.loads(output.split('\n')[1])[0], ['ProtectHome'])
+
+    def test_music_on_a_drive_is_no_weakness(self):
+        """Wherever the drive is, for its own folder and one below it, and through a link to that."""
+        state, link = '/home/player/.local/state/cassist-player', '/home/player/Linked'
+        wait = 'import time; print("up", flush=True); time.sleep(60)'
+        for drive in ('/media/player/D', '/run/media/player/D', '/home/player/D', '/mnt'):
+            for folder, place, linked in (('', '/', False), ('/Music', '/Music', False), ('/Music', '/Music', True)):
+                music = drive + folder
+                begin = START.replace('others = []\n', f'others = []\nos.makedirs({music!r}, exist_ok=True)\n'
+                                      + (f'os.symlink({music!r}, {link!r})\n' if linked else ''), 1)
+                library = link if linked else music
+                watch = WATCH.replace('entry = {"sound": "any"}', f'entry = {{"sound": "any", "mount": {drive!r}, '
+                                      f'"place": {place!r}}}').replace('running_weakness()', 'running_weakness(entry)')
+                self.assertNotIn('running_weakness()', watch)
+                for lan in (False, True):
+                    words = ('--library', library, *(('--state', state, '--lan-listener') if lan else ()))
+                    with self.subTest(library, drive=drive, lan=lan), unittest.mock.patch.object(
+                            sys.modules[__name__], 'START', begin):
+                        _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words, watch=watch, lan=lan,
+                                               check=False, drive=drive, music=library, mount=drive, place=place)
+                        self.assertEqual(json.loads(output.split('\n')[1])[0], [])
+                        if not drive.startswith('/run/'):  # There, the check refuses a tmpfs, which this drive is.
+                            self.ends(0, lan=lan, drive=drive, music=library, mount=drive, place=place)
 
     def test_folders_that_are_not_hidden_are_seen_from_outside(self):
         """Also where the machine's own folder is a tmpfs like the empty one that is missing."""
