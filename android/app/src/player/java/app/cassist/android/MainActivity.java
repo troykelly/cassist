@@ -117,6 +117,13 @@ public class MainActivity extends Activity {
             screen.other(R.string.later, () -> { home.leftoverLater = true; home.go(Home.Page.PLAYER); });
             return;
         }
+        if (home.page == Home.Page.PRIVACY) {
+            var screen = message("privacy", R.string.privacy_title, R.string.privacy_text);
+            if (screen == null) return;
+            findViewById(R.id.reach).setVisibility(View.INVISIBLE); // The text says it more exactly.
+            screen.primary(R.string.back, home::back);
+            return;
+        }
         if (view == null && home.page == Home.Page.SIMULATION) {
             var screen = message("simulation", R.string.simulation_title, R.string.simulation_text);
             if (screen == null) return;
@@ -130,7 +137,8 @@ public class MainActivity extends Activity {
         if (view == null) {
             var screen = message("start", R.string.connection_title, R.string.connection_text);
             if (screen != null) screen.primary(R.string.pair_open, () -> home.go(Home.Page.PAIR))
-                    .other(R.string.simulation_open, () -> home.go(Home.Page.SIMULATION));
+                    .other(R.string.simulation_open, () -> home.go(Home.Page.SIMULATION))
+                    .other(R.string.privacy_title, () -> home.go(Home.Page.PRIVACY));
             return;
         }
         switch (home.page) {
@@ -191,13 +199,14 @@ public class MainActivity extends Activity {
                 getString(R.string.options_text, pairing.origin(), ends))
                 .primary(R.string.back_to_player, home::back)
                 .other(R.string.pair_again, () -> home.go(Home.Page.PAIR))
-                .other(R.string.remove, () -> home.go(Home.Page.REMOVE));
+                .other(R.string.remove, () -> home.go(Home.Page.REMOVE))
+                .other(R.string.privacy_title, () -> home.go(Home.Page.PRIVACY));
     }
 
     /** Null if this very message is shown already. */
     MessageScreen message(String name, int title, int text) {
         if (!fresh(name + text, R.layout.message, title)) return null;
-        var next = new MessageScreen(findViewById(android.R.id.content), title, getString(text));
+        var next = new MessageScreen(findViewById(android.R.id.content), title, getText(text));
         screen = next;
         return next;
     }

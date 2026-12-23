@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Build the signed bundle for Google Play, look at it, and describe it. Uploads nothing.
+#
+#   android/build-release VERSION CODE NEW-FOLDER < PACKAGE-NAME
+#
+# VERSION is the CalVer of the release. CODE is the versionCode that the release has reserved.
+# The package name is private: it comes as one line on standard input and is never printed.
+# CASSIST_UPLOAD_KEYSTORE names a PKCS #12 file with the entry "upload", and
+# CASSIST_UPLOAD_PASSWORD holds its password. See android/play/README.md.
+#
+# Needs a clean checkout, Python 3.10 or later, and what check-app needs.
+set -euo pipefail
+umask 077
+[[ $# -eq 3 ]] || { echo 'usage: android/build-release VERSION CODE NEW-FOLDER < PACKAGE-NAME' >&2; exit 2; }
+version=$1 code=$2
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+sdk=${ANDROID_HOME:?Set ANDROID_HOME to an Android SDK}
+aapt2=${CASSIST_AAPT2:-"$sdk/build-tools/36.0.0/aapt2"}
+keystore=${CASSIST_UPLOAD_KEYSTORE:?Name the file with the upload key}
+: "${CASSIST_UPLOAD_PASSWORD:?Set the password of the upload key}"
+[[ -f $keystore ]] || fail 'There is no file with the upload key'
+keystore=$(cd "$(dirname "$keystore")" && pwd)/$(basename "$keystore")
+IFS= read -r package || fail 'Give the package name on standard input'
+[[ $package =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]] || fail 'This is not a package name'
+result=$PWD/$3
+[[ $3 != /* ]] || result=$3
+cd "$(dirname "$0")/.."
+
+# The rules for a version are those of the release. A code that Google Play has seen is used up.
+python3 -B - "$version" "$code" <<'PY' || fail 'Wrong version or code'
+import json, re, sys
+from release.android import ANDROID_MAX_CODE
+from release.versions import Version, platform_versions
+name, code = sys.argv[1:]
+if platform_versions(Version.parse(name)).android_version_name != name:
+    sys.exit('This is not the versionName of a release')
+used = json.load(open('android/play/uploads.json', encoding='utf-8'))['uploads']
+if not re.fullmatch('[1-9][0-9]{0,9}', code) or int(code) > ANDROID_MAX_CODE:
+    sys.exit('This is not a versionCode')
+if used and int(code) <= max(upload['versionCode'] for upload in used):
+    sys.exit('Google Play has had this versionCode, or a higher one')
+PY
+[[ -z $(git status --porcelain) ]] || fail 'The checkout has changes'
+commit=$(git rev-parse HEAD)
+# Until the owner has approved the policy with its contact, only a build with a made-up name is possible.
+if [[ $package != example.synthetic.* ]] && grep -q 'NOT SET</string>' android/app/src/player/res/values/privacy.xml; then
+    fail 'The privacy policy has no contact yet'
+fi
+
+mkdir -- "$result" || fail 'The folder for the result must be new'
+out=$(cd "$result" && pwd)
+# Anything that names the package goes to this private file only.
+log=$out/private.log
+cd android
+printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8 \
+    gradle/wrapper/gradle-wrapper.jar | sha256sum -c - > "$log"
+# The configuration cache would keep the name on the disk. The key does not reach Gradle.
+env -u CASSIST_UPLOAD_PASSWORD -u CASSIST_UPLOAD_KEYSTORE \
+    CASSIST_ANDROID_PACKAGE="$package" CASSIST_ANDROID_VERSION_NAME="$version" CASSIST_ANDROID_VERSION_CODE="$code" \
+    ./gradlew --no-daemon --console=plain --no-configuration-cache --no-build-cache --dependency-verification=strict \
+    :app:clean :app:checkNoLibrary :app:lintRelease :app:bundleRelease :app:packageReleaseUniversalApk \
+    < /dev/null >> "$log" 2>&1 || fail 'The build failed. Its log is in the private folder.'
+
+# Google Play makes its APKs from the bundle. This one is made from it in the same way, for a look and for tests.
+apk=$out/from-bundle-unsigned.apk
+cp app/build/outputs/apk_from_bundle/release/*.apk "$apk"
+./check-apk "$apk" >> "$log" 2>&1 || fail 'Unexpected permissions or components. See the private log.'
+about=$("$aapt2" dump badging "$apk")
+[[ $about == "package: name='$package' versionCode='$code' versionName='$version' "* ]] || fail 'Wrong name or version in the bundle'
+[[ $about != *application-debuggable* ]] || fail 'The bundle can be debugged'
+min=$(sed -nE "s/^(minSdkVersion|sdkVersion):'([0-9]+)'$/\2/p" <<< "$about")
+target=$(sed -n "s/^targetSdkVersion:'\([0-9]*\)'$/\1/p" <<< "$about")
+
+bundle=$out/cassist-$version.aab
+jarsigner -keystore "$keystore" -storetype PKCS12 -storepass:env CASSIST_UPLOAD_PASSWORD \
+    -sigalg SHA256withRSA -digestalg SHA-256 -signedjar "$bundle" \
+    app/build/outputs/bundle/release/app-release.aab upload >> "$log" 2>&1 || fail 'Signing failed. See the private log.'
+LC_ALL=C jarsigner -verify "$bundle" 2>> "$log" | grep -qx 'jar verified.' || fail 'The signature is not valid'
+certificate=$(LC_ALL=C keytool -printcert -jarfile "$bundle")
+bits=$(sed -n 's/^Subject Public Key Algorithm: \([0-9]*\)-bit RSA key$/\1/p' <<< "$certificate")
+[[ -n $bits && $bits -ge 2048 ]] || fail 'Google Play wants an RSA key of 2048 bits or more'
+[[ $certificate != *'CN=Android Debug'* ]] || fail 'This is a debug key'
+fingerprint=$(sed -n 's/^[[:space:]]*SHA256: //p' <<< "$certificate" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+
+python3 -B - "$bundle" "$commit" "$version" "$code" "$min" "$target" "$fingerprint" > "$out/bundle.json" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+path, commit, name, code, low, target, fingerprint = sys.argv[1:]
+if not re.fullmatch('[0-9a-f]{64}', fingerprint):
+    sys.exit('No fingerprint of the certificate')
+data = Path(path).read_bytes()
+print(json.dumps({'schema': 1, 'file': Path(path).name, 'sha256': hashlib.sha256(data).hexdigest(), 'size': len(data),
+                  'commit': commit, 'versionName': name, 'versionCode': int(code), 'minSdk': int(low),
+                  'targetSdk': int(target), 'uploadCertificateSha256': fingerprint}, indent=2))
+PY
+cat "$out/bundle.json"
+echo CASSIST_ANDROID_BUNDLE_OK

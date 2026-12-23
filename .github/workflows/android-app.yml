@@ -8,6 +8,10 @@ on:
       # The unit tests read these.
       - 'api/app-wire/local-player.examples.json'
       - 'custom_components/cassist/tests/upgrade_denial.json'
+      # The release build reads these.
+      - 'docs/privacy-policy.md'
+      - 'release/android.py'
+      - 'release/versions.py'
   push:
     branches: [main]
     paths:
@@ -16,6 +20,10 @@ on:
       # The unit tests read these.
       - 'api/app-wire/local-player.examples.json'
       - 'custom_components/cassist/tests/upgrade_denial.json'
+      # The release build reads these.
+      - 'docs/privacy-policy.md'
+      - 'release/android.py'
+      - 'release/versions.py'
 
 permissions:
   contents: read
@@ -43,3 +51,14 @@ jobs:
             test -f "$sdk/$part" || { echo "::error::The runner has no Android SDK part $part"; exit 1; }
           done
           JAVA_HOME=${JAVA_HOME_17_X64:?The runner has no JDK 17} exec android/check-app
+      # A made-up name and a key that ends with the job. The real app is never built here.
+      - name: Build the release as Google Play would get it
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME=$JAVA_HOME_17_X64 PATH=$JAVA_HOME_17_X64/bin:$PATH
+          export CASSIST_UPLOAD_KEYSTORE=$RUNNER_TEMP/throwaway.p12 CASSIST_UPLOAD_PASSWORD=throwaway
+          keytool -genkeypair -keystore "$CASSIST_UPLOAD_KEYSTORE" -storetype PKCS12 -storepass:env CASSIST_UPLOAD_PASSWORD \
+            -alias upload -keyalg RSA -keysize 4096 -validity 2 -dname 'CN=Throwaway'
+          echo example.synthetic.release | android/build-release 2026.12.23.1 2100000000 "$RUNNER_TEMP/bundle" || {
+            cat "$RUNNER_TEMP/bundle/private.log"; exit 1; }

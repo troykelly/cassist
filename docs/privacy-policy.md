@@ -1,0 +1,51 @@
+# Cassist privacy policy
+
+**Draft. Not published, and not approved.** Open: the contact address, and the date from which it is valid.
+
+This policy is about the Cassist app for Android. Aperim Pty Ltd makes the app and is
+responsible for it.
+
+## In short
+
+Cassist needs no account. It has no advertising and no tracking. It sends nothing to us.
+It connects only to your own music player, in your local network.
+
+## What stays on your phone
+
+When you pair with a player, the app stores its address, the data to recognise it, the key
+for access, what this phone may do, and the dates of the pairing. It also stores marks of
+the last codes you used, so that no code is sent twice. All this is encrypted. Android
+keeps the key for that. It is not part of backups, and it is not copied to a new phone.
+
+## What goes to your player
+
+The app sends the one-time code, the key for access, and what you choose: folders, tracks
+and commands. The player sends the names of your folders and tracks, and what is playing.
+The app keeps these names in memory only, and not on the storage of the phone. The
+connection is encrypted, and the app checks first that it is your player. If the address
+of the player is a name, your phone asks the name service of your network for it.
+
+## The simulated player
+
+It uses made-up music. It stores nothing and sends nothing.
+
+## What we can learn from others
+
+If you install the app from Google Play, Google handles that under its own policy. Google
+can show us numbers of installations and, if you allow it on your phone, reports of
+crashes. If you write to us, we get your message and your address, and use them to answer
+you.
+
+## How to delete it
+
+Choose “Remove this player” in the app, or uninstall the app. That deletes what the app
+stored. The player keeps its side of the pairing until you remove it there. Without that,
+the approval ends on the date that the app shows.
+
+## Changes
+
+If the app begins to handle data in another way, we change this policy first.
+
+## Questions
+
+Write to Aperim Pty Ltd: NOT SET

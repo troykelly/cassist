@@ -2,7 +2,7 @@
 
 **Internal review draft.** Baseline: `93e102b72f4fa47d92d585fabe8c4d095c74d96b01d524969474f63d9e0c9490`
 ([PR #194](https://github.com/troykelly/cassist/pull/194)). Pair this with the
-[English privacy draft](privacy-policy-draft.md). The baseline is not a Play
+[English privacy draft](privacy-policy.md). The baseline is not a Play
 artifact. This inventory separates source behavior from future requirements;
 it is not a completed Data Safety form or a live service audit.
 
