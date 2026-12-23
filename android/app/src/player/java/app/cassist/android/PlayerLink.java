@@ -142,6 +142,11 @@ final class PlayerLink implements Player.Link {
     private Browsing browsing;
     private boolean over;
     private CompletableFuture<Void> closing;
+    private ScheduledFuture<?> limit;
+    /** The reader has ended, and with it the connection. */
+    private boolean ended;
+    /** After close() the reader only waits for the end. */
+    private volatile boolean leaving;
 
     private PlayerLink(WatchSocket socket, String instance, Player.Events events, Executor lane, LongSupplier nanos) {
         this.socket = socket;
@@ -263,21 +268,16 @@ final class PlayerLink implements Player.Link {
     @Override public CompletableFuture<Void> close() {
         if (closing != null) return closing;
         closing = new CompletableFuture<>();
-        if (!over) {
+        if (ended) closing.complete(null);
+        else if (!over) { // otherwise the reader is about to end
             var open = finish();
+            leaving = true;
+            // A silent engine or a writer that is stuck must not keep the socket.
+            limit = socket.expireAfter(CLOSE_MS);
+            writer.execute(socket::goodbye);
+            writer.shutdown();
             for (var request : open) request.lost();
         }
-        // A writer that is stuck must not keep the socket.
-        var limit = socket.expireAfter(CLOSE_MS);
-        Runnable last = () -> {
-            socket.goodbye();
-            limit.cancel(false);
-            try { lane.execute(() -> closing.complete(null)); }
-            catch (RejectedExecutionException gone) { /* The app is ending. */ }
-        };
-        // After a loss the writer is already shut down, and there is nobody to say goodbye to.
-        try { writer.execute(last); } catch (RejectedExecutionException ended) { limit.cancel(false); socket.close(); closing.complete(null); }
-        writer.shutdown();
         return closing;
     }
 
@@ -350,6 +350,7 @@ final class PlayerLink implements Player.Link {
         boolean broken = false;
         try {
             for (String raw; (raw = socket.read()) != null;) {
+                if (leaving) continue;
                 long received = nanos.getAsLong();
                 var message = PlayerWire.message(raw, received);
                 lane.execute(() -> {
@@ -364,9 +365,10 @@ final class PlayerLink implements Player.Link {
         } catch (IOException | RuntimeException ended) {
             // Lost, or the app is ending: the connection is of no use any more.
         } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+        if (leaving) socket.drain();
         socket.close();
         boolean malformed = broken;
-        try { lane.execute(() -> lose(malformed)); } catch (RejectedExecutionException gone) { writer.shutdown(); }
+        try { lane.execute(() -> end(malformed)); } catch (RejectedExecutionException gone) { writer.shutdown(); }
     }
 
     private void handle(PlayerWire.Message message, long received) throws IOException {
@@ -427,6 +429,13 @@ final class PlayerLink implements Player.Link {
             });
         }
         return open;
+    }
+
+    private void end(boolean malformed) {
+        ended = true;
+        lose(malformed);
+        if (limit != null) limit.cancel(false);
+        if (closing != null) closing.complete(null);
     }
 
     private void lose(boolean malformed) {

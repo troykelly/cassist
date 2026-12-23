@@ -125,7 +125,10 @@ final class Player {
         CompletableFuture<Reply> command(Command command);
         /** One page; without an identifier that of the library root. Fails with RequestFailed. */
         CompletableFuture<Page> browse(String id, String cursor);
-        /** For good. Open commands become UNKNOWN. Completes when the socket is closed. */
+        /**
+         * For good. Open commands become UNKNOWN. Completes when the engine has ended the connection
+         * too, or after 2 seconds: until then it can refuse another one.
+         */
         CompletableFuture<Void> close();
     }
 

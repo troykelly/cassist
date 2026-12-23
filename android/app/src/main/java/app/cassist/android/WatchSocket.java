@@ -62,6 +62,7 @@ final class WatchSocket implements AutoCloseable {
     private volatile boolean offered, abandoned; // The credentials may have left; nobody wants this any more.
     private long firstByteNanos;
     private int controlLimit, controls; // 0: no limit
+    private boolean saidGoodbye; // guarded by this
     private long controlsSince;
     private final byte[] message = new byte[MAX_INPUT];
     private final byte[] control = new byte[125];
@@ -303,10 +304,15 @@ final class WatchSocket implements AutoCloseable {
                 (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII)));
     }
 
-    /** Ends the connection politely. The caller bounds the time. */
+    /** Says that this is the end. The caller bounds the time, and the reader waits for the peer's end. */
     void goodbye() {
-        try { send(8, new byte[]{3, (byte) 232}, 2); } catch (IOException gone) { /* Then it is closed already. */ }
-        close();
+        try { send(8, new byte[]{3, (byte) 232}, 2); } catch (IOException gone) { close(); }
+    }
+
+    /** Only for the reader, after goodbye(): returns when the peer has ended the connection. */
+    void drain() {
+        try { while (input.read(message) >= 0) { /* Nobody wants it any more. */ } }
+        catch (IOException gone) { /* Also an end. */ }
     }
 
     /** Fresh handshake on an already connected, caller-owned socket. No application bytes. */
@@ -464,6 +470,10 @@ final class WatchSocket implements AutoCloseable {
 
     private synchronized void send(int op, byte[] bytes, int count) throws IOException {
         requireLive();
+        if (op >= 8) {
+            if (saidGoodbye) return; // No control frame may follow it.
+            saidGoodbye = op == 8;
+        }
         int header = count < 126 ? 2 : 4;
         byte[] frame = new byte[header + 4 + count];
         frame[0] = (byte)(128 | op);

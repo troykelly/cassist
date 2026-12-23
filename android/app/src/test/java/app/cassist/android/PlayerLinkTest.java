@@ -227,8 +227,19 @@ public final class PlayerLinkTest {
         /** All that still comes, until the connection ends. */
         List<String> rest() throws IOException {
             var all = new ArrayList<String>();
-            for (String one; (one = read()) != null;) all.add(one);
+            for (String one; (one = read()) != null;) {
+                all.add(one);
+                if (one.equals("close 1000")) leave();
+            }
             return all;
+        }
+
+        /** Answers a goodbye as the real player does. */
+        void leave() {
+            try {
+                frame(0x88, new byte[]{3, (byte) 232});
+                tls.shutdownOutput();
+            } catch (IOException gone) { /* The app did not wait. */ }
         }
 
         Asked asked(String operation) throws IOException {
@@ -1168,6 +1179,46 @@ public final class PlayerLinkTest {
         client.quiet();
         // The network is free for the next connection.
         engine.connect(client);
+    }
+
+    @Test public void waitsUntilThePlayerHasSeenTheEnd() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var peer = engine.connect(client);
+        client.end();
+        assertEquals("close 1000", peer.read());
+        // What was on its way still comes, whatever it is. It gets no answer and changes nothing.
+        peer.send("{}");
+        peer.frame(0x89, new byte[0]);
+        peer.leave();
+        client.expect("close: done");
+        assertEquals(List.of(), peer.rest());
+        client.quiet();
+    }
+
+    @Test public void aFastReturnMeetsNoOldConnection() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        var runtime = client.runtime(false);
+        var peer = engine.handshake();
+        peer.upgrade();
+        peer.send(HELLO);
+        peer.asked(PlayerWire.WATCH); // So this pairing was never live, and one refusal would stop the app.
+        client.on(() -> { runtime.stop(); runtime.start(); return null; });
+        assertEquals("close 1000", peer.read());
+        engine.server.setSoTimeout(500); // Less than the 2 seconds after which the app gives up.
+        try {
+            engine.server.accept().close();
+            fail("The player would refuse this connection with 429");
+        } catch (SocketTimeoutException good) { /* The app waits. */ }
+        engine.server.setSoTimeout(PATIENCE_MS);
+        peer.leave();
+        var next = engine.handshake();
+        next.upgrade();
+        next.send(HELLO);
+        next.started(WATCH, 1);
+        client.until(PlayerView.Access.LIVE);
+        client.on(() -> { runtime.stop(); return null; });
     }
 
     @Test public void closesAfterALoss() throws Exception {
