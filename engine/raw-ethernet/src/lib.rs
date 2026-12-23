@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Raw Ethernet frames of one protocol on one network interface, for Linux.
+//!
+//! AVB does not use IP, so the engine needs a packet socket. The safe crates that it has do
+//! not offer one with the VLAN tag of a received frame. The engine forbids unsafe code, so
+//! the few calls that need it are here, and nothing else is. It needs `CAP_NET_RAW`.
+
+#![cfg(target_os = "linux")]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use std::{
+    ffi::{c_int, c_void, CString},
+    io,
+    mem::{size_of, size_of_val, zeroed},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    time::Duration,
+};
+
+pub type Mac = [u8; 6];
+
+/// Destination, source and protocol.
+const HEADER: usize = 14;
+
+pub struct Socket {
+    fd: OwnedFd,
+    index: c_int,
+    mac: Mac,
+}
+
+/// The header of a received frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    pub destination: Mac,
+    pub source: Mac,
+    /// Bytes of payload, with any padding.
+    pub length: usize,
+    /// Priority and number, as in the tag. `None` if the frame had none.
+    pub vlan: Option<u16>,
+}
+
+fn check(result: c_int) -> io::Result<c_int> {
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+impl Socket {
+    /// Gets only frames of this protocol, and only from this interface.
+    pub fn open(interface: &str, protocol: u16) -> io::Result<Self> {
+        let name = CString::new(interface)?;
+        // SAFETY: `name` is a C string that lives through the call.
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        if index == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let index = c_int::try_from(index).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // Protocol 0: nothing arrives before `bind` has set the interface.
+        // SAFETY: no pointers.
+        let fd = check(unsafe {
+            libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0)
+        })?;
+        // SAFETY: `fd` is open, new, and owned by nobody else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: a plain C struct of integers, for which all zeroes is a value.
+        let mut address: libc::sockaddr_ll = unsafe { zeroed() };
+        address.sll_family = libc::AF_PACKET as u16;
+        address.sll_protocol = protocol.to_be();
+        address.sll_ifindex = index;
+        let mut size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        // SAFETY: the pointer and the size describe `address`, which outlives the call.
+        check(unsafe { libc::bind(fd.as_raw_fd(), (&raw const address).cast(), size) })?;
+        // SAFETY: the kernel writes at most `size` bytes to `address`; both outlive the call.
+        check(unsafe {
+            libc::getsockname(fd.as_raw_fd(), (&raw mut address).cast(), &raw mut size)
+        })?;
+        if address.sll_halen != 6 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let [a, b, c, d, e, f, ..] = address.sll_addr;
+        let socket = Self {
+            fd,
+            index,
+            mac: [a, b, c, d, e, f],
+        };
+        // Linux takes the tag out of the frame. This gives it back beside the frame.
+        socket.option(libc::SOL_PACKET, libc::PACKET_AUXDATA, &1)?;
+        Ok(socket)
+    }
+
+    /// The address of the interface.
+    pub fn mac(&self) -> Mac {
+        self.mac
+    }
+
+    fn option<T: Plain>(&self, level: c_int, name: c_int, value: &T) -> io::Result<()> {
+        // SAFETY: the pointer and the size describe `value`, which outlives the call. The
+        // kernel only reads it, and `Plain` allows only plain C values.
+        check(unsafe {
+            libc::setsockopt(
+                self.fd.as_raw_fd(),
+                level,
+                name,
+                std::ptr::from_ref(value).cast(),
+                size_of::<T>() as libc::socklen_t,
+            )
+        })
+        .map(|_| ())
+    }
+
+    /// Also gets frames to this group. The kernel ends that when the socket closes.
+    pub fn join(&self, group: Mac) -> io::Result<()> {
+        let mut address = [0; 8];
+        address[..6].copy_from_slice(&group);
+        let request = libc::packet_mreq {
+            mr_ifindex: self.index,
+            mr_type: libc::PACKET_MR_MULTICAST as u16,
+            mr_alen: 6,
+            mr_address: address,
+        };
+        self.option(libc::SOL_PACKET, libc::PACKET_ADD_MEMBERSHIP, &request)
+    }
+
+    /// For the queues of the kernel. Not the priority in the tag, which is in the frame.
+    pub fn set_priority(&self, priority: u8) -> io::Result<()> {
+        self.option(libc::SOL_SOCKET, libc::SO_PRIORITY, &c_int::from(priority))
+    }
+
+    /// How long `receive` waits. Zero means for ever.
+    pub fn set_timeout(&self, wait: Duration) -> io::Result<()> {
+        let value = libc::timeval {
+            tv_sec: wait.as_secs().try_into().unwrap_or(libc::time_t::MAX),
+            tv_usec: wait.subsec_micros().into(),
+        };
+        self.option(libc::SOL_SOCKET, libc::SO_RCVTIMEO, &value)
+    }
+
+    /// Sends a whole frame that begins with its Ethernet header.
+    pub fn send(&self, frame: &[u8]) -> io::Result<()> {
+        // SAFETY: the pointer and the length describe `frame`, which outlives the call.
+        let sent =
+            unsafe { libc::send(self.fd.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0) };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Puts the payload of the next frame into `into`. `None` if the time ran out, or if the
+    /// frame was our own or longer than `into`.
+    pub fn receive(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
+        let mut header = [0u8; HEADER];
+        // Words, so that it is aligned for the control messages.
+        let mut control = [0u64; 16];
+        let mut parts = [
+            libc::iovec {
+                iov_base: header.as_mut_ptr().cast::<c_void>(),
+                iov_len: header.len(),
+            },
+            libc::iovec {
+                iov_base: into.as_mut_ptr().cast::<c_void>(),
+                iov_len: into.len(),
+            },
+        ];
+        // SAFETY: plain C structs of integers and pointers, for which all zeroes is a value.
+        let (mut from, mut message): (libc::sockaddr_ll, libc::msghdr) =
+            unsafe { (zeroed(), zeroed()) };
+        message.msg_name = (&raw mut from).cast();
+        message.msg_namelen = size_of_val(&from) as libc::socklen_t;
+        message.msg_iov = parts.as_mut_ptr();
+        message.msg_iovlen = parts.len() as _;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = size_of_val(&control) as _;
+        // SAFETY: every pointer in `message` goes to a buffer above or to `into`, with its
+        // true length, and all of them outlive the call.
+        let got = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut message, 0) };
+        let Ok(got) = usize::try_from(got) else {
+            let error = io::Error::last_os_error();
+            return match error.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(None),
+                _ => Err(error),
+            };
+        };
+        if got < HEADER
+            || from.sll_pkttype == libc::PACKET_OUTGOING
+            || message.msg_flags & libc::MSG_TRUNC != 0
+        {
+            return Ok(None);
+        }
+        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = header;
+        Ok(Some(Received {
+            destination: [a, b, c, d, e, f],
+            source: [g, h, i, j, k, l],
+            length: got - HEADER,
+            vlan: tag(&message),
+        }))
+    }
+}
+
+/// `message` must be as `recvmsg` left it, with its control buffer still there.
+fn tag(message: &libc::msghdr) -> Option<u16> {
+    // SAFETY: the kernel has set the control buffer and its length.
+    let mut item = unsafe { libc::CMSG_FIRSTHDR(message) };
+    while !item.is_null() {
+        // SAFETY: `CMSG_FIRSTHDR` and `CMSG_NXTHDR` give null or a whole header inside the
+        // buffer, which is aligned for it.
+        let head = unsafe { &*item };
+        // SAFETY: no access, only a computed length.
+        let whole = unsafe { libc::CMSG_LEN(size_of::<libc::tpacket_auxdata>() as u32) };
+        if head.cmsg_level == libc::SOL_PACKET
+            && head.cmsg_type == libc::PACKET_AUXDATA
+            && head.cmsg_len as usize >= whole as usize
+        {
+            // SAFETY: the length says that a whole value is there. It may be unaligned.
+            let data: libc::tpacket_auxdata = unsafe {
+                libc::CMSG_DATA(item)
+                    .cast::<libc::tpacket_auxdata>()
+                    .read_unaligned()
+            };
+            return (data.tp_status & libc::TP_STATUS_VLAN_VALID != 0).then_some(data.tp_vlan_tci);
+        }
+        // SAFETY: `item` came from the same message.
+        item = unsafe { libc::CMSG_NXTHDR(message, item) };
+    }
+    None
+}
+
+impl AsFd for Socket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+/// Plain C values that a socket option can have.
+trait Plain {}
+impl Plain for c_int {}
+impl Plain for libc::timeval {}
+impl Plain for libc::packet_mreq {}
