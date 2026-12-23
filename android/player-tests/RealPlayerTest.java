@@ -10,6 +10,7 @@ import java.net.StandardSocketOptions;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
@@ -584,7 +585,11 @@ public final class RealPlayerTest {
                     "--ffmpeg", ffmpeg, "--aplay", root.resolve("bin/aplay").toString(),
                     "--state", root.resolve("state").toString(), "--lan-address", address))
                     .redirectErrorStream(true).redirectOutput(log.toFile()).start();
-            Files.writeString(root.resolve("player.pid"), Long.toString(process.pid()));
+            // For the script's clean-up: the number, and the start time that tells whose number it is.
+            String stat = Files.readString(Path.of("/proc", Long.toString(process.pid()), "stat"));
+            String started = stat.substring(stat.lastIndexOf(')') + 2).split(" ")[19];
+            Path draft = Files.writeString(root.resolve("player.pid.new"), process.pid() + " " + started + "\n");
+            Files.move(draft, root.resolve("player.pid"), StandardCopyOption.ATOMIC_MOVE);
             until(() -> {
                 check(process.isAlive(), "the player ended at its start");
                 Map<String, Object> status = status();

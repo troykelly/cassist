@@ -13,27 +13,18 @@ case $# in
     *) fail 'needs the path of a built cassist-engine' ;;
 esac
 engine=$(realpath -e -- "$1")
-# The player's own checks and the clean-up below go by this name and path.
+# The player's own checks go by this name.
 [[ $(basename -- "$engine") == cassist-engine && -x $engine ]] || fail 'the program must be called cassist-engine'
+# shellcheck source=android/player-tests/processes.sh
+. "$repo/android/player-tests/processes.sh"
+"$repo/android/player-tests/check-processes"
 
 root=$(mktemp -d /tmp/cassist-android-player.XXXXXXXX)
 case "$root" in /tmp/cassist-android-player.????????) ;; *) exit 1 ;; esac
 [ "$(realpath -- "$root")" = "$root" ]
-test_pid='' holder=''
-
-# Is this process still ours? A number alone could belong to another one by now.
-runs() { [ -n "$1" ] && [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$2" ]; }
-end() {
-    runs "$1" "$2" || return 0
-    kill -CONT "$1" 2>/dev/null || true
-    kill -TERM "$1" 2>/dev/null || true
-    for _ in {1..100}; do runs "$1" "$2" || return 0; sleep 0.05; done
-    kill -KILL "$1" 2>/dev/null || true
-    for _ in {1..100}; do runs "$1" "$2" || return 0; sleep 0.05; done
-    printf 'check-player: process %s did not end\n' "$1" >&2
-}
+test_pid='' holder='' holder_started=''
 clean_up() {
-    local status=$?
+    local status=$? number begun left=
     trap '' HUP INT TERM
     if [ -n "$test_pid" ]; then
         # Our own child, not yet waited for: so its number is still its own.
@@ -41,14 +32,21 @@ clean_up() {
         wait "$test_pid" 2>/dev/null || true
     fi
     # The kernel ends the player together with the Java process. This is the second lock.
-    if [ -f "$root/player.pid" ]; then end "$(cat "$root/player.pid")" "$engine"; fi
-    end "$holder" "$sleeper"
+    if [ -f "$root/player.pid" ]; then
+        read -r number begun < "$root/player.pid" || true
+        end "$number" "$begun" "$root/state" || left=1
+    fi
+    if [ -n "$holder" ]; then end "$holder" "$holder_started" sleep || left=1; fi
+    if [ -n "$left" ]; then
+        # Never delete it under a player that still runs.
+        printf 'check-player: something may still run, so %s was kept\n' "$root" >&2
+        exit 1
+    fi
     # The player write-protects its state folder.
     if [ -d "$root/state" ]; then chmod -R u+rwX -- "${root:?}/state" || true; fi
     rm -rf -- "${root:?}" || status=1
     exit "$status"
 }
-sleeper=$(realpath -e -- "$(command -v sleep)")
 trap clean_up EXIT
 trap 'exit 1' HUP INT TERM
 
@@ -110,8 +108,9 @@ exec {ready}< <(exec unshare --map-current-user --keep-caps -n sh -ec '
     echo $$
     exec sleep 900 > /dev/null' 2> /dev/null)
 if read -r -t 20 -u "$ready" holder; then
+    holder_started=$(started "$holder") || true
     # It wrote its number just before it became the sleep.
-    for _ in {1..100}; do runs "$holder" "$sleeper" && break; sleep 0.05; done
+    for _ in {1..100}; do [ "$(state "$holder" "$holder_started" sleep)" = unclear ] || break; sleep 0.05; done
     enter=(nsenter --preserve-credentials -U -n -t "$holder" --)
     "${enter[@]}" true 2> /dev/null || enter=()
 fi
