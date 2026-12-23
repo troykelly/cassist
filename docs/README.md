@@ -108,10 +108,24 @@ for versioning, deployment and publication rules.
 - Run many programmes at once, each to its own mix of devices. Refuse a new one
   only when measured resources do not suffice, name the resource, and let what
   already plays go on. No fixed number of programmes, sources or outputs.
-- **Google Cast in:** be a target that other senders can cast to. Without Google's
-  certification, expect ordinary Android apps and a normally started Chrome to
-  refuse it. Name only senders that were tested. Never write "works with Google
-  Cast" or that people can cast from any app.
+- **Google Cast, the goal in the owner's words:** "we must appear identical to a
+  normal Google Cast device when something looks to cast to it. Our Cast management
+  must work perfectly, things like creating speaker groups - managing them -
+  broadcasting in sync audio - all flawless."
+- **Google Cast in, the limit that we know:** ordinary apps of Google and others, and
+  a normally started Chrome, are expected to refuse a target without Google's
+  certification. Never use a key or certificate of a real device. Name only senders
+  that were tested. Never write "works with Google Cast" or that people can cast
+  from any app.
+- **Speaker groups made by Cassist:** create, name, change and remove a group, and
+  play to it in sync. It is several outputs on one bus, of different kinds if wanted.
+  Groups that are saved in Google Home are another thing:
+  [they are changed there](cast-groups.md), and Cassist can play to them.
+- **Diagnostics for every output.** The owner: "when we are casting to other devices
+  (speakers, displays, etc) we should be gathering telemetry so we can report issues
+  to the user." Say in plain words what is wrong with which device, since when, and
+  what helps, in the web interface, the app and Home Assistant. It stays in the
+  engine. Nothing goes to the cloud without the separate opt-in.
 - **Google Cast out:** synchronised with multicast and the other outputs. The engine
   itself finds the devices and starts the cast, without a browser or phone as
   sender. Discover, target and manage Google Cast Speaker Groups, including

@@ -35,6 +35,8 @@ bulletproof, robust router. The outputs are always monotonic and never faulter."
 - **An output never falters.** Missing sound becomes silence or a fade in its own
   time, not a stop. A fault in one input, route or device stays there. Test each of
   these with a recording of the output, not only with states.
+- **An output reports how it is,** from its own evidence: reachable or not, in sync or
+  by how much not, losses, restarts, and since when. This stays local, for the user.
 - **What can still end an output:** a person, the device itself, or a standard that
   forbids sending. Then only that output ends; its bus and the others go on.
 
