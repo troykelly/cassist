@@ -115,6 +115,10 @@ class TextsTest(unittest.TestCase):
         self.assertEqual(manifest["integration_type"], "device")
         self.assertEqual((manifest["domain"], manifest["config_flow"]), ("cassist", True))
 
+    def test_the_release_can_read_the_version_of_the_pairing_file(self):
+        text = (HERE / "storage.py").read_text(encoding="utf-8")
+        self.assertRegex("\n".join(re.findall(r"^_VERSION\b.*$", text, re.MULTILINE)), r"\A_VERSION = [1-9][0-9]*\Z")
+
     def test_brand_images_are_what_home_assistant_asks_for(self):
         sizes = {}
         for path in (HERE / "brand").iterdir():
