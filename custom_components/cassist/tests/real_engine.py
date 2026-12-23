@@ -176,7 +176,8 @@ class RealEngine:
         async def sending(link, one):
             sent = {name: value for name, value in (
                 ("kind", one.kind), ("id", one.id), ("positionMs", one.position_ms),
-                ("trackInstance", one.track_instance), ("percent", one.percent)) if value is not None}
+                ("trackInstance", one.track_instance), ("percent", one.percent),
+                ("mode", one.mode), ("on", one.on)) if value is not None}
             self.commands.append(sent)
             reply = await command(link, one)
             if reply.outcome == "not_sent":

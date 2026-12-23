@@ -404,7 +404,7 @@ the receiver, two of them made brighter. They are the project's own drawing, und
 integration. The word is set in Liberation Sans Bold; no font file is included.
 
 `test_real_engine.py` runs 34 of the end-to-end tests once more against the real
-player. Another one sets the volume from both sides, and one plays real FLAC and MP3 files
+player. Two more set the volume, and repeat and shuffle, from both sides, and one plays real FLAC and MP3 files
 through the installed `/usr/bin/ffmpeg`, checks what the sound card would get, and that the
 names in the files are shown. The check above builds no
 engine, so it only says that they did not run. The
