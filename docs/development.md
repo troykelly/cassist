@@ -312,16 +312,17 @@ It also runs the tests of the [local player](home-assistant.md):
 
 | File | Smallest number of tests | Proves |
 | --- | --- | --- |
-| `test_player_wire.py`, `test_player_link.py` | 10, 92 | The connection, against a fake engine made from the contract's examples |
-| `test_texts.py` | 8 | One text for each outcome, all from `strings.json` |
-| `test_media_player.py`, `test_sensor.py` | 26, 8 | The entities on a real Core, over a synthetic runtime |
-| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 74, 57 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
-| `test_storage.py`, `test_config_flow.py` | 77, 57 | The pairing file and the pairing window |
-| `test_end_to_end.py` | 10 | All parts together on a real Core, from pairing to removal, against the fake engine |
+| `test_player_wire.py`, `test_player_link.py` | 11, 92 | The connection, against a fake engine made from the contract's examples |
+| `test_texts.py` | 9 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes |
+| `test_media_player.py`, `test_sensor.py` | 26, 9 | The entities on a real Core, over a synthetic runtime |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 80, 58 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
+| `test_end_to_end.py` | 18 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
 | `test_unreadable_file.py` | 4 | A pairing file that cannot be read: the way out and its repair |
 | `test_orphaned_key.py` | 10 | Cassist's files deleted before the player: the key goes later, and a repair says so |
+| `test_sound.py` | 2 | The judgement about sound in `test_real_engine.py` notices wrong, missing and repeated tracks |
 | `test_plugin_setup.py` | 1 | Core loads the real manifest and platforms. Plugin profile only |
 
 `bin/ha-client-check` names every test file with its smallest number of tests.
@@ -334,8 +335,18 @@ Assistant's own validator, from the official image of that Core release, named b
 its digest. The container has no network and a read-only view of the integration.
 None of these tests uses a real engine, a browser or a Home Assistant server.
 
-`test_real_engine.py` runs 26 of the end-to-end tests once more against the real
-player. The check above builds no engine, so it only says that they did not run.
+Home Assistant takes the icon and logo from `custom_components/cassist/brand/`.
+`tools/ha-brand/render.py` draws them again from simple shapes and the colours of
+the receiver, two of them made brighter. They are the project's own drawing, under the same licence as the
+integration. The word is set in Liberation Sans Bold; no font file is included.
+
+`test_real_engine.py` runs 34 of the end-to-end tests once more against the real
+player. One more test plays real FLAC and MP3 files through the installed
+`/usr/bin/ffmpeg` and checks what the sound card would get. The check above builds no
+engine, so it only says that they did not run. The
+[hosted check with the real player](../.github/workflows/ha-real-player.yml) builds one
+and runs them on both Core versions, for every change of the engine, the app protocol or
+the integration. It fails if they cannot start, if one is skipped or if there are too few.
 With a built engine, run them by hand from the top of the checkout:
 
 ```sh
@@ -344,7 +355,8 @@ CASSIST_SYNTHETIC_PLAYER=/path/to/cassist-engine \
 ```
 
 It ends with `CASSIST_HA_REAL_PLAYER_OK` and the number of tests, or with an error.
-It uses one computer, loopback, and stand-ins for the decoder and the sound card.
+It uses one computer, loopback, and stand-ins for the sound card and, in all but the one
+test, the decoder.
 The tests that need a lost reply, a refusal at will or a certain moment inside the
 engine stay with the fake engine; the file lists them.
 
