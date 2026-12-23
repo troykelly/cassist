@@ -19,6 +19,7 @@ mod owner;
 mod protocol;
 pub(crate) mod remote;
 mod server;
+mod source;
 
 use crate::speaker_stream::Address;
 use std::{
@@ -61,6 +62,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     match command {
         Some("backup") => return backup::command::run(args.skip(1)),
         Some("restore") => return backup::restore::run(args.skip(1)),
+        Some("source") => return source::run(args.skip(1)),
         _ => {}
     }
     if let Some(command) = command.and_then(owner::Command::named) {
@@ -118,6 +120,8 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
 
 struct ServeOptions {
     library: PathBuf,
+    /// Where the source process keeps its copies.
+    copies: Option<PathBuf>,
     audio: audio::Config,
     /// Network control. Off without its options.
     lan: Option<LanOptions>,
@@ -143,6 +147,7 @@ enum LanListener {
 fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOptions, &'static str> {
     let (mut library, mut device, mut ffmpeg, mut aplay) = (None, None, None, None);
     let mut speakers = None;
+    let mut copies = None;
     let (mut state, mut lan_address, mut lan_listener) = (None, None, None);
     while let Some(name) = args.next() {
         let slot = match name.to_str() {
@@ -151,6 +156,7 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             Some("--ffmpeg") => &mut ffmpeg,
             Some("--aplay") => &mut aplay,
             Some("--speakers") => &mut speakers,
+            Some("--source-cache") => &mut copies,
             Some("--state") => &mut state,
             Some("--lan-address") => &mut lan_address,
             Some("--lan-listener") => &mut lan_listener,
@@ -177,6 +183,10 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
     };
     Ok(ServeOptions {
         library: absolute(library)?,
+        copies: match copies {
+            Some(copies) => Some(absolute(Some(copies))?),
+            None => None,
+        },
         audio: audio::Config {
             ffmpeg: absolute(ffmpeg)?,
             sink,

@@ -41,6 +41,9 @@ const MAX_CONNECTIONS: usize = 8;
 /// Library calls at once. Fewer than the connections, so that hung storage
 /// always leaves room for commands that do not touch it.
 const LIBRARY_CALLS: usize = 4;
+/// A command that must not run beside a player has the same lock for a moment: see
+/// `backup::stopped`. That must not keep the music from starting.
+const LOCK_LIMIT: Duration = Duration::from_secs(2);
 /// How long a client waits for the player to finish its command. After that the
 /// command may still take effect.
 const ANSWER_LIMIT: Duration = Duration::from_secs(4);
@@ -289,18 +292,28 @@ pub(super) fn run(
     options: ServeOptions,
     passed: Result<Option<TcpListener>, &'static str>,
 ) -> Result<(), &'static str> {
-    let library = Library::open(&options.library)?;
+    let mut library = Library::open(&options.library)?;
+    if let Some(copies) = &options.copies {
+        library = library.with_copies(&options.library, copies)?;
+    }
     let user = current_user()?;
     let directory = socket_directory(true)?;
-    let lock = File::open(&directory).map_err(|_| "socket_unavailable")?;
+    let mut lock = File::open(&directory).map_err(|_| "socket_unavailable")?;
+    let end = std::time::Instant::now() + LOCK_LIMIT;
     // The kernel drops this lock with the process, so it cannot become stale.
-    let _lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| {
-        if error == nix::errno::Errno::EWOULDBLOCK {
-            "already_running"
-        } else {
-            "socket_unavailable"
+    let _lock = loop {
+        match Flock::lock(lock, FlockArg::LockExclusiveNonblock) {
+            Ok(locked) => break locked,
+            Err((file, nix::errno::Errno::EWOULDBLOCK)) => {
+                if std::time::Instant::now() >= end {
+                    return Err("already_running");
+                }
+                lock = file;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return Err("socket_unavailable"),
         }
-    })?;
+    };
     confirm::remove_old(&directory);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -436,15 +449,15 @@ pub(super) fn lock_player(shared: &Shared) -> MutexGuard<'_, Option<Player>> {
 }
 
 /// The listening socket, removed on drop if it is still the one bound here.
-struct Socket {
-    listener: UnixListener,
+pub(super) struct Socket {
+    pub(super) listener: UnixListener,
     path: PathBuf,
     identity: (u64, u64),
 }
 
 impl Socket {
     /// Call only while holding the directory lock: any socket found is stale.
-    fn bind(path: PathBuf) -> Result<Self, &'static str> {
+    pub(super) fn bind(path: PathBuf) -> Result<Self, &'static str> {
         match std::fs::symlink_metadata(&path) {
             Ok(found) if found.file_type().is_socket() => {
                 std::fs::remove_file(&path).map_err(|_| "socket_unavailable")?;

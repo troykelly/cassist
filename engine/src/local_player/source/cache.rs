@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Copies that the service keeps until their place is needed.
+//!
+//! Each copy is a folder that is complete from the moment it has its name. The
+//! player only reads here. While it plays a copy, it holds a shared lock on that
+//! folder, and nothing here removes a folder without the exclusive one.
+
+use super::{explain, fetch, Problem};
+use crate::audiobookshelf::{Client, Originals, Target};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
+
+const UNUSABLE: Problem = "\
+The folder after --cache cannot be used. It must exist, and you must be allowed to
+write there.";
+const IN_USE: Problem = "Another source service uses this cache folder.";
+const NO_ROOM: Problem = "\
+There is no room for this in the cache. Nothing was kept. Start the source service
+with a larger --limit, or stop the copy that plays now and wait a minute.";
+const CHANGING: Problem = "This copy is just being removed. Run this again.";
+/// Longer than the player takes to answer.
+const RECENT: Duration = Duration::from_secs(30);
+/// Half of a SHA-256, in hexadecimal digits.
+const NAME: usize = 32;
+
+pub(super) struct Cache {
+    folder: PathBuf,
+    limit: u64,
+    /// The copy that was handed out last, with the lock that the player takes too. So
+    /// it is still there when the player gets to it.
+    recent: Option<(File, Instant)>,
+    /// Locked for as long as this exists.
+    _lock: File,
+}
+
+struct Copy {
+    path: PathBuf,
+    bytes: u64,
+    used: SystemTime,
+}
+
+impl Cache {
+    pub(super) fn open(folder: &Path, limit: u64) -> Result<Self, Problem> {
+        let folder = folder.canonicalize().map_err(|_| UNUSABLE)?;
+        if !folder.is_dir() {
+            return Err(UNUSABLE);
+        }
+        let lock = File::open(&folder).map_err(|_| UNUSABLE)?;
+        lock.try_lock().map_err(|_| IN_USE)?;
+        let cache = Self {
+            folder,
+            limit,
+            recent: None,
+            _lock: lock,
+        };
+        // Left by a service that was killed.
+        for path in cache.folders(|name| name.starts_with(fetch::INCOMPLETE))? {
+            std::fs::remove_dir_all(path).map_err(|_| UNUSABLE)?;
+        }
+        Ok(cache)
+    }
+
+    /// Real folders only. Everything else in here is left alone.
+    fn folders(&self, wanted: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, Problem> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&self.folder).map_err(|_| UNUSABLE)? {
+            let entry = entry.map_err(|_| UNUSABLE)?;
+            let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if is_folder && entry.file_name().to_str().is_some_and(&wanted) {
+                found.push(entry.path());
+            }
+        }
+        Ok(found)
+    }
+
+    /// Copies it unless it is here already. Returns the name of its folder.
+    pub(super) async fn get(&mut self, client: &Client, target: Target) -> Result<String, Problem> {
+        let mut hash = Sha256::new();
+        // Lengths first, so that no two lists look the same.
+        let mut add = |text: &str| {
+            hash.update((text.len() as u64).to_le_bytes());
+            hash.update(text);
+        };
+        add(target.item_id().as_str());
+        add(target.episode_id().map_or("", |id| id.as_str()));
+        let originals = client.originals(target).await.map_err(explain)?;
+        // Other files on the server make another copy.
+        for track in originals.tracks() {
+            add(track.id.as_str());
+            add(track.title.as_deref().unwrap_or_default());
+            add(track.mime_type.as_deref().unwrap_or_default());
+        }
+        let digest = hash.finalize();
+        let name: String = digest[..NAME / 2]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.keep(&originals, &name).await?;
+        Ok(name)
+    }
+
+    async fn keep(&mut self, originals: &Originals<'_>, name: &str) -> Result<(), Problem> {
+        let path = self.folder.join(name);
+        self.recent = self.recent.take().filter(|(_, at)| at.elapsed() < RECENT);
+        if !path.exists() {
+            let mut room = Room::new(self)?;
+            if originals.bytes().is_some_and(|bytes| bytes > room.most) {
+                return Err(NO_ROOM);
+            }
+            let room = async |bytes| room.take(bytes).await;
+            fetch::copy(originals, &path, &self.folder, room).await?;
+        }
+        self.hand_out(&path)
+    }
+
+    fn hand_out(&mut self, path: &Path) -> Result<(), Problem> {
+        // A removal that nobody waits for any more can still be at it.
+        let copy = File::open(path).map_err(|_| CHANGING)?;
+        copy.try_lock_shared().map_err(|_| CHANGING)?;
+        // Only the order of removal depends on this.
+        let _ = copy.set_modified(SystemTime::now());
+        self.recent = Some((copy, Instant::now()));
+        Ok(())
+    }
+
+    /// The one used last comes first.
+    fn copies(&self) -> Result<Vec<Copy>, Problem> {
+        let is_name = |name: &str| {
+            let digit = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+            name.len() == NAME && name.bytes().all(digit)
+        };
+        let copy = |path: PathBuf| -> io::Result<Copy> {
+            let mut bytes = 0;
+            for entry in std::fs::read_dir(&path)? {
+                bytes += entry?.metadata()?.len();
+            }
+            let used = path.metadata()?.modified()?;
+            Ok(Copy { path, bytes, used })
+        };
+        let folders = self.folders(is_name)?.into_iter();
+        // A damaged one must not keep all others from being used.
+        let mut copies: Vec<_> = folders.flat_map(copy).collect();
+        copies.sort_by_key(|copy| std::cmp::Reverse(copy.used));
+        Ok(copies)
+    }
+}
+
+/// Room for one new copy.
+struct Room {
+    folder: PathBuf,
+    /// Those that can be removed. The last one was used longest ago.
+    copies: Vec<Copy>,
+    free: u64,
+    /// With all of them removed. Checked first, so that a copy that can never fit
+    /// removes nothing.
+    most: u64,
+    taken: u64,
+}
+
+impl Room {
+    fn new(cache: &Cache) -> Result<Self, Problem> {
+        let mut copies = cache.copies()?;
+        let held: u64 = copies.iter().map(|copy| copy.bytes).sum();
+        copies.retain(|copy| lock(&copy.path).is_some());
+        let removable: u64 = copies.iter().map(|copy| copy.bytes).sum();
+        Ok(Self {
+            folder: cache.folder.clone(),
+            copies,
+            free: cache.limit.saturating_sub(held),
+            most: cache.limit.saturating_sub(held - removable),
+            taken: 0,
+        })
+    }
+
+    async fn take(&mut self, bytes: u64) -> Result<(), Problem> {
+        self.taken = self.taken.saturating_add(bytes);
+        while self.free < bytes || self.taken > self.most {
+            if self.taken > self.most {
+                return Err(NO_ROOM);
+            }
+            let oldest = self.copies.pop().ok_or(NO_ROOM)?;
+            let folder = self.folder.clone();
+            if fetch::on_disk(move || remove(&oldest.path, &folder)).await? {
+                self.free += oldest.bytes;
+            } else {
+                // It stays, so there can never be that much room.
+                self.most = self.most.saturating_sub(oldest.bytes);
+            }
+        }
+        self.free -= bytes;
+        Ok(())
+    }
+}
+
+/// `None` if the player uses it.
+fn lock(path: &Path) -> Option<File> {
+    let copy = File::open(path).ok()?;
+    copy.try_lock().ok()?;
+    Some(copy)
+}
+
+/// `false` if the player uses it, or it cannot be removed.
+fn remove(path: &Path, folder: &Path) -> bool {
+    let Some(_copy) = lock(path) else {
+        return false;
+    };
+    // Nobody finds half of it, also if this is killed now.
+    let name = path.file_name().and_then(|name| name.to_str());
+    let gone = folder.join(format!("{}{}", fetch::INCOMPLETE, name.unwrap_or_default()));
+    std::fs::rename(path, &gone).is_ok() && std::fs::remove_dir_all(&gone).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_player::Scratch;
+    use std::fs;
+
+    #[test]
+    fn a_copy_in_use_is_not_removed() {
+        let scratch = Scratch::new();
+        let copy = scratch.0.join("a".repeat(NAME));
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join("1.flac"), "x").unwrap();
+        let playing = File::open(&copy).unwrap();
+        playing.try_lock_shared().unwrap();
+        assert!(!remove(&copy, &scratch.0));
+        assert!(copy.join("1.flac").exists());
+        drop(playing);
+        assert!(remove(&copy, &scratch.0));
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_start_removes_only_what_is_incomplete() {
+        let scratch = Scratch::new();
+        let half = format!("{}0", fetch::INCOMPLETE);
+        let (old, new) = ("a".repeat(NAME), "b".repeat(NAME));
+        for name in [&half, &new, &old, "music"] {
+            fs::create_dir(scratch.0.join(name)).unwrap();
+            fs::write(scratch.0.join(name).join("1.flac"), "xyz").unwrap();
+        }
+        let before = SystemTime::now() - Duration::from_secs(60);
+        let folder = File::open(scratch.0.join(&old)).unwrap();
+        folder.set_modified(before).unwrap();
+        let cache = Cache::open(&scratch.0, 1).unwrap();
+        assert!(!scratch.0.join(&half).exists());
+        assert!(scratch.0.join("music/1.flac").exists());
+        let copies = cache.copies().unwrap();
+        let found: Vec<_> = copies.iter().map(|copy| (&copy.path, copy.bytes)).collect();
+        let path = |name: &str| cache.folder.join(name);
+        assert_eq!(found, [(&path(&new), 3), (&path(&old), 3)]);
+        assert_eq!(Cache::open(&scratch.0, 1).err(), Some(IN_USE));
+    }
+
+    #[test]
+    fn makes_room_from_the_oldest_copy_that_nobody_plays() {
+        let scratch = Scratch::new();
+        let name = |digit: &str| scratch.0.join(digit.repeat(NAME));
+        // The first one was used longest ago.
+        for (age, digit) in ["a", "b", "c"].into_iter().rev().enumerate() {
+            fs::create_dir(name(digit)).unwrap();
+            fs::write(name(digit).join("1.flac"), [0; 10]).unwrap();
+            let used = SystemTime::now() - Duration::from_secs(60 * (age as u64 + 1));
+            let folder = File::open(name(digit)).unwrap();
+            folder.set_modified(used).unwrap();
+        }
+        let left = || ["a", "b", "c"].map(|digit| name(digit).exists());
+        let playing = File::open(name("a")).unwrap();
+        playing.try_lock_shared().unwrap();
+        let cache = Cache::open(&scratch.0, 35).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // More than there can ever be, so nothing is removed for it.
+            let mut room = Room::new(&cache).unwrap();
+            assert_eq!(room.most, 25);
+            assert_eq!(room.take(26).await, Err(NO_ROOM));
+            assert_eq!(left(), [true; 3]);
+
+            let mut room = Room::new(&cache).unwrap();
+            assert_eq!(room.take(5).await, Ok(()));
+            assert_eq!(left(), [true; 3]);
+            assert_eq!(room.take(1).await, Ok(()));
+            assert_eq!(left(), [true, false, true]);
+            assert_eq!(room.take(19).await, Ok(()));
+            assert_eq!(left(), [true, false, false]);
+            assert_eq!(room.take(1).await, Err(NO_ROOM));
+            assert!(left()[0]);
+        });
+    }
+
+    /// The player gets to it a moment later, and takes its own lock then.
+    #[test]
+    fn the_copy_handed_out_last_stays() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("a".repeat(NAME));
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("1.flac"), [0; 10]).unwrap();
+        let mut cache = Cache::open(&scratch.0, 10).unwrap();
+        cache.hand_out(&path).unwrap();
+        assert_eq!(Room::new(&cache).unwrap().most, 0);
+        assert!(!remove(&path, &scratch.0));
+        cache.recent = None;
+        assert_eq!(Room::new(&cache).unwrap().most, 10);
+        let removing = lock(&path).unwrap();
+        assert_eq!(cache.hand_out(&path), Err(CHANGING));
+        drop(removing);
+        assert!(remove(&path, &scratch.0));
+        assert_eq!(cache.hand_out(&path), Err(CHANGING));
+    }
+
+    #[test]
+    fn a_copy_that_begins_to_play_costs_no_other_one() {
+        let scratch = Scratch::new();
+        let name = |digit: &str| scratch.0.join(digit.repeat(NAME));
+        for (age, digit) in [(2, "a"), (1, "b")] {
+            fs::create_dir(name(digit)).unwrap();
+            fs::write(name(digit).join("1.flac"), [0; 10]).unwrap();
+            let used = SystemTime::now() - Duration::from_secs(60 * age);
+            let folder = File::open(name(digit)).unwrap();
+            folder.set_modified(used).unwrap();
+        }
+        let cache = Cache::open(&scratch.0, 20).unwrap();
+        let mut room = Room::new(&cache).unwrap();
+        let playing = File::open(name("a")).unwrap();
+        playing.try_lock_shared().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // Both would be needed for this.
+        assert_eq!(runtime.block_on(room.take(15)), Err(NO_ROOM));
+        assert!(name("a").exists() && name("b").exists());
+    }
+}
