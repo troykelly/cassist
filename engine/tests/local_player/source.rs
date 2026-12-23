@@ -640,11 +640,11 @@ fn a_device_browses_the_server_and_plays_a_book() {
     let mut until = |body: &Value, wanted: Value| {
         let limit = Instant::now() + LIMIT;
         loop {
-            let answer = command(body);
-            if answer == wanted {
+            let reply = command(body);
+            if reply == wanted {
                 return;
             }
-            assert_eq!(answer, refusal("library_busy"));
+            assert_eq!(reply, refusal("library_busy"));
             assert!(Instant::now() < limit, "still busy");
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -660,8 +660,8 @@ fn a_device_browses_the_server_and_plays_a_book() {
     });
     assert_eq!(device.shown["queue"]["length"], 2);
     let second = play(&files["items"][1]["id"]);
-    let answer = device.ask("localplayer.command", &second);
-    assert_eq!(answer, json!({"outcome": "accepted"}));
+    let reply = device.ask("localplayer.command", &second);
+    assert_eq!(reply, json!({"outcome": "accepted"}));
     device.until("the second file", |shown| {
         shown["track"]["title"] == "2 two" && shown["queue"].is_null()
     });
@@ -693,8 +693,8 @@ fn a_device_browses_the_server_and_plays_a_book() {
     let body = b"ID3 synthetic".to_vec();
     shelf.answer("/shelf/api/items/book-3/file/31", Answer { head, body });
     let third = play(&books["items"][2]["id"]);
-    let answer = device.ask("localplayer.command", &third);
-    assert_eq!(answer, refusal("library_busy"));
+    let reply = device.ask("localplayer.command", &third);
+    assert_eq!(reply, refusal("library_busy"));
     fixture.wait("the copy that hangs", |fixture| {
         let entries = fs::read_dir(fixture.path("cache")).unwrap();
         entries.flatten().any(|entry| {
@@ -702,8 +702,8 @@ fn a_device_browses_the_server_and_plays_a_book() {
             name.to_string_lossy().starts_with(".cassist-incomplete-")
         })
     });
-    let answer = device.ask("localplayer.command", &whole);
-    assert_eq!(answer, json!({"outcome": "accepted"}));
+    let reply = device.ask("localplayer.command", &whole);
+    assert_eq!(reply, json!({"outcome": "accepted"}));
 
     // While the server does not answer somebody else, a device is told to wait. That
     // is not its fault, and the files are fine.
@@ -717,10 +717,10 @@ fn a_device_browses_the_server_and_plays_a_book() {
         let asked = shelf.asked.lock().unwrap();
         asked.iter().any(|path| path.contains("slow-1"))
     });
-    let answer = device.ask("localplayer.command", &whole);
-    assert_eq!(answer, refusal("library_busy"));
-    let answer = device.answer("localplayer.browse", &json!({"id": server["id"]}));
-    assert_eq!(answer["code"], "rate_limited", "{answer}");
+    let reply = device.ask("localplayer.command", &whole);
+    assert_eq!(reply, refusal("library_busy"));
+    let reply = device.answer("localplayer.browse", &json!({"id": server["id"]}));
+    assert_eq!(reply["code"], "rate_limited", "{reply}");
     slow.kill().unwrap();
     slow.wait().unwrap();
     device.until("the copied book", |shown| shown["queue"]["length"] == 3);
