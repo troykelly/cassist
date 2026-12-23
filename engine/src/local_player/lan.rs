@@ -351,19 +351,20 @@ struct Removal {
 pub(super) struct Off {
     limits: Arc<Limits>,
     is_direct: bool,
-    /// The folder could not be shut.
-    is_open: bool,
+    /// Why the folder may not be shut, if that is so.
+    open: Option<&'static str>,
 }
 
 impl Off {
     /// `None` if the key is out of reach of the helpers.
     pub(super) fn report(&self) -> Option<LanReport> {
+        // An open folder comes before the sound: every program could get in there.
         let reason = if !self.limits.apply() {
             HELPERS_NOT_PROTECTED
+        } else if let Some(category) = self.open {
+            category
         } else if !self.is_direct {
             SOUND_NOT_DIRECT
-        } else if self.is_open {
-            identity::Error::NotClosed.category()
         } else {
             return None;
         };
@@ -567,13 +568,18 @@ impl Lan {
     /// Call this after `claim`. `Some` if that was all that was wanted: then nothing else
     /// of this is needed any more.
     pub(super) fn off(&self, audio: &audio::Config) -> Option<Off> {
-        let not_closed = identity::Error::NotClosed.category();
-        let claimed = self.claimed.get();
-        let is_open = matches!(claimed, Some(Err(category)) if *category == not_closed);
+        // With these, `claim` has seen that no key lies open. Any other failure can mean
+        // that it does, or that nobody knows.
+        let shut = [OFF, HELPERS_NOT_PROTECTED, HELPERS_UNCLEAR, NOT_PROTECTED];
+        let failure = self
+            .claimed
+            .get()
+            .and_then(|claimed| claimed.as_ref().err());
+        let open = failure.copied().filter(|category| !shut.contains(category));
         self.is_off().then(|| Off {
             limits: Arc::clone(&audio.helpers.limits),
             is_direct: audio.is_direct(),
-            is_open,
+            open,
         })
     }
 

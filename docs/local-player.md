@@ -455,8 +455,9 @@ limits. Other programs may rely on exactly these keys: any change gets another `
 `--lan-listener none`, and without `--lan-address`. It opens no port and makes no key, keeps a
 state folder with a key shut. `aplay` needs a `plughw:` device for its limits here too. That is
 better than a start without `--state` for as long as there is a key. `status` mentions network
-control then only if the key may be in reach: it says `off` and one of the reasons below, or
-`state_directory_not_closed` if the folder could not be shut.
+control then only if the key may be in reach. It says `off` and the reason: one of those below,
+`state_directory_not_closed` if the folder could not be shut, or `state_directory_not_ready` or
+`lan_unavailable` if the player does not know.
 
 In two cases music plays without limits although `--state` is given. Network control is off in
 both, and `status` names them:

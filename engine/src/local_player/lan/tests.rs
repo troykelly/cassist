@@ -990,7 +990,7 @@ fn an_open_key_is_told_but_keeps_no_music_from_playing_without_network_control()
     block_on(async {
         for (system, device, is_limited, expected) in [
             (never, "plughw:0", false, HELPERS_NOT_PROTECTED),
-            (FREE, "default", true, SOUND_NOT_DIRECT),
+            (FREE, "default", true, "state_directory_not_closed"),
             (FREE, "plughw:0", true, "state_directory_not_closed"),
         ] {
             let mut lan = without_network_control(&home, system);
@@ -1006,10 +1006,33 @@ fn an_open_key_is_told_but_keeps_no_music_from_playing_without_network_control()
         assert!(helpers.limits.apply());
         assert!(lan.off(&audio("plughw:0")).is_none());
 
-        let lan = without_network_control(&home, FREE);
-        let helpers = lan.claim(&audio("plughw:0")).await;
-        assert_eq!(off_reason(&lan, "plughw:0", helpers), None);
+        // Nothing lies open here, as there is no key.
+        for (device, expected) in [("plughw:0", None), ("default", Some(SOUND_NOT_DIRECT))] {
+            let lan = without_network_control(&home, FREE);
+            let helpers = lan.claim(&audio(device)).await;
+            assert_eq!(off_reason(&lan, device, helpers).as_deref(), expected);
+        }
     });
+}
+
+/// Also when nobody knows, for example because the disk hangs.
+#[test]
+fn a_folder_that_may_be_open_is_told_without_network_control() {
+    let home = Home::new();
+    for (category, is_told) in [
+        (OFF, false),
+        (HELPERS_UNCLEAR, false),
+        (NOT_PROTECTED, false),
+        (STATE_NOT_READY, true),
+        (UNAVAILABLE, true),
+    ] {
+        let lan = without_network_control(&home, FREE);
+        assert!(lan.claimed.set(Err(category)).is_ok());
+        let helpers = Helpers::default();
+        helpers.limits.wanted.store(true, Ordering::SeqCst);
+        let reason = off_reason(&lan, "plughw:0", helpers);
+        assert_eq!(reason.as_deref(), is_told.then_some(category), "{category}");
+    }
 }
 
 /// The only case in which `ffmpeg` keeps limits that do not work.

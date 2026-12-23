@@ -767,11 +767,13 @@ as exposed from now on: a damaged music file could have read it.",
                 "\
 The music plays, and you need to do nothing to keep it playing. If you had
 paired devices, remove the player on each of them now: they still trust the key.
-To stop this message, start the player without --state and --lan-address.
+To stop this message, start the player without --state, --lan-address and
+--lan-listener.
 Network control needs 64-bit Linux on an ARM or Intel/AMD processor, and a
 container or service must allow programs to limit themselves. Once that is so:
 1. Restart this computer. That ends programs that are left over and still run.
-2. Start the player with a new, empty state folder, and pair each device again.",
+2. Start the player with a new, empty state folder, and pair each device again.
+   If it has --lan-listener none, use --lan-address instead.",
             ),
         ),
         "lan_key_unprotected" => (
@@ -827,7 +829,7 @@ To use network control again:
 2. To see the cards, run: aplay -L
 3. Start the player with a new, empty state folder, and with --device and a name
    from that list that begins with plughw:. Other programs cannot use that card
-   at the same time.
+   at the same time. If it has --lan-listener none, use --lan-address instead.
 4. On each device, remove the player, then pair it again.",
             ),
         ),
