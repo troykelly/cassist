@@ -15,6 +15,7 @@ the receiver's stream. This repository is a **scaffold**, not a working player.
 | [Documentation](docs/) | Requirements, architecture and development guides |
 
 Start with the [development guide](docs/development.md) and run `bin/check`.
+To try the unreleased local player on a Debian computer, follow [first install](docs/first-install.md).
 Read the [licence map](LICENSE) before reuse. This is a mixed-licence repository.
 
 This is a work in progress - check back soon.
