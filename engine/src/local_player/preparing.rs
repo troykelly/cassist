@@ -278,7 +278,7 @@ mod tests {
     }
 
     /// Commands are carried out by another thread.
-    fn until(ready: impl Fn() -> bool) {
+    fn until(mut ready: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
         while !ready() {
             assert!(Instant::now() < end);

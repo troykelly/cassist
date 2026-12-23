@@ -242,8 +242,8 @@ impl Service<'_> {
         let _copying = self.copying.lock().await;
         let copied = match self.originals(&target).await {
             Ok(originals) => {
-                let copied = self.cache.get(&target, &originals, &Cell::default());
-                copied.await.is_ok()
+                let done = Cell::default();
+                self.cache.get(&target, &originals, &done).await.is_ok()
             }
             Err(_) => false,
         };

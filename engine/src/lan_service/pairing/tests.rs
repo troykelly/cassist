@@ -1037,7 +1037,11 @@ fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
         .linked()
         .player()
         .browse(&root, call(Slot::Browse));
-    let preparing = real.link.linked().player().prepare(&root, call(Slot::Play));
+    let preparing = real
+        .link
+        .linked()
+        .player()
+        .prepare(&root, call(Slot::Play), false);
     let authority = service.state.authority().unwrap();
     drop(browsing);
     drop(preparing);

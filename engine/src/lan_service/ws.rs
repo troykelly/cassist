@@ -7,7 +7,7 @@ use super::{
         orders::{Controllers, Denied, Slot},
         pages::Pages,
         watch::{Event, Place as WatchPlace, Shown, Watch, Watches},
-        Entry as PlayerEntry, Identifier, Identifiers, Linked,
+        Entry as PlayerEntry, Identifier, Identifiers, Linked, Named,
     },
     sessions::watch::{self, ReleaseFence, Subscription, WatchScope},
     ws_library, State,

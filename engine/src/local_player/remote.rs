@@ -1273,6 +1273,7 @@ mod tests {
             }),
             error: None,
             jumps,
+            preparing: None,
         };
         let first = snapshot(0, 3, "a", None, 1);
         assert!(snapshot(9_000, 3, "a", None, 1).is_same_event(&first));
