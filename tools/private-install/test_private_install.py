@@ -118,7 +118,9 @@ NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake
               # Words of "player source".
               'audiobookshelf', 'books', 'podcasts', 'source',
               # A command, and a field of the status.
-              'volume'}
+              'volume',
+              # How the player repeats.
+              'off', 'all', 'one'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player capabilities" ] && {{ echo '{{"schema":2}}'; exit 0; }}

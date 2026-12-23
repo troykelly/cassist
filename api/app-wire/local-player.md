@@ -827,7 +827,8 @@ These do not block the contract, but clients should know them:
 - **An automation cannot start a chosen folder yet.** Identifiers cannot be stored, and
   version 1 has no lasting reference to a folder or favourite. A user has to browse.
 - There is no artwork, and lists have only the names of files. The [volume](player-volume.md), and the
-  [title, artist and album](player-tags.md) of what plays, are additions that a client negotiates.
+  [title, artist and album](player-tags.md) of what plays, are additions that a client negotiates, and so are
+  [repeat and shuffle](player-modes.md).
 - `durationMs` stays null for files that state no length, such as raw AAC.
 - A wait for storage or decoding is not shown while it lasts, and neither are names left
   out of a listing.

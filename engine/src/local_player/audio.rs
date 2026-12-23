@@ -236,7 +236,7 @@ pub(super) struct Modes {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Repeat {
+pub(crate) enum Repeat {
     #[default]
     Off,
     /// The whole folder, or a single file.
@@ -251,6 +251,8 @@ pub(super) struct QueueStatus {
     pub(super) position: usize,
     pub(super) length: usize,
     pub(super) truncated: bool,
+    /// A book or an episode, which is neither repeated nor shuffled.
+    pub(super) fixed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
