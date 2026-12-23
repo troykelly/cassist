@@ -201,9 +201,11 @@ The [engine artwork increment](../../engine/artwork.md) adds nine active registr
 
 ## WebRTC and Opus closure
 
-`str0m` (WebRTC) and `ropus` (Opus) bring 29 packages. `zerocopy-derive` is only locked and has no
-row. All others were read by an independent review agent on 23 December 2026. That is an engineering
-review, not legal advice, and not a release approval.
+`str0m` (WebRTC), `ropus` (Opus) and what they need bring 29 packages. `zerocopy-derive` is only
+locked and has no row. On 23 December 2026, an independent review agent read the licence files of
+all 29, searched their sources for notes of others, and compared single parts with their origin.
+It did not read the packages completely. That is an engineering review, not legal advice, and not
+a release approval.
 
 **Texts that the packages do not carry.** `ADDED_TEXTS` in [`engine.py`](engine.py) adds them to
 the notices, each bound to the exact archive, its source revision and the SHA-256 of the text:
