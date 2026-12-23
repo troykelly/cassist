@@ -1,0 +1,165 @@
+name: Release build
+
+# Builds and tries the files of a release. Publishes nothing. The release workflow calls this.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: CalVer of the release
+        required: true
+        type: string
+    # SHA-256 of each file as it was packed, so that a later replacement can be noticed.
+    outputs:
+      sha256_linux_arm64:
+        value: ${{ jobs.digests.outputs.sha256_linux_arm64 }}
+      sha256_linux_amd64:
+        value: ${{ jobs.digests.outputs.sha256_linux_amd64 }}
+      sha256_home_assistant:
+        value: ${{ jobs.digests.outputs.sha256_home_assistant }}
+  pull_request:
+    paths:
+      - '.github/workflows/release-build.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'LICENSES/**'
+      - 'custom_components/cassist/**'
+      - 'engine/**'
+      - 'release/*.py'
+      - 'release/inventory/preflight.py'
+      - 'release/rights/**'
+
+permissions:
+  contents: read
+
+env:
+  # Made up for this workflow's own runs on pull requests, which keep no files.
+  VERSION: ${{ inputs.version || '2026.01.01.1-preview.1' }}
+  # Rust 1.100.0 on Debian 12, and Debian 12 alone.
+  RUST_IMAGE: rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+  DEBIAN_IMAGE: debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+
+jobs:
+  engine:
+    name: Engine for ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {arch: amd64, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+    # Both processors share these, so each sets only its own.
+    outputs:
+      sha256_linux_arm64: ${{ steps.digest.outputs.sha256_linux_arm64 }}
+      sha256_linux_amd64: ${{ steps.digest.outputs.sha256_linux_amd64 }}
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: cassist-engine-${{ inputs.version || '2026.01.01.1-preview.1' }}-linux-${{ matrix.arch }}.tar
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Fetch the locked dependencies
+        # The licence check resolves all four targets.
+        run: |
+          mkdir "$RUNNER_TEMP/registry" "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/files"
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/registry:/usr/local/cargo/registry" -w /src "$RUST_IMAGE" \
+            cargo fetch --locked --target aarch64-unknown-linux-gnu --target x86_64-unknown-linux-gnu \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Fetch the start file for arm64
+        # From a newer glibc, see release/README.md. release.engine_build checks its hash.
+        if: matrix.arch == 'arm64'
+        run: >-
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$RUNNER_TEMP/inputs/start.deb"
+          "https://snapshot.debian.org/archive/debian/20261114T144101Z/pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_arm64.deb"
+      - name: Build, check and pack without a network
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" -v "$RUNNER_TEMP/registry:/usr/local/cargo/registry" \
+            -v "$RUNNER_TEMP/files:/files" -v "$RUNNER_TEMP/inputs:/inputs:ro" -w /src \
+            -e VERSION -e TARGET -e COMMIT="$GITHUB_SHA" "$RUST_IMAGE" \
+            bash -euo pipefail -c '
+              git config --global --add safe.directory /src
+              start=()
+              [[ $TARGET != aarch64-* ]] || start=(--start-package /inputs/start.deb)
+              python3 -B -m release.engine_build --commit "$COMMIT" --target "$TARGET" "${start[@]}" --output /tmp/input
+              python3 -B -m release.engine_archive pack --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
+                --input /tmp/input --output /files
+            '
+      - name: Note the digest
+        id: digest
+        run: |
+          set -o pipefail
+          digest=$(sha256sum "$RUNNER_TEMP/files/$ASSET" | cut -d ' ' -f 1)
+          echo "sha256_linux_${{ matrix.arch }}=$digest" >> "$GITHUB_OUTPUT"
+      - name: Play a sound with the packed engine on Debian 12
+        run: |
+          docker run --rm -v "$PWD/release:/src/release:ro" -v "$PWD/engine/tests:/src/engine/tests:ro" \
+            -v "$RUNNER_TEMP/files:/files:ro" -w /src \
+            -e ASSET -e VERSION -e TARGET -e COMMIT="$GITHUB_SHA" "$DEBIAN_IMAGE" bash -euo pipefail -c '
+              apt-get -qq -o APT::Update::Error-Mode=any update
+              DEBIAN_FRONTEND=noninteractive apt-get -qq install --yes --no-install-recommends alsa-utils ffmpeg python3
+              python3 -B -m release.engine_archive check --version "$VERSION" --commit "$COMMIT" --target "$TARGET" \
+                --output /files
+              useradd --create-home listener
+              cd /home/listener
+              runuser -u listener -- tar -xf "/files/$ASSET"
+              exec runuser -u listener -- timeout --kill-after=10s 5m \
+                python3 -B /src/release/engine_trial.py "${ASSET%.tar}/cassist-engine"
+            '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.version
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ runner.temp }}/files/${{ env.ASSET }}
+          if-no-files-found: error
+
+  home-assistant:
+    name: Home Assistant package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha256_home_assistant: ${{ steps.digest.outputs.sha256_home_assistant }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13.5'
+      - name: Pack
+        run: |
+          mkdir "$RUNNER_TEMP/files"
+          python3 -B -m release.ha_integration --version "$VERSION" --commit "$GITHUB_SHA" --output "$RUNNER_TEMP/files"
+      - name: Note the digest
+        id: digest
+        run: |
+          set -o pipefail
+          digest=$(sha256sum "$RUNNER_TEMP/files/cassist-home-assistant.zip" | cut -d ' ' -f 1)
+          echo "sha256_home_assistant=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.version
+        with:
+          name: cassist-home-assistant.zip
+          path: ${{ runner.temp }}/files/cassist-home-assistant.zip
+          if-no-files-found: error
+
+  digests:
+    name: Digests of all files
+    needs: [engine, home-assistant]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha256_linux_arm64: ${{ needs.engine.outputs.sha256_linux_arm64 }}
+      sha256_linux_amd64: ${{ needs.engine.outputs.sha256_linux_amd64 }}
+      sha256_home_assistant: ${{ needs.home-assistant.outputs.sha256_home_assistant }}
+    steps:
+      - name: Refuse a missing digest
+        env:
+          ARM64: ${{ needs.engine.outputs.sha256_linux_arm64 }}
+          AMD64: ${{ needs.engine.outputs.sha256_linux_amd64 }}
+          HOME_ASSISTANT: ${{ needs.home-assistant.outputs.sha256_home_assistant }}
+        run: |
+          for digest in "$ARM64" "$AMD64" "$HOME_ASSISTANT"; do
+            [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo "::error::A digest is missing or wrong."; exit 1; }
+          done
