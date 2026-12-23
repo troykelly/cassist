@@ -363,7 +363,7 @@ fn unconnected() -> Speaker {
         from,
         aplay: "/nonexistent".into(),
         device: "plughw:none".into(),
-        earlier_ns: 0,
+        earlier_ns: 7,
     };
     Speaker::new(options).unwrap()
 }
@@ -371,6 +371,8 @@ fn unconnected() -> Speaker {
 #[test]
 fn says_a_worse_word_at_once_and_a_better_one_when_it_lasts() {
     let mut speaker = unconnected();
+    // The correction of the owner arrives where it is used.
+    assert_eq!(speaker.stream.earlier_ns, 7);
     speaker.reported = "waiting_for_player";
     let mut told = Vec::new();
     // Seconds, and by how many milliseconds the time can be wrong.
