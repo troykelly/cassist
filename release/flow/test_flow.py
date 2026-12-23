@@ -26,6 +26,7 @@ from release.versions import Version, platform_versions
 
 ROOT = Path(__file__).resolve().parents[2]
 WS, CLIENT = "engine/src/lan_service/ws.rs", "custom_components/cassist/client.py"
+STORAGE = "custom_components/cassist/storage.py"
 SCAFFOLD = ".github/workflows/scaffold.yml"
 VERSION = "2026.12.24.1-preview.1"
 REAL_RUN = subprocess.run
@@ -45,7 +46,7 @@ def notes(version=VERSION):
 
 
 HA = ("_2026_10_4", "_2026_12_2")
-EXPECTED = {"installed_player": {"": {"name": "Installed player", "minimum": 10}},
+EXPECTED = {"installed_player": {"": {"name": "Debian 13", "minimum": 10}},
             "integration_with_player": {suffix: {"name": f"Home Assistant {suffix[1:].replace('_', '.')}", "minimum": 10}
                                         for suffix in HA}}
 
@@ -85,9 +86,20 @@ def engine(version, commit, target, *, network_control=True, installer=b"synthet
 def package(version):
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as archive:
-        archive.writestr("manifest.json", json.dumps({"domain": "cassist",
+        # A fixed date. With the present time, two builds of the same input differ now and then.
+        archive.writestr(zipfile.ZipInfo("manifest.json", (1980, 1, 1, 0, 0, 0)), json.dumps({"domain": "cassist",
                                                       "version": platform_versions(Version.parse(version)).semver}))
     return output.getvalue()
+
+
+def with_build(jobs, version, files):
+    """What the build job itself measured, as its outputs."""
+    names = records.file_names(version, gate.ALWAYS)
+    jobs["build"]["outputs"] = {
+        "sha256_linux_amd64": records.sha256(files[names["engine-linux-amd64"]]),
+        "sha256_linux_arm64": records.sha256(files[names["engine-linux-arm64"]]),
+        "sha256_home_assistant": records.sha256(files[records.INTEGRATION])}
+    return jobs
 
 
 def built(version, commit, **options):
@@ -110,6 +122,7 @@ class GitHub(github.Api):
         self.bypass = {1: 0, 2: 0}
         self.releases, self.blobs, self.tags, self.runs, self.jobs = {}, {}, {}, [], {}
         self.pulls, self.reviews, self.activity = {}, {}, {}
+        self.edited, self.renamed, self.attested = {}, {}, set()
         self.next = 100
 
     def number(self):
@@ -128,6 +141,11 @@ class GitHub(github.Api):
         query = dict(urllib.parse.parse_qsl(parts.query))
         if parts.netloc == "uploads.github.com":
             return self.add_file(int(parts.path.split("/")[-2]), query["name"], body)
+        if parts.path == "/graphql" and "p" in (asked := json.loads(body)["variables"]):
+            renamed = self.renamed.get(asked["p"])
+            return json.dumps({"data": {"repository": {"pullRequest": {
+                "lastEditedAt": self.edited.get(asked["p"]),
+                "timelineItems": {"nodes": [{"createdAt": renamed}] if renamed else []}}}}}).encode()
         if parts.path == "/graphql":
             return json.dumps({"data": {"repository": {"rulesets": {"pageInfo": {"hasNextPage": False}, "nodes": [
                 {"databaseId": number, "bypassActors": {"totalCount": count}}
@@ -160,6 +178,9 @@ class GitHub(github.Api):
             return self.repo
         if path == "/releases":
             return list(self.releases.values())
+        if match := re.fullmatch(r"/attestations/sha256:(\w+)", path):
+            assert query == {"predicate_type": "release"}
+            return {"attestations": [{}]} if match[1] in self.attested else None
         if match := re.fullmatch(r"/releases/(\d+)", path):
             return self.releases.get(int(match[1]))
         if path == "/rulesets":
@@ -200,6 +221,7 @@ class GitHub(github.Api):
             row.update({key: value for key, value in body.items() if key != "make_latest"})
             if row["draft"] is False:
                 row.update(published_at="2026-12-24T12:00:00Z", immutable=self.locks)
+                self.attested |= {asset["digest"].removeprefix("sha256:") for asset in row["assets"]}
                 self.tags.setdefault(row["tag_name"], ("commit", row["target_commitish"]))
         if self.after_send:
             self.after_send(row)
@@ -207,7 +229,7 @@ class GitHub(github.Api):
 
     def add_file(self, release, name, data, state="uploaded"):
         self.writes.append(("UPLOAD", name))
-        asset = {"id": self.number(), "name": name, "state": state, "size": len(data),
+        asset = {"id": self.number(), "name": name, "label": "", "state": state, "size": len(data),
                  "digest": f"sha256:{records.sha256(data)}",
                  "browser_download_url": f"https://github.com/{records.REPOSITORY}/releases/download/x/{name}"}
         self.blobs[asset["id"]] = data
@@ -233,7 +255,7 @@ class FlowCase(unittest.TestCase):
             "step.py": "pass\n", "release/notes.json": json.dumps(notes()),
             records.EXPECTED_TESTS: expected_file(),
             "release/inventory/targets.json": json.dumps(inventory), SCAFFOLD: "on: push\n",
-            WS: (ROOT / WS).read_text(), CLIENT: (ROOT / CLIENT).read_text()})
+            WS: (ROOT / WS).read_text(), CLIENT: (ROOT / CLIENT).read_text(), STORAGE: "_VERSION = 1\n"})
         self.git = github.Git(self.root)
         waiting = patch.object(run.time, "sleep")
         waiting.start()
@@ -261,15 +283,24 @@ class FlowCase(unittest.TestCase):
         state = run.source_state(self.api, self.git, parsed, self.source, blockers)
         files = built(version, self.source, **options)
         files[records.SUMS] = records.sums(files)
-        entry = run.make_record(state, self.git, parsed, self.source, files, 77, cross,
-                                hosted(self.source) if jobs is None else jobs, blockers)
+        jobs = with_build(hosted(self.source), version, files) if jobs is None else jobs
+        if "build" in jobs and not jobs["build"]["outputs"]:
+            with_build(jobs, version, files)
+        entry = run.make_record(state, self.git, parsed, self.source, files, 77, cross, jobs, blockers)
         return entry, files, blockers
 
     def approve(self, entry, extra=None, number=7):
         """main moves on, then the release PR is opened, approved and merged."""
         self.commit({f"later-{number}.txt": "not in the release\n"})
+        merge = self.pull({records.path_of(entry["version"]): records.encode(entry).decode(), **(extra or {})}, number)
+        self.api.pulls[number].update(title=records.pull_title(entry),
+                                      body=records.pull_request(entry).replace("\n", "\r\n"))
+        return merge
+
+    def pull(self, changes, number):
+        """A pull request that the owner approved and the agent merged."""
         self.do("checkout", "--quiet", "-b", f"release-{number}")
-        head = self.commit({records.path_of(entry["version"]): records.encode(entry).decode(), **(extra or {})})
+        head = self.commit(changes)
         self.do("checkout", "--quiet", "main")
         self.do("merge", "--quiet", "--no-ff", "-m", "release", head)
         merge = self.do("rev-parse", "HEAD")
@@ -277,12 +308,16 @@ class FlowCase(unittest.TestCase):
         self.api.pulls[number] = {
             "number": number, "merge_commit_sha": merge, "merged": True, "merged_at": "2026-12-24T11:30:00Z",
             "base": {"ref": "main", "repo": repo}, "head": {"ref": f"release-{number}", "sha": head, "repo": repo},
-            "body": records.pull_request(entry).replace("\n", "\r\n"), "user": {"id": AGENT}, "merged_by": {"id": AGENT}}
+            "title": "x", "body": "x", "user": {"id": AGENT}, "merged_by": {"id": AGENT}}
         self.api.reviews[number] = [{"user": {"id": OWNER}, "commit_id": head, "state": "APPROVED",
                                      "submitted_at": "2026-12-24T11:20:00Z"}]
         self.api.activity[f"refs/heads/release-{number}"] = [
             {"activity_type": "branch_creation", "actor": {"id": AGENT}, "after": head, "timestamp": "2026-12-24T11:00:00Z"}]
         return merge
+
+    def withdraw(self, version, number=8, **change):
+        value = {"schema": 1, "version": version, "reason": "Synthetic reason.", **change}
+        return self.pull({records.withdrawal_path(version): json.dumps(value)}, number)
 
     def ready(self):
         """An approved release with its draft."""
@@ -338,7 +373,7 @@ class PublishTest(FlowCase):
         check()
         self.assertEqual(sorted({name for name, _ in seen}), sorted(files))
         self.assertEqual({options for _, options in seen},
-                         {("--signer-workflow", f"{records.REPOSITORY}/{records.PUBLISH}")})
+                         {("--cert-identity", f"https://github.com/{records.REPOSITORY}/{records.PUBLISH}@refs/heads/main")})
         self.api.blobs[self.draft_row()["assets"][0]["id"]] += b"!"
         with self.assertRaisesRegex(Invalid, "not the file of the release record"):
             check()
@@ -364,7 +399,17 @@ class PublishTest(FlowCase):
         for body in (None, "", good.replace("Synthetic limits.", "No limits."), good + "More."):
             with self.subTest(body=body and body[-20:]):
                 self.api.pulls[7]["body"] = body
-                self.refuse(merge, "text of the release PR")
+                self.refuse(merge, "text or title of the release PR")
+        self.api.pulls[7].update(body=good, title="Publish something else")
+        self.refuse(merge, "text or title of the release PR")
+
+    def test_text_changed_after_the_approval_and_back_again(self):
+        _, _, merge = self.ready()
+        for changes in (self.api.edited, self.api.renamed):
+            changes[7] = "2026-12-24T11:25:00Z"
+            self.refuse(merge, "changed after the approval")
+            changes[7] = "2026-12-24T11:10:00Z"
+        self.assertEqual(self.publish(merge)[1].commit, self.source)
 
     def test_extra_file_in_the_release_pull_request(self):
         entry, files, _ = self.prepare()
@@ -446,6 +491,45 @@ class PublishTest(FlowCase):
         self.api.green(self.source)
         self.refuse(merge, "exactly one validation run")
 
+    def test_validation_run_from_another_event_branch_or_commit(self):
+        _, _, merge = self.ready()
+        for change in ({"event": "workflow_dispatch"}, {"head_branch": "other"}, {"head_sha": merge}):
+            def answer(path, key=None, change=change, pages=self.api.pages):
+                rows = pages(path, key)
+                return [{**row, **change} for row in rows] if key == "workflow_runs" else rows
+            with self.subTest(change=change), patch.object(self.api, "pages", answer):
+                self.refuse(merge, "exactly one validation run")
+
+    def test_pull_request_with_another_merge_commit(self):
+        _, _, merge = self.ready()
+        pages = self.api.pages
+
+        def answer(path, key=None):
+            rows = pages(path, key)
+            return [{**row, "merge_commit_sha": self.source} for row in rows] if path.endswith("/pulls") else rows
+        with patch.object(self.api, "pages", answer):
+            self.refuse(merge, "exactly one pull request")
+
+    def test_only_pushes_before_the_merge_count(self):
+        _, _, merge = self.ready()
+        rows = self.api.activity["refs/heads/release-7"]
+        rows[:0] = [{**rows[0], "activity_type": "branch_deletion", "after": "0" * 64, "timestamp": "2026-12-24T11:25:00Z"},
+                    {**rows[0], "activity_type": "force_push", "after": self.source, "timestamp": "2026-12-24T11:40:00Z"}]
+        self.assertEqual(self.publish(merge)[1].commit, self.source)
+
+    def test_withdrawal_in_the_last_moment(self):
+        # Also when an old run is repeated after the withdrawal.
+        _, _, merge = self.ready()
+
+        def withdraw(*args):
+            result = github.evidence(*args, os.environ)
+            self.withdraw(VERSION)
+            return result
+        with patch.dict(os.environ, self.environment(merge)), self.assertRaisesRegex(Invalid, "was withdrawn"):
+            run.publish(self.api, self.git, merge, withdraw)
+        self.assertEqual(self.api.writes, [])
+        self.refuse(merge, "withdrawn and is never used again")
+
     def test_changed_workflow_files_on_main(self):
         _, _, merge = self.ready()
         self.commit({SCAFFOLD: "on: pull_request\n"})
@@ -504,6 +588,8 @@ class PublishTest(FlowCase):
         for change in ({"digest": "sha256:" + "0" * 64}, {"digest": None}, {"size": 1}, {"state": "open"}):
             with self.subTest(change=change), patch.dict(asset, change):
                 self.refuse(merge, "changed on GitHub")
+        with patch.dict(asset, label="Another name"):
+            self.refuse(merge, "GitHub shows another name for it")
         # GitHub's own checksum is not believed alone.
         self.api.blobs[asset["id"]] += b"!"
         self.refuse(merge, "not the file of the release record")
@@ -522,6 +608,26 @@ class PublishTest(FlowCase):
         for key, value in (("body", "x"), ("name", "x"), ("prerelease", False), ("target_commitish", merge)):
             with self.subTest(key=key), patch.dict(self.draft_row(), {key: value}):
                 self.refuse(merge, f"differs from the record in: {key}")
+
+    def test_draft_text_changed_while_the_approval_is_checked(self):
+        _, _, merge = self.ready()
+
+        def rewrite(*args):
+            result = github.evidence(*args, os.environ)
+            self.draft_row()["body"] = "x"
+            return result
+        with patch.dict(os.environ, self.environment(merge)), self.assertRaisesRegex(Invalid, "differs from the record"):
+            run.publish(self.api, self.git, merge, rewrite)
+        self.assertEqual(self.api.writes, [])
+
+    def test_public_text_and_files_are_compared_after_publication(self):
+        _, _, merge = self.ready()
+        self.publish(merge)
+        row = self.draft_row()
+        for target, change, reason in ((row, {"body": "x"}, "differs from the record in: body"),
+                                       (row["assets"][0], {"digest": "sha256:" + "0" * 64}, "changed on GitHub")):
+            with self.subTest(reason=reason), patch.dict(target, change), self.assertRaisesRegex(Invalid, reason):
+                self.publish(merge)
 
     def test_draft_changed_while_the_approval_is_checked(self):
         _, _, merge = self.ready()
@@ -626,10 +732,10 @@ class PublishTest(FlowCase):
         with self.assertRaisesRegex(Invalid, "public release has no tag"):
             run.publication(self.api, self.draft_row())
         with self.assertRaisesRegex(Invalid, "no direct tag"):
-            github.published(self.api, self.git, self.source)
+            github.history(self.api, self.git, self.source)
         self.api.tags[VERSION] = ("tag", self.source)
         with self.assertRaisesRegex(Invalid, "no direct tag"):
-            github.published(self.api, self.git, self.source)
+            github.history(self.api, self.git, self.source)
 
 
 class LaterReleaseTest(FlowCase):
@@ -689,14 +795,88 @@ class LaterReleaseTest(FlowCase):
             self.prepare("2026.12.23.1")
 
     def test_commit_older_than_the_previous_release(self):
-        self.api.tags[VERSION] = ("commit", self.source)
-        entry = {**copy.deepcopy(self.first), "commit": self.source}
-        for result in entry["hosted_tests"].values():
-            result["commit"] = self.source
-        self.commit({records.path_of(VERSION): records.encode(entry).decode()})
-        self.source = self.old
+        second = self.source
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.2"))})
+        self.api.green(self.source)
+        self.do("checkout", "--quiet", "main")
+        entry, files, _ = self.prepare("2026.12.24.2", cross=self.cross("2026.12.24.2"))
+        run.make_draft(self.api, entry, files)
+        self.publish(self.approve(entry, number=9))
+        self.source = second
         with self.assertRaisesRegex(Invalid, "does not contain an earlier release"):
+            self.prepare("2026.12.24.3")
+
+    # Records decide what was released, not what GitHub still shows
+
+    def test_deleted_release_is_not_forgotten(self):
+        self.api.releases.clear()
+        for tags in (dict(self.api.tags), {}):
+            self.api.tags = tags
+            with self.assertRaisesRegex(Invalid, f"{VERSION} was approved, .* does not show it as public"):
+                self.prepare("2026.12.24.1", cross=self.cross())
+        # Its targets and its protocol count as released all the same.
+        previous, released = github.past(self.git, Version.parse("2026.12.24.1"))
+        self.assertEqual((previous["version"], released), (VERSION, gate.ALWAYS))
+
+    def test_changed_public_release_stops_later_ones(self):
+        row = self.draft_row()
+        for target, change in ((row["assets"][0], {"digest": "sha256:" + "0" * 64}), (row, {"prerelease": False}),
+                               (row["assets"][0], {"label": "x"}), (row, {"name": "x"}), (row, {"body": "x"}),
+                               (row, {"body": None}), (row, {"assets": []})):
+            with self.subTest(change=change), patch.dict(target, change), \
+                    self.assertRaisesRegex(Invalid, f"{VERSION} differs from its record"):
+                self.prepare("2026.12.24.1", cross=self.cross())
+
+    def test_public_release_on_another_commit_than_its_record(self):
+        with patch.dict(self.api.tags, {VERSION: ("commit", self.source)}), \
+                self.assertRaisesRegex(Invalid, "no matching record on main"):
             self.prepare("2026.12.24.1", cross=self.cross())
+
+    def test_later_change_of_the_wording_does_not_hurt_earlier_releases(self):
+        with patch.object(records, "_kind", lambda record: "x"), patch.object(records, "NOTES", records.NOTES), \
+                patch.object(records, "release_notes", lambda *args: "new wording"):
+            self.git.fetch_main()
+            history = github.history(self.api, self.git, self.source)
+        self.assertIs(history.published[0].unchanged, True)
+
+    def test_target_of_an_earlier_release_is_missing_at_publication(self):
+        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        run.check_past(self.git, entry)
+        with self.assertRaisesRegex(Invalid, "target of an earlier release is missing"):
+            run.check_past(self.git, {**entry, "targets": sorted(gate.ALWAYS - {"release-assets"})})
+
+    def test_cross_version_evidence_is_checked_again_at_publication(self):
+        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        for evidence, reason in ((None, "nothing shows that both versions work together"),
+                                 (self.cross(previous_files={"x": "0" * 64}), "other previous files")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(Invalid, reason):
+                run.check_past(self.git, {**entry, "cross_version": evidence})
+
+    def test_withdrawal_of_a_public_or_deleted_release(self):
+        self.withdraw(VERSION)
+        with self.assertRaisesRegex(Invalid, "that version is or was public"):
+            self.prepare("2026.12.24.1", cross=self.cross())
+        self.api.releases.clear()
+        with self.assertRaisesRegex(Invalid, "that version is or was public"):  # Its tag is still there.
+            self.prepare("2026.12.24.1", cross=self.cross())
+        self.api.tags.clear()
+        with self.assertRaisesRegex(Invalid, "that version is or was public"):  # GitHub's release attestation is.
+            self.prepare("2026.12.24.1", cross=self.cross())
+
+    def test_pairing_format(self):
+        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        self.assertEqual((self.first["pairing_format"], entry["pairing_format"]), (1, 1))
+        for text in (records.release_notes(entry), records.pull_request(entry)):
+            self.assertIn("Going back to the previous integration keeps the pairing.", text)
+        for text in (records.release_notes(self.first), records.pull_request(self.first)):
+            self.assertNotIn("previous integration no longer", text)
+            self.assertNotIn("Going back", text)
+        self.source = self.commit({STORAGE: "_VERSION = 2\n"})
+        self.api.green(self.source)
+        entry, _, _ = self.prepare("2026.12.24.1", cross=self.cross())
+        for text in (records.release_notes(entry), records.pull_request(entry)):
+            self.assertIn("After this update, the previous integration no longer loads. Update again, or restore a backup "
+                          "from before the update.", text)
 
     def test_release_published_by_hand_stops_later_ones(self):
         row = {**self.draft_row(), "id": 500, "tag_name": "2026.12.24.1-preview.2"}
@@ -707,6 +887,120 @@ class LaterReleaseTest(FlowCase):
         row["tag_name"] = "v1"
         with self.assertRaisesRegex(Invalid, "unknown kind of version"):
             self.prepare("2026.12.24.1", cross=self.cross())
+
+
+class ApprovedOnlyTest(FlowCase):
+    """The first record was approved and merged, but never became public."""
+
+    def setUp(self):
+        super().setUp()
+        self.first, self.files, self.merge = self.ready()
+        self.api.releases.clear()  # Someone gave it up and deleted the draft.
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1"))})
+        self.api.green(self.source)
+
+    def test_it_stops_later_ones_until_it_is_withdrawn(self):
+        with self.assertRaisesRegex(Invalid, "never public, the owner can approve a withdrawal"):
+            self.prepare("2026.12.24.1")
+        self.withdraw(VERSION)
+        entry, files, _ = self.prepare("2026.12.24.1")
+        self.assertIsNone(entry["previous"])
+        self.assertIn("This is the first release", records.release_notes(entry))
+        run.make_draft(self.api, entry, files)
+        self.assertEqual(self.publish(self.approve(entry, number=9))[1].commit, self.source)
+
+    def test_it_can_still_be_published_itself(self):
+        run.make_draft(self.api, self.first, self.files)
+        self.assertEqual(self.publish(self.merge)[1].commit, self.first["commit"])
+
+    def test_withdrawal_without_approval(self):
+        self.withdraw(VERSION)
+        self.api.reviews[8] = []
+        with self.assertRaisesRegex(Invalid, "does not count: no approval by the owner"):
+            self.prepare("2026.12.24.1")
+
+    def test_withdrawn_version_is_never_used_again(self):
+        run.make_draft(self.api, self.first, self.files)
+        self.withdraw(VERSION)
+        self.refuse(self.merge, "withdrawn and is never used again")
+        with self.assertRaisesRegex(Invalid, "already has a release record"):
+            self.prepare(VERSION)
+
+    def test_removed_withdrawal_or_record_stops_everything(self):
+        self.withdraw(VERSION)
+        self.prepare("2026.12.24.1")
+        path = self.root / records.withdrawal_path(VERSION)
+        text = path.read_text()
+        path.unlink()
+        self.commit({})
+        with self.assertRaisesRegex(Invalid, "withdrawn.json was deleted on main. Restore it"):
+            self.prepare("2026.12.24.1")
+        # Restored, but it had been away. A withdrawal does not count any more.
+        self.commit({records.withdrawal_path(VERSION): text})
+        self.git.fetch_main()
+        self.assertEqual(self.git.ever("D", github.RECORDS), [records.withdrawal_path(VERSION)])
+        self.withdraw(VERSION, number=11, reason="Repaired.")
+        with self.assertRaisesRegex(Invalid, "was once removed from main"):
+            self.prepare("2026.12.24.1")
+
+    def test_withdrawal_without_a_pull_request(self):
+        self.commit({records.withdrawal_path(VERSION): json.dumps({"schema": 1, "version": VERSION, "reason": "x"})})
+        with self.assertRaisesRegex(Invalid, "did not reach main with a merge commit"):
+            self.prepare("2026.12.24.1")
+
+    def test_withdrawal_is_never_taken_for_a_record(self):
+        merge = self.withdraw(VERSION)
+        with self.assertRaisesRegex(Invalid, "does not add exactly one release record"):
+            github.merged_record(self.git, merge)
+
+    def test_malformed_withdrawal(self):
+        for change, reason in (({"reason": ""}, "no usable reason"), ({"reason": "a\nb"}, "no usable reason"),
+                               ({"reason": None}, "no usable reason"), ({"version": "2026.12.24.1"}, "another version"),
+                               ({"extra": 1}, "unexpected keys"), ({"schema": 2}, "schema 1")):
+            with self.subTest(change=change), self.assertRaisesRegex(Invalid, reason):
+                records.parse_withdrawal(json.dumps({"schema": 1, "version": VERSION, "reason": "x", **change}).encode(),
+                                         Version.parse(VERSION))
+        self.commit({records.withdrawal_path("2026.12.23.1"): json.dumps(
+            {"schema": 1, "version": "2026.12.23.1", "reason": "x"})})
+        self.git.fetch_main()
+        with self.assertRaisesRegex(Invalid, "version without a record was withdrawn"):
+            github.records_on_main(self.git)
+
+    def records_now(self):
+        self.git.fetch_main()
+        return github.records_on_main(self.git)
+
+    def test_record_changed_deleted_or_misnamed_on_main(self):
+        path = records.path_of(VERSION)
+        good = (self.root / path).read_text()
+        (self.root / path).unlink()
+        self.commit({})
+        with self.assertRaisesRegex(Invalid, "changed or deleted on main"):
+            self.records_now()
+        self.commit({path: good.replace("Synthetic limits", "Other limits")})
+        with self.assertRaisesRegex(Invalid, "changed or deleted on main"):
+            self.records_now()
+        self.commit({path: good})
+        self.assertEqual(len(self.records_now()[0]), 1)
+        for name, reason in (("2026.12.23.1.json", "for another version"), ("notes.txt", "not the name")):
+            self.commit({f"release/releases/{name}": good})
+            with self.subTest(name=name), self.assertRaisesRegex(Invalid, reason):
+                self.records_now()
+            self.do("reset", "--quiet", "--hard", "HEAD^")
+
+    def test_two_records_prepared_before_either_was_public(self):
+        self.withdraw(VERSION)
+        second, second_files, _ = self.prepare("2026.12.24.1")  # Says "first release".
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.2"))})
+        self.api.green(self.source)
+        third, third_files, _ = self.prepare("2026.12.24.2")  # Says so too.
+        run.make_draft(self.api, second, second_files)
+        self.publish(self.approve(second, number=9))
+        run.make_draft(self.api, third, third_files)
+        merge = self.approve(third, number=10)
+        with self.assertRaisesRegex(Invalid, "another release came between"):
+            self.publish(merge)
+        self.assertEqual([row["draft"] for row in self.api.releases.values()], [False, True])
 
 
 class HostedTestsTest(FlowCase):
@@ -745,7 +1039,7 @@ class HostedTestsTest(FlowCase):
         jobs["integration_with_player"]["outputs"]["tests_run_2026_12_2"] = "13"
         entry, _, _ = self.prepare(jobs=jobs)
         text = records.pull_request(entry)
-        for title, ran in (("End to end with the installed player, Installed player", 12),
+        for title, ran in (("End to end with the installed player, Debian 13", 12),
                            ("Home Assistant integration against the real player, Home Assistant 2026.10.4", 12),
                            ("Home Assistant integration against the real player, Home Assistant 2026.12.2", 13)):
             self.assertIn(f"- {title}: {ran} tests ran on this exact commit and passed, 0 were skipped. "
@@ -873,6 +1167,11 @@ class PrepareTest(FlowCase):
         run.make_draft(self.api, entry, files)
         self.assertEqual(sorted(method for method, _ in self.api.writes), ["DELETE", "UPLOAD", "UPLOAD"])
 
+    def test_record_that_does_not_read_back(self):
+        with patch.object(records, "parse", side_effect=Invalid("does not read back")), \
+                self.assertRaisesRegex(Invalid, "does not read back"):
+            self.prepare()
+
     def test_draft_with_other_content_is_never_changed(self):
         entry, files, _ = self.prepare()
         run.make_draft(self.api, entry, files)
@@ -886,6 +1185,44 @@ class PrepareTest(FlowCase):
                 run.make_draft(self.api, entry, files)
         self.assertEqual(self.api.writes, [])
 
+    def test_file_replaced_after_the_build(self):
+        # A later job of the run can put another file under the same name.
+        good = built(VERSION, self.source)
+        for name, output in zip(sorted(good), ("sha256_linux_amd64", "sha256_linux_arm64", "sha256_home_assistant")):
+            jobs = with_build(hosted(self.source), VERSION, good)
+            other = built(VERSION, self.source, installer=b"another installer")
+            if name == records.INTEGRATION:
+                jobs["build"]["outputs"][output] = "0" * 64
+            else:
+                jobs["build"]["outputs"].update({key: records.sha256(other[file]) for key, file in zip(
+                    ("sha256_linux_amd64", "sha256_linux_arm64"), sorted(good)) if key != output})
+            with self.subTest(name=name), self.assertRaisesRegex(Invalid, "changed after the build"):
+                self.prepare(jobs=jobs)
+            for value in (None, "", "0" * 63):
+                jobs = with_build(hosted(self.source), VERSION, good)
+                jobs["build"]["outputs"][output] = value
+                with self.subTest(name=name, value=value), \
+                        self.assertRaisesRegex(Invalid, f"{name}: the build reported no usable checksum"):
+                    self.prepare(jobs=jobs)
+        with self.assertRaisesRegex(Invalid, "reported no checksums"):
+            records.check_built(good, VERSION, None)
+
+    def test_tag_that_exists_before_preparation(self):
+        self.api.tags[VERSION] = ("commit", self.source)
+        with self.assertRaisesRegex(Invalid, "already has a tag"):
+            self.prepare()
+
+    def test_workflow_files_changed_before_the_draft(self):
+        self.commit({SCAFFOLD: "on: pull_request\n"})
+        with self.assertRaisesRegex(Invalid, "workflow files on main changed"):
+            self.prepare()
+
+    def test_text_that_is_too_long(self):
+        self.source = self.commit({"release/notes.json": json.dumps({**notes(), "tested": ["x" * 400] * 40})})
+        self.api.green(self.source)
+        with patch.object(records, "MAX_TEXT", 10_000), self.assertRaisesRegex(Invalid, "more than 10000"):
+            self.prepare()
+
     def test_draft_needs_the_recorded_bytes(self):
         entry, files, _ = self.prepare()
         files[records.INTEGRATION] += b"!"
@@ -896,10 +1233,11 @@ class PrepareTest(FlowCase):
     def test_rehearsal_reports_everything_that_forbids_publication(self):
         self.commit({"release/notes.json": "{}"})
         self.source = self.do("rev-parse", "HEAD")
-        self.api.bypass[1] = 1
+        self.api.rulesets.clear()
         _, _, blockers = self.prepare(rehearsal=True, network_control=False, installer=None)
         text = run.rehearsal_text(blockers)
-        for reason in ("could not be published", "exactly one validation run", "does not offer network control",
+        for reason in ("could not be published", "exactly one validation run", "tag update or deletion protection",
+                       "main review, check, or ref protection", "green checks", "does not offer network control",
                        "there is no installer", "release notes"):
             self.assertIn(reason, text)
         self.assertEqual(self.api.writes, [])
@@ -973,9 +1311,11 @@ class CommandTest(FlowCase):
     def call(self, step, commit, *options, code=0, **change):
         shown = io.StringIO()
         environment = {**self.environment(commit), "GITHUB_SHA": commit, "GITHUB_REPOSITORY": records.REPOSITORY,
-                       "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "77", "JOBS": json.dumps(hosted(commit)), "VERSION": VERSION, "REHEARSAL": "false", "SOURCE": commit,
+                       "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "77", "JOBS": json.dumps(with_build(hosted(commit), VERSION, built(VERSION, self.source))), "VERSION": VERSION, "REHEARSAL": "false", "SOURCE": commit,
                        "GITHUB_STEP_SUMMARY": str(self.root.parent / "summary.md"), **change}
         ended = 0
+        self.outputs = self.root.parent / "outputs"
+        environment.update(GITHUB_OUTPUT=str(self.outputs), RECORD_SHA256=change.get("RECORD_SHA256", self.output_value("record")))
         with patch.dict(os.environ, {**os.environ, **environment}), patch.object(run, "ROOT", self.root), \
                 patch.object(run.github, "Api", lambda *args: self.api), \
                 patch.object(run.subprocess, "run", self.program), redirect_stdout(shown), redirect_stderr(shown):
@@ -986,15 +1326,20 @@ class CommandTest(FlowCase):
         self.assertEqual(ended, code, shown.getvalue())
         return shown.getvalue()
 
+    def output_value(self, name):
+        text = self.outputs.read_text() if self.outputs.exists() else ""
+        found = re.findall(rf"(?s){name}<<END_OF_VALUE\n(.*?)\nEND_OF_VALUE\n", text)
+        return found[-1] if found else ""
+
     def program(self, command, **options):
         if command[0] != "gh":
             return REAL_RUN(command, **options)
-        self.verified.append((Path(command[3]).name, command[command.index("--signer-workflow") + 1]))
+        self.verified.append((Path(command[3]).name, command[command.index("--cert-identity") + 1]))
         return subprocess.CompletedProcess(command, self.attested, b"", b"")
 
     def setUp(self):
         super().setUp()
-        self.verified, self.attested = [], 0
+        self.verified, self.attested, self.outputs = [], 0, self.root.parent / "outputs"
         self.built, self.output = self.root.parent / "built", self.root.parent / "release"
         for name, data in built(VERSION, self.source).items():
             run.write_files(self.built / name, {name: data})
@@ -1005,25 +1350,40 @@ class CommandTest(FlowCase):
         self.assertEqual({path.name for path in self.output.iterdir()},
                          {*records.file_names(VERSION, gate.ALWAYS).values(), run.RECORD, run.TEXT})
         self.assertIn("another commit", self.call("draft", "1" * 64, "--files", self.output, code=1))
+        with patch.object(run.records, "check_files", lambda *args: ["there is no installer"]):
+            self.assertIn("no installer", self.call("draft", self.source, "--files", self.output, code=1,
+                                                    RECORD_SHA256=self.output_value("record")))
+        # A workflow file that changed on main while the release was prepared.
+        tip = self.do("rev-parse", "HEAD")
+        self.commit({SCAFFOLD: "on: pull_request\n"})
+        self.assertIn("workflow files on main changed", self.call(
+            "draft", self.source, "--files", self.output, code=1, RECORD_SHA256=self.output_value("record")))
+        self.do("reset", "--quiet", "--hard", tip)
+        self.assertIn("record was replaced", self.call("draft", self.source, "--files", self.output, code=1,
+                                                       RECORD_SHA256="0" * 64))
         self.assertEqual(self.api.writes, [])
         self.call("draft", self.source, "--files", self.output)
         entry = records.parse((self.output / run.RECORD).read_bytes())
         merge = self.approve(entry)
         self.assertEqual(self.api.pulls[7]["body"].replace("\r\n", "\n"), (self.output / run.TEXT).read_text())
         with patch.object(run, "read_expected_tests", lambda *args: {}):
-            self.assertIn("other test runs or minimums", self.call("approved", merge, "--output", self.output, code=1))
+            self.assertIn("other test runs or minimums", self.call("approved", merge, code=1))
         with patch.dict(self.api.pulls[7], body="Something else."):
-            self.assertIn("text of the release PR", self.call("approved", merge, "--output", self.output, code=1))
+            self.assertIn("text or title of the release PR", self.call("approved", merge, code=1))
+        with patch.object(run.github, "past", lambda *args: ({**entry, "version": "x"}, frozenset())):
+            self.assertIn("another release came between", self.call("approved", merge, code=1))
+        # Nothing may be signed without the owner's approval.
+        with patch.dict(self.api.reviews, {7: []}):
+            self.assertIn("no approval by the owner", self.call("approved", merge, code=1))
         # A record that the preparing workflow did not sign is refused.
         self.attested = 1
-        approved = self.root.parent / "approved"
-        self.assertIn("no valid attestation", self.call("approved", merge, "--output", approved, code=1))
-        self.assertFalse(approved.exists())
+        self.assertIn("no valid attestation", self.call("approved", merge, code=1))
+        self.assertEqual(self.output_value("subjects"), "")
         self.attested = 0
-        self.call("approved", merge, "--output", approved)
-        self.assertEqual(self.verified[-1], (f"{VERSION}.json", f"{records.REPOSITORY}/{records.PREPARE}"))
-        self.assertEqual((approved / "subjects").read_text(),
-                         "".join(f"{row['sha256']}  {name}\n" for name, row in sorted(entry["files"].items())))
+        self.call("approved", merge)
+        self.assertEqual(self.verified[-1], (run.RECORD, f"https://github.com/{records.REPOSITORY}/{records.PREPARE}@refs/heads/main"))
+        self.assertEqual(self.output_value("subjects"),
+                         "\n".join(f"{row['sha256']}  {name}" for name, row in sorted(entry["files"].items())))
         self.call("publish", merge)
         self.assertEqual(self.api.tags, {VERSION: ("commit", self.source)})
         self.attested = 1
@@ -1052,6 +1412,13 @@ class CommandTest(FlowCase):
         self.assertIn("Would forbid", self.call("plan", self.source, REHEARSAL=""))
 
 
+class FixtureTest(unittest.TestCase):
+    def test_made_up_builds_do_not_depend_on_the_time(self):
+        first = built(VERSION, "a" * 64)
+        with patch("time.time", return_value=2_000_000_000), patch("time.localtime", return_value=(2033, 5, 18, 3, 33, 20)):
+            self.assertEqual(built(VERSION, "a" * 64), first)
+
+
 class ApiTest(unittest.TestCase):
     def test_lists_must_be_complete(self):
         class Short(github.Api):
@@ -1073,7 +1440,7 @@ class ApiTest(unittest.TestCase):
             return made
         with self.assertRaisesRegex(Invalid, "not a list"):
             api({"a": 1}).pages("/x")
-        with self.assertRaisesRegex(Invalid, "did not say who may bypass"):
+        with self.assertRaisesRegex(Invalid, "did not answer a question"):
             api({"errors": [], "data": {"repository": {"rulesets": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}}
                 ).bypass_counts()
         with self.assertRaisesRegex(Invalid, "too many rulesets"):

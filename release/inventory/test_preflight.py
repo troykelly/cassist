@@ -137,6 +137,14 @@ class GateTests(unittest.TestCase):
             self.manifest["not_included"] = [name]
             self.fails(f"manifest targets: missing {name}")
 
+    def test_target_needs_exactly_the_known_fields(self):
+        for change in ({"extra": []}, {"status": None}):
+            self.inventory, self.manifest, self.evidence = fixture()
+            self.inventory["targets"]["cast-receiver"].update(change)
+            self.fails("cast-receiver: (unexpected keys|unknown status)")
+        del self.inventory["targets"]["cast-receiver"]["status"]
+        self.fails("cast-receiver: missing status")
+
     def test_target_names_must_be_plain(self):
         self.inventory["targets"]["bad name"] = dict(self.inventory["targets"]["cast-receiver"], artifacts=[])
         self.fails("invalid target identifier")

@@ -21,16 +21,22 @@ ENGINES = {"engine-linux-amd64": ("amd64", "x86_64-unknown-linux-gnu"),
 # Job name in release.yml: what it tests. The runs of each, with minimums, are in hosted-tests.json.
 HOSTED = {"integration_with_player": "Home Assistant integration against the real player",
           "installed_player": "End to end with the installed player"}
-# True until that job takes the archive of the release. Then remove this.
-OWN_ENGINE = ("The test with the installed player builds its own player from the same commit. "
-              "So it does not test the player files listed above.")
+# True until both jobs take the archives of the release. Then remove this.
+OWN_ENGINE = ("Both tests with the real player build their own player from the same commit. "
+              "So they do not test the player files listed above.")
+# What each required check of the source commit covers, in the owner's words.
+CHECKS = {"check": "player, libraries, licences of the source code and tools, on Linux",
+          "macos": "player on a Mac", "receiver": "screens of the Cast receiver, in Chrome"}
 EXPECTED_TESTS = "release/flow/hosted-tests.json"
+PREVIOUS = ("version", "commit", "player_protocol", "pairing_format")
 CROSS = ("new_integration_previous_player", "previous_integration_new_player")
 NOTES = ("summary", "audience", "tested", "not_tested", "limits", "licences")
 RECORD = ("version", "channel", "commit", "previous", "targets", "not_included", "player_protocol",
-          "cross_version", "hosted_tests", "main_ahead", "run", "checks", "notes", "files")
+          "pairing_format", "cross_version", "hosted_tests", "main_ahead", "run", "checks", "notes", "files",
+          "public_text_sha256")
 MAX_FILE = 256 * 1024**2
 MAX_JSON = 1024**2
+MAX_TEXT = 60_000  # GitHub is said to accept 65,536 characters in a pull request.
 
 
 def sha256(data):
@@ -39,6 +45,10 @@ def sha256(data):
 
 def path_of(version):
     return f"release/releases/{version}.json"
+
+
+def withdrawal_path(version):
+    return f"release/releases/{version}.withdrawn.json"
 
 
 def file_names(version, targets):
@@ -112,6 +122,16 @@ def check_files(files, version, commit, targets):
             for blocker in engine_blockers(names[target], files[names[target]], version, commit, ENGINES[target][1])]
 
 
+def check_built(files, version, outputs):
+    """The files must be those that the build job itself measured, before anything else could run."""
+    require(isinstance(outputs, dict), "the build reported no checksums")
+    names = {INTEGRATION: "sha256_home_assistant",
+             **{f"cassist-engine-{version}-linux-{arch}.tar": f"sha256_linux_{arch}" for arch, _ in ENGINES.values()}}
+    for name, output in names.items():
+        require(match(HEX, outputs.get(output)), f"{name}: the build reported no usable checksum")
+        require(name in files and sha256(files[name]) == outputs[output], f"{name}: changed after the build")
+
+
 # What the player and the integration say to each other
 
 def player_protocol(engine, client):
@@ -131,6 +151,14 @@ def player_protocol(engine, client):
     require(name == client_name and header.lower() == client_header and len({answer, accepted, offered, expected}) == 1,
             "the player and the integration use different protocols")
     return {"subprotocol": name, "local_player": answer}
+
+
+def pairing_format(storage):
+    """The number of the integration's file with the pairings. Another number means another format."""
+    found = re.findall(r"(?m)^_VERSION\b.*$", storage)
+    number = re.fullmatch(r"_VERSION = ([1-9][0-9]{0,5})", found[0]) if len(found) == 1 else None
+    require(number is not None, "cannot read the pairing format of the integration")
+    return int(number[1])
 
 
 def _protocol(value, label):
@@ -246,6 +274,11 @@ def check_expected_tests(record, expected):
             "the record has other test runs or minimums than its source commit")
 
 
+def summary_of(record):
+    """What a record keeps about the release before it."""
+    return record and {key: record[key] for key in PREVIOUS}
+
+
 def tried_files(record):
     return {name: row["sha256"] for name, row in record["files"].items() if name != SUMS}
 
@@ -259,6 +292,16 @@ def check_notes(notes, version):
         require(isinstance(notes[part], list) and 0 < len(notes[part]) <= 40, f"release notes: {part} is empty or too long")
         require(all(isinstance(line, str) and line.isprintable() and line == line.strip() and 0 < len(line) <= 400
                     and not set(line) & set("<>|") for line in notes[part]), f"release notes: unusable line in {part}")
+
+
+def parse_withdrawal(data, version):
+    value = decode(data, "withdrawal")
+    schema(value, ("version", "reason"), "withdrawal")
+    require(value["version"] == str(version), "the withdrawal is for another version than its name")
+    reason = value["reason"]
+    require(isinstance(reason, str) and reason.isprintable() and reason == reason.strip() and 0 < len(reason) <= 400,
+            "the withdrawal has no usable reason")
+    return value
 
 
 def encode(record):
@@ -281,9 +324,10 @@ def parse(data):
                 and record[part] == sorted(set(record[part])), f"release record: invalid {part}")
     require(not set(record["targets"]) & set(record["not_included"]), "release record: a target is in both lists")
     _protocol(record["player_protocol"], "release record protocol")
+    _number(record["pairing_format"], 1, "pairing format")
     previous = record["previous"]
     if previous is not None:
-        object_keys(previous, ("version", "commit", "player_protocol"), "previous release")
+        object_keys(previous, PREVIOUS, "previous release")
         _commit(previous["commit"], "previous release")
         _protocol(previous["player_protocol"], "previous release protocol")
         try:
@@ -291,6 +335,8 @@ def parse(data):
         except (TypeError, ValueError) as error:
             raise Invalid("previous release: invalid version") from error
         require(older, "the previous release is not older")
+        _number(previous["pairing_format"], 1, "previous pairing format")
+        require(previous["pairing_format"] <= record["pairing_format"], "the pairing format went back to an older one")
     object_keys(record["hosted_tests"], HOSTED, "hosted tests")
     for job, result in record["hosted_tests"].items():
         _check_hosted(job, result, record["commit"])
@@ -299,9 +345,9 @@ def parse(data):
     _number(record["main_ahead"]["commits"], 0, "main")
     _number(record["run"], 1, "workflow run")
     require(isinstance(record["checks"], list) and bool(record["checks"])
-            and all(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9 ()_-]{1,80}", name) for name in record["checks"])
-            and record["checks"] == sorted(set(record["checks"])), "release record: invalid checks")
+            and record["checks"] == sorted(CHECKS), "release record: invalid checks")
     check_notes(record["notes"], version)
+    require(match(HEX, record["public_text_sha256"]), "release record: invalid checksum of the public text")
     files = record["files"]
     object_keys(files, file_names(version, record["targets"]).values(), "release files")
     for name, row in files.items():
@@ -312,6 +358,17 @@ def parse(data):
                         protocol=record["player_protocol"], files=tried_files(record), previous=previous)
     require(encode(record) == data, "the release record is not in its written form")
     return record
+
+
+def text_sha256(text):
+    return sha256((text or "").replace("\r\n", "\n").encode())
+
+
+def check_texts(record, repository=REPOSITORY):
+    require(text_sha256(release_notes(record, repository)) == record["public_text_sha256"],
+            "the public text is not the one that the record names")
+    for text in (pull_request(record, repository), release_notes(record, repository)):
+        require(len(text) <= MAX_TEXT, f"the finished text has {len(text)} characters, more than {MAX_TEXT}")
 
 
 def compare_files(record, files):
@@ -356,12 +413,23 @@ def _protocol_text(record):
     now, previous = record["player_protocol"], record["previous"]
     text = f"`{now['subprotocol']}` with `Cassist-Local-Player: {now['local_player']}`"
     if previous is None:
-        return f"{text}. This is the first release."
+        return (f"{text}. This is the first release. Different versions are meant to work together while the protocol "
+                "is the same. That is not tested yet, because there is no earlier release.")
     if previous["player_protocol"] == now:
         return (f"{text}. Unchanged since {previous['version']}. The new integration was tried with the previous "
                 "player, and the previous integration with the new player. Both worked.")
     return (f"{text}. **Changed since {previous['version']}.** Update the player and the integration together: "
             "a new one does not work with an old one.")
+
+
+def _going_back(record):
+    previous = record["previous"]
+    if previous is None:
+        return ""
+    if previous["pairing_format"] == record["pairing_format"]:
+        return "\n\nGoing back to the previous integration keeps the pairing."
+    return ("\n\nAfter this update, the previous integration no longer loads. Update again, or restore a backup from "
+            "before the update.")
 
 
 def _files_table(record):
@@ -376,14 +444,22 @@ def _version_text(record):
     return f"This is version `{record['version']}`. Home Assistant shows the same version as `{shown}`."
 
 
+def identity(workflow, repository=REPOSITORY):
+    """Who signs: exactly this workflow file, on exactly main."""
+    return f"https://github.com/{repository}/{workflow}@refs/heads/main"
+
+
 def verify_command(name, repository=REPOSITORY):
-    return (f"gh attestation verify {name} --repo {repository} --signer-workflow {repository}/{PUBLISH} "
+    # Not --signer-workflow: gh 2.100.0 accepts a branch there whose name only begins with "main".
+    return (f"gh attestation verify {name} --repo {repository} --cert-identity {identity(PUBLISH, repository)} "
             "--source-ref refs/heads/main --deny-self-hosted-runners")
 
 
 def release_notes(record, repository=REPOSITORY):
     """The public text of the release."""
     notes = record["notes"]
+    hacs = ("\n\nHACS cannot order the names of our previews. It may offer an older stable release as an update. "
+            "Look at the version before you accept.") if record["channel"] == "preview" else ""
     return f"""{_version_text(record)}
 
 {_list(notes['summary'])}
@@ -402,7 +478,7 @@ def release_notes(record, repository=REPOSITORY):
 
 ## Player and integration together
 
-Install the same version of both. Protocol: {_protocol_text(record)}
+Install the same version of both. Protocol: {_protocol_text(record)}{_going_back(record)}{hacs}
 
 ## Files
 
@@ -426,17 +502,27 @@ Built from commit `{record['commit']}`.
 """
 
 
+def title(record):
+    return f"Cassist {record['version']}"
+
+
+def pull_title(record):
+    return f"Publish {title(record)}"
+
+
 def _checked(record, repository):
+    checks = "\n".join(f"- Automatic tests of this exact commit passed: {CHECKS[name]}." for name in record["checks"])
     hosted = "\n".join(f"- {HOSTED[job]}, {row['name']}: {row['tests_run']} tests ran on this exact commit and passed, "
                        f"{row['tests_skipped']} were skipped. At least {row['minimum']} had to run."
                        for job, result in sorted(record["hosted_tests"].items())
                        for _, row in sorted(result["runs"].items()))
-    return f"""- On this exact commit, these checks passed: {', '.join(record['checks'])}.
-- The release build of this commit succeeded: [run {record['run']}](https://github.com/{repository}/actions/runs/{record['run']}).
+    return f"""{checks}
 {hosted}
-- Each file has the version, commit and checksum shown here.
-- Both player files offer network control and contain the installer.
-- Player and integration use the same protocol: {_protocol_text(record)}"""
+- Agents can change all of these tests without your approval. If a test was repeated, only its last result counts.
+- The build succeeded: [see its log](https://github.com/{repository}/actions/runs/{record['run']}). The three files that it made have not changed since.
+- Both player files carry this version and this commit, offer network control and contain the installer.
+- The integration carries this version. `{SUMS}` has the checksums of the other three files.
+- Player and integration use the same protocol to talk to each other: {_protocol_text(record)}"""
 
 
 def pull_request(record, repository=REPOSITORY, *, rehearsal=False):
@@ -447,9 +533,11 @@ def pull_request(record, repository=REPOSITORY, *, rehearsal=False):
     checked = "Left out, because this is a rehearsal." if rehearsal else _checked(record, repository)
     offer = ("HACS does not offer a preview by default. Users must choose it themselves."
              if record["channel"] == "preview" else "HACS offers it to every user of the integration.")
-    return f"""# Publish Cassist {record['version']}?
+    return f"""# {pull_title(record)}?
 
 **If you approve this pull request, these files become public for everyone.** An agent then merges it, and a workflow publishes the files. Nobody asks you again.
+
+**Nobody may edit the title or text of this pull request after you approve it**, not even to correct it. Your approval no longer counts then.
 
 - **Yes:** choose "Approve" in the review. Do not merge it yourself, because then your approval does not count.
 - **No, or not yet:** do nothing, or choose "Request changes". Nothing is public now.
@@ -461,7 +549,7 @@ A {kind}. {_version_text(record)} {offer}
 
 {_list(notes['summary'])}
 
-{_files_table(record)}
+{_files_table(record)}{_going_back(record)}
 
 ## Who it is for
 
@@ -498,9 +586,11 @@ The workflow did not check these statements.
 
 ## What your approval covers
 
-- It covers commit `{record['commit']}` and the files above. It is not a review of each earlier pull request in that commit.
+- It covers commit `{record['commit']}` and the files above. It is not a review of each earlier pull request in that commit. Agents merge those without your review.
 - When this text was made, `main` was {ahead['commits']} commit(s) ahead of it. Those are **not included**.
 - The workflow publishes only if this pull request adds nothing but the release record, you approved its last version, and the files are still the same.
 - GitHub shows only after publication whether it has locked the files against changes. If it has not, the workflow reports a failure, but the files are already public.
+- GitHub locks only the files and the version. The title, the notes and the mark as a preview of a public release can still be changed. If someone does, the next release stops.
+- If someone deletes this release after publication, no later release is possible until you approve a change of the rules.
 - GitHub cannot stop an account with write access from publishing by hand, without this approval. Such a release fails the check that users are given.
 """

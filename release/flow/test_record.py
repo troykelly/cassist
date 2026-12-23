@@ -9,8 +9,8 @@ import tarfile
 import unittest
 from unittest.mock import patch
 
-from release.flow import record as records
-from release.flow.test_flow import CLIENT, EXPECTED, ROOT, VERSION, WS, built, engine, notes
+from release.flow import github, record as records, start
+from release.flow.test_flow import CLIENT, EXPECTED, ROOT, STORAGE, VERSION, WS, built, engine, notes
 from release.inventory import preflight as gate
 from release.inventory.preflight import Invalid
 from release.versions import Version
@@ -25,10 +25,15 @@ def complete_files(**options):
 
 
 def example(files=None):
+    entry = example_without_text(files)
+    return {**entry, "public_text_sha256": records.text_sha256(records.release_notes(entry))}
+
+
+def example_without_text(files=None):
     return {
         "schema": 1, "version": VERSION, "channel": "preview", "commit": COMMIT, "previous": None,
         "targets": sorted(gate.ALWAYS), "not_included": sorted(gate.REQUIRED.keys() - gate.ALWAYS),
-        "player_protocol": PROTOCOL, "cross_version": None,
+        "player_protocol": PROTOCOL, "pairing_format": 1, "cross_version": None,
         "hosted_tests": {job: {"commit": COMMIT, "runs": {
             suffix: {**row, "tests_run": 12, "tests_skipped": 0} for suffix, row in runs.items()}}
                          for job, runs in EXPECTED.items()}, "main_ahead": {"commit": "b" * 64, "commits": 3}, "run": 77,
@@ -61,16 +66,32 @@ class RecordTest(unittest.TestCase):
                 records.parse(records.encode({**example(), key: value}))
         # Cases that another check would not catch as well.
         older = {"version": "2026.12.23.1", "commit": COMMIT,
-                 "player_protocol": {"subprotocol": "cassist.app.v0", "local_player": "1"}}
+                 "player_protocol": {"subprotocol": "cassist.app.v0", "local_player": "1"}, "pairing_format": 1}
         self.assertEqual(records.parse(records.encode({**example(), "previous": older}))["previous"], older)
+        self.assertIsNone(records.summary_of(None))
+        self.assertEqual(records.summary_of({**older, "x": 1}), older)
         bad_sum = copy.deepcopy(example())
         bad_sum["files"][records.SUMS]["sha256"] = "x"
+        bad_size = copy.deepcopy(example())
+        bad_size["files"][records.SUMS]["size"] = 0
         for change, reason in (
                 ({"previous": {**older, "version": "2026.12.24.1"}}, "previous release is not older"),
+                ({"previous": {**older, "version": "x"}}, "previous release: invalid version"),
+                ({"previous": {**older, "commit": "x"}}, "previous release: the full commit"),
+                ({"previous": {**older, "extra": 1}}, "previous release: unexpected"),
+                ({"previous": {**older, "pairing_format": 2}}, "went back to an older one"),
+                ({"previous": {**older, "pairing_format": "1"}}, "previous pairing format: invalid number"),
+                ({"pairing_format": 0}, "pairing format: invalid number"),
+                ({"main_ahead": {"commit": "x", "commits": 1}}, "main: the full commit"),
+                ({"main_ahead": {"commit": "b" * 64, "commits": 1, "x": 1}}, "main: unexpected keys"),
+                ({"run": 0}, "workflow run: invalid number"), ({"checks": ["check"]}, "invalid checks"),
+                ({"checks": ["check", "other", "receiver"]}, "invalid checks"),
                 ({"player_protocol": {"subprotocol": "a b", "local_player": "1"}}, "protocol: invalid"),
                 ({"targets": sorted(gate.ALWAYS, reverse=True)}, "invalid targets"),
                 ({"not_included": ["stripe", "stripe"]}, "invalid not_included"),
                 ({"commit": "a" * 12}, "release record: the full commit"),
+                ({"public_text_sha256": "x"}, "invalid checksum of the public text"),
+                ({"files": bad_size["files"]}, "SHA256SUMS: invalid number"),
                 ({"files": bad_sum["files"]}, "SHA256SUMS: invalid checksum")):
             with self.subTest(reason=reason), self.assertRaisesRegex(Invalid, reason):
                 records.parse(records.encode({**example(), **change}))
@@ -201,6 +222,15 @@ class ProtocolTest(unittest.TestCase):
             records.player_protocol("", client)
 
 
+    def test_pairing_format_is_one_whole_number(self):
+        self.assertEqual(records.pairing_format((ROOT / STORAGE).read_text()), 1)
+        self.assertEqual(records.pairing_format("x = 1\n_VERSION = 12\n"), 12)
+        for text in ("", "_VERSION = 1\n_VERSION = 2\n", "_VERSION = '1'\n", "_VERSION = 1.5\n", "_VERSION = 0\n",
+                     "_VERSION = 1 + 1\n", "  _VERSION = 1\n", "_VERSION: int = 1\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(Invalid, "pairing format"):
+                records.pairing_format(text)
+
+
 class TextTest(unittest.TestCase):
     def test_owner_can_decide_from_the_pull_request_alone(self):
         text = records.pull_request(example())
@@ -218,17 +248,61 @@ class TextTest(unittest.TestCase):
         self.assertLess(checked, stated)
         self.assertGreater(text.index("Synthetic tested."), stated)
         limits = text[text.index("**Known limits**"):text.index("**Licences**")]
-        self.assertIn("builds its own player from the same commit. So it does not test the player files", limits)
+        self.assertIn("Both tests with the real player build their own player from the same commit. "
+                      "So they do not test the player files", limits)
+
+    def test_same_command_everywhere(self):
+        command = records.verify_command("FILE")
+        self.assertEqual(command, "gh attestation verify FILE --repo troykelly/cassist --cert-identity https://github.com/"
+                         "troykelly/cassist/.github/workflows/release-publish.yml@refs/heads/main "
+                         "--source-ref refs/heads/main --deny-self-hosted-runners")
+        guide = (ROOT / "release/flow/README.md").read_text().replace(" \\\n ", "")
+        self.assertIn(f"\n{command}\n", guide)
+        for path in ("run.py", "record.py", "github.py"):
+            self.assertNotIn('"--signer-workflow', (ROOT / "release/flow" / path).read_text())
+
+    def test_public_text_is_bound_to_the_record(self):
+        records.check_texts(example())
+        with self.assertRaisesRegex(Invalid, "public text is not the one"):
+            records.check_texts({**example(), "public_text_sha256": "0" * 64})
+        self.assertEqual(records.text_sha256("a\r\nb"), records.text_sha256("a\nb"))
+
+    def test_owner_is_told_what_he_cannot_rely_on(self):
+        text = records.pull_request(example())
+        top = text[:text.index("## What becomes public")]
+        self.assertIn("**Nobody may edit the title or text of this pull request after you approve it**", top)
+        for words in ("Agents merge those without your review.", "Agents can change all of these tests without your approval.",
+                      "only its last result counts", "The title, the notes and the mark as a preview",
+                      "If someone deletes this release after publication, no later release is possible"):
+            self.assertIn(words, text)
+
+    def test_words_that_the_owner_knows(self):
+        text = records.pull_request(example())
+        self.assertEqual(records.CHECKS.keys(), {name for name, _ in github.CHECKS})
+        for words in ("player on a Mac", "screens of the Cast receiver", "The integration carries this version. `SHA256SUMS` has"):
+            self.assertIn(words, text)
+        for words in ("check, macos, receiver", "Each file has the version", "Installed player"):
+            self.assertNotIn(words, text)
+        self.assertLess(len(text), 20_000)
+
+    def test_hacs_warning_only_for_previews(self):
+        words = "HACS cannot order the names of our previews. It may offer an older stable release"
+        stable = {**example(), "version": "2026.12.24.1", "channel": "stable"}
+        stable["files"] = {name.replace("-preview.1", ""): row for name, row in stable["files"].items()}
+        self.assertIn(words, records.release_notes(example()))
+        self.assertNotIn(words, records.release_notes(stable))
+        self.assertIn("Install the same version of both.", records.release_notes(stable))
+        self.assertIn("not tested yet, because there is no earlier release", records.release_notes(stable))
 
     def test_rehearsal_claims_no_checks(self):
         text = records.pull_request(example(), rehearsal=True)
-        self.assertNotIn("checks passed", text)
+        self.assertNotIn("passed", text)
         self.assertNotIn("offer network control", text)
 
     def test_public_notes(self):
         text = records.release_notes(example())
         for part in (VERSION, "2026.1224.1-preview.1", "This is the first release", "sha256sum --check --ignore-missing",
-                     "--signer-workflow troykelly/cassist/.github/workflows/release-publish.yml",
+                     "--cert-identity https://github.com/troykelly/cassist/.github/workflows/release-publish.yml@refs/heads/main",
                      "--source-ref refs/heads/main", "Synthetic limits.", "Synthetic not_tested."):
             self.assertIn(part, text)
 
@@ -260,7 +334,8 @@ class WorkflowTest(unittest.TestCase):
         for path in (records.PREPARE, records.PUBLISH):
             head, jobs = self.jobs(path)
             self.assertIn("\npermissions: {}\n", head)
-            self.assertIn("  group: cassist-release\n  cancel-in-progress: false\n", head)
+            self.assertIn("  group: cassist-release\n  cancel-in-progress: false\n  queue: max", head)
+            self.assertIn("\ndefaults:\n  run:\n    shell: bash", head)
             for name, job in jobs.items():
                 self.assertIn("    permissions:\n", job, name)
                 if "contents: write" in job:
@@ -270,9 +345,40 @@ class WorkflowTest(unittest.TestCase):
             for line in text.splitlines():
                 if "uses:" in line and "./.github/" not in line:
                     self.assertRegex(line, r"uses: actions/[a-z-]+@[0-9a-f]{40} # v\d")
-                if "run:" in line:
-                    self.assertRegex(line, r"- run: python3 -I -B release/flow/run\.py [a-z]+( --\w+ \"\$RUNNER_TEMP/\w+\")*$")
+                if re.search(r"\brun: ", line) and "printf" not in line:
+                    self.assertRegex(line, r' run: git cat-file blob "\$GITHUB_SHA:release/flow/start\.py" \| '
+                                           r'python3 -I -S -B - [a-z]+( --\w+ "\$RUNNER_TEMP/\w+")*$')
+                self.assertNotRegex(line, r"run:.*\$\{\{")
         self.assertEqual(writers.keys(), {"draft", "publish"})
+
+    def test_signing_jobs_take_no_file_and_run_no_code_from_here(self):
+        for path in (records.PREPARE, records.PUBLISH):
+            _, jobs = self.jobs(path)
+            signing = [name for name, job in jobs.items() if "id-token: write" in job]
+            self.assertEqual(signing, ["attest"])
+            for part in ("checkout", "download-artifact", "cache", "python"):
+                self.assertNotIn(part, jobs["attest"])
+        _, jobs = self.jobs(records.PREPARE)
+        self.assertIn("subject-digest: sha256:${{ needs.record.outputs.record }}\n", jobs["attest"])
+        self.assertNotIn("subject-path", jobs["attest"])
+        self.assertIn("RECORD_SHA256: ${{ needs.record.outputs.record }}\n", jobs["draft"])
+
+    def test_release_workflows_are_never_called_and_use_no_cache(self):
+        for path in (records.PREPARE, records.PUBLISH, ".github/workflows/release-build.yml"):
+            if not (ROOT / path).exists():  # Comes with another pull request.
+                self.assertIn("build", path)
+                continue
+            text = (ROOT / path).read_text()
+            self.assertNotRegex(text, r"(?i)actions/cache|\bcache:|cache-from|restore-keys")
+            if "build" not in path:
+                self.assertNotRegex(text, r"(?m)^\s*['\"]?(workflow_call|workflow_run|pull_request\w*|repository_dispatch)\b")
+
+    def test_files_are_collected_by_exact_name(self):
+        head, jobs = self.jobs(records.PREPARE)
+        self.assertIn("pattern: '{cassist-engine-${{ inputs.version }}-linux-{amd64,arm64}.tar,"
+                      "cassist-home-assistant.zip,cross-version.json}'\n", jobs["record"])
+        self.assertIn("      rehearsal:\n        description: Only try it. Signs nothing and creates no draft.\n"
+                      "        type: boolean\n        default: true\n", head)
 
     def test_only_a_real_run_signs_or_keeps_a_draft(self):
         _, jobs = self.jobs(records.PREPARE)
@@ -280,7 +386,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("    if: inputs.rehearsal == false\n", jobs[name])
         self.assertIn("    if: github.ref == 'refs/heads/main'\n", jobs["plan"])
         head, jobs = self.jobs(records.PUBLISH)
-        self.assertIn("branches: [main]\n    paths: ['release/releases/*.json']\n\n", head)
+        self.assertIn("branches: [main]\n    paths: ['release/releases/*.json', '!release/releases/*.withdrawn.json']\n\n", head)
         self.assertNotIn("workflow_dispatch", head)
         for name, before in (("attest", "approved"), ("publish", "attest"), ("check", "publish")):
             self.assertIn(f"    needs: {before}\n", jobs[name])
@@ -295,20 +401,17 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual(name in jobs, name in needed, name)
             if name in jobs:
                 path = re.search(r"    uses: \.(/\.github/workflows/[a-z0-9-]+\.yml)\n", jobs[name])[1]
-                self.assertIn(f"\n{path} @troykelly\n", (ROOT / ".github/CODEOWNERS").read_text())
                 self.assertTrue((ROOT / path[1:]).is_file(), path)
                 if name == "installed_player":
                     self.assertEqual(path, "/.github/workflows/real-player.yml")
                 for part in ("    if:", "    with:", "    strategy:"):
                     self.assertNotIn(part, jobs[name])
 
-    def test_owner_is_code_owner_of_everything_that_decides(self):
-        owned = {line.split()[0] for line in (ROOT / ".github/CODEOWNERS").read_text().splitlines()
-                 if line and not line.startswith("#")}
-        for path in ("/.github/CODEOWNERS", f"/{records.PREPARE}", f"/{records.PUBLISH}",
-                     "/.github/workflows/release-build.yml", "/release/__init__.py", "/release/versions.py",
-                     "/release/authority/", "/release/flow/", "/release/inventory/", "/release/releases/"):
-            self.assertIn(path, owned)
+    def test_release_workflows_call_only_owned_files(self):
+        # A local action or workflow would be code that decides, too.
+        for path in (records.PREPARE, records.PUBLISH):
+            for called in re.findall(r"uses: \./(\S+)", (ROOT / path).read_text()):
+                self.assertIn(called, start.OWNED)
 
 
 if __name__ == "__main__":

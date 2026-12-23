@@ -1,25 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The steps of the release workflows. Start it with `python3 -I`, so that no file in the checkout can
-stand in for a module of the standard library."""
+"""The steps of the release workflows. Only release/flow/start.py starts them."""
 
 import argparse
 from datetime import datetime, timezone
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import time
 
+from release.authority import policy as authority
+from release.flow import github, record as records
+from release.inventory import preflight as gate
+from release.inventory.preflight import Invalid, require
+from release.versions import Version
+
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT))
-
-from release.authority import policy as authority  # noqa: E402
-from release.flow import github, record as records  # noqa: E402
-from release.inventory import preflight as gate  # noqa: E402
-from release.inventory.preflight import Invalid, require  # noqa: E402
-from release.versions import Version  # noqa: E402
-
 RECORD, TEXT, CROSS_FILE = "release-record.json", "pull-request.md", "cross-version.json"
 NOT_IMMUTABLE = """THE RELEASE IS PUBLIC, BUT GITHUB HAS NOT LOCKED IT. Its files could still be changed.
 Do this now:
@@ -67,17 +63,20 @@ def source_state(api, git, version, commit, blockers):
         blockers.add("this version already has a release record")
     if github.tag_target(api, str(version)) is not None:
         blockers.add("this version already has a tag")
-    public, on_main = github.published(api, git, commit)
+    blockers.attempt(check_workflows, git, commit)
     checks = blockers.attempt(github.checks_of, api, commit)
-    if checks is not None:
-        blockers.attempt(authority.verify_source, github.POLICY, version, authority.Source(commit, True), checks, public,
-                         github.ref_policy(api, f"refs/tags/{version}"), github.ref_policy(api, github.MAIN))
-    released = frozenset(target for entry in on_main.values() for target in entry["targets"])
+    history = blockers.attempt(github.history, api, git, commit)
+    for problem in authority.source_problems(github.POLICY, version, authority.Source(commit, True), checks, history,
+                                             github.ref_policy(api, f"refs/tags/{version}"),
+                                             github.ref_policy(api, github.MAIN)):
+        blockers.add(problem)
+    previous, released = blockers.attempt(github.past, git, version) or (None, frozenset())
     inventory, exists = gate.candidate(commit, git.root)
     targets = gate.decode(inventory, "inventory")["targets"]
     included = blockers.attempt(gate.scope, targets, released, exists) or gate.ALWAYS | released
     protocol = records.player_protocol(git.file(commit, "engine/src/lan_service/ws.rs").decode(),
                                        git.file(commit, "custom_components/cassist/client.py").decode())
+    pairing = records.pairing_format(git.file(commit, "custom_components/cassist/storage.py").decode())
     expected = blockers.attempt(read_expected_tests, git, commit) or {job: {} for job in records.HOSTED}
     for job, runs in expected.items():
         for row in runs.values():
@@ -86,9 +85,25 @@ def source_state(api, git, version, commit, blockers):
     notes = blockers.attempt(read_notes, git, commit, version)
     if notes is None:
         notes = {"schema": 1, "version": str(version), **dict.fromkeys(records.NOTES, ["Text missing."])}
-    previous = on_main[max(on_main)] if on_main else None
     return {"targets": sorted(included), "not_included": sorted(targets.keys() - included), "previous": previous,
-            "player_protocol": protocol, "notes": notes, "expected_tests": expected}
+            "player_protocol": protocol, "pairing_format": pairing, "notes": notes, "expected_tests": expected}
+
+
+def check_workflows(git, commit):
+    require(not git.text("diff-tree", "-r", commit, git.main(), "--", ".github/workflows"),
+            "workflow files on main changed since the source commit, so GitHub does not let this workflow create the "
+            "release. Prepare a new version")
+
+
+def check_past(git, entry):
+    """What the record says about earlier releases must still be true. Two may have been prepared at once."""
+    previous, released = github.past(git, Version.parse(entry["version"]))
+    require(entry["previous"] == records.summary_of(previous), "another release came between. Prepare a new version")
+    require(released <= set(entry["targets"]), "a target of an earlier release is missing")
+    records.check_cross_version(
+        entry["cross_version"], version=entry["version"], commit=entry["commit"], protocol=entry["player_protocol"],
+        files=records.tried_files(entry), previous=entry["previous"],
+        previous_files=previous and records.tried_files(previous))
 
 
 def read_expected_tests(git, commit):
@@ -103,6 +118,7 @@ def read_notes(git, commit, version):
 
 def make_record(state, git, version, commit, files, run, cross, jobs, blockers):
     """Check the built files and write the record of exactly these bytes."""
+    blockers.attempt(records.check_built, files, version, jobs.get("build", {}).get("outputs"))
     for blocker in records.check_files(files, version, commit, state["targets"]):
         blockers.add(blocker)
     hosted = {job: blockers.attempt(records.hosted_result, job, jobs.get(job), state["expected_tests"][job], commit)
@@ -110,17 +126,21 @@ def make_record(state, git, version, commit, files, run, cross, jobs, blockers):
     previous = state["previous"]
     entry = {
         "schema": 1, "version": str(version), "channel": version.channel, "commit": commit,
-        "previous": previous and {key: previous[key] for key in ("version", "commit", "player_protocol")},
+        "previous": records.summary_of(previous),
         "targets": state["targets"], "not_included": state["not_included"], "player_protocol": state["player_protocol"],
+        "pairing_format": state["pairing_format"],
         "cross_version": cross, "hosted_tests": hosted, "run": run,
         "main_ahead": {"commit": git.main(), "commits": git.ahead(commit)},
         "checks": sorted(name for name, _ in github.CHECKS), "notes": state["notes"],
         "files": {name: {"sha256": records.sha256(data), "size": len(data)} for name, data in files.items()}}
+    # The code that writes the text may change later. The record keeps what this release said.
+    entry["public_text_sha256"] = records.text_sha256(records.release_notes(entry))
     blockers.attempt(records.check_cross_version, cross, version=str(version), commit=commit,
                      protocol=state["player_protocol"], files=records.tried_files(entry), previous=previous,
                      previous_files=previous and records.tried_files(previous))
     if not blockers:  # Otherwise it only repeats what is known.
         blockers.attempt(records.parse, records.encode(entry))
+        blockers.attempt(records.check_texts, entry)
     return entry
 
 
@@ -141,7 +161,7 @@ def find_release(api, version):
 
 
 def expected_release(entry, repository):
-    return {"tag_name": entry["version"], "target_commitish": entry["commit"], "name": f"Cassist {entry['version']}",
+    return {"tag_name": entry["version"], "target_commitish": entry["commit"], "name": records.title(entry),
             "body": records.release_notes(entry, repository), "prerelease": entry["channel"] == "preview"}
 
 
@@ -151,18 +171,6 @@ def same_release(row, entry, repository):
         del expected["target_commitish"]  # The tag counts then, and is checked on its own.
     wrong = [key for key, value in expected.items() if row[key] != value]
     require(not wrong, f"the release on GitHub differs from the record in: {', '.join(wrong)}")
-
-
-def same_assets(row, entry):
-    """GitHub's own checksums must be those of the record. Returns {name: asset ID}."""
-    assets = {asset["name"]: asset for asset in row["assets"]}
-    require(len(assets) == len(row["assets"]) and assets.keys() == entry["files"].keys(),
-            "the release on GitHub does not have exactly the files of the record")
-    for name, expected in entry["files"].items():
-        asset = assets[name]
-        require((asset["state"], asset["size"], asset["digest"])
-                == ("uploaded", expected["size"], f"sha256:{expected['sha256']}"), f"{name}: changed on GitHub")
-    return {name: asset["id"] for name, asset in assets.items()}
 
 
 def make_draft(api, entry, files):
@@ -190,7 +198,7 @@ def make_draft(api, entry, files):
             api.upload(row, name, data)
     row = find_release(api, entry["version"])
     require(row is not None and row["draft"] is True, "the draft disappeared")
-    same_assets(row, entry)
+    github.same_assets(row, entry)
     return row
 
 
@@ -210,29 +218,32 @@ def publication(api, row):
 
 def publish(api, git, merge, collect=github.evidence):
     """Publish the approved draft, or confirm that exactly it is public already."""
-    _, entry, _ = github.merged_record(git, merge)
+    _, entry = github.merged_record(git, merge)
     row = find_release(api, entry["version"])
     require(row is not None, "there is no draft for this record")
     same_release(row, entry, api.repository)
-    ids = same_assets(row, entry)
+    ids = github.same_assets(row, entry)
     check_bytes(entry, {asset["name"]: api.download(asset) for asset in row["assets"]})
     records.check_expected_tests(entry, read_expected_tests(git, entry["commit"]))
     # Everything that people can change is read again only now.
     evidence = collect(api, git, merge)
     github.check_text(api, merge, entry)
+    check_past(git, entry)
     approved = authority.verify_approval(github.POLICY, evidence)
     if row["draft"]:
-        source, main = approved.commit, git.main()
-        require(not git.text("diff-tree", "-r", source, main, "--", ".github/workflows"),
-                "workflow files on main changed since the source commit, so GitHub does not let this workflow create the "
-                "tag. Prepare a new version")
+        source = approved.commit
+        check_workflows(git, source)
         target = github.tag_target(api, entry["version"])
         require(target in (None, ("commit", source)), "the tag already exists for another commit")
         latest = find_release(api, entry["version"])
         require(latest is not None and latest["id"] == row["id"], "the draft was replaced")
         same_release(latest, entry, api.repository)
-        require(same_assets(latest, entry) == ids, "a draft file was replaced")
+        require(github.same_assets(latest, entry) == ids, "a draft file was replaced")
         if latest["draft"]:
+            # Last of all: a withdrawal that reached main in the meantime, or before this run was repeated.
+            git.fetch_main()
+            _, withdrawn = github.records_on_main(git)
+            require(Version.parse(entry["version"]) not in withdrawn, "this version was withdrawn and is never used again")
             api.send("PATCH", f"/releases/{int(row['id'])}", {
                 **expected_release(entry, api.repository), "draft": False,
                 "make_latest": "true" if entry["channel"] == "stable" else "false"})
@@ -245,7 +256,7 @@ def confirm(api, entry, evidence):
     require(row is not None and row["draft"] is False, "GitHub does not show the release as public. Run this job again")
     require(row.get("immutable") is True, NOT_IMMUTABLE)
     same_release(row, entry, api.repository)
-    same_assets(row, entry)
+    github.same_assets(row, entry)
     return row, authority.verify_release(github.POLICY, evidence, publication(api, row))
 
 
@@ -256,12 +267,12 @@ def verify_attestation(path, *options):
 
 
 def signer(workflow):
-    return "--signer-workflow", f"{records.REPOSITORY}/{workflow}"
+    return "--cert-identity", records.identity(workflow)
 
 
 def check_public(api, git, merge, folder, verify=verify_attestation, collect=github.evidence):
     """What a user does: download without an account, compare, and check the attestation."""
-    _, entry, _ = github.merged_record(git, merge)
+    _, entry = github.merged_record(git, merge)
     row, verified = confirm(api, entry, collect(api, git, merge))
     files = {asset["name"]: api.download(asset, public=True) for asset in row["assets"]}
     check_bytes(entry, files)
@@ -305,6 +316,12 @@ def write_files(folder, files):
             stream.write(data)
 
 
+def set_output(name, value):
+    """Outputs, unlike artifacts, cannot be replaced by another job of the run."""
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+        stream.write(f"{name}<<END_OF_VALUE\n{value}\nEND_OF_VALUE\n")
+
+
 def summary(text):
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
@@ -346,24 +363,31 @@ def main(argv=None):
                 if blockers.rehearsal:
                     text = rehearsal_text(blockers) + records.pull_request(entry, rehearsal=True)
                 write_files(args.output, {**files, RECORD: records.encode(entry), TEXT: text.encode()})
+                set_output("record", records.sha256(records.encode(entry)))
                 summary(text)
             for reason in dict.fromkeys(blockers):
                 print(f"Would forbid publication: {reason}")
         elif args.step == "draft":
             files = read_files(args.files)
             files.pop(TEXT)
-            entry = records.parse(files.pop(RECORD))
+            data = files.pop(RECORD)
+            require(records.sha256(data) == environment["RECORD_SHA256"], "the record was replaced after it was written")
+            entry = records.parse(data)
             require(entry["commit"] == commit, "the record is for another commit")
             check_bytes(entry, files)
+            git.fetch_main()
+            check_workflows(git, commit)
             make_draft(api, entry, files)
         elif args.step == "approved":
-            path, entry, _ = github.merged_record(git, commit)
+            path, entry = github.merged_record(git, commit)
             authority.verify_approval(github.POLICY, github.evidence(api, git, commit))
             github.check_text(api, commit, entry)
+            check_past(git, entry)
             records.check_expected_tests(entry, read_expected_tests(git, entry["commit"]))
-            verify_attestation(ROOT / path, *signer(records.PREPARE), "--source-digest", entry["commit"])
-            write_files(args.output, {"subjects": "".join(f"{row['sha256']}  {name}\n" for name, row
-                                                          in sorted(entry["files"].items())).encode()})
+            with tempfile.TemporaryDirectory() as folder:
+                write_files(Path(folder), {RECORD: git.file(commit, path)})
+                verify_attestation(Path(folder) / RECORD, *signer(records.PREPARE), "--source-digest", entry["commit"])
+            set_output("subjects", "\n".join(f"{row['sha256']}  {name}" for name, row in sorted(entry["files"].items())))
         elif args.step == "publish":
             publish(api, git, commit)
         else:
@@ -381,7 +405,3 @@ def parse_version(text):
         return Version.parse(text)
     except ValueError:
         raise Invalid("the version is not a CalVer") from None
-
-
-if __name__ == "__main__":
-    main()

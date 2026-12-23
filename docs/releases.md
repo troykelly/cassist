@@ -7,7 +7,7 @@ It specifies requirements, not capabilities of the scaffold.
 
 Merges to `main` build, test and validate the complete candidate. They do not
 deploy or publish. Only an authorised GitHub Release publication for a protected,
-immutable tag at a reviewed, green `main` commit starts delivery. Validate the
+immutable tag at a green `main` commit starts delivery. Validate the
 actor, commit, checks, tag and channel before granting release credentials. Run
 trusted automation from protected `main`, never from an untrusted tag or PR.
 
@@ -16,22 +16,39 @@ release record. It names the version, the source commit, the targets and the SHA
 of every file. The owner's approval of that pull request on GitHub is his yes to
 publish. Nobody asks him again. He must not be its author, merger or last pusher.
 The approval covers the named commit and files. It is not a review of each earlier
-pull request in that commit.
+pull request in that commit: agents merge those without his review, and can change most
+tests. Nobody may edit the title or text of the release pull request after he approved it.
 
 **The tag names the source commit**, the one that was built and tested, not the merge
 commit of the record. Earlier, the tag had to be at the tip of `main`. That would have
 stopped every merge from the build until the owner's answer, and any merge in between
 would have voided his approval. The source commit must be on `main`, have its own green
-checks there, and contain every earlier release. [Two test jobs](../release/flow/README.md#two-test-jobs)
-with the real player must have run on exactly this commit, none of their tests skipped.
-A job that did not run counts as failed. [`release/authority`](../release/authority/README.md)
-checks this.
+checks there, and contain every earlier release. [`release/authority`](../release/authority/README.md)
+checks this. [`release/flow`](../release/flow/README.md#two-test-jobs) also demands that two
+test jobs with the real player ran on exactly this commit, with no test skipped. A job
+that did not run counts as failed.
 
-**What GitHub cannot prevent:** an account with write access can publish a release by
+**The owner approves changes to what decides about a release**, and no other daily
+changes. [`release/flow/start.py`](../release/flow/start.py) has the one list of these files, and
+`.github/CODEOWNERS` must name the same. A release stops if the lists differ, if a listed
+file is missing, if other release code would be loaded, or if a listed file changed between
+the source commit and the record's merge. These checks are part of that code. Someone who
+could change it without the owner could remove them. Only the ruleset for `main` prevents
+that. **Do not release until GitHub has been seen to block an unapproved change to a listed file.**
+
+**An earlier release is never forgotten.** The records on `main` say what was approved.
+If one of these versions is not public, or differs from its record, no later version is
+released. If an approved version was never published, a pull request that the owner
+approves can [withdraw](../release/flow/README.md#withdraw-a-version) it. If a public release
+was deleted, no later one is possible until the owner approves a change of these rules.
+
+**What GitHub cannot prevent:** GitHub locks only the files and the tag of a public release.
+Its title, notes and mark as a preview stay editable. The next release compares them with the
+record and stops if they differ. And an account with write access can publish a release by
 hand, without this approval. No tag rule stops it reliably, because such an account can
 also change what the workflows do. Such a release has no attestation from the publishing
-workflow, so [the check for users](../release/flow/README.md#check-a-download) refuses it,
-and the next release stops until someone has looked at it.
+workflow on `main`, so [the check for users](../release/flow/README.md#check-a-download)
+refuses it, and the next release stops until someone has looked at it.
 
 | GitHub event | Environment | Google Play |
 | --- | --- | --- |
@@ -76,7 +93,8 @@ order. For Android use the CalVer as `versionName` and reserve a strictly increa
 reuse it on retries. Never derive it from a workflow run or retry count.
 
 Maintain a version-controlled inventory. **A release names its targets.** A target that
-was never released may stay `planned`, and the release then lists it as not included.
+was never released may stay `planned`, `blocked` or `unsupported`, and the release then
+lists it as not included.
 Every `ready` target is included. Once released, a target can never be left out again,
 even when it did not change. The Linux engine for both processor types, the Home
 Assistant integration and the release assets are in every release, always together.
