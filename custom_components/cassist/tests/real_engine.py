@@ -15,10 +15,12 @@ import base64
 import itertools
 import json
 import os
+import platform
 import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -58,6 +60,22 @@ def _decoder():
     return text.replace(first, f'exit 1 if $end eq "{_BROKEN}";\n{first}')
 
 
+# Numbers of the kernel's calls, which Perl cannot look up: x86-64 and ARM64.
+_CALLS = {
+    "x86_64": {"PREAD": 17, "READ": 0, "MMAP": 9, "PPOLL": 271},
+    "aarch64": {"PREAD": 67, "READ": 63, "MMAP": 222, "PPOLL": 73},
+}
+_HEARD = 1 << 28  # bytes of sound; the file has holes, so it takes no such space
+
+
+def _output():
+    """The one that works with the limits of network control."""
+    text = _stand_in("CONFINED_APLAY").replace("HEARD", str(_HEARD))
+    for name, number in _CALLS[platform.machine()].items():  # PREAD first, as it holds READ
+        text = text.replace(name, str(number))
+    return text
+
+
 class RealEngine:
     def __init__(self):
         self.program = str(Path(os.environ[VARIABLE]).resolve(strict=True))
@@ -77,7 +95,10 @@ class RealEngine:
             for name in ("run", "state"):
                 (self.root / name).mkdir(mode=0o700)
             self.decoder = self._program("ffmpeg", _decoder())
-            self._program("aplay", _stand_in("STUB", "APLAY"))
+            self._program("aplay", _output())
+            for name, size in (("heard", _HEARD), ("notes", 4096)):
+                with (self.root / name).open("xb") as file:
+                    file.truncate(size)
             album = self.root / "library" / ALBUM
             album.mkdir(parents=True)
             self._fill(album)
@@ -111,9 +132,9 @@ class RealEngine:
         for one in getattr(self, "_patches", ()):
             one.stop()
         clean = await self.stop()
-        pids = self.root / "pids"
-        stand_ins = pids.read_text().split() if pids.exists() else []
-        await self.until(lambda: not any(Path("/proc", pid).exists() for pid in stand_ins))
+        # The decoder cannot write anything down, but it ends with its player.
+        stand_ins = self._notes()[8:]
+        await self.until(lambda: not any(Path(f"/proc/{pid}").exists() for pid in stand_ins))
         log = "".join(path.read_text(errors="replace") for path in self.root.glob("log.*"))
         for folder in (self.root / "state", self.root / "state/identity", self.root / "state/pairings"):
             if folder.exists():
@@ -124,6 +145,12 @@ class RealEngine:
                 raise AssertionError("the player's log holds a code, a token or a name")
         if not clean:
             raise AssertionError("the player did not end cleanly")
+
+    def _notes(self):
+        """What the output noted: bytes, starts, sockets, starts with limits; from the ninth on, its processes."""
+        notes = self.root / "notes"
+        numbers = struct.unpack("<512Q", notes.read_bytes()) if notes.exists() else (0,) * 512
+        return numbers[:8 + numbers[1]]
 
     def _watch_our_side(self):
         """Count connections, commands and tokens; change nothing."""
@@ -301,12 +328,12 @@ class SoundEngine(RealEngine):
     def sound(self):
         """What the card got so far, in pieces of 50 ms: a pitch, 0 for silence, None for anything else."""
         size = self._WINDOW * 4
-        heard = self.root / "heard"
-        if heard.exists():
-            with heard.open("rb") as file:
-                file.seek(len(self._pieces) * size)
-                while len(piece := file.read(size)) == size:
-                    self._pieces.append(self._pitch(piece))
+        # Counted before it is read: the rest of the file is no sound.
+        whole = self._notes()[0] // size
+        with (self.root / "heard").open("rb") as file:
+            file.seek(len(self._pieces) * size)
+            while len(self._pieces) < whole:
+                self._pieces.append(self._pitch(file.read(size)))
         return self._pieces.copy()
 
     def _pitch(self, piece):

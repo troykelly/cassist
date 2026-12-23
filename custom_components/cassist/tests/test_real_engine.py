@@ -189,6 +189,8 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         self.assertLess(pieces.count(None), 20)  # less than a second is neither a tone nor silence
         self.assertEqual(self.sent(), ["play", "pause", "resume", "next", "seek"])
         self.assertIsNone(engine.status()["error"])
+        _, starts, sockets, limited, *_ = engine._notes()
+        self.assertEqual((sockets, limited), (0, starts))  # each time with its limits
 
 
 def main():
