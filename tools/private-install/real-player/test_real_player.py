@@ -19,6 +19,8 @@ RATE, FRAME = 48000, 4  # 16 bits, two channels.
 SECONDS = 5
 # The loopback card loses the end of a stream that is not a whole number of periods: aplay alone does too.
 CARD_LOSES = 2400
+# Up to so long after the end, it also repeats a little of what is still in the recorder's buffer: aplay alone does too.
+RECORDER_BUFFER = 24000
 CODECS = {'1 one.flac': ['flac'], '2 two.mp3': ['libmp3lame', '-b:a', '256k'],
           '10 three.m4a': ['aac', '-b:a', '256k'], '11 four.wav': ['pcm_s16le']}
 
@@ -106,7 +108,7 @@ class Recorder:
         self.file, self.errors = tempfile.NamedTemporaryFile(), tempfile.TemporaryFile()
         self.process = subprocess.Popen(
             ['arecord', '-q', '-D', 'hw:CARD=Loopback,DEV=1,SUBDEV=0', '-t', 'raw', '-f', 'S16_LE', '-r', str(RATE),
-             '-c', '2', '--buffer-time=500000', self.file.name], stderr=self.errors)
+             '-c', '2', f'--buffer-size={RECORDER_BUFFER}', self.file.name], stderr=self.errors)
         time.sleep(.5)
         if self.process.poll() is not None:
             raise AssertionError('The other end of the card cannot be recorded.')
@@ -161,10 +163,20 @@ class RealPlayer(unittest.TestCase):
     def assert_silent(self, recorded, where):
         self.assertFalse(any(recorded), f'Something else was heard {where}.')
 
+    def assert_ended(self, recorded, end, where):
+        """Only silence after it, or what the card repeats: a copy of exactly one buffer before, in one short stretch."""
+        loud = [at for at in range(end, len(recorded) - FRAME + 1, FRAME) if any(recorded[at:at + FRAME])]
+        if loud:
+            back, stop = RECORDER_BUFFER * FRAME, loud[-1] + FRAME
+            self.assertLessEqual(stop - end, 2 * CARD_LOSES * FRAME, f'Something else was heard {where}.')
+            self.assertLessEqual(len(loud), CARD_LOSES, f'Something else was heard {where}.')
+            self.assertTrue(all(recorded[at:at + FRAME] == recorded[at - back:at - back + FRAME] for at in loud),
+                            f'Something else was heard {where}.')
+
     def assert_heard_alone(self, recorded, name):
         end = self.assert_heard(recorded, name)
         self.assert_silent(recorded[:end - len(self.sounds[name])], 'before it')
-        self.assert_silent(recorded[end:], 'after it')
+        self.assert_ended(recorded, end, 'after it')
 
     def test_it_runs_as_the_installed_service(self):
         """Or the rest would say nothing about it."""
@@ -193,7 +205,7 @@ class RealPlayer(unittest.TestCase):
             else:
                 self.assertEqual(began, end, f'Something lies between {name} and the file before it.')
             end = self.assert_heard(recorded, name, end or 0, CARD_LOSES if name == list(CODECS)[-1] else 0)
-        self.assert_silent(recorded[end:], 'after the folder')
+        self.assert_ended(recorded, end, 'after the folder')
 
     def test_pause_and_seek(self):
         name, second = '1 one.flac', RATE * FRAME
@@ -213,7 +225,7 @@ class RealPlayer(unittest.TestCase):
         self.assertGreater(jumped, began, 'Nothing was heard from the place it was sent to.')
         self.assertGreaterEqual(frames_equal(recorded, jumped, sound[3 * second:]), 2 * RATE - CARD_LOSES)
         self.assert_silent(recorded[jumped - RATE // 10 * FRAME:jumped], 'right before the place it was sent to')
-        self.assert_silent(recorded[jumped + len(sound) - 3 * second:], 'after the end')
+        self.assert_ended(recorded, jumped + len(sound) - 3 * second, 'after the end')
         self.assertEqual(place(recorded, sound[5 * second // 2:3 * second]), -1, 'It did not jump: it played on.')
         # A jump alone is silent for less than half a second. Paused for one second, it must be longer.
         self.assertGreater(longest_silence(recorded[began:jumped]), .8 * RATE, 'It did not pause.')
