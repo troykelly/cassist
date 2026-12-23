@@ -4832,19 +4832,23 @@ os.{0} = broken
                     self.healthy_output()
 
     def test_a_player_that_changes_while_it_is_copied_is_not_stored(self):
-        folder = self.release_folder()
-        engine = folder / 'cassist-engine'
+        """Checked at first, and other bytes a moment later: only what release.json names is stored."""
         self.install()
-        before = self.record()
+        before, steps = self.record(), self.steps_of_a_release()
+        copying = steps.index('create version')
+        for number, step in enumerate((copying - 1, copying)):  # Before the copy is asked for, and just before it.
+            folder = self.release_folder(f'2026.04.01.{number + 1}')
+            engine = folder / 'cassist-engine'
 
-        def swap():
-            engine.write_text(engine.read_text() + '# swapped\n')
-        steps = self.steps_of_a_release()
-        with self.assertRaisesRegex(Failed, 'does not match the one it was copied from'):
-            self.install(self.from_release(folder, steps.index('create version'), swap))
-        self.assertEqual({**self.record(), 'unit_digest': None}, {**before, 'unit_digest': None})
-        self.assertEqual([path.name for path in (self.root / 'versions').iterdir()], [self.commits['one']])
-        self.healthy_output()
+            def swap(engine=engine):
+                engine.write_text(engine.read_text() + '# swapped\n')
+            with self.subTest(steps[step]):
+                with self.assertRaisesRegex(Failed, 'does not match the one it was copied from'):
+                    self.install(self.from_release(folder, step, swap))
+                self.assertIn('# swapped', engine.read_text())
+                self.assertEqual({**self.record(), 'unit_digest': None}, {**before, 'unit_digest': None})
+                self.assertEqual([path.name for path in (self.root / 'versions').iterdir()], [self.commits['one']])
+                self.healthy_output()
 
     def steps_of_a_release(self):
         self.save_world('before the release')

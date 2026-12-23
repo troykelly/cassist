@@ -3153,7 +3153,6 @@ class Installer:
         if not lan_fits(entry):
             raise Refused('Network control is on, and it is not possible with a sound server: that could be used to '
                           'reach its key. Use a plughw: device, or run lan off first.')
-        self.refuse_other_bytes(entry)
         self.refuse_drop_ins('The new version was not installed.')
         self.rehearse(entry)
         version = f'Version {label(entry)}'
@@ -3161,7 +3160,7 @@ class Installer:
             self.guard()
             self.unchanged(expected)
             self.recover()
-            self.refuse_other_bytes(entry)  # Again: another run may have stored it since.
+            self.refuse_other_bytes(entry)  # With the lock held, so that no other run stores one after this.
             state = self.load()
             if (state['active'] == entry and not state['pending'] and self.intact(stored_name(entry))
                     and self.applied(entry)):
