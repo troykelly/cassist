@@ -3,7 +3,7 @@
 //! owner turned it on, runs beside it: see `lan.rs`.
 
 use super::{
-    audio::{Changes, Command, Error, Opener, Percent, Player, State},
+    audio::{Changes, Command, Error, Opener, Percent, Player, Repeat, State},
     confirm::{self, Challenge},
     lan::{helpers_without_network_control, Lan, Off},
     library::{Library, Listing, Selection},
@@ -753,6 +753,8 @@ async fn execute(
             instance: None,
         },
         Request::Volume { percent } => Command::Volume(percent),
+        Request::Repeat { mode } => Command::Repeat(mode),
+        Request::Shuffle { on } => Command::Shuffle(on),
         Request::Pair { view_only } => return Ok(network(shared)?.pair(view_only)),
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
@@ -868,6 +870,8 @@ fn report(player: &Player) -> StatusReport {
         error: status.error.map(str::to_owned),
         presentation: "unknown".to_owned(),
         volume: Some(status.volume).filter(|volume| *volume != Percent::FULL),
+        repeat: Some(status.modes.repeat).filter(|repeat| *repeat != Repeat::Off),
+        shuffle: status.modes.shuffle.then_some(true),
         track_instance: status.instance,
         duration_ms: status.instance.map(|_| status.duration_ms),
         title: status.tags.title,

@@ -7,7 +7,7 @@
 //! stops always have another command between them, and with at most
 //! [`MAX_WAITING`] of those, there are never more than nine places in all.
 
-use super::{Error, Folder, Percent, Track};
+use super::{Error, Folder, Percent, Repeat, Track};
 use nix::sys::eventfd::EventFd;
 use std::{
     collections::VecDeque,
@@ -37,6 +37,10 @@ pub(in crate::local_player) enum Command {
     },
     /// Also with nothing playing. Lasts until the player ends.
     Volume(Percent),
+    /// The same.
+    Repeat(Repeat),
+    /// The same.
+    Shuffle(bool),
     /// Keeps the owner busy until `release` has a message or no sender.
     #[cfg(test)]
     Hold {
