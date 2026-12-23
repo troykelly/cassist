@@ -279,8 +279,15 @@ class PairingFile {
 
     /** Without this, a power failure can take back a rename or a deletion. */
     private void syncFolder() throws IOException {
-        before(Step.SYNC_FOLDER);
-        try (var opened = FileChannel.open(folder, StandardOpenOption.READ)) { opened.force(true); }
+        try {
+            before(Step.SYNC_FOLDER);
+            try (var opened = FileChannel.open(folder, StandardOpenOption.READ)) { opened.force(true); }
+        } catch (IOException failure) {
+            // EINVAL and ENOTSUP: this file system has no such sync, so repeating cannot help. Java has
+            // only the text of the system. An unknown text counts as a failure.
+            String text = String.valueOf(failure.getMessage());
+            if (!text.startsWith("Invalid argument") && !text.startsWith("Operation not supported")) throw failure;
+        }
     }
 
     /** No value needs an escape: each one has passed its pattern. */

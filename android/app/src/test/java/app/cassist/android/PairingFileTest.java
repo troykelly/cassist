@@ -66,6 +66,7 @@ public final class PairingFileTest {
     private Path path, leftover;
     private Step stopAt;
     private boolean crash;
+    private String error = "No space left: " + BEARER;
     private int writes;
 
     @Before public void paths() {
@@ -94,7 +95,7 @@ public final class PairingFileTest {
                 if (step == Step.WRITE) writes++;
                 if (step != stopAt) return;
                 if (crash) throw new Crash();
-                throw new IOException("No space left: " + BEARER);
+                throw new IOException(error);
             }
         };
     }
@@ -315,6 +316,19 @@ public final class PairingFileTest {
         stopAt = null;
         file().save(NEW);
         stored(State.PAIRED, NEW, false);
+    }
+
+    @Test public void acceptsAFolderThatCannotBeSyncedAtAll() throws Exception {
+        stopAt = Step.SYNC_FOLDER;
+        for (String unsupported : List.of("Invalid argument", "Operation not supported on transport endpoint")) {
+            error = unsupported;
+            file().save(NEW);
+            file().forget();
+        }
+        for (String broken : List.of("Input/output error", "Permission denied", "")) {
+            error = broken;
+            fails(Reason.NOT_SAVED, () -> file().save(NEW));
+        }
     }
 
     @Test public void crashAtAnyStepLeavesTheOldOrTheNewContent() throws Exception {
