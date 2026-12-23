@@ -1,6 +1,6 @@
 # Cassist privacy policy
 
-**Draft. Not published, and not approved.** Open: the contact address, and the date from which it is valid.
+**Draft. Not published, and not approved.** Open: a last part "Questions" with the contact address, and the date from which it is valid.
 
 This policy is about the Cassist app for Android. Aperim Pty Ltd makes the app and is
 responsible for it.
@@ -49,7 +49,3 @@ the app shows.
 ## Changes
 
 If the app begins to handle data in another way, we change this policy first.
-
-## Questions
-
-Write to Aperim Pty Ltd: NOT SET
