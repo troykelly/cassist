@@ -244,6 +244,24 @@ machine with Debian's own cloud image, kernel and systemd 252. It is not a requi
 check. Debian does not sign that image: it is pinned by its SHA-512, which detects a
 later change, but not a bad original. The engine and its launcher are not tested there.
 
+## The real player, installed and heard
+
+The [real player check](../.github/workflows/real-player.yml) uses no stand-in. In a
+virtual machine with Debian 13 it does what an owner does: the real installer builds the
+engine and installs it, and systemd runs it with the system's `ffmpeg` and `aplay`. The
+sound goes into ALSA's loopback card, and its other end is recorded and compared with the
+source, sample by sample: four formats, a folder without gaps, pause and seek, and a
+restart of the service.
+
+Tests with a small program in the player's place cannot see that the real player is kept
+from its music. That happened once: the install was called healthy and could not play a
+single file.
+
+It is not a required check. Debian does not sign that image: it is pinned by its SHA-512,
+as for Debian 12. A pass says nothing about a physical sound card, network control, a
+sound server, Raspberry Pi OS or a restart of the machine. The loopback card loses up to
+50 ms at the end of a file, also with `aplay` alone, so that part is not judged.
+
 ## Home Assistant
 
 `bin/ha-setup` installs isolated environments with uv; the test plugin pins an
