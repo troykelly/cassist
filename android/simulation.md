@@ -44,8 +44,8 @@ The JVM tests cover the simulated player. The windows need a look on a device, w
 4. Turn on "Don't keep activities" in the developer options, and repeat 1 and 3.
 5. Look at every screen in both themes, with 200% text, and in landscape. The label must stay visible.
 
-This was done on an Android 16 emulator, with steps 2, 3 and 5 only in part. A real phone, TalkBack and a
-release build are open.
+This was done on an Android 16 emulator, with steps 2, 3 and 5 only in part. In a release build, starting,
+playing, restarting and leaving were tried there too. A real phone and TalkBack are open.
 
 # Earlier model
 

@@ -31,7 +31,9 @@ builds it with a made-up name and a throwaway key.
 [`render`](render). [`check`](check) compares all of them with the limits of Google Play, and the privacy policy in the
 app with [the public one](../../docs/privacy-policy.md).
 
-The screenshots show the [simulated player](../simulation.md) in the release build. Never cut off its label.
+The screenshots show the [simulated player](../simulation.md) in the release build, on an Android 16 emulator at 1080 x 1920 in
+airplane mode, with Android's demo mode for the status bar. Never cut off the label of the simulation. The plan was
+to take them on a real phone; that is still open.
 
 ## Answers for the forms
 

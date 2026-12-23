@@ -33,6 +33,13 @@ SDK inventory. Do not use non-ancestor prototypes or test tools as release evide
 | Diagnostics | No Android analytics or network sender found in these classes. Engine registration and telemetry are independent and off by default. The policy holds a volatile aggregate of two coarse fault counts and drops pending reports on revocation. | [Telemetry policy](../cloud/telemetry/README.md). No automatic collection, persistent consent, live ingress, or retained reports in this slice. A future transport has network metadata even if its body has no identifiers; verify it and any platform/provider logs. |
 | Site and support | The repository specifies hosting and support targets. | [Public site scope](../cloud/landing/README.md), [support scope](../cloud/support/README.md). These do not establish a verified policy URL, working privacy contact, support-record practice, or external deletion workflow. |
 
+## The app today
+
+The table above describes the old baseline. The app has since got a manifest, pairing, storage and screens.
+[android/play](../android/play/README.md) has its release build and the proposed answers for the forms. The
+[privacy policy](privacy-policy.md) describes this app. Its sentences rest on `PairingFile`, `PairingClient`, `WatchSocket`,
+`PlayerLink` and the data extraction rules in [the app](../android/app/src/player).
+
 ## Publication gates
 
 1. **Qualify the exact app bundle.** Record the version/commit and reviewed build
