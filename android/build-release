@@ -52,13 +52,14 @@ out=$(cd "$result" && pwd)
 # Anything that names the package goes to this private file only.
 log=$out/private.log
 cd android
-trap 'rm -rf -- app/build' EXIT # What Gradle leaves there names the package too.
+# Gradle also writes the name into its working folders, so they go at the end.
+trap 'rm -rf -- app/build "$out/gradle-state"' EXIT
 printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8 \
     gradle/wrapper/gradle-wrapper.jar | sha256sum -c - > "$log"
 # The configuration cache would keep the name on the disk. The key does not reach Gradle.
 env -u CASSIST_UPLOAD_PASSWORD -u CASSIST_UPLOAD_KEYSTORE \
     CASSIST_ANDROID_PACKAGE="$package" CASSIST_ANDROID_VERSION_NAME="$version" CASSIST_ANDROID_VERSION_CODE="$code" \
-    ./gradlew --no-daemon --console=plain --no-configuration-cache --no-build-cache --dependency-verification=strict \
+    ./gradlew --no-daemon --console=plain --no-configuration-cache --no-build-cache --project-cache-dir "$out/gradle-state" --dependency-verification=strict \
     :app:clean :app:checkNoLibrary :app:lintRelease :app:bundleRelease :app:packageReleaseUniversalApk \
     < /dev/null >> "$log" 2>&1 || fail 'The build failed. Its log is in the private folder.'
 
