@@ -1,28 +1,36 @@
 # cassist · Cast Assist
 
-Cassist plays the music files of a Linux computer through its sound card. You control it on
-that computer or from Home Assistant. It needs no account and no cloud.
+Cassist is an audio server for your own network. Its purpose is to play audio in perfect
+sync across devices that have nothing in common: Google Cast speakers, multicast receivers
+and professional audio equipment. The mix changes, not the stream that a device plays.
 
-![The player in Home Assistant: title, position, previous, pause, next, stop and Browse media](docs/images/home-assistant-player.png)
+**It is under development. No protocol works end to end yet, and there is no release.**
 
-| State | What |
+## What it is for, and where it stands
+
+Each protocol is planned in both directions, in and out. "Parts" means code with tests of our
+own, never tried against a program or device of others.
+
+| Protocol | Today |
 | --- | --- |
-| **Works, as a preview** | The player on Debian 12 and 13, its installer, and control from Home Assistant |
-| **Experimental** | Books and podcasts from an Audiobookshelf server, several speakers together, and an Android app that you build yourself |
-| **Does not work yet** | Google Cast, control from outside your home, and apps from an app store |
+| **Now (MVP)** | |
+| Google Cast, in and out | Parts: reading discovery records, and the screens of a receiver. Nothing is found in a network, and nothing is cast |
+| RTP / RTSP | Parts: sending and receiving RTP by multicast between our own programs. No RTSP |
+| AES67 | Parts: packets, session descriptions and clock calculation |
+| RAVENNA, SMPTE ST 2110-30 and ST 2110-31, AVB / TSN, Milan | Not started, but for names of their clocks |
+| AMWA NMOS, JACK / NetJACK2, WebRTC, VBAN, Open Sound Control | Not started |
+| **Next version** | |
+| NDI, Snapcast, SlimProto, UPnP / DLNA, Icecast, Shoutcast, AirPlay 1 and 2 | Not started |
 
-Nobody has tried it with a real sound card, on a Raspberry Pi, or with real speakers in several
-rooms yet. Your help is welcome: the [listening test](docs/listening-test.md) takes 15 minutes.
+Cassist is not certified by Google or by any other owner of these protocols. The [binding
+scope](docs/README.md#binding-scope) has the exact list, and the [acceptance
+gates](docs/broadcast-mvp.md) say when an item counts as done.
 
-- **Install the player:** [from a release](docs/private-install.md#from-a-release), or [build the newest
-  state yourself](docs/first-install.md).
-- **Control it from Home Assistant:** see [its guide](docs/home-assistant.md).
-- **All commands of the player:** see the [player's guide](docs/local-player.md), also for
-  [Audiobookshelf](docs/local-player.md#audiobookshelf). For several speakers, see
-  [the speaker program](docs/speaker.md).
+**For developers only:** the [local player](docs/local-player.md) plays files through the
+sound card of a Linux computer. It helps to test the engine and the remote control from [Home
+Assistant](docs/home-assistant.md) and Android. It is not what Cassist is for.
 
-The goal is a local broadcast engine for synchronised speakers: change the mix, not the
-receiver's stream. The [requirements](docs/README.md) describe it. The parts of this repository:
+## The parts of this repository
 
 | Area | Responsibility |
 | --- | --- |

@@ -1,8 +1,52 @@
 # Cast Assist requirements
 
-These are targets, not claims of implementation. See [architecture](architecture.md)
-for non-negotiable behavior, [development](development.md) for tools and sources,
-and [releases](releases.md) for versioning, deployment and publication rules.
+## Binding scope
+
+**Cassist plays audio in perfect sync across disparate devices.** It casts to
+speakers and sends multicast. The sound card of its own computer is not an output.
+
+The items below are the owner's list of 24 December 2026, word for word, in his
+two groups. It wins over every other text in this repository. Do not move an MVP
+item to a later version.
+
+**In addition to Google Cast *both in and out*** we must support:
+
+**MVP (Now)**
+
+- AES67
+- SMPTE ST 2110-30
+- SMPTE ST 2110-31
+- IEEE AVB / TSN
+- Milan
+- AMWA NMOS (IS-04 / IS-05)
+- JACK / NetJACK2
+- WebRTC
+- RTP / RTSP (RFC 3550)
+- RAVENNA
+- VBAN
+- Open Sound Control (OSC)
+
+**Next Version**
+
+- NDI
+- Snapcast
+- SlimProto (Lyrion / Logitech Media Server)
+- UPnP / DLNA
+- Icecast
+- Shoutcast
+- Apple AirPlay 1 & 2 (via open-source reverse-engineered implementations like RAOP / Shairport Sync)
+
+Also the owner's, in our words: many different casts run at once, bound only by
+resources and never by a fixed number. Sonos and video come later.
+
+How we read it: every item is an input **and** an output. An item is done only
+when each direction works against an independent implementation, with
+[evidence](broadcast-mvp.md). The [start page](../README.md) says what works today.
+
+Everything on this page is a target, not a claim of implementation. See
+[architecture](architecture.md) for non-negotiable behavior,
+[development](development.md) for tools and sources, and [releases](releases.md)
+for versioning, deployment and publication rules.
 
 ## Audio MVP
 
@@ -13,22 +57,31 @@ and [releases](releases.md) for versioning, deployment and publication rules.
   Hibernation. No cloud race, mirrored reads, REST or polling fallback.
 - Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
   Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
-- Require both live **input and output** for each of AES67, native RAVENNA,
-  SMPTE ST 2110-30 (PCM), SMPTE ST 2110-31 (transparent AES3), AVB/TSN and
-  Milan. All twelve [direction gates](broadcast-mvp.md) are Audio MVP blockers.
-  Generic multicast, a compatible subset or one working direction cannot pass
-  another gate. These requirements do not imply support or certification.
-- Synchronised Google Cast and multicast output. Discover, target and manage
-  Google Cast Speaker Groups, including status, membership visibility, group
-  and individual controls where available. Investigate creation and membership
-  changes separately. Record API gaps; never emulate success. Support individual
-  left/right assignment and per-device latency compensation.
+- Require live **input and output** for every MVP item of the
+  [binding scope](#binding-scope). All [direction gates](broadcast-mvp.md) are
+  Audio MVP blockers. Generic multicast, a compatible subset or one working
+  direction cannot pass another gate. These requirements do not imply support or
+  certification.
+- Run many programmes at once, each to its own mix of devices. Refuse a new one
+  only when measured resources do not suffice, name the resource, and let what
+  already plays go on. No fixed number of programmes, sources or outputs.
+- **Google Cast in:** be a target that other senders can cast to. Without Google's
+  certification, expect ordinary Android apps and a normally started Chrome to
+  refuse it. Name only senders that were tested. Never write "works with Google
+  Cast" or that people can cast from any app.
+- **Google Cast out:** synchronised with multicast and the other outputs. The engine
+  itself finds the devices and starts the cast, without a browser or phone as
+  sender. Discover, target and manage Google Cast Speaker Groups, including
+  status, membership visibility, group and individual controls where available.
+  Investigate creation and membership changes separately. Record API gaps; never
+  emulate success. Support individual left/right assignment and per-device
+  latency compensation.
 - Use a custom [Cast Web Receiver](https://developers.google.com/cast/docs/web_receiver)
   on [speakers](https://developers.google.com/cast/docs/audio) and displays.
   Support true backlight-off blanking where hardware permits; report inability
   separately from rendering black. Prove LAN playback and group sync on hardware.
-- Accept multicast, files, URLs, Audiobookshelf and Emby. The engine resolves
-  and authenticates sources. Require full Emby integration: track feature parity
+- Besides the protocols, accept files, URLs, Audiobookshelf and Emby as sources.
+  The engine resolves and authenticates sources. Require full Emby integration: track feature parity
   against the server API for libraries, search, metadata, collections, playback
   selection, tracks, queues, session reporting, progress, resume and failures.
   Do not call a basic streaming adapter complete.
@@ -81,5 +134,5 @@ Future [local Cast video playback](architecture.md#future-local-cast-video)
 must use direct engine-to-receiver MoQ on the LAN, never Cloudflare or any cloud
 media path. Neither video path is in the Audio MVP.
 
-Phase 2: AirPlay. Phase 3 candidate: Sonos, not committed. Future: surround,
-video, display fleets. Validate licensing and device support before promises.
+Later, without a version: Sonos, video. Possible afterwards: surround and
+display fleets. Validate licensing and device support before promises.

@@ -1,5 +1,10 @@
 # ADR 0001 · Continuous local broadcast (accepted)
 
+The [binding scope](README.md#binding-scope) says what cassist is for: audio in
+perfect sync across disparate devices, through Google Cast, multicast and the
+other listed protocols, each as input and output. Local sound-card playback is
+not one of its outputs. The [local player](local-player.md) is a development tool.
+
 ## One timeline, shared work
 
 The engine owns a monotonic sample timeline per synchronisation domain. Its
@@ -27,6 +32,9 @@ Share immutable buffers and encoded payloads, not independent transport state.
 A fade is a time-varying envelope on one node, not a bus per sample. Reclaim
 unused nodes after readers drain. Test fan-out, concurrent fades, late joins,
 slow sinks, source stalls, device loss, cancellation and repeated reconfiguration.
+Many programmes run at once. Admit each by measured resources, never by a fixed
+number of programmes, sources, nodes or outputs; bound every queue and message all
+the same. Where the code still has a fixed number, that is a defect to remove.
 Keep media descriptors extensible for audio/video tracks, time bases, A/V sync,
 codec initialization, keyframes, container headers and negotiated transcoding.
 Keep source request headers private and separate from receiver response headers.
@@ -37,6 +45,7 @@ track. Video execution and device qualification remain outside the Audio MVP.
 
 ## Synchronisation is a release requirement
 
+This is the purpose of cassist, across devices of different kinds and protocols.
 Target sample accuracy. Estimate each sink's presentation offset and drift against
 the engine clock. Schedule common starts, compensate measured latency plus user
 trim and correct drift continuously. Do not infer audible sync from send time.
@@ -58,7 +67,12 @@ measurable timing guarantee is not a verified synchronised endpoint.
 Apply the [broadcast MVP gates](broadcast-mvp.md) in both directions. AES67,
 RAVENNA and ST 2110-30/-31 need profile-specific RTP, session control and
 PTP timing. AVB/TSN and Milan need Ethernet AVTP, gPTP and admission control,
-not UDP encapsulation. Keep discovery, clock discipline, network I/O and
+not UDP encapsulation. Google Cast, WebRTC, VBAN and JACK each bring their own clock
+or none: measure it, adapt the rate within bounds, and call an output synchronised
+only with evidence of its presentation time. NMOS and OSC carry control, not media,
+and pass the same local authority as every other control route.
+
+Keep discovery, clock discipline, network I/O and
 reservation off the renderer. Validate capabilities before publishing a route;
 bind it to an authorised interface, peer, format and clock generation.
 

@@ -1,5 +1,9 @@
 # The local player in Home Assistant
 
+> **A development tool, not the product.** Cassist is for [playing in sync across Google Cast,
+> multicast and other network devices](README.md#binding-scope). This page is for people who
+> work on it.
+
 The Cassist integration shows one [local music player](local-player.md) as a
 media player: title, position, buttons and Browse media. It talks to the player
 directly on your network. It needs no account and no cloud.
