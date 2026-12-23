@@ -1,8 +1,9 @@
 # Local music player
 
 A private command-line player for one Linux user. It plays files from one local
-directory through one ALSA device, or [sends them to speakers](#several-speakers). It needs no account, app or network. Other devices
-can control it only if you turn that on and [pair them](#pairing-devices).
+directory through one ALSA device, or [sends them to speakers](#several-speakers).
+With a sound card, it needs no account, app or network. Other devices can control it only if
+you turn that on and [pair them](#pairing-devices).
 
 ## Use
 
@@ -775,7 +776,8 @@ cache must not be in the music folder. Use it for nothing else: the service remo
 it whose names look like its own.
 
 The service has the key and the network, and never opens the player's state folder. The
-player has neither key nor network. The installer does not start the service yet.
+player does not have that key and never connects to the server. The installer does not start
+the service yet.
 
 This was tried by hand with Audiobookshelf 2.39.0 and synthetic files. The automatic tests use
 a synthetic server.
