@@ -9,7 +9,7 @@ pub(in crate::local_player) use super::fetch::LABEL;
 use super::{fetch, service::UNREACHABLE, shelf, Problem};
 use crate::{
     audiobookshelf::{Id, Originals, Target, Track},
-    local_player::audio::Origin,
+    local_player::{audio::Origin, library::MAX_NAME},
 };
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -105,7 +105,8 @@ pub(in crate::local_player) fn origin(label: File, file: &str) -> Option<Origin>
     let mut bytes = Vec::new();
     label.take(MAX_LABEL).read_to_end(&mut bytes).ok()?;
     let named: Named = serde_json::from_slice(&bytes).ok()?;
-    (named.title != shelf::UNTITLED).then(|| Origin {
+    let fits = named.title.len() <= MAX_NAME && named.title != shelf::UNTITLED;
+    fits.then(|| Origin {
         title: named.title,
         is_episode: named.episode.is_some(),
         part: (named.files.len() > 1).then(|| file.to_owned()),

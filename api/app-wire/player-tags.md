@@ -38,11 +38,11 @@ with [exactly these fields](player-tags.schema.json):
 - **While a copy from a music server plays**, such as an Audiobookshelf book, what the server says comes
   first, because many clients show nothing but the title:
   - Of a book, `album` is the title of the book. `title` is `BOOK: PART`, where the part is the title in the
-    file, or else the name of the file. It is only the book if the book has one file, and only the part if
-    that begins with the title of the book. If both together are too long, the book is shortened there, but
-    not in `album`.
+    file, or else the name of the file, also if the file has nothing but the title of the book. It is only
+    the book if the book has one file, and only the part if that begins with the title of the book. If both
+    together are too long, the book is shortened there or left out, but not in `album`.
   - Of a podcast episode, `title` is the title of the episode.
-  - Everything else is from the file. An item without a title on the server, and a copy from an older
+  - Everything else is from the file. An item without a title on the server or called `Untitled`, and a copy from an older
     version, have only what the file says.
   - A client must not take `title` apart at the colon: titles can hold one themselves. It may leave out
     `album` where `title` begins with it.

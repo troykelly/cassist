@@ -1026,7 +1026,7 @@ fn a_book_that_starts_never_looks_stopped_in_between() {
     let libraries = items(Some(&root[0]["id"]));
     let books = items(Some(&libraries[0]["id"]));
     let play = |id: &Value| json!({"kind": "play", "id": id});
-    let book = play(&books[0]["id"]);
+    let (own, book) = (play(&root[1]["id"]), play(&books[0]["id"]));
     let kind = |kind: &str| json!({ "kind": kind });
     let accepted = json!({"outcome": "accepted"});
     let state = |state: &'static str| move |shown: &Value| shown["preparing"]["state"] == state;
@@ -1049,13 +1049,16 @@ fn a_book_that_starts_never_looks_stopped_in_between() {
         command(&kind("stop"));
         // At most one event comes in a second. The next one must not have to wait, or it
         // leaves out what was in between.
-        let quiet = || std::thread::sleep(Duration::from_millis(1_100));
+        let quiet = || std::thread::sleep(Duration::from_millis(1_200));
+        if round == 2 {
+            command(&own);
+        }
         quiet();
         command(&book);
         if by_itself {
             device.until("a copy", state("copying"));
         } else {
-            // It counts at once, although nothing plays that it could pause.
+            // It counts at once, also if nothing plays that it could pause.
             let _ = device.ask("localplayer.command", &kind("pause"));
             device.until("a copy that starts nothing", state("ready"));
             quiet();

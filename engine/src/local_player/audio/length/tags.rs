@@ -85,10 +85,16 @@ impl Origin {
             return tags;
         }
         let part = self.part.as_deref();
-        let part = part.and_then(|name| tags.title.take().or_else(|| usable(name)));
+        // Many books have their own title in every file, which tells none apart.
+        let own = tags.title.take().filter(|title| *title != book);
+        let part = part.and_then(|name| own.or_else(|| usable(name)));
+        let names_it = |part: &str| {
+            let rest = part.strip_prefix(book.as_str());
+            rest.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+        };
         tags.title = Some(match part {
             None => book.clone(),
-            Some(part) if part.starts_with(&book) => part,
+            Some(part) if names_it(&part) => part,
             Some(part) => {
                 let room = MAX_VALUE.saturating_sub(BETWEEN.len() + part.len());
                 if book.len() <= room {

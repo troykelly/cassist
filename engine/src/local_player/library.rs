@@ -544,11 +544,20 @@ mod tests {
         assert_eq!(copied(&label("Untitled", "null", one)), None);
         assert_eq!(copied("{"), None);
         fs::remove_file(copies.join("book").join(LABEL)).unwrap();
-        symlink("/etc/hostname", copies.join("book").join(LABEL)).unwrap();
+        // Nor one that lies elsewhere.
+        let good = label("A Book", "null", one);
+        fs::write(scratch.0.join("elsewhere"), &good).unwrap();
+        symlink("../../elsewhere", copies.join("book").join(LABEL)).unwrap();
         assert_eq!(origin("/source/book/1 one.flac"), None);
+        fs::remove_file(copies.join("book").join(LABEL)).unwrap();
+        assert!(copied(&good).is_some());
+        let long = label(&"x".repeat(MAX_NAME + 1), "null", one);
+        assert_eq!(copied(&long), None);
         // Music of the owner has none, whatever lies beside it.
-        fs::write(root.join(LABEL), label("A Book", "null", one)).unwrap();
-        assert_eq!(origin("1 one.flac"), None);
+        fs::create_dir(root.join("book")).unwrap();
+        fs::write(root.join("book/1 one.flac"), "").unwrap();
+        fs::write(root.join("book").join(LABEL), &good).unwrap();
+        assert_eq!(origin("book/1 one.flac"), None);
     }
 
     #[test]

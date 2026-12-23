@@ -246,6 +246,13 @@ fn a_book_is_named_in_the_title() {
     assert_eq!(named, both("A Book: Chapter 1"));
     let named = shown("A Book", Some("01"), Some("A Book - Chapter 1"));
     assert_eq!(named, both("A Book - Chapter 1"));
+    // Each file has only the title of the book, or a word that begins like it.
+    assert_eq!(
+        shown("A Book", Some("01"), Some("A Book")),
+        both("A Book: 01")
+    );
+    let (title, _) = shown("It", Some("01"), Some("Itinerary"));
+    assert_eq!(title, "It: Itinerary");
     // It has only this file.
     assert_eq!(shown("A Book", None, Some("Track 1")), both("A Book"));
 
