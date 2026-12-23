@@ -69,7 +69,7 @@
     <string name="leftover_title">Check for a leftover pairing</string>
     <string name="leftover_text">Pairing was not finished, so the player may have a pairing that nobody uses. On the music computer:\n\n1. Run this to see the pairings, newest first:\ncassist-engine player paired\n\n2. If one was made just now, remove it with its ID from the list. For ID 3, run:\ncassist-engine player unpair 3\n\nThen choose Done. To pair, use a new code.</string>
     <string name="remove_title">Remove this player?</string>
-    <string name="remove_text">This phone forgets the player. The music does not stop. The pairing may stay on the player. Run this on the music computer to see the pairings, newest first:\ncassist-engine player paired\n\nThe end date in the player settings of this app shows which one is this phone. If it is in the list, remove it with its ID:\ncassist-engine player unpair ID\n\nIf you are not sure which one it is, leave it. It ends by itself.</string>
+    <string name="remove_text">This phone forgets the player. The music does not stop. The pairing may stay on the player. Run this on the music computer to see the pairings, newest first:\ncassist-engine player paired\n\nTo find this phone, first note the end date in the player settings of this app. The date in the list can differ by one day. If this phone is in the list, remove it with its ID:\ncassist-engine player unpair ID\n\nIf you are not sure which one it is, leave it. It ends by itself.</string>
     <string name="options_title">Player settings</string>
     <string name="options_text">Address: %1$s\nThe approval ends on %2$s. To go on after that, pair again.</string>
     <string name="expired_title">Approval has ended</string>
