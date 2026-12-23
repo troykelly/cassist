@@ -19,6 +19,8 @@ RATE, FRAME = 48000, 4  # 16 bits, two channels.
 SECONDS = 5
 # The loopback card loses the end of a stream that is not a whole number of periods: aplay alone does too.
 CARD_LOSES = 2400
+# After a jump, what was already queued may still be heard, as the player's guide says: about a third of a second.
+QUEUED = RATE // 2
 # Up to so long after the end, it also repeats a little of what is still in the recorder's buffer: aplay alone does too.
 RECORDER_BUFFER = 24000
 CODECS = {'1 one.flac': ['flac'], '2 two.mp3': ['libmp3lame', '-b:a', '256k'],
@@ -90,15 +92,6 @@ def until(what, limit=30):
             return now
         time.sleep(.05)
     raise AssertionError(f'not within {limit} s: {now}')
-
-
-def longest_silence(recorded):
-    """In frames."""
-    longest = now = 0
-    for frame in memoryview(recorded).cast('i'):
-        now = 0 if frame else now + 1
-        longest = max(longest, now)
-    return longest
 
 
 class Recorder:
@@ -224,11 +217,16 @@ class RealPlayer(unittest.TestCase):
         self.assertGreaterEqual(began, 0, 'Its beginning was not heard.')
         self.assertGreater(jumped, began, 'Nothing was heard from the place it was sent to.')
         self.assertGreaterEqual(frames_equal(recorded, jumped, sound[3 * second:]), 2 * RATE - CARD_LOSES)
-        self.assert_silent(recorded[jumped - RATE // 10 * FRAME:jumped], 'right before the place it was sent to')
+        # Between the two, only silence and what was queued: the file, on from where the pause stopped it.
+        paused = began + frames_equal(recorded, began, sound) * FRAME
+        on = next((at for at in range(paused, jumped, FRAME) if any(recorded[at:at + FRAME])), jumped)
+        queued = frames_equal(recorded[:jumped], on, sound[paused - began:])
+        self.assertLessEqual(queued, QUEUED, 'It played on for too long.')
+        self.assert_silent(recorded[on + queued * FRAME:jumped], 'before the place it was sent to')
         self.assert_ended(recorded, jumped + len(sound) - 3 * second, 'after the end')
         self.assertEqual(place(recorded, sound[5 * second // 2:3 * second]), -1, 'It did not jump: it played on.')
         # A jump alone is silent for less than half a second. Paused for one second, it must be longer.
-        self.assertGreater(longest_silence(recorded[began:jumped]), .8 * RATE, 'It did not pause.')
+        self.assertGreater((on - paused) // FRAME, .8 * RATE, 'It did not pause.')
 
     def test_it_plays_again_after_a_restart(self):
         output('systemctl', '--user', 'restart', SERVICE)
