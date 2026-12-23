@@ -292,7 +292,9 @@ For each phase:
 
 - `clicks`: how many were due. `speakers` counts for each speaker those that were `ok`,
   `missing`, `ambiguous` (heard twice) or at an unknown time (`time_unknown`). `damaged`
-  counts sounds that are not a whole click. Such a click is also `missing`.
+  counts sounds that are not a whole click. Such a click is also `missing`. A quieter click
+  counts if it is whole: a speaker lets the sound fade beside a gap. Only when a gap ends less
+  than 6 frames before a click, its beginning cannot be seen, and it counts as damaged.
   If the time of such a sound is unknown, it is in `damaged_at_unknown_time` instead.
 - `difference_ms`: p50, p95, p99 and the largest distance between the speakers, **only
   from the clicks that both played**. p95 needs 20 of them and p99 needs 100, otherwise
@@ -300,6 +302,7 @@ For each phase:
   that the second speaker is later. Each value can be wrong by `uncertainty_ms`.
 - `median_ms`: the middle one, with its sign. `jumps`: how often it changes by more than
   2 ms from one click to the next. A speaker corrects itself by at most 0.5 ms in that time.
+  Over lost clicks, 0.5 ms more is allowed for each.
 - `surely_within_tolerance`, `surely_outside_tolerance`, and `undecided` where the
   uncertainty does not allow an answer. `not_measured`: clicks that were not heard once
   on both speakers. These four always add up to `clicks`.
@@ -320,10 +323,16 @@ is reported as that late, and not as in sync.
 `network.json` disturbs each way of each speaker differently. "To" is from the player to
 the speaker: music and answers about the time. "From" is the other way: only questions.
 
-**These predictions were made before any run with a disturbed network.** Two runs on the
-undisturbed one came first: `start.json` and `short.json`, at most 0.3 ms apart. The
-predictions are in the plan under the name of the rules that the engine follows.
-`predict.py` made them with 1,000 made-up runs of these rules, and added margins:
+There are two sets of predictions, each under the name of the rules that an engine follows:
+
+| Name | Engine | Rules |
+| --- | --- | --- |
+| `silent-above-10-ms` | 695270de | Silent above 10 ms of possible error. Lost packets stay lost |
+| `silent-above-25-ms-asks-again` | ee0258e2 | Silent above 25 ms, begins below 20 ms. Asks for lost packets again |
+
+**Both were made before any run with a disturbed network.** Two runs on the undisturbed one
+came first: `start.json` and `short.json`, at most 0.3 ms apart. `predict.py` made each set
+with 1,000 made-up runs, and added margins:
 
 - 1 ms to the median. A speaker looks at its card every 21 ms, and the loopback card moves
   every 4 ms. So its best look can be up to 1 ms late, for the whole run.
@@ -333,27 +342,45 @@ predictions are in the plan under the name of the rules that the engine follows.
 The first version had only 0.5 ms, taken from those two runs. A review found that too
 tight for the reason above. It was widened before any run with a disturbed network.
 
-| Phase | Speaker 0: from / to | Speaker 1: from / to | Median, ms | Single clicks, ms | Lost by speaker 0 | Lost by speaker 1 | Tolerance, ms |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `cold_start` | clean | clean | -1 to 1 | -1.5 to 1.5 | 0 to 2 | 0 to 2 | 6 |
-| `unequal_delay` | 8 / 1 ms | 1 / 8 ms | 6 to 8.1 | -1.5 to 9.2 | 0 to 2 | 0 to 2 | 14 |
-| `after_unequal_delay` | clean | clean | -0.9 to 1.5 | -2.1 to 8.6 | 0 to 2 | 0 to 2 | 13 |
-| `clean_1` | clean | clean | -1.2 to 0.9 | -2.1 to 1.5 | 0 to 2 | 0 to 2 | 7 |
-| `jitter` | 2 ± 1 / 3 ± 2 ms | 3 ± 2 / 8 ± 6 ms | -0.7 to 1.9 | -2 to 4.2 | 0 to 2 | 0 to 2 | 9 |
-| `after_jitter` | clean | clean | -1.2 to 1.1 | -1.8 to 3.1 | 0 to 2 | 0 to 2 | 8 |
-| `clean_2` | clean | clean | -1.1 to 1 | -1.7 to 1.5 | 0 to 2 | 0 to 2 | 6 |
-| `loss` | 0.2 / 1 % lost | 1 / 5 % lost | -1.1 to 1 | -1.6 to 1.5 | 0 to 11 | 3 to 30 | 6 |
-| `loss_in_bursts` | 0.2 / about 2 %, 4 in a row | 1 / about 9 %, 10 in a row | -1.1 to 1 | -1.6 to 1.5 | 0 to 13 | 2 to 27 | 6 |
-| `reordering` | 1 / 5 ms, 5 % overtake | 2 / 10 ms, 25 % overtake | -2.9 to 0.4 | -4.8 to 2.2 | 0 to 3 | 0 to 3 | 9 |
-| `after_reordering` | clean | clean | -1.1 to 1.3 | -4.7 to 1.9 | 0 to 2 | 0 to 2 | 9 |
-| `slow_wifi` | 2 / 2 ms | 4 / 20 ms | 0.4 to 2.7 | -1.5 to 7.2 | 0 to 2 | **86 to 92** | 12 |
-| `clean_end` | clean | clean | -1 to 1.1 | -1.5 to 1.9 | 0 to 2 | 0 to 3 | 6 |
+These are the networks. All phases that are not named here are clean:
 
-At most one jump of more than 2 ms from click to click is foretold in each phase.
-`compare.py` says for each value whether it came true (`as_expected`, and `warnings`).
-**Predictions finer than 4.1 ms can be neither confirmed nor refuted,** because each
-measured difference can be wrong by that much. Two different values, such as 7 and 0 ms,
-can be told apart.
+| Phase | Speaker 0: from / to | Speaker 1: from / to |
+| --- | --- | --- |
+| `unequal_delay` | 8 / 1 ms | 1 / 8 ms |
+| `jitter` | 2 ± 1 / 3 ± 2 ms | 3 ± 2 / 8 ± 6 ms |
+| `loss` | 0.2 / 1 % lost | 1 / 5 % lost |
+| `loss_in_bursts` | 0.2 / about 2 %, 4 in a row | 1 / about 9 %, 10 in a row |
+| `reordering` | 1 / 5 ms, 5 % overtake | 2 / 10 ms, 25 % overtake |
+| `slow_wifi` | 2 / 2 ms | 4 / 20 ms |
+
+And this is foretold, for the old rules and for the new ones. "Lost" has speaker 0 first:
+
+| Phase | Median, ms: old | new | Single clicks, ms: old | new | Lost clicks: old | new | Tolerance, ms: old | new |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `cold_start` | -1 to 1 | -1 to 1 | -1.5 to 1.5 | -1.5 to 1.5 | 0 to 2; 0 to 2 | 0 to 2; 0 to 2 | 6 | 6 |
+| `unequal_delay` | 6 to 8.1 | 6 to 8.1 | -1.5 to 9.2 | -1.6 to 9.2 | 0 to 2; 0 to 2 | 0 to 2; 0 to 2 | 14 | 14 |
+| `after_unequal_delay` | -0.9 to 1.5 | -0.9 to 1.5 | -2.1 to 8.6 | -2.1 to 8.6 | 0 to 2; 0 to 2 | 0 to 2; 0 to 2 | 13 | 13 |
+| `clean_1` | -1.2 to 0.9 | -1.2 to 0.9 | -2.1 to 1.5 | -2.1 to 1.5 | 0 to 2; 0 to 2 | 0 to 2; 0 to 2 | 7 | 7 |
+| `jitter` | -0.7 to 1.9 | -0.6 to 1.9 | -2 to 4.2 | -2 to 3.9 | 0 to 2; 0 to 2 | 0 to 2; 0 to 2 | 9 | 8 |
+| `after_jitter` | -1.2 to 1.1 | -1.2 to 1.1 | -1.8 to 3.1 | -1.8 to 3.1 | 0 to 2; 0 to 2 | 0 to 2; 0 to 2 | 8 | 8 |
+| `clean_2` | -1.1 to 1 | -1.1 to 1 | -1.7 to 1.5 | -1.7 to 1.5 | 0 to 2; 0 to 2 | 0 to 2; 0 to 2 | 6 | 6 |
+| `loss` | -1.1 to 1 | -1.1 to 1 | -1.6 to 1.5 | -1.6 to 1.5 | 0 to 11; 3 to 30 | 0 to 2; 0 to 3 | 6 | 6 |
+| `loss_in_bursts` | -1.1 to 1 | -1.1 to 1 | -1.6 to 1.5 | -1.6 to 1.6 | 0 to 13; 2 to 27 | 0 to 3; 0 to 8 | 6 | 6 |
+| `reordering` | -2.9 to 0.4 | -3.6 to 0.4 | -4.8 to 2.2 | -4.8 to 2.7 | 0 to 3; 0 to 3 | 0 to 2; 0 to 3 | 9 | 9 |
+| `after_reordering` | -1.1 to 1.3 | -1.1 to 1.3 | -4.7 to 1.9 | -4.7 to 1.9 | 0 to 2; 0 to 2 | 0 to 2; 0 to 2 | 9 | 9 |
+| `slow_wifi` | 0.4 to 2.7 | 6.3 to 8.5 | -1.5 to 7.2 | -1.6 to 9.9 | 0 to 2; 86 to 92 | 0 to 2; 0 to 2 | 12 | 14 |
+| `clean_end` | -1 to 1.1 | -1.1 to 1.1 | -1.5 to 1.9 | -3.6 to 9.6 | 0 to 2; 0 to 3 | 0 to 2; 0 to 2 | 6 | 14 |
+
+At most one jump of more than 2 ms from click to click is foretold in each phase, and two
+in `clean_end` with the new rules. `compare.py` says for each value whether it came true
+(`as_expected`, and `warnings`). **Predictions finer than 4.1 ms can be neither confirmed
+nor refuted,** because each measured difference can be wrong by that much. Two different
+values, such as 7 and 0 ms, can be told apart.
+
+**A known weakness of the old set:** the model was refined for the new engine, before any run
+with a disturbed network. A question can now be on its way while the network changes. With that,
+28 of 300 made-up runs with the old rules left the range for single clicks in `clean_end`. The
+old set was not changed. A small miss there says little about the engine.
 
 The reasons:
 
@@ -363,24 +390,31 @@ The reasons:
 - What was learned on a good network stays in use, but loosens by 0.5 ms a second. So
   errors appear and vanish over seconds. Small ones are corrected by 1 ms a second at most.
   Above 5 ms a speaker jumps.
-- Lost music is silence. A click fails if any of its 2 or 3 packets is lost.
-- Above 10 ms of possible error a speaker is silent. That is half the time there and back,
-  and some loosening. In `slow_wifi` that is 12 ms, so it falls silent. The model says after 30.4 to
-  30.6 s.
+- Lost music is silence. A click fails if any of its 2 or 3 packets is lost. With the new
+  rules a speaker asks up to three times for a lost packet, over the same bad network. In
+  the model almost all come back in `loss`. In `loss_in_bursts` a few do not, because a
+  long burst also takes what is sent again, or there are too many to ask for.
+- Above a limit of possible error a speaker is silent. That is half the time there and
+  back, and some loosening. In `slow_wifi` that is 12 ms. With the old rules, speaker 1
+  falls silent after 30.4 to 30.6 s in the model. With the new ones it plays on, but 8 ms
+  late, because its delay is 4 ms one way and 20 ms the other.
 
 The tolerance of each phase is the largest difference foretold, plus the 4.1 ms that this
 method cannot tell, rounded up, and at least 5 ms. **So "within tolerance" here means "as
 the design works", and not "good".** Therefore `against_common_limit` holds every phase
 against 15 ms as well.
 
-**What the present design must fail, known before the run:**
+**What the design must fail, known before the run:**
 
-- **`slow_wifi`: the second speaker falls silent** for more than half of the phase.
-- **`unequal_delay`: about 7 ms apart**, for as long as the delay lasts. No speaker notices.
-- `loss` and `loss_in_bursts`: gaps in the music, because nothing is sent again.
-- Not in the plan: at 19 ms in one way only, opposite for both speakers, they play 19 ms
-  apart and still take their time to be good enough. That is beyond the 15 ms of the other
-  plans.
+- `slow_wifi`, old rules: the second speaker falls silent for more than half of the phase.
+  New rules: it plays, but the two are about 7 to 8 ms apart.
+- `unequal_delay`: about 7 ms apart with both, for as long as the delay lasts. No speaker
+  can notice which way is slower.
+- `loss` and `loss_in_bursts`, old rules: gaps in the music. New rules: few or none.
+- Not in the plan: a delay in one way only, opposite for both speakers. With the old rules
+  they play up to 19 ms apart. With the new ones, the model gives 39 ms if it is so from the
+  start, and 49 ms if the network was good before. That is far beyond the 15 ms of the other plans.
+  They should then say `playing_within_30_ms`.
 
 Where the values come from:
 
@@ -400,18 +434,46 @@ and way, `compare.py` checks the settings of netem and how many packets passed, 
 and overtook others. It warns if that cannot be chance, and shows the counts as `network`.
 This tells 5 % loss of music from 10 %. A loss of 0.2 or 1 % of the few questions is too
 rare to be counted safely, so there only the settings are checked. A delay is not counted by
-the kernel either. A recording without these counters gets a warning.
+the kernel either. If the plan disturbs the network and `network.jsonl` is missing, there is
+no result. Recordings from before there were counters get a warning, if they lost packets.
+
+**Did the speakers tell the truth?** `words.jsonl` holds what each speaker said, and between
+which two ticks. The new engine names a limit: how far it can be from the right moment.
+Two speakers can be as far apart as both limits together. `claims` counts the clicks at which
+the measured difference was larger than that and the 4.1 ms of this method. **There must be
+none.** `words_speaker_0` and `words_speaker_1` list what was said in each phase. This is
+foretold for the new rules (5, 10 and 30 stand for the words with that limit):
+
+| Phase | Speaker 0 | Speaker 1 |
+| --- | --- | --- |
+| `cold_start` | 5, waiting | 5, waiting |
+| `unequal_delay` | 5, 10 | 5, 10 |
+| `after_unequal_delay` | 5, 10 | 5, 10 |
+| `clean_1` | 5, 10 | 5, 10 |
+| `jitter` | 5 | 5, 10 |
+| `after_jitter` | 5 | 5, 10 |
+| `clean_2` | 5 | 5, 10 |
+| `loss` | 5 | 5 |
+| `loss_in_bursts` | 5 | 5, waiting |
+| `reordering` | 5 | 5, waiting |
+| `after_reordering` | 5 | 5 |
+| `slow_wifi` | 5 | 5, 10, 30 |
+| `clean_end` | 5 | 5, 10, 30 |
+
+This cannot show which of the two speakers is wrong, nor that both are wrong by the same
+amount. When a word changes, the wider limit counts for up to 0.25 s, because sound is
+written that long before it is heard. The older engine says only `playing`, which claims nothing.
 
 **For another engine** give its rules a name in `RULES` in `predict.py`. Add what this
 prints to `predictions` in the plan, before any run. Keep the old predictions:
 
 ```sh
 python3 -B tools/sync-lab/predict.py tools/sync-lab/plans/network.json \
-  --rules silent-above-10-ms --times 1000
+  --rules silent-above-25-ms-asks-again --times 1000
 ```
 
 `run_speakers.py` refuses this plan unless `--rules` names the rules of the engine. For
-695270de that is `silent-above-10-ms`. The name is kept in the recording. It is not checked
+695270de that is `silent-above-10-ms`, and for ee0258e2 `silent-above-25-ms-asks-again`. The name is kept in the recording. It is not checked
 against the engine, so take care to give the right one.
 
 ### What it cannot show

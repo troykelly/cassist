@@ -8,20 +8,24 @@ Never change a prediction because of a result: add a set of rules for the new en
 import argparse
 import json
 import random
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from math import ceil, floor
 from pathlib import Path
 from statistics import median
 
 import clicks
 import compare
+import words
 
 
 @dataclass(frozen=True)
 class Rules:
     """What an engine does, from `shared_time.rs` and `speaker/{mod,speed}.rs`."""
 
-    silent_above_ms: float  # A speaker is silent if its time can be more wrong.
+    silent_above_ms: float  # A speaker falls silent if its time can be more wrong,
+    starts_below_ms: float  # and begins only if it is better known than this.
     jump_above_ms: float = 5  # More than this is made up for at once, less slowly.
     ageing: float = 0.5  # What it knows about the time gets worse by so many ms a second.
     ask_every: float = 0.2
@@ -29,16 +33,32 @@ class Rules:
     pull: float = 0.5  # How a speaker corrects its speed.
     learn: float = 0.0625
     max_change: float = 0.001
+    # Lost packets are asked for, if so many tries are allowed for each.
+    tries: int = 0
+    overtaken: int = 4  # Only if so many later packets are here is one lost.
+    too_soon: float = 0.03  # Not for what must be written within this time.
+    look_every: float = 0.021
+    patience: float = 0.06  # Between two tries for one packet.
+    most: int = 25  # Packets asked for at once,
+    one_more: float = 0.02  # and one more in each such time.
+    claims: bool = False  # It says how far it can be from the right moment.
+    calm: float = 10  # A better word must be true for so long before it is said.
 
 
 # For each engine that behaves differently, one entry. The names are used in the plans.
-# Lost packets are never sent again in any of these.
 RULES = {
-    'silent-above-10-ms': Rules(silent_above_ms=10),  # Engine 695270de.
+    # Engine 695270de.
+    'silent-above-10-ms': Rules(silent_above_ms=10, starts_below_ms=10),
+    # Engine ee0258e2, also from `speaker/repair.rs`. The player sends at most 64 packets
+    # at once again, and 200 a second. Two speakers never ask for so many.
+    'silent-above-25-ms-asks-again': Rules(silent_above_ms=25, starts_below_ms=20, tries=3, claims=True),
 }
 
 BLOCK = 1024 / clicks.RATE
 PACKETS = 200  # In each second.
+WRITTEN = 0.17  # `aplay` and its pipe hold so many seconds of sound.
+# With a gap just before it, a click in the first frames of a packet cannot be read.
+TOO_QUIET = 6 / 240
 CABLE_MS = 0.05  # An assumption for a way without netem.
 # A speaker looks at its card every 21 ms, and the loopback card moves every 4 ms. So the
 # best look can be up to 1 ms late, and for the whole run. That moves the median.
@@ -73,17 +93,43 @@ class Way:
         return CABLE_MS + values.get('delay_ms', 0) + self.chance.uniform(-jitter, jitter)
 
 
+class Word:
+    """What a speaker says about its time: a worse word at once, a better one later."""
+
+    ORDER = list(words.CLAIMS)
+
+    def __init__(self, calm):
+        self.calm, self.said, self.better = calm, None, None
+
+    def tell(self, now, error):
+        if error is None:
+            self.said, self.better = words.WAITING, None
+            return
+        word = next((word for word, limit in words.CLAIMS.items() if error <= limit), self.ORDER[-1])
+        if self.said in self.ORDER and self.ORDER.index(word) < self.ORDER.index(self.said):
+            since, worst = self.better or (now, word)
+            self.better = since, max(word, worst, key=self.ORDER.index)
+            if now < since + self.calm:
+                return
+            word = self.better[1]
+        self.said, self.better = word, None
+
+
 class Speaker:
     """The true difference of the clocks is 0, so whatever is estimated is wrong."""
 
-    def __init__(self, chance, steps, rules):
+    def __init__(self, chance, rules):
         self.rules = rules
         self.to, self.back = Way(chance), Way(chance)  # From the player, and to it.
         self.upper = self.lower = self.early = None
-        self.learned, self.asks, self.waiting = 0, chance.uniform(0, rules.ask_every), []
-        # For each packet of music, whether it was lost.
-        self.music = [self.to.lost(values.get('to', {}))
-                      for values, seconds in steps for _ in range(round(seconds * PACKETS))]
+        self.learned, self.asks = 0, chance.uniform(0, rules.ask_every)
+        self.questions, self.answers = [], []
+        self.empty = True  # No music at all came for the latest block.
+        self.arrives = []  # For each packet of music, when it is here. Never if it is lost.
+        self.absent = {}  # Of those not here in time, how often and when they were asked for.
+        self.repairs, self.allowance = chance.uniform(0, rules.look_every), 0
+        # The real error can be a little larger than in this model.
+        self.words = [(Word(rules.calm), extra) for extra in (0, MARGIN_MEDIAN_MS)] if rules.claims else []
 
     def estimate(self, now):
         """How early this speaker plays, and the error it knows of, in ms."""
@@ -98,58 +144,118 @@ class Speaker:
         if self.lower is None or self.lower[1] - ageing * (now - self.lower[0]) <= -back:
             self.lower = now, -back
 
+    def music(self, now, values):
+        """All packets that the player has sent by now."""
+        while len(self.arrives) / PACKETS <= now:
+            sent = len(self.arrives) / PACKETS
+            here = float('inf') if self.to.lost(values) else sent + self.to.delay(values) / 1000
+            if here > sent + self.rules.overtaken / PACKETS:
+                self.absent[len(self.arrives)] = 0, 0
+            self.arrives.append(here)
+
+    def ask_again(self, now, values):
+        """`speaker/repair.rs`: one message with all packets that are wanted now."""
+        rules = self.rules
+        latest = next((n for n in range(len(self.arrives) - 1, -1, -1) if self.arrives[n] <= now), -1)
+        soonest = (now + WRITTEN + rules.too_soon - rules.lead) * PACKETS
+        self.absent = {n: asked for n, asked in self.absent.items() if n >= soonest and self.arrives[n] > now}
+        missing = [n for n in self.absent if n <= latest - rules.overtaken]
+        wanted = []
+        for n in missing:
+            (tries, at), full = self.absent[n], max(self.allowance, now) + rules.one_more
+            if (n < missing[0] + 64 and tries < rules.tries and (not tries or now >= at + rules.patience)
+                    and full <= now + rules.most * rules.one_more + 1e-9):
+                self.allowance, self.absent[n] = full, (tries + 1, now)
+                wanted.append(n)
+        if wanted and not self.back.lost(values.get('from', {})):
+            there = self.back.delay(values.get('from', {}))
+            for n in wanted:
+                if not self.to.lost(values.get('to', {})):
+                    here = now + (there + self.to.delay(values.get('to', {}))) / 1000
+                    self.arrives[n] = min(self.arrives[n], here)
+
     def turn(self, now, values):
         """Ask, hear, and write one block. `early` is None while silent."""
+        self.music(now, values.get('to', {}))
         if now >= self.asks:
             self.asks += self.rules.ask_every
-            packet = min(int(now * PACKETS), len(self.music) - 1)
-            if not self.back.lost(values.get('from', {})) and not self.music[packet]:
-                there, back = self.back.delay(values.get('from', {})), self.to.delay(values.get('to', {}))
-                self.waiting.append((now + (there + back) / 1000, now, there, back))
-        for answer in sorted(self.waiting):
+            if not self.back.lost(values.get('from', {})):
+                self.questions.append((now, self.back.delay(values.get('from', {}))))
+        # The network can change while a question is on its way.
+        for question in list(self.questions):
+            asked, there = question
+            if now >= asked + there / 1000:
+                self.questions.remove(question)
+                if not self.to.lost(values.get('to', {})):
+                    back = self.to.delay(values.get('to', {}))
+                    self.answers.append((asked + (there + back) / 1000, asked, there, back))
+        if self.rules.tries and self.early is not None and not self.empty and now >= self.repairs:
+            self.repairs = now + self.rules.look_every
+            self.ask_again(now, values)
+        for answer in sorted(self.answers):
             if answer[0] <= now:
-                self.waiting.remove(answer)
+                self.answers.remove(answer)
                 self.hear(*answer[1:])
+        error = self.write(now)
+        for word, extra in self.words:
+            word.tell(now, None if error is None else error + extra)
+
+    def write(self, now):
+        """Correct the place in the music. Return how far it can be wrong, None if silent."""
         if self.upper is None:
-            return
+            return None
         due, error = self.estimate(now)
-        if error > self.rules.silent_above_ms:
+        starts = self.early is None or self.empty
+        if error > (self.rules.starts_below_ms if starts else self.rules.silent_above_ms):
             self.early = None
-            return
+            return None
+        first = (now + WRITTEN - self.rules.lead) * PACKETS
+        self.empty = not any(0 <= n < len(self.arrives) and self.arrives[n] <= now
+                             for n in range(int(first), int(first + BLOCK * PACKETS) + 1))
+        if self.empty:
+            self.early = due  # Where it begins again.
+            return None
         if self.early is None or abs(self.early - due) > self.rules.jump_above_ms:
             self.early = due
+        error += abs(due - self.early)
         behind = (due - self.early) / 1000
         change = behind * self.rules.pull + self.learned
         most = self.rules.max_change
         if abs(change) < most:
             self.learned += behind * self.rules.learn * BLOCK
         self.early += max(-most, min(most, change)) * BLOCK * 1000
+        return error
 
     def plays(self, now):
         """How early a click that begins now is heard, or None if it is not."""
         first = (now - self.rules.lead) * PACKETS
         last = first + clicks.CODE * PACKETS / clicks.RATE
-        return None if any(self.music[max(0, int(first)):int(last) + 1]) else self.early
+        if first % 1 < TOO_QUIET and self.rules.tries:
+            first -= 1
+        # Each packet must be here before it is written.
+        whole = all(self.arrives[n] <= n / PACKETS + self.rules.lead - WRITTEN
+                    for n in range(max(0, int(first)), int(last) + 1))
+        return self.early if whole else None
 
 
 def once(steps, seed, rules):
-    """For each phase and each of its clicks, how early each speaker plays it."""
+    """For each phase: how early each speaker plays each click, and what each one says."""
     chance = random.Random(seed)
-    ways = [[(step.get('network', {}).get(name, {}), step['seconds']) for step in steps]
-            for name in compare.SPEAKERS]
-    speakers = [Speaker(chance, way, rules) for way in ways]
+    speakers = [Speaker(chance, rules) for _ in compare.SPEAKERS]
     now, click = 0, clicks.LEAD_IN / clicks.RATE + rules.lead + chance.uniform(0, 0.5)
     result = []
-    for index, step in enumerate(steps):
-        end, phase = now + step['seconds'], []
+    for step in steps:
+        ways = [step.get('network', {}).get(name, {}) for name in compare.SPEAKERS]
+        end, played, said = now + step['seconds'], [], [set() for _ in speakers]
         while now < end:
-            for speaker, way in zip(speakers, ways):
-                speaker.turn(now, way[index][0])
+            for speaker, way, words_ in zip(speakers, ways, said):
+                speaker.turn(now, way)
+                words_.update(word.said for word, _ in speaker.words)
             if now >= click:
                 click += clicks.SPACING / clicks.RATE
-                phase.append([speaker.plays(now) for speaker in speakers])
+                played.append([speaker.plays(now) for speaker in speakers])
             now += BLOCK
-        result.append(phase)
+        result.append((played, said))
     return result
 
 
@@ -164,10 +270,12 @@ def around(values, margin):
 
 def predict(plan, times, rules):
     """The widest range of `times` made-up runs, with the margins, and the tolerance."""
-    runs = [once(plan['steps'], seed, rules) for seed in range(times)]
+    # Four processes at most: other work may run on this computer.
+    with ProcessPoolExecutor(4) as pool:
+        runs = list(pool.map(partial(once, plan['steps'], rules=rules), range(times)))
     result = {}
     for index, step in enumerate(plan['steps']):
-        phases = [run[index] for run in runs]
+        phases = [run[index][0] for run in runs]
         heard = [[one for one in differences(phase) if one is not None] for phase in phases]
         signed = around([one for some in heard for one in some], MARGIN_MS)
         lost = {}
@@ -179,6 +287,12 @@ def predict(plan, times, rules):
             'signed_ms': signed, 'median_ms': around([median(some) for some in heard if some], MARGIN_MEDIAN_MS),
             'jumps': [0, max(compare.jumps(differences(phase)) for phase in phases) + MARGIN_JUMPS], **lost,
         }
+        if rules.claims:
+            for speaker, key in enumerate(compare.WORDS):
+                said = set().union(*(run[index][1][speaker] for run in runs))
+                if {words.CLAIMS[word] for word in said if word in words.CLAIMS} >= {5, 30}:
+                    said |= set(words.CLAIMS)  # It can also say the word between them.
+                result[step['phase']][key] = [word for word in (*words.CLAIMS, words.WAITING) if word in said]
     return result
 
 

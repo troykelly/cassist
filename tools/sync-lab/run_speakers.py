@@ -24,6 +24,7 @@ from pathlib import Path
 import clicks
 import compare
 import loopback
+import words
 from network import WAYS
 
 # Everything about the programs under test and their options is here.
@@ -202,7 +203,10 @@ def check_plan(plan, rules=None):
     for phases in predictions.values():
         need(isinstance(phases, dict) and list(phases) == names, 'predictions need every phase, in order')
         for phase in phases.values():
-            need(isinstance(phase, dict) and set(phase) == FORETOLD | {'tolerance_ms'}, 'incomplete prediction')
+            need(isinstance(phase, dict) and set(phase) - set(compare.WORDS) == FORETOLD | {'tolerance_ms'},
+                 'incomplete prediction')
+            need(all(isinstance(phase.get(key, []), list) and set(phase.get(key, [])) <= words.NORMAL
+                     for key in compare.WORDS), 'unknown word')
             need(number(phase['tolerance_ms'], 0, 1000), 'bad tolerance_ms')
             need(all(isinstance(phase[key], list) and len(phase[key]) == 2
                      and all(number(one, -1e6, 1e6) for one in phase[key])
@@ -287,6 +291,8 @@ class Lab:
         self.environment = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'}
         self.readings = (folder / 'readings.jsonl').open('x', encoding='utf-8')
         self.counts = (folder / 'network.jsonl').open('x', encoding='utf-8')
+        self.words = (folder / 'words.jsonl').open('x', encoding='utf-8')
+        self.listener = words.Listener([folder / f'speaker-{index}.log' for index in range(len(SUBDEVICES))])
 
     def start(self, name, command, enter=None):
         """Start a program that must run until this lab ends it."""
@@ -326,6 +332,9 @@ class Lab:
             time.sleep(0.02)
 
     def speaker(self, index):
+        # First hear what an earlier one still said.
+        self.listener.look()
+        self.listener.began(index)
         self.start(f'speaker-{index}', speaker_command(self.engine, SUBDEVICES[index]),
                    self.network.enter_speaker[index])
 
@@ -334,9 +343,12 @@ class Lab:
         for name, process in self.watched.items():
             if process.poll() is not None:
                 raise RuntimeError(f'{name} ended by itself: see {name}.log')
+        self.listener.look()
         reading = loopback.sample(SUBDEVICES)
         if reading is None:
             return None
+        for line in self.listener.tick(reading['tick']):
+            self.words.write(json.dumps(line) + '\n')
         self.readings.write(json.dumps(reading) + '\n')
         return reading['tick']
 
@@ -451,6 +463,7 @@ class Lab:
             ('end what the engine left', self.end_orphans),
             ('close readings.jsonl', self.readings.close),
             ('close network.jsonl', self.counts.close),
+            ('close words.jsonl', self.words.close),
             ('set the normal speed', partial(self.set_speeds, [loopback.NO_SHIFT] * len(SUBDEVICES))),
             ('write run.json', write),  # Last, because it says how the others went.
         ]

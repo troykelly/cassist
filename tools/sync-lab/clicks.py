@@ -20,7 +20,9 @@ TAIL = 3 * RATE  # The loopback driver can lose the last 50 ms of a stream.
 # or a network packet (240), so the clicks fall on all places within both.
 SPACING = 24037
 LEVEL = 16000
-THRESHOLD = LEVEL // 2
+# Beside a gap, a speaker lets the sound fade over 64 frames. So a click can be quieter
+# and still be whole. There is no noise on a loopback card.
+THRESHOLD = LEVEL // 10
 PULSE = 8
 BIT = 16
 BITS = 24  # 16 for the number, 8 for the checksum.
@@ -69,8 +71,9 @@ def decode(samples, at):
     """The number of the click that starts at frame `at`, or None if damaged."""
     left = samples[at * 2:(at + PULSE * 4) * 2:2]
     width = next((i for i, value in enumerate(left) if value < THRESHOLD), len(left))
-    # A speaker may read between the samples, so an edge can move by one frame.
-    if abs(width - PULSE) > 1 or max(left[width:], default=THRESHOLD) >= THRESHOLD:
+    # A speaker may read between the samples, which can add a frame. If one is missing,
+    # the beginning was too quiet to be seen, and the click would seem late.
+    if not PULSE <= width <= PULSE + 1 or max(left[width:], default=THRESHOLD) >= THRESHOLD:
         return None
     middles = samples[(at + BIT // 2) * 2 + 1:(at + CODE) * 2:BIT * 2]
     if len(middles) != BITS or min(map(abs, middles)) < THRESHOLD:

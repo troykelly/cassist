@@ -13,16 +13,20 @@ import analyze
 import clicks
 import loopback
 import network
+import words
 
 SPEAKERS = ('speaker_0', 'speaker_1')
 # A speaker reads between the samples, which can move an edge by up to one frame.
 EDGE_FRAMES = 2
+# What speakers may say in a phase. Older predictions do not name it.
+WORDS = tuple(f'words_{speaker}' for speaker in SPEAKERS)
 # With fewer clicks, p95 or p99 would just be the largest value under another name.
 FEWEST = {'p95': 20, 'p99': 100}
 # Beside the tolerance of its own, each phase is held against this one.
 COMMON_LIMIT_MS = 15
-# A speaker corrects 1 ms in a second, so 0.5 ms from click to click. More than this
-# is a jump.
+# A speaker corrects at most 1 ms in a second, and so from click to click:
+CORRECTION_MS = 0.5
+# More than this is a jump.
 JUMP_MS = 2
 
 
@@ -63,9 +67,19 @@ def tolerances(plan, rules=None):
 
 
 def jumps(differences):
-    """How often neighbouring clicks differ by a jump. None stands for a lost click."""
-    return sum(None not in pair and abs(pair[1] - pair[0]) > JUMP_MS
-               for pair in zip(differences, differences[1:]))
+    """How often a click differs by a jump from the last one before it that was heard.
+
+    None stands for a lost click. The slow correction goes on meanwhile, so each one
+    allows for a little more.
+    """
+    count, last, allowed = 0, None, JUMP_MS
+    for one in differences:
+        if one is None:
+            allowed += CORRECTION_MS
+            continue
+        count += last is not None and abs(one - last) > allowed
+        last, allowed = one, JUMP_MS
+    return count
 
 
 def as_expected(expect, phase):
@@ -79,7 +93,9 @@ def as_expected(expect, phase):
             'median_ms': fits('median_ms', phase['median_ms']) if heard else None,
             'jumps': fits('jumps', phase['jumps']),
             **{f'lost_{speaker}': fits(f'lost_{speaker}', phase['clicks'] - phase['speakers'][speaker].get('ok', 0))
-               for speaker in SPEAKERS}}
+               for speaker in SPEAKERS},
+            **{key: None if phase[key] is None else set(phase[key]) <= set(expect[key])
+               for key in WORDS if key in expect}}
 
 
 def verdict(skews, tolerance_ms, unsure):
@@ -150,12 +166,22 @@ def warnings(phases, damaged, unsure_ms):
                 break  # Both are the same.
     for name, phase in phases.items():
         for key, came_true in phase.get('as_expected', {}).items():
-            if came_true is False:
+            if came_true is False and key in WORDS:
+                result.append(f'{name}: {key.removeprefix("words_")} said {phase[key]}, '
+                              f'but the plan foretold only {phase["expected"][key]}')
+            elif came_true is False:
                 low, high = phase['expected'][key]
                 real = phase.get(key) if key in phase else (
                     phase['clicks'] - phase['speakers'][key.removeprefix('lost_')].get('ok', 0))
                 note = f' (this method can be wrong by {unsure_ms} ms)' if key.endswith('_ms') else ''
                 result.append(f'{name}: {key} is {real}, but the plan foretold {low} to {high}{note}')
+    for name, phase in phases.items():
+        for speaker, key in zip(SPEAKERS, WORDS):
+            if trouble := sorted(set(phase[key] or ()) - words.NORMAL):
+                result.append(f'{name}: {speaker} reported {", ".join(trouble)}')
+        if (claims := phase['claims']) and claims['claimed_less_than_measured']:
+            result.append(f'{name}: the speakers CLAIMED LESS THAN MEASURED at '
+                          f'{claims["claimed_less_than_measured"]} clicks, up to {claims["worst_ms"]} ms apart')
     for speaker, count in damaged.items():
         if count:
             result.append(f'{speaker}: {count} damaged clicks at an unknown time, in no phase')
@@ -166,7 +192,7 @@ def milliseconds(frames):
     return round(frames * 1000 / clicks.RATE, 1)
 
 
-def compare(run, readings, streams, counted=None):
+def compare(run, readings, streams, counted=None, lines=None):
     step, cards = loopback.time_base(readings)
     unsure = uncertainty(step, cards)
     plan, rules = run['plan'], run.get('rules')
@@ -200,8 +226,9 @@ def compare(run, readings, streams, counted=None):
     recovered = analyze.recovery(result['markers'], config['events'], config['recovery_streak'],
                                  clicks.RATE, NoGaps)
 
+    said = lines and [words.Said(lines, index, step) for index in range(len(SPEAKERS))]
     phases = {}
-    for name in names:
+    for name, begin, finish in zip(names, begins, [*begins[1:], end]):
         rows = [row for row in result['markers'] if row['phase'] == name]
         skews = [row['skew_frames'] for row in rows if row['skew_frames'] is not None]
         counts = {speaker: {'damaged': sum(phase_at(at) == name for at in damaged)}
@@ -222,6 +249,11 @@ def compare(run, readings, streams, counted=None):
             'median_ms': milliseconds(median(skews)) if skews else None,
             'jumps': jumps([row['skew_frames'] and row['skew_frames'] * 1000 / clicks.RATE for row in rows]),
             'speakers': counts,
+            **{key: said and said[index].between(begin, finish) for index, key in enumerate(WORDS)},
+            'claims': said and words.broken(
+                said, [(row['skew_frames'], [marker['outputs'][speaker]['frame'] for speaker in SPEAKERS])
+                       for marker, row in zip(markers, result['markers'])
+                       if row['phase'] == name and row['skew_frames'] is not None], clicks.RATE, unsure),
         }
         if name in expected:
             phases[name].update(expected=expected[name], as_expected=as_expected(expected[name], phases[name]))
@@ -295,7 +327,8 @@ def main():
     try:
         run, readings, raws = load(args.run)
         with raws[0].open('rb') as first, raws[1].open('rb') as second:
-            report = compare(run, readings, (first, second), network.load(Path(args.run), run['plan']))
+            report = compare(run, readings, (first, second), network.load(Path(args.run), run['plan']),
+                             words.load(Path(args.run)))
     except (KeyError, OSError, ValueError) as exc:
         parser.exit(2, f'no result: {exc}\n')
     for warning in report['warnings']:
