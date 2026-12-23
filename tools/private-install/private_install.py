@@ -672,6 +672,63 @@ class Mount(NamedTuple):
 MUSIC = 'the music folder'
 
 
+# Run apart, because a read from a drive that hangs cannot be ended. The computer can go on showing the
+# folders of a drive that was pulled out, from memory. So this asks for the device, and reads past that memory.
+# 3: the device is gone. 4: nothing could be read, and the drive is the cause. 0: neither was found.
+READ_MUSIC = '''import errno, mmap, os, stat, sys
+library, devices = sys.argv[1:]
+DEAD = (errno.EIO, errno.ENXIO, errno.ENODEV, errno.ESHUTDOWN, errno.ESTALE, errno.ENOTCONN, errno.ENOMEDIUM,
+        errno.ETIMEDOUT, errno.EHOSTDOWN, errno.EREMOTEIO)
+failed, seen, tried = False, 0, 0
+def read(path, direct):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | direct)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_dev != device:
+            return False
+        with mmap.mmap(-1, 4096) as space:
+            os.readv(fd, [space])
+        return True
+    finally:
+        os.close(fd)
+try:
+    device = os.stat(library).st_dev
+    # Major 0: a network or other file system without one device of its own.
+    if os.major(device) and os.path.isdir(devices) and os.listdir(devices):
+        if not os.path.lexists(f'{devices}/{os.major(device)}:{os.minor(device)}'):
+            sys.exit(3)
+    folders = [library]
+    while folders and seen < 1000 and tried < 5:
+        folder = folders.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for number, entry in enumerate(entries):
+                    seen += 1
+                    if number >= 200 or tried >= 5:
+                        break  # Not all of a long list, so that the folders in it get their turn.
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        try:
+                            try:
+                                done = read(entry.path, os.O_DIRECT)
+                            except OSError as error:
+                                if error.errno != errno.EINVAL:
+                                    raise
+                                done = read(entry.path, 0)  # This file system cannot read past the memory.
+                            if done:
+                                sys.exit(0)
+                        except OSError as error:
+                            if error.errno in DEAD:
+                                failed, tried = True, tried + 1
+        except OSError as error:
+            if error.errno in DEAD:
+                failed, tried = True, tried + 1
+except OSError as error:
+    failed = error.errno in DEAD
+sys.exit(4 if failed else 0)'''
+
+
 class Mounts(list):
     """Mounts in the kernel's order, with what is needed to find the one that shows at a place."""
 
@@ -692,6 +749,7 @@ class Installer:
     stable_seconds = 10.0
     lan_seconds = 30.0
     status_seconds = 20.0  # The player's own client gives up after 18.
+    music_seconds = 20.0  # A disk that sleeps needs up to about ten to wake up.
     build_seconds = 6 * 3600
     kernel = Path('/proc/sys')
     processes = Path('/proc')
@@ -701,6 +759,7 @@ class Installer:
     hidden_folders = tuple(map(Path, HIDDEN))
     mountinfo = Path('/proc/self/mountinfo')
     cgroups = Path('/sys/fs/cgroup')
+    block_devices = Path('/sys/dev/block')
     meminfo = Path('/proc/meminfo')
     # Rough guesses, only used to warn. No build on a small machine was measured.
     build_disk = 2 << 30
@@ -760,8 +819,10 @@ class Installer:
 
     # Commands
 
-    def run(self, argv, timeout, env=None, data=None, show_errors=False, cwd=None, keep=()):
+    def run(self, argv, timeout, env=None, data=None, show_errors=False, cwd=None, keep=(), leave=False):
         """Return (exit code or None on timeout, stdout, stderr), leaving nothing in its process group.
+
+        leave: do not wait for a process that cannot be ended yet, because it waits for a drive.
 
         Output goes to files, not pipes, so a process left behind cannot delay the answer.
         """
@@ -783,7 +844,13 @@ class Installer:
                     os.killpg(child.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
-                child.wait()
+                if ended or not leave:
+                    child.wait()
+                else:
+                    try:
+                        child.wait(1)
+                    except subprocess.TimeoutExpired:
+                        pass  # It ends by itself as soon as the drive answers or fails.
             if not ended:
                 return None, '', f'no answer within {timeout:g} seconds'
             texts = []
@@ -1555,6 +1622,11 @@ class Installer:
                 problems.append(f'{name} was not found. Install it, or give its location with --{name}.')
             elif not os.path.isfile(path) or not os.access(path, os.X_OK):
                 problems.append(f'{name} at {shown(path)} is missing or cannot be run.')
+        dead, silent = self.dead_music(entry)
+        if dead:
+            problems.append(dead)
+        if silent:
+            return problems  # Everything below would wait for the drive.
         problems += self.hidden_problems(entry)
         library = entry['library']
         if entry['mount'] and not self.is_drive(entry['mount']):
@@ -1569,7 +1641,8 @@ class Installer:
             if not os.access(library, os.R_OK | os.X_OK):
                 raise PermissionError(errno.EACCES, 'Permission denied')
         except OSError as error:
-            problems.append(f'The music folder {shown(library)} cannot be read: {error.strerror}.')
+            if not dead:
+                problems.append(f'The music folder {shown(library)} cannot be read: {error.strerror}.')
         else:
             problems += self.overlap_problems(library)
         device = entry['device']
@@ -2472,6 +2545,26 @@ class Installer:
                 pass  # Closed by the player, or gone.
         return found
 
+    def dead_music(self, entry):
+        """(what to say if the music's drive is still shown but cannot be read, whether it gave no answer at all)."""
+        code, _, _ = self.run([sys.executable, '-I', '-S', '-c', READ_MUSIC, entry['library'],
+                               str(self.block_devices)], self.music_seconds, leave=True)
+        if code is None:
+            return (f'The drive with the music gave no answer within {self.music_seconds:g} seconds. Check the drive, '
+                    'or the network if the music is on another computer. Then try again.'), True
+        if code not in (3, 4):
+            return '', False
+        cause = ('was pulled out or switched off, although the computer still shows its folders' if code == 3 else
+                 'cannot be read. It may have been pulled out, or it may be broken')
+        return (f'The drive with the music {cause}. Stop the player: systemctl --user stop {UNIT}. Then unmount the '
+                f'drive, connect and mount it again, and start the player: systemctl --user start {UNIT}'), False
+
+    def refuse_silent_music(self, entry):
+        """Before anything else looks at the music: that would wait for a drive that hangs, without end."""
+        dead, silent = self.dead_music(entry)
+        if silent:
+            raise Refused(dead)
+
     def missing_music(self, entry):
         """What to say if the music, or its drive, is not there now."""
         if entry['mount'] and not self.is_drive(entry['mount']):
@@ -2966,6 +3059,8 @@ class Installer:
         library = os.path.abspath(library) if library else ''
         self.allow_sound_server = allow_sound_server
         active = self.load()['active'] or {}
+        if library:
+            self.refuse_silent_music({'library': library})
         self.deploy({'library': library, 'device': device, 'mount': self.drive(library) if library else '',
                      'sound': active['sound'] if active.get('device') == device else '', 'lan': recorded_lan(active),
                      'ffmpeg': tool('ffmpeg', ffmpeg), 'aplay': tool('aplay', aplay)})
@@ -3010,6 +3105,7 @@ class Installer:
             raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged. '
                           'To use it, check out that commit and run install. A tool older than this one cannot '
                           'manage this install, so run uninstall from this checkout first.')
+        self.refuse_silent_music(target)
         # Going back never opens a port that is closed now.
         lan = recorded_lan(state['active'])
         lost = lan and not (self.knows_lan(target['commit']) and target['sound'] == 'direct')
@@ -3513,9 +3609,10 @@ class Installer:
                 self.sleep(self.poll_seconds)
                 good, text, player = self.probe(active, max(1, deadline - self.clock()))
             self.say(f'Player: {text}')
+            gone, silent = self.dead_music(active)
             if lan:
                 problems += self.lan_report(lan, active_state, player)
-            changed, doubt = self.drop_ins()
+            changed, doubt = ('', '') if silent else self.drop_ins()
             if doubt == 'removed':
                 problems.append(changed)
             elif changed:
@@ -3536,9 +3633,14 @@ class Installer:
             if active['sound'] != 'direct':
                 self.say('The player can reach a sound server. That is a risk: see "Sound" in docs/private-install.md. '
                          'A plughw: device avoids it.')
-            weak = self.running_weakness() if active_state == 'active' and not self.missing_protection() else []
+            weak = []
+            if silent:
+                gone += ' Until then, status cannot check the protection of the running player.'
+            else:
+                if active_state == 'active' and not self.missing_protection():
+                    weak = self.running_weakness()
+                gone = self.missing_music(active) or gone
             problems += self.left_behind()
-            gone = self.missing_music(active)
             if gone:
                 problems.append(gone)
             elif weak == [MUSIC]:

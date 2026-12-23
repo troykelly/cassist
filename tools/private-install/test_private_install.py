@@ -32,6 +32,7 @@ import tempfile
 import time
 import unittest
 import unittest.mock
+import warnings
 
 import private_install
 from private_install import Failed, Installer, Refused, UNIT, quote, unit_text
@@ -1702,6 +1703,118 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertNotIn('still uses the old one', said)
         with unittest.mock.patch.object(Installer, 'is_drive', return_value=True):
             self.assertNotIn('drive with the music', '\n'.join(self.installer_output()))
+
+    def test_a_drive_that_was_pulled_out_but_is_still_shown(self):
+        (self.music / 'Artist').mkdir()
+        (self.music / 'Artist/song.flac').write_bytes(b'x' * 5000)
+        self.install()
+        self.healthy_output()
+        with unittest.mock.patch.object(Installer, 'dead_music', return_value=('It is dead.', False)):
+            said = self.status_output()
+            self.assertIn('It is dead.', said)
+            self.assertNotIn('Until then', said)
+            self.refuse('It is dead.', lambda: self.installer().upgrade())
+        with unittest.mock.patch.object(Installer, 'dead_music', return_value=('No answer.', True)), \
+                unittest.mock.patch.object(Installer, 'running_weakness', side_effect=AssertionError('would wait')), \
+                unittest.mock.patch.object(Installer, 'drop_ins', side_effect=AssertionError('would wait')), \
+                unittest.mock.patch.object(Installer, 'music_place', side_effect=AssertionError('would wait')), \
+                unittest.mock.patch.object(Installer, 'hidden_problems', side_effect=AssertionError('would wait')), \
+                unittest.mock.patch.object(Installer, 'is_drive', side_effect=AssertionError('would wait')):
+            self.assertIn('No answer. Until then, status cannot check', self.status_output())
+            self.refuse('No answer.', lambda: self.installer().upgrade())
+            self.refuse('No answer.', self.install)
+        self.upgrade_to('two')
+        with unittest.mock.patch.object(Installer, 'dead_music', return_value=('No answer.', True)), \
+                unittest.mock.patch.object(Installer, 'music_place', side_effect=AssertionError('would wait')):
+            self.refuse('No answer.', lambda: self.installer().rollback())
+
+    def test_what_is_said_about_a_drive_that_does_not_answer(self):
+        tool, entry = self.installer(), {'library': str(self.music)}
+        for code, text in ((3, 'was pulled out or switched off'), (4, 'cannot be read')):
+            with unittest.mock.patch.object(tool, 'run', return_value=(code, '', '')) as asked:
+                said, silent = tool.dead_music(entry)
+            self.assertTrue(asked.call_args.kwargs['leave'])
+            self.assertIn(text, said)
+            self.assertIn('systemctl --user stop cassist-player.service', said)
+            self.assertFalse(silent)
+        for code in (0, 1, 127, -9):  # A check that failed itself is no fault of the drive.
+            with unittest.mock.patch.object(tool, 'run', return_value=(code, '', '')):
+                self.assertEqual(tool.dead_music(entry), ('', False))
+        tool.music_seconds = 0.2
+        with unittest.mock.patch.object(private_install, 'READ_MUSIC', 'import time; time.sleep(60)'):
+            said, silent = tool.dead_music(entry)
+        self.assertIn('gave no answer within 0.2 seconds', said)
+        self.assertTrue(silent)
+
+    def test_a_process_that_waits_for_a_drive_is_left(self):
+        tool = self.installer()
+        waited = []
+
+        def wait(child, timeout=None):
+            waited.append(timeout)
+            if timeout is None:
+                return real_wait(child)
+            raise subprocess.TimeoutExpired('x', timeout)
+        real_wait = subprocess.Popen.wait
+        with unittest.mock.patch.object(subprocess.Popen, 'wait', wait), warnings.catch_warnings():
+            warnings.simplefilter('ignore', ResourceWarning)
+            self.assertIsNone(tool.run(['sleep', '60'], 0.1, leave=True)[0])
+            self.assertEqual(waited, [1])
+            self.assertIsNone(tool.run(['sleep', '60'], 0.1)[0])
+        self.assertEqual(waited, [1, None])
+
+    def test_the_drive_itself_is_asked(self):
+        """The real check, with a wrapper that makes calls fail as a dead drive does. No real drive is pulled out."""
+        folder = self.music / 'Artist/Album'
+        folder.mkdir(parents=True)
+        for number in range(3):
+            (folder / f'{number}.flac').write_bytes(b'x' * 5000)
+        devices = self.state / 'devices'
+        devices.mkdir()
+
+        def ask(before=''):
+            script = 'import errno, os\n' + before + '\n' + private_install.READ_MUSIC
+            done = subprocess.run([sys.executable, '-I', '-S', '-c', script, str(self.music), str(devices)],
+                                  capture_output=True, text=True, timeout=LIMIT)
+            self.assertEqual(done.stderr, '')
+            return done.returncode
+        major = 'os.major = lambda device: {}\nos.minor = lambda device: 17'
+        self.assertEqual(ask(major.format(8)), 0)  # An empty list of devices tells nothing.
+        (devices / '8:1').touch()
+        self.assertEqual(ask(major.format(8)), 3)
+        self.assertEqual(ask(major.format(0)), 0)  # A network drive has no device.
+        (devices / '8:17').symlink_to('../somewhere')
+        self.assertEqual(ask(major.format(8)), 0)
+        number = major.format(0) + '\n'
+        fail = '''
+def broken(*words, real=os.{0}, **more):
+    if {1}:
+        raise OSError(errno.{2}, 'x')
+    return real(*words, **more)
+os.{0} = broken
+'''
+        for error, code in (('EIO', 4), ('ENODEV', 4), ('ESTALE', 4), ('EACCES', 0), ('ENOENT', 0)):
+            for call in ('stat', 'scandir', 'open', 'readv'):
+                with self.subTest(call=call, error=error):
+                    self.assertEqual(ask(number + fail.format(call, 'True', error)), code)
+        # One bad song is not a dead drive, and not every file system can read past the memory.
+        self.assertEqual(ask(number + 'calls = []\n' + fail.format('readv', 'not calls.append(1) and len(calls) < 2',
+                                                                   'EIO')), 0)
+        direct = fail.format('open', 'words[1] & os.O_DIRECT', 'EINVAL')
+        self.assertEqual(ask(number + direct), 0)
+        self.assertEqual(ask(number + direct + fail.format('readv', 'True', 'EIO')), 4)
+        # The first read must go past the memory.
+        self.assertEqual(ask(number + fail.format('open', 'words[1] & os.O_DIRECT', 'EIO')), 4)
+        # A long list of folders must not keep it from reaching a song.
+        shutil.rmtree(self.music)
+        self.music.mkdir()
+        for name in range(1200):
+            (self.music / f'x{name}').mkdir()
+            (self.music / f'x{name}/song.flac').write_bytes(b'x' * 5000)
+        self.assertEqual(ask(number + fail.format('readv', 'True', 'EIO')), 4)
+        shutil.rmtree(self.music)
+        self.music.mkdir()
+        self.assertEqual(ask(number), 0)  # No music is no dead drive.
 
     def installer_output(self):
         tool = self.installer()

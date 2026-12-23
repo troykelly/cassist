@@ -265,6 +265,11 @@ could be lost. This was seen in a test with stand-ins for drives, not with a rea
 If the drive or the music folder was removed or replaced while the player ran, the player
 goes on with the old one. `status` says so and fails, and `install` restarts the player.
 
+If a drive is pulled out without unmounting it, the computer may go on showing its folders.
+So `status`, `install`, `upgrade` and `rollback` ask for the drive itself and read a little
+of one music file. This can wake up a sleeping disk. If the drive gives no answer within
+20 seconds, they say so and fail.
+
 ## Where things are
 
 | What | Where |
