@@ -458,3 +458,14 @@ namespaces are available, a few tests also run the service's own settings and
 check through systemd's real start program; elsewhere they are skipped as "NOT
 COVERED". No test proves a real build, user service, sound device, late drive,
 reboot or target machine.
+
+**Drives.** Tried by hand with the real player on a virtual Debian 13 machine, with
+virtual removable drives: pulled out while playing, swapped for another one, connected
+late, and a drive that hangs. Not tried: a physical USB stick, a desktop that mounts
+drives by itself, network folders (NFS, SMB), encrypted or RAID drives, and drives that
+mount on demand.
+
+So trust your ears more than `status`. If it finds nothing wrong but you hear nothing, or
+the wrong music, check that you can open a song from the drive with another program. Then
+restart the player: `systemctl --user restart cassist-player`. If music plays but `status`
+reports a problem, follow its advice: the player may still use a drive that is gone.
