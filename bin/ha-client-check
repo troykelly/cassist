@@ -14,7 +14,14 @@ case ${1-} in
     constraints=7260404c34adcc5aac1fb4e7384f989292cfce0e30e3a7a46e18383f34a8059f ;;
   *) printf 'expected profile core or plugin\n' >&2; exit 2 ;;
 esac
-[[ $# = 1 && -f $repo/custom_components/cassist/requirements-client.txt ]]
+[[ ($# = 1 || $# = 3) && -f $repo/custom_components/cassist/requirements-client.txt ]]
+# With a built engine and a file for the numbers, only the tests with the real
+# player run, in the same locked environment.
+engine=
+if [[ $# = 3 ]]; then
+  engine=$(realpath -e -- "$2")
+  [[ $(basename -- "$engine") = cassist-engine && -f $engine && -x $engine && $3 = /* && ! -e $3 ]]
+fi
 pool=$(realpath -e -- "${RUNNER_TEMP:-/tmp}")
 scratch=$(mktemp -d "$pool/cassist-ha-client.XXXXXXXX")
 [[ $scratch = "$pool"/cassist-ha-client.???????? && -d $scratch && ! -L $scratch ]]
@@ -176,6 +183,12 @@ shipped = Path(homeassistant.__file__).with_name("package_constraints.txt")
 if shipped.read_bytes() != Path(sys.argv[1]).read_bytes():
     raise SystemExit("constraints differ from the installed Core")
 PY
+if [[ -n $engine ]]; then
+  # The program fails if a test cannot start, is skipped or is missing.
+  "${clean[@]}" CASSIST_SYNTHETIC_PLAYER="$engine" CASSIST_REAL_PLAYER_RESULT="$3" \
+    timeout --kill-after=10s 6m "$py" -B -m custom_components.cassist.tests.test_real_engine
+  exit
+fi
 "${clean[@]}" "$py" -B - <<'PY'
 import unittest
 from pathlib import Path

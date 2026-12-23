@@ -9,8 +9,10 @@ The real player tells nobody what it received. So ``commands``, ``pairings`` and
 nothing. What the player itself knows comes from its owner's commands.
 """
 
+import array
 import asyncio
 import base64
+import itertools
 import json
 import os
 import re
@@ -74,16 +76,11 @@ class RealEngine:
         try:
             for name in ("run", "state"):
                 (self.root / name).mkdir(mode=0o700)
-            for name, text in (("ffmpeg", _decoder()), ("aplay", _stand_in("STUB", "APLAY"))):
-                path = self.root / name
-                path.write_text(text, encoding="utf-8")
-                path.chmod(0o700)
+            self.decoder = self._program("ffmpeg", _decoder())
+            self._program("aplay", _stand_in("STUB", "APLAY"))
             album = self.root / "library" / ALBUM
             album.mkdir(parents=True)
-            (album / "1 broken.flac").write_text(_BROKEN, encoding="utf-8")
-            for name in ("2 first", "3 second"):
-                (album / f"{name}.flac").write_text(_LONG, encoding="utf-8")
-            (album.parent / f"{TITLE}.flac").write_text(_LONG, encoding="utf-8")
+            self._fill(album)
             with socket.create_server(("127.0.0.1", 0)) as probe:
                 self.address = f"127.0.0.1:{probe.getsockname()[1]}"
             self.origin = f"https://{self.address}"
@@ -94,6 +91,18 @@ class RealEngine:
                 await self._end()
             raise
         return self
+
+    def _program(self, name, text):
+        path = self.root / name
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o700)
+        return path
+
+    def _fill(self, album):
+        (album / "1 broken.flac").write_text(_BROKEN, encoding="utf-8")
+        for name in ("2 first", "3 second"):
+            (album / f"{name}.flac").write_text(_LONG, encoding="utf-8")
+        (album.parent / f"{TITLE}.flac").write_text(_LONG, encoding="utf-8")
 
     async def __aexit__(self, *_):
         await self._end()
@@ -163,7 +172,7 @@ class RealEngine:
             self._server = subprocess.Popen(
                 [sys.executable, "-ISB", "-c", _LAUNCH, str(os.getpid()), self.program, "player", "serve",
                  "--library", self.root / "library", "--device", "plughw:stub",
-                 "--ffmpeg", self.root / "ffmpeg", "--aplay", self.root / "aplay",
+                 "--ffmpeg", self.decoder, "--aplay", self.root / "aplay",
                  "--lan-address", self.address, "--state", self.root / "state"],
                 env=self._environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
             )
@@ -261,3 +270,58 @@ class RealEngine:
             if time.monotonic() > end:
                 raise TimeoutError
             await asyncio.sleep(0.02)
+
+
+class SoundEngine(RealEngine):
+    """The same with the real ffmpeg and real files; only the sound card is a stand-in.
+
+    Each track is one steady tone of its own pitch, so what arrives at the card
+    tells which track it came from, and for how long.
+    """
+
+    FFMPEG = Path("/usr/bin/ffmpeg")
+    # Name, pitch in Hz, seconds. The stand-in for the card takes ten seconds of sound in one.
+    TRACKS = (("1 one.flac", 300, 40), ("2 two.mp3", 500, 30), ("3 three.flac", 700, 20), ("4 four.mp3", 900, 10))
+    _WINDOW = 2400  # frames, 50 ms
+
+    def _fill(self, album):
+        self.decoder = self.FFMPEG
+        for name, pitch, seconds in self.TRACKS:
+            # Without ffmpeg this raises, so the test fails and is not skipped.
+            subprocess.run(
+                [self.FFMPEG, "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                 "-i", f"sine=frequency={pitch}:sample_rate=48000:duration={seconds}", "-ac", "2", album / name],
+                env=self._environment(), check=True, timeout=LIMIT,
+            )
+
+    def __init__(self):
+        super().__init__()
+        self._pieces = []
+
+    def sound(self):
+        """What the card got so far, in pieces of 50 ms: a pitch, 0 for silence, None for anything else."""
+        size = self._WINDOW * 4
+        heard = self.root / "heard"
+        if heard.exists():
+            with heard.open("rb") as file:
+                file.seek(len(self._pieces) * size)
+                while len(piece := file.read(size)) == size:
+                    self._pieces.append(self._pitch(piece))
+        return self._pieces.copy()
+
+    def _pitch(self, piece):
+        samples = array.array("h", piece)
+        if sys.byteorder == "big":
+            samples.byteswap()
+        left = samples[0::2]
+        if left != samples[1::2]:
+            raise AssertionError("left and right differ")
+        turns = sum((one < 0) != (two < 0) for one, two in itertools.pairwise(left))
+        pitches = [pitch for _, pitch, _ in self.TRACKS if abs(turns - pitch / 10) <= 2]
+        # Quieter than this is no tone but the rest of a coder.
+        loud = max(map(abs, left)) > 1000
+        return pitches[0] if loud and pitches else None if any(left) else 0
+
+    @staticmethod
+    def seconds(pieces, pitch):
+        return pieces.count(pitch) / 20

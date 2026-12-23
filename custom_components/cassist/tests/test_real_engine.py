@@ -7,7 +7,8 @@ entities, reconnecting, quiet minute, repairs and removal. Needs a built engine:
         custom_components.cassist.tests.test_real_engine
 
 Without it every test here is reported as skipped, and nothing of this is proven.
-One computer, loopback, no sound card, no frontend.
+One computer, loopback, no sound card, no frontend. One more test uses the real
+ffmpeg, which must be installed, and checks what the sound card would get.
 """
 
 import asyncio
@@ -26,10 +27,12 @@ from custom_components.cassist.tests.real_engine import (
     LIMIT,
     VARIABLE,
     RealEngine,
+    SoundEngine,
 )
 
 DONE = "CASSIST_HA_REAL_PLAYER_OK"
-MINIMUM = 34
+MINIMUM = 35
+RESULT = "CASSIST_REAL_PLAYER_RESULT"  # names a file for the two numbers
 # Only the fake engine can do what these need. Every other test runs here too,
 # also one that is added later.
 FAKE_ONLY = {
@@ -126,12 +129,78 @@ PairingAgainTest = _with_real_player("PairingAgainTest", test_pairing_again.Pair
 UnreadableFileTest = _with_real_player("UnreadableFileTest", test_unreadable_file.UnreadableFileTest)
 
 
+class SoundTest(RealPlayer, test_end_to_end.WholeCase):
+    """Real files through the real ffmpeg, up to what the sound card would get."""
+
+    def make_engine(self):
+        return SoundEngine()
+
+    def shown(self, name):
+        return self.hass.states.get(test_end_to_end.PLAYER).attributes.get(name)
+
+    async def test_a_folder_of_real_music(self):
+        engine, near = self.engine, 0.3  # seconds; the pipe to the card holds a little
+        one, two, three, four = (pitch for _, pitch, _ in engine.TRACKS)
+
+        def heard(pitch, pieces=None):
+            return engine.seconds(engine.sound() if pieces is None else pieces, pitch)
+
+        async def browse(**choice):
+            result = await self.call("browse_media", response=True, **choice)
+            return result[test_end_to_end.PLAYER].as_dict()["children"]
+
+        await self.pair()
+        folder, = await browse()
+        choice = {"media_content_id": folder["media_content_id"], "media_content_type": folder["media_content_type"]}
+        names = [name.rpartition(".")[0] for name, _, _ in engine.TRACKS]
+        self.assertEqual([track["title"] for track in await browse(**choice)], names)
+
+        # The first one: a pause sends silence, and nothing is lost or heard twice.
+        await self.call("play_media", **choice)
+        await self.until(lambda: self.state() == "playing" and heard(one) > 3)
+        self.assertEqual((self.shown("media_title"), self.shown("media_duration")), (names[0], 40))
+        await self.call("media_pause")
+        await self.until(lambda: self.state() == "paused")
+        paused = engine.status()
+        self.assertEqual(paused["state"], "paused")
+        await self.until(lambda: engine.sound()[-20:] == [0] * 20)
+        before = heard(one)
+        self.assertAlmostEqual(before, paused["renderedPositionMs"] / 1000, delta=near)
+        await asyncio.sleep(0.5)
+        self.assertEqual((heard(one), engine.status()["renderedPositionMs"]), (before, paused["renderedPositionMs"]))
+        await self.call("media_play")
+        await self.until(lambda: self.state() == "playing" and heard(one) > before + 3)
+
+        # The second one: only its last ten seconds after the seek.
+        await self.call("media_next_track")
+        await self.until(lambda: self.shown("media_title") == names[1] and heard(two) > 0)
+        self.assertEqual(self.shown("media_duration"), 30)
+        await self.call("media_seek", seek_position=20)
+        at = len(engine.sound())
+        # It goes on by itself, to the end of the folder.
+        await self.until(lambda: engine.status()["state"] == "stopped")
+        await self.until(lambda: self.state() == "idle")
+        pieces = engine.sound()
+        self.assertAlmostEqual(heard(two, pieces[at:]), 10, delta=near)
+        self.assertAlmostEqual(heard(three, pieces), 20, delta=near)
+        self.assertAlmostEqual(heard(four, pieces), 10, delta=near)
+        order = [pitch for pitch, last in zip(pieces, [None, *pieces], strict=False) if pitch and pitch != last]
+        self.assertEqual(list(dict.fromkeys(order)), [one, two, three, four])
+        self.assertLess(pieces.count(None), 20)  # less than a second is neither a tone nor silence
+        self.assertEqual(self.sent(), ["play", "pause", "resume", "next", "seek"])
+        self.assertIsNone(engine.status()["error"])
+
+
 def main():
     if not os.environ.get(VARIABLE):
         raise SystemExit(f"NOT RUN: {VARIABLE} names no engine")
     suite = unittest.defaultTestLoader.loadTestsFromName(__name__ if __name__ != "__main__" else
                                                         "custom_components.cassist.tests.test_real_engine")
     result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if path := os.environ.get(RESULT):
+        # Written whatever the result is; whether it counts is decided below.
+        with open(path, "x", encoding="ascii") as numbers:
+            numbers.write(f"{result.testsRun} {len(result.skipped)}\n")
     if not result.wasSuccessful() or result.testsRun < MINIMUM or result.skipped or result.expectedFailures:
         raise SystemExit(1)
     print(f"{DONE} tests={result.testsRun}", flush=True)

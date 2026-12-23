@@ -340,7 +340,12 @@ the receiver, two of them made brighter. They are the project's own drawing, und
 integration. The word is set in Liberation Sans Bold; no font file is included.
 
 `test_real_engine.py` runs 34 of the end-to-end tests once more against the real
-player. The check above builds no engine, so it only says that they did not run.
+player. One more test plays real FLAC and MP3 files through the installed
+`/usr/bin/ffmpeg` and checks what the sound card would get. The check above builds no
+engine, so it only says that they did not run. The
+[hosted check with the real player](../.github/workflows/ha-real-player.yml) builds one
+and runs them on both Core versions, for every change of the engine, the app protocol or
+the integration. It fails if they cannot start, if one is skipped or if there are too few.
 With a built engine, run them by hand from the top of the checkout:
 
 ```sh
@@ -349,7 +354,8 @@ CASSIST_SYNTHETIC_PLAYER=/path/to/cassist-engine \
 ```
 
 It ends with `CASSIST_HA_REAL_PLAYER_OK` and the number of tests, or with an error.
-It uses one computer, loopback, and stand-ins for the decoder and the sound card.
+It uses one computer, loopback, and stand-ins for the sound card and, in all but the one
+test, the decoder.
 The tests that need a lost reply, a refusal at will or a certain moment inside the
 engine stay with the fake engine; the file lists them.
 

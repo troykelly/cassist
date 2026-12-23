@@ -244,8 +244,9 @@ Installing, updating and both orders of removal were tried with Home Assistant C
 
 In a browser, also in a window as small as a phone, these were tried once with Core
 2026.12.2 and the real player: pairing with view only and with control, the buttons, Browse
-media, a player that ends and starts again, pairing again, and removal. Both ran on one
-computer, with synthetic music and without real sound.
+media, a player that ends and starts again, pairing again, and removal. That was a build
+from before the first release, with Home Assistant and the player on one computer, synthetic
+music and no real sound.
 
 Not tried: Operating System, Container, the download of the Python packages, two separate
 computers, a real phone, and real sound.
