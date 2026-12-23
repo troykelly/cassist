@@ -81,6 +81,8 @@ class Recovery:
 
     untold: list[str]  # names of files that the owner has not heard of
     again_in: float | None  # seconds until another call is useful
+    # An untold note that keys without a player were deleted; at most one.
+    orphaned: list[str] = field(default_factory=list)
 
 
 class PairingFile:
@@ -143,6 +145,12 @@ class PairingFile:
         async with self._lock:
             data = await self._read(self._store)
         return _pairing(data["pairings"], handle)
+
+    async def has(self, handle: str) -> bool:
+        """Whether there is a record, usable or not: it can still hold a token."""
+        async with self._lock:
+            data = await self._read(self._store)
+        return handle in data["pairings"]
 
     async def set_flags(
         self,
@@ -215,11 +223,14 @@ class PairingFile:
 
         def change(data: dict[str, Any], saved: set[str] | None) -> bool:
             pairings = data["pairings"]
-            own = set(_lineage(pairings, handle)) - (remaining or set())
+            # A damaged record has no lineage, but can still hold a token.
+            own = {handle, *_lineage(pairings, handle)} - (remaining or set())
             ended = _bound(data, own | {handle})
             for attempt in ended:
                 self._forget(data, attempt)
-            gone = [old for old in own if pairings.pop(old, None) is not None]
+            gone = [old for old in own if old in pairings]
+            for old in gone:
+                del pairings[old]
             rest = (
                 remaining is not None and saved is not None
                 and self._drop_unused(data, remaining, saved)
@@ -236,7 +247,10 @@ class PairingFile:
         def change(data: dict[str, Any]) -> bool:
             for attempt in _bound(data, {handle}):
                 self._forget(data, attempt)
-            return data["pairings"].pop(handle, None) is not None
+            if handle not in data["pairings"]:
+                return False
+            del data["pairings"][handle]
+            return True
 
         await self._change(change, may_wait=True)
 
@@ -406,6 +420,9 @@ class PairingFile:
 
         Safe to repeat, also after a crash at any step: a file is renamed, then
         noted here, then deleted if it may be. The note stays until told().
+
+        Also delete keys that were left when Core removed the last player while
+        our files were missing, because nothing of ours ran then.
         """
         return await self._finish(self._recover())
 
@@ -433,8 +450,10 @@ class PairingFile:
                     self._counted[name] = now
             for name in [name for name, note in notes.items() if note["told"] and name not in found]:
                 del notes[name]
+            orphaned = unneeded and await self._drop_orphaned(data)
             if notes != before:
                 data["aside"] = notes
+            if orphaned or notes != before:
                 await self._save(data)
             again = None
             for name, deletable in found.items():
@@ -444,12 +463,43 @@ class PairingFile:
                 if left <= 0 and await run(_delete_aside, self._store.path, name):
                     continue
                 again = min(_COUNT_SECONDS, max(left, 60), again or _COUNT_SECONDS)
-            return Recovery([name for name, note in notes.items() if not note["told"]], again)
+            return Recovery(
+                [name for name, note in notes.items() if not note["told"]], again,
+                list(data.get("orphaned", ())),
+            )
+
+    async def _drop_orphaned(self, data: dict[str, Any]) -> bool:
+        """Delete every key, now that it is proven that no player is left.
+
+        The caller writes the deletion and the note about it in one step. A key
+        of an unfinished attempt needs no note, because the attempt stays and
+        has a repair of its own.
+        """
+        pairings = data["pairings"]
+        if not pairings:
+            return False
+        path = self._hass.config.path(STORAGE_DIR, ENTRIES_KEY)
+        if await self._hass.async_add_executor_job(_list_was_lost, path):
+            return False
+        gone = set(pairings)
+        pairings.clear()
+        for record in data["attempts"].values():
+            if record.get("handle") in gone:
+                gone.discard(record["handle"])
+                record["handle"] = None
+        if gone:
+            # Always a new note: the owner may have dealt with, or ignored, the
+            # repair for the one before, and must still hear of these keys.
+            data["orphaned"] = [secrets.token_hex(16)]
+        return True
 
     async def told(self, name: str) -> None:
-        """The repair for this file is saved, so the note is not needed for it."""
+        """The repair for this file or note is saved, so it needs no other trace."""
 
         def change(data: dict[str, Any]) -> bool:
+            if name in (orphaned := data.get("orphaned", ())):
+                orphaned.remove(name)
+                return True
             note = data.get("aside", {}).get(name)
             if note is None or note["told"]:
                 return False
@@ -597,6 +647,21 @@ def _read_entries(path: str) -> tuple[set[str] | None, bool]:
         return None, False
 
 
+def _list_was_lost(path: str) -> bool:
+    """Whether Core has ever set a damaged list aside; runs in the executor.
+
+    It then starts an empty list, although nobody has removed a player, and the
+    owner can still restore the old one. What the copy does not name proves
+    nothing: it can be cut off or empty. So no key goes while a copy is there.
+    """
+    folder, name = os.path.split(path)
+    try:
+        with os.scandir(folder) as files:
+            return any(one.name.startswith(f"{name}.corrupt.") for one in files)
+    except OSError:
+        return True  # unclear
+
+
 def _usable(data: object) -> bool:
     return (
         isinstance(data, dict)
@@ -605,6 +670,8 @@ def _usable(data: object) -> bool:
         and isinstance(data.get("sent"), dict)
         and all(isinstance(record, dict) for record in data["attempts"].values())
         and all(type(sent) is int for sent in data["sent"].values())
+        and isinstance(orphaned := data.get("orphaned", []), list)
+        and all(isinstance(note, str) for note in orphaned)
         and isinstance(notes := data.get("aside", {}), dict)
         and all(
             isinstance(note, dict) and type(note.get("age")) is int and type(note.get("told")) is bool

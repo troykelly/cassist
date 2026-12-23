@@ -989,6 +989,17 @@
       },
       "sha256": "8bb51d45a99c1bafff550fd40ce1d2152917dc9908fb3090c283e3f058d39b3f"
     },
+    "seccompiler@0.5.0": {
+      "declared": "Apache-2.0 OR BSD-3-Clause",
+      "notices": [
+        "LICENSE-APACHE",
+        "LICENSE-BSD-3-Clause"
+      ],
+      "selected_texts": {
+        "Apache-2.0": "LICENSE-APACHE"
+      },
+      "sha256": "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+    },
     "serde@1.0.230": {
       "declared": "MIT OR Apache-2.0",
       "notices": [

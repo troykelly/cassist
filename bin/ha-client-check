@@ -184,15 +184,15 @@ from pathlib import Path
 # are added; never lower one. Both profiles run all of these.
 SUITES = (
     ("test_local_client.py", 27), ("test_core_lifecycle.py", 8),
-    ("test_player_wire.py", 9), ("test_player_link.py", 74),
+    ("test_player_wire.py", 10), ("test_player_link.py", 92),
     ("test_texts.py", 8), ("test_media_player.py", 26), ("test_sensor.py", 8),
-    ("test_guard.py", 13), ("test_runtime.py", 71), ("test_repairs.py", 38),
-    ("test_storage.py", 61), ("test_config_flow.py", 55), ("test_end_to_end.py", 10),
+    ("test_guard.py", 13), ("test_runtime.py", 74), ("test_repairs.py", 57),
+    ("test_storage.py", 74), ("test_config_flow.py", 57), ("test_end_to_end.py", 10),
     ("test_interruptions.py", 17), ("test_pairing_again.py", 9),
-    ("test_unreadable_file.py", 4),
+    ("test_unreadable_file.py", 4), ("test_orphaned_key.py", 9),
 )
 # Run further down, each in its own way.
-SEPARATE = {"test_core_manager.py", "test_plugin_setup.py"}
+SEPARATE = {"test_core_manager.py", "test_plugin_setup.py", "test_real_engine.py"}
 tests = Path("custom_components/cassist/tests")
 # With their folders: a file in a folder, or named *_test.py, would never run.
 found = {path.relative_to(tests).as_posix() for name in ("test*.py", "*_test.py") for path in tests.rglob(name)}
@@ -211,6 +211,8 @@ PY
 manager_test=$repo/custom_components/cassist/tests/test_core_manager.py
 "${clean[@]}" "$py" -I -B "$manager_test" CoreManagerTest.test_cold_add_failed_publication_reload_and_remove_across_restart
 "${clean[@]}" "$py" -I -B "$manager_test" CoreManagerTest.test_warm_approved_tls_load_and_unload
+# This check builds no engine. Say so, or its result would seem to prove more.
+printf 'NOT RUN: test_real_engine.py, the same tests against the real player\n'
 if [[ $1 = plugin ]]; then
   "${clean[@]}" "$py" -B - <<'PY'
 import pytest

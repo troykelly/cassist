@@ -92,6 +92,26 @@ is retried. If removing private scratch also fails, the original cause is still
 the one reported. If only that removal fails, the refusal is
 `private build cleanup` and no evidence is printed.
 
+The additional `--native-player-client` opt-in requires both native flags. In the
+same private target directory it compiles the `local_player` integration harness,
+with the same receipt checks, and again requires Cargo to report the original engine
+as fresh. It then runs one exact test, which Cargo ignores everywhere else. That test
+starts the inspected engine as `player serve` on loopback, with stand-ins for the
+decoder and the sound output. It gives two codes from `player pair` to
+`tools/ha-client/player_link_driver.py` over a pipe. The driver uses Home Assistant's
+own client modules in the Python environment prepared above. It pairs, browses folders
+of many pages without a pause, controls the player, watches it for more than a minute
+of silence, and notices a restart and a removal. The test requires every step in order,
+and the checker requires its fixed line. So this run cannot be skipped unnoticed. If the
+client stops early, the refusal adds only its last step, the type of its error, and file
+names with line numbers, never a message, code, token or title.
+`no report from the client` does not mean that the client failed: the test or the player
+can have failed first, for example while restarting the player.
+`runtime_player_client_waited` counts how often the engine asked the client to come
+again later, which is allowed. The run takes about a minute and a half, with a limit of
+200 seconds. This proves neither Home Assistant itself, a real device, a real decoder
+nor sound.
+
 The additional `--native-eligible-exec` opt-in requires both native flags and
 the same exact Linux x64 checkout. It reuses the linked executable, collector,
 and prepared Python environment (cryptography only for a fresh in-memory TLS
@@ -150,6 +170,18 @@ or binary redistribution. Source checksum evidence does not waive this gate.
 The `asn1-rs-impl@0.2.0` registry package is a host proc macro. Its manifest declares legacy `MIT/Apache-2.0` but its archive omits both license files. The locked archive identifies upstream [revision `a20e5f7`, path `impl`](https://github.com/rusticata/asn1-rs/tree/a20e5f7319c896737ad0f2557037817b91ad854f/impl). We verified the exact upstream Git tree and raw blobs: its complete `impl` file set (`Cargo.toml`, `src/lib.rs`, `tests/test_oid.rs`) matched the registry archive's original manifest and source/test bytes. This revision's repository root contains `LICENSE-MIT` and `LICENSE-APACHE`, with no `impl`-specific replacement. Both exact upstream texts are tracked under `upstream/asn1-rs-impl-0.2.0`; the SBOM distinguishes these texts from registry archive notices and records their revision and SHA-256 digests. The generator checks the archive checksum, VCS metadata, source correspondence, and both verbatim license files offline from the candidate commit. It selects MIT. This is not a waiver or general fallback for missing notices.
 
 For `memchr@2.8.4`, only its exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
+
+## Linux helper limits: seccompiler
+
+Only Linux activates `seccompiler@0.5.0` (default features, without `json`), pinned to the
+registry archive with SHA-256 `a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884`.
+Its declaration is `Apache-2.0 OR BSD-3-Clause`; **Apache-2.0** is selected, and both packaged
+texts, `LICENSE-APACHE` and `LICENSE-BSD-3-Clause`, are retained. Its only active dependency is
+`libc`, which is already in the closure. The player uses it to limit which system calls a
+helper program can make: installing such a filter needs unsafe code, which the engine does
+not contain. The project's lead agent made this engineering selection on 22 December 2026,
+and an independent review agent checked the record against the archive. It is not a legal or
+redistribution approval; release rights remain **blocked** as described above.
 
 ## Linux PHC source closure
 

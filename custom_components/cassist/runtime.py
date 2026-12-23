@@ -776,6 +776,15 @@ async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool |
     return ENTRY_SUCCESS
 
 
+async def _delete(hass: HomeAssistant, handle: str) -> None:
+    await PairingFile.get(hass).remove(handle, issues.used_handles(hass))
+    # This can also have deleted what an earlier removal had to leave.
+    try:
+        await issues.clear_deleted(hass)
+    except StorageFailed:
+        pass  # this token is gone; the older repair waits for the next look
+
+
 async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Delete the token; the pairing on the player ends by itself."""
     # Still there only if the platforms could not be unloaded. Core then
@@ -793,9 +802,7 @@ async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if not isinstance(handle, str):
         return
     # Core has taken this entry out of its list already.
-    deleting = hass.async_create_task(
-        PairingFile.get(hass).remove(handle, issues.used_handles(hass)), "cassist delete pairing",
-    )
+    deleting = hass.async_create_task(_delete(hass, handle), "cassist delete pairing")
 
     def settled(task: asyncio.Task[None]) -> None:
         issues.set_not_deleted(hass, entry, task.cancelled() or task.exception() is not None)

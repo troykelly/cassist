@@ -6,7 +6,15 @@
 //! position reported here is what was *rendered*: up to about a third of a
 //! second of it can still be queued in the output pipe, `aplay` and ALSA.
 
-use std::{fs::File, path::PathBuf, sync::Arc};
+use std::{
+    fs::File,
+    os::fd::OwnedFd,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, Mutex,
+    },
+};
 
 mod anchor;
 mod board;
@@ -25,6 +33,62 @@ pub(super) struct Config {
     pub(super) ffmpeg: PathBuf,
     pub(super) aplay: PathBuf,
     pub(super) device: String,
+    pub(super) helpers: Helpers,
+}
+
+/// How helper programs run. By default as without network control.
+#[derive(Default)]
+pub(super) struct Helpers {
+    pub(super) limits: Arc<Limits>,
+    /// Shared locks. Every helper inherits them while this exists, with or without
+    /// limits. The next player opens its state folder only once all are gone. One
+    /// can come late, for the helpers from then on. None is ever taken out.
+    pub(super) lifelines: Arc<Mutex<Vec<OwnedFd>>>,
+}
+
+/// What a trial of the limits showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Trial {
+    /// Every format can be decoded with them.
+    Work,
+    /// They failed, perhaps only this time.
+    Unclear,
+    /// This system can never limit a helper.
+    NotPossible,
+}
+
+/// Whether `ffmpeg` runs with limits, and what is known about that. See `confine`.
+/// Each of these only ever turns true.
+#[derive(Default)]
+pub(super) struct Limits {
+    /// Always, once the player was started with network control.
+    pub(super) wanted: AtomicBool,
+    /// A trial showed that every format can be decoded with them.
+    pub(super) work: AtomicBool,
+    /// This system can never limit a helper. Nothing else takes the limits away: a
+    /// failure can come from a busy computer, or from a helper that was taken over.
+    pub(super) refused: AtomicBool,
+    /// No key lies open. Only then can they be given up.
+    pub(super) shut: AtomicBool,
+    /// One bit for each format that was heard with them.
+    heard: AtomicU8,
+}
+
+impl Limits {
+    pub(super) fn apply(&self) -> bool {
+        let given = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
+        given(&self.wanted) && !(given(&self.refused) && given(&self.shut))
+    }
+
+    fn hear(&self, format: Format) {
+        self.heard.fetch_or(1 << format as u8, Ordering::Relaxed);
+    }
+
+    /// Whether a file of this format may have failed only because of them.
+    fn may_be_why(&self, format: Format) -> bool {
+        let heard = self.heard.load(Ordering::Relaxed) & (1 << format as u8) != 0;
+        !heard && !self.work.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +179,8 @@ pub(super) enum Error {
     UnsupportedDevice,
     DecoderUnavailable,
     DecoderFailed,
+    /// Perhaps only because of its limits.
+    DecoderLimits,
     /// No audio in time. Reported as a failure, but it may be the storage.
     DecoderStalled,
     OutputUnavailable,
@@ -135,6 +201,7 @@ impl Error {
             Self::InvalidPosition => "invalid_position",
             Self::UnsupportedDevice => "unsupported_device",
             Self::DecoderUnavailable => "decoder_unavailable",
+            Self::DecoderLimits => "decoder_limits",
             Self::DecoderFailed | Self::DecoderStalled => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",
             Self::OutputFailed => "output_failed",
@@ -147,3 +214,4 @@ impl Error {
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use linux::{Player, MAX_POSITION_MS};
+pub(super) use process::try_limits;

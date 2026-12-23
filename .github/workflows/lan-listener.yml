@@ -1,0 +1,63 @@
+name: LAN listener under systemd
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/lan-listener.yml'
+      - 'tools/private-install/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/lan-listener.yml'
+      - 'tools/private-install/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lan-listener-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  listener:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15 # More than all limits below together, so that a step can say what went wrong.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-26.04] # systemd 255, 259. The installer refuses 22.04 (249).
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # Ubuntu 24.04 and later do not let a user service have PrivateUsers=yes. This shows it, and
+      # that the installer refuses with the reason, before the next step changes the machine.
+      - name: Show what the installer says on the stock system
+        run: timeout --kill-after=10s 2m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Stock
+      # Only this throwaway machine. A pass after this says nothing about a stock Ubuntu.
+      - name: Allow user namespaces on this runner
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # The service runs both. Only from Ubuntu's own packages: the runner also lists other sources.
+      # A failure ends the job, so the test never runs without them here.
+      - name: Install ffmpeg and aplay
+        run: |
+          list=/etc/apt/sources.list.d/ubuntu.sources
+          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=-)
+          source_failed() {
+            echo "::error title=Package source of the runner::Not caused by our code: $1 The listener was not tested."
+            exit 1
+          }
+          [ -s "$list" ] || source_failed "$list is missing or empty."
+          sudo timeout --kill-after=10s 2m apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
+            source_failed "Ubuntu's package list could not be fetched (limit: 2 minutes)."
+          sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
+            --download-only ffmpeg alsa-utils ||
+            source_failed "ffmpeg and alsa-utils could not be fetched (limit: 4 minutes)."
+          sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --yes \
+            --no-install-recommends --no-download ffmpeg alsa-utils
+          test -x /usr/bin/ffmpeg && test -x /usr/bin/aplay
+      - name: Test the passed listener
+        run: timeout --kill-after=10s 3m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Listener

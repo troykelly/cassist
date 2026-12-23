@@ -100,12 +100,13 @@ class DoneFlow(_Flow):
         return self.async_create_entry(data={})
 
 
-class UnreadableFlow(_Flow):
-    """The owner has checked the pairings that were in an unusable file."""
+class NotedFlow(_Flow):
+    """The owner has checked the pairings that the storage has a note about."""
 
     async def _confirmed(self) -> RepairsFlowResult:
-        if isinstance(name := (self.data or {}).get("file"), str):
-            await issues.finish_unreadable(self.hass, name)
+        data = self.data or {}
+        if isinstance(name := data.get("file", data.get("note")), str):
+            await issues.finish_noted(self.hass, self.issue_id, name)
         return self.async_create_entry(data={})
 
 
@@ -114,7 +115,8 @@ _FLOWS: dict[object, type[_Flow]] = {
     issues.NOT_CONFIRMED: NotConfirmedFlow,
     "leftover": LeftoverFlow,
     "done": DoneFlow,
-    "unreadable": UnreadableFlow,
+    "unreadable": NotedFlow,
+    "orphaned": NotedFlow,
 }
 
 

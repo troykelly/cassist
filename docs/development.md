@@ -61,6 +61,11 @@ in the checkout.
 CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
 before enabling their checks on `main`.
 
+`bin/check-confined-ffmpeg` runs the two ignored tests that need a real `/usr/bin/ffmpeg`:
+it has to decode a FLAC, MP3, AAC and WAV file, and M4A files with AAC and with ALAC, with the
+player's limits. The player also has to start network control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64
+and 64-bit ARM.
+
 `bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`
 in Linux CI, using the release test binary that `bin/check` built. It needs
 passwordless sudo, util-linux and iproute2 to create private network, PID and
@@ -197,6 +202,32 @@ built from and checked against the selected SDK stubs in private scratch; it is
 not reused or distributed. The step installs nothing and uploads no APK, key,
 system image, or worktree files.
 
+## LAN listener under systemd
+
+The [hosted listener check](../.github/workflows/lan-listener.yml) runs the installer's
+own service file in the systemd user manager of two Ubuntu runners (24.04 and 26.04).
+A small program lies where the installer puts the player, so its findings come from
+the running main process, not only from the check at the start. The test covers:
+
+- the protection: a network of its own with nothing in it, and no way to other
+  programs' sockets, terminals or shared memory, or to write to the home, install or
+  music folder;
+- a TCP listener that systemd passes to the service, and a start without one;
+- stopping, crashing, and a start that must fail because a protection is missing.
+
+It needs no secrets and refuses to run anywhere else. Before the test, the job installs
+`ffmpeg` and `aplay` from Ubuntu's own packages. It fails if that fails. The service starts
+both, and `ffmpeg` must not reach the network. No sound is played. The run page names
+the sound variant that was tested: `pulse` if the runner has no sound card.
+
+Ubuntu 24.04 and later limit user namespaces through AppArmor, and the player's
+service needs one. So the first step runs the installer's own check on the unchanged
+runner and requires a refusal that names AppArmor. The run page shows that text as a
+warning: **the player cannot be installed there as the system is**. Only then does the
+job lift the limit on its throwaway machine. A pass does not show that the
+installer works on a stock Ubuntu 24.04 or later, and it covers neither Debian,
+Raspberry Pi OS, a sound card, sound nor the engine itself.
+
 ## Home Assistant
 
 `bin/ha-setup` installs isolated environments with uv; the test plugin pins an
@@ -265,15 +296,16 @@ It also runs the tests of the [local player](home-assistant.md):
 
 | File | Smallest number of tests | Proves |
 | --- | --- | --- |
-| `test_player_wire.py`, `test_player_link.py` | 9, 74 | The connection, against a fake engine made from the contract's examples |
+| `test_player_wire.py`, `test_player_link.py` | 10, 92 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 8 | One text for each outcome, all from `strings.json` |
 | `test_media_player.py`, `test_sensor.py` | 26, 8 | The entities on a real Core, over a synthetic runtime |
-| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 71, 38 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
-| `test_storage.py`, `test_config_flow.py` | 61, 55 | The pairing file and the pairing window |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 74, 57 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_storage.py`, `test_config_flow.py` | 74, 57 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 10 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
 | `test_unreadable_file.py` | 4 | A pairing file that cannot be read: the way out and its repair |
+| `test_orphaned_key.py` | 9 | Cassist's files deleted before the player: the key goes later, and a repair says so |
 | `test_plugin_setup.py` | 1 | Core loads the real manifest and platforms. Plugin profile only |
 
 `bin/ha-client-check` names every test file with its smallest number of tests.
@@ -285,6 +317,20 @@ The `core` profile lints the whole integration. It then runs `hassfest`, Home
 Assistant's own validator, from the official image of that Core release, named by
 its digest. The container has no network and a read-only view of the integration.
 None of these tests uses a real engine, a browser or a Home Assistant server.
+
+`test_real_engine.py` runs 26 of the end-to-end tests once more against the real
+player. The check above builds no engine, so it only says that they did not run.
+With a built engine, run them by hand from the top of the checkout:
+
+```sh
+CASSIST_SYNTHETIC_PLAYER=/path/to/cassist-engine \
+  .venv-ha-core/bin/python -B -m custom_components.cassist.tests.test_real_engine
+```
+
+It ends with `CASSIST_HA_REAL_PLAYER_OK` and the number of tests, or with an error.
+It uses one computer, loopback, and stand-ins for the decoder and the sound card.
+The tests that need a lost reply, a refusal at will or a certain moment inside the
+engine stay with the fake engine; the file lists them.
 
 The manager fixture copies the unmodified hooks and client into a temporary
 config directory and writes its own private manifest and minimal flow there.

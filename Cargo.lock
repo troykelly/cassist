@@ -126,6 +126,7 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "sd-listen-fds",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2",
@@ -957,6 +958,15 @@ name = "sd-listen-fds"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bb51d45a99c1bafff550fd40ce1d2152917dc9908fb3090c283e3f058d39b3f"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "serde"

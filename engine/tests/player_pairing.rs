@@ -32,7 +32,8 @@ If they are already right, the clock was ahead before. Then:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. In its state folder, rename the folder \"pairings\" to an unused name, such as
+2. Run chmod 700 FOLDER, where FOLDER is what the option --state names.
+   In it, rename the folder \"pairings\" to an unused name, such as
    \"pairings-old\".
 3. Start the player, and pair every device again.
    With the installer's service: systemctl --user start cassist-player
@@ -487,7 +488,7 @@ fn refusals_say_what_to_do_next() {
             "\
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT.
+--lan-address ADDRESS:PORT. Its --device must begin with plughw:.
 ",
         ),
         (
@@ -525,10 +526,11 @@ Usually, only a part of that folder was restored or replaced.
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. To keep the pairings, restore the whole folder that the option --state names
-   from one backup. Its folders \"identity\" and \"pairings\" belong together.
-   Only if you cannot do that, rename \"pairings\" in that folder to an unused
-   name, such as \"pairings-old\". Every device must then be paired again.
+2. Open the folder that the option --state names, with: chmod 700 FOLDER
+   To keep the pairings, restore that whole folder from one backup. Its folders
+   \"identity\" and \"pairings\" belong together. Only if you cannot do that, rename
+   \"pairings\" in it to an unused name, such as \"pairings-old\". Every device
+   must then be paired again.
 3. Start the player.
    With the installer's service: systemctl --user start cassist-player
    After a restore, check the list of pairings: devices that you removed since
@@ -558,8 +560,9 @@ again:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. In the folder that the option --state names, rename the folder \"pairings\" to
-   an unused name, such as \"pairings-old\". Change nothing else there.
+2. Open the folder that the option --state names, with: chmod 700 FOLDER
+   In it, rename the folder \"pairings\" to an unused name, such as
+   \"pairings-old\". Change nothing else there.
 3. Start the player.
    With the installer's service: systemctl --user start cassist-player
 ",

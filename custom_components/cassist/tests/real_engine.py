@@ -1,0 +1,252 @@
+"""The real player behind the interface that the end-to-end tests use.
+
+``CASSIST_SYNTHETIC_PLAYER`` names a built ``cassist-engine``. It runs as
+``player serve`` on loopback with a synthetic library. The decoder and the sound
+output are the stand-ins of engine/tests/local_player.rs, so nothing is heard.
+
+The real player tells nobody what it received. So ``commands``, ``pairings`` and
+``upgrades`` count what this side began to send, through wrappers that change
+nothing. What the player itself knows comes from its owner's commands.
+"""
+
+import asyncio
+import base64
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import suppress
+from pathlib import Path
+from unittest.mock import patch
+
+from custom_components.cassist import _player_link, client
+
+VARIABLE = "CASSIST_SYNTHETIC_PLAYER"
+LIMIT = 20
+TITLE = "02 Synthetic tone"
+ALBUM = "01 Synthetic album"
+_LONG = "288000000"  # 100 minutes, which the stand-in plays in ten
+_STAND_INS = Path(__file__).resolve().parents[3] / "engine/tests/local_player.rs"
+# Whatever happens to the test, the kernel then ends the player as well.
+_LAUNCH = """
+import ctypes, os, signal, sys
+if ctypes.CDLL(None).prctl(1, int(signal.SIGKILL), 0, 0, 0) != 0 or os.getppid() != int(sys.argv[1]):
+    sys.exit(1)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+def _stand_in(name):
+    text = _STAND_INS.read_text(encoding="utf-8")
+    parts = [re.search(rf'^const {part}: &str = r#"(.*?)"#;$', text, re.MULTILINE | re.DOTALL)[1] for part in ("STUB", name)]
+    return "".join(parts)
+
+
+class RealEngine:
+    def __init__(self):
+        self.program = str(Path(os.environ[VARIABLE]).resolve(strict=True))
+        # The stand-ins end themselves under a parent of any other name, and
+        # then every attempt to play fails.
+        if Path(self.program).name != "cassist-engine":
+            raise ValueError(f"{VARIABLE} must name a file called cassist-engine")
+        self.commands, self.codes, self._tokens = [], [], set()
+        self.pairings = self.upgrades = 0
+        self.pin = None
+        self._server = None
+        self._writers = []
+
+    async def __aenter__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="cassist-player-"))
+        try:
+            for name in ("run", "state"):
+                (self.root / name).mkdir(mode=0o700)
+            for name in ("ffmpeg", "aplay"):
+                path = self.root / name
+                path.write_text(_stand_in(name.upper()), encoding="utf-8")
+                path.chmod(0o700)
+            album = self.root / "library" / ALBUM
+            album.mkdir(parents=True)
+            (album / "1 broken.flac").write_text("not a track", encoding="utf-8")
+            for name in ("2 first", "3 second"):
+                (album / f"{name}.flac").write_text(_LONG, encoding="utf-8")
+            (album.parent / f"{TITLE}.flac").write_text(_LONG, encoding="utf-8")
+            with socket.create_server(("127.0.0.1", 0)) as probe:
+                self.address = f"127.0.0.1:{probe.getsockname()[1]}"
+            self.origin = f"https://{self.address}"
+            self._patches = self._watch_our_side()
+            await self.start()
+        except BaseException:
+            with suppress(AssertionError, TimeoutError):  # the first error is the one to show
+                await self._end()
+            raise
+        return self
+
+    async def __aexit__(self, *_):
+        await self._end()
+
+    async def _end(self):
+        for one in getattr(self, "_patches", ()):
+            one.stop()
+        clean = await self.stop()
+        pids = self.root / "pids"
+        stand_ins = pids.read_text().split() if pids.exists() else []
+        await self.until(lambda: not any(Path("/proc", pid).exists() for pid in stand_ins))
+        log = "".join(path.read_text(errors="replace") for path in self.root.glob("log.*"))
+        shutil.rmtree(self.root)
+        for secret in (*self.codes, *self._tokens, TITLE, ALBUM):
+            if secret in log:
+                raise AssertionError("the player's log holds a code, a token or a name")
+        if not clean:
+            raise AssertionError("the player did not end cleanly")
+
+    def _watch_our_side(self):
+        """Count connections, commands and tokens; change nothing."""
+        connect, receipt, command = client.open_pinned, client._receipt, _player_link.PlayerLink.command
+
+        async def pairing(*arguments):
+            self.pairings += 1
+            return await connect(*arguments)
+
+        async def upgrade(*arguments):
+            self.upgrades += 1
+            reader, writer = await connect(*arguments)
+            self._writers.append(writer)
+            return reader, writer
+
+        def received(*arguments):
+            credentials = receipt(*arguments)
+            self._tokens.add(credentials._token)
+            return credentials
+
+        async def sending(link, one):
+            sent = {name: value for name, value in (
+                ("kind", one.kind), ("id", one.id), ("positionMs", one.position_ms),
+                ("trackInstance", one.track_instance)) if value is not None}
+            self.commands.append(sent)
+            reply = await command(link, one)
+            if reply.outcome == "not_sent":
+                self.commands.remove(sent)
+            return reply
+
+        patches = [
+            patch.object(client, "open_pinned", pairing), patch.object(_player_link, "open_pinned", upgrade),
+            patch.object(client, "_receipt", received), patch.object(_player_link.PlayerLink, "command", sending),
+        ]
+        for one in patches:
+            one.start()
+        return patches
+
+    # The process
+
+    def _launch(self):
+        assert self._server is None
+        number = len(list(self.root.glob("log.*")))
+        with open(self.root / f"log.{number}", "xb") as log:
+            # From this thread: the kernel's promise is bound to it.
+            self._server = subprocess.Popen(
+                [sys.executable, "-ISB", "-c", _LAUNCH, str(os.getpid()), self.program, "player", "serve",
+                 "--library", self.root / "library", "--device", "stub-device",
+                 "--ffmpeg", self.root / "ffmpeg", "--aplay", self.root / "aplay",
+                 "--lan-address", self.address, "--state", self.root / "state"],
+                env=self._environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+            )
+
+    async def start(self):
+        self._launch()
+        await self.until(lambda: self._server.poll() is not None or self._runs())
+        assert self._server.poll() is None, "the player ended at its start"
+
+    async def stop(self):
+        """Ask it to end; return whether it did so by itself and without an error."""
+        server, self._server = self._server, None
+        if server is None:
+            return True
+        server.send_signal(signal.SIGCONT)
+        server.send_signal(signal.SIGTERM)
+        try:
+            return await asyncio.to_thread(server.wait, LIMIT) == 0
+        except subprocess.TimeoutExpired:
+            server.kill()
+            await asyncio.to_thread(server.wait)
+            return False
+
+    def freeze(self):
+        """It takes nothing in and answers nothing, but its connections stay."""
+        self._server.send_signal(signal.SIGSTOP)
+
+    def thaw(self):
+        self._server.send_signal(signal.SIGCONT)
+
+    def _environment(self):
+        return {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(self.root), "TMPDIR": str(self.root),
+                "XDG_RUNTIME_DIR": str(self.root / "run")}
+
+    # What its owner does
+
+    def owner(self, *arguments):
+        done = subprocess.run(
+            [self.program, "player", *arguments], env=self._environment(), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=LIMIT, check=False,
+        )
+        if done.returncode != 0:
+            # Without the output, which could hold a code.
+            raise AssertionError(f"player {arguments[0]} failed with {done.returncode}")
+        return done.stdout
+
+    def status(self):
+        return json.loads(self.owner("status"))
+
+    def _runs(self):
+        try:
+            return self.status()["lan"]["state"] == "running"
+        except AssertionError:
+            return False  # it does not listen yet
+
+    def code(self):
+        lines = self.owner("pair").splitlines()
+        assert self.origin in lines, "the player shows another address"
+        code = max(lines, key=len)
+        envelope = json.loads(base64.urlsafe_b64decode(code + "=" * (-len(code) % 4)))
+        self.pin = envelope["spkiSha256"]
+        self.codes.append(code)
+        return code
+
+    def paired(self):
+        """IDs of the pairings that the player lists."""
+        return re.findall(r"^(\d+) +(?:control|view only) ", self.owner("paired"), re.MULTILINE)
+
+    def forget_pairings(self):
+        for number in self.paired():
+            self.owner("unpair", number)
+        self._tokens.clear()
+
+    # Like the fake engine
+
+    @property
+    def connections(self):
+        return sum(not writer.transport.is_closing() for writer in self._writers)
+
+    async def restart(self):
+        assert await self.stop(), "the player did not end cleanly"
+        await self.start()
+
+    async def drop(self):
+        """Cut our end of every connection, as the kernel does for a killed process."""
+        for writer in self._writers:
+            writer.transport.abort()
+
+    async def settled(self):
+        """The real player does not say what was acknowledged; tests wait for what is shown."""
+
+    async def until(self, condition):
+        end = time.monotonic() + LIMIT
+        while not condition():
+            if time.monotonic() > end:
+                raise TimeoutError
+            await asyncio.sleep(0.02)
