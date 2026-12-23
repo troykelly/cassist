@@ -949,6 +949,35 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len((await self.restarted().recover()).orphaned), 1)
         self.assertEqual(self.disk()["pairings"], {})
 
+    async def test_tidy_keeps_every_key_while_core_has_a_damaged_list(self):
+        lost = await self.file.save(credentials())
+        old = await self.file.save(credentials())
+        attempt = await self.file.begin_attempt("Player")
+        new = await self.file.save(credentials(), attempt=attempt)
+        await self.file.adopt(attempt, new, old)
+        self.core_saves(new)
+        copy = self.path.with_name("core.config_entries.corrupt.2026-12-22T19:38:17+00:00")
+        copy.touch()
+        self.file = self.restarted()
+        await self.file.tidy({new})
+        self.assertEqual(self.disk()["pairings"].keys(), {lost, old, new})
+        self.assertEqual(self.disk()["attempts"], {})  # the entry is saved, so this is settled
+        with patch(WRITE) as write:
+            await self.file.tidy({new})
+        write.assert_not_called()
+        copy.unlink()
+        await self.file.tidy({new})
+        self.assertEqual(self.disk()["pairings"].keys(), {new})
+
+    async def test_removal_takes_only_its_own_keys_while_core_has_a_damaged_list(self):
+        lost, other = [await self.file.save(credentials()) for _ in range(2)]
+        new = await self.replaced(await self.file.save(credentials()))
+        self.core_saves(new, other)
+        self.path.with_name("core.config_entries.corrupt.2026-12-22T19:38:17+00:00").touch()
+        self.file = self.restarted()
+        await self.file.remove(new, {other})
+        self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"]), ({lost, other}, {}))
+
     async def test_unreadable_folder_is_no_proof(self):
         with patch.object(storage.os, "scandir", side_effect=OSError(errno.EIO, "synthetic")):
             self.assertTrue(storage._list_was_lost(str(self.path.with_name("core.config_entries"))))
