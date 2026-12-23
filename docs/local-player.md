@@ -102,8 +102,8 @@ What you should do:
 - Does the installer's service run too? It starts again with the computer. Stop it before you
   start the player by hand: `systemctl --user stop cassist-player`
 
-Network control needs a sound card that the player uses directly. List the names, and
-choose one that begins with `plughw:`:
+Network control needs a sound card that the player uses directly, or
+[speakers on the network](#several-speakers). For a card, list the names, and choose one that begins with `plughw:`:
 
 ```sh
 aplay -L | grep '^plughw:'
@@ -418,8 +418,8 @@ These limits do not keep `ffmpeg` from reading your other files. If you start th
 by hand, that includes the terminal in which `pair` shows a code. The command `pair` closes
 its memory to other programs, which makes a code harder to read there, not impossible. What
 it reads can only leave as sound. **With `--speakers`, that sound goes through your local
-network unencrypted.** A music file that takes over `ffmpeg` could so send your other files
-to any computer there.
+network unencrypted.** A music file that takes over `ffmpeg` could send your other files
+to any computer there this way.
 
 An older version of the player, for example after a rollback, accepts the pairings only
 at the address that was saved last. At any other one, its network control does not
