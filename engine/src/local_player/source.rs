@@ -22,7 +22,8 @@ use tokio::signal::unix::{signal, SignalKind};
 mod account;
 mod cache;
 mod fetch;
-mod service;
+pub(super) mod service;
+pub(super) mod shelf;
 
 /// What to tell the owner. Never holds anything that the server sent.
 type Problem = &'static str;

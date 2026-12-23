@@ -148,7 +148,8 @@ closed standard output, as with `>&-` in a shell, is not noticed: nothing is sho
 `pair` prints the address and one code. All values here are made up:
 
 ```text
-A device that you pair sees the names of your music folders and files.
+A device that you pair sees the names of your music folders and files. If you
+connected a music server, it also sees the titles there.
 It can also control the player.
 A pairing usually lasts 30 days.
 
@@ -718,11 +719,12 @@ cassist-engine player source add --account "$HOME/books.account" \
   --url https://books.example < KEYFILE
 ```
 
-Then delete `KEYFILE`. If the server has a certificate of your own, name it with `--ca`, in
-PEM format. `--ca` takes the certificate of the authority that signed the server's, or the
-server's own if it signed itself. The latter must not be an authority too, as `openssl req
--x509` makes it: add `-addext basicConstraints=critical,CA:FALSE` there. The name of the server is looked up only now, or you give its address with
-`--address`. If the address changes, delete the account file and add the account again.
+Then delete `KEYFILE`. If the server has a certificate of your own, name it with `--ca`, in PEM
+format. `--ca` takes the certificate of the authority that signed the server's, or the server's
+own if it signed itself. The latter must not be an authority too, as `openssl req -x509` makes
+it: add `-addext basicConstraints=critical,CA:FALSE` there. The name of the server is looked up
+only now, or you give its address with `--address`. If the address changes, delete the account
+file and add the account again.
 
 ```sh
 cassist-engine player source list --account "$HOME/books.account"            # libraries
@@ -743,9 +745,10 @@ For an episode, `fetch` takes the IDs of the podcast and of the episode. A list 
   another type. It never deletes a copy.
 - The account file holds the key and has the mode 0000. The command opens it for a moment,
   and only while no player runs. Stop the player itself for `list`, `episodes` and `fetch`:
-  `player stop` is not enough. A player that is started in that very moment waits for
-  up to 2 seconds, and then ends with `already_running`. The installed service tries again. Run the commands with the same `XDG_RUNTIME_DIR` as the player, which is
-  so in every normal login: otherwise they cannot see it.
+  `player stop` is not enough. A player that is started in that very moment waits for up to
+  2 seconds, and then ends with `already_running`. The installed service tries again. Run the
+  commands with the same `XDG_RUNTIME_DIR` as the player, which is so in every normal login:
+  otherwise they cannot see it.
 - The mode protects the key only from helper programs with [limits](#limits-of-ffmpeg-and-aplay).
   Without `--state`, with a `--device` that does not begin with `plughw:`, or if `status` says
   `lan_helpers_not_protected`, a helper that a damaged music file took over can read the key.
@@ -783,6 +786,14 @@ server names the same files. A file that was replaced under the same name is not
 cache must not be in the music folder. Use it for nothing else: the service removes folders in
 it whose names look like its own.
 
+Paired devices see the server as the folder `Audiobookshelf` in the root of your music. A book or
+an episode is copied when somebody plays it there for the first time. The device then says that
+the player is busy: play it again when the copy is done. It does not start by itself. Books that
+are already copied can be played meanwhile. **Everybody who uses a paired device sees the titles
+of your books and podcasts there, and the device can keep what was played,** as the history of
+Home Assistant does. If the source service does not run, the folder is still there but cannot be
+opened.
+
 The service has the key and the network, and never opens the player's state folder. The
 player does not have that key and never connects to the server. The installer does not start
 the service yet.
@@ -807,10 +818,10 @@ Any other codec fails with `decoder_failed`, even if the installed `ffmpeg`
 supports it.
 
 Pause sends silence and keeps the device open; stop releases it. A pause takes effect after
-audio already queued for the device. A seek discards that audio by starting the output again,
-like `next`. So the sound card is closed and opened again; whether a real card clicks then has
-not been tried. Once the last audio of a
-track has been rendered, pause no longer holds it and the track ends.
+audio already queued for the device. A seek and another `play` discard that audio by starting
+the output again, like `next`. So the sound card is closed and opened again; whether a real
+card clicks then has not been tried. Once the last audio of a track has been rendered, pause
+no longer holds it and the track ends.
 
 A seek past the end counts as a normal end of track: the state becomes `stopped`,
 not `failed`. A seek beyond 7 days is refused with `invalid_position`. Seeking in
