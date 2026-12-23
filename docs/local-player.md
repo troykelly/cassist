@@ -235,7 +235,8 @@ Start the player, or run this as the user who started it.
 ```text
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT. Its --device must begin with plughw:.
+--lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
+Its --device must begin with plughw:.
 ```
 
 ```text
@@ -407,8 +408,8 @@ With `--state`, both run with limits, `aplay` only with a `--device` that begins
   also record from a microphone on this computer.
 
 If the limits for `aplay` cannot be set, there is no sound, and `status` says `output_limits`.
-Start the player again. If that does not help, start it without `--state` and `--lan-address`
-to hear music at once; read below first what that means for your key.
+Start the player again. If that does not help, start it without `--state`, `--lan-address` and
+`--lan-listener` to hear music at once; read below first what that means for your key.
 
 **What was tried with `aplay`:** version 1.2.14 on Debian 13, x86-64, with ALSA's virtual
 loopback card, also while ALSA converted the sound. Nothing was refused. **Not tried:** any
@@ -421,7 +422,7 @@ that fails, network control stays off until the next start: `lan_helpers_unclear
 computer may just have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
 took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
 tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution, or start the
-player without `--state` and `--lan-address` to hear music at once.
+player without `--state`, `--lan-address` and `--lan-listener` to hear music at once.
 
 The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64-bit ARM and
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
@@ -437,29 +438,41 @@ cassist-engine player capabilities
 It prints one line and ends with exit code 0:
 
 ```json
-{"schema":1,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}
+{"schema":2,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}
 ```
 
 | Key | `true` means |
 | --- | --- |
-| `lanListener` | This engine knows the option `--lan-listener` |
+| `lanListener` | This engine knows the option `--lan-listener`, with `systemd` and with `none` |
 | `helperLimits.decoder` | A program started just now with the limits of `ffmpeg` really had them |
 | `helperLimits.output` | The same with the limits of `aplay` |
 
 `false` also means that it could not be tried, or took longer than 4 seconds: then run it once
 more. It does not start `ffmpeg` or `aplay`, so it does not show that they work with their
-limits. Other programs may rely on exactly these keys: any change gets another `schema`.
+limits. Other programs may rely on exactly these keys: any change gets another `schema`. In
+`schema` 1, `lanListener` said nothing about `none`.
+
+**To keep the limits without network control,** start the player with `--state` and
+`--lan-listener none`, and without `--lan-address`. It opens no port, makes no key, and keeps a
+state folder with a key shut. `aplay` needs a `plughw:` device for its limits here too. That is
+better than a start without `--state` for as long as there is a key. `status` mentions network
+control then only if the key may be in reach. It says `off` and the worst reason:
+`state_directory_not_closed` if the folder could not be shut, `state_directory_not_ready` or
+`lan_unavailable` if the player does not know, or else one of those below. It tells how it was
+at the start, and only about the programs of this player: so restart the computer after a start
+without limits here too.
 
 In two cases music plays without limits although `--state` is given. Network control is off in
-both:
+both, and `status` names them:
 
 - `lan_helpers_not_protected`: neither program has limits, because this system can never limit
   one. That is any processor other than 64-bit ARM and x86-64, or a kernel or container that
   refuses such a filter.
 - `lan_sound_not_direct`: `aplay` has none, because the device does not begin with `plughw:`.
 
-If the player cannot close a state folder with a key there, no music plays at all, and `status`
-says `lan_key_unprotected` and how to get music back.
+If such a system also keeps the player from closing a state folder with a key there, no music
+plays at all, and `status` says `lan_key_unprotected` and how to get music back. With
+`--lan-listener none`, the music plays all the same.
 
 **Without limits, a damaged music file can read a key that is already there.** That goes for
 every start without `--state`, and for `lan_helpers_not_protected`. With `lan_sound_not_direct`,
@@ -525,10 +538,12 @@ file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the stat
    If `cassist-state-old` already exists, use another unused name.
 3. Could such a file have left a program behind that runs as your user, now or later? It
    could read the new key too. If you cannot rule that out, start the player without
-   network control (without `--state` and `--lan-address`), only remove the player on each
+   network control (without `--state`, `--lan-address` and `--lan-listener`), only remove the player on each
    device, and stop here: skip steps 4 and 5.
 4. Start the player, for the installer's service with
-   `systemctl --user start cassist-player`. It makes a new key, and no device is paired.
+   `systemctl --user start cassist-player`. It makes a new key, and no device is paired. If you
+   start it by hand with `--lan-listener none`, use `--lan-address` instead: it makes no key
+   otherwise.
 5. On each device, remove the player first, then pair it as a new one. This matters:
    until you remove it, the device still trusts the old key. In Home Assistant, check your
    automations and dashboards afterwards.
@@ -680,7 +695,9 @@ or that the system has no thread to spare. The other commands still work.
   [Folders](#folders). The first audio after a seek may take 30 seconds, except that
   a seek to 0 has the ordinary 15 second limit. MP3 is decoded from the start to
   find the position, so it gets a further twentieth of the position, up to 5 minutes
-  in total. Until then the output is silent. A pause ends a stall that has not
+  in total. Until then the output is silent: before `aplay` gets
+  its first sound, the player sends it nothing at all unless it is paused, so that this sound
+  does not have to wait behind silence. A pause ends a stall that has not
   failed yet, and after the resume the decoder gets its full time again. So
   alternating `pause` and `resume` can postpone the failure. Repeating `resume`
   alone changes nothing.
