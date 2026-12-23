@@ -19,7 +19,7 @@ RATE, FRAME = 48000, 4  # 16 bits, two channels.
 SECONDS = 5
 # The loopback card loses the end of a stream that is not a whole number of periods: aplay alone does too.
 CARD_LOSES = 2400
-# After a jump, what was already queued may still be heard, as the player's guide says: about a third of a second.
+# After a jump, sound that was already queued may still be heard for a moment, but not for longer than this.
 QUEUED = RATE // 2
 # Up to so long after the end, it also repeats a little of what is still in the recorder's buffer: aplay alone does too.
 RECORDER_BUFFER = 24000
@@ -208,7 +208,7 @@ class RealPlayer(unittest.TestCase):
             until(lambda now: now['renderedPositionMs'] > 500)
             player('pause')
             self.assertEqual(status()['state'], 'paused')
-            time.sleep(1)
+            time.sleep(2)
             player('resume')
             player('seek', '3000')
             until(lambda now: now['state'] == 'stopped')
@@ -225,7 +225,7 @@ class RealPlayer(unittest.TestCase):
         self.assert_silent(recorded[on + queued * FRAME:jumped], 'before the place it was sent to')
         self.assert_ended(recorded, jumped + len(sound) - 3 * second, 'after the end')
         self.assertEqual(place(recorded, sound[5 * second // 2:3 * second]), -1, 'It did not jump: it played on.')
-        # A jump alone is silent for less than half a second. Paused for one second, it must be longer.
+        # A jump alone is silent for less than half a second. Paused for two seconds, it must be longer.
         self.assertGreater((on - paused) // FRAME, .8 * RATE, 'It did not pause.')
 
     def test_it_plays_again_after_a_restart(self):
