@@ -70,6 +70,9 @@ const MAX_OPENERS: usize = 4;
 const MAX_MEASURERS: usize = 4;
 /// Only while a child is known to be finishing, never while playing or idle.
 const EXIT_POLL: Duration = Duration::from_millis(5);
+/// How often to look at time limits before an output gets its first sound. The sound
+/// itself, a file that was opened and every command wake the owner at once.
+const FIRST_SOUND_POLL: Duration = Duration::from_millis(50);
 
 /// Limits that tests shorten, or lengthen to rule out scheduling effects.
 #[derive(Clone, Copy)]
@@ -1410,6 +1413,12 @@ impl Owner {
                     return Ok(next);
                 }
             }
+        }
+        // Nothing has been heard from this output yet, so there is no gap to fill. Silence
+        // would only fill its buffers, and the first sound would have to wait behind it. A
+        // pause still sends it, which keeps the device.
+        if playing && frames == 0 && self.active.as_ref().is_some_and(|active| !active.fed) {
+            return Ok(Next::Wait(FIRST_SOUND_POLL));
         }
         let samples = if frames == 0 {
             BLOCK_SAMPLES

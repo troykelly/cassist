@@ -860,6 +860,43 @@ fn a_stalled_decoder_fails_but_pausing_does_not_count() {
     assert_recovers(&rig, &player);
 }
 
+/// Silence would only make the first sound wait longer.
+#[test]
+fn the_first_thing_heard_is_the_music_unless_it_is_paused() {
+    let rig = Rig::new();
+    let stuck = Stuck::new(&rig);
+    let opener = Arc::clone(&stuck.opener);
+    let player = Player::start_with(rig.config("default"), opener, EAGER).unwrap();
+    // Four seconds until the decoder has something.
+    rig.mode("decoder", "late-start");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    assert_eq!(speaker.frame(), Some(0));
+    player.stop().unwrap();
+    // Nor while the first file of a folder is being opened.
+    rig.mode("decoder", "normal");
+    for paused in [false, true] {
+        let mut speaker = Speaker::open(&rig);
+        let mut album = rig.album(&[Some(480_000)]);
+        rig.spoil(&mut album, 0, "stuck");
+        stuck.released.store(false, Ordering::Relaxed);
+        player.play_folder(album).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        if paused {
+            player.pause().unwrap();
+            assert_eq!(speaker.frame(), None);
+            player.resume().unwrap();
+        }
+        stuck.release();
+        if !paused {
+            assert_eq!(speaker.frame(), Some(0));
+        }
+        assert_eq!(speaker.content(), u64::from(!paused));
+        player.stop().unwrap();
+        rig.assert_no_children();
+    }
+}
+
 /// Starved for three seconds in all, but never for as long as the limit.
 #[test]
 fn a_slow_decoder_does_not_fail() {

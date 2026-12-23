@@ -330,7 +330,7 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     fixture.wait("sound", |fixture| fixture.position() > 0);
     let begun = fixture.position();
     fixture.wait("progress", |fixture| fixture.position() > begun);
-    // Silence comes first, and a real decoder gives other samples than the stub.
+    // Silence can come first, and a real decoder gives other samples than the stub.
     fixture.wait("sound at the output", |fixture| {
         fixture.received(0).iter().any(|&byte| byte != 0)
     });

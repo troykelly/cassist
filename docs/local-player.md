@@ -695,7 +695,8 @@ or that the system has no thread to spare. The other commands still work.
   [Folders](#folders). The first audio after a seek may take 30 seconds, except that
   a seek to 0 has the ordinary 15 second limit. MP3 is decoded from the start to
   find the position, so it gets a further twentieth of the position, up to 5 minutes
-  in total. Until then the output is silent. A pause ends a stall that has not
+  in total. Until then the output is silent: before the first sound of a new output, the
+  player sends nothing at all, so that this sound does not have to wait behind silence. A pause ends a stall that has not
   failed yet, and after the resume the decoder gets its full time again. So
   alternating `pause` and `resume` can postpone the failure. Repeating `resume`
   alone changes nothing.
