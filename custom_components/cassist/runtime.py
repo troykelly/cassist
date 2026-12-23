@@ -190,7 +190,7 @@ class PlayerRuntime:
         self._stops = 0  # a Stop drops what was asked for before it and still waits
         self._volume_run: _VolumeRun | None = None
         self._volume_task: asyncio.Task[Reply] | None = None  # sent, without a reply
-        self._play_task: asyncio.Task[Reply] | None = None  # the same
+        self._other = ""  # the kind of the open command that is no Stop
         self._last_stop: asyncio.Task[Reply] | None = None
         self._volume_sent: int | None = None  # the last value that was accepted
         self._volume_over = float("-inf")  # when the last reply came
@@ -235,8 +235,8 @@ class PlayerRuntime:
         elif (ended := await self._wait_turn(link, command.kind, person)) is not None:
             return ended
         # Nothing can have been sent after an open Stop, so its answer serves a
-        # second one as well.
-        task = self._commands.get("stop") if stop else None
+        # second one as well. The same is true of a pause.
+        task = self._commands.get("stop") if stop else self._open("pause") if command.kind == "pause" else None
         if task is None:
             if self._commands and not stop:
                 return Reply("error", "rate_limited")  # as the engine would say
@@ -254,7 +254,7 @@ class PlayerRuntime:
         would start in the middle of a phone call.
         """
         epoch, stops = self._guard.epoch, self._stops
-        while (before := self._volume_task or (self._play_task if kind == "pause" else None)) is not None:
+        while (before := self._volume_task or (self._open("play") if kind == "pause" else None)) is not None:
             await asyncio.wait([before])
             if stops != self._stops:
                 # Only a Stop that worked makes this needless.
@@ -266,6 +266,10 @@ class PlayerRuntime:
             if epoch != self._guard.epoch:
                 raise self._undecided(person)
         return None
+
+    def _open(self, kind: str) -> asyncio.Task[Reply] | None:
+        """The command of this kind that has no reply yet."""
+        return self._commands.get("other") if self._other == kind else None
 
     @property
     def volume(self) -> int | None:
@@ -662,15 +666,13 @@ class PlayerRuntime:
         if task.done():  # the link answered by itself
             return task
         self._commands[slot] = task
+        if slot == "other":
+            self._other = command.kind
         if command.kind == "volume":
             self._volume_task = task
-        elif command.kind == "play":
-            self._play_task = task
 
         def over(_: asyncio.Task[Reply]) -> None:
             del self._commands[slot]
-            if self._play_task is task:
-                self._play_task = None
             if self._volume_task is task:
                 self._volume_task = None
                 self._volume_over = self._around.now()

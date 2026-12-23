@@ -2,8 +2,8 @@
 
 The link never reconnects, never sends a command twice and never asks for the
 state by itself. ``api/app-wire/local-player.md`` defines the rules, and
-``player-volume.md``, ``player-tags.md`` and ``player-preparing.md`` beside it
-those of the extras.
+``player-volume.md``, ``player-tags.md``, ``player-preparing.md`` and
+``player-modes.md`` beside it those of the extras.
 """
 
 from __future__ import annotations
@@ -30,8 +30,12 @@ from ._player_types import Command, NotNegotiated, Page, Reply, RequestFailed, S
 from .const import REQUEST_SECONDS
 
 _LOGGER = logging.getLogger(__name__)
-_EXTRAS = {"volume": client._VOLUME_HEADER, "tags": client._TAGS_HEADER, "preparing": client._PREPARING_HEADER}
-_NEEDS = {"volume": "volume", "cancelPreparing": "preparing"}  # these commands belong to an extra
+_EXTRAS = {
+    "volume": client._VOLUME_HEADER, "tags": client._TAGS_HEADER, "preparing": client._PREPARING_HEADER,
+    "modes": client._MODES_HEADER,
+}
+# These commands belong to an extra.
+_NEEDS = {"volume": "volume", "cancelPreparing": "preparing", "repeat": "modes", "shuffle": "modes"}
 _CHUNK = 8192
 _CLOSE_SECONDS = 2
 _MAX_FRAGMENTS = 512  # the engine needs one; more would only cost time

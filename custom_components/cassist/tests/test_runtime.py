@@ -1481,6 +1481,23 @@ class PauseAfterPlayTest(RuntimeCase):
             self.assertEqual(await asyncio.gather(play, pause), [Reply("accepted")] * 2)
         self.assertEqual(self.sent(), ["play", "pause"])
 
+    async def test_two_pauses_are_one(self):
+        """Two automations, or a doorbell and a person."""
+        player, play, pause = await self.held()
+        second = asyncio.create_task(player.command(PAUSE, person=True))
+        await self.idle()
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(play, pause, second), [Reply("accepted")] * 3)
+        self.assertEqual(self.sent(), ["play", "pause"])
+        # Not only while one waits: also behind a pause that is on its way.
+        self.engine.answer(HOLD)
+        pauses = [asyncio.create_task(player.command(PAUSE, person=False)) for _ in range(2)]
+        await self.until(lambda: len(self.engine.commands) == 3)
+        await self.idle()
+        await self.engine.release({"outcome": "rejected", "reason": "not_active"})
+        self.assertEqual(await asyncio.gather(*pauses), [Reply("rejected", "not_active")] * 2)
+        self.assertEqual(self.sent(), ["play", "pause", "pause"])
+
     async def test_it_does_not_outlive_an_unknown_outcome(self):
         _, play, pause = await self.held()
         self.expire()
