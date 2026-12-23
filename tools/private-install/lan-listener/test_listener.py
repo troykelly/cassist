@@ -38,6 +38,8 @@ OWN = RUN / private_install.RUNTIME  # The only place where the service can leav
 # With network control, the installer allows only a sound card that is used directly. Runners have
 # none, so the workflow makes an empty /dev/snd. That is all the service looks for: nothing is played.
 CARDS = Path('/dev/snd')
+# A file system of its own, where desktops mount a stick. The workflow makes it.
+DRIVE = Path('/run/media/cassist-test')
 
 
 def seen(sound):
@@ -58,8 +60,11 @@ def without(name, *words):
     return [f'{name}=', *kept]
 
 
-def installer_check(network_control):
-    """Run the check that the installer makes before a build. Return its refusal, or ''."""
+def installer_check(network_control, missing=0):
+    """Run the check that the installer makes before a build. Return its refusal, or ''.
+
+    missing: how many of the last folders on the way to the player's state are not there yet.
+    """
     said = []
 
     class Installer(private_install.Installer):
@@ -69,8 +74,8 @@ def installer_check(network_control):
     with tempfile.TemporaryDirectory(dir=Path.home()) as folder:
         library = Path(folder, 'music')
         library.mkdir()
-        state_folder = Path(folder, 'state')
-        state_folder.mkdir()
+        state_folder = Path(folder, '.local/state/cassist-player')  # As in a real install.
+        [state_folder, *state_folder.parents][missing].mkdir(parents=True, exist_ok=True)
         # A version that is not built yet, as before a first install. So the player's launcher is not tried.
         entry = {'commit': '0' * 40, 'library': str(library), 'mount': '', 'place': '', 'lan': None,
                  'sound': 'direct' if network_control else 'pulse', **TOOLS}
@@ -151,6 +156,8 @@ class Listener(unittest.TestCase):
     def setUpClass(cls):
         if not CARDS.is_dir():
             raise AssertionError(f'{CARDS} is missing. The workflow makes an empty one.')
+        if not os.path.ismount(DRIVE) or not os.access(DRIVE, os.W_OK):
+            raise AssertionError(f'{DRIVE} is not a drive of this user. The workflow makes one.')
         for network_control in (False, True):
             refusal = installer_check(network_control)
             if refusal:
@@ -203,6 +210,9 @@ class Listener(unittest.TestCase):
         self.entry = entry = {'library': library or str(self.library), 'mount': '', 'place': '', 'device': 'default',
                  'sound': sound, **TOOLS,
                  'lan': {'address': address, 'port': self.port, 'state': self.state_folder} if lan else None}
+        installer = private_install.Installer('/')
+        entry['mount'] = installer.drive(entry['library'])  # As install records it.
+        entry['place'] = installer.music_place(entry)
         binary = Path(self.install.name, 'current', private_install.BINARY)
         binary.parent.mkdir(exist_ok=True)
         payload = binary.with_name(PAYLOAD.name)  # The checkout may be hidden with the home folder.
@@ -458,6 +468,25 @@ class Listener(unittest.TestCase):
                 self.start()
                 self.assertEqual(self.from_outside(), ['ProtectSystem'])
 
+    def test_music_on_a_drive(self):
+        """In a folder below the drive, on the drive itself, and through a link to it."""
+        folder = Path(tempfile.mkdtemp(dir=DRIVE))
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / 'Music').mkdir()
+        (folder / 'Music/track.flac').touch()
+        link = self.local / 'link'
+        link.symlink_to(folder / 'Music')
+        for library in (folder / 'Music', DRIVE, link):
+            for lan in (False, True):
+                with self.subTest(library=str(library), lan=lan):
+                    self.given |= {'list': [str(library)], 'write': [str(library)]}
+                    self.units(lan=lan, library=str(library))
+                    self.assertEqual(self.entry['mount'], str(DRIVE))
+                    report = self.start()
+                    self.assertEqual(report['list'], {str(library): sorted(os.listdir(library))})
+                    self.assertEqual(report['write'], {str(library): 'EROFS'})
+                    self.assertEqual(self.from_outside(), [])
+
     def test_music_outside_the_home_folders(self):
         library = '/usr/share'  # There on every system, and like a drive in /mnt or /media it is not hidden.
         self.given['list'] = [library]
@@ -465,6 +494,12 @@ class Listener(unittest.TestCase):
             with self.subTest(lan=lan):
                 self.units(lan=lan, library=library)
                 self.assertEqual(self.start()['list'], {library: sorted(os.listdir(library))})
+
+    def test_network_control_can_be_turned_on_for_the_first_time(self):
+        """Before that, nobody has made the folder for the player's state, perhaps not even ~/.local."""
+        for missing in (1, 2, 3):
+            with self.subTest(missing=missing):
+                self.assertEqual(installer_check(True, missing), '')
 
     def test_starts_without_a_usable_socket(self):
         self.units()
