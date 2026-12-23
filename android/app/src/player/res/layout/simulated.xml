@@ -10,7 +10,7 @@
         style="@style/Text"
         android:layout_marginHorizontal="20dp"
         android:layout_marginTop="8dp"
-        android:background="@drawable/notice"
+        android:background="@drawable/simulated"
         android:paddingHorizontal="14dp"
         android:paddingVertical="8dp"
         android:text="@string/simulation_label"

@@ -1,6 +1,6 @@
 # Simulated player
 
-People without a player can try the app: **Connection > Try it without a player > Start
+People without a player can try the app: **Connection > Try Cassist without a player > Start
 simulation**. It is there for everybody, also for the reviewers of Google Play. It needs no
 player, network, account or permission, and makes no sound.
 
@@ -15,9 +15,10 @@ player, network, account or permission, and makes no sound.
   of each other. If the user leaves the simulation, or Android ends the app, its state is gone.
 - It is offered only while no player is paired.
 
-It differs from the [approved boards](design/simulation/README.md) in two points. They show
+It differs from the [approved boards](design/simulation/README.md) in three points. They show
 sessions and a queue that can be edited, which the app does not offer. And leaving with Back asks no
-question, because nothing of value is lost.
+question, because nothing of value is lost. The options are on the player screen only: from a
+folder, **Back to the player** leads there.
 
 The rest of this page is about `SimulatedWorkspace`, an earlier model for those boards. The app does
 not use it.
@@ -59,7 +60,7 @@ This type boundary is not evidence that future Activity transitions are isolated
 
 ## Draft Play App Access instructions — do not submit yet
 
-> Open Cassist and choose **Try it without a player**, then **Start simulation**. No sign-in, music
+> Open Cassist and choose **Try Cassist without a player**, then **Start simulation**. No sign-in, music
 > player, permission or internet connection is needed. Choose **Choose music**, open **Early tide**
 > and choose **Play these tracks**. **Back to the player** shows the controls. The label "Simulated
 > player. No sound." marks sample data. This mode makes no sound and controls no device.

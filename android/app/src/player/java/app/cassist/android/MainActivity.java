@@ -7,6 +7,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -29,6 +30,8 @@ public class MainActivity extends Activity {
     /** The screens show something private. */
     boolean secret() { return true; }
     void place(int layout) { setContentView(layout); }
+    /** Each part of a screen that has the first line of the app passes here once. */
+    void header(View root) { }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -162,7 +165,7 @@ public class MainActivity extends Activity {
             if (renew) screen.primary(R.string.pair_again, () -> home.go(Home.Page.PAIR));
             screen.other(R.string.options, () -> home.go(Home.Page.OPTIONS));
         } else if (home.page == Home.Page.BROWSE) {
-            if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home);
+            if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home, this::header);
             ((BrowseScreen) screen).show(view, Shown.of(view, home.answer, home.network()));
         } else {
             if (fresh("playing", R.layout.playing, R.string.playing_title)) {

@@ -4,6 +4,7 @@ import android.os.Bundle;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.TextView;
 
 /**
  * The player screens around a {@link SimulatedPlayer}. A window of its own: it holds only made-up
@@ -28,9 +29,18 @@ public final class SimulatedPlayerActivity extends MainActivity {
     @Override void place(int layout) {
         super.place(R.layout.simulated);
         LayoutInflater.from(this).inflate(layout, this.<ViewGroup>findViewById(R.id.simulated_content), true);
-        // It speaks about a connection, and here is none. The label above says what this is.
-        View reach = findViewById(R.id.reach);
+        header(findViewById(R.id.simulated_content));
+    }
+
+    /**
+     * "LAN only" speaks about a connection, and here is none. The label above says what this is. A low
+     * window needs its height for the buttons, so there the name of the app makes room for the label.
+     */
+    @Override void header(View root) {
+        View reach = root.findViewById(R.id.reach), header = root.findViewById(R.id.header), options = root.findViewById(R.id.options);
         if (reach != null) reach.setVisibility(View.INVISIBLE);
+        if (header != null && getResources().getConfiguration().screenHeightDp < 480) header.setVisibility(View.GONE);
+        if (options instanceof TextView button) button.setText(R.string.simulation_options);
     }
 
     @Override void options(PairingFile.Pairing pairing) {
