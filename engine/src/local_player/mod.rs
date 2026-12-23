@@ -21,15 +21,32 @@ pub(crate) mod remote;
 mod server;
 mod source;
 
+use crate::speaker_stream::Address;
 use std::{
     borrow::Cow,
     ffi::{OsStr, OsString},
     io::{self, Write},
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
 };
 
 const USAGE: &str = "invalid_arguments";
+
+/// `aplay` with the same limits as in the player, for the speaker program. Only for a
+/// `plughw:` device. It ends with the thread that starts it.
+pub(crate) fn limited_aplay(aplay: &Path) -> Command {
+    let mut command = Command::new(confine::THIS_PROGRAM);
+    command
+        .args(confine::arguments(confine::OUTPUT, &[]))
+        .arg(aplay);
+    command
+}
+
+/// Why it is gone, in the words of the player.
+pub(crate) fn aplay_failure(status: Option<ExitStatus>) -> &'static str {
+    audio::output_error(status).category()
+}
 
 /// Runs one `player` command. Failures print one short category, never a path.
 /// The commands about pairing print sentences for the owner instead.
@@ -129,6 +146,7 @@ enum LanListener {
 
 fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOptions, &'static str> {
     let (mut library, mut device, mut ffmpeg, mut aplay) = (None, None, None, None);
+    let mut speakers = None;
     let mut copies = None;
     let (mut state, mut lan_address, mut lan_listener) = (None, None, None);
     while let Some(name) = args.next() {
@@ -137,6 +155,7 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             Some("--device") => &mut device,
             Some("--ffmpeg") => &mut ffmpeg,
             Some("--aplay") => &mut aplay,
+            Some("--speakers") => &mut speakers,
             Some("--source-cache") => &mut copies,
             Some("--state") => &mut state,
             Some("--lan-address") => &mut lan_address,
@@ -154,14 +173,14 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             .filter(|path| path.is_absolute())
             .ok_or(USAGE)
     };
-    let device = device
-        .and_then(|name| name.into_string().ok())
-        .filter(|name| {
-            (1..=128).contains(&name.len())
-                && !name.starts_with('-')
-                && !name.chars().any(char::is_control)
-        })
-        .ok_or(USAGE)?;
+    let sink = match (speakers, device, aplay) {
+        (Some(address), None, None) => audio::Sink::Speakers(speakers_address(&address)?),
+        (None, device, aplay) => audio::Sink::Card {
+            aplay: absolute(aplay)?,
+            device: device_name(device)?,
+        },
+        _ => return Err("speakers_or_device"),
+    };
     Ok(ServeOptions {
         library: absolute(library)?,
         copies: match copies {
@@ -170,12 +189,29 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
         },
         audio: audio::Config {
             ffmpeg: absolute(ffmpeg)?,
-            aplay: absolute(aplay)?,
-            device,
+            sink,
             helpers: audio::Helpers::default(),
         },
         lan: lan_options(state, lan_address, lan_listener)?,
     })
+}
+
+fn speakers_address(value: &OsStr) -> Result<Address, &'static str> {
+    value
+        .to_str()
+        .and_then(|value| Address::new(value.parse().ok()?))
+        .ok_or("speakers_address_refused")
+}
+
+fn device_name(device: Option<OsString>) -> Result<String, &'static str> {
+    device
+        .and_then(|name| name.into_string().ok())
+        .filter(|name| {
+            (1..=128).contains(&name.len())
+                && !name.starts_with('-')
+                && !name.chars().any(char::is_control)
+        })
+        .ok_or(USAGE)
 }
 
 fn lan_options(
@@ -288,6 +324,27 @@ mod tests {
     fn lan(extra: &[&str]) -> Result<Option<LanOptions>, &'static str> {
         let args = PLAYER.iter().chain(extra).map(OsString::from);
         serve_options(args).map(|options| options.lan)
+    }
+
+    #[test]
+    fn sound_goes_to_a_card_or_to_speakers_but_not_both() {
+        const BASE: [&str; 4] = ["--library", "/music", "--ffmpeg", "/bin/ffmpeg"];
+        let sink = |extra: &[&str]| {
+            let args = BASE.iter().chain(extra).map(OsString::from);
+            serve_options(args).map(|options| options.audio.sink)
+        };
+        let address = Address::new("192.168.1.20:5004".parse().unwrap()).unwrap();
+        let speakers = ["--speakers", "192.168.1.20:5004"];
+        assert_eq!(sink(&speakers), Ok(audio::Sink::Speakers(address)));
+        for card in [["--device", "default"], ["--aplay", "/bin/aplay"]] {
+            assert_eq!(sink(&[speakers, card].concat()), Err("speakers_or_device"));
+            assert_eq!(sink(&card), Err(USAGE));
+        }
+        assert_eq!(sink(&[]), Err(USAGE));
+        for refused in ["", "192.168.1.20", "192.0.2.1:5004", "[fd00::1]:5004"] {
+            let result = sink(&["--speakers", refused]);
+            assert_eq!(result, Err("speakers_address_refused"), "{refused}");
+        }
     }
 
     #[test]

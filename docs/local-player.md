@@ -1,8 +1,9 @@
 # Local music player
 
 A private command-line player for one Linux user. It plays files from one local
-directory through one ALSA device. It needs no account, app or network. Other devices
-can control it only if you turn that on and [pair them](#pairing-devices).
+directory through one ALSA device, or [sends them to speakers](#several-speakers).
+With a sound card, it needs no account, app or network. Other devices can control it only if
+you turn that on and [pair them](#pairing-devices).
 
 ## Use
 
@@ -102,8 +103,8 @@ What you should do:
 - Does the installer's service run too? It starts again with the computer. Stop it before you
   start the player by hand: `systemctl --user stop cassist-player`
 
-Network control needs a sound card that the player uses directly. List the names, and
-choose one that begins with `plughw:`:
+Network control needs a sound card that the player uses directly, or
+[speakers on the network](#several-speakers). For a card, list the names, and choose one that begins with `plughw:`:
 
 ```sh
 aplay -L | grep '^plughw:'
@@ -237,7 +238,7 @@ Start the player, or run this as the user who started it.
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
-Its --device must begin with plughw:.
+Its --device must begin with plughw:. With --speakers, it needs no --device.
 ```
 
 ```text
@@ -399,7 +400,7 @@ made earlier stays in the state folder, and an `aplay` that was taken over could
 #### Limits of ffmpeg and aplay
 
 With `--state`, both run with limits, `aplay` only with a `--device` that begins with
-`plughw:`. Network control needs such a device anyway.
+`plughw:`. Network control needs such a device, or `--speakers`.
 
 - **`ffmpeg`** can read files and decode, but not write, use the network, start programs, or
   reach the player.
@@ -490,13 +491,15 @@ this, because systemd ends all its processes together. That has not been tested 
 machine yet.
 
 Network control works only if the player uses a sound card directly, with a `--device`
-that begins with `plughw:`. With PulseAudio, PipeWire or `default` it stays off and says
+that begins with `plughw:`, or [sends to speakers](#several-speakers). With PulseAudio, PipeWire or `default` it stays off and says
 `lan_sound_not_direct`, because a sound server can start programs without these limits.
 
 These limits do not keep `ffmpeg` from reading your other files. If you start the player
 by hand, that includes the terminal in which `pair` shows a code. The command `pair` closes
 its memory to other programs, which makes a code harder to read there, not impossible. What
-it reads can only leave as sound.
+it reads can only leave as sound. **With `--speakers`, that sound goes through your local
+network unencrypted.** A music file that takes over `ffmpeg` could send your other files
+to any computer there this way.
 
 An older version of the player, for example after a rollback, accepts the pairings only
 at the address that was saved last. At any other one, its network control does not
@@ -552,6 +555,59 @@ file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the stat
 Never use the old folder or a backup of it again: they hold the old key. These steps only
 replace the key and the pairings. They do not undo anything else that such a file did as
 your user.
+
+### Several speakers
+
+This is for the same music on several speakers at the same time. Each speaker runs the
+[speaker program](speaker.md). How closely real speakers play together has not been
+measured.
+
+`--speakers` replaces `--device` and `--aplay`. It names this computer's own private IPv4
+address and a port from 1024 to 65534:
+
+```sh
+cassist-engine player serve --library /srv/music --ffmpeg /usr/bin/ffmpeg \
+  --speakers 192.168.1.20:5004
+```
+
+The player then plays nothing itself. It sends:
+
+- **The music** by multicast from that port to `239.255.67.83`, the same port: RTP, L16
+  stereo at 48 kHz, 5 ms in each packet, payload type 96, about 1.6 Mbit/s. Each packet
+  leaves about half a second before it is due. It does not pass a router.
+- **Answers about [the time](../engine/shared-time.md)** from the next port, here 5005.
+  They tell a speaker when each sample is due. From there, the player also sends lost
+  packets again to a speaker that asks: at most about as much as the music itself, for all
+  speakers together.
+
+While the player runs, it is one stream: `pause`, `seek`, `next` and the next file change
+only its content. Up to half a second that was already sent is still heard after a command,
+and `status` runs ahead of the sound by as much. Two seconds after the music ends, the
+player sends nothing until it plays again.
+
+What to know before you turn it on:
+
+- **Everyone in your local network can listen**, and can forge music or time for the
+  speakers. Nothing is encrypted. Use it only in a network that you trust.
+- **For now, do not run a speaker as the same user on this computer** if the player uses
+  `--state`, or if [`player source`](#audiobookshelf) has an Audiobookshelf key here. The
+  speaker's `aplay` plays sound that anyone in the network can forge. If it were taken over,
+  it could read these keys at a moment when they are open. [What to do instead](speaker.md#use).
+- **A music file that takes over `ffmpeg` could send your other files to everyone in the
+  network, as sound.** The limits that come with `--state` do not prevent that. Play only
+  files from sources that you trust.
+- Strangers in the network cannot control the player this way. It looks for at most eight
+  questions every 5 ms and answers none with more than it was asked, except that it sends lost music again. Music goes first. But
+  many questions of a stranger can keep your speakers from getting an answer.
+- A firewall on this computer must let UDP in on the second port.
+- A paused player goes on sending silence.
+- The player starts no `aplay` then, so what is said about `aplay` and the key does not
+  apply.
+- If the network fails, the player goes on and the packets are lost.
+- If the address does not belong to this computer, or a port is taken, the player does
+  not start: `speakers_unavailable`.
+- Many Wi-Fi networks handle multicast badly. Use a wired network.
+- The installer does not offer this yet.
 
 ### Different versions
 
@@ -610,8 +666,9 @@ only when its turn comes or shortly before, so files may change until then.
   always restarts.
 - Both discard audio already queued for the device, by starting the output again.
   Both keep a paused player paused, at the start of the chosen file.
-- `pause`, `resume` and `seek` act on the current file. A seek past its end moves on
-  to the next file. `stop` clears the queue.
+- `pause`, `resume` and `seek` act on the current file. A seek also discards audio already
+  queued for the device. Past the end of the file, it moves on to the next one. `stop` clears
+  the queue.
 - With nothing playing, `next` and `previous` are refused with `not_active`.
 
 A file that cannot be opened or decoded is skipped and noted in `status`. If it fails
@@ -743,7 +800,8 @@ Home Assistant does. If the source service does not run, the folder is still the
 opened.
 
 The service has the key and the network, and never opens the player's state folder. The
-player has neither key nor network. The installer does not start the service yet.
+player does not have that key and never connects to the server. The installer does not start
+the service yet.
 
 This was tried by hand with Audiobookshelf 2.39.0 and synthetic files. The automatic tests use
 a synthetic server.
@@ -764,9 +822,11 @@ file's extension:
 Any other codec fails with `decoder_failed`, even if the installed `ffmpeg`
 supports it.
 
-Pause sends silence and keeps the device open; stop releases it. Pause and seek
-take effect after audio already queued for the device. Once the last audio of a
-track has been rendered, pause no longer holds it and the track ends.
+Pause sends silence and keeps the device open; stop releases it. A pause takes effect after
+audio already queued for the device. A seek and another `play` discard that audio by starting
+the output again, like `next`. So the sound card is closed and opened again; whether a real
+card clicks then has not been tried. Once the last audio of a track has been rendered, pause
+no longer holds it and the track ends.
 
 A seek past the end counts as a normal end of track: the state becomes `stopped`,
 not `failed`. A seek beyond 7 days is refused with `invalid_position`. Seeking in
@@ -843,8 +903,9 @@ or that the system has no thread to spare. The other commands still work.
 
 ## Decisions
 
-**Output is local and unsynchronised.** This player does not join a broadcast,
-follow a shared clock or align with another endpoint. `renderedPositionMs` counts
+**Output is unsynchronised.** With a sound card, this player does not join a broadcast,
+follow a shared clock or align with another endpoint. With `--speakers`, it sends what the
+[speaker program](speaker.md) needs for that. `renderedPositionMs` counts
 audio the engine produced, not audio heard. Buffering in the output program, ALSA
 and the device is not measured, so `presentation` is `unknown`. No timing or
 synchronisation accuracy is claimed. Synchronised listening remains the job of

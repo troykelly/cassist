@@ -156,14 +156,14 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         names = [name.rpartition(".")[0] for name, _, _ in engine.TRACKS]
         self.assertEqual([track["title"] for track in await browse(**choice)], names)
 
-        async def pause(pitch, earlier=0):
+        async def pause(pitch):
             """Pause; the card got just as much of this track as the player says. Return that."""
             await self.call("media_pause")
             await self.until(lambda: self.state() == "paused")
             await self.until(lambda: engine.sound()[-20:] == [0] * 20)
             status, so_far = engine.status(), heard(pitch)
             self.assertEqual(status["state"], "paused")
-            self.assertAlmostEqual(so_far - earlier, status["renderedPositionMs"] / 1000, delta=near)
+            self.assertAlmostEqual(so_far, status["renderedPositionMs"] / 1000, delta=near)
             return so_far
 
         # The first one: a pause sends silence, and nothing is lost or heard twice.

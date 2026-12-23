@@ -13,7 +13,7 @@ use rustls::{
     StreamOwned,
 };
 use sha2::{Digest, Sha256};
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{io, sync::Arc};
 use tokio_tungstenite::tungstenite::{self, protocol::Role, Message, WebSocket};
 
 type Tls = StreamOwned<ClientConnection, TcpStream>;

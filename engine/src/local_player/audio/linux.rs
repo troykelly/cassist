@@ -26,9 +26,10 @@ use super::{
     board::{Board, Changes, View},
     handover::{Command, Completion, Handover, Place, Refused, Taken},
     length,
-    process::{output_error, Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
+    process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
-    Config, Error, Folder, Format, Opener, QueueStatus, State, Status, Track,
+    speakers::Speakers,
+    Config, Error, Folder, Format, Opener, QueueStatus, Sink, State, Status, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -162,9 +163,13 @@ impl Player {
         opener: Opener,
         timing: Timing,
     ) -> Result<Self, Error> {
-        if config.device == "hw" || config.device.starts_with("hw:") {
-            return Err(Error::UnsupportedDevice);
-        }
+        let speakers = match &config.sink {
+            Sink::Card { device, .. } if device == "hw" || device.starts_with("hw:") => {
+                return Err(Error::UnsupportedDevice);
+            }
+            Sink::Card { .. } => None,
+            Sink::Speakers(address) => Some(Speakers::start(*address)?),
+        };
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).map_err(|_| Error::Unavailable)?;
         let wake = EventFd::from_flags(EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
             .map_err(|_| Error::Unavailable)?;
@@ -190,6 +195,7 @@ impl Player {
             measured: 0,
             measurers: Arc::new(()),
             active: None,
+            speakers,
             opener,
             queue: None,
             opening: None,
@@ -366,14 +372,6 @@ impl Block {
         self.end = 0;
     }
 
-    /// Content rendered before a seek but not yet written becomes silence. It
-    /// keeps its length: those programme frames already passed.
-    fn silence_pending(&mut self) {
-        const OUTPUT_FRAME_BYTES: usize = CHANNELS * size_of::<i16>();
-        let whole = self.written.next_multiple_of(OUTPUT_FRAME_BYTES);
-        self.bytes[whole.min(self.end)..self.end].fill(0);
-    }
-
     fn encode(&mut self, samples: usize) {
         let (raw, _) = self.bytes.as_chunks_mut::<{ size_of::<i16>() }>();
         for (sample, raw) in self.rendered[..samples].iter().zip(raw) {
@@ -478,6 +476,8 @@ struct Owner {
     /// Shared with every thread that is reading a length, to count them.
     measurers: Arc<()>,
     active: Option<Active>,
+    /// They hear one stream for as long as the player runs.
+    speakers: Option<Speakers>,
     opener: Opener,
     /// Only while a folder is playing, and then `active` is present too.
     queue: Option<Queue>,
@@ -494,6 +494,7 @@ struct Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.active = None;
+        self.speakers = None;
         if thread::panicking() {
             self.board.update(|shown| {
                 shown.view.state = State::Failed;
@@ -603,9 +604,9 @@ impl Owner {
     fn play(&mut self, track: Track) {
         self.forget_queue();
         self.show(&track.label, None, 0);
-        let output = self.active.take().map(|active| (active.output, active.fed));
+        let old = self.active.take();
         if let Err(error) = self
-            .begin_output(false, output)
+            .begin_output(false, old)
             .and_then(|()| self.begin(track, 0))
         {
             self.fail(error);
@@ -621,8 +622,8 @@ impl Owner {
         self.start_ms = start_ms;
         self.show(&queue.label(index), Some(queue.status()), start_ms);
         self.queue = Some(queue);
-        let output = self.active.take().map(|active| (active.output, active.fed));
-        if let Err(error) = self.begin_output(false, output) {
+        let old = self.active.take();
+        if let Err(error) = self.begin_output(false, old) {
             self.fail(error);
         }
     }
@@ -759,7 +760,7 @@ impl Owner {
             queue.go_on();
         }
         if let Err(error) = self
-            .begin_output(active.paused, Some((active.output, active.fed)))
+            .begin_output(active.paused, Some(active))
             .and_then(|()| self.begin(track, position_ms))
         {
             self.fail(error);
@@ -767,29 +768,22 @@ impl Owner {
         Ok(())
     }
 
-    /// Keeps a live output; one already draining to its end must be replaced.
-    /// With it comes whether it has been given something to play.
-    fn begin_output(&mut self, paused: bool, output: Option<(Output, bool)>) -> Result<(), Error> {
+    /// Discards what the old output still holds, which would otherwise be heard first. It
+    /// is gone before the next one needs the device. One that was given nothing yet has
+    /// nothing to discard. It is kept, so that a burst of seeks or plays does not start one
+    /// each. While paused, each seek does, because silence is sent at once.
+    fn begin_output(&mut self, paused: bool, old: Option<Active>) -> Result<(), Error> {
         self.decoded.clear();
-        let (output, fed) = match output.filter(|(output, _)| !output.is_draining()) {
-            Some((output, true)) => {
-                self.block.silence_pending();
-                (output, true)
-            }
-            // What was rendered for it was never written, so nobody misses it.
-            Some((output, false)) => {
-                self.block.clear();
-                (output, false)
-            }
-            None => {
-                self.block.clear();
-                (Output::spawn(&self.epoll, &self.config)?, false)
-            }
+        self.block.clear();
+        let unused = old.filter(|active| !active.fed);
+        let output = match unused {
+            Some(active) => active.output,
+            None => Output::spawn(&self.epoll, &self.config, self.speakers.as_ref())?,
         };
         self.active = Some(Active {
             paused,
             output,
-            fed,
+            fed: false,
             draining: None,
             blocked: None,
             source: None,
@@ -1335,13 +1329,14 @@ impl Owner {
         let Some(active) = self.active.as_mut() else {
             return Ok(None);
         };
-        match active.output.exit_status() {
-            Ok(Some(status)) if status.success() => {
+        match active.output.has_drained() {
+            Ok(true) => {
                 self.end();
                 Ok(None)
             }
-            Ok(None) if since.elapsed() < DRAIN_LIMIT => Ok(Some(EXIT_POLL)),
-            status => Err(output_error(status.ok().flatten())),
+            Ok(false) if since.elapsed() < DRAIN_LIMIT => Ok(Some(EXIT_POLL)),
+            Ok(false) => Err(Error::OutputFailed),
+            Err(error) => Err(error),
         }
     }
 

@@ -6,6 +6,7 @@
 //! position reported here is what was *rendered*: up to about a third of a
 //! second of it can still be queued in the output pipe, `aplay` and ALSA.
 
+use crate::speaker_stream::Address;
 use std::{
     fs::File,
     os::fd::OwnedFd,
@@ -23,24 +24,37 @@ mod length;
 mod linux;
 mod process;
 mod queue;
+mod speakers;
 #[cfg(test)]
 mod tests;
 
-/// Absolute tool paths and the ALSA device name passed to `aplay -D`. Raw
-/// `hw:` devices are refused: on one without 48 kHz, `aplay` only warns and
-/// plays at the wrong speed. `plughw:` converts, and only when needed.
 pub(super) struct Config {
+    /// An absolute path, as is that of `aplay`.
     pub(super) ffmpeg: PathBuf,
-    pub(super) aplay: PathBuf,
-    pub(super) device: String,
+    pub(super) sink: Sink,
     pub(super) helpers: Helpers,
+}
+
+/// Where the sound goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Sink {
+    /// The ALSA device name is passed to `aplay -D`. Raw `hw:` devices are
+    /// refused: on one without 48 kHz, `aplay` only warns and plays at the wrong
+    /// speed. `plughw:` converts, and only when needed.
+    Card { aplay: PathBuf, device: String },
+    /// To speakers on the network. No other program is involved.
+    Speakers(Address),
 }
 
 impl Config {
     /// Without a sound server or anything else that can load modules for its clients.
-    /// Those would run without any limits.
+    /// Those would run without any limits. The player itself sends to speakers, so
+    /// for them there is not even an `aplay`.
     pub(super) fn is_direct(&self) -> bool {
-        self.device.starts_with("plughw:")
+        match &self.sink {
+            Sink::Card { device, .. } => device.starts_with("plughw:"),
+            Sink::Speakers(_) => true,
+        }
     }
 }
 
@@ -201,6 +215,8 @@ pub(super) enum Error {
     /// Its limits could not be set, so it was not started.
     OutputLimits,
     OutputFailed,
+    /// The network address for speakers cannot be used.
+    SpeakersUnavailable,
     /// A track of a folder could not be opened, for this reason.
     Library(&'static str),
     Internal,
@@ -222,6 +238,7 @@ impl Error {
             Self::OutputUnavailable => "output_unavailable",
             Self::OutputLimits => "output_limits",
             Self::OutputFailed => "output_failed",
+            Self::SpeakersUnavailable => "speakers_unavailable",
             Self::Library(category) => category,
             Self::Internal => "internal",
         }
@@ -231,4 +248,26 @@ impl Error {
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use linux::{Player, MAX_POSITION_MS};
-pub(super) use process::{have_limits, try_limits};
+pub(super) use process::{have_limits, output_error, try_limits};
+
+#[cfg(test)]
+mod sink_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_card_by_its_own_name_and_speakers_are_direct() {
+        let config = |sink| Config {
+            ffmpeg: "/nonexistent".into(),
+            sink,
+            helpers: Helpers::default(),
+        };
+        let card = |device: &str| Sink::Card {
+            aplay: "/nonexistent".into(),
+            device: device.into(),
+        };
+        let speakers = Address::new("127.0.0.1:5004".parse().unwrap()).unwrap();
+        assert!(config(Sink::Speakers(speakers)).is_direct());
+        assert!(config(card("plughw:0")).is_direct());
+        assert!(!config(card("default")).is_direct());
+    }
+}

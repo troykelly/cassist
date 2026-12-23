@@ -521,7 +521,7 @@ fn refused(command: Command, error: &str) -> String {
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
 --lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
-Its --device must begin with plughw:."
+Its --device must begin with plughw:. With --speakers, it needs no --device."
                 .into()
         }
         "lan_starting" => {
@@ -833,7 +833,9 @@ To use network control again:
 2. To see the cards, run: aplay -L
 3. Start the player with a new, empty state folder, and with --device and a name
    from that list that begins with plughw:. Other programs cannot use that card
-   at the same time. If it has --lan-listener none, use --lan-address instead.
+   at the same time. A player that sends to speakers on the network, with
+   --speakers, needs no card. If it has --lan-listener none, use --lan-address
+   instead.
 4. On each device, remove the player, then pair it again.",
             ),
         ),
