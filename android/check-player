@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Runs the app's Java connection code against the real player, on this computer only.
+#   android/check-player PATH/cassist-engine [--ffmpeg /usr/bin/ffmpeg]
+# Without --ffmpeg, a stand-in from engine/tests/local_player.rs decodes. With it, that
+# ffmpeg makes and decodes real FLAC, MP3 and M4A files. The sound card is always a stand-in.
+set -euo pipefail
+umask 077
+repo=$(cd "$(dirname "$0")/.." && pwd)
+fail() { printf 'check-player: %s\n' "$1" >&2; exit 1; }
+case $# in
+    1) ffmpeg= ;;
+    3) [ "$2" = --ffmpeg ] || fail 'the only option is --ffmpeg PATH'; ffmpeg=$(realpath -e -- "$3") ;;
+    *) fail 'needs the path of a built cassist-engine' ;;
+esac
+engine=$(realpath -e -- "$1")
+# The player's own checks and the clean-up below go by this name and path.
+[ "$(basename -- "$engine")" = cassist-engine ] && [ -x "$engine" ] || fail 'the program must be called cassist-engine'
+
+root=$(mktemp -d /tmp/cassist-android-player.XXXXXXXX)
+case "$root" in /tmp/cassist-android-player.????????) ;; *) exit 1 ;; esac
+[ "$(realpath -- "$root")" = "$root" ]
+test_pid='' holder=''
+
+# Is this process still ours? A number alone could belong to another one by now.
+runs() { [ -n "$1" ] && [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$2" ]; }
+end() {
+    runs "$1" "$2" || return 0
+    kill -CONT "$1" 2>/dev/null || true
+    kill -TERM "$1" 2>/dev/null || true
+    for _ in {1..100}; do runs "$1" "$2" || return 0; sleep 0.05; done
+    kill -KILL "$1" 2>/dev/null || true
+    for _ in {1..100}; do runs "$1" "$2" || return 0; sleep 0.05; done
+    printf 'check-player: process %s did not end\n' "$1" >&2
+}
+clean_up() {
+    local status=$?
+    trap '' HUP INT TERM
+    if [ -n "$test_pid" ]; then
+        # Our own child, not yet waited for: so its number is still its own.
+        kill -TERM "$test_pid" 2>/dev/null || true
+        wait "$test_pid" 2>/dev/null || true
+    fi
+    # The kernel ends the player together with the Java process. This is the second lock.
+    if [ -f "$root/player.pid" ]; then end "$(cat "$root/player.pid")" "$engine"; fi
+    end "$holder" "$sleeper"
+    rm -rf -- "${root:?}"
+    exit "$status"
+}
+sleeper=$(realpath -e -- "$(command -v sleep)")
+trap clean_up EXIT
+trap 'exit 1' HUP INT TERM
+
+main="$repo/android/app/src/main/java/app/cassist/android"
+player="$repo/android/app/src/player/java/app/cassist/android"
+mkdir "$root/classes"
+javac --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$root/classes" \
+    "$main"/{WatchSocket,WatchJson,SessionWatch,LibraryBrowse,QueueCommand}.java \
+    "$main"/{ConnectionRoutePolicy,DirectLocalSession,SelectionEvents,PairingClient,LocalOrigin}.java \
+    "$player"/{Player,PairingCode,PlayerLink}.java "$repo/android/player-tests/RealPlayerTest.java"
+
+mkdir "$root"/{home,run,state,bin,library} "$root/library"/{album,many}
+cat > "$root/bin/aplay" <<'PY'
+#!/usr/bin/python3 -ISB
+# Stand-in for a sound card: takes sound at its real speed, with 0.2 s of buffer.
+import sys, time
+due = time.monotonic()
+while block := sys.stdin.buffer.read1(9600):
+    now = time.monotonic()
+    due = max(due, now - 0.2) + len(block) / 192000
+    if due - now > 0.2:
+        time.sleep(due - now - 0.2)
+PY
+chmod 700 "$root/bin/aplay"
+names=('album/1 synthetic first.flac' 'album/2 synthetic second.mp3' 'album/3 synthetic third.m4a' 'synthetic single.flac')
+if [ -z "$ffmpeg" ]; then
+    printf 'Decoder: stand-in\n'
+    python3 -ISB - "$repo/engine/tests/local_player.rs" "$root/bin/ffmpeg" <<'PY'
+import pathlib, re, sys
+source, target = map(pathlib.Path, sys.argv[1:])
+[script] = re.findall(r'^const CONFINED_FFMPEG: &str = r#"(.*?)"#;$', source.read_text("utf-8"), re.M | re.S)
+target.write_text(script, "utf-8")
+target.chmod(0o700)
+PY
+    ffmpeg="$root/bin/ffmpeg"
+    # Its tracks hold their number of frames: here ten minutes.
+    for name in "${names[@]}"; do printf 28800000 > "$root/library/$name"; done
+else
+    printf 'Decoder: real ffmpeg\n'
+    tone=200
+    for name in "${names[@]}"; do
+        # Ten minutes, so that no track ends while the test runs. Few samples keep them small.
+        "$ffmpeg" -nostdin -loglevel error -f lavfi -i "sine=frequency=$tone:sample_rate=16000:duration=600" \
+            "$root/library/$name"
+        tone=$((tone + 100))
+    done
+fi
+# These are only listed, never played.
+for number in {001..150}; do printf 48000 > "$root/library/many/synthetic $number.flac"; done
+
+# A network of its own, with nothing but this computer in it.
+enter=() address=192.168.77.20:8443
+# shellcheck disable=SC2016 # The inner shell expands $$. The sleep ends by itself at last.
+exec {ready}< <(exec unshare --map-current-user --keep-caps -n sh -ec '
+    PATH=$PATH:/usr/sbin:/sbin
+    ip link set lo up
+    ip link add d0 type dummy
+    ip addr add 192.168.77.20/24 dev d0
+    ip link set d0 up
+    echo $$
+    exec sleep 900 > /dev/null' 2> /dev/null)
+if read -r -t 20 -u "$ready" holder; then
+    # It wrote its number just before it became the sleep.
+    for _ in {1..100}; do runs "$holder" "$sleeper" && break; sleep 0.05; done
+    enter=(nsenter --preserve-credentials -U -n -t "$holder" --)
+    "${enter[@]}" true 2> /dev/null || enter=()
+fi
+exec {ready}<&-
+if [ ${#enter[@]} -gt 0 ]; then
+    printf 'Network: private\n'
+else
+    address=127.0.0.1:$(python3 -ISc 'import socket; s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    printf 'Network: 127.0.0.1, because this computer allows no private network\n'
+fi
+
+# In the background, so that a signal is handled at once.
+timeout --kill-after=10s 600s "${enter[@]}" java -Xmx128m -cp "$root/classes" \
+    app.cassist.android.RealPlayerTest "$engine" "$root" "$address" "$ffmpeg" < /dev/null &
+test_pid=$!
+result=0
+wait "$test_pid" || result=$?
+test_pid=
+[ "$result" = 0 ] || fail "the test failed ($result)"
