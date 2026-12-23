@@ -105,10 +105,10 @@ impl Restore<'_> {
         format!("cassist-restore 1 {choice} {id}\n").into_bytes()
     }
 
-    /// Call it only with the locks of the runtime folder held, so that no player
-    /// and no helper runs. `state` must exist. It is closed after a success.
+    /// `state` must exist. It is closed after a success.
     pub(in crate::local_player) fn run(
         &self,
+        _stopped: &Stopped,
         state: &Path,
         owner: u32,
     ) -> Result<Restored, Failed> {

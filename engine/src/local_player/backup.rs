@@ -8,7 +8,7 @@ pub(super) mod command;
 pub(super) mod restore;
 mod source;
 pub(super) mod spool;
-mod stopped;
+pub(super) mod stopped;
 pub(super) mod target;
 
 use super::identity::Exported;

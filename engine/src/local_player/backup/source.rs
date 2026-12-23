@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Reads the file of a backup.
 
-use super::{Archive, MAX_FILE};
+use super::{stopped::Stopped, Archive, MAX_FILE};
 use nix::fcntl::OFlag;
 use std::{
     fs::{File, OpenOptions, Permissions},
@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 /// before, for example because it is a copy, or because this was killed once. A file
 /// that is no backup keeps its mode.
 pub(in crate::local_player) fn read(
+    _stopped: &Stopped,
     path: &Path,
     owner: u32,
 ) -> Result<(Archive, [u8; 32]), &'static str> {
@@ -71,6 +72,7 @@ mod tests {
 
     #[test]
     fn reads_a_shut_file_and_leaves_it_shut() {
+        let stopped = Stopped::pretend();
         let scratch = Scratch::new();
         let owner = current_user().unwrap();
         let path = scratch.0.join("player.backup");
@@ -85,16 +87,19 @@ mod tests {
         fs::write(&path, &*archive.encode().unwrap()).unwrap();
         for mode in [0, 0o400, 0o600] {
             fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
-            let found = read(&path, owner).map(|(found, _)| found.time);
+            let found = read(&stopped, &path, owner).map(|(found, _)| found.time);
             assert_eq!(found, Ok(archive.time));
             assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0);
         }
-        let error = |name: &str| read(&scratch.0.join(name), owner).err();
+        let error = |name: &str| read(&stopped, &scratch.0.join(name), owner).err();
         assert_eq!(error("missing"), Some("backup_file_missing"));
         assert_eq!(error(""), Some("backup_file_unreadable"));
         symlink(&path, scratch.0.join("link")).unwrap();
         assert_eq!(error("link"), Some("backup_file_unreadable"));
-        assert_eq!(read(&path, owner + 1).err(), Some("backup_file_unreadable"));
+        assert_eq!(
+            read(&stopped, &path, owner + 1).err(),
+            Some("backup_file_unreadable")
+        );
         let letter = scratch.0.join("letter");
         fs::write(&letter, "something else entirely").unwrap();
         fs::set_permissions(&letter, Permissions::from_mode(0o644)).unwrap();

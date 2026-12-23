@@ -66,8 +66,8 @@ fn restore(args: impl Iterator<Item = OsString>) -> Result<String, String> {
     let owner = current_user().map_err(refused)?;
     // First, also if this only explains: the file can be read for a moment below, and
     // no helper of a player may run then.
-    let _stopped = Stopped::new().map_err(refused)?;
-    let (archive, id) = read(&options.file, owner).map_err(refused)?;
+    let stopped = Stopped::new().map_err(refused)?;
+    let (archive, id) = read(&stopped, &options.file, owner).map_err(refused)?;
     let (Some(state), Some(with_pairings)) = (&options.state, options.with_pairings) else {
         return Err(choices(&options.file, &archive));
     };
@@ -100,7 +100,7 @@ fn restore(args: impl Iterator<Item = OsString>) -> Result<String, String> {
         with_pairings,
         id,
     }
-    .run(state, owner)
+    .run(&stopped, state, owner)
     .map_err(|failed| match failed.is_begun {
         true => begun(failed.error.category()),
         false => refused(failed.error.category()),

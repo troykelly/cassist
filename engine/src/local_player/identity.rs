@@ -12,7 +12,7 @@
 //! ring's own copies, here and in the TLS server, cannot be wiped.
 #![allow(dead_code, reason = "only Debug reads the errno in an error")]
 
-use super::server::thread_builder;
+use super::{backup::stopped::Stopped, server::thread_builder};
 use nix::{
     errno::Errno,
     fcntl::{fcntl, open, openat, renameat, AtFlags, FcntlArg, FdFlag, Flock, FlockArg, OFlag},
@@ -580,7 +580,11 @@ fn fingerprint(pairings: Option<&[u8]>) -> String {
 /// What a backup holds, of a folder that no player uses. Makes no
 /// key, at most the folder for the pairings, and does not
 /// touch a folder without a key: it may be another one, named by mistake.
-pub(super) fn export_stopped(state: &Path, owner: u32) -> Result<(Folder, Exported), Error> {
+pub(super) fn export_stopped(
+    _stopped: &Stopped,
+    state: &Path,
+    owner: u32,
+) -> Result<(Folder, Exported), Error> {
     let path: PathBuf = state.components().collect();
     let found = open(&path, FOLDER, Mode::empty()).map_err(|error| match error {
         Errno::ENOENT => Error::StateMissing,

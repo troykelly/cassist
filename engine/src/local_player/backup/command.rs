@@ -77,7 +77,7 @@ fn from_folder(path: &Path, state: &Path) -> Result<Archive, String> {
     {
         return Err("backup_inside_state".into());
     }
-    let _stopped = Stopped::new()?;
+    let stopped = Stopped::new()?;
     // First, so that the key is not read in vain.
     let target = Target::new(path)?;
     let time = unix_now();
@@ -85,7 +85,8 @@ fn from_folder(path: &Path, state: &Path) -> Result<Archive, String> {
     if time < EARLIEST_CLOCK {
         return Err("clock_not_set".into());
     }
-    let (opened, content) = export_stopped(state, owner).map_err(identity::Error::category)?;
+    let (opened, content) =
+        export_stopped(&stopped, state, owner).map_err(identity::Error::category)?;
     let archive = Archive { time, content };
     if let Some(stored) = &archive.content.pairings {
         pairings_of(stored, &archive.content.key).map_err(identity::Error::category)?;

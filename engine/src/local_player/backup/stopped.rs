@@ -4,6 +4,9 @@
 use crate::local_player::{identity, protocol::socket_directory};
 use std::{fs::File, time::Duration};
 
+/// Whoever gives a file or folder with a key more rights for a moment has to show
+/// this, or hold the same locks as `Lan::claim`.
+///
 /// While this exists, no player can start: it says that another one is running. And
 /// no helper of an earlier one is left that has the locks.
 pub(in crate::local_player) struct Stopped {
@@ -28,6 +31,18 @@ impl Stopped {
             _player: player,
             _helpers: helpers,
         })
+    }
+}
+
+#[cfg(test)]
+impl Stopped {
+    /// For tests on a scratch folder, which no player knows.
+    pub(in crate::local_player) fn pretend() -> Self {
+        let open = || File::open("/dev/null").unwrap();
+        Self {
+            _player: open(),
+            _helpers: open(),
+        }
     }
 }
 

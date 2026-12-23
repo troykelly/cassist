@@ -47,7 +47,9 @@ impl Backup {
 
     fn run(&self, state: &Synthetic, with_pairings: bool) -> Result<Restored, Error> {
         let user = current_user().unwrap();
-        let run = self.restore(with_pairings).run(&state.path(""), user);
+        let run = self
+            .restore(with_pairings)
+            .run(&Stopped::pretend(), &state.path(""), user);
         run.map_err(|failed| failed.error)
     }
 }
@@ -351,7 +353,9 @@ fn a_failure_with_the_key_in_place_closes_the_folder() {
     let state = Synthetic::new();
     fault::start(Some((renamed.unwrap() + 1, Fault::Fail(Errno::EIO))));
     let user = current_user().unwrap();
-    let failed = backup.restore(true).run(&state.path(""), user);
+    let failed = backup
+        .restore(true)
+        .run(&Stopped::pretend(), &state.path(""), user);
     fault::finish();
     let error = Error::Unavailable(Errno::EIO);
     let is_begun = true;
@@ -377,13 +381,16 @@ fn refuses_what_does_not_fit_and_touches_nothing() {
             failed.error
         })
     };
-    assert_eq!(error(mixed.run(&state.path(""), user)), refused);
+    assert_eq!(
+        error(mixed.run(&Stopped::pretend(), &state.path(""), user)),
+        refused
+    );
     let damaged = Zeroizing::new(b"no key".to_vec());
     let damaged = Restore {
         key: &damaged,
         ..backup.restore(false)
     };
-    let damaged = error(damaged.run(&state.path(""), user));
+    let damaged = error(damaged.run(&Stopped::pretend(), &state.path(""), user));
     assert_eq!(damaged, Err(Error::KeyDamaged));
     assert_eq!(fs::read_dir(state.path("")).unwrap().count(), 0);
 
@@ -393,7 +400,11 @@ fn refuses_what_does_not_fit_and_touches_nothing() {
     let used = open_when_free(&state.path(""), user, Access::Closed, || true).unwrap();
     assert_eq!(backup.run(&state, true), Err(Error::InUse));
     drop(used);
-    let missing = error(backup.restore(true).run(&state.path("missing"), user));
+    let missing = error(backup.restore(true).run(
+        &Stopped::pretend(),
+        &state.path("missing"),
+        user,
+    ));
     assert!(matches!(
         missing,
         Err(Error::StateMissing | Error::UnsafeDirectory)
