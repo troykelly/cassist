@@ -71,5 +71,5 @@ jobs:
           test -x /usr/bin/ffmpeg
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - name: Decode with limits, and start the player
+      - name: Try to get past the limits, decode with them, and start the player
         run: exec bin/check-confined-ffmpeg
