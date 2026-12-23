@@ -684,7 +684,8 @@ impl Lan {
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // Before the store saves the address. It may be mistyped, or systemd
-            // can listen on one that this computer lacks.
+            // can listen on one that this computer lacks. The installed service cannot
+            // tell: there, only the installer looks, at `lan on` and in its `status`.
             if is_ours(address.ip()) == Some(false) {
                 return Err(ADDRESS_MISSING);
             }

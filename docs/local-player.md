@@ -266,6 +266,9 @@ pairing, so remove the old one with `unpair` afterwards.
 After an address change, `paired` shows a note about it until the player stops. No later
 start repeats it, and it can be missing if a start was interrupted or failed.
 
+If you use the installer, only its own `status` notices that this computer has lost its address.
+`cassist-engine player status` still says that network control is on.
+
 Never run two players with copies of the same state folder. They have the same key, so a
 device cannot tell them apart, and a device that you remove from one stays paired with the
 other.
