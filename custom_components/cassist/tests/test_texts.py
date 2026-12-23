@@ -2,6 +2,7 @@
 
 import json
 import re
+import struct
 import unittest
 from pathlib import Path
 
@@ -112,6 +113,21 @@ class TextsTest(unittest.TestCase):
         self.assertEqual(manifest["iot_class"], "local_push")
         self.assertEqual(manifest["integration_type"], "device")
         self.assertEqual((manifest["domain"], manifest["config_flow"]), ("cassist", True))
+
+    def test_brand_images_are_what_home_assistant_asks_for(self):
+        sizes = {}
+        for path in (HERE / "brand").iterdir():
+            head = path.read_bytes()[:26]
+            self.assertEqual((head[:8], head[12:16], head[25]), (b"\x89PNG\r\n\x1a\n", b"IHDR", 6), path.name)
+            sizes[path.name] = struct.unpack(">II", head[16:24])
+        self.assertEqual(sizes.keys(), {
+            f"{dark}{name}{scale}.png" for dark in ("", "dark_") for name in ("icon", "logo") for scale in ("", "@2x")})
+        for name, (width, height) in sizes.items():
+            size = 512 if "@2x" in name else 256
+            if "icon" in name:
+                self.assertEqual((width, height), (size, size), name)
+            else:
+                self.assertTrue(size // 2 <= height <= size and width > height, name)
 
     def test_manifest_accepts_the_tested_dependencies(self):
         manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
