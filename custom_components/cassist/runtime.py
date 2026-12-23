@@ -235,7 +235,8 @@ class PlayerRuntime:
         elif (ended := await self._wait_turn(link, command.kind, person)) is not None:
             return ended
         # Nothing can have been sent after an open Stop, so its answer serves a
-        # second one as well. The same is true of a pause.
+        # second one as well. The same is true of a pause, as far as our own
+        # commands go: another device could have resumed in that short time.
         task = self._commands.get("stop") if stop else self._open("pause") if command.kind == "pause" else None
         if task is None:
             if self._commands and not stop:
@@ -250,11 +251,11 @@ class PlayerRuntime:
         """Wait for what must not get in the way; return a reply if this may not be sent any more.
 
         Whoever presses a button knows nothing of a volume under way. And a pause
-        must not be lost while the player still looks for a book, or the book
-        would start in the middle of a phone call.
+        must not be lost behind any other command, least of all while the player
+        still looks for a book: it would start in the middle of a phone call.
         """
         epoch, stops = self._guard.epoch, self._stops
-        while (before := self._volume_task or (self._open("play") if kind == "pause" else None)) is not None:
+        while (before := self._volume_task or (self._in_the_way() if kind == "pause" else None)) is not None:
             await asyncio.wait([before])
             if stops != self._stops:
                 # Only a Stop that worked makes this needless.
@@ -266,6 +267,10 @@ class PlayerRuntime:
             if epoch != self._guard.epoch:
                 raise self._undecided(person)
         return None
+
+    def _in_the_way(self) -> asyncio.Task[Reply] | None:
+        """What a pause waits for: everything but a pause, whose answer it shares."""
+        return None if self._other == "pause" else self._commands.get("other")
 
     def _open(self, kind: str) -> asyncio.Task[Reply] | None:
         """The command of this kind that has no reply yet."""
