@@ -1316,6 +1316,8 @@ fn a_computer_that_is_busy_at_the_start_gets_network_control_later() {
     fs::remove_dir_all(fixture.runtime.join("cassist")).unwrap();
     start_slowly(&mut fixture);
     assert_eq!(fixture.status()["volume"], 35);
+    // Only then can the test tell the music from its sound.
+    fixture.accept(&["volume", "100"]);
     fixture.play_long_track();
     let (paired, _, stderr) = fixture.client(&["pair"]);
     assert!(!paired);

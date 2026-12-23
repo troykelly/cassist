@@ -991,10 +991,10 @@ fn a_later_trial_that_fails_is_the_last_one() {
         },
         ..not_possible
     };
-    block_on(async {
-        for system in [not_possible, unclear] {
-            let home = Home::new();
-            TRIALS.store(0, Ordering::Relaxed);
+    for system in [not_possible, unclear] {
+        let home = Home::new();
+        TRIALS.store(0, Ordering::Relaxed);
+        block_on(async {
             let lan = Arc::new(home.player(&home.runtime.0, system));
             let helpers = lan.claim(&audio("plughw:0")).await;
             with_running(&lan, async {
@@ -1009,8 +1009,8 @@ fn a_later_trial_that_fails_is_the_last_one() {
             assert_eq!(claim_failure(&lan), Some(HELPERS_UNCLEAR));
             assert_eq!(count(&helpers), 2);
             assert!(unclaimed(&home.scratch.0, home.owner).is_err());
-        }
-    });
+        });
+    }
 }
 
 /// It begins only when no track is being opened, and ends with the player.
