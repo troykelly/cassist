@@ -16,7 +16,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     ops::Range,
     os::fd::OwnedFd,
     os::unix::{
@@ -35,6 +35,10 @@ use std::{
 
 #[path = "local_player/network.rs"]
 mod network;
+#[path = "local_player/source.rs"]
+mod source;
+#[path = "local_player/speakers.rs"]
+mod speakers;
 
 const LIMIT: Duration = Duration::from_secs(20);
 const DEVICE: &str = "plughw:stub";
@@ -97,12 +101,13 @@ log("pids", str(os.getpid()))
 "#;
 
 /// A track holds its length in frames, or `stall` and the frames to produce
-/// before hanging; anything else fails to decode. Each frame carries its index:
-/// the low 14 bits on the left, the rest plus one on the right.
+/// before hanging; anything else fails to decode. `fLaC ` may come first. Each
+/// frame carries its index: the low 14 bits on the left, the rest plus one on the
+/// right.
 const FFMPEG: &str = r#"
 log("ffmpeg.log", " ".join(args))
 with open(args[args.index("-i") + 1].removeprefix("file:")) as track:
-    text = track.read()
+    text = track.read().removeprefix("fLaC ")
 stall = text.startswith("stall ")
 text = text.removeprefix("stall ")
 if not text.isdigit():
@@ -209,6 +214,8 @@ struct Fixture {
     /// `XDG_RUNTIME_DIR`.
     runtime: PathBuf,
     server: Option<Child>,
+    /// Where to send the music, instead of starting the stub output.
+    speakers: Option<SocketAddr>,
     /// Further options for the server.
     options: Vec<String>,
     /// Passed to the next server as systemd does it: once for each of these
@@ -235,6 +242,7 @@ impl Fixture {
             runtime: PathBuf::from("/dev/shm").join(root.file_name().unwrap()),
             root,
             server: None,
+            speakers: None,
             options: Vec::new(),
             passed: Cell::new(None),
             reports_fail: false,
@@ -350,6 +358,11 @@ impl Fixture {
         } else {
             Stdio::piped()
         };
+        let mut sink = vec!["--device".into(), device.into()];
+        sink.extend(["--aplay".into(), self.path("aplay").into_os_string()]);
+        if let Some(speakers) = self.speakers {
+            sink = vec!["--speakers".into(), speakers.to_string().into()];
+        }
         Command::new("/usr/bin/python3")
             .args(["-ISB", "-c", LAUNCH])
             .arg(std::process::id().to_string())
@@ -358,11 +371,9 @@ impl Fixture {
             .arg(env!("CARGO_BIN_EXE_cassist-engine"))
             .args(["player", "serve", "--library"])
             .arg(self.path("library"))
-            .args(["--device", device])
             .arg("--ffmpeg")
             .arg(self.path("ffmpeg"))
-            .arg("--aplay")
-            .arg(self.path("aplay"))
+            .args(sink)
             .args(&self.options)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .stdin(stdin)
@@ -774,7 +785,7 @@ fn plays_pauses_resumes_seeks_and_stops() {
     let decoders = fixture.lines("ffmpeg.log");
     assert_eq!(decoders.len(), 2);
     assert!(decoders[1].contains("-ss 90.000 "));
-    // The next seek silences what the output has not taken yet.
+    // The next seek discards what the output has not played yet.
     fixture.wait("sound after the seek", |fixture| {
         let runs = fixture.runs(0);
         runs.last().is_some_and(|run| run.start == 90_000 * 48)
@@ -901,7 +912,8 @@ fn plays_a_folder_in_natural_order() {
     assert_eq!(runs[0].start, 0);
     let end: u64 = LONG.parse().unwrap();
     assert_eq!(runs[1..], [end - 48_000..end, 0..30_000, 0..24_000]);
-    assert_eq!(fixture.lines("aplay.log").len(), 1);
+    // Only the seek started it again.
+    assert_eq!(fixture.lines("aplay.log").len(), 2);
 
     // Too long to be over before the next command comes.
     fixture.track("album/2.MP3", LONG);
