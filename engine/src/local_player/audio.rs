@@ -120,6 +120,7 @@ pub(super) struct Folder {
     /// The directory holds more than was read into `names`.
     pub(super) truncated: bool,
     /// Holds a lock that keeps a copy from being removed while it plays.
+    #[allow(dead_code, reason = "held for its lock")]
     pub(super) in_use: Option<File>,
 }
 
