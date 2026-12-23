@@ -11,4 +11,7 @@
     <color name="on_primary">#FFFFFF</color>
     <!-- The same in both themes: the launcher does not follow the app. -->
     <color name="launcher_background">#DDF78A</color>
+    <color name="panel">#FFFFFF</color>
+    <color name="warning">#7A4A00</color>
+    <color name="ripple">#334E8178</color>
 </resources>

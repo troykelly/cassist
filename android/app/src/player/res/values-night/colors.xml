@@ -8,4 +8,6 @@
     <color name="accent">#A6E5D8</color>
     <color name="primary">#DDF78A</color>
     <color name="on_primary">#172107</color>
+    <color name="panel">#1A2731</color>
+    <color name="warning">#FFD394</color>
 </resources>

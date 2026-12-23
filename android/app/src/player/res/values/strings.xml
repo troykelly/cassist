@@ -7,4 +7,33 @@
     <string name="not_ready_title">Not ready yet</string>
     <string name="not_ready_text">This test version cannot connect to a music player.</string>
     <string name="connection_footer">Local setup will not need internet.</string>
+    <string name="playing_title">Now playing</string>
+    <string name="queue_place">Track %1$d of %2$d in this folder</string>
+    <string name="queue_place_cut">Track %1$d of %2$d. The folder holds more.</string>
+    <string name="state_playing">Playing</string>
+    <string name="state_paused">Paused</string>
+    <string name="state_last_known">Last known state</string>
+    <string name="position">POSITION</string>
+    <string name="position_last">LAST KNOWN POSITION</string>
+    <string name="position_unknown_length">Length unknown</string>
+    <string name="position_spoken">%1$s of %2$s</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="next">Next</string>
+    <string name="previous">Previous</string>
+    <string name="stop">Stop</string>
+    <string name="nothing_title">Nothing playing</string>
+    <string name="nothing_text">The player is ready. Choose music to start.</string>
+    <string name="checking_title">Checking playback…</string>
+    <string name="checking_text">Asking the player what it is doing.</string>
+    <string name="view_only_title">View only</string>
+    <string name="view_only_text">This phone can see what is playing, but cannot change it.</string>
+    <string name="waiting_title">No connection</string>
+    <string name="waiting_text">Trying again. The music may still be playing. Nothing you chose before is sent again.</string>
+    <string name="unconfirmed_title">Not confirmed</string>
+    <string name="unconfirmed_text">The player did not confirm your last action. Check what is playing before you try again.</string>
+    <plurals name="skipped">
+        <item quantity="one">%1$d file was skipped. The last one was “%2$s”.</item>
+        <item quantity="other">%1$d files were skipped. The last one was “%2$s”.</item>
+    </plurals>
 </resources>

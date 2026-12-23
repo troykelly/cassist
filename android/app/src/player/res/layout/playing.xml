@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Boards 03 to 05 of the LAN controller and 09 of the library, commits 15c50bd0 and f26c6054. -->
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true"
+    android:fitsSystemWindows="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="20dp">
+
+        <TextView
+            android:id="@+id/heading"
+            style="@style/Text"
+            android:accessibilityHeading="true"
+            android:text="@string/playing_title"
+            android:textColor="@color/ink"
+            android:textSize="30sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/notice_title"
+            style="@style/Text"
+            android:layout_marginTop="20dp"
+            android:textColor="@color/warning"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/notice_text"
+            style="@style/Text"
+            android:layout_marginTop="4dp" />
+
+        <TextView
+            android:id="@+id/track"
+            style="@style/Text"
+            android:layout_marginTop="24dp"
+            android:textColor="@color/ink"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/queue"
+            style="@style/Text"
+            android:layout_marginTop="4dp" />
+
+        <TextView
+            android:id="@+id/state"
+            style="@style/Text"
+            android:layout_marginTop="16dp"
+            android:textColor="@color/accent"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/position_label"
+            style="@style/Text.Label"
+            android:layout_marginTop="16dp"
+            android:text="@string/position" />
+
+        <SeekBar
+            android:id="@+id/seek"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:progressTint="@color/accent"
+            android:thumbTint="@color/accent" />
+
+        <TextView
+            android:id="@+id/times"
+            style="@style/Text" />
+
+        <Button
+            android:id="@+id/toggle"
+            style="@style/Button.Primary"
+            android:drawableStart="@drawable/ic_pause"
+            android:text="@string/pause" />
+
+        <Button
+            android:id="@+id/previous"
+            style="@style/Button"
+            android:drawableStart="@drawable/ic_previous"
+            android:text="@string/previous" />
+
+        <Button
+            android:id="@+id/next"
+            style="@style/Button"
+            android:drawableStart="@drawable/ic_next"
+            android:text="@string/next" />
+
+        <Button
+            android:id="@+id/stop"
+            style="@style/Button"
+            android:drawableStart="@drawable/ic_stop"
+            android:text="@string/stop" />
+
+        <TextView
+            android:id="@+id/skipped"
+            style="@style/Text"
+            android:layout_marginTop="16dp"
+            android:textSize="14sp" />
+    </LinearLayout>
+</ScrollView>
