@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Hashable
+from collections.abc import Awaitable, Hashable
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -24,7 +24,7 @@ from homeassistant.exceptions import ServiceNotSupported
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from ._player_types import Command, PlayerState, Refused, Snapshot
+from ._player_types import Command, PlayerState, Refused, Reply, Snapshot
 from .browse import NOTE_ID, async_browse, parse
 from .entity import CassistEntity, PlayerEntry, is_person
 from .errors import command_error, error, refused, skip_reason
@@ -81,6 +81,9 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         self._attr_state = _STATES[snapshot.state] if snapshot else None
         self._attr_supported_features = _features(snapshot)
         self._attr_extra_state_attributes = _attributes(snapshot)
+        self._attr_volume_level = (
+            snapshot.volume / 100 if snapshot and snapshot.volume is not None else None
+        )
         track = snapshot.track if snapshot else None
         self._attr_media_title = track.title if track else None
         self._attr_media_duration = None
@@ -106,8 +109,12 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
 
     async def _send(self, command: Command, person: bool) -> None:
         """Send once. Nothing is kept or sent again."""
+        await self._done(self._runtime.command(command, person=person))
+
+    async def _done(self, sending: Awaitable[Reply]) -> None:
+        """Wait for the reply, and raise unless it was accepted."""
         try:
-            reply = await self._runtime.command(command, person=person)
+            reply = await sending
         except Refused as err:
             failed = refused(err)
         else:
@@ -138,6 +145,29 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
     async def async_media_previous_track(self) -> None:
         """Go to the previous track."""
         await self._press(Command("previous"))
+
+    async def async_set_volume_level(self, volume: float) -> None:
+        """Set the volume, from 0 to 1. Many calls in a row are fine."""
+        person = await is_person(self.hass, self._context)
+        await self._done(self._runtime.set_volume(round(volume * 100), person=person))
+
+    async def async_volume_up(self) -> None:
+        """Go one step up."""
+        await self._step(1)
+
+    async def async_volume_down(self) -> None:
+        """Go one step down."""
+        await self._step(-1)
+
+    async def _step(self, direction: int) -> None:
+        # Core would count from the volume on screen, which follows a second
+        # later. So quick presses would lose steps.
+        person = await is_person(self.hass, self._context)
+        if (now := self._runtime.volume) is None:
+            raise error("player_closed")
+        wanted = min(100, max(0, now + direction * round(self.volume_step * 100)))
+        if wanted != now:
+            await self._done(self._runtime.set_volume(wanted, person=person))
 
     async def async_media_seek(self, position: float) -> None:
         """Move within the track that is on screen now."""
@@ -201,6 +231,12 @@ def _still(snapshot: Snapshot | None) -> Snapshot | None:
 def _features(snapshot: Snapshot | None) -> Feature:
     if snapshot is None or not snapshot.control_allowed:
         return Feature(0)
+    if snapshot.volume is None:  # an older player
+        return _playback_features(snapshot)
+    return _playback_features(snapshot) | Feature.VOLUME_SET
+
+
+def _playback_features(snapshot: Snapshot) -> Feature:
     if snapshot.state not in (PlayerState.PLAYING, PlayerState.PAUSED):
         return _IDLE
     if snapshot.track is None or snapshot.track.duration_ms is None:

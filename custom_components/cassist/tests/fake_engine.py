@@ -16,6 +16,8 @@ Set these at any time; they apply from the next request:
 - ``pairing``: accept, refuse, lose_reply (it did pair), busy.
 - ``upgrade``: accept, no_echo, double_echo, 401, 429, 503, hang.
 - ``echo``: the value of the echoed header.
+- ``volume``: 0 to 100, if the engine echoes the offer of ``player-volume.md``. None,
+  as at first, is an engine without it. ``volume_echoes``: how often it echoes.
 - ``retry_after``: seconds in a 429 or 503. ``right``: control, read, none.
 - ``snapshot``: what the next watch starts with; ``publish()`` replaces it.
 - ``folders``: result bodies per folder ID, and None for the root. A cursor
@@ -112,6 +114,15 @@ def client_frame(value) -> str | None:
     return None
 
 
+def _sets_volume(value) -> bool:
+    """Whether this is a valid command of ``player-volume.md``."""
+    body = value.get("body")
+    if not (isinstance(body, dict) and body.keys() == {"kind", "percent"} and body["kind"] == "volume"):
+        return False
+    percent = body["percent"]
+    return type(percent) is int and 0 <= percent <= 100 and client_frame(value | {"body": {"kind": "stop"}}) == "commandRequest"
+
+
 class _Fault(Exception):
     """The client broke the contract."""
 
@@ -126,7 +137,7 @@ class _Held:
 class _Connection:
     def __init__(self, writer, wire, token) -> None:
         self.writer, self.wire, self.token = writer, wire, token
-        self.player = False
+        self.player = self.volume = False
         self.last_id = 0
         self.watch: str | None = None
         self.old_watches: set[str] = set()
@@ -163,6 +174,8 @@ class FakeEngine:
         self.pairing = self.upgrade = "accept"
         self.right = "control"
         self.echo = b"1"
+        self.volume: int | None = None
+        self.volume_echoes = 1
         self.retry_after = 1
         self.acknowledge_seconds = 10
         self.message_limit = 32
@@ -396,6 +409,8 @@ class FakeEngine:
         self._need(names.count(b"authorization") == 1, "one bearer is needed")
         token = dict(fields)[b"authorization"].removeprefix(b"Bearer ").decode("ascii")
         offered = [value for name, value in fields if name == b"cassist-local-player"] == [b"1"]
+        volume = offered and self.volume is not None and [
+            value for name, value in fields if name == b"cassist-player-volume"] == [b"1"]
         self.upgrades += 1
         self._changed.set()
         if self.upgrade == "hang":
@@ -416,9 +431,11 @@ class FakeEngine:
         connection = _Connection(writer, wire, token)
         connection.player = offered and self.upgrade == "accept"
         echoes = {"no_echo": 0, "double_echo": 2}.get(self.upgrade, 1) if offered else 0
-        writer.write(wire.send(events.AcceptConnection(
-            subprotocol="cassist.app.v1", extra_headers=[(b"Cassist-Local-Player", self.echo)] * echoes,
-        )))
+        connection.volume = volume and self.volume_echoes == 1
+        writer.write(wire.send(events.AcceptConnection(subprotocol="cassist.app.v1", extra_headers=[
+            *[(b"Cassist-Local-Player", self.echo)] * echoes,
+            *[(b"Cassist-Player-Volume", b"1")] * (self.volume_echoes if volume else 0),
+        ])))
         self._open.append(connection)
         self._changed.set()
         try:
@@ -463,7 +480,7 @@ class FakeEngine:
     # Messages
 
     async def _message(self, connection: _Connection, value: dict) -> None:
-        name = client_frame(value)
+        name = "commandRequest" if connection.volume and _sets_volume(value) else client_frame(value)
         self._need(name is not None, "not a valid client message")
         self._need(connection.player, "the player was not negotiated")
         if name == "watchAck":
@@ -493,7 +510,7 @@ class FakeEngine:
             connection.dirty = False
             self._expect(connection)
             await self._respond(connection, number, {
-                "watchId": connection.watch, "sequence": 0, "snapshot": self._seen(),
+                "watchId": connection.watch, "sequence": 0, "snapshot": self._shown_to(connection),
             })
 
     async def _acknowledge(self, connection: _Connection, value: dict) -> None:
@@ -514,7 +531,7 @@ class FakeEngine:
             self._expect(connection)
             await connection.send({
                 "type": "watchEvent", "watchId": connection.watch, "sequence": connection.sequence,
-                "snapshot": self._seen(),
+                "snapshot": self._shown_to(connection),
             })
 
     def _expect(self, connection: _Connection) -> None:
@@ -544,6 +561,9 @@ class FakeEngine:
 
     def _seen(self) -> dict:
         return self.snapshot | {"controlAllowed": self.right == "control"}
+
+    def _shown_to(self, connection: _Connection) -> dict:
+        return self._seen() | ({"volume": self.volume} if connection.volume else {})
 
     async def _command(self, connection: _Connection, number: int, body: dict) -> None:
         self.commands.append(body)

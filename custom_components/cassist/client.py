@@ -104,6 +104,9 @@ _STATES = {"unsupported", "unavailable", "available"}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PROTOCOL = "cassist.app.v1"
 _PLAYER_HEADER = b"cassist-local-player"
+_VOLUME_HEADER = b"cassist-player-volume"
+# Offered together. Each echo stands on its own, but none means anything without the first.
+_PLAYER_OFFERS = (_PLAYER_HEADER, _VOLUME_HEADER)
 _IO_TIMEOUT = 5
 _UPGRADE_LIMIT = 8192
 _REFUSAL_LIMIT = 1024
@@ -547,14 +550,14 @@ async def _upgrade(reader, writer, credentials: Credentials):
 
 
 async def _negotiate(reader, writer, credentials: Credentials, *, player=False):
-    """Upgrade once; also return whether the engine echoed the player offer,
-    and the bytes after its reply, which the WebSocket parser already has.
+    """Upgrade once; also return which player offers the engine echoed, and
+    the bytes after its reply, which the WebSocket parser already has.
     """
     wire = WSConnection(ConnectionType.CLIENT)
-    offer = [(_PLAYER_HEADER, b"1")] if player else []
+    offers = _PLAYER_OFFERS if player else ()
     packet = wire.send(events.Request(
         host=credentials._origin.authority, target="/v1/app", subprotocols=[_PROTOCOL],
-        extra_headers=[(b"authorization", b"Bearer " + credentials._token.encode("ascii")), *offer],
+        extra_headers=[(b"authorization", b"Bearer " + credentials._token.encode("ascii")), *((name, b"1") for name in offers)],
     ))
     # h11 validates singleton headers before wsproto consumes/normalizes the
     # negotiation. Its synthetic request only primes local parser state; the
@@ -582,11 +585,10 @@ async def _negotiate(reader, writer, credentials: Credentials, *, player=False):
         if not isinstance(head, h11.InformationalResponse) or head.status_code != 101 or head.http_version != b"1.1":
             raise ProtocolFailure
         # Only an offered echo may appear. If it is missing, doubled or has
-        # another value, the upgrade is still valid, but without the player.
-        fields = list(head.headers)
-        echo = [value for name, value in fields if player and name.lower() == _PLAYER_HEADER]
-        if player:
-            fields = [field for field in fields if field[0].lower() != _PLAYER_HEADER]
+        # another value, the upgrade is still valid, but without that offer.
+        echoes = [(name.lower(), value) for name, value in head.headers if name.lower() in offers]
+        echoed = {name for name in offers if [value for key, value in echoes if key == name] == [b"1"]}
+        fields = [field for field in head.headers if field[0].lower() not in offers]
         headers = _headers(fields, {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"})
         if (
             headers.keys() != {b"connection", b"upgrade", b"sec-websocket-accept", b"sec-websocket-protocol"}
@@ -602,9 +604,9 @@ async def _negotiate(reader, writer, credentials: Credentials, *, player=False):
             raise ProtocolFailure
         _headers([
             field for field in reply.extra_headers
-            if not (player and field[0].lower() == _PLAYER_HEADER)
+            if field[0].lower() not in offers
         ], set())
-        return wire, [queued], echo == [b"1"], check.trailing_data[0]
+        return wire, [queued], echoed, check.trailing_data[0]
     raise ProtocolFailure
 
 
