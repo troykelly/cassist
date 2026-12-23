@@ -4,7 +4,7 @@
 use super::{stopped::Stopped, Archive, MAX_FILE};
 use nix::fcntl::OFlag;
 use std::{
-    fs::{File, OpenOptions, Permissions},
+    fs::{OpenOptions, Permissions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,

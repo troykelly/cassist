@@ -944,7 +944,7 @@ impl Lan {
             return Err("backup_pairings_not_saved".into());
         }
         let (runtime, owner) = (self.runtime.clone(), self.owner);
-        let written = on_a_thread(move || {
+        let written = on_a_thread(move || -> Result<_, &'static str> {
             let archive = Archive {
                 time,
                 content: folder.export().map_err(identity::Error::category)?,

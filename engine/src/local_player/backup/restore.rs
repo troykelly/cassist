@@ -215,8 +215,9 @@ fn begun(error: &str) -> String {
     format!(
         "\
 {}
-The restore has begun, but not ended. Do not start the player yet. Then run the
-same command again, with the same file and the same options. It goes on.
+The restore has begun, but not ended. Do not start the player yet. When the
+problem above is solved, run the same command again, with the same file and the
+same options. It goes on where it stopped.
 ",
         folder_problem(error)
     )
@@ -261,21 +262,21 @@ choice. Use that file and that choice. Or use a new folder: mkdir -m 700 FOLDER"
         "pairing_stored_clock_ahead" => {
             "\
 The time in these pairings is far ahead of this computer's clock, so no player
-would accept them. If the date and time here are wrong, correct them. If they
-are right, choose --without-pairings."
+would accept them. If the date and time here are wrong, correct them and
+run this again. If they are right, choose --without-pairings."
         }
         "restore_clock_wrong" => {
             "\
 This computer's clock is not set, or is behind the time of the backup. So it is
-unknown which pairings are still valid. Correct the date and time. If they are
-right, choose --without-pairings."
+unknown which pairings are still valid. Correct the date and time, and
+run this again. If they are right, choose --without-pairings."
         }
         "already_running" => {
             return format!(
                 "\
-The player runs. This command opens the file of the backup, and a program of the
-player could read it then. Stop the player itself, and keep it stopped until
-this has ended.
+The player runs. This command opens the file of the backup, and a program that
+the player runs could read it then. Stop the player itself, and keep it stopped
+until this has ended.
 With the installer's service: systemctl --user stop cassist-player
 Otherwise: press Ctrl+C in the terminal where it runs.
 The command \"player stop\" only ends the music and is not enough.
