@@ -23,15 +23,22 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import javax.net.SocketFactory;
 import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.ClassRule;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 /**
- * What the flow does before and around the exchange. The exchange itself needs a player:
- * android/check-watch and android/check-player test it. All values are made up.
+ * The steps before, around and after the exchange, some with a scripted player. The real player is
+ * in android/check-player. All values are made up.
  */
 public final class PairingFlowTest {
+    @ClassRule public static final TemporaryFolder TEMPORARY = new TemporaryFolder();
+    private static PairingPlayer.Identity identity;
+
+    @BeforeClass public static void certificate() throws Exception { identity = new PairingPlayer.Identity(TEMPORARY.getRoot()); }
+
     @Rule public final TemporaryFolder folder = new TemporaryFolder();
     private final List<Runnable> waiting = new ArrayList<>();
     private PairingFile file;
@@ -202,6 +209,47 @@ public final class PairingFlowTest {
         failing = null;
         damagedReading = 2;
         assertEquals(Outcome.UNREADABLE, pairWithNobody(port));
+    }
+
+    @Test public void anUnexpectedFaultBeforeTheCodeWasSentEndsTheRun() throws Exception {
+        var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
+        network.accept(DirectLocalSession.Binding.revocable(new Sockets() {
+            @Override public Socket createSocket() { throw new IllegalStateException("synthetic"); }
+        }, InetAddress.getLoopbackAddress()));
+        assertEquals(Outcome.CANNOT_REACH, now(result));
+        assertFalse(flow.running());
+        assertFalse(file.load().attemptOpen());
+        assertEquals("the code still works", Outcome.CANNOT_REACH, pairWithNobody(closedPort()));
+    }
+
+    @Test public void anUnexpectedFaultAfterTheCodeWasSentIsUncertain() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            var played = player.play(PairingPlayer.REFUSED);
+            var result = flow.pair(player.address(), player.code('g'));
+            network.accept(DirectLocalSession.Binding.revocable(new Sockets() {
+                @Override public Socket createSocket() {
+                    return new Socket() {
+                        @Override public synchronized void close() throws IOException {
+                            super.close();
+                            throw new IllegalStateException("synthetic");
+                        }
+                    };
+                }
+            }, InetAddress.getLoopbackAddress()));
+            assertEquals(Outcome.UNCERTAIN, now(result));
+            PairingPlayer.finished(played);
+            assertEquals(1, player.requests.size());
+            assertFalse(flow.running());
+            assertTrue(file.load().attemptOpen());
+        }
+    }
+
+    /** The app only ever asks for a socket that is not connected. */
+    private abstract static class Sockets extends SocketFactory {
+        @Override public Socket createSocket(String host, int port) { throw new UnsupportedOperationException(); }
+        @Override public Socket createSocket(String host, int port, InetAddress local, int from) { throw new UnsupportedOperationException(); }
+        @Override public Socket createSocket(InetAddress host, int port) { throw new UnsupportedOperationException(); }
+        @Override public Socket createSocket(InetAddress host, int port, InetAddress local, int from) { throw new UnsupportedOperationException(); }
     }
 
     @Test public void cancelBeforeANetworkEndsAtOnce() {

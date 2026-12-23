@@ -80,10 +80,15 @@ final class PairingFlow {
         networks.start(read.origin, binding -> {
             if (run != next || next.started || binding == null) return;
             next.started = true;
-            worker.execute(() -> {
-                var outcome = redeem(next, read, binding);
-                lane.execute(() -> end(next, outcome));
-            });
+            try {
+                worker.execute(() -> {
+                    Outcome outcome;
+                    try { outcome = redeem(next, read, binding); }
+                    catch (RuntimeException unexpected) { outcome = Outcome.CANNOT_REACH; } // Before the mark, so nothing was sent.
+                    var result = outcome;
+                    lane.execute(() -> end(next, result));
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ending) { end(next, Outcome.CANNOT_REACH); }
         });
         patience.execute(() -> { if (run == next && !next.started) end(next, Outcome.NO_LOCAL_NETWORK); });
         return next.result;
@@ -125,6 +130,13 @@ final class PairingFlow {
                 case NOT_SAVED -> unsent(code, leftover, Outcome.NOT_SAVED);
             };
         }
+        try { return exchange(run, code, client, leftover); }
+        catch (RuntimeException unexpected) {
+            return client.sent() ? Outcome.UNCERTAIN : unsent(code, leftover, Outcome.CANNOT_REACH);
+        }
+    }
+
+    private Outcome exchange(Run run, PairingCode code, PairingClient client, boolean leftover) {
         PairingClient.Credential credential;
         try {
             if (!run.use(client)) return unsent(code, leftover, Outcome.CANCELLED);
