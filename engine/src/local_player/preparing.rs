@@ -53,7 +53,22 @@ struct Item {
 #[derive(Default)]
 struct Slot {
     item: Option<Item>,
+    /// How many presses there were.
     last: u64,
+    /// The newest press that got its item.
+    begun: u64,
+    /// How many plays and stops the player took, and how many pauses it was sent.
+    choices: u64,
+    pauses: u64,
+}
+
+/// The moment of a press. The server is asked first, which takes a while, and what others
+/// wish meanwhile is later than the press.
+#[derive(Clone, Copy)]
+pub(super) struct Press {
+    number: u64,
+    choices: u64,
+    pauses: u64,
 }
 
 pub(super) struct Preparing {
@@ -81,6 +96,16 @@ impl Preparing {
 
     pub(super) fn view(&self) -> Option<View> {
         self.lock().item.as_ref().map(|item| item.view.clone())
+    }
+
+    pub(super) fn press(&self) -> Press {
+        let mut slot = self.lock();
+        slot.last += 1;
+        Press {
+            number: slot.last,
+            choices: slot.choices,
+            pauses: slot.pauses,
+        }
     }
 
     /// Whether there was something.
@@ -124,6 +149,7 @@ pub(super) fn hand_over(
     let mut slot = shared.preparing.lock();
     let mut changed = false;
     if matches!(command, Command::Pause) {
+        slot.pauses += 1;
         if let Some(item) = &mut slot.item {
             if item.view.stage == Stage::Copying {
                 item.view.stage = Stage::Held;
@@ -133,6 +159,7 @@ pub(super) fn hand_over(
     }
     let handed = give(shared, command);
     if ends && handed.is_ok() {
+        slot.choices += 1;
         changed = slot.item.take().is_some();
     }
     drop(slot);
@@ -151,19 +178,26 @@ fn give(shared: &Shared, command: Command) -> Result<Completion, (Option<Refusal
     }
 }
 
-/// Has it copied and then played. Pressed again, the same item keeps its copy. `false`
-/// if the system has no thread to spare.
-pub(super) fn begin(shared: &Arc<Shared>, entry: Entry) -> bool {
+/// Has it copied and then played, unless somebody chose otherwise since the press. Pressed
+/// again, the same item keeps its copy. `false` if the system has no thread to spare.
+pub(super) fn begin(shared: &Arc<Shared>, entry: Entry, press: Press) -> bool {
     let mut slot = shared.preparing.lock();
+    if slot.choices != press.choices || slot.begun > press.number {
+        return true;
+    }
+    let stage = if slot.pauses == press.pauses {
+        Stage::Copying
+    } else {
+        Stage::Held
+    };
     let same = slot.item.as_mut().filter(|item| {
         item.view.entry == entry && matches!(item.view.stage, Stage::Copying | Stage::Held)
     });
     if let Some(item) = same {
-        item.view.stage = Stage::Copying;
+        item.view.stage = stage;
         item.pressed = Instant::now();
     } else {
-        slot.last += 1;
-        let number = slot.last;
+        let number = press.number;
         let (end, ended) = oneshot::channel();
         let path = entry.path();
         let own = Arc::clone(shared);
@@ -177,13 +211,14 @@ pub(super) fn begin(shared: &Arc<Shared>, entry: Entry) -> bool {
             number,
             view: View {
                 entry,
-                stage: Stage::Copying,
+                stage,
                 percent: None,
             },
             pressed: Instant::now(),
             _end: end,
         });
     }
+    slot.begun = press.number;
     drop(slot);
     shared.preparing.changes.send_replace(());
     true
@@ -331,10 +366,12 @@ mod tests {
         let (_scratch, shared) = shared();
         for command in [Command::Stop, track(&shared)] {
             let (number, mut ended) = wait_for(&shared, Entry::root());
-            for other in [Command::Next, Command::Previous, Command::Resume] {
-                assert!(hand_over(&shared, other).is_ok());
+            // The player takes only a few at a time.
+            let others: [fn() -> Command; 3] =
+                [|| Command::Next, || Command::Previous, || Command::Resume];
+            for other in others {
+                until(|| hand_over(&shared, other()).is_ok());
             }
-            until(|| hand_over(&shared, Command::Next).is_ok());
             assert_eq!(stage(&shared), Some(Stage::Copying));
             assert!(ended
                 .try_recv()
@@ -355,6 +392,42 @@ mod tests {
             finish(&shared, number, Err("source_unavailable"));
             assert_eq!(stage(&shared), None);
         }
+    }
+
+    /// Nothing answers here, so a copy that is begun may fail at any time. What counts is
+    /// whether there is one, and that it plays nothing.
+    #[test]
+    fn a_wish_counts_from_the_press_and_not_from_the_answer() {
+        let (_scratch, shared) = shared();
+        let other = |name: &str| shared.library.track(name).ok().unwrap();
+        let begun = |press: Press| {
+            assert!(begin(&shared, Entry::root(), press));
+            let slot = shared.preparing.lock();
+            slot.item.as_ref().map(|item| item.number)
+        };
+
+        for command in [Command::Stop, Command::Play(other("1.flac"))] {
+            let press = shared.preparing.press();
+            assert!(hand_over(&shared, command).is_ok());
+            assert_eq!(begun(press), None);
+        }
+
+        // An item that is there already shows the stage without any race.
+        for (pause, wanted) in [(true, Stage::Held), (false, Stage::Copying)] {
+            let (number, _ended) = wait_for(&shared, Entry::root());
+            let press = shared.preparing.press();
+            if pause {
+                until(|| hand_over(&shared, Command::Pause).is_ok());
+            }
+            assert_eq!(begun(press), Some(number));
+            assert_eq!(stage(&shared), Some(wanted));
+        }
+        assert!(shared.preparing.forget());
+
+        // The answer to the first press comes last.
+        let (first, second) = (shared.preparing.press(), shared.preparing.press());
+        assert_eq!(begun(second), Some(second.number));
+        assert_eq!(begun(first), Some(second.number));
     }
 
     #[test]

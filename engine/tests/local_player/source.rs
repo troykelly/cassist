@@ -752,15 +752,10 @@ fn a_device_browses_the_server_and_plays_a_book() {
         let asked = shelf.asked.lock().unwrap();
         asked.iter().any(|path| path.contains("slow-1"))
     });
-    let folder = json!({"id": books["id"]});
-    let reply = device.answer("localplayer.browse", &folder);
-    assert_eq!(reply["code"], "rate_limited", "{reply}");
-    let other = play(&books["items"][1]["id"]);
-    let reply = device.ask("localplayer.command", &other);
-    assert_eq!(reply, refusal("library_busy"));
-    // What is copied needs no answer of the server.
     let reply = device.ask("localplayer.command", &whole);
-    assert_eq!(reply, json!({"outcome": "accepted"}));
+    assert_eq!(reply, refusal("library_busy"));
+    let reply = device.answer("localplayer.browse", &json!({"id": server["id"]}));
+    assert_eq!(reply["code"], "rate_limited", "{reply}");
     slow.kill().unwrap();
     slow.wait().unwrap();
     device.until("the copied book", |shown| shown["queue"]["length"] == 3);

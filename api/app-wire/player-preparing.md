@@ -51,7 +51,8 @@ forgets it when it is restarted.
 - **After a `pause` from anybody, nothing starts by itself:** `copying` becomes `held`. That is so for
   every `pause` that the player receives, also one that is rejected because nothing plays. A `resume`
   does not change it back. The same happens 15 minutes after the `play`. A pause from before the
-  `play` does not count: somebody who pauses and then chooses a book wants to hear it.
+  `play` does not count: somebody who pauses and then chooses a book wants to hear it. A pause, a
+  `stop` or another `play` that the player receives while it still checks the `play` is later.
 - The last choice wins. A `play` of anything else, or a `stop`, from any controller or from the owner's
   command line, ends the waiting, and the copy too unless it is complete. That `stop` is `accepted`
   also when nothing plays, as always. `seek`, `next`, `previous` and `resume` do not end it.

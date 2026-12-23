@@ -121,10 +121,10 @@ impl RemotePlayer {
     pub(crate) fn play<H>(&self, mut prepared: Prepared<H>) -> (Result<Handed, NotTaken>, H) {
         const ONCE: &str = "only taken here or on drop";
         let held = prepared.held.take().expect(ONCE);
-        if let Some(entry) = prepared.later.take() {
+        if let Some((entry, press)) = prepared.later.take() {
             let result = if self.is_gone() {
                 Err(NotTaken::Gone)
-            } else if preparing::begin(&self.shared, entry) {
+            } else if preparing::begin(&self.shared, entry, press) {
                 Ok(Handed(Answer::Now(Outcome::Done)))
             } else {
                 Err(NotTaken::Full)
@@ -210,13 +210,14 @@ impl RemotePlayer {
         waits: bool,
     ) -> Result<Prepared<H>, LibraryError> {
         let entry = entry.clone();
+        let press = self.shared.preparing.press();
         self.read(held, move |shared, slot, held| {
             let directory = entry.kind == EntryKind::Folder;
             let opened = if entry.is_of_server() {
                 let Some(copy) = service::ready(&entry.path(), !waits)? else {
                     return Ok(Prepared {
                         opened: None,
-                        later: Some(entry),
+                        later: Some((entry, press)),
                         held: Some(held),
                     });
                 };
@@ -747,7 +748,7 @@ impl FolderList {
 pub(crate) struct Prepared<H> {
     opened: Option<Opened>,
     /// Instead of that, something that is to be copied first.
-    later: Option<Entry>,
+    later: Option<(Entry, preparing::Press)>,
     held: Option<H>,
 }
 

@@ -197,11 +197,10 @@ pub(super) async fn list_copies(cache: &Cache, path: &str) -> Option<Result<Rows
             }
         }
         Place::Copy(name, None) => {
-            let labels = cache.labels().await;
-            let Some((_, label)) = labels.iter().find(|(known, _)| *known == name) else {
+            let Some(label) = cache.label(&name).await else {
                 return Some(Err(NOT_FOUND));
             };
-            found.add_files(label);
+            found.add_files(&label);
         }
         _ => return None,
     }
@@ -210,11 +209,11 @@ pub(super) async fn list_copies(cache: &Cache, path: &str) -> Option<Result<Rows
 
 /// What can be shown without the server, if it does not answer.
 pub(super) async fn list_without_server(cache: &Cache, path: &str) -> Option<Rows> {
-    let labels = cache.labels().await;
     let mut found = Rows::default();
     match place(path)? {
-        Place::Root if !labels.is_empty() => found.add_copies(),
+        Place::Root if cache.has_labels() => found.add_copies(),
         Place::Item(target, None) => {
+            let labels = cache.labels().await;
             let (_, label) = labels.iter().find(|(_, label)| label.is_for(&target))?;
             found.add_files(label);
         }
@@ -232,13 +231,12 @@ pub(super) fn check(tracks: &[Track]) -> Result<(), Refusal> {
         .ok_or("unsupported_type")
 }
 
-/// `copies` says whether there are any.
-pub(super) async fn list(client: &Client, path: &str, copies: bool) -> Result<Rows, Refusal> {
+pub(super) async fn list(client: &Client, cache: &Cache, path: &str) -> Result<Rows, Refusal> {
     let mut found = Rows::default();
     match place(path).ok_or(NOT_FOUND)? {
         Place::Root => {
             let libraries = client.libraries().await.map_err(refusal)?;
-            if copies {
+            if cache.has_labels() {
                 found.add_copies();
             }
             for library in libraries {

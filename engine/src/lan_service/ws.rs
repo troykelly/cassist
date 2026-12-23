@@ -2311,9 +2311,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             let identifiers = self.state.app.identifiers();
             Ok(identifiers.issue(self.admission.controller, self.admission.revision, entries))
         })?;
-        let id = ids.ok().and_then(|ids| ids.first().copied());
+        // Without room for an identifier, the rest of the snapshot is still true.
+        let Some(id) = ids.ok().and_then(|ids| ids.first().copied()) else {
+            return Ok(Value::Null);
+        };
         Ok(json!({
-            "id": id.ok_or(Problem::Unavailable)?,
+            "id": id,
             "title": preparing.entry.title().unwrap_or_default(),
             "state": preparing.state,
             "percent": preparing.percent,

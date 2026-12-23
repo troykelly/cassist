@@ -330,17 +330,16 @@ impl Service<'_> {
         if let Some(copies) = shelf::list_copies(&self.cache, path).await {
             return copies;
         }
-        let copies = !self.cache.labels().await.is_empty();
         let listed = match self.asking().await {
             Some(_asking) => {
-                let list = shelf::list(self.client, path, copies);
+                let list = shelf::list(self.client, &self.cache, path);
                 let list = timeout(SERVER_LIMIT, list).await;
                 list.unwrap_or(Err(shelf::FAILED))
             }
             None => Err(shelf::BUSY),
         };
         match listed {
-            Err(refusal) if is_away(refusal) => {
+            Err(refusal) if refusal == shelf::FAILED => {
                 let known = shelf::list_without_server(&self.cache, path).await;
                 known.ok_or(refusal)
             }
@@ -358,7 +357,8 @@ impl Service<'_> {
     /// A copy that was chosen as such, or because the server does not answer.
     fn copy_of(
         &self,
-        (name, label): &(String, Label),
+        name: String,
+        label: &Label,
         file: Option<Id>,
         start: Option<(usize, u64)>,
     ) -> Result<Answer, shelf::Refusal> {
@@ -370,45 +370,35 @@ impl Service<'_> {
             }
             None => None,
         };
-        if !self.cache.is_here(name) {
+        if !self.cache.is_here(&name) {
             return Err("not_found");
         }
-        Ok(Answer::Copy(Copy {
-            name: name.clone(),
-            file,
-            start,
-        }))
+        Ok(Answer::Copy(Copy { name, file, start }))
     }
 
     async fn ready(&self, path: &str, begin: bool) -> Result<Answer, shelf::Refusal> {
         if let Some((name, file)) = shelf::copy(path) {
-            let labels = self.cache.labels().await;
-            let mut labels = labels.into_iter();
-            let found = labels
-                .find(|(known, _)| *known == name)
-                .ok_or("not_found")?;
+            let label = self.cache.label(&name).await.ok_or("not_found")?;
             // Only for the place at which the account stopped.
-            let start = match found.1.target().filter(|_| file.is_none()) {
+            let start = match label.target().filter(|_| file.is_none()) {
                 Some(target) => self.resumable(&target).await.ok().and_then(|originals| {
                     let same = Cache::is_of(&name, &target, &originals);
                     place(&originals).filter(|_| same)
                 }),
                 None => None,
             };
-            return self.copy_of(&found, file, start);
+            return self.copy_of(name, &label, file, start);
         }
         let (target, file) = shelf::target(path)?;
         let originals = match self.resumable(&target).await {
             Ok(originals) => originals,
-            Err(refusal) if is_away(refusal) => {
-                let labels = self.cache.labels().await;
-                let mut labels = labels.iter();
-                return match labels.find(|(_, label)| label.is_for(&target)) {
-                    Some(found) => self.copy_of(found, file, None),
-                    // Whoever can wait for a copy can wait for its turn, too.
-                    None if !begin && refusal == shelf::BUSY => Ok(Answer::Missing {}),
-                    None => Err(refusal),
-                };
+            // Whoever can wait for a copy can wait for its turn, too.
+            Err(shelf::BUSY) if !begin => return Ok(Answer::Missing {}),
+            Err(shelf::FAILED) => {
+                let mut labels = self.cache.labels().await.into_iter();
+                let found = labels.find(|(_, label)| label.is_for(&target));
+                let (name, label) = found.ok_or(shelf::FAILED)?;
+                return self.copy_of(name, &label, file, None);
             }
             Err(refusal) => return Err(refusal),
         };
@@ -491,11 +481,6 @@ impl Service<'_> {
             start: place(&originals),
         })
     }
-}
-
-/// The server does not answer, or not now.
-fn is_away(refusal: shelf::Refusal) -> bool {
-    refusal == shelf::FAILED || refusal == shelf::BUSY
 }
 
 /// Counted from 1.

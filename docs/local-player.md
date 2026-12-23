@@ -825,7 +825,7 @@ Home Assistant does. If the source service does not run, the folder is still the
 opened.
 
 What is copied is also in the folder `Already copied` there. It can be played while the server is
-away, but then begins at the start. A copy from an older version is not in that folder.
+away, but begins at the start if the server does not answer in time. A copy from an older version is not in that folder.
 
 The service has the key and the network, and never opens the player's state folder. The
 player does not have that key and never connects to the server. The installer does not start

@@ -151,6 +151,18 @@ impl Cache {
         fetch::on_disk(read).await.unwrap_or_default()
     }
 
+    /// Of one copy, by the name of its folder.
+    pub(super) async fn label(&self, name: &str) -> Option<Label> {
+        let path = self.folder.join(name);
+        fetch::on_disk(move || Label::read(&path)).await.flatten()
+    }
+
+    /// Whether there is any copy with a label. Reads none.
+    pub(super) fn has_labels(&self) -> bool {
+        let folders = self.folders(is_name).unwrap_or_default();
+        folders.iter().any(|copy| copy.join(fetch::LABEL).is_file())
+    }
+
     /// Whether it is still there. It then stays until the player has it.
     pub(super) fn is_here(&self, name: &str) -> bool {
         self.hand_out(&self.folder.join(name)).is_ok()
