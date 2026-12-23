@@ -45,9 +45,9 @@ PIN_FILE = '.github/workflows/scaffold.yml'
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
 ENTRY_KEYS = {'commit', 'version', 'mount', 'place', 'sound', 'lan', 'key', *SETTINGS}
 LAN_KEYS = {'address', 'port', 'state'}
-KEY_KEYS = {'state', 'mode'}
-OLD_KEYS = '-old'  # Added to the name of the state folder: where keys lie that are not used any more.
 LAN_PORT = 8443  # Unless the owner gives another one.
+# In the manifest of a version that has network control and "--lan-listener none". Before that option it was true.
+KNOWS_LAN = 2
 # Off until it was tried with a real second device. The commit that changes this also changes the guides.
 LAN_OFFERED = False
 # Addresses that the player accepts, but that are of no use. Only lan_on() refuses them, so that tests of the units
@@ -74,11 +74,8 @@ KEEP = 3  # Active, rollback and one more.
 # that has started. 'place' is where the music is on its drive: see music_place(). Older
 # ones are still read, and become 6 when written. Schema 5 added 'version' in version
 # entries: that of the release, or '' for one that was built from a checkout. Schema 6
-# added 'key': None, or, if network control is off but its key is still there, the state
-# folder and how the service is kept from the key. 'limited': the player knows the folder,
-# opens no port, keeps the folder closed and limits ffmpeg and aplay. 'hidden': the player
-# does not know the folder, and the service does not see it. With network control on, 'key'
-# is None, because 'lan' names the folder.
+# added 'key': the state folder if network control is off and the player still guards the
+# key in it, else None. The unit is made from the entry alone, so it must be in there.
 EMPTY = {'schema': 6, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
          'pending': None, 'lan_off': None, 'delete_pairings': False}
 UNINSTALL = 'uninstall'
@@ -463,21 +460,16 @@ def sandbox_lines(root, entry, specifiers=True):
     """The protection for this entry, except the read-only line for the music."""
     lan, key = recorded_lan(entry), recorded_key(entry)
     lines = [*SANDBOX]
-    if key and key['mode'] == 'limited':
-        # The player closes the folder, so it must be able to change it. The home folders stay read-only.
+    if key:  # The player closes the folder, so it must be able to change it. The home folders stay read-only.
         lines.insert(lines.index('SystemCallFilter=@system-service') + 1, LAN_SANDBOX[1])
-        lines += [f'BindPaths={quote("-" + key["state"], specifiers)}']
+        lines += [f'BindPaths={quote("-" + key, specifiers)}']
     if lan:
         lines[lines.index('ProtectHome=read-only')] = LAN_SANDBOX[0]
         lines.insert(lines.index('SystemCallFilter=@system-service') + 1, LAN_SANDBOX[1])
         lines += LAN_HOMES
         lines += [f'BindReadOnlyPaths={quote("-" + path, specifiers)}' for path in (str(root), entry['library'])]
         lines += [f'BindPaths={quote("-" + lan["state"], specifiers)}']
-    lines += [*SOUND[entry['sound']][0], *drive_lines(entry, specifiers)]
-    if key:
-        hidden = [key['state']] if key['mode'] == 'hidden' else []
-        lines += [f'InaccessiblePaths={quote("-" + path, specifiers)}' for path in (*hidden, key['state'] + OLD_KEYS)]
-    return lines
+    return [*lines, *SOUND[entry['sound']][0], *drive_lines(entry, specifiers)]
 
 
 def drive_lines(entry, specifiers=True):
@@ -515,8 +507,8 @@ def unit_text(binary, entry):
     lan = recorded_lan(entry)
     if lan:
         words += ['--state', lan['state'], '--lan-listener', 'systemd']
-    elif recorded_key(entry) and recorded_key(entry)['mode'] == 'limited':
-        words += ['--state', recorded_key(entry)['state'], '--lan-listener', 'none']
+    elif recorded_key(entry):
+        words += ['--state', recorded_key(entry), '--lan-listener', 'none']
     # The library is listed too, in case neither ProtectSystem nor ProtectHome covers it;
     # '-' lets the check report a missing one. None covers a filesystem that is mounted
     # after the start. A sound server's socket must be there first to be seen.
@@ -648,8 +640,14 @@ def recorded_lan(entry):
 
 
 def recorded_key(entry):
-    """The key that is kept while network control is off: see EMPTY."""
+    """The state folder that the player guards while network control is off, or None: see EMPTY."""
     return entry.get('key') if entry else None
+
+
+def state_folders(entry):
+    """The folder with the key that an entry names, if any."""
+    lan, key = recorded_lan(entry), recorded_key(entry)
+    return [lan['state']] if lan else [key] if key else []
 
 
 def listens(words):
@@ -658,18 +656,12 @@ def listens(words):
 
 
 def valid_key(entry):
-    key = entry['key']
-    if key is None:
+    if entry['key'] is None:
         return True
-    if (not isinstance(key, dict) or set(key) != KEY_KEYS or key['mode'] not in ('limited', 'hidden')
-            or not valid_path(key['state']) or recorded_lan(entry)
-            or key['mode'] == 'limited' and entry['sound'] != 'direct'):
-        return False
     try:
-        quote(key['state'])
+        return valid_path(entry['key']) and not recorded_lan(entry) and bool(quote(entry['key']))
     except ValueError:
         return False
-    return True
 
 
 def valid_lan_off(port):
@@ -743,9 +735,7 @@ def newer(state):
     entries = [state.get(key) for key in ('active', 'previous', 'pending')]
     return (type(state.get('schema')) is int and state['schema'] > EMPTY['schema'] or bool(set(state) - set(EMPTY))
             or any(isinstance(entry, dict) and (set(entry) - ENTRY_KEYS or isinstance(entry.get('lan'), dict)
-                                                and set(entry['lan']) - LAN_KEYS
-                                                or isinstance(entry.get('key'), dict)
-                                                and set(entry['key']) - KEY_KEYS) for entry in entries))
+                                                and set(entry['lan']) - LAN_KEYS) for entry in entries))
 
 
 def real(path):
@@ -2013,7 +2003,7 @@ class Installer:
     def knows_lan(self, name):
         """Whether a stored version has network control. An older player would refuse its options and not start."""
         try:
-            return json.loads((self.versions / name / 'manifest.json').read_bytes()).get('network_control') is True
+            return json.loads((self.versions / name / 'manifest.json').read_bytes()).get('network_control') == KNOWS_LAN
         except (OSError, ValueError, AttributeError):
             return False
 
@@ -2190,9 +2180,9 @@ class Installer:
             raise Failed(f'The exported commit could not be unpacked: {error}') from error
         self.verify_source(source)
         options = source / 'engine/src/local_player/mod.rs'
-        limits = options.with_name('confine.rs')  # Without limits for ffmpeg, it must not have a key.
-        knows_lan = all(path.is_file() and word in path.read_text(errors='replace') for path, word in (
-            (options, '"--lan-listener"'), (limits, '"confined-helper"')))
+        text = options.read_text(errors='replace') if options.is_file() else ''
+        # Only whether it knows the options, or it would not start. Whether its limits work is asked before lan on.
+        knows_lan = '"--lan-listener"' in text and '"none"' in text
         # Cargo reads configuration from CARGO_HOME and from every folder above its
         # working folder. Give it an empty home and start it at the top.
         for name in ('config', 'config.toml'):
@@ -2221,13 +2211,15 @@ class Installer:
         built = output / target / 'release' / BINARY
         if built.is_symlink() or not built.is_file():
             raise Failed('The build finished without producing the player.')
-        self.store(built, digest(built), {'target': target, 'toolchain': self.pin, 'network_control': knows_lan})
+        self.store(built, digest(built), {'target': target, 'toolchain': self.pin,
+                                          'network_control': KNOWS_LAN if knows_lan else False})
         self.clear_build()
         self.say(f'Built {self.commit[:12]}, SHA-256 {digest(self.versions / self.commit / BINARY)}.')
 
     def store_release(self):
         self.store(Path(self.checkout, BINARY), self.release['sha256'], {
-            'target': self.release['target'], 'network_control': self.release['network_control']})
+            'target': self.release['target'],
+            'network_control': KNOWS_LAN if self.release['network_control'] else False})
         self.say(f'Stored release {self.version}, SHA-256 {self.release["sha256"]}.')
 
     def store(self, engine, expected, facts):
@@ -2754,8 +2746,7 @@ class Installer:
             return True if os.path.lexists(process / 'root') else None
         except OSError:
             return None
-        known = [self.run_folder + '/' + RUNTIME,
-                 *(kept['state'] for kept in (recorded_lan(entry), recorded_key(entry)) if kept)]
+        known = [self.run_folder + '/' + RUNTIME, *state_folders(entry)]
         try:
             known = [os.stat(path) for path in known if os.path.exists(path)]
             folders = [found for found in (os.stat(process / 'fd' / name) for name in os.listdir(process / 'fd'))
@@ -2842,13 +2833,6 @@ class Installer:
         except (OSError, ValueError):
             return False
 
-    def guards_key(self):
-        """Whether the installed service file starts a player that only keeps the key closed."""
-        try:
-            return '"--lan-listener" "none"' in self.unit.read_text()
-        except (OSError, ValueError):
-            return False
-
     def blocks_music(self):
         """Whether the installed service file is from before a setting was removed that blocked every music file."""
         try:
@@ -2866,8 +2850,6 @@ class Installer:
         if self.for_lan():
             wanted[wanted.index('ProtectHome=read-only')] = LAN_SANDBOX[0]
             wanted += [LAN_SANDBOX[1], *LAN_HOMES]
-        elif self.guards_key():
-            wanted += [LAN_SANDBOX[1]]
         missing = [line for line in wanted if line not in lines]
         if lines and not any(line.startswith('ExecStart=') and f'"{CHECK_NAME}"' in line for line in lines):
             missing.append('the check and the player as one command, without which the player gets no separate network')
@@ -3279,6 +3261,8 @@ class Installer:
                     self.rehearse(entry)
                 except Refused as error:
                     raise Failed(f'{error} To install it without network control, run lan off first.') from error
+            if recorded_key(entry) and not self.knows_lan(stored_name(entry)):
+                entry = {**entry, 'key': None}  # It would not start with that option.
             self.activate(entry, confirm=lambda: self.exposed(entry))
         except Failed:
             state = self.load()
@@ -3387,6 +3371,7 @@ class Installer:
         if lost:
             self.close_unasked(state, 'that version, or its sound device, does not allow it')
             state = self.installed()
+        target['key'] = recorded_key(state['active']) if self.knows_lan(stored_name(target)) else None
         with self.locked():
             self.guard()
             self.unchanged(state)
@@ -3515,7 +3500,8 @@ class Installer:
                     self.confirm_stopped()
                 except Failed as error:
                     raise Failed(f'{error} The port for network control may still be open.') from error
-                entry = {**active, 'lan': None}
+                # From now on the player only guards the key, if there is one.
+                entry = {**active, 'lan': None, 'key': next(filter(os.path.isdir, state_folders(active)), None)}
                 self.save(active=entry, unit_digest=RESTART_DUE)
                 try:
                     if self.intact(stored_name(active)):
@@ -3539,11 +3525,16 @@ class Installer:
         if reason:
             raise Failed(f'Network control is off{f". {doubt} Also," if doubt else " and its port is closed, but"} '
                          f'the player did not start again properly: {reason} Run status.')
+        key = recorded_key(self.load()['active'])
         if doubt:
+            if key:
+                self.say_key()
             raise Failed(f'Network control is off. {doubt}')
         self.say(f'Network control is {"" if due else "already "}off'
                  + (f' and its port is closed: {self.proof}. The key and the paired devices were kept.'
                     if self.load()['lan_off'] else '.'))
+        if key:
+            self.say_key()
 
     def finish_lan_off(self):
         """Close a port that must not be open, before any command goes on: see lan_verdict()."""
@@ -3670,23 +3661,19 @@ class Installer:
             return ['The player says that network control runs, but it cannot be reached. Try again. If this stays, '
                     f'run, which stops the music for a moment: {again}']
         if report.get('state') in ('starting', 'failed', 'off') and self.explained.strip():
-            return self.own_words()
+            return [shown(line) for line in self.explained.strip().splitlines()]
         return ['The player did not say that network control runs '
                 f'({shown(str(report.get("reason") or report.get("state") or "no answer"))}).']
 
-    def own_words(self):
-        """What the player says to people about network control and its key."""
-        return [shown(line) for line in self.explained.strip().splitlines()]
-
-    def off_report(self, player):
-        """Without network control, a player that knows of a key speaks only if the key may be in reach."""
+    def say_key(self, player=None):
+        """Without network control, a player that guards a key speaks of it only if something is wrong."""
+        if player is None:
+            _, _, player = self.probe(self.load()['active'], self.status_seconds)
         report = player.get('lan')
-        if report is None:
-            return []
-        report = report if isinstance(report, dict) else {}
-        reason = shown(str(report.get('reason') or report.get('state') or 'no reason given'))
-        return ['Network control is off, but the player could not show that its key is out of reach of ffmpeg and '
-                f'aplay ({reason}). Treat the key as exposed.', *self.own_words()]
+        if report is not None:
+            reason = report.get('reason') if isinstance(report, dict) else None
+            self.say('Treat the key as exposed: the player could not show that ffmpeg and aplay are kept away from it '
+                     f'({shown(str(reason or "no reason given"))}).')
 
     @staticmethod
     def host(address):
@@ -3911,7 +3898,10 @@ class Installer:
                 good, text, player = self.probe(active, max(1, deadline - self.clock()))
             self.say(f'Player: {text}')
             gone, silent = self.dead_music(active)
-            problems += self.lan_report(lan, active_state, player) if lan else self.off_report(player)
+            if lan:
+                problems += self.lan_report(lan, active_state, player)
+            elif recorded_key(active):
+                self.say_key(player)
             changed, doubt = ('', '') if silent else self.drop_ins()
             if doubt == 'removed':
                 problems.append(changed)
@@ -4114,8 +4104,7 @@ class Installer:
         except NoRecord:
             state = EMPTY
         entries = [state[key] for key in ('active', 'previous', 'pending') if isinstance(state[key], dict)]
-        folders = dict.fromkeys(kept['state'] for entry in entries for kept in (
-            recorded_lan(entry), recorded_key(entry)) if kept)
+        folders = dict.fromkeys(folder for entry in entries for folder in state_folders(entry))
         try:  # Also after network control was turned off and forgotten.
             if usual.is_dir() and not usual.is_symlink() and set(os.listdir(usual)) <= LAN_FOLDERS:
                 folders[str(usual)] = None

@@ -975,7 +975,7 @@ class PrivateInstallTest(unittest.TestCase):
     def knows_lan(self, *labels):
         for label in labels:
             path = self.root / 'versions' / self.commits[label] / 'manifest.json'
-            path.write_text(json.dumps({**json.loads(path.read_text()), 'network_control': True}))
+            path.write_text(json.dumps({**json.loads(path.read_text()), 'network_control': private_install.KNOWS_LAN}))
 
     def port_as_held(self, lan):
         return 'open' if (self.state / 'port-held').exists() else 'closed'
@@ -1181,14 +1181,12 @@ class PrivateInstallTest(unittest.TestCase):
     def test_the_record_of_a_key_that_is_kept(self):
         self.install()
         active = {**self.record()['active'], 'sound': 'direct'}
-        key = {'state': '/home/u/.local/state/cassist-player', 'mode': 'limited'}
+        key = '/home/u/.local/state/cassist-player'
         self.save_world('no key')
         for change, damaged in (
-                ({'key': key}, False), ({'key': None}, False), ({'key': {**key, 'mode': 'x'}}, True),
-                ({'key': {**key, 'state': 'relative'}}, True), ({'key': {**key, 'state': '/a\0b'}}, True),
-                ({'key': {'state': key['state']}}, True), ({'key': 'x'}, True), ({'key': key, 'lan': self.LAN}, True),
-                ({'key': key, 'sound': 'pulse'}, True),
-                ({'key': {**key, 'mode': 'hidden'}, 'sound': 'pulse'}, False)):
+                ({'key': key}, False), ({'key': None}, False), ({'key': 'relative'}, True), ({'key': '/a\0b'}, True),
+                ({'key': {'state': key}}, True), ({'key': key, 'lan': self.LAN}, True),
+                ({'key': key, 'sound': 'pulse'}, False)):
             self.load_world('no key')
             self.edit_record(active={**active, **change})
             with self.subTest(change):
@@ -1210,13 +1208,9 @@ class PrivateInstallTest(unittest.TestCase):
         engine = Path('/root/x/current/cassist-engine')
         plain = unit_text(engine, {**entry, 'key': None}).splitlines()
         self.assertEqual(plain, unit_text(engine, entry).splitlines())
-        kept = unit_text(engine, {**entry, 'key': {'state': '/home/u/a b', 'mode': 'limited'}}).splitlines()
+        kept = unit_text(engine, {**entry, 'key': '/home/u/a b'}).splitlines()
         self.assertEqual([line for line in kept if line not in plain and not line.startswith('ExecStart=')],
-                         ['SystemCallFilter=seccomp', 'BindPaths="-/home/u/a b"', 'InaccessiblePaths="-/home/u/a b-old"'])
-        hidden = unit_text(engine, {**entry, 'key': {'state': '/home/u/a b', 'mode': 'hidden'}}).splitlines()
-        self.assertEqual([line for line in hidden if line not in plain],
-                         ['InaccessiblePaths="-/home/u/a b"', 'InaccessiblePaths="-/home/u/a b-old"'])
-        self.assertEqual([line for line in plain if line not in hidden], [])  # The same command, too.
+                         ['SystemCallFilter=seccomp', 'BindPaths="-/home/u/a b"'])
         self.assertEqual([line for line in plain if line not in kept and not line.startswith('ExecStart=')], [])
         self.assertEqual(kept.index('SystemCallFilter=seccomp'), kept.index('SystemCallFilter=@system-service') + 1)
         words = command_words('\n'.join(kept))
@@ -1245,18 +1239,64 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertEqual(ports(), 8443)
         self.assertIsNone(vars(private_install.parser().parse_args(['lan', 'on', '--address', 'x']))['port'])
 
-    def test_the_player_speaks_about_its_key_without_network_control(self):
-        self.install()
-        words = 'state_directory_not_closed: Close the folder.'
-        for lan, text in (({'state': 'off', 'reason': 'state_directory_not_closed'}, 'state_directory_not_closed'),
-                          ({'state': 'off'}, 'off'), ({}, 'no reason given'), ('x', 'no reason given')):
-            self.replace_answer({'state': 'stopped', 'lan': lan}, words)
-            with self.subTest(lan):
-                said = self.status_output()
-                self.assertIn(f'out of reach of ffmpeg and aplay ({text}). Treat the key as exposed.', said)
-                self.assertIn(words, said)
-        self.replace_answer({'state': 'stopped'})
+    def guards(self, folder):
+        words = command_words(self.unit.read_text())
+        return words[-4:] == ['--state', str(folder), '--lan-listener', 'none'] and not self.socket.exists()
+
+    def test_after_lan_off_the_player_guards_the_key(self):
+        folder, _ = self.with_lan()
+        self.both_know_lan()
+        said = '\n'.join(self.off_tool().output)
+        self.assertIn('The key and the paired devices were kept.', said)
+        self.assertNotIn('exposed', said)
+        self.assertTrue(self.guards(folder))
+        self.assertEqual((self.record()['active']['lan'], self.record()['active']['key']), (None, str(folder)))
         self.healthy_output()
+        self.assertIn('Nothing to do', '\n'.join(self.install().output))
+        self.installer().rollback()
+        self.assertTrue(self.guards(folder))
+        self.upgrade_to('three')  # That version does not know the option, and would not start with it.
+        self.assertNotIn('--state', self.unit.read_text())
+        self.healthy_output()
+        self.load_world('both know')
+        self.off_tool()
+        manifest = self.root / 'versions' / self.commits['one'] / 'manifest.json'  # From before that option.
+        manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'network_control': True}))
+        self.installer().rollback()
+        self.assertNotIn('--state', self.unit.read_text())
+        self.load_world('both know')
+        self.off_tool()
+        folder.rename(folder.with_name('set aside'))  # For a new key, as the guide says.
+        with unittest.mock.patch.object(Installer, 'address_problems', return_value=[]), \
+                unittest.mock.patch.object(Installer, 'lan_failure', return_value=''):
+            self.turn_on()
+        self.assertEqual((self.record()['active']['key'], self.record()['active']['lan']['state']), (None, str(folder)))
+        self.assertTrue(folder.is_dir())
+        self.installer().uninstall(delete_pairings=True)
+        self.assertFalse(folder.exists())
+
+    def off_tool(self):
+        tool = self.installer()
+        tool.lan('off')
+        return tool
+
+    def test_a_player_that_cannot_guard_the_key_says_so(self):
+        folder, _ = self.with_lan()
+        real_probe = Installer.probe
+        for lan, text in (({'state': 'off', 'reason': 'lan_helpers_not_protected'}, 'lan_helpers_not_protected'),
+                          ({}, 'no reason given'), ('x', 'no reason given')):
+            self.load_world('with lan')
+
+            def probe(tool, entry, timeout, lan=lan):
+                good, said, report = real_probe(tool, entry, timeout)
+                return good, said, {**report, 'lan': lan}
+            with self.subTest(lan), unittest.mock.patch.object(Installer, 'probe', probe):
+                said = '\n'.join(self.off_tool().output)
+                self.assertIn(f'Treat the key as exposed: the player could not show that ffmpeg and aplay are kept away '
+                              f'from it ({text}).', said)
+                self.assertFalse((self.state / 'port-held').exists())
+                self.assertIn('Treat the key as exposed', '\n'.join(self.healthy_output()))
+        self.assertTrue(self.guards(folder))
 
     def test_the_players_own_words_are_shown_with_network_control(self):
         self.install()
@@ -1609,7 +1649,7 @@ class PrivateInstallTest(unittest.TestCase):
                         command()
                         self.assertFalse(self.socket.exists() or (self.state / 'port-held').exists())
                         self.assertNotIn(f'start {private_install.SOCKET}', (self.state / 'calls').read_text()[calls:])
-                        self.assertNotIn('--state', self.unit.read_text())
+                        self.assertTrue(self.guards(folder))
                         self.assertTrue((self.state / 'active').exists() and (folder / 'identity/key').exists())
 
     def test_repairing_an_interrupted_run_opens_no_port(self):
@@ -2399,20 +2439,16 @@ os.{0} = broken
         self.assertEqual(self.record()['active']['commit'], self.commits['one'])
         self.assertIn('runs, but without network control', '\n'.join(tool.output))
 
-    def test_a_version_without_limits_for_ffmpeg_has_no_network_control(self):
+    def test_only_a_version_that_knows_the_options_gets_them(self):
         folder = self.checkout / 'engine/src/local_player'
         folder.mkdir(parents=True)
-        for text, known in (('', False), ('const MODE: &str = "confined-helper";', True)):
-            (folder / 'mod.rs').write_text('"--lan-listener"')
-            (folder / 'confine.rs').write_text(text)
+        for text, known in (('', False), ('"--lan-listener"', False), ('"--lan-listener" "none"', True)):
+            (folder / 'mod.rs').write_text(text)
             self.commit_all()
             self.install()
-            commit = self.record()['active']['commit']
-            self.assertEqual(self.installer().knows_lan(commit), known)
-        (folder / 'confine.rs').unlink()
-        self.commit_all()
-        self.install()
-        self.assertFalse(self.installer().knows_lan(self.record()['active']['commit']))
+            self.assertEqual(self.installer().knows_lan(self.record()['active']['commit']), known)
+        source = (Path(private_install.__file__).parents[2] / 'engine/src/local_player/mod.rs').read_text()
+        self.assertTrue('"--lan-listener"' in source and '"none"' in source)
 
     def test_lan_on_again_makes_a_lost_state_folder(self):
         self.install()
@@ -2501,7 +2537,7 @@ os.{0} = broken
                     readers.setdefault(word, set()).add(function.name)
         self.assertEqual(readers["['lan']"], {'recorded_lan', 'valid_entry', 'newer'})
         # But for the first: the player's.
-        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'off_report', 'lan_failure'})
+        self.assertEqual(readers[".get('lan')"], {'newer', 'lan_report', 'say_key', 'lan_failure'})
         self.assertEqual(readers['LAN_OFFERED'], {'lan_verdict', 'lan_on', 'status'})
         self.assertIn('lan, why = self.lan_verdict(entry)', ast.get_source_segment(source, next(
             node for node in ast.walk(ast.parse(source)) if getattr(node, 'name', '') == 'apply')))
@@ -2775,7 +2811,7 @@ os.{0} = broken
         self.upgrade_to('two')
         self.save_world('two versions')
         active = self.record()['active']
-        for change in ({'future': None}, {'schema': 7}, {'active': {**active, 'key': {'future': 1}}}, {'active': {**active, 'future': 'x'}},
+        for change in ({'future': None}, {'schema': 7},  {'active': {**active, 'future': 'x'}},
                        {'pending': {**active, 'future': 'x'}}):
             self.load_world('two versions')
             self.edit_record(**change)
@@ -5779,9 +5815,8 @@ class RealProtectionTest(unittest.TestCase):
         for name, value in settings:
             if name in same:
                 lines.append(f'{same[name]}={value}')
-            elif name in ('ReadOnlyPaths', 'ReadWritePaths', 'InaccessiblePaths'):
-                kind = {'ReadOnlyPaths': 'read-only-paths', 'ReadWritePaths': 'read-write-paths'}.get(
-                    name, 'inaccessible-paths')
+            elif name in ('ReadOnlyPaths', 'ReadWritePaths'):
+                kind = 'read-only-paths' if name == 'ReadOnlyPaths' else 'read-write-paths'
                 lines += [f'{kind}={word}' for word in shlex.split(value.replace('%%', '%'))]
             elif name in ('TemporaryFileSystem', 'BindPaths', 'BindReadOnlyPaths'):
                 value = value.replace('%t', f'/run/user/{os.getuid()}')
@@ -5814,7 +5849,7 @@ class RealProtectionTest(unittest.TestCase):
                  'sound': sound, 'ffmpeg': '/bin/true', 'aplay': '/bin/true'}
         entry['lan'] = {'address': '192.168.1.20', 'port': 8443, 'state': f'{home}/.local/state/cassist-player'
                         } if lan else None
-        entry['key'] = {'state': f'{home}/.local/state/cassist-player', 'mode': 'limited'} if key else None
+        entry['key'] = f'{home}/.local/state/cassist-player' if key else None
         if port:
             entry['ffmpeg'] = entry['aplay'] = f'{home}/shows-open-files'
         engine = root / 'current/cassist-engine'

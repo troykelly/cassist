@@ -197,7 +197,10 @@ If the player does not confirm that network control runs, the earlier settings a
 put back. The tool does not change a firewall. `lan off` stops the player to close the
 port, then starts it again without it, so the music stops. It then really tries to
 connect, every time you run it, and says "closed" only if that is refused. Otherwise it
-names what still answers, if the system says so, or says that it could not test it. If it
+names what still answers, if the system says so, or says that it could not test it. The
+player goes on with `--lan-listener none`: it opens no port, but still keeps `ffmpeg` and
+`aplay` away from the key. If it cannot, `lan off` and `status` say "Treat the key as
+exposed". If `lan off`
 is interrupted, the next `install`, `upgrade` or `rollback` finishes it. `rollback` never opens a port
 that is closed, and turns network control off if the earlier version cannot have it.
 A later `upgrade` does not turn it on again: run `lan on`.
