@@ -7,12 +7,12 @@
 
 use super::{
     cache::Cache,
-    episodes, items, libraries, plain,
+    episodes, explain, items, libraries, plain,
     shelf::{self, Rows},
     Problem, INTERNAL, USAGE,
 };
 use crate::{
-    audiobookshelf::{Client, Id, Target},
+    audiobookshelf::{Client, Error, Id, Originals, Target},
     local_player::{
         owner::NO_RUNTIME,
         protocol::{current_user, socket_directory, IO_LIMIT, MAX_REQUEST, MAX_RESPONSE},
@@ -85,8 +85,11 @@ enum Answer {
 
 struct Service<'a> {
     client: &'a Client,
+    cache: Cache,
     /// Locked while a copy is being made.
-    cache: Mutex<Cache>,
+    copying: Mutex<()>,
+    /// Locked while the server is asked for a list.
+    asking: Mutex<()>,
     /// Copies to make while nobody waits for them.
     begin: mpsc::Sender<Target>,
     /// The last one of these that failed, until somebody was told.
@@ -132,7 +135,9 @@ pub(super) async fn run(client: &Client, cache: Cache, place: Place) -> Result<S
     let (begin, mut begun) = mpsc::channel(1);
     let service = Service {
         client,
-        cache: Mutex::new(cache),
+        cache,
+        copying: Mutex::default(),
+        asking: Mutex::default(),
         begin,
         failed: std::sync::Mutex::default(),
         user: place.user,
@@ -182,14 +187,19 @@ impl Service<'_> {
         }
     }
 
+    /// The client refuses a second request beside one that runs. Here they wait.
+    async fn originals(&self, target: &Target) -> Result<Originals<'_>, Error> {
+        let _asking = self.asking.lock().await;
+        self.client.originals(target.clone()).await
+    }
+
     async fn copy(&self, target: Target) {
-        let result = self
-            .cache
-            .lock()
-            .await
-            .get(self.client, target.clone())
-            .await;
-        if result.is_err() {
+        let _copying = self.copying.lock().await;
+        let copied = match self.originals(&target).await {
+            Ok(originals) => self.cache.get(&target, &originals).await.is_ok(),
+            Err(_) => false,
+        };
+        if !copied {
             *self.lock_failed() = Some(target);
         }
     }
@@ -199,51 +209,70 @@ impl Service<'_> {
     }
 
     async fn ready(&self, path: &str) -> Result<Answer, shelf::Refusal> {
-        let (target, number) = shelf::target(path)?;
-        // Before the server is asked, which would be in vain.
-        let mut cache = self.cache.try_lock().map_err(|_| shelf::BUSY)?;
-        let originals = self.client.originals(target.clone()).await;
-        let originals = originals.map_err(shelf::refusal)?;
-        shelf::check(originals.tracks())?;
-        if let Some(name) = cache.find(&target, &originals) {
+        let (target, file) = shelf::target(path)?;
+        let originals = self.originals(&target).await.map_err(shelf::refusal)?;
+        let tracks = originals.tracks();
+        let number = match file {
+            Some(file) => {
+                let index = tracks.iter().position(|track| track.id == file);
+                Some(index.ok_or("not_found")? + 1)
+            }
+            None => None,
+        };
+        shelf::check(tracks)?;
+        if let Some(name) = self.cache.find(&target, &originals) {
             return Ok(Answer::Copy(name, number));
         }
         let failed = self.lock_failed().take_if(|failed| *failed == target);
         if failed.is_some() {
             return Err(shelf::FAILED);
         }
-        // Full only if another one was begun just now.
-        let _ = self.begin.try_send(target);
+        if self.copying.try_lock().is_ok() {
+            // Full only if another one was begun just now.
+            let _ = self.begin.try_send(target);
+        }
         Err(shelf::BUSY)
     }
 
     async fn carry_out(&self, request: Request) -> Result<Answer, Problem> {
         let refused = |refusal: shelf::Refusal| Answer::Refused(refusal.to_owned());
         Ok(match request {
-            Request::Browse { path } => shelf::list(self.client, &path)
-                .await
-                .map_or_else(refused, Answer::Rows),
+            Request::Browse { path } => {
+                let _asking = self.asking.lock().await;
+                let list = shelf::list(self.client, &path).await;
+                list.map_or_else(refused, Answer::Rows)
+            }
             Request::Ready { path } => self.ready(&path).await.unwrap_or_else(refused),
             request => Answer::Text(self.text(request).await?),
         })
     }
 
     async fn text(&self, request: Request) -> Result<String, Problem> {
+        if let Request::Copy { item, episode } = request {
+            return self.copy_now(item, episode).await;
+        }
+        let _asking = self.asking.lock().await;
         let id = |id: &str| Id::new(id).map_err(|_| USAGE);
         match request {
             Request::Libraries {} => libraries(self.client).await,
             Request::Items { library, page } => items(self.client, &id(&library)?, page).await,
             Request::Episodes { podcast } => episodes(self.client, &id(&podcast)?).await,
-            Request::Copy { item, episode } => {
-                let target = match episode {
-                    Some(episode) => Target::episode(id(&item)?, id(&episode)?),
-                    None => Target::book(id(&item)?),
-                };
-                let mut cache = self.cache.try_lock().map_err(|_| COPYING)?;
-                cache.get(self.client, target).await
-            }
-            Request::Browse { .. } | Request::Ready { .. } => Err(INTERNAL),
+            Request::Copy { .. } | Request::Browse { .. } | Request::Ready { .. } => Err(INTERNAL),
         }
+    }
+
+    async fn copy_now(&self, item: String, episode: Option<String>) -> Result<String, Problem> {
+        let id = |id: &str| Id::new(id).map_err(|_| USAGE);
+        let target = match episode {
+            Some(episode) => Target::episode(id(&item)?, id(&episode)?),
+            None => Target::book(id(&item)?),
+        };
+        let originals = self.originals(&target).await.map_err(explain)?;
+        if let Some(name) = self.cache.find(&target, &originals) {
+            return Ok(name);
+        }
+        let _copying = self.copying.try_lock().map_err(|_| COPYING)?;
+        self.cache.get(&target, &originals).await
     }
 }
 

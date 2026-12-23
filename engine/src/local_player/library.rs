@@ -364,7 +364,7 @@ fn check_path(path: &str) -> Result<(), &'static str> {
 }
 
 /// Rejects characters that could break a line or reorder terminal output.
-fn displayable(text: &str) -> bool {
+pub(super) fn displayable(text: &str) -> bool {
     !text.chars().any(|character| {
         character.is_control()
             || matches!(

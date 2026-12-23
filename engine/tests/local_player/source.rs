@@ -10,6 +10,7 @@ const KEY: &str = "synthetic-key-for-tests";
 const HOLD: &str = "X-Hold: yes\r\n";
 const BOOK: &str = "/shelf/api/items/book-1?expanded=1";
 
+#[derive(Clone)]
 struct Answer {
     head: String,
     body: Vec<u8>,
@@ -56,8 +57,12 @@ impl Shelf {
                 let socket = socket.unwrap();
                 socket.set_read_timeout(Some(LIMIT)).unwrap();
                 let tls = ServerConnection::new(Arc::clone(&config)).unwrap();
-                // A client that does not trust the certificate ends it early.
-                let _ = serve(StreamOwned::new(tls, socket), &answers, &asked);
+                let (answers, asked) = (Arc::clone(&answers), Arc::clone(&asked));
+                // Others are answered while one connection is held open. A client that
+                // does not trust the certificate ends it early.
+                std::thread::spawn(move || {
+                    let _ = serve(StreamOwned::new(tls, socket), &answers, &asked);
+                });
             }
         });
         shelf.set(
@@ -149,10 +154,10 @@ fn serve(
     let allowed = head.contains(&format!("authorization: Bearer {KEY}\r\n"));
     let missing = answer("404 Not Found", "");
     let refused = answer("401 Unauthorized", "");
-    let answers = answers.lock().unwrap();
+    let known = answers.lock().unwrap().get(&path).cloned();
     let answer = match allowed {
-        true => answers.get(&path).unwrap_or(&missing),
-        false => &refused,
+        true => known.unwrap_or(missing),
+        false => refused,
     };
     asked.lock().unwrap().push(path);
     stream.write_all(answer.head.as_bytes())?;
@@ -660,6 +665,46 @@ fn a_device_browses_the_server_and_plays_a_book() {
     device.until("the second file", |shown| {
         shown["track"]["title"] == "2 two" && shown["queue"].is_null()
     });
+
+    // One more file at the server moves the others, but this is still the same one.
+    shelf.book(&[
+        ("13", "zero.flac", "audio/flac"),
+        ("11", "one.flac", "audio/flac"),
+        ("12", "two.flac", "audio/flac"),
+    ]);
+    shelf.file("13", answer("200 OK", format!("fLaC {LONG}")));
+    let mut until = |body: &Value| {
+        let limit = Instant::now() + LIMIT;
+        while device.ask("localplayer.command", body) != json!({"outcome": "accepted"}) {
+            assert!(Instant::now() < limit, "still busy");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    until(&second);
+    device.until("the same file", |shown| shown["track"]["title"] == "3 two");
+
+    // A copy that hangs keeps only what is not copied yet from being played.
+    shelf.set(
+        "/shelf/api/items/book-3?expanded=1",
+        json!({"id": "book-3", "libraryId": "lib-1", "mediaType": "book",
+               "media": {"tracks": [{"ino": "31", "title": "x.mp3", "mimeType": "audio/mpeg"}]}}),
+    );
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n{HOLD}\r\n");
+    let body = b"ID3 synthetic".to_vec();
+    shelf.answer("/shelf/api/items/book-3/file/31", Answer { head, body });
+    let third = play(&books["items"][2]["id"]);
+    let answer = device.ask("localplayer.command", &third);
+    assert_eq!(answer, refusal("library_busy"));
+    fixture.wait("the copy that hangs", |fixture| {
+        let entries = fs::read_dir(fixture.path("cache")).unwrap();
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy().starts_with(".cassist-incomplete-")
+        })
+    });
+    let answer = device.ask("localplayer.command", &whole);
+    assert_eq!(answer, json!({"outcome": "accepted"}));
+    device.until("the copied book", |shown| shown["queue"]["length"] == 3);
 
     // The music goes on without the service, and the library can be browsed.
     service.stop();

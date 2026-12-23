@@ -11,7 +11,9 @@
 
 use super::{
     audio::{Changes, Command, Completion, Error, Refusal, State, MAX_POSITION_MS},
-    library::{self, natural_order, Library, Listing, Selection, COPIES, MAX_LISTED},
+    library::{
+        self, displayable, natural_order, Library, Listing, Selection, COPIES, MAX_LISTED, MAX_NAME,
+    },
     server::{lock_player, Shared},
     source::{
         service,
@@ -560,7 +562,15 @@ impl FolderList {
     fn of_server(folder: Entry, found: Rows) -> Self {
         let mut titles = Vec::with_capacity(found.rows.len());
         let mut entries = Vec::with_capacity(found.rows.len());
+        let mut truncated = found.truncated;
         for row in found.rows {
+            // The service sees to all of this. It may be of another version.
+            let fits = row.name.len() + row.title.len() <= MAX_NAME;
+            let shown = displayable(&row.title) && !row.title.contains('/');
+            if row.title.is_empty() || !fits || !shown || entries.len() == MAX_LISTED {
+                truncated = true;
+                continue;
+            }
             titles.push(Some(row.title.into_boxed_str()));
             entries.push(library::Entry {
                 name: row.name,
@@ -569,7 +579,7 @@ impl FolderList {
         }
         let listing = Listing {
             entries,
-            truncated: found.truncated,
+            truncated,
             unsupported_names: 0,
         };
         Self {

@@ -374,7 +374,11 @@ folder. The result is `{id, title, items, nextCursor, truncated}`:
 - `truncated` is `true` on every page if the folder has more entries than the
   [limits](#limits) allow. What is missing can then be any part of the folder.
 
-A title is one name: a folder's name, or a file's without its extension. It is
+The engine can also list a music server as a folder. Titles there are the server's own. The
+engine makes one name of each: it replaces or removes what a file name could not have, and
+cuts it if it is too long.
+
+Any other title is one name: a folder's name, or a file's without its extension. A title is
 untrusted text to display, not markup, and need not be unique. The player already
 leaves out names that are not UTF-8, or that contain control or text-direction
 characters. No message or error contains a path, and a client must not build one from

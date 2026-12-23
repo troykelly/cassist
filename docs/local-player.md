@@ -645,11 +645,12 @@ cassist-engine player source add --account "$HOME/books.account" \
   --url https://books.example < KEYFILE
 ```
 
-Then delete `KEYFILE`. If the server has a certificate of your own, name it with `--ca`, in
-PEM format. `--ca` takes the certificate of the authority that signed the server's, or the
-server's own if it signed itself. The latter must not be an authority too, as `openssl req
--x509` makes it: add `-addext basicConstraints=critical,CA:FALSE` there. The name of the server is looked up only now, or you give its address with
-`--address`. If the address changes, delete the account file and add the account again.
+Then delete `KEYFILE`. If the server has a certificate of your own, name it with `--ca`, in PEM
+format. `--ca` takes the certificate of the authority that signed the server's, or the server's
+own if it signed itself. The latter must not be an authority too, as `openssl req -x509` makes
+it: add `-addext basicConstraints=critical,CA:FALSE` there. The name of the server is looked up
+only now, or you give its address with `--address`. If the address changes, delete the account
+file and add the account again.
 
 ```sh
 cassist-engine player source list --account "$HOME/books.account"            # libraries
@@ -670,9 +671,10 @@ For an episode, `fetch` takes the IDs of the podcast and of the episode. A list 
   another type. It never deletes a copy.
 - The account file holds the key and has the mode 0000. The command opens it for a moment,
   and only while no player runs. Stop the player itself for `list`, `episodes` and `fetch`:
-  `player stop` is not enough. A player that is started in that very moment waits for
-  up to 2 seconds, and then ends with `already_running`. The installed service tries again. Run the commands with the same `XDG_RUNTIME_DIR` as the player, which is
-  so in every normal login: otherwise they cannot see it.
+  `player stop` is not enough. A player that is started in that very moment waits for up to
+  2 seconds, and then ends with `already_running`. The installed service tries again. Run the
+  commands with the same `XDG_RUNTIME_DIR` as the player, which is so in every normal login:
+  otherwise they cannot see it.
 - The mode protects the key only from helper programs with [limits](#limits-of-ffmpeg-and-aplay).
   Without `--state`, with a `--device` that does not begin with `plughw:`, or if `status` says
   `lan_helpers_not_protected`, a helper that a damaged music file took over can read the key.
@@ -710,11 +712,12 @@ server names the same files. A file that was replaced under the same name is not
 cache must not be in the music folder. Use it for nothing else: the service removes folders in
 it whose names look like its own.
 
-Paired devices see the server as the folder `Audiobookshelf` in the root of your music. A book
-or an episode is copied when somebody plays it there for the first time. The device then says
-that the player is busy: play it again when the copy is done. It does not start by itself.
-**Everybody who uses a paired device sees the titles of your books and podcasts there, and the
-device can keep what was played,** as the history of Home Assistant does.
+Paired devices see the server as the folder `Audiobookshelf` in the root of your music. A book or
+an episode is copied when somebody plays it there for the first time. The device then says that
+the player is busy: play it again when the copy is done. It does not start by itself. Books that
+are already copied can be played meanwhile. **Everybody who uses a paired device sees the titles
+of your books and podcasts there, and the device can keep what was played,** as the history of
+Home Assistant does.
 
 The service has the key and the network, and never opens the player's state folder. The
 player has neither key nor network. The installer does not start the service yet.
