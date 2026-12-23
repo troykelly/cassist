@@ -1,12 +1,45 @@
 # Private installer
 
-**An unreleased developer preview, for one computer and one user.** It builds the
-player from this checkout and installs it for you. There is no release to download,
-and nothing updates by itself. Nobody has tried it with a real sound card yet. [Tests and limits](#tests-and-limits) says what was tested.
+It runs the local player as a service for one ordinary user of one computer. It uploads
+nothing, opens no network listener, and needs no account. It never uses `sudo` and never
+writes to the music folder. Nothing updates by itself. Nobody has tried it with a real
+sound card yet: [Tests and limits](#tests-and-limits) says what was tested.
 
-The tool builds the committed engine and runs its local player as a service for
-one ordinary user. It uploads nothing, opens no network listener, and needs no
-account. It never uses `sudo` and never writes to the music folder.
+There are two ways:
+
+- **[From a release](#from-a-release):** download the finished player. No Rust, Git or
+  compiler is needed. **There is no release yet.**
+- **From a checkout:** the tool builds the player from the source first. That is an
+  unreleased developer preview.
+
+## From a release
+
+1. From the [releases](https://github.com/troykelly/cassist/releases), download the
+   archive for your computer and `SHA256SUMS` into one folder. `uname -m` says which one:
+   `aarch64` needs `arm64`, `x86_64` needs `amd64`.
+2. In that folder, check and unpack it. Put in the version that you downloaded:
+
+   ```sh
+   sha256sum --check --ignore-missing SHA256SUMS
+   tar -xf cassist-engine-VERSION-linux-arm64.tar
+   cd cassist-engine-VERSION-linux-arm64
+   ```
+
+   The first command must say `OK`. That finds a damaged download, **not a forged one**.
+   To check that it was built by this project, use GitHub's own tool on the archive:
+   `gh attestation verify FILE --repo troykelly/cassist`.
+3. Install, with your music folder and sound card from `aplay -l`:
+
+   ```sh
+   ./install install --library "/path/to/music" --device plughw:CARD=Device
+   ```
+
+**Keep the folder.** You need `./install` in it for `status`, `rollback` and `uninstall`.
+For a newer version, unpack it into its own folder and run `./install upgrade` there.
+Then you can delete the older folder: always use the newest one.
+
+Everywhere below, `tools/private-install/private_install.py` is the same tool in a
+checkout. In a release folder, write `./install` instead.
 
 ## What the machine needs
 
@@ -14,15 +47,16 @@ account. It never uses `sudo` and never writes to the music folder.
   login. Debian 11 and Ubuntu 22.04 have older ones and are refused.
 - The D-Bus of a user session. On Debian, Raspberry Pi OS and Ubuntu it comes with
   the package `dbus-user-session`, which a minimal system may lack.
-- Python 3.10 or newer, git, `busctl` (part of systemd), a C compiler, and the exact Rust version pinned in
+- Python 3.10 or newer and `busctl` (part of systemd).
+- For a release: the C library of Debian 12, Ubuntu 24.04 or newer. Older ones are refused.
+- For a checkout: git, a C compiler, and the exact Rust version pinned in
   [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.
 - `ffmpeg` and `aplay`, a readable music folder, and a sound card that ALSA can use.
   Use a `plughw:` device: see [Sound](#sound). The player refuses raw `hw:` devices.
 - Permission for this account to create user namespaces, which systemd needs to
   protect a user service. Ubuntu 24.04 and 26.04 do not allow it by default: see
   [Where the install is not possible](#where-the-install-is-not-possible).
-- A clean checkout of the commit to install, with no uncommitted or untracked files.
-  Any commit will do.
+  The checkout must be clean, with no uncommitted or untracked files. Any commit will do.
 
 ### Where the install is not possible
 
@@ -41,14 +75,14 @@ The owner can choose:
   alone would be narrower. Neither has been tested with this tool.
 - **Not to install it there.**
 
-Each new version downloads the Rust packages named in `Cargo.lock` into a
+From a checkout, each new version downloads the Rust packages named in `Cargo.lock` into a
 temporary folder, then builds offline. Your own Cargo configuration is not used,
 and the build stops if `/.cargo` has any. The exported source must match the
 commit file by file, so local Git attributes cannot change what is built.
 
 ## Commands
 
-Run these from the checkout, as the user who will play music:
+Run these from the checkout or release folder, as the user who will play music:
 
 ```sh
 tools/private-install/private_install.py install --library "/path/to/music" --device plughw:CARD=Device
@@ -63,7 +97,8 @@ tools/private-install/private_install.py uninstall
   silence outside the service. If another program is using the device, the tool
   says so and does not test it. Run it again with other options to change the settings; use `--ffmpeg`
   or `--aplay` if those programs are not on `PATH`.
-- **upgrade** installs the commit now checked out and keeps the settings.
+- **upgrade** installs the version of this tool, a release or the commit now checked out,
+  and keeps the settings.
 - **rollback** returns to the previous version and its settings. Running it
   again goes forward again. It does not need the sound device. It changes the
   installed player, not your checkout.
@@ -229,11 +264,10 @@ If the active version is missing or damaged, the tool does not start it. If the
 earlier version is intact, `rollback` uses it. Otherwise run `install` from this checkout
 or a newer one, which replaces it, or run `uninstall`.
 
-Always manage an install with the tool from the checkout that made it, or a newer
-one. An older tool cannot manage it: depending on its age, it says that a newer
-version wrote the record, or calls the record damaged. To go back to an older
-checkout's tool, first run `uninstall` with the newer one: uninstalling with an
-older one may leave things behind.
+Always manage an install with the newest tool that has changed it, from its checkout or
+release folder. An older tool cannot manage it: depending on its age, it says that a newer
+version wrote the record, or calls the record damaged. To go back to an older tool, first
+run `uninstall` with the newer one: uninstalling with an older one may leave things behind.
 
 If the install record is damaged or missing, run `uninstall`. If the service file
 proves that the data folder is its own, it removes the install as usual. If not,
@@ -293,7 +327,8 @@ player is running.
 
 `build` in the data folder is scratch space that exists only during a build. The
 tool marks it and deletes everything in a marked one, so keep nothing there. It
-never deletes or uses a `build` folder with files but no mark. Each version is stored by commit with its SHA-256 digest. At
+never deletes or uses a `build` folder with files but no mark. Each version is stored by
+commit, and a release also by its version, with its SHA-256 digest. At
 most three are kept, always including the active and rollback versions.
 
 ### What the service may do, and what it may not

@@ -2388,7 +2388,7 @@ class PrivateInstallTest(unittest.TestCase):
             (self.root / 'state.json').write_text(json.dumps({**record, 'schema': schema}))
             self.assertIsNone(self.installer().load()['active']['lan'])
         self.installer().rollback()
-        self.assertEqual((self.record()['schema'], self.record()['active']['lan']), (4, None))
+        self.assertEqual((self.record()['schema'], self.record()['active']['lan']), (5, None))
         (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 4}))
         self.refuse('is damaged', lambda: self.installer().status())  # Schema 4 always has it.
 
@@ -2405,7 +2405,7 @@ class PrivateInstallTest(unittest.TestCase):
         self.upgrade_to('two')
         self.save_world('two versions')
         active = self.record()['active']
-        for change in ({'future': None}, {'schema': 5}, {'active': {**active, 'future': 'x'}},
+        for change in ({'future': None}, {'schema': 6}, {'active': {**active, 'future': 'x'}},
                        {'pending': {**active, 'future': 'x'}}):
             self.load_world('two versions')
             self.edit_record(**change)
@@ -2413,7 +2413,8 @@ class PrivateInstallTest(unittest.TestCase):
                 if name != 'uninstall':
                     with self.subTest(change=list(change), name=name):
                         problem, = self.refuse('was written by a newer version of this tool', call)
-                        self.assertIn('Use the tool from the checkout that made it, or a newer one.', problem)
+                        self.assertIn('Use the tool from the checkout or release that made it, or a newer one.',
+                                      problem)
                         self.assertNotIn('damaged', problem)
             text = self.uninstall_output()
             self.assertIn('may leave things that only the newer one knows about', text)
@@ -2586,13 +2587,13 @@ class PrivateInstallTest(unittest.TestCase):
         tool.rollback()
         self.assertIn('older ones cannot manage this install', '\n'.join(tool.output))
         (self.root / 'versions' / self.commits['two'] / 'cassist-engine').unlink()
-        problem, = self.refuse('check out that commit', lambda: self.installer().rollback())
-        self.assertIn('run uninstall from this checkout first', problem)
+        problem, = self.refuse('install that version again', lambda: self.installer().rollback())
+        self.assertIn('run uninstall with this one first', problem)
 
     def test_a_record_of_the_first_schema_is_read_and_renewed(self):
         self.install()
         self.upgrade_to('two')
-        self.assertEqual(self.record()['schema'], 4)  # So that older tools say that it is newer.
+        self.assertEqual(self.record()['schema'], 5)  # So that older tools say that it is newer.
         self.edit_record(schema=1)
         self.save_world('first schema')
         for name, active, previous in (('install', 'two', 'one'), ('rollback', 'one', 'two')):
@@ -2601,7 +2602,7 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertEqual(self.record()['schema'], 1)
             (self.state / 'active').unlink()  # So that install has something to do.
             self.commands()[name]()
-            self.assertEqual(self.record()['schema'], 4)
+            self.assertEqual(self.record()['schema'], 5)
             self.assert_running(active, previous)
         self.load_world('first schema')
         self.installer().uninstall()
@@ -2729,7 +2730,7 @@ class PrivateInstallTest(unittest.TestCase):
         tool.rollback()
         self.assert_running('one', 'two')
         self.assertIn('rollback cannot undo this', '\n'.join(tool.output))
-        self.refuse('check out that commit and run install', lambda: self.installer().rollback())
+        self.refuse('install that version again', lambda: self.installer().rollback())
         self.load_world('fresh')
         self.stopped_during_upgrade()
         damage()
@@ -3257,7 +3258,7 @@ class PrivateInstallTest(unittest.TestCase):
             self.load_world(f'schema {schema}')
             self.healthy_output()
             self.installer().rollback()
-            self.assertEqual((self.record()['active']['sound'], self.record()['schema']), ('any', 4))
+            self.assertEqual((self.record()['active']['sound'], self.record()['schema']), ('any', 5))
             self.assertTrue(set(private_install.SOUND['any'][0]) <= set(self.unit.read_text().splitlines()))
             self.assertIn('can reach a sound server', '\n'.join(self.healthy_output()))
             self.sounds('ALSA <-> PulseAudio PCM I/O Plugin')
@@ -4274,6 +4275,148 @@ class PrivateInstallTest(unittest.TestCase):
             starts(self.installer()).upgrade()
         self.assertNotIn('RestrictSUIDSGID', self.unit.read_text())
         self.assert_running('one')
+
+    RELEASE = '2026.12.24.1-preview.1'
+
+    def release_folder(self, version=RELEASE, label='mine', commit='c' * 64, **changes):
+        """As release-interface.md describes the unpacked archive, with the stub player."""
+        folder = self.world / f'cassist-engine-{version}-linux-arm64'
+        folder.mkdir()
+        engine, installer = folder / 'cassist-engine', folder / 'install'
+        engine.write_text(ENGINE.format(
+            label=label, state='stopped', code=0, active=shlex.quote(str(self.state / 'active')),
+            held=shlex.quote(str(self.state / 'port-held'))))
+        shutil.copy(private_install.__file__, installer)
+        for path in (engine, installer):
+            path.chmod(0o755)
+        about = {'schema': 1, 'version': version, 'commit': commit, 'target': 'aarch64-unknown-linux-gnu',
+                 'sha256': private_install.digest(engine), 'network_control': False,
+                 'installer_sha256': private_install.digest(installer), **changes}
+        (folder / 'release.json').write_text(json.dumps({
+            name: value for name, value in about.items() if value is not ...}))
+        return folder
+
+    def from_release(self, folder, **options):
+        tool = self.installer(**options)
+        tool.checkout, tool.from_release = str(folder), True
+        return tool
+
+    def test_a_release_is_installed_without_git_or_a_compiler(self):
+        for name in ('git', 'cargo', 'rustc', 'cc'):
+            (self.stubs / name).unlink()
+        shutil.rmtree(self.checkout)
+        preview = self.release_folder()
+        tool = self.install(self.from_release(preview))
+        self.assertIn(f'Version {self.RELEASE} is installed and healthy', '\n'.join(tool.output))
+        self.assertIn(f'Keep this folder: {preview}', tool.output[-1])
+        self.assertIn(f'/blob/{self.RELEASE}/docs/private-install.md', tool.output[-1])
+        self.assertFalse((self.state / 'cargo').exists() or (self.root / 'build').exists())
+        active = self.record()['active']
+        self.assertEqual((active['version'], active['commit'], self.record()['schema']), (self.RELEASE, 'c' * 64, 5))
+        self.assertEqual(os.readlink(self.root / 'current'), f'versions/{self.RELEASE}-{"c" * 64}')
+        said = '\n'.join(self.healthy_output())
+        self.assertIn(f'Active version: {self.RELEASE}, commit {"c" * 64}', said)
+        self.assertIn('Nothing to do', '\n'.join(self.install(self.from_release(preview)).output))
+        # The stable release of the same commit is another version.
+        stable = self.release_folder('2026.12.24.1', label='stable')
+        self.from_release(stable).upgrade()
+        self.assertEqual(self.record()['active']['version'], '2026.12.24.1')
+        self.assertEqual(self.record()['previous']['version'], self.RELEASE)
+        self.assertEqual(len(list((self.root / 'versions').iterdir())), 2)
+        shutil.rmtree(preview)
+        tool = self.from_release(stable)
+        tool.rollback()  # Needs only what is stored.
+        self.assertIn(f'Went back to version {self.RELEASE}.', '\n'.join(tool.output))
+        self.assertIn('# mine', (self.root / 'current/cassist-engine').read_text())
+        self.healthy_output()
+        self.from_release(stable).uninstall()
+        self.assert_removed()
+
+    def test_checkout_and_release_replace_each_other(self):
+        self.install()
+        self.from_release(self.release_folder()).upgrade()
+        self.assertEqual(self.record()['previous'], {**self.record()['previous'], 'version': '',
+                                                     'commit': self.commits['one']})
+        self.upgrade_to('two')
+        self.assertEqual((self.record()['active']['version'], self.record()['previous']['version']), ('', self.RELEASE))
+        self.installer().rollback()
+        self.assertIn('# mine', (self.root / 'current/cassist-engine').read_text())
+        self.healthy_output()
+
+    def test_a_release_that_does_not_fit_is_refused_before_any_change(self):
+        damaged = 'release.json in this folder is missing, damaged or incomplete. Download the release again'
+        for number, (change, text) in enumerate((
+                ({'target': 'x86_64-unknown-linux-gnu'}, 'Download the other archive'),
+                ({'sha256': '0' * 64}, 'cassist-engine in this folder is missing, or is not the one of this release'),
+                ({'installer_sha256': '0' * 64}, 'install in this folder is missing, or is not the one'),
+                ({'installer_sha256': None}, damaged), ({'installer_sha256': ...}, damaged), ({'more': 1}, damaged),
+                ({'network_control': 'false'}, damaged), ({'commit': 'c' * 40}, damaged),
+                ({'commit': 'C' * 64}, damaged),
+                ({'schema': 0}, damaged), ({'schema': True}, damaged), ({'schema': 2}, 'made for a newer installer'),
+                *(({'version': version}, damaged) for version in (
+                    '2026.12.24', '2026.13.1.1', '2026.12.32.1', '2026.12.24.0', '2026.12.24.1-preview.0',
+                    '2026.12.24.1/../x', '2026.12.24.1\n', '')))):
+            folder = (self.odd_release(change, number) if 'version' in change else
+                      self.release_folder(f'2026.1.1.{number + 1}', **change))
+            with self.subTest(change):
+                self.refuse(re.escape(text), lambda: self.install(self.from_release(folder)))
+        folder = self.release_folder('2026.2.1.1')
+        for harm in (lambda: (folder / 'cassist-engine').write_text('x'), (folder / 'cassist-engine').unlink,
+                     lambda: (folder / 'cassist-engine').symlink_to(self.stubs / 'aplay')):
+            harm()
+            self.refuse('cassist-engine in this folder is missing, or is not', lambda: self.install(
+                self.from_release(folder)))
+        # A link is refused even if it leads to the right bytes: the archive has none.
+        linked = self.release_folder('2026.2.1.2')
+        for name in ('cassist-engine', 'install'):
+            (linked / name).rename(linked / f'{name}-moved')
+            (linked / name).symlink_to(f'{name}-moved')
+            self.refuse(f'{name} in this folder is missing, or is not', lambda: self.install(self.from_release(linked)))
+            (linked / name).unlink()
+            (linked / f'{name}-moved').rename(linked / name)
+        self.install(self.from_release(linked))
+        self.installer().uninstall()
+        (folder / 'release.json').write_text('{')
+        self.refuse(damaged, lambda: self.install(self.from_release(folder)))
+
+    def odd_release(self, change, number):
+        folder = self.release_folder(f'2026.1.1.{number + 1}')
+        path = folder / 'release.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+        return folder
+
+    def test_a_c_library_that_is_too_old_is_named(self):
+        folder = self.release_folder()
+        engine = folder / 'cassist-engine'
+        engine.write_text("#!/bin/sh\necho \"$0: /lib/libc.so.6: version 'GLIBC_2.36' not found\" >&2; exit 1\n")
+        about = json.loads((folder / 'release.json').read_text())
+        (folder / 'release.json').write_text(json.dumps({**about, 'sha256': private_install.digest(engine)}))
+        self.refuse('The C library of this system is too old for this release', lambda: self.install(
+            self.from_release(folder)))
+
+    def test_the_tool_finds_its_own_release(self):
+        folder = self.release_folder()
+        self.assertEqual(private_install.home_of_this_tool(), Path(private_install.__file__).resolve().parents[2])
+        with unittest.mock.patch.object(private_install, '__file__', str(folder / 'install')):
+            self.assertEqual(private_install.home_of_this_tool(), private_install.real(folder))
+            self.assertTrue(Installer(private_install.home_of_this_tool(), env=self.env).from_release)
+        # As the owner runs it: one file, nothing beside it but the release.
+        said = subprocess.run([sys.executable, str(folder / 'install'), 'status'], capture_output=True, text=True,
+                              env={**self.env, 'PATH': os.environ['PATH']}, timeout=LIMIT)
+        self.assertIn('Not installed', said.stdout + said.stderr)
+
+    def test_a_record_from_before_releases_is_still_read(self):
+        self.install()
+        self.upgrade_to('two')
+        record = self.record()
+        for name in ('active', 'previous'):
+            del record[name]['version']
+        (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 4}))
+        self.healthy_output()
+        self.installer().rollback()
+        self.assertEqual((self.record()['schema'], self.record()['active']['version']), (5, ''))
+        (self.root / 'state.json').write_text(json.dumps({**record, 'schema': 5}))
+        self.refuse('is damaged', lambda: self.installer().status())  # Schema 5 always has it.
 
     def test_any_clean_commit_can_be_installed(self):
         """Also one that exists only here, on no branch and without any remote."""
