@@ -861,6 +861,76 @@ fn a_stalled_decoder_fails_but_pausing_does_not_count() {
     assert_recovers(&rig, &player);
 }
 
+/// Silence would only make the first sound wait longer.
+#[test]
+fn the_first_thing_heard_is_the_music_unless_it_is_paused() {
+    let rig = Rig::new();
+    let stuck = Stuck::new(&rig);
+    let opener = Arc::clone(&stuck.opener);
+    let player = Player::start_with(rig.config("default"), opener, EAGER).unwrap();
+    // Four seconds until the decoder has something.
+    rig.mode("decoder", "late-start");
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    assert_eq!(speaker.frame(), Some(0));
+    player.stop().unwrap();
+    // Nor after a seek and another play that came before the first sound. This decoder
+    // never has any.
+    rig.mode("decoder", "normal");
+    let mut speaker = Speaker::open(&rig);
+    let hangs = rig.0.join("track.hang");
+    fs::write(&hangs, "").unwrap();
+    let hanging = Track {
+        file: File::open(hangs).unwrap(),
+        ..rig.track(1)
+    };
+    player.play(hanging).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    player.seek(1_000).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    player.play(rig.track(480_000)).unwrap();
+    assert_eq!(speaker.frame(), Some(0));
+    assert_eq!(rig.started("outputs").len(), 2);
+    player.stop().unwrap();
+    // Nor while the first file of a folder is being opened.
+    for paused in [false, true] {
+        let mut speaker = Speaker::open(&rig);
+        let mut album = rig.album(&[Some(480_000)]);
+        rig.spoil(&mut album, 0, "stuck");
+        stuck.released.store(false, Ordering::Relaxed);
+        player.play_folder(album).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        if paused {
+            player.pause().unwrap();
+            assert_eq!(speaker.frame(), None);
+            player.resume().unwrap();
+        }
+        stuck.release();
+        if !paused {
+            assert_eq!(speaker.frame(), Some(0));
+        }
+        assert_eq!(speaker.content(), u64::from(!paused));
+        player.stop().unwrap();
+        rig.assert_no_children();
+    }
+}
+
+/// It is noticed although nothing is sent to it.
+#[test]
+fn an_output_that_ends_before_the_first_sound_fails() {
+    let rig = Rig::new();
+    rig.install("aplay", "#!/bin/sh\nexit 1\n");
+    rig.mode("decoder", "hang");
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    let heard = speaker.until(&player, State::Failed);
+    assert_heard(&heard, 0..0, "gone");
+    let expected = Some(Error::OutputFailed.category());
+    assert_eq!(player.status().error, expected);
+    rig.assert_no_children();
+}
+
 /// Starved for three seconds in all, but never for as long as the limit.
 #[test]
 fn a_slow_decoder_does_not_fail() {

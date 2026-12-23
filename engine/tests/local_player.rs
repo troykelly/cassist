@@ -1306,6 +1306,64 @@ fn an_output_left_by_a_player_without_network_control_is_noticed() {
     });
 }
 
+/// After network control was turned off, the key is still there.
+#[test]
+fn a_key_stays_shut_and_the_helpers_limited_without_network_control() {
+    let (mut fixture, address) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    fixture.signal_server(Signal::SIGTERM);
+    let state = fixture.path("state");
+    let open = |path: &Path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+    open(&state);
+    let key = fs::read(state.join("identity/key.der")).unwrap();
+
+    // Somebody left the folder open.
+    let off = |path: &Path| {
+        ["--state", path.to_str().unwrap(), "--lan-listener", "none"].map(String::from)
+    };
+    fixture.options = off(&state).into();
+    fixture.start();
+    assert_eq!(mode(&state), 0o400);
+    assert_eq!(fixture.status().get("lan"), None);
+    let refused = TcpStream::connect(address.strip_prefix("https://").unwrap()).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    let (made, _, stderr) = fixture.client(&["pair"]);
+    assert!(!made && stderr.contains("is off"), "{stderr}");
+    fixture.play_long_track();
+    assert_eq!(fixture.outputs(), (1, 1));
+    // A decoder without limits would have written its log.
+    assert!(fixture.lines("ffmpeg.log").is_empty());
+    let (status, log) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    assert_eq!((log.as_str(), mode(&state)), ("", 0o400));
+
+    // An output without limits is told.
+    fixture.start_on("default");
+    let expected = json!({"state": "off", "reason": "lan_sound_not_direct"});
+    assert_eq!(fixture.status()["lan"], expected);
+    fixture.play_long_track();
+    assert_eq!(fixture.outputs(), (2, 1));
+    let (_, log) = fixture.signal_server(Signal::SIGTERM);
+    assert_eq!((log.as_str(), mode(&state)), ("", 0o400));
+    open(&state);
+    assert!(fs::read(state.join("identity/key.der")).unwrap() == key);
+
+    // Without a key, nothing is made or shut.
+    let empty = fixture.path("empty");
+    fs::DirBuilder::new().mode(0o700).create(&empty).unwrap();
+    fixture.options = off(&empty).into();
+    fixture.start();
+    fixture.play_long_track();
+    assert_eq!(fixture.outputs(), (3, 2));
+    assert_eq!(mode(&empty), 0o700);
+    assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+}
+
 /// The launcher starts, but not what it should become.
 #[test]
 fn an_output_that_is_missing_is_named_also_with_limits() {
@@ -1754,10 +1812,12 @@ fn keeps_its_memory_out_of_core_dumps_and_debuggers() {
 #[test]
 fn takes_the_listener_of_systemd_from_every_child_and_plays() {
     const LAN: &[&str] = &["--lan-listener", "systemd", "--state", "/nonexistent"];
+    const OFF: &[&str] = &["--lan-listener", "none", "--state", "/nonexistent"];
     const NAME: &str = "cassist-lan";
     const TWO: &str = "cassist-lan:cassist-lan";
     for (options, passed, category) in [
         (&[][..], Some((NAME, "1")), ""),
+        (OFF, Some((NAME, "1")), ""),
         (LAN, Some((NAME, "1")), "state_directory_missing"),
         (LAN, None, "lan_listener_not_passed"),
         (LAN, Some(("other", "1")), "lan_listener_invalid"),

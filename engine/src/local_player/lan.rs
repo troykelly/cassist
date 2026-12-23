@@ -71,6 +71,8 @@ const UNAVAILABLE: &str = "lan_unavailable";
 /// the next start.
 const STATE_NOT_READY: &str = "state_directory_not_ready";
 const STATE_OPENED: &str = "state_directory_opened";
+/// Nobody wants network control, but there can be a key.
+const OFF: &str = "lan_off";
 /// The lock for helpers in the runtime folder could not be made.
 const NO_LOCK: &str = "lan_lock_unavailable";
 const CLAIM_PAUSE: Duration = Duration::from_millis(50);
@@ -345,6 +347,37 @@ struct Removal {
     save: Option<PairingRevocation>,
 }
 
+/// What is left of network control that is off, but whose key can still be there.
+pub(super) struct Off {
+    limits: Arc<Limits>,
+    is_direct: bool,
+    /// Why the folder may not be shut, if that is so.
+    open: Option<&'static str>,
+}
+
+impl Off {
+    /// `None` only if this start showed that the key is out of reach of the helpers of this
+    /// player. Nobody looks again later, or for one that an earlier player left over.
+    pub(super) fn report(&self) -> Option<LanReport> {
+        // The worst first: every program could get into an open folder.
+        let reason = if let Some(category) = self.open {
+            category
+        } else if !self.limits.apply() {
+            HELPERS_NOT_PROTECTED
+        } else if !self.is_direct {
+            SOUND_NOT_DIRECT
+        } else {
+            return None;
+        };
+        Some(LanReport {
+            state: "off".to_owned(),
+            reason: Some(reason.to_owned()),
+            address: None,
+            last_backup: None,
+        })
+    }
+}
+
 impl Lan {
     /// `passed` is what systemd passed, and `runtime` the private directory of the
     /// socket. Starts only the thread of the log.
@@ -359,6 +392,7 @@ impl Lan {
             (LanListener::Systemd, Ok(Some(listener))) => Source::Passed(listener),
             (LanListener::Systemd, Ok(None)) => Source::Unusable("lan_listener_not_passed"),
             (LanListener::Systemd, Err(category)) => Source::Unusable(category),
+            (LanListener::None, _) => Source::Unusable(OFF),
         };
         let log = Log::start(io::stderr());
         let state = options.state;
@@ -413,7 +447,10 @@ impl Lan {
         const SHUT: u8 = 3;
         // First, because a helper could keep a way into this process.
         let protected = (self.system.protect)();
+        let off = self.is_off();
         let alone = match audio.is_direct() {
+            // The folder is not opened then, so nothing is waited for.
+            _ if off => Err(OFF),
             true => self.wait_until_alone().await,
             false => Err(SOUND_NOT_DIRECT),
         };
@@ -483,7 +520,9 @@ impl Lan {
             }
             // Only after the locks are there. This is the only moment in a run at which
             // the limits can go.
-            tried.shut.store(shut, Ordering::SeqCst);
+            // With network control off, not even an open key keeps the music from playing on
+            // a system without limits.
+            tried.shut.store(shut || off, Ordering::SeqCst);
             match shut {
                 true => result,
                 false => Err(identity::Error::NotClosed.category()),
@@ -520,6 +559,29 @@ impl Lan {
         let _ = self.claimed.set(result);
         let _ = self.limits.set(Arc::clone(&limits));
         Helpers { limits, lifelines }
+    }
+
+    /// Whether it was only made to keep the folder shut and the helpers limited.
+    fn is_off(&self) -> bool {
+        matches!(self.source, Source::Unusable(OFF))
+    }
+
+    /// Call this after `claim`. `Some` if that was all that was wanted: then nothing else
+    /// of this is needed any more.
+    pub(super) fn off(&self, audio: &audio::Config) -> Option<Off> {
+        // With these, `claim` has seen that no key lies open. Any other failure can mean
+        // that it does, or that nobody knows.
+        let shut = [OFF, HELPERS_NOT_PROTECTED, HELPERS_UNCLEAR, NOT_PROTECTED];
+        let failure = self
+            .claimed
+            .get()
+            .and_then(|claimed| claimed.as_ref().err());
+        let open = failure.copied().filter(|category| !shut.contains(category));
+        self.is_off().then(|| Off {
+            limits: Arc::clone(&audio.helpers.limits),
+            is_direct: audio.is_direct(),
+            open,
+        })
     }
 
     /// The reason to show. What is known about the limits can change after a start

@@ -606,7 +606,7 @@ fn engine(args: &[&str]) -> Command {
 fn capabilities_are_told_in_one_line() {
     let output = engine(&["capabilities"]).output().unwrap();
     let expected =
-        r#"{"schema":1,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}"#;
+        r#"{"schema":2,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}"#;
     assert_eq!(text(&output), format!("{expected}\n"));
     assert_eq!(output.stderr, b"");
     assert!(output.status.success());
@@ -624,7 +624,7 @@ fn capabilities_that_cannot_be_tried_are_not_claimed() {
         .output()
         .unwrap();
     let expected =
-        r#"{"schema":1,"lanListener":true,"helperLimits":{"decoder":false,"output":false}}"#;
+        r#"{"schema":2,"lanListener":true,"helperLimits":{"decoder":false,"output":false}}"#;
     assert_eq!(text(&output), format!("{expected}\n"));
     assert!(output.status.success());
 }

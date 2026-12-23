@@ -122,6 +122,9 @@ enum LanListener {
     Address(SocketAddr),
     /// Already open, and passed by systemd. It decides the address.
     Systemd,
+    /// Network control is off, but there can be a key. So its folder is kept shut, and
+    /// the helpers keep their limits.
+    None,
 }
 
 fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOptions, &'static str> {
@@ -186,6 +189,7 @@ fn lan_options(
         (Some(_), Some(_)) => return Err("lan_listener_ambiguous"),
         (Some(address), None) => LanListener::Address(lan_address(&address)?),
         (None, Some(source)) if source == "systemd" => LanListener::Systemd,
+        (None, Some(source)) if source == "none" => LanListener::None,
         (None, Some(_)) => return Err("lan_listener_unknown"),
     };
     let state = PathBuf::from(state.ok_or("state_option_missing")?);
@@ -318,6 +322,13 @@ mod tests {
                 listener: LanListener::Systemd,
             }))
         );
+        assert_eq!(
+            lan(&["--lan-listener", "none", "--state", "/state"]),
+            Ok(Some(LanOptions {
+                state: "/state".into(),
+                listener: LanListener::None,
+            }))
+        );
     }
 
     #[test]
@@ -351,10 +362,15 @@ mod tests {
     #[test]
     fn refuses_incomplete_or_contradictory_network_options() {
         const ADDRESS: [&str; 2] = ["--lan-address", "192.168.1.20:8443"];
-        let cases: [(&[&str], &str); 8] = [
+        let cases: [(&[&str], &str); 10] = [
             (&["--state", "/state"], "lan_listener_missing"),
             (&ADDRESS, "state_option_missing"),
             (&["--lan-listener", "systemd"], "state_option_missing"),
+            (&["--lan-listener", "none"], "state_option_missing"),
+            (
+                &[ADDRESS[0], ADDRESS[1], "--lan-listener", "none"],
+                "lan_listener_ambiguous",
+            ),
             (
                 &["--state", "/state", "--lan-listener", "other"],
                 "lan_listener_unknown",

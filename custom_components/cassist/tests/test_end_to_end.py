@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from homeassistant import bootstrap, loader
 from homeassistant.auth import auth_manager_from_config
@@ -22,6 +22,7 @@ from homeassistant.config_entries import (
     SOURCE_RECONFIGURE,
     SOURCE_USER,
     ConfigEntries,
+    ConfigEntry,
     ConfigEntryState,
 )
 from homeassistant.core import Context, HomeAssistant
@@ -31,7 +32,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
-from custom_components.cassist import runtime
+from custom_components.cassist import client, config_flow, runtime
 from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.tests.fake_engine import FakeEngine
 from custom_components.cassist.tests.runtime_fixture import DAY, FakeTime
@@ -378,6 +379,134 @@ class EndToEndTest(WholeCase):
         await self.until(lambda: old not in self.stored()["pairings"])
         self.assertEqual(self.stored()["pairings"].keys(), {entry.data["pairing"]})
 
+    # Windows that keep Core from asking for a new code
+
+    def asked(self):
+        return [flow["step_id"] for flow in self.hass.config_entries.flow.async_progress()]
+
+    async def wait(self, seconds):
+        self.time.advance(seconds)
+        await self.hass.async_block_till_done()
+
+    async def access_ends(self):
+        await self.pairings_are_removed()
+        await self.shows("reconnecting")
+        self.time.advance(2)
+        await self.shows("pair_again")
+        await self.hass.async_block_till_done()
+
+    async def close(self, window):
+        self.hass.config_entries.flow.async_abort(window["flow_id"])
+        await self.hass.async_block_till_done()
+
+    async def test_a_closed_window_does_not_hide_that_access_ended(self):
+        entry = await self.pair()
+        form = await self.start_flow(entry)
+        await self.access_ends()
+        self.assertEqual(self.asked(), ["reconfigure"])  # Core allows no other window
+        await self.wait(10)
+        await self.close(form)
+        self.assertEqual(self.asked(), ["reauth_removed"])
+        # Core has asked, so a window that is opened now is in nobody's way.
+        await self.wait(280)
+        later = await self.start_flow(entry)
+        await self.wait(3600)
+        self.assertEqual(sorted(self.asked()), ["reauth_removed", "reconfigure"])
+        self.assertEqual((await self.submit(later["flow_id"]))["reason"], "reconfigure_successful")
+        await self.shows("working")
+        # While access works, a closed window asks for nothing.
+        for flow in self.hass.config_entries.flow.async_progress():
+            await self.close(flow)
+        await self.close(await self.start_flow(entry))
+        self.assertEqual(self.asked(), [])
+
+    async def test_a_window_opened_later_gets_its_own_time(self):
+        entry = await self.pair()
+        await self.start_flow(entry)
+        await self.access_ends()
+        await self.wait(290)
+        later = await self.start_flow(entry)
+        await self.wait(10)
+        self.assertEqual([flow["flow_id"] for flow in self.hass.config_entries.flow.async_progress()], [later["flow_id"]])
+        await self.wait(299)
+        self.assertEqual(self.asked(), ["reconfigure"])
+        await self.wait(1)  # it was left as well
+        self.assertEqual(self.asked(), ["reauth_removed"])
+        window, = self.hass.config_entries.flow.async_progress()
+        await self.close(window)  # somebody does not want to be asked
+        await self.wait(3600)
+        self.assertEqual(self.asked(), [])
+
+    async def test_a_request_that_was_dismissed_does_not_come_back(self):
+        entry = await self.pair()
+        form = await self.start_flow(entry)
+        await self.access_ends()
+        await self.wait(10)
+        await self.close(form)
+        window, = self.hass.config_entries.flow.async_progress()
+        self.assertEqual(window["step_id"], "reauth_removed")
+        await self.close(window)
+        await self.wait(3600)
+        self.assertEqual(self.asked(), [])
+
+    async def test_closing_one_window_gives_the_others_no_more_time(self):
+        entry = await self.pair()
+        first = await self.start_flow(entry)
+        await self.start_flow(entry)
+        await self.access_ends()
+        await self.wait(100)
+        await self.close(first)
+        self.assertEqual(self.asked(), ["reconfigure"])
+        await self.wait(199)
+        self.assertEqual(self.asked(), ["reconfigure"])
+        await self.wait(1)
+        self.assertEqual(self.asked(), ["reauth_removed"])
+
+    async def test_the_time_of_a_later_window_begins_when_the_first_one_closes(self):
+        entry = await self.pair()
+        first = await self.start_flow(entry)
+        await self.access_ends()
+        await self.wait(50)
+        await self.start_flow(entry)
+        await self.wait(50)
+        await self.close(first)
+        await self.wait(299)
+        self.assertEqual(self.asked(), ["reconfigure"])
+        await self.wait(1)
+        self.assertEqual(self.asked(), ["reauth_removed"])
+
+    async def test_a_window_that_brought_access_back_asks_for_nothing(self):
+        entry = await self.pair()
+        form = await self.start_flow(entry)
+        await self.access_ends()
+        with patch.object(ConfigEntry, "async_start_reauth") as ask:
+            self.assertEqual((await self.submit(form["flow_id"]))["reason"], "reconfigure_successful")
+            await self.shows("working")
+        ask.assert_not_called()
+
+    async def test_a_window_with_a_code_in_use_is_not_closed(self):
+        entry = await self.pair()
+        form = await self.start_flow(entry)
+        await self.access_ends()
+        flows, answer = self.hass.config_entries.flow, asyncio.Event()
+
+        async def refused(*_):
+            await answer.wait()
+            raise client.PairingRejected
+
+        with patch.object(client, "pair", refused):
+            self.codes.append(self.engine.code())
+            await flows.async_configure(form["flow_id"], {"address": self.engine.origin, "code": self.codes[-1]})
+            self.time.advance(300)
+            self.assertEqual(self.asked(), ["pairing"])
+            answer.set()
+            await self.hass.async_block_till_done()
+            await flows.async_configure(form["flow_id"])
+        self.codes.pop()  # it was never sent
+        self.assertEqual(self.asked(), ["reconfigure"])
+        await self.wait(300)
+        self.assertEqual(self.asked(), ["reauth_removed"])
+
     async def test_a_lost_pairing_leaves_a_repair_until_it_is_done(self):
         self.engine.pairing = "lose_reply"
         form = await self.start_flow()
@@ -413,6 +542,30 @@ class EndToEndTest(WholeCase):
         await self.shows("working")
         self.assertNotEqual(entry.data["pairing"], first)
         self.assertEqual(self.issues(), {})
+
+    async def test_a_renewal_that_was_begun_and_left_is_asked_for_again(self):
+        entry = await self.pair()
+        flows = self.hass.config_entries.flow
+        self.time.advance(23 * DAY + 60)
+        await self.fix("approval_ending")
+        left, = flows.async_progress()
+        self.assertEqual(left["step_id"], "reconfigure")  # and now nobody touches it
+        self.time.advance(7 * DAY)
+        await self.pairings_are_removed()  # what the end looks like from here
+        await self.shows("reconnecting")
+        self.time.advance(2)
+        await self.shows("pair_again")
+        await self.hass.async_block_till_done()
+        self.time.advance(299)
+        await self.hass.async_block_till_done()
+        self.assertEqual([flow["flow_id"] for flow in flows.async_progress()], [left["flow_id"]])
+        # The window compares with the real clock; let it use the test's.
+        with patch.object(config_flow, "time", Mock(time=lambda: self.time.wall)):
+            self.time.advance(1)
+            await self.hass.async_block_till_done()
+        window, = flows.async_progress()
+        self.assertEqual(window["step_id"], "reauth_expired")
+        self.assertEqual(entry.runtime_data.access, runtime.Access.EXPIRED)
 
     async def test_removing_the_player_deletes_its_token(self):
         entry = await self.pair()

@@ -5,7 +5,7 @@
 use super::{
     audio::{Command, Error, Opener, Player, State},
     confirm::{self, Challenge},
-    lan::{helpers_without_network_control, Lan},
+    lan::{helpers_without_network_control, Lan, Off},
     library::{Library, Listing, Selection},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
@@ -68,6 +68,8 @@ pub(super) struct Shared {
     user: u32,
     /// `None` if network control is off.
     lan: Option<Arc<Lan>>,
+    /// Only then, and only if there can be a key.
+    off: Option<Off>,
     /// Tests hold this for writing to make closing a refused file hang.
     #[cfg(test)]
     pub(super) hang_closing: tokio::sync::RwLock<()>,
@@ -114,7 +116,13 @@ impl<T> Offer<T> {
 }
 
 impl Shared {
-    fn new(library: Arc<Library>, player: Player, user: u32, lan: Option<Arc<Lan>>) -> Arc<Self> {
+    fn new(
+        library: Arc<Library>,
+        player: Player,
+        user: u32,
+        lan: Option<Arc<Lan>>,
+        off: Option<Off>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             library,
             library_calls: Arc::new(Semaphore::new(LIBRARY_CALLS)),
@@ -123,6 +131,7 @@ impl Shared {
             closing: Mutex::new(()),
             user,
             lan,
+            off,
             #[cfg(test)]
             hang_closing: tokio::sync::RwLock::new(()),
             #[cfg(test)]
@@ -272,7 +281,7 @@ impl Shared {
             helpers: Default::default(),
         };
         let player = Player::start(config, opener(&library)).unwrap();
-        Self::new(library, player, current_user().unwrap(), None)
+        Self::new(library, player, current_user().unwrap(), None, None)
     }
 }
 
@@ -351,6 +360,9 @@ async fn serve(
     } else {
         options.audio.helpers = helpers_without_network_control(runtime);
     }
+    // From here on, only `status` differs from a player without network control.
+    let off = lan.as_ref().and_then(|lan| lan.off(&options.audio));
+    let lan = lan.filter(|_| off.is_none());
     let library = Arc::new(library);
     let opener = opener(&library);
     let start = spawn_blocking(move || Player::start(options.audio, opener));
@@ -359,7 +371,7 @@ async fn serve(
         .map_err(|_| "timed_out")?
         .map_err(|_| "server_io")?
         .map_err(|error| error.category())?;
-    let shared = Shared::new(library, player, user, lan.clone());
+    let shared = Shared::new(library, player, user, lan.clone(), off);
 
     let result = match Socket::bind(path) {
         Ok(socket) => {
@@ -612,7 +624,7 @@ async fn execute(
             // the service while it asks the player.
             let lan = match &shared.lan {
                 Some(lan) => lan.full_report().await,
-                None => None,
+                None => shared.off.as_ref().and_then(Off::report),
             };
             let player = lock_player(shared);
             return Ok(Response {

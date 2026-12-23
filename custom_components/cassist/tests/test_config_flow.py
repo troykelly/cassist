@@ -407,6 +407,13 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.disk()["pairings"], {})
         self.assertEqual(self.issues.leftover.call_count, 4)
 
+    async def test_a_newer_player_needs_an_update_of_both(self):
+        seen = self.engine._seen
+        with patch.object(self.engine, "_seen", lambda: seen() | {"fromTheFuture": 1}):
+            self.assert_abort(await self.pair(), "update_needed")
+        self.assertEqual((self.disk()["pairings"], self.engine.connections), ({}, 0))
+        self.assert_leftover()
+
     async def test_unexpected_error_while_pairing_is_uncertain(self):
         with (
             patch.object(client, "pair", side_effect=RuntimeError("synthetic detail")),
