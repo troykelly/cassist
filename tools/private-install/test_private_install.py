@@ -1176,11 +1176,12 @@ class PrivateInstallTest(unittest.TestCase):
         tool.lan('on', address, port)
         return tool
 
-    def test_network_control_is_not_offered_yet(self):
+    def test_network_control_is_offered_and_off_by_default(self):
         self.install()
-        self.assertFalse(private_install.LAN_OFFERED)
-        self.refuse('not offered yet: it has not been tried with a second device', self.turn_on)
+        self.assertTrue(private_install.LAN_OFFERED)
         self.assertIn('Network control: off', '\n'.join(self.healthy_output()))
+        with unittest.mock.patch.object(private_install, 'LAN_OFFERED', False):
+            self.refuse('does not offer network control', self.turn_on)
 
     def test_the_record_of_a_key_that_is_kept(self):
         self.install()

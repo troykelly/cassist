@@ -1,8 +1,9 @@
 # Private installer
 
 It runs the local player as a service for one ordinary user of one computer. It uploads
-nothing, opens no network listener, and needs no account. It never uses `sudo` and never
-writes to the music folder. Nothing updates by itself. Nobody has tried it with a real
+nothing and needs no account. It opens a port in your home network only if you turn on
+[network control](#network-control). It never uses `sudo` and never writes to the music
+folder. Nothing updates by itself. Nobody has tried it with a real
 sound card yet: [Tests and limits](#tests-and-limits) says what was tested.
 
 There are two ways:
@@ -156,8 +157,8 @@ first, the tool says so and prints the full path. It never edits shell profiles.
 
 ## Network control
 
-**Off, and not offered yet.** `lan on` refuses, because no real second device has used it.
-The rest of this section says how it will work.
+**Off unless you turn it on.** Then you can control the player from Home Assistant in your
+home network: see [its guide](home-assistant.md).
 
 ```sh
 tools/private-install/private_install.py lan on --address 192.168.1.20

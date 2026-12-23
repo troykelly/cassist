@@ -48,8 +48,8 @@ LAN_KEYS = {'address', 'port', 'state'}
 LAN_PORT = 8443  # Unless the owner gives another one.
 # In the manifest of a version that has network control and "--lan-listener none". Before that option it was true.
 KNOWS_LAN = 2
-# Off until it was tried with a real second device. The commit that changes this also changes the guides.
-LAN_OFFERED = False
+# If this is ever False again, every command that changes the install closes the port: see lan_verdict().
+LAN_OFFERED = True
 # Addresses that the player accepts, but that are of no use. Only lan_on() refuses them, so that tests of the units
 # can use 127.0.0.1. No command or option gets past lan_on().
 UNREACHABLE = {**dict.fromkeys(('127.0.0.0/8', '::1/128'), 'only this machine itself can reach it'),
@@ -3416,7 +3416,7 @@ class Installer:
 
     def lan_on(self, state, address, port):
         if not LAN_OFFERED:
-            raise Refused('Network control is not offered yet: it has not been tried with a second device.')
+            raise Refused('This version does not offer network control.')
         active = state['active']
         if port is None:  # The one in use, or the last one, so that a new address changes nothing else.
             port = (recorded_lan(active) or state['lan_off'] or {'port': LAN_PORT})['port']
