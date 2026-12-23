@@ -200,7 +200,8 @@ connect, every time you run it, and says "closed" only if that is refused. Other
 names what still answers, if the system says so, or says that it could not test it. The
 player goes on with `--lan-listener none`: it opens no port, but still keeps `ffmpeg` and
 `aplay` away from the key. If it cannot, `lan off` and `status` say "Treat the key as
-exposed". If `lan off`
+exposed". An older version may not do this: after going back to one and forward again, run
+`lan on` and `lan off` once. If `lan off`
 is interrupted, the next `install`, `upgrade` or `rollback` finishes it. `rollback` never opens a port
 that is closed, and turns network control off if the earlier version cannot have it.
 A later `upgrade` does not turn it on again: run `lan on`.

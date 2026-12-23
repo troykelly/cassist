@@ -1258,9 +1258,6 @@ class PrivateInstallTest(unittest.TestCase):
         self.upgrade_to('three')  # That version does not know the option, and would not start with it.
         self.assertNotIn('--state', self.unit.read_text())
         self.healthy_output()
-        self.installer().rollback()  # Back to one that does: it guards the key again.
-        self.assertTrue(self.guards(folder))
-        self.healthy_output()
         self.load_world('both know')
         self.off_tool()
         manifest = self.root / 'versions' / self.commits['one'] / 'manifest.json'  # From before that option.
@@ -1277,20 +1274,6 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertTrue(folder.is_dir())
         self.installer().uninstall(delete_pairings=True)
         self.assertFalse(folder.exists())
-
-    def test_going_back_with_network_control_on_to_a_version_that_guarded_the_key(self):
-        folder, _ = self.with_lan()
-        self.off_tool()
-        with unittest.mock.patch.object(Installer, 'knows_lan', return_value=True), \
-                unittest.mock.patch.object(Installer, 'address_problems', return_value=[]), \
-                unittest.mock.patch.object(Installer, 'lan_failure', return_value=''):
-            self.upgrade_to('three')
-            self.turn_on()
-            self.assertEqual(self.record()['previous']['key'], str(folder))
-            self.installer().rollback()
-        active = self.record()['active']
-        self.assertEqual((active['commit'], active['key'], active['lan']['state']),
-                         (self.commits['two'], None, str(folder)))
 
     def off_tool(self):
         tool = self.installer()

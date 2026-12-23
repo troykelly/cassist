@@ -3386,9 +3386,7 @@ class Installer:
         if lost:
             self.close_unasked(state, 'that version, or its sound device, does not allow it')
             state = self.installed()
-        # Its own, if the version now does not know that and so lost it.
-        guarded = recorded_key(state['active']) or recorded_key(target)
-        target['key'] = guarded if self.knows_lan(stored_name(target)) and not recorded_lan(target) else None
+        target['key'] = recorded_key(state['active']) if self.knows_lan(stored_name(target)) else None
         with self.locked():
             self.guard()
             self.unchanged(state)
