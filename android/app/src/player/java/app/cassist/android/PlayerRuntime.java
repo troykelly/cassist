@@ -292,7 +292,15 @@ final class PlayerRuntime {
     private void open() {
         opening = true;
         var mine = events = new LinkEvents();
-        opener.open(mine).whenComplete((opened, error) -> lane(() -> {
+        CompletableFuture<Player.Link> attempt;
+        try {
+            attempt = opener.open(mine);
+        } catch (RuntimeException broken) { // a failed attempt like any other
+            opening = false;
+            failed(broken);
+            return;
+        }
+        attempt.whenComplete((opened, error) -> lane(() -> {
             opening = false;
             if (error != null) {
                 failed(error);

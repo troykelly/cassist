@@ -159,6 +159,17 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         assertEquals(2000, delay());
     }
 
+    @Test public void anOpenerThatThrowsIsAFailedAttempt() {
+        create(true);
+        openerThrows = new IllegalStateException("synthetic");
+        player.start();
+        access(Access.WAITING);
+        assertEquals(2000, delay());
+        openerThrows = null;
+        advance(2000);
+        goLive();
+    }
+
     @Test public void theDelayStartsOverOnlyAfterALiveMinute() {
         live();
         long[][] cases = {{0, 2}, {59, 4}, {60, 2}};

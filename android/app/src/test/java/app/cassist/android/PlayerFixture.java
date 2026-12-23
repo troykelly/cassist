@@ -103,6 +103,8 @@ class PlayerFixture {
     long now = 1_000_000 * NANOS;
     long wall = 1_800_000_000_000L;
     double chance;
+    /** The opener throws this. */
+    RuntimeException openerThrows;
     boolean closeAtOnce = true;
     /** The link then answers before it returns. */
     Reply replyAtOnce;
@@ -137,6 +139,10 @@ class PlayerFixture {
             must("the old connection is closed", link == null || link.closed.isDone());
             var opening = new Opening(events);
             openings.add(opening);
+            if (openerThrows != null) {
+                opening.result.cancel(false);
+                throw openerThrows;
+            }
             return opening.result;
         };
         player = new PlayerRuntime(opener, around, () -> wasLive++, wall + 86_400_000L, live);
