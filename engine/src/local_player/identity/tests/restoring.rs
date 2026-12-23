@@ -114,7 +114,7 @@ fn puts_back_the_key_and_the_pairings_that_were_asked_for() {
 fn crash_and_go_on(backup: &Backup, case: (bool, u32), at: usize, fault: Fault, starts: bool) {
     let (with_pairings, before) = case;
     let what = format!("{case:?} {at} {fault:?} {starts}");
-    let state = Synthetic::new();
+    let state = Synthetic::in_memory();
     state.mode("", before);
     fault::start(Some((at, fault)));
     let crashed = backup.run(&state, with_pairings);
@@ -143,7 +143,7 @@ fn a_crash_at_any_step_never_leads_to_a_new_key() {
     let backup = Backup::new();
     // A new folder, and the empty copy that a backup program makes.
     for case in [(true, 0o700), (false, 0o400)] {
-        let state = Synthetic::new();
+        let state = Synthetic::in_memory();
         state.mode("", case.1);
         fault::start(None);
         backup.run(&state, case.0).unwrap();
@@ -171,10 +171,10 @@ fn nothing_is_trusted_that_a_power_cut_could_take_back() {
     let backup = Backup::new();
     for with_pairings in [true, false] {
         fault::start(None);
-        backup.run(&Synthetic::new(), with_pairings).unwrap();
+        backup.run(&Synthetic::in_memory(), with_pairings).unwrap();
         let steps = fault::finish();
         for at in 0..steps.len() {
-            let state = Synthetic::new();
+            let state = Synthetic::in_memory();
             fault::start(Some((at, Fault::DieAfter)));
             assert!(backup.run(&state, with_pairings).is_err());
             fault::finish();
@@ -199,13 +199,13 @@ fn nothing_is_trusted_that_a_power_cut_could_take_back() {
 fn a_failure_at_any_step_is_reported_and_can_be_repeated() {
     let backup = Backup::new();
     fault::start(None);
-    backup.run(&Synthetic::new(), true).unwrap();
+    backup.run(&Synthetic::in_memory(), true).unwrap();
     for at in 0..fault::finish().len() {
         for (error, expected) in [
             (Errno::EIO, Error::Unavailable(Errno::EIO)),
             (Errno::ENOSPC, Error::NoSpace),
         ] {
-            let state = Synthetic::new();
+            let state = Synthetic::in_memory();
             fault::start(Some((at, Fault::Fail(error))));
             let failed = backup.run(&state, true);
             fault::finish();

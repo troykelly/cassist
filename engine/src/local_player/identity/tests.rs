@@ -126,9 +126,17 @@ struct Synthetic {
 
 impl Synthetic {
     fn new() -> Self {
-        let state = Self {
-            root: Scratch::new(),
-        };
+        Self::below(Scratch::new())
+    }
+
+    /// For tests that save hundreds of times. On a disk, that would hold up other
+    /// tests, some of which have real time limits for a save.
+    fn in_memory() -> Self {
+        Self::below(Scratch::in_memory())
+    }
+
+    fn below(root: Scratch) -> Self {
+        let state = Self { root };
         fs::create_dir(state.path("")).unwrap();
         state.mode("", 0o700);
         state
