@@ -13,7 +13,8 @@ use std::{
 
 /// Frames per second of every stream timed here.
 pub const SAMPLE_RATE: u32 = 48_000;
-/// Most that two unadjusted clocks may differ in speed, in parts per billion.
+/// Most by which the remote clock may run faster or slower than the local one, in
+/// parts per billion of local time.
 /// The limits of an [`Offset`] hold only while this is true.
 pub const MAX_RATE_PPB: u32 = 500_000;
 /// Questions and answers have this one size, so a forged question cannot make
@@ -162,7 +163,8 @@ impl Estimator {
         let width = upper.abs_diff(lower);
         Some(Offset {
             ns: lower.saturating_add_unsigned(width / 2),
-            error_ns: width.div_ceil(2),
+            // One more, because clocks are read in whole nanoseconds.
+            error_ns: width.div_ceil(2).saturating_add(1),
         })
     }
 }
@@ -174,7 +176,8 @@ pub struct Timeline {
     pub ssrc: u32,
     /// RTP timestamp of the first frame.
     pub timestamp: u32,
-    /// Sender time at which the first frame is due.
+    /// Sender time at which the first frame is due. Speakers refuse one more than
+    /// 73 years after the start of the clock.
     pub starts: u64,
 }
 
@@ -313,11 +316,16 @@ fn receive(socket: &UdpSocket) -> io::Result<Option<([u8; MESSAGE_BYTES + 1], us
     let mut bytes = [0; MESSAGE_BYTES + 1];
     match socket.recv_from(&mut bytes) {
         Ok((length, from)) => Ok(Some((bytes, length, from))),
-        // Nothing listens at the other end yet, or any more.
+        // Nothing listens at the other end yet, or something on the way refused an
+        // earlier message. That can pass, and was no datagram.
         Err(error)
             if matches!(
                 error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused
+                io::ErrorKind::WouldBlock
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::PermissionDenied
             ) =>
         {
             Ok(None)
@@ -461,7 +469,9 @@ impl Follower {
 
     /// Sends one question. An earlier one without an answer is given up. The
     /// caller chooses how often; the error grows by at most 0.5 ms a second.
-    /// After an error, nothing was asked. That can pass, so try again later.
+    /// Leave more time between two questions than an answer takes, or none is ever
+    /// the answer to the latest one. After an error, nothing was asked. That can
+    /// pass, so try again later.
     pub fn ask(&mut self, mut now: impl FnMut() -> io::Result<u64>) -> io::Result<()> {
         let nonce = random()?;
         let bytes = message(QUESTION, nonce);
@@ -480,7 +490,8 @@ impl Follower {
         Ok(())
     }
 
-    /// Takes at most one datagram and never waits.
+    /// Takes at most one datagram and never waits. An error of the network can
+    /// pass. Limit how many are taken at once: anyone could send more.
     pub fn hear(&mut self, now: impl FnOnce() -> io::Result<u64>) -> io::Result<Heard> {
         let Some((bytes, length, _)) = receive(&self.socket)? else {
             return Ok(Heard::Nothing);
@@ -531,7 +542,7 @@ impl Follower {
 
     /// When the frame with this RTP timestamp is due on the local clock, as seen
     /// at local time `now`. `None` for another stream, before the first answer,
-    /// or for a frame more than ten minutes from the latest answer.
+    /// or for a frame more than ten minutes from the point that this named.
     pub fn due(&self, ssrc: u32, timestamp: u32, now: u64) -> Option<Due> {
         let anchor = self.anchor.filter(|anchor| anchor.ssrc == ssrc)?;
         let offset = self.offset(now)?;
