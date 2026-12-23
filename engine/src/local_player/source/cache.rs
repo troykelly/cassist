@@ -154,7 +154,10 @@ impl Cache {
     /// Of one copy, by the name of its folder.
     pub(super) async fn label(&self, name: &str) -> Option<Label> {
         let path = self.folder.join(name);
-        fetch::on_disk(move || Label::read(&path)).await.flatten()
+        fetch::on_disk(move || Label::read(&path))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Whether there is any copy with a label. Reads none.
