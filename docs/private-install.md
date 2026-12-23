@@ -36,7 +36,7 @@ There are two ways:
 
    ```sh
    gh attestation verify cassist-engine-VERSION-linux-arm64.tar --repo troykelly/cassist \
-     --signer-workflow troykelly/cassist/.github/workflows/release-publish.yml@refs/heads/main \
+     --cert-identity https://github.com/troykelly/cassist/.github/workflows/release-publish.yml@refs/heads/main \
      --source-ref refs/heads/main --deny-self-hosted-runners
    ```
 
