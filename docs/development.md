@@ -236,6 +236,11 @@ job lift the limit on its throwaway machine. A pass does not show that the
 installer works on a stock Ubuntu 24.04 or later, and it covers neither Debian,
 Raspberry Pi OS, a sound card, sound nor the engine itself.
 
+The [Debian 12 check](../.github/workflows/debian-12.yml) runs the same test in a virtual
+machine with Debian's own cloud image, kernel and systemd 252. It is not a required
+check. Debian does not sign that image: it is pinned by its SHA-512, which detects a
+later change, but not a bad original. The engine and its launcher are not tested there.
+
 ## Home Assistant
 
 `bin/ha-setup` installs isolated environments with uv; the test plugin pins an
