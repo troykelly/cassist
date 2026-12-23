@@ -100,6 +100,8 @@ final class PairingClient implements AutoCloseable {
                     var response = exchange(origin, pin, body, sent);
                     if (response.status == 403) throw new Failure(ambiguous ? Failure.Outcome.UNCERTAIN : Failure.Outcome.DENIED);
                     if (response.status == 429 || response.status == 503) {
+                        // The player may still be saving the pairing when it says 503.
+                        if (response.status == 503) ambiguous = true;
                         notBefore = System.nanoTime() + TimeUnit.SECONDS.toNanos(response.delay);
                         continue;
                     }
