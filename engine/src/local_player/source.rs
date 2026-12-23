@@ -45,6 +45,8 @@ const NOT_SHARED: Problem = "\
 The player does not find the copy. Start it with --source-cache and the same folder
 that the source service has after --cache. If it has that, run this again: the copy
 may just have been removed.";
+const OLD_PLAYER: Problem = "\
+The player is of an older version than this command. Restart the player.";
 const NOT_PLAYED: Problem = "\
 The copy is ready, but the player did not start it. To check the player, run:
 cassist-engine player status";
@@ -229,6 +231,8 @@ fn play(name: &str, start: Option<(usize, u64)>) -> Result<String, Cow<'static, 
     match error.as_ref().map(Option::as_deref) {
         Ok(None) => Ok(String::new()),
         Ok(Some("not_found")) => Err(NOT_SHARED.into()),
+        // It does not know the start.
+        Ok(Some("malformed_request")) => Err(OLD_PLAYER.into()),
         _ => Err(NOT_PLAYED.into()),
     }
 }

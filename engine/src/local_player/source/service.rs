@@ -38,7 +38,9 @@ const RUNNING: Problem = "A source service is running already.";
 const NOT_RUNNING: Problem = "\
 No source service is running for this user. Start one with \"player source serve\",
 or name the account with --account.";
-const ENDED: Problem = "The source service gave no usable answer. It may have stopped.";
+const ENDED: Problem = "\
+The source service gave no usable answer. It may have stopped, or be of another
+version than this command. Restart it.";
 /// A device waits for 5 seconds, and the player needs a part of them.
 const DEVICE_LIMIT: Duration = Duration::from_secs(3);
 /// The part of it for others who ask the server.

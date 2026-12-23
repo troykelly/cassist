@@ -781,6 +781,13 @@ start if it is finished there. **The player does not tell the server how far you
 without another app that does, it begins at the same place every time. Playing one of its files
 always begins at the start of that file.
 
+Two things can go wrong with that place. A far position in a long MP3 file takes time to reach,
+because the file is decoded from its start. On a slow computer that can be too long, and the file
+is then skipped: use `--from-start`, or play one file. And if the file with that place and all
+files after it are damaged, the files before it are not tried.
+
+After an update, restart the player and the source service together.
+
 `play` copies the whole item first, which can take minutes for a long book, and then the
 player starts it. Ending the command ends the copy. Only one copy is made at a time.
 
@@ -797,7 +804,7 @@ the player is busy: play it again when the copy is done. It does not start by it
 are already copied can be played meanwhile. **Everybody who uses a paired device sees the titles
 of your books and podcasts there, and the device can keep what was played,** as the history of
 Home Assistant does. If the source service does not run, the folder is still there but cannot be
-opened.
+opened. The same is true while the server is away, also for books that are already copied.
 
 The service has the key and the network, and never opens the player's state folder. The
 player does not have that key and never connects to the server. The installer does not start

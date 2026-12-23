@@ -1769,6 +1769,51 @@ fn a_position_for_a_file_that_does_not_open_is_not_kept() {
 }
 
 #[test]
+fn a_folder_begins_at_another_file_and_position() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let begin = |lengths: &[Option<u64>], start, fails| {
+        let mut speaker = Speaker::open(&rig);
+        let mut album = rig.album(lengths);
+        if fails {
+            rig.spoil(&mut album, 1, "late");
+        }
+        album.begin_at(Some(start));
+        player.play_folder(album).unwrap();
+        speaker.until(&player, State::Stopped)
+    };
+    // At 50 ms, and the files after it from their start.
+    let heard = begin(&[Some(9_000), Some(5_000), Some(700)], (1, 50), false);
+    assert_heard(&heard, (2_400..5_000).chain(0..700), "a later file");
+    assert_eq!(player.status().skipped, 0);
+    // A file that is missing or does not decode hands on no position.
+    for (file, fails) in [(None, false), (Some(5_000), true)] {
+        let heard = begin(&[Some(9_000), file, Some(700)], (1, 50), fails);
+        assert_heard(&heard, 0..700, "after a bad file");
+        assert_eq!(player.status().skipped, 1);
+    }
+    // Behind the end of the file.
+    let heard = begin(&[Some(5_000), Some(700)], (0, 1_000), false);
+    assert_heard(&heard, 0..700, "behind the end");
+    // There is no such file.
+    let heard = begin(&[Some(5_000)], (1, 50), false);
+    assert_heard(&heard, 0..5_000, "no such file");
+}
+
+#[test]
+fn previous_goes_to_the_files_before_the_start() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let _speaker = Speaker::open(&rig);
+    let mut album = rig.album(&[Some(480_000); 3]);
+    album.begin_at(Some((1, 0)));
+    player.play_folder(album).unwrap();
+    assert_at(&player, 2, 3);
+    player.previous().unwrap();
+    assert_at(&player, 1, 3);
+}
+
+#[test]
 fn many_slow_refusals_do_not_end_the_queue() {
     let rig = Rig::new();
     let open = rig.opener();

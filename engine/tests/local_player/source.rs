@@ -669,14 +669,14 @@ fn a_device_browses_the_server_and_plays_a_book() {
     // It never starts by itself, only when asked again.
     until(&whole, json!({"outcome": "accepted"}));
     device.until("the book", |shown| {
-        shown["state"] == "playing" && shown["track"]["title"] == "1 one"
+        shown["state"] == "playing" && shown["track"]["title"] == "one"
     });
     assert_eq!(device.shown["queue"]["length"], 2);
     let second = play(&files["items"][1]["id"]);
     let reply = device.ask("localplayer.command", &second);
     assert_eq!(reply, json!({"outcome": "accepted"}));
     device.until("the second file", |shown| {
-        shown["track"]["title"] == "2 two" && shown["queue"].is_null()
+        shown["track"]["title"] == "two" && shown["queue"].is_null()
     });
 
     // One more file at the server moves the others, but this is still the same one.
@@ -694,7 +694,13 @@ fn a_device_browses_the_server_and_plays_a_book() {
         }
     };
     until(&second);
-    device.until("the same file", |shown| shown["track"]["title"] == "3 two");
+    // The third one by now, which only the owner sees.
+    fixture.wait("the same file", |fixture| {
+        let status = fixture.status();
+        status["track"]
+            .as_str()
+            .is_some_and(|track| track.ends_with("/3 two.flac"))
+    });
 
     // A copy that hangs keeps only what is not copied yet from being played.
     shelf.set(
@@ -805,7 +811,7 @@ fn a_book_begins_where_the_account_stopped() {
     assert_eq!(play(&[]), (2, 1_234_500));
     assert!(fixture.position() >= 1_234_500);
     assert_eq!(play(&["--from-start"]), (1, 0));
-    // The next one begins at its start, and the one before is still there.
+    // The next one begins at its start.
     assert_eq!(play(&[]), (2, 1_234_500));
     fixture.accept(&["next"]);
     fixture.wait("the third file", |fixture| {
