@@ -1,0 +1,65 @@
+# Speaker program
+
+`cassist-engine speaker` plays the music of a [player](local-player.md#several-speakers)
+on this Linux computer, at the time that the player names for each sample. Several
+speakers do so independently of each other.
+
+**How closely real speakers play together has not been measured.** The tests use
+made-up cards and clocks. Do not take anything here as a promise of synchronous sound.
+
+## Use
+
+The player's computer sends, here from 192.168.1.20:
+
+```sh
+cassist-engine player serve --library /srv/music --ffmpeg /usr/bin/ffmpeg \
+  --speakers 192.168.1.20:5004
+```
+
+Each speaker, also one on the player's own computer, runs:
+
+```sh
+cassist-engine speaker --from 192.168.1.20:5004 \
+  --aplay /usr/bin/aplay --device plughw:CARD=Device,DEV=0
+```
+
+`aplay -L | grep '^plughw:'` lists the names. Others, such as `default`, are refused,
+because the position of the card would then not be known. No other program can use the
+card meanwhile. The speaker runs until it is ended, for example with Ctrl+C.
+
+It prints one word on standard error whenever this changes:
+
+| Word | Meaning |
+| --- | --- |
+| `playing` | It plays what the player sends |
+| `waiting_for_player` | The card plays silence: there is no music, or the time is not known well enough |
+| `output_unavailable` | `aplay` cannot be started |
+| `output_failed` | `aplay` ended, for example because the card is in use |
+| `card_interrupted` | The card ran out of sound and began again |
+| `card_position_unknown` | The kernel does not say where the card is |
+| `card_rate_unsupported` | The card does not run at 48 kHz |
+
+After the last five, it tries again every second. `speaker_unavailable` ends the program:
+the network to the player is not there.
+
+## How it works
+
+1. It asks the player for [the time](../engine/shared-time.md) five times a second.
+2. The card plays all the time, silence if there is nothing else. The speaker reads the
+   position of the card from `/proc/asound` 50 times a second. So it knows when the next
+   sample that it writes will be heard.
+3. It writes the sample that is due at that moment. How fast a program or a card starts
+   does not matter.
+4. A lost packet is 5 ms of silence. Everything after it keeps its time.
+
+## Limits
+
+- **Two cards never run at exactly the same speed, and this is not corrected smoothly
+  yet.** Once the sound is more than 5 ms off, the speaker jumps to the right sample,
+  which can be heard.
+- The position in `/proc/asound` ends at the card's driver. Delays after it, in the card,
+  an amplifier or a wireless speaker, are unknown and not corrected.
+- It is silent while the time can be wrong by more than 10 ms.
+- Nothing is encrypted or authenticated. Anyone in the local network can listen and can
+  forge the music or the time. Use it only in a network that you trust.
+- `aplay` and the speaker have all rights of the user who starts them.

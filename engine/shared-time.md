@@ -5,8 +5,8 @@ First step towards the same music in sync on several speakers
 [#20](https://github.com/troykelly/cassist/issues/20)). `shared_time` lets a
 speaker learn the sender's clock and the time at which each RTP sample is due.
 The [local player](../docs/local-player.md#several-speakers) answers questions when
-it sends to speakers. **No speaker program uses the answers yet.** This plays
-nothing and measures no sound.
+it sends to speakers, and the [speaker program](../docs/speaker.md) asks them. This
+module plays nothing and measures no sound.
 
 ## How it works
 

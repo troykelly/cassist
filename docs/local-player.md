@@ -473,9 +473,9 @@ your user.
 
 ### Several speakers
 
-**Not usable for listening yet.** This is the sending half of playing the same music
-on several speakers at the same time. The program for the speakers does not exist yet,
-and nothing about their timing has been measured.
+This is for the same music on several speakers at the same time. Each speaker runs the
+[speaker program](speaker.md). How closely real speakers play together has not been
+measured.
 
 `--speakers` replaces `--device` and `--aplay`. It names this computer's own private IPv4
 address and a port from 1024 to 65534:
@@ -697,8 +697,8 @@ or that the system has no thread to spare. The other commands still work.
 ## Decisions
 
 **Output is unsynchronised.** With a sound card, this player does not join a broadcast,
-follow a shared clock or align with another endpoint. With `--speakers`, it sends what is
-needed for that, but no speaker uses it yet. `renderedPositionMs` counts
+follow a shared clock or align with another endpoint. With `--speakers`, it sends what the
+[speaker program](speaker.md) needs for that. `renderedPositionMs` counts
 audio the engine produced, not audio heard. Buffering in the output program, ALSA
 and the device is not measured, so `presentation` is `unknown`. No timing or
 synchronisation accuracy is claimed. Synchronised listening remains the job of

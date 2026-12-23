@@ -908,16 +908,38 @@ impl MulticastReceiver {
         group.join(peer)
     }
 
+    /// For waiting until it is readable.
+    pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
     /// Poll one datagram, including rejected traffic, so callers can bound work
     /// under flood. Drop the socket to leave the group.
     pub fn receive(&mut self, receiver: &mut Receiver) -> io::Result<Receive> {
+        Ok(match self.datagram()? {
+            None => Receive::Idle,
+            Some(Err(err)) => Receive::Dropped(err),
+            Some(Ok(bytes)) => match receiver.insert(bytes) {
+                Ok(()) => Receive::Accepted,
+                Err(err) => Receive::Dropped(err),
+            },
+        })
+    }
+
+    /// The same for callers with a buffer of their own. `None` if idle.
+    pub fn receive_packet(&mut self) -> io::Result<Option<Result<Packet<'_>, Error>>> {
+        Ok(self.datagram()?.map(|bytes| Packet::parse(bytes?)))
+    }
+
+    /// One datagram of the expected peer, whatever it contains.
+    fn datagram(&mut self) -> io::Result<Option<Result<&[u8], Error>>> {
         let (len, peer) = match self.socket.recv_from(&mut self.bytes) {
             Ok(result) => result,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(Receive::Idle),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(err) => return Err(err),
         };
         if len > MAX_DATAGRAM {
-            return Ok(Receive::Dropped(Error::Datagram));
+            return Ok(Some(Err(Error::Datagram)));
         }
         // Flowinfo is not a source identity; a link-local scope is.
         if peer.ip() != self.peer.ip()
@@ -925,11 +947,8 @@ impl MulticastReceiver {
             || matches!((peer, self.peer), (SocketAddr::V6(actual), SocketAddr::V6(expected))
                 if actual.ip().is_unicast_link_local() && actual.scope_id() != expected.scope_id())
         {
-            return Ok(Receive::Dropped(Error::ForeignSource));
+            return Ok(Some(Err(Error::ForeignSource)));
         }
-        Ok(match receiver.insert(&self.bytes[..len]) {
-            Ok(()) => Receive::Accepted,
-            Err(err) => Receive::Dropped(err),
-        })
+        Ok(Some(Ok(&self.bytes[..len])))
     }
 }
