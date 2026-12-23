@@ -603,7 +603,7 @@ impl Owner {
     fn play(&mut self, track: Track) {
         self.forget_queue();
         self.show(&track.label, None);
-        let output = self.active.take().map(|active| active.output);
+        let output = self.active.take().map(|active| (active.output, active.fed));
         if let Err(error) = self
             .begin_output(false, output)
             .and_then(|()| self.begin(track, 0))
@@ -617,7 +617,7 @@ impl Owner {
         let queue = Queue::new(folder);
         self.show(&queue.label(0), Some(queue.status()));
         self.queue = Some(queue);
-        let output = self.active.take().map(|active| active.output);
+        let output = self.active.take().map(|active| (active.output, active.fed));
         if let Err(error) = self.begin_output(false, output) {
             self.fail(error);
         }
@@ -754,7 +754,7 @@ impl Owner {
             queue.go_on();
         }
         if let Err(error) = self
-            .begin_output(active.paused, Some(active.output))
+            .begin_output(active.paused, Some((active.output, active.fed)))
             .and_then(|()| self.begin(track, position_ms))
         {
             self.fail(error);
@@ -763,18 +763,22 @@ impl Owner {
     }
 
     /// Keeps a live output; one already draining to its end must be replaced.
-    fn begin_output(&mut self, paused: bool, output: Option<Output>) -> Result<(), Error> {
+    /// With it comes whether it has been given something to play.
+    fn begin_output(&mut self, paused: bool, output: Option<(Output, bool)>) -> Result<(), Error> {
         self.decoded.clear();
-        let output = output.filter(|output| !output.is_draining());
-        let fed = output.is_some();
-        let output = match output {
-            Some(output) => {
+        let (output, fed) = match output.filter(|(output, _)| !output.is_draining()) {
+            Some((output, true)) => {
                 self.block.silence_pending();
-                output
+                (output, true)
+            }
+            // What was rendered for it was never written, so nobody misses it.
+            Some((output, false)) => {
+                self.block.clear();
+                (output, false)
             }
             None => {
                 self.block.clear();
-                Output::spawn(&self.epoll, &self.config)?
+                (Output::spawn(&self.epoll, &self.config)?, false)
             }
         };
         self.active = Some(Active {

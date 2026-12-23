@@ -873,8 +873,25 @@ fn the_first_thing_heard_is_the_music_unless_it_is_paused() {
     player.play(rig.track(480_000)).unwrap();
     assert_eq!(speaker.frame(), Some(0));
     player.stop().unwrap();
-    // Nor while the first file of a folder is being opened.
+    // Nor after a seek and another play that came before the first sound. This decoder
+    // never has any.
     rig.mode("decoder", "normal");
+    let mut speaker = Speaker::open(&rig);
+    let hangs = rig.0.join("track.hang");
+    fs::write(&hangs, "").unwrap();
+    let hanging = Track {
+        file: File::open(hangs).unwrap(),
+        ..rig.track(1)
+    };
+    player.play(hanging).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    player.seek(1_000).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    player.play(rig.track(480_000)).unwrap();
+    assert_eq!(speaker.frame(), Some(0));
+    assert_eq!(rig.started("outputs").len(), 2);
+    player.stop().unwrap();
+    // Nor while the first file of a folder is being opened.
     for paused in [false, true] {
         let mut speaker = Speaker::open(&rig);
         let mut album = rig.album(&[Some(480_000)]);
@@ -895,6 +912,22 @@ fn the_first_thing_heard_is_the_music_unless_it_is_paused() {
         player.stop().unwrap();
         rig.assert_no_children();
     }
+}
+
+/// It is noticed although nothing is sent to it.
+#[test]
+fn an_output_that_ends_before_the_first_sound_fails() {
+    let rig = Rig::new();
+    rig.install("aplay", "#!/bin/sh\nexit 1\n");
+    rig.mode("decoder", "hang");
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    player.play(rig.track(480_000)).unwrap();
+    let heard = speaker.until(&player, State::Failed);
+    assert_heard(&heard, 0..0, "gone");
+    let expected = Some(Error::OutputFailed.category());
+    assert_eq!(player.status().error, expected);
+    rig.assert_no_children();
 }
 
 /// Starved for three seconds in all, but never for as long as the limit.
