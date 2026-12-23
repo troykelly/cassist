@@ -3,7 +3,11 @@
 //! a crash of the player, but not a restart of the computer.
 
 use super::audio::Percent;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    sync::{Mutex, PoisonError},
+};
 
 const NAME: &str = "volume";
 const TEMPORARY: &str = "volume.tmp";
@@ -19,6 +23,9 @@ pub(super) fn load(directory: &Path) -> Percent {
 
 /// Without success, the next start only finds an earlier value.
 pub(super) fn save(directory: &Path, percent: Percent) {
+    // A save that nobody waits for any more must not come after a later one.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let temporary = directory.join(TEMPORARY);
     let written = fs::write(&temporary, format!("{}\n", percent.get()));
     let _ = written.and_then(|()| fs::rename(&temporary, directory.join(NAME)));

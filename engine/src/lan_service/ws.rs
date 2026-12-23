@@ -2265,6 +2265,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     /// The body is valid. Then come the right, the permission and the limits.
     async fn admit(&mut self, id: u32, deadline: Instant, operation: flight::Operation) -> Open {
         use flight::Operation as Asked;
+        if matches!(operation, Asked::Control(Control::Volume(_))) && !self.admission.volume {
+            // As if this version did not know it, so before any right.
+            return self.fail(id, "invalid_request").await;
+        }
         let needed = match operation {
             Asked::Play(_) | Asked::Control(_) => Operation::ControlLocalPlayer,
             Asked::Watch | Asked::Browse(_) | Asked::Page(..) => Operation::ReadLocalPlayer,
@@ -2292,9 +2296,6 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             Asked::Browse(folder) => self.admit_browse(id, deadline, player, folder).await,
             Asked::Page(folder, cursor) => self.next_page(id, deadline, folder, cursor).await,
             Asked::Play(entry) => self.admit_play(id, deadline, player, entry).await,
-            Asked::Control(Control::Volume(_)) if !self.admission.volume => {
-                self.fail(id, "invalid_request").await
-            }
             Asked::Control(Control::Stop) => self.admit_stop(id, deadline).await,
             Asked::Control(control) => self.admit_control(id, deadline, control).await,
         }

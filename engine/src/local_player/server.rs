@@ -424,11 +424,12 @@ async fn serve(
     // lock is free again before the player is dropped, which can take long.
     let stop = spawn_blocking(move || {
         let player = lock_player(&shared).take();
-        // It may have changed just now.
-        if let Some(player) = &player {
-            volume::save(&runtime, player.status().volume);
-        }
+        let volume = player.as_ref().map(|player| player.status().volume);
         drop(player);
+        // It may have changed just now.
+        if let Some(volume) = volume {
+            volume::save(&runtime, volume);
+        }
     });
     match timeout_at(end, stop).await {
         Ok(Ok(())) => result,
