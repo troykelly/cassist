@@ -192,8 +192,10 @@ impl Rig {
     fn config(&self, device: &str) -> Config {
         Config {
             ffmpeg: self.0.join("ffmpeg"),
-            aplay: self.0.join("aplay"),
-            device: device.into(),
+            sink: Sink::Card {
+                aplay: self.0.join("aplay"),
+                device: device.into(),
+            },
             helpers: Default::default(),
         }
     }

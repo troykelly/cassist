@@ -6,6 +6,7 @@
 //! position reported here is what was *rendered*: up to about a third of a
 //! second of it can still be queued in the output pipe, `aplay` and ALSA.
 
+use crate::speaker_stream::Address;
 use std::{
     fs::File,
     os::fd::OwnedFd,
@@ -23,17 +24,26 @@ mod length;
 mod linux;
 mod process;
 mod queue;
+mod speakers;
 #[cfg(test)]
 mod tests;
 
-/// Absolute tool paths and the ALSA device name passed to `aplay -D`. Raw
-/// `hw:` devices are refused: on one without 48 kHz, `aplay` only warns and
-/// plays at the wrong speed. `plughw:` converts, and only when needed.
 pub(super) struct Config {
+    /// An absolute path, as is that of `aplay`.
     pub(super) ffmpeg: PathBuf,
-    pub(super) aplay: PathBuf,
-    pub(super) device: String,
+    pub(super) sink: Sink,
     pub(super) helpers: Helpers,
+}
+
+/// Where the sound goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Sink {
+    /// The ALSA device name is passed to `aplay -D`. Raw `hw:` devices are
+    /// refused: on one without 48 kHz, `aplay` only warns and plays at the wrong
+    /// speed. `plughw:` converts, and only when needed.
+    Card { aplay: PathBuf, device: String },
+    /// To speakers on the network. No other program is involved.
+    Speakers(Address),
 }
 
 /// How helper programs run. By default as without network control.
@@ -185,6 +195,8 @@ pub(super) enum Error {
     DecoderStalled,
     OutputUnavailable,
     OutputFailed,
+    /// The network address for speakers cannot be used.
+    SpeakersUnavailable,
     /// A track of a folder could not be opened, for this reason.
     Library(&'static str),
     Internal,
@@ -205,6 +217,7 @@ impl Error {
             Self::DecoderFailed | Self::DecoderStalled => "decoder_failed",
             Self::OutputUnavailable => "output_unavailable",
             Self::OutputFailed => "output_failed",
+            Self::SpeakersUnavailable => "speakers_unavailable",
             Self::Library(category) => category,
             Self::Internal => "internal",
         }

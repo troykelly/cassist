@@ -413,7 +413,7 @@ impl Lan {
         const SHUT: u8 = 3;
         // First, because a helper could keep a way into this process.
         let protected = (self.system.protect)();
-        let alone = match is_direct(&audio.device) {
+        let alone = match is_direct(&audio.sink) {
             true => self.wait_until_alone().await,
             false => Err(SOUND_NOT_DIRECT),
         };
@@ -1136,8 +1136,12 @@ fn health_names(health: &PairingHealth, paired: usize, stuck: bool) -> Vec<Strin
 /// Whether `aplay` talks to the sound card itself. A sound server can load modules
 /// for its clients, which run without any limits. What `default` means depends on
 /// the system, so it does not count.
-fn is_direct(device: &str) -> bool {
-    device.starts_with("plughw:")
+fn is_direct(sink: &audio::Sink) -> bool {
+    match sink {
+        audio::Sink::Card { device, .. } => device.starts_with("plughw:"),
+        // Sent by the player itself. There is not even an `aplay`.
+        audio::Sink::Speakers(_) => true,
+    }
 }
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {

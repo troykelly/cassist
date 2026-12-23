@@ -31,4 +31,5 @@ run() {
 cargo test --locked --package cassist-engine --test confined_helper --test local_player --no-run
 run confined_helper real_ffmpeg_decodes_the_same_when_confined
 run local_player network::a_device_controls_real_ffmpeg
+run local_player speakers::real_ffmpeg_reaches_the_network_unchanged
 printf 'Confined ffmpeg check passed on %s\n' "$(uname -m)"

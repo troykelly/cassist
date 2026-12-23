@@ -139,8 +139,10 @@ impl Home {
 fn audio(device: &str) -> audio::Config {
     audio::Config {
         ffmpeg: "/nonexistent".into(),
-        aplay: "/nonexistent".into(),
-        device: device.into(),
+        sink: audio::Sink::Card {
+            aplay: "/nonexistent".into(),
+            device: device.into(),
+        },
         helpers: Helpers::default(),
     }
 }

@@ -15,7 +15,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     ops::Range,
     os::fd::OwnedFd,
     os::unix::{
@@ -34,6 +34,8 @@ use std::{
 
 #[path = "local_player/network.rs"]
 mod network;
+#[path = "local_player/speakers.rs"]
+mod speakers;
 
 const LIMIT: Duration = Duration::from_secs(20);
 const DEVICE: &str = "plughw:stub";
@@ -169,6 +171,8 @@ struct Fixture {
     /// `XDG_RUNTIME_DIR`.
     runtime: PathBuf,
     server: Option<Child>,
+    /// Where to send the music, instead of starting the stub output.
+    speakers: Option<SocketAddr>,
     /// Further options for the server.
     options: Vec<String>,
     /// Passed to the next server as systemd does it: once for each of these
@@ -195,6 +199,7 @@ impl Fixture {
             runtime: PathBuf::from("/dev/shm").join(root.file_name().unwrap()),
             root,
             server: None,
+            speakers: None,
             options: Vec::new(),
             passed: Cell::new(None),
             reports_fail: false,
@@ -266,6 +271,11 @@ impl Fixture {
         } else {
             Stdio::piped()
         };
+        let mut sink = vec!["--device".into(), device.into()];
+        sink.extend(["--aplay".into(), self.path("aplay").into_os_string()]);
+        if let Some(speakers) = self.speakers {
+            sink = vec!["--speakers".into(), speakers.to_string().into()];
+        }
         Command::new("/usr/bin/python3")
             .args(["-ISB", "-c", LAUNCH])
             .arg(std::process::id().to_string())
@@ -274,11 +284,9 @@ impl Fixture {
             .arg(env!("CARGO_BIN_EXE_cassist-engine"))
             .args(["player", "serve", "--library"])
             .arg(self.path("library"))
-            .args(["--device", device])
             .arg("--ffmpeg")
             .arg(self.path("ffmpeg"))
-            .arg("--aplay")
-            .arg(self.path("aplay"))
+            .args(sink)
             .args(&self.options)
             .env("XDG_RUNTIME_DIR", &self.runtime)
             .stdin(stdin)

@@ -264,8 +264,10 @@ impl Shared {
         let library = Arc::new(Library::open(root).unwrap());
         let config = super::audio::Config {
             ffmpeg: "/nonexistent".into(),
-            aplay: "/nonexistent".into(),
-            device: "none".into(),
+            sink: super::audio::Sink::Card {
+                aplay: "/nonexistent".into(),
+                device: "none".into(),
+            },
             helpers: Default::default(),
         };
         let player = Player::start(config, opener(&library)).unwrap();

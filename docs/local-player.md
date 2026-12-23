@@ -1,7 +1,7 @@
 # Local music player
 
 A private command-line player for one Linux user. It plays files from one local
-directory through one ALSA device. It needs no account, app or network. Other devices
+directory through one ALSA device, or [sends them to speakers](#several-speakers). It needs no account, app or network. Other devices
 can control it only if you turn that on and [pair them](#pairing-devices).
 
 ## Use
@@ -471,6 +471,45 @@ Never use the old folder or a backup of it again: they hold the old key. These s
 replace the key and the pairings. They do not undo anything else that such a file did as
 your user.
 
+### Several speakers
+
+**Not usable for listening yet.** This is the sending half of playing the same music
+on several speakers at the same time. The program for the speakers does not exist yet,
+and nothing about their timing has been measured.
+
+`--speakers` replaces `--device` and `--aplay`. It names this computer's own private IPv4
+address and a port from 1024 to 65534:
+
+```sh
+cassist-engine player serve --library /srv/music --ffmpeg /usr/bin/ffmpeg \
+  --speakers 192.168.1.20:5004
+```
+
+The player then plays nothing itself. It sends:
+
+- **The music** by multicast from that port to `239.255.67.83`, the same port: RTP, L16
+  stereo at 48 kHz, 5 ms in each packet, payload type 96, about 1.6 Mbit/s. Each packet
+  leaves half a second before it is due. It does not pass a router.
+- **Answers about [the time](../engine/shared-time.md)** from the next port, here 5005.
+  They tell a speaker when each sample is due.
+
+While the player runs, it is one stream: `pause`, `seek`, `next` and the next file change
+only its content. Up to half a second that was already sent is still heard after a command,
+and `status` runs ahead of the sound by as much. Two seconds after the music ends, the
+player sends nothing until it plays again.
+
+What to know before you turn it on:
+
+- **Everyone in your local network can listen**, and can forge music or time for the
+  speakers. Nothing is encrypted. Use it only in a network that you trust.
+- Strangers in the network cannot control the player this way. It takes at most eight
+  questions every 5 ms and answers none with more than it was asked. Music goes first.
+- If the network fails, the player goes on and the packets are lost.
+- If the address does not belong to this computer, or a port is taken, the player does
+  not start: `speakers_unavailable`.
+- Many Wi-Fi networks handle multicast badly. Use a wired network.
+- The installer does not offer this yet.
+
 ### Different versions
 
 Use the client of the same version as the running server. An older client refuses
@@ -657,8 +696,9 @@ or that the system has no thread to spare. The other commands still work.
 
 ## Decisions
 
-**Output is local and unsynchronised.** This player does not join a broadcast,
-follow a shared clock or align with another endpoint. `renderedPositionMs` counts
+**Output is unsynchronised.** With a sound card, this player does not join a broadcast,
+follow a shared clock or align with another endpoint. With `--speakers`, it sends what is
+needed for that, but no speaker uses it yet. `renderedPositionMs` counts
 audio the engine produced, not audio heard. Buffering in the output program, ALSA
 and the device is not measured, so `presentation` is `unknown`. No timing or
 synchronisation accuracy is claimed. Synchronised listening remains the job of
