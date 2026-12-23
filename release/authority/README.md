@@ -1,108 +1,85 @@
-# GitHub release authority (non-deploying)
+# GitHub release authority (makes no calls)
 
-`verify_release(policy, event, evidence)` evaluates the authority step of
-[ADR 0002](../../docs/releases.md) and [issue #34](https://github.com/troykelly/cassist/issues/34).
-It returns a `VerifiedRelease` with repository, publication, publisher, version
-and commit identity, or raises `Denied`. This is an in-process policy decision,
-not a signed capability. There is no CLI, network client, workflow, credential
-exchange, or release operation. Do not put it behind a job that can already
-access deployment credentials; do not authorize delivery based on this result
-alone.
+This package decides whether the [release policy](../../docs/releases.md) allows a
+publication. It is pure: no CLI, network, credentials or release operation.
+`release/flow` collects the evidence from GitHub and Git and acts
+on the answer.
 
-## Evidence and trust contract
+| Function | Use |
+| --- | --- |
+| `verify_source` | Before a build: could this commit be released, apart from its approval? |
+| `verify_approval` | Directly before publication: did the owner approve exactly this? Returns an `ApprovedRelease`. |
+| `verify_release` | After publication: checks the approval again, and that the public release and tag are what it covers. Returns a `VerifiedRelease`. |
 
-The inputs are typed **normalized observations**, not serialization formats or
-GitHub API models. Only a trusted integration may construct them. Never accept
-these objects from a dispatch input, event artifact, PR, tag checkout, cache,
-untrusted job output, or a requester. Do not fill missing observations with
-policy values or defaults. Authentication, schema validation (including absence
-and conflicts), freshness, complete pagination, bounded input, and consistent
-read/recheck ordering belong to the trusted integration. An error or unavailable,
-contradictory, stale, or ambiguous evidence there must stop admission.
+Everything else raises `Denied`. Missing, unknown or contradictory evidence is a denial.
 
-- **Trusted policy.** Supply the repository numeric ID, allowed publishing
-  account IDs, source workflow path and full source commit OID, validation
-  workflow ID, and nonempty `(check name, GitHub App ID)` requirements from a
-  trust root outside the request. The validation workflow definition and its
-  dependencies must be audited so an eligible job cannot report success without
-  performing validation. Do not infer policy from the event or the checks present.
-- **Published event.** Authenticate the original [GitHub webhook body](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
-  and establish its event type using the trusted ingress and event schema. Require
-  `release: published`, including prereleases. Extract the publisher from `sender.id`,
-  not `release.author` (the draft creator is not necessarily the publisher), a
-  login, the rerunner, or a caller-supplied actor. Match the canonical CalVer
-  channel to the prerelease flag; drafts, edits and promotions are not releases.
-- **Release and tag.** Read the [release by ID](https://docs.github.com/en/rest/releases/releases#get-a-release)
-  from that repository. Match its ID, tag, publication timestamp, draft and
-  prerelease flags to the event, and require the release's own `immutable == true`.
-  A repository setting or a rule name alone does not establish that this published
-  release is [immutable](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
-  Fetch the [exact Git ref](https://docs.github.com/en/rest/git/refs#get-a-reference):
-  it must point directly to a commit, not use `target_commitish` as evidence. This
-  slice deliberately accepts **lightweight tags only**. GitHub release tooling
-  supports [annotated tags](https://cli.github.com/manual/gh_release_create), and its
-  immutable release guarantee is not stated as limited to lightweight tags. An
-  annotated ref points to a [tag object](https://docs.github.com/en/rest/git/tags),
-  so support requires authenticated, bounded object peeling and equality checks.
-- **Protection.** For the exact tag and `refs/heads/main`, derive `RefPolicy`
-  from complete, active, applicable [rulesets](https://docs.github.com/en/rest/repos/rules),
-  including parent sources, conditions, enforcement and complete bypass lists.
-  The branch rules endpoint alone does not establish that bypass is impossible.
-  This slice requires active, no-bypass enforcement of tag update/deletion
-  restrictions and of main deletion/non-fast-forward restrictions, PR review
-  with stale dismissal and independent last-push approval, and the exact pinned
-  App-bound required checks. Do not set these properties from a tag naming
-  pattern, a branch `protected` flag, or `evaluate` rules. Unsupported matching
-  conditions or omitted bypass visibility cannot produce `RefPolicy` evidence.
-- **Reviewed green main.** Read the exact main ref and require its **current tip**
-  to equal the tag commit. Do not use ancestry or evidence for another commit.
-  Find the [merged PR](https://docs.github.com/en/rest/pulls/pulls) into this
-  repository's main whose actual `merge_commit_sha` equals the tag commit. Use
-  complete, chronological [submitted reviews](https://docs.github.com/en/rest/pulls/reviews)
-  for that PR; normalize states to lowercase. Count distinct effective approvals
-  on the final PR head OID, excluding the author and merger. Dismissals and change
-  requests are not approvals; a comment is not a withdrawal. Require the full
-  configured count, with no outstanding change requests. Rebase or merge-queue
-  configurations that cannot establish these bindings are unsupported. Read
-  [check runs](https://docs.github.com/en/rest/checks/runs) for the exact merged
-  commit and corroborate with [Actions run and job data](https://docs.github.com/en/rest/actions/workflow-runs).
-  Bind each selected check to the correct run *and attempt*, the same repository,
-  exact commit, pinned validation workflow ID, and `push` to main. A GitHub
-  Actions App ID alone is shared across workflows and is not enough. Supply only
-  current check observations after resolving reruns and stale attempts. Missing,
-  ambiguous, neutral, skipped or non-success required checks deny eligibility.
-- **Verifier workflow.** Attest the actual executing verifier's repository, path,
-  ref and full source commit from an independent trusted runtime. For future
-  Actions use, validate [GitHub OIDC claims](https://docs.github.com/actions/reference/openid-connect-reference)
-  (signature, issuer, audience, time, repository, workflow identity and run binding),
-  including `job_workflow_ref` and `job_workflow_sha` where reusable jobs are involved.
-  Do not equate a release run's [trigger ref and SHA](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release)
-  with protected-main workflow provenance: they are the tag ref and its commit.
-  A tag or PR job, caller-supplied metadata, or arbitrary runner environment
-  variables cannot attest the verifier. A future trusted dispatcher must start
-  the verifier from protected main without executing release-tag code.
+## The rule
 
-The current-tip requirement intentionally denies older releases or retries after
-main advances. This slice does not establish historical ruleset state, guarantee
-a consistent snapshot across concurrent GitHub changes, authenticate claims or
-validate release attestations. A production runtime must define a freshness and
-revalidation protocol at credential issuance, verify the actual live protection
-and release configuration, and stop if it cannot establish safety. No live
-repositories or settings have been used to prove these controls. Replay protection,
-concurrent and stale release reservations, candidate staging, provider isolation,
-and delivery/recovery remain separate work; the same valid immutable identity may
-be returned on a retry but that result does not authorize a rollout.
+**The tag names the source commit**: the one that was built, tested and attested. The
+owner approves one pull request that adds one file, the release record. Its merge
+commit is the approval and is not what is released. `main` may move on between the two.
 
-## Verification and cost
+Until this change the tag had to be on the merge commit, and that commit had to be the
+tip of `main`. The old rule tied the tag to a reviewed commit by position. The new one
+ties it by content, with these checks:
 
-Run `python3 -B -m unittest -v release.authority.test_policy` from the repository
-root. Tests use synthetic GitHub evidence, including full 40- and 64-character
-OIDs, both channels, and wrong-publisher, cross-repository, mutable-tag,
-missing-protection, stale-review, wrong-workflow and wrong-check cases.
+| Check | Denied when |
+| --- | --- |
+| Record | Its name and version differ, or the merged bytes are not those in the approved head |
+| Merge | It is not a two-parent merge of that head on `main`'s first-parent history, or it changes anything but adding that record. The head is compared with its merge base too |
+| Pull request | It is not merged into `main` of this repository, or comes from a fork |
+| Approval | It is not by a configured approver, or that account is the author, merger or last pusher |
+| Final head | The approval names another commit, or is not later than the last push. A push away and back counts |
+| Withdrawal | The approval was dismissed, came after the merge, or any reviewer still requests changes |
+| Source commit | It is not the one in the record, or not on `main`'s first-parent history |
+| Checks | A required check of the source commit is missing, doubled, not successful, or not from the pinned workflow's push run on `main` |
+| Order | A public release is newer, has no matching record on `main`, or is not contained in the source commit. The version is public for another commit |
+| Rules | The rulesets for `main` or for the tag are not active, can be bypassed, or lack a required rule |
+| Workflow | The verifier does not run from `main` at the merge commit |
 
-The evaluator short-circuits; time is linear in the supplied bounded policy,
-review and check collections. It keeps at most one review per reviewer and one
-entry per required check name/App pair. It persists nothing and performs no
-network or filesystem I/O. GitHub request costs and cross-read races belong to
-the future authenticated integration and cannot be measured by these tests.
-No playback, UI, device, provider or hot-path performance checks apply.
+The approver count is one: any one approver suffices. An approval in the same second as
+the last push does not count, because the order is unknown.
+
+## What the approval covers
+
+The approval covers the named commit and the listed files. It is not a review of each
+earlier pull request in that commit. GitHub requires a pull request and green checks for
+those, but not the owner's approval.
+
+`main`'s ruleset therefore does not need a general approval count. It must require
+**code owner review**, and `.github/CODEOWNERS` names the owner for release records and
+for the code that publishes. For a release this is not weaker: this package itself
+demands the owner's independent approval of the final head and does not rely on the
+ruleset for it.
+
+## Evidence and trust
+
+The inputs are normalized observations, not GitHub API models. Only the trusted
+collector may construct them. Never take them from a dispatch input, a pull request, a
+cache or an artifact, and never fill a gap with a policy value or a default.
+
+- **Policy** is code: repository ID, approver account IDs, workflow path, validation
+  workflow ID and `(check name, GitHub App ID)` pairs. A GitHub Actions App ID is shared
+  by all workflows, so the workflow ID is needed too.
+- **`RefPolicy`** comes from complete, active [rulesets](https://docs.github.com/en/rest/repos/rules).
+  `bypass_actors` is a count, because GitHub tells only administrators who they are.
+- **Reviews** are [submitted reviews](https://docs.github.com/en/rest/pulls/reviews) in
+  time order. A comment does not withdraw an approval.
+- **Pushes** come from the repository's activity list, not from commit dates, which the
+  committer chooses.
+- **`Workflow`** comes from the runner's own variables. They are not a signed identity.
+  They are enough here because no credential is handed out on their word: a job that
+  could fake them already has the same write access.
+
+GitHub offers no consistent snapshot. The collector must read everything again directly
+before it acts. A change in the seconds after that is found afterwards, not prevented.
+
+## Limits
+
+- An account with write access can publish by hand without this package. See the
+  [release policy](../../docs/releases.md).
+- The tests use synthetic evidence. They do not show that GitHub's answers have the
+  expected form or that its rules work as documented.
+
+Run `python3 -B -m unittest -v release.authority.test_policy` from the repository root.
+Time is linear in the supplied pushes, reviews, checks and releases. Nothing is stored.

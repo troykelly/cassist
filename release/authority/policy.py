@@ -20,29 +20,10 @@ class Denied(ValueError):
 @dataclass(frozen=True, slots=True)
 class Policy:
     repository_id: int
-    publishers: frozenset[int]
+    approvers: frozenset[int]  # accounts whose approval is the yes to publish
     workflow_path: str
-    workflow_sha: str
     required_checks: frozenset[tuple[str, int]]  # (context, GitHub App ID)
     check_workflow_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class Release:
-    id: int
-    tag: str
-    prerelease: bool
-    draft: bool
-    published_at: str
-
-
-@dataclass(frozen=True, slots=True)
-class PublishedEvent:
-    event: str
-    action: str
-    repository_id: int
-    sender_id: int
-    release: Release
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,15 +32,14 @@ class RefPolicy:
 
     ref: str
     enforcement: str
-    bypass_actors: tuple[int, ...]
+    bypass_actors: int  # how many actors may bypass any of the contributing rulesets
     update_blocked: bool
     deletion_blocked: bool
     force_push_blocked: bool = False
-    approvals: int = 0
-    dismiss_stale: bool = False
-    last_push_approval: bool = False
-    required_checks: frozenset[tuple[str, int]] = frozenset()
     pull_request_required: bool = False
+    code_owner_review: bool = False
+    dismiss_stale: bool = False
+    required_checks: frozenset[tuple[str, int]] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,18 +47,69 @@ class Review:
     reviewer_id: int
     oid: str
     state: str
+    submitted_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class Push:
+    pusher_id: int
+    oid: str
+    pushed_at: str
 
 
 @dataclass(frozen=True, slots=True)
 class PullRequest:
     repository_id: int
+    head_repository_id: int
     base_ref: str
     merge_oid: str
     head_oid: str
     merged: bool
+    merged_at: str
     author_id: int
     merger_id: int
+    pushes: tuple[Push, ...]  # chronological; every push to the head branch up to the merge
     reviews: tuple[Review, ...]  # chronological; submitted reviews only
+
+
+@dataclass(frozen=True, slots=True)
+class Merge:
+    """What the merge commit changed, read from the Git objects."""
+
+    oid: str
+    parents: tuple[str, ...]
+    on_main: bool  # on the first-parent history of the current main
+    changes: tuple[tuple[str, str], ...]  # (status, path) against the first parent
+    pull_changes: tuple[tuple[str, str], ...]  # (status, path) of the head against its merge base
+
+
+@dataclass(frozen=True, slots=True)
+class Record:
+    """The release record on main and in the approved head."""
+
+    path: str
+    version: str
+    source_oid: str
+    merged_blob: str
+    approved_blob: str
+
+
+@dataclass(frozen=True, slots=True)
+class Source:
+    """The commit that was built and tested, and that the tag will name."""
+
+    oid: str
+    on_main: bool  # on the first-parent history of the current main
+
+
+@dataclass(frozen=True, slots=True)
+class Published:
+    """One release that is already public."""
+
+    version: str
+    oid: str
+    recorded: bool  # main holds its record, for this same commit
+    contained: bool  # the new source commit is this commit or descends from it
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,24 +138,45 @@ class Workflow:
 @dataclass(frozen=True, slots=True)
 class Evidence:
     repository_id: int
-    release: Release
+    tag_policy: RefPolicy
+    main_policy: RefPolicy
+    record: Record
+    merge: Merge
+    pull: PullRequest
+    source: Source
+    checks: tuple[Check, ...]
+    published: tuple[Published, ...]  # every public release of the repository
+    workflow: Workflow
+
+
+@dataclass(frozen=True, slots=True)
+class Publication:
+    """The public release and its tag, read back after publication."""
+
+    release_id: int
+    tag: str
+    prerelease: bool
+    draft: bool
+    published_at: str
     immutable: bool
     tag_ref: str
     tag_object_type: str
     tag_oid: str
-    main_oid: str
-    tag_policy: RefPolicy
-    main_policy: RefPolicy
-    pull: PullRequest
-    checks: tuple[Check, ...]
-    workflow: Workflow
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedRelease:
+    repository_id: int
+    approver_id: int
+    version: Version
+    commit: str
 
 
 @dataclass(frozen=True, slots=True)
 class VerifiedRelease:
     repository_id: int
     release_id: int
-    publisher_id: int
+    publisher_id: int  # the account whose approval authorised the publication
     version: Version
     commit: str
 
@@ -150,41 +202,74 @@ def _match(pattern: re.Pattern, value: object) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _time(value: object) -> bool:
+    """Accepted times all have the same form, so that they compare as text."""
+    if not _match(_UTC, value):
+        return False
+    try:
+        datetime.fromisoformat(value[:-1])
+    except ValueError:
+        return False
+    return True
+
+
+def _version(text: object) -> Version:
+    try:
+        return Version.parse(text)
+    except (TypeError, ValueError) as error:
+        raise Denied('invalid canonical version') from error
+
+
 def _protected(rules: RefPolicy, ref: str) -> bool:
     return (isinstance(rules, RefPolicy) and rules.ref == ref and rules.enforcement == 'active'
-            and rules.bypass_actors == () and rules.deletion_blocked is True)
+            and type(rules.bypass_actors) is int and rules.bypass_actors == 0
+            and rules.deletion_blocked is True)
 
 
-def _reviewed(pull: PullRequest, approvals: int) -> bool:
-    if not isinstance(pull.reviews, tuple):
-        return False
+def _approver(pull: PullRequest, approvers: frozenset[int]) -> int:
+    """Return the independent account that approved the final head after its last push."""
+    _require(isinstance(pull.pushes, tuple) and bool(pull.pushes)
+             and all(isinstance(push, Push) and _id(push.pusher_id) and _oid(push.oid) and _time(push.pushed_at)
+                     for push in pull.pushes), 'the pushes to the release PR are unknown')
+    last = pull.pushes[-1]
+    _require(last.oid == pull.head_oid and all(push.pushed_at <= last.pushed_at for push in pull.pushes),
+             'the last push is not the merged head')
+    _require(isinstance(pull.reviews, tuple)
+             and all(isinstance(review, Review) and _id(review.reviewer_id) and _oid(review.oid)
+                     and review.state in ('approved', 'changes_requested', 'dismissed', 'commented')
+                     and _time(review.submitted_at) for review in pull.reviews),
+             'the reviews of the release PR are unknown')
     effective = {}
     for review in pull.reviews:
-        if not (isinstance(review, Review) and _id(review.reviewer_id) and _oid(review.oid)
-                and len(review.oid) == len(pull.head_oid)):
-            return False
-        if review.state == 'commented':
-            continue
-        if review.state not in ('approved', 'changes_requested', 'dismissed'):
-            return False
-        effective[review.reviewer_id] = review
-    return (not any(review.state == 'changes_requested' for review in effective.values())
-            and sum(review.state == 'approved' and review.oid == pull.head_oid
-                    and review.reviewer_id not in (pull.author_id, pull.merger_id)
-                    for review in effective.values()) >= approvals)
+        if review.state != 'commented':
+            effective[review.reviewer_id] = review
+    _require(all(review.state != 'changes_requested' for review in effective.values()),
+             'a reviewer requested changes')
+    dependent = (pull.author_id, pull.merger_id, last.pusher_id)
+    independent = [review for review in effective.values() if review.state == 'approved'
+                   and review.reviewer_id in approvers and review.reviewer_id not in dependent]
+    _require(bool(independent), 'no approval by the owner that is independent of author, merger and last pusher')
+    current = [review for review in independent if review.oid == pull.head_oid]
+    _require(bool(current), 'the approval is not for the final head')
+    # The same second is ambiguous, so it does not count as later.
+    current = [review for review in current if last.pushed_at < review.submitted_at]
+    _require(bool(current), 'the approval came before the last push')
+    current = [review for review in current if review.submitted_at <= pull.merged_at]
+    _require(bool(current), 'the approval came after the merge')
+    return current[0].reviewer_id
 
 
-def _green(evidence: Evidence, policy: Policy) -> bool:
-    if not isinstance(evidence.checks, tuple):
+def _green(checks: tuple[Check, ...], oid: str, policy: Policy) -> bool:
+    if not isinstance(checks, tuple):
         return False
     seen = set()
-    for check in evidence.checks:
+    for check in checks:
         if not (isinstance(check, Check) and isinstance(check.name, str) and _id(check.app_id)):
             return False
         key = (check.name, check.app_id)
         if key not in policy.required_checks:
             continue
-        if (key in seen or check.oid != evidence.tag_oid or check.status != 'completed'
+        if (key in seen or check.oid != oid or check.status != 'completed'
                 or check.conclusion != 'success' or not _id(check.repository_id)
                 or check.repository_id != policy.repository_id or check.event != 'push'
                 or check.ref != _MAIN or not _id(check.workflow_id)
@@ -203,69 +288,107 @@ def _valid_check_keys(keys: object) -> bool:
 
 def _valid_policy(policy: Policy) -> bool:
     return (isinstance(policy, Policy) and _id(policy.repository_id)
-            and isinstance(policy.publishers, frozenset) and bool(policy.publishers)
-            and all(map(_id, policy.publishers)) and _match(_WORKFLOW_PATH, policy.workflow_path)
-            and _oid(policy.workflow_sha) and _id(policy.check_workflow_id)
-            and _valid_check_keys(policy.required_checks))
+            and isinstance(policy.approvers, frozenset) and bool(policy.approvers)
+            and all(map(_id, policy.approvers)) and _match(_WORKFLOW_PATH, policy.workflow_path)
+            and _id(policy.check_workflow_id) and _valid_check_keys(policy.required_checks))
 
 
-def verify_release(policy: Policy, event: PublishedEvent, evidence: Evidence) -> VerifiedRelease:
-    """Return a bound identity or raise Denied; no credentials or release side effects.
+def _newest(published: tuple[Published, ...], oid: str, version: Version) -> None:
+    """Nothing public may be newer, unrecorded, or missing from the new source."""
+    _require(isinstance(published, tuple)
+             and all(isinstance(item, Published) and _oid(item.oid) for item in published),
+             'the public releases are unknown')
+    seen = set()
+    for item in published:
+        other = _version(item.version)
+        _require(other not in seen, 'a version is public twice')
+        seen.add(other)
+        _require(item.recorded is True, 'a public release has no matching record on main')
+        if other == version:  # a retry after this same release became public
+            _require(item.oid == oid, 'this version is already public for another commit')
+            continue
+        _require(other < version, 'a public release is newer than this version')
+        _require(item.contained is True, 'the source commit does not contain an earlier release')
 
-    The caller must authenticate and normalize all three inputs as described in the
-    README. This is not a webhook parser, runner identity proof, or GitHub client.
+
+def verify_source(policy: Policy, version: Version, source: Source, checks: tuple[Check, ...],
+                  published: tuple[Published, ...], tag_rules: RefPolicy, main_rules: RefPolicy) -> None:
+    """Raise Denied unless this commit could be released, apart from its approval.
+
+    Preparation uses this alone. Publication always uses `verify_approval`.
     """
     _require(_valid_policy(policy), 'invalid trusted policy')
-    _require(isinstance(event, PublishedEvent) and event.event == 'release'
-             and event.action == 'published' and _id(event.repository_id)
-             and event.repository_id == policy.repository_id and _id(event.sender_id)
-             and event.sender_id in policy.publishers, 'unexpected release event or publisher')
-    _require(isinstance(evidence, Evidence) and _id(evidence.repository_id)
-             and evidence.repository_id == policy.repository_id, 'unexpected evidence repository')
-    release = event.release
-    live = evidence.release
-    _require(isinstance(release, Release) and isinstance(live, Release)
-             and _id(release.id) and _id(live.id) and release == live
-             and release.draft is False and live.draft is False
-             and type(release.prerelease) is bool and type(live.prerelease) is bool
-             and _match(_UTC, release.published_at) and evidence.immutable is True,
-             'release is not an identified immutable publication')
-    try:
-        datetime.fromisoformat(release.published_at[:-1])
-        version = Version.parse(release.tag)
-    except (TypeError, ValueError) as error:
-        raise Denied('invalid publication time or canonical version') from error
-    _require(release.prerelease == (version.channel == 'preview'), 'release channel mismatch')
-
-    tag_ref = f'refs/tags/{version}'
-    _require(evidence.tag_ref == tag_ref and evidence.tag_object_type == 'commit'
-             and _oid(evidence.tag_oid) and evidence.main_oid == evidence.tag_oid,
-             'tag does not point directly to the current main commit')
-    tag_rules = evidence.tag_policy
-    _require(_protected(tag_rules, tag_ref) and tag_rules.update_blocked is True,
+    _require(isinstance(version, Version), 'invalid canonical version')
+    _require(_protected(tag_rules, f'refs/tags/{version}') and tag_rules.update_blocked is True,
              'tag update or deletion protection is insufficient')
-    main_rules = evidence.main_policy
     _require(_protected(main_rules, _MAIN) and main_rules.force_push_blocked is True
-             and main_rules.pull_request_required is True and _id(main_rules.approvals)
-             and main_rules.dismiss_stale is True
-             and main_rules.last_push_approval is True
-             and _valid_check_keys(main_rules.required_checks)
+             and main_rules.pull_request_required is True and main_rules.code_owner_review is True
+             and main_rules.dismiss_stale is True and _valid_check_keys(main_rules.required_checks)
              and main_rules.required_checks == policy.required_checks,
              'main review, check, or ref protection is insufficient')
+    _require(isinstance(source, Source) and _oid(source.oid) and source.on_main is True,
+             'the source commit is not on main')
+    _require(_green(checks, source.oid, policy), 'the source commit lacks unambiguous scoped green checks')
+    _newest(published, source.oid, version)
 
-    pull = evidence.pull
+
+def verify_approval(policy: Policy, evidence: Evidence) -> ApprovedRelease:
+    """Return what the owner approved for publication or raise Denied.
+
+    The caller must authenticate and normalize the evidence as described in the
+    README, and collect it again directly before it acts on the result.
+    """
+    _require(_valid_policy(policy), 'invalid trusted policy')
+    _require(isinstance(evidence, Evidence) and _id(evidence.repository_id)
+             and evidence.repository_id == policy.repository_id, 'unexpected evidence repository')
+
+    record, merge, pull, source = evidence.record, evidence.merge, evidence.pull, evidence.source
+    _require(isinstance(record, Record) and isinstance(merge, Merge) and isinstance(source, Source)
+             and all(map(_oid, (merge.oid, source.oid, record.source_oid, record.merged_blob, record.approved_blob)))
+             and len({len(oid) for oid in (merge.oid, source.oid, record.source_oid, record.merged_blob)}) == 1,
+             'missing or malformed commits')
+    version = _version(record.version)
+    _require(record.path == f'release/releases/{version}.json', 'the record has another version than its name')
+
     _require(isinstance(pull, PullRequest) and _id(pull.repository_id)
-             and pull.repository_id == policy.repository_id and pull.base_ref == _MAIN
-             and pull.merged is True and pull.merge_oid == evidence.tag_oid
-             and _oid(pull.head_oid) and len(pull.head_oid) == len(evidence.tag_oid)
-             and _id(pull.author_id) and _id(pull.merger_id)
-             and _reviewed(pull, main_rules.approvals),
-             'missing independently reviewed PR for the released main commit')
-    _require(_green(evidence, policy), 'released commit lacks unambiguous scoped green checks')
+             and pull.repository_id == policy.repository_id
+             and _id(pull.head_repository_id) and pull.head_repository_id == policy.repository_id
+             and pull.base_ref == _MAIN and pull.merged is True and _time(pull.merged_at)
+             and _oid(pull.head_oid) and _id(pull.author_id) and _id(pull.merger_id),
+             'missing merged release PR of this repository')
+    _require(merge.on_main is True and pull.merge_oid == merge.oid
+             and isinstance(merge.parents, tuple) and len(merge.parents) == 2
+             and all(map(_oid, merge.parents)) and merge.parents[1] == pull.head_oid,
+             'the release PR was not merged into main with a merge commit')
+    only_record = (('A', record.path),)
+    _require(merge.changes == only_record and merge.pull_changes == only_record,
+             'the release PR changes more than its one new record')
+    _require(record.merged_blob == record.approved_blob, 'the merged record is not the approved one')
+    approver = _approver(pull, policy.approvers)
+
+    _require(source.oid == record.source_oid, 'the evidence is for another commit than the record')
+    verify_source(policy, version, source, evidence.checks, evidence.published,
+                  evidence.tag_policy, evidence.main_policy)
 
     workflow = evidence.workflow
     _require(isinstance(workflow, Workflow) and _id(workflow.repository_id)
              and workflow.repository_id == policy.repository_id and workflow.ref == _MAIN
-             and workflow.path == policy.workflow_path and workflow.sha == policy.workflow_sha
-             and len(workflow.sha) == len(evidence.tag_oid), 'untrusted workflow source')
-    return VerifiedRelease(policy.repository_id, release.id, event.sender_id, version, evidence.tag_oid)
+             and workflow.path == policy.workflow_path and workflow.sha == merge.oid,
+             'untrusted workflow source')
+    return ApprovedRelease(policy.repository_id, approver, version, source.oid)
+
+
+def verify_release(policy: Policy, evidence: Evidence, publication: Publication) -> VerifiedRelease:
+    """Check the approval again and that the public release is exactly what it covers."""
+    approved = verify_approval(policy, evidence)
+    _require(isinstance(publication, Publication) and _id(publication.release_id)
+             and publication.draft is False and _time(publication.published_at),
+             'release is not an identified publication')
+    _require(_version(publication.tag) == approved.version
+             and publication.prerelease is (approved.version.channel == 'preview'),
+             'release version or channel mismatch')
+    _require(publication.tag_ref == f'refs/tags/{approved.version}' and publication.tag_object_type == 'commit'
+             and publication.tag_oid == approved.commit, 'tag does not point directly to the approved source commit')
+    _require(publication.immutable is True, 'the public release is not immutable')
+    return VerifiedRelease(approved.repository_id, publication.release_id, approved.approver_id,
+                           approved.version, approved.commit)

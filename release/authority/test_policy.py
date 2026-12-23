@@ -1,178 +1,277 @@
 # SPDX-License-Identifier: Apache-2.0
 """Synthetic evidence only; no GitHub account, network or runner required."""
 
-from dataclasses import replace
+from dataclasses import fields as dataclass_fields, replace
 import unittest
 
 from .policy import (
-    Check, Evidence, Policy, PublishedEvent, PullRequest, RefPolicy, Release,
-    Review, Workflow, Denied, verify_release,
+    ApprovedRelease, Check, Denied, Evidence, Merge, Policy, Publication, Published, PullRequest, Push,
+    Record, RefPolicy, Review, Source, VerifiedRelease, Workflow, verify_approval, verify_release, verify_source,
 )
+from release.versions import Version
 
-COMMIT = 'a' * 64
-HEAD = 'b' * 64
-WORKFLOW_SHA = 'c' * 64
+SOURCE, MERGE, HEAD, BASE, OLD, BLOB = (letter * 64 for letter in 'abcdef')
+OTHER = '1' * 64
 MAIN = 'refs/heads/main'
-PATH = '.github/workflows/release-authority.yml'
+PATH = '.github/workflows/release.yml'
 TAG = '2026.12.17.1'
-REPO = 123
+FILE = f'release/releases/{TAG}.json'
+REPO, OWNER, AGENT, STRANGER = 123, 37, 38, 39
+CHECKS = frozenset({('validate', 444)})
+POLICY = Policy(REPO, frozenset({OWNER}), PATH, CHECKS, 4455)
 
 
-class AuthorityTest(unittest.TestCase):
+def evidence(tag=TAG):
+    path = f'release/releases/{tag}.json'
+    return Evidence(
+        repository_id=REPO,
+        tag_policy=RefPolicy(f'refs/tags/{tag}', 'active', 0, True, True),
+        main_policy=RefPolicy(MAIN, 'active', 0, False, True, True, True, True, True, CHECKS),
+        record=Record(path, tag, SOURCE, BLOB, BLOB),
+        merge=Merge(MERGE, (BASE, HEAD), True, (('A', path),), (('A', path),)),
+        pull=PullRequest(REPO, REPO, MAIN, MERGE, HEAD, True, '2026-12-17T10:30:00Z', AGENT, AGENT,
+                         (Push(AGENT, HEAD, '2026-12-17T10:00:00Z'),),
+                         (Review(OWNER, HEAD, 'approved', '2026-12-17T10:20:00Z'),)),
+        source=Source(SOURCE, True),
+        checks=(Check(SOURCE, 'validate', 444, 'completed', 'success', 4455, REPO, 'push', MAIN),),
+        published=(),
+        workflow=Workflow(REPO, MAIN, PATH, MERGE),
+    )
+
+
+def publication(tag=TAG):
+    return Publication(456, tag, '-' in tag, False, '2026-12-17T10:40:00Z', True, f'refs/tags/{tag}', 'commit', SOURCE)
+
+
+class ApprovalTest(unittest.TestCase):
     def setUp(self):
-        self.policy = Policy(REPO, frozenset({37}), PATH, WORKFLOW_SHA,
-                             frozenset({('validate', 444)}), 4455)
-        release = Release(456, TAG, False, False, '2026-12-17T10:12:30Z')
-        self.event = PublishedEvent('release', 'published', REPO, 37, release)
-        self.evidence = Evidence(
-            REPO, release, True, f'refs/tags/{TAG}', 'commit', COMMIT, COMMIT,
-            RefPolicy(f'refs/tags/{TAG}', 'active', (), True, True),
-            RefPolicy(MAIN, 'active', (), False, True, True, 1, True, True,
-                      self.policy.required_checks, pull_request_required=True),
-            PullRequest(REPO, MAIN, COMMIT, HEAD, True, 38, 39,
-                        (Review(40, HEAD, 'approved'),)),
-            (Check(COMMIT, 'validate', 444, 'completed', 'success', 4455, REPO, 'push', MAIN),),
-            Workflow(REPO, MAIN, PATH, WORKFLOW_SHA),
-        )
+        self.good = evidence()
 
-    def verify(self, **changes):
-        return verify_release(self.policy, self.event, replace(self.evidence, **changes))
+    def deny(self, message, policy=POLICY, **changes):
+        with self.assertRaisesRegex(Denied, message):
+            verify_approval(policy, replace(self.good, **changes))
 
-    def deny(self, **changes):
-        with self.assertRaises(Denied):
-            self.verify(**changes)
+    def deny_part(self, message, part, *cases):
+        """Change one part of otherwise good evidence, one case at a time."""
+        for case in cases:
+            with self.subTest(part=part, case=case):
+                self.deny(message, **{part: replace(getattr(self.good, part), **case)})
 
-    def test_stable_and_preview(self):
-        self.assertEqual(self.verify().channel, 'stable')
-        self.assertEqual(self.verify().commit, COMMIT)
-        tag = TAG + '-preview.2'
-        ref = f'refs/tags/{tag}'
-        release = replace(self.event.release, tag=tag, prerelease=True)
-        self.event = replace(self.event, release=release)
-        self.evidence = replace(self.evidence, release=release, tag_ref=ref,
-                                tag_policy=replace(self.evidence.tag_policy, ref=ref))
-        self.assertEqual(self.verify().channel, 'preview')
+    def test_approved_release_names_the_source_commit(self):
+        self.assertEqual(verify_approval(POLICY, self.good),
+                         ApprovedRelease(REPO, OWNER, Version.parse(TAG), SOURCE))
+        preview = evidence(TAG + '-preview.2')
+        self.assertEqual(verify_approval(POLICY, preview).version.channel, 'preview')
+
+    def test_main_may_move_on_after_the_source_commit(self):
+        # The merge sits on BASE, which is not the source commit.
+        self.assertNotIn(SOURCE, self.good.merge.parents)
+        self.assertEqual(verify_approval(POLICY, self.good).commit, SOURCE)
 
     def test_sha1_as_well_as_sha256(self):
-        commit, head, workflow = (x[:40] for x in (COMMIT, HEAD, WORKFLOW_SHA))
-        self.policy = replace(self.policy, workflow_sha=workflow)
-        result = self.verify(tag_oid=commit, main_oid=commit,
-                             pull=replace(self.evidence.pull, merge_oid=commit, head_oid=head,
-                                          reviews=(Review(40, head, 'approved'),)),
-                             checks=(replace(self.evidence.checks[0], oid=commit),),
-                             workflow=replace(self.evidence.workflow, sha=workflow))
-        self.assertEqual(result.commit, commit)
+        def short(value):
+            if isinstance(value, str):
+                return value[:40] if len(value) == 64 and '/' not in value else value
+            if isinstance(value, tuple):
+                return tuple(map(short, value))
+            if hasattr(value, '__dataclass_fields__'):
+                return replace(value, **{f.name: short(getattr(value, f.name)) for f in dataclass_fields(value)})
+            return value
+        self.assertEqual(verify_approval(POLICY, short(self.good)).commit, SOURCE[:40])
 
-    def test_event_is_published_and_actor_is_sender(self):
-        original = self.event
-        for fields in ({'event': 'repository_dispatch'}, {'action': 'released'},
-                       {'action': 'edited'}, {'sender_id': 38}, {'sender_id': True},
-                       {'repository_id': REPO + 1}):
-            with self.subTest(fields=fields):
-                self.event = replace(original, **fields)
-                self.deny()
+    # The merge and the record
 
-    def test_release_identity_and_channel(self):
-        original = self.event
-        for fields in ({'draft': True}, {'draft': 0}, {'published_at': None},
-                       {'published_at': 'not a date'}, {'tag': 'v' + TAG},
-                       {'tag': '2026.02.30.1'}, {'prerelease': True}, {'prerelease': 0}):
-            with self.subTest(fields=fields):
-                release = replace(original.release, **fields)
-                self.event = replace(original, release=release)
-                self.deny(release=release, tag_ref=f'refs/tags/{release.tag}',
-                          tag_policy=replace(self.evidence.tag_policy, ref=f'refs/tags/{release.tag}'))
-        self.event = original
-        self.deny(release=replace(original.release, id=999))
-        self.deny(release=replace(original.release, published_at='2026-12-17T10:12:31Z'))
-        self.deny(immutable=False)
-        self.deny(immutable=1)
-        self.deny(repository_id=999)
+    def test_one_extra_changed_file_is_denied(self):
+        extra = (('A', FILE), ('M', 'README.md'))
+        self.deny_part('more than its one new record', 'merge', {'changes': extra}, {'pull_changes': extra},
+                       {'changes': ()}, {'changes': (('M', FILE),)}, {'changes': (('D', FILE),)},
+                       {'changes': (('A', f'release/releases/{TAG}.txt'),)}, {'changes': None})
 
-    def test_pinned_tag_and_main(self):
-        for fields in ({'tag_ref': MAIN}, {'tag_object_type': 'tag'}, {'tag_oid': 'a' * 12},
-                       {'tag_oid': '0' * 64}, {'tag_oid': COMMIT + '\n'},
-                       {'main_oid': 'd' * 64}, {'main_oid': COMMIT[:40]}):
-            with self.subTest(fields=fields):
-                self.deny(**fields)
+    def test_merged_record_must_be_the_approved_one(self):
+        self.deny_part('not the approved one', 'record', {'merged_blob': OTHER}, {'approved_blob': OTHER})
 
-    def test_active_exact_protection_without_bypass(self):
-        for key in ('tag_policy', 'main_policy'):
-            for fields in ({'ref': 'refs/heads/*'}, {'enforcement': 'evaluate'},
-                           {'bypass_actors': (37,)}, {'bypass_actors': None},
-                           {'deletion_blocked': False}):
-                with self.subTest(key=key, fields=fields):
-                    self.deny(**{key: replace(getattr(self.evidence, key), **fields)})
-        self.deny(tag_policy=replace(self.evidence.tag_policy, update_blocked=False))
-        for fields in ({'force_push_blocked': False}, {'pull_request_required': False},
-                       {'approvals': 0}, {'approvals': True},
-                       {'dismiss_stale': False}, {'last_push_approval': False},
-                       {'required_checks': frozenset({('validate', 445)})}):
-            with self.subTest(fields=fields):
-                self.deny(main_policy=replace(self.evidence.main_policy, **fields))
+    def test_record_version_and_name_must_agree(self):
+        self.deny_part('another version', 'record', {'version': '2026.12.17.2'}, {'path': 'release/releases/x.json'})
+        self.deny_part('invalid canonical version', 'record', {'version': 'v' + TAG}, {'version': '2026.02.30.1'},
+                       {'version': None})
 
-    def test_review_is_for_the_merged_main_commit_and_independent(self):
-        for fields in ({'repository_id': REPO + 1}, {'base_ref': 'refs/heads/fork'},
-                       {'merge_oid': 'd' * 64}, {'merged': False}, {'head_oid': COMMIT[:40]},
-                       {'reviews': ()}, {'reviews': (Review(38, HEAD, 'approved'),)},
-                       {'reviews': (Review(39, HEAD, 'approved'),)},
-                       {'reviews': (Review(40, COMMIT, 'approved'),)},
-                       {'reviews': (Review(40, HEAD, 'dismissed'),)},
-                       {'reviews': (Review(40, HEAD, 'approved'), Review(40, HEAD, 'dismissed'))}):
-            with self.subTest(fields=fields):
-                self.deny(pull=replace(self.evidence.pull, **fields))
+    def test_merge_must_be_a_merge_commit_on_main(self):
+        self.deny_part('merge commit', 'merge', {'on_main': False}, {'on_main': 1}, {'parents': (BASE,)},
+                       {'parents': (HEAD, BASE)}, {'parents': (BASE, HEAD, OTHER)}, {'oid': OTHER})
 
-    def test_distinct_effective_approvals_meet_configured_count(self):
-        main_policy = replace(self.evidence.main_policy, approvals=2)
-        pull = self.evidence.pull
-        approval, = pull.reviews
-        other = Review(41, HEAD, 'approved')
-        request = Review(42, HEAD, 'changes_requested')
-        comment = Review(42, HEAD, 'commented')
-        self.deny(main_policy=main_policy)
-        self.deny(main_policy=main_policy, pull=replace(pull, reviews=(approval, approval)))
-        self.deny(main_policy=main_policy,
-                  pull=replace(pull, reviews=(approval, other, request, comment)))
-        self.assertEqual(self.verify(main_policy=main_policy,
-                                    pull=replace(pull, reviews=(approval, other))).commit, COMMIT)
+    def test_pull_must_be_merged_into_main_of_this_repository(self):
+        self.deny_part('missing merged release PR', 'pull', {'repository_id': REPO + 1},
+                       {'head_repository_id': REPO + 1}, {'head_repository_id': None},
+                       {'base_ref': 'refs/heads/fork'}, {'merged': False}, {'merged_at': None},
+                       {'merged_at': '2026-02-30T10:00:00Z'}, {'author_id': None}, {'merger_id': None})
+        self.deny_part('merge commit', 'pull', {'merge_oid': OTHER}, {'head_oid': OTHER})
+
+    # The approval
+
+    def test_only_the_owner_can_approve(self):
+        self.deny_part('no approval by the owner', 'pull', {'reviews': ()},
+                       {'reviews': (Review(STRANGER, HEAD, 'approved', '2026-12-17T10:20:00Z'),)})
+
+    def test_approver_is_not_author_merger_or_last_pusher(self):
+        self.deny_part('no approval by the owner', 'pull', {'author_id': OWNER}, {'merger_id': OWNER},
+                       {'pushes': (Push(OWNER, HEAD, '2026-12-17T10:00:00Z'),)})
+
+    def test_approval_must_be_for_the_final_head(self):
+        self.deny_part('not for the final head', 'pull',
+                       {'reviews': (Review(OWNER, OTHER, 'approved', '2026-12-17T10:20:00Z'),)})
+
+    def test_approval_before_the_last_push_is_denied(self):
+        # The head can be pushed away and back, so the commit alone is not enough.
+        first = self.good.pull.pushes[0]
+        away_and_back = (first, Push(AGENT, OTHER, '2026-12-17T10:24:00Z'), Push(AGENT, HEAD, '2026-12-17T10:25:00Z'))
+        self.deny_part('before the last push', 'pull', {'pushes': away_and_back},
+                       {'pushes': (replace(first, pushed_at='2026-12-17T10:20:00Z'),)})
+
+    def test_last_push_must_be_known_and_be_the_merged_head(self):
+        first = self.good.pull.pushes[0]
+        self.deny_part('pushes to the release PR are unknown', 'pull', {'pushes': ()}, {'pushes': None},
+                       {'pushes': (replace(first, pusher_id=None),)}, {'pushes': (replace(first, pushed_at='soon'),)})
+        self.deny_part('last push is not the merged head', 'pull', {'pushes': (replace(first, oid=OTHER),)},
+                       {'pushes': (replace(first, pushed_at='2026-12-17T10:10:00Z'), first)})
+
+    def test_approval_after_the_merge_is_denied(self):
+        self.deny_part('after the merge', 'pull', {'merged_at': '2026-12-17T10:19:59Z'})
+
+    def test_withdrawn_approval_is_denied(self):
+        approval, = self.good.pull.reviews
+        later = '2026-12-17T10:35:00Z'
+        self.deny_part('no approval by the owner', 'pull', {'reviews': (replace(approval, state='dismissed'),)},
+                       {'reviews': (approval, Review(OWNER, HEAD, 'dismissed', later))})
+        self.deny_part('requested changes', 'pull',
+                       {'reviews': (approval, Review(OWNER, HEAD, 'changes_requested', later))},
+                       {'reviews': (approval, Review(STRANGER, HEAD, 'changes_requested', later))},
+                       {'reviews': (approval, Review(STRANGER, HEAD, 'changes_requested', later),
+                                    Review(STRANGER, HEAD, 'commented', later))})
+        self.deny_part('reviews of the release PR are unknown', 'pull', {'reviews': None},
+                       {'reviews': (approval, Review(STRANGER, HEAD, 'pending', later))})
+
+    def test_a_comment_does_not_withdraw_an_approval(self):
+        approval, = self.good.pull.reviews
+        comment = Review(OWNER, HEAD, 'commented', '2026-12-17T10:25:00Z')
+        pull = replace(self.good.pull, reviews=(approval, comment))
+        self.assertEqual(verify_approval(POLICY, replace(self.good, pull=pull)).approver_id, OWNER)
+
+    # The source commit
+
+    def test_source_commit_not_on_main_is_denied(self):
+        self.deny_part('not on main', 'source', {'on_main': False}, {'on_main': None}, {'on_main': 1})
+
+    def test_evidence_must_be_for_the_recorded_commit(self):
+        self.deny_part('another commit than the record', 'record', {'source_oid': OTHER})
+        self.deny_part('malformed commits', 'record', {'source_oid': SOURCE[:12]}, {'source_oid': '0' * 64},
+                       {'source_oid': SOURCE[:40]}, {'source_oid': SOURCE + '\n'})
+
+    def test_source_older_than_a_previous_release_is_denied(self):
+        self.deny('does not contain an earlier release',
+                  published=(Published('2026.12.16.1', OLD, True, False),))
+        good = replace(self.good, published=(Published('2026.12.16.1', OLD, True, True),))
+        self.assertEqual(verify_approval(POLICY, good).commit, SOURCE)
+
+    def test_stale_or_reused_version_is_denied(self):
+        self.deny('newer than this version', published=(Published('2026.12.17.2', OLD, True, True),))
+        self.deny('newer than this version', published=(Published('2026.12.18.1-preview.1', OLD, True, True),))
+        self.deny('already public for another commit', published=(Published(TAG, OLD, True, True),))
+        again = Published(TAG, SOURCE, True, True)
+        self.deny('public twice', published=(again, again))
+        self.assertEqual(verify_approval(POLICY, replace(self.good, published=(again,))).commit, SOURCE)
+
+    def test_public_release_without_a_record_is_denied(self):
+        self.deny('no matching record', published=(Published('2026.12.16.1', OLD, False, True),))
+        self.deny('public releases are unknown', published=None)
 
     def test_check_must_pass_for_exact_commit_and_app(self):
-        good, = self.evidence.checks
-        for fields in ({'oid': HEAD}, {'name': 'other'}, {'app_id': 445},
-                       {'conclusion': 'skipped'}, {'conclusion': 'neutral'},
-                       {'status': 'in_progress'}, {'workflow_id': 123456},
-                       {'repository_id': REPO + 1}, {'event': 'pull_request'},
-                       {'ref': 'refs/heads/untrusted'}):
-            with self.subTest(fields=fields):
-                self.deny(checks=(replace(good, **fields),))
-        self.deny(checks=())
-        self.deny(checks=(good, replace(good, conclusion='failure')))
+        good, = self.good.checks
+        for case in ({'oid': MERGE}, {'name': 'other'}, {'app_id': 445}, {'conclusion': 'failure'},
+                     {'conclusion': 'skipped'}, {'conclusion': 'neutral'}, {'status': 'in_progress'},
+                     {'workflow_id': 123456}, {'repository_id': REPO + 1}, {'event': 'pull_request'},
+                     {'ref': 'refs/heads/untrusted'}):
+            with self.subTest(case=case):
+                self.deny('green checks', checks=(replace(good, **case),))
+        self.deny('green checks', checks=())
+        self.deny('green checks', checks=(good, replace(good, conclusion='failure')))
 
-    def test_trusted_workflow_is_pinned_to_main_and_repository(self):
-        for fields in ({'repository_id': REPO + 1}, {'ref': self.evidence.tag_ref},
-                       {'ref': 'refs/pull/1/merge'}, {'path': PATH + '.bak'},
-                       {'sha': COMMIT}, {'sha': WORKFLOW_SHA[:40]}):
-            with self.subTest(fields=fields):
-                self.deny(workflow=replace(self.evidence.workflow, **fields))
+    # The rules and the workflow
+
+    def test_active_exact_protection_without_bypass(self):
+        for part, message in (('tag_policy', 'tag update or deletion'), ('main_policy', 'main review, check')):
+            self.deny_part(message, part, {'ref': 'refs/heads/*'}, {'enforcement': 'evaluate'}, {'bypass_actors': 1},
+                           {'bypass_actors': None}, {'bypass_actors': False}, {'deletion_blocked': False})
+        self.deny_part('tag update or deletion', 'tag_policy', {'update_blocked': False})
+        self.deny_part('main review, check', 'main_policy', {'force_push_blocked': False},
+                       {'pull_request_required': False}, {'code_owner_review': False}, {'dismiss_stale': False},
+                       {'required_checks': frozenset()}, {'required_checks': frozenset({('validate', 445)})},
+                       {'required_checks': CHECKS | {('extra', 444)}})
+
+    def test_trusted_workflow_is_the_one_on_main(self):
+        self.deny_part('untrusted workflow', 'workflow', {'repository_id': REPO + 1},
+                       {'ref': f'refs/tags/{TAG}'}, {'ref': 'refs/pull/1/merge'}, {'path': PATH + '.bak'},
+                       {'sha': SOURCE}, {'sha': HEAD}, {'sha': MERGE[:40]})
 
     def test_missing_evidence_denies(self):
-        for key in ('release', 'tag_policy', 'main_policy', 'pull', 'checks', 'workflow'):
-            with self.subTest(key=key):
-                self.deny(**{key: None})
+        for field in dataclass_fields(Evidence):
+            with self.subTest(field=field.name):
+                self.deny('', **{field.name: None})
 
     def test_no_permissive_policy_defaults(self):
-        policy = self.policy
-        for fields in ({'publishers': frozenset()}, {'publishers': frozenset({True})},
-                       {'workflow_path': '../workflow.yml'}, {'workflow_sha': '0' * 64},
-                       {'required_checks': frozenset()}, {'check_workflow_id': None}):
-            with self.subTest(fields=fields):
-                self.policy = replace(policy, **fields)
-                self.deny()
+        for case in ({'approvers': frozenset()}, {'approvers': frozenset({True})}, {'approvers': {OWNER}},
+                     {'repository_id': None}, {'workflow_path': '../workflow.yml'},
+                     {'required_checks': frozenset()}, {'check_workflow_id': None}):
+            with self.subTest(case=case):
+                self.deny('invalid trusted policy', replace(POLICY, **case))
 
     def test_bool_does_not_equal_proven_app_id_in_main_rules(self):
-        required_checks = frozenset({('validate', 1)})
-        self.policy = replace(self.policy, required_checks=required_checks)
-        check, = self.evidence.checks
-        self.deny(main_policy=replace(self.evidence.main_policy,
-                                      required_checks=frozenset({('validate', True)})),
-                  checks=(replace(check, app_id=1),))
+        policy = replace(POLICY, required_checks=frozenset({('validate', 1)}))
+        check, = self.good.checks
+        self.deny('main review, check', policy, checks=(replace(check, app_id=1),),
+                  main_policy=replace(self.good.main_policy, required_checks=frozenset({('validate', True)})))
+
+
+class SourceTest(unittest.TestCase):
+    def test_source_alone_needs_a_valid_policy_and_version(self):
+        good = evidence()
+        rest = (good.source, good.checks, good.published, good.tag_policy, good.main_policy)
+        verify_source(POLICY, Version.parse(TAG), *rest)
+        with self.assertRaisesRegex(Denied, 'invalid trusted policy'):
+            verify_source(replace(POLICY, approvers=frozenset()), Version.parse(TAG), *rest)
+        with self.assertRaisesRegex(Denied, 'invalid canonical version'):
+            verify_source(POLICY, TAG, *rest)
+
+
+class PublicationTest(unittest.TestCase):
+    def deny(self, message, **case):
+        with self.subTest(case=case), self.assertRaisesRegex(Denied, message):
+            verify_release(POLICY, evidence(), replace(publication(), **case))
+
+    def test_verified_release(self):
+        for tag in (TAG, TAG + '-preview.2'):
+            result = verify_release(POLICY, evidence(tag), publication(tag))
+            self.assertEqual(result, VerifiedRelease(REPO, 456, OWNER, Version.parse(tag), SOURCE))
+
+    def test_release_that_is_not_immutable_is_denied(self):
+        for value in (False, None, 1):
+            self.deny('not immutable', immutable=value)
+
+    def test_tag_must_point_directly_to_the_source_commit(self):
+        for case in ({'tag_oid': MERGE}, {'tag_oid': SOURCE[:40]}, {'tag_object_type': 'tag'}, {'tag_ref': MAIN}):
+            self.deny('tag does not point', **case)
+
+    def test_publication_identity_and_channel(self):
+        for case in ({'release_id': None}, {'draft': True}, {'draft': 0}, {'published_at': None}):
+            self.deny('not an identified publication', **case)
+        for case in ({'tag': '2026.12.17.2'}, {'prerelease': True}, {'prerelease': 0}):
+            self.deny('version or channel mismatch', **case)
+        self.deny('invalid canonical version', tag='v' + TAG)
+
+    def test_approval_is_checked_again(self):
+        withdrawn = replace(evidence(), pull=replace(evidence().pull, reviews=()))
+        with self.assertRaisesRegex(Denied, 'no approval by the owner'):
+            verify_release(POLICY, withdrawn, publication())
+
+
+if __name__ == '__main__':
+    unittest.main()
