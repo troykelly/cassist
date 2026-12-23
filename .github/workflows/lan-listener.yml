@@ -35,7 +35,7 @@ concurrency:
 jobs:
   listener:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 23 # More than all limits below together, so that a step can say what went wrong.
+    timeout-minutes: 29 # More than all limits below together, so that a step can say what went wrong.
     strategy:
       fail-fast: false
       matrix:
@@ -71,17 +71,24 @@ jobs:
       - name: Install ffmpeg and aplay
         run: |
           list=/etc/apt/sources.list.d/ubuntu.sources
-          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=-)
+          # A connection that says nothing for 20 seconds is given up.
+          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- -o Acquire::http::Timeout=20)
+          # One more try, for a slow or silent server. What was already fetched is kept.
+          twice() {
+            "$@" && return
+            echo '::notice title=Package source of the runner::The first try failed. This is the second and last.'
+            "$@"
+          }
           source_failed() {
             echo "::error title=Package source of the runner::Not caused by our code: $1 The listener was not tested."
             exit 1
           }
           [ -s "$list" ] || source_failed "$list is missing or empty."
-          sudo timeout --kill-after=10s 2m apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
-            source_failed "Ubuntu's package list could not be fetched (limit: 2 minutes)."
-          sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
+          twice sudo timeout --kill-after=10s 90s apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
+            source_failed "Ubuntu's package list could not be fetched (two tries of 90 seconds)."
+          twice sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
             --download-only ffmpeg alsa-utils ||
-            source_failed "ffmpeg and alsa-utils could not be fetched (limit: 4 minutes)."
+            source_failed "ffmpeg and alsa-utils could not be fetched (two tries of 4 minutes)."
           sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --yes \
             --no-install-recommends --no-download ffmpeg alsa-utils
           test -x /usr/bin/ffmpeg && test -x /usr/bin/aplay

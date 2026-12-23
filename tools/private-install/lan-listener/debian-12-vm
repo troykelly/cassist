@@ -36,16 +36,25 @@ finish() {
   exit "$code"
 }
 trap finish EXIT
+# One more try, for a slow or silent server. What was already fetched is kept.
+twice() {
+  "$@" && return
+  echo '::notice title=Runner or download::The first try failed. This is the second and last.'
+  "$@"
+}
 step() { printf '\n== %s (after %d s)\n' "$1" "$SECONDS"; }
 
 step 'Install QEMU'
 # Only from Ubuntu's own packages: the runner also lists other sources.
-own=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-sudo timeout --kill-after=10s 2m apt-get "${own[@]}" -o APT::Update::Error-Mode=any update >/dev/null ||
-  not_ours "Ubuntu's package list could not be fetched."
-sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 3m apt-get "${own[@]}" install --yes \
-  --no-install-recommends qemu-system-x86 qemu-utils genisoimage >/dev/null ||
-  not_ours 'QEMU could not be installed.'
+own=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+  -o Acquire::http::Timeout=20)
+qemu=(--yes --no-install-recommends qemu-system-x86 qemu-utils genisoimage)
+twice sudo timeout --kill-after=10s 90s apt-get "${own[@]}" -o APT::Update::Error-Mode=any update >/dev/null ||
+  not_ours "Ubuntu's package list could not be fetched (two tries of 90 seconds)."
+twice sudo timeout --kill-after=10s 3m apt-get "${own[@]}" install --download-only "${qemu[@]}" >/dev/null ||
+  not_ours 'QEMU could not be fetched (two tries of 3 minutes).'
+sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --no-download \
+  "${qemu[@]}" >/dev/null || not_ours 'QEMU could not be installed.'
 [[ -c /dev/kvm ]] || not_ours 'This runner has no /dev/kvm. Without it, the machine would be far too slow.'
 sudo chmod 0666 /dev/kvm
 
@@ -97,9 +106,14 @@ done
 inside setup 'timeout 2m cloud-init status --wait' </dev/null || not_ours 'The machine was not set up in time.'
 
 step 'Install ffmpeg and aplay in the machine'
-inside setup 'sudo timeout 1m apt-get -o APT::Update::Error-Mode=any update >/dev/null &&
-  sudo DEBIAN_FRONTEND=noninteractive timeout 3m apt-get install --yes --no-install-recommends \
-    ffmpeg alsa-utils dbus-user-session >/dev/null' </dev/null ||
+packages='--yes --no-install-recommends ffmpeg alsa-utils dbus-user-session >/dev/null'
+twice inside setup 'sudo timeout 1m apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+  -o APT::Update::Error-Mode=any update >/dev/null' </dev/null ||
+  not_ours "Debian's package list could not be fetched (two tries of 1 minute)."
+twice inside setup "sudo timeout 3m apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+  install --download-only $packages" </dev/null ||
+  not_ours "Debian's packages could not be fetched (two tries of 3 minutes)."
+inside setup "sudo DEBIAN_FRONTEND=noninteractive timeout 2m apt-get install --no-download $packages" </dev/null ||
   not_ours "Debian's packages could not be installed."
 # As in lan-listener.yml: an empty folder for a sound card, and a small file system for a stick with music.
 inside setup 'set -e; sudo mkdir -p /dev/snd /run/media/cassist-test

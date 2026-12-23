@@ -225,7 +225,8 @@ A control shows whether that needs the `seccomp` line in the unit there. It cove
 neither `aplay` nor the running player with network control.
 
 It needs no secrets and refuses to run anywhere else. Before the test, the job installs
-`ffmpeg` and `aplay` from Ubuntu's own packages. It fails if that fails. The service starts
+`ffmpeg` and `aplay` from Ubuntu's own packages, with one second try. It fails if that
+fails too, and says that nothing was tested. The service starts
 both, and `ffmpeg` must not reach the network. Runners have no sound card, so the job
 makes an empty `/dev/snd`, which is all the service looks for. No sound is played. A
 small file system below `/run/media` stands in for a stick with music.
