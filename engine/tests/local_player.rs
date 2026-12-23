@@ -2106,6 +2106,24 @@ fn the_volume_outlasts_a_restart_of_the_computer_with_network_control() {
     fixture.signal_server(Signal::SIGKILL);
     fixture.start();
     assert_eq!(fixture.status()["volume"], 10);
+
+    // After the next restart of the computer, the player cannot look into its folder. So it
+    // plays at 100, which must not replace the value there.
+    running(&fixture);
+    fixture.signal_server(Signal::SIGTERM);
+    fs::remove_dir_all(&runtime).unwrap();
+    let options = fixture.options.clone();
+    fixture.options.drain(..2); // --lan-address
+    fixture
+        .options
+        .extend(["--lan-listener", "none"].map(String::from));
+    fixture.start();
+    assert_eq!(fixture.status().get("volume"), None);
+    fixture.signal_server(Signal::SIGTERM);
+    assert!(!noted.exists());
+    fixture.options = options;
+    fixture.start();
+    assert_eq!(fixture.status()["volume"], 10);
 }
 
 #[test]

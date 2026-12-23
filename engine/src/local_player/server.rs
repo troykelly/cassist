@@ -33,7 +33,7 @@ use tokio::{
     runtime::Handle,
     signal::unix::{signal, SignalKind},
     sync::{oneshot, OwnedSemaphorePermit, Semaphore},
-    task::{spawn_blocking, JoinSet},
+    task::{spawn_blocking, JoinHandle, JoinSet},
     time::{sleep_until, timeout, timeout_at, Instant},
 };
 use zeroize::Zeroizing;
@@ -390,10 +390,11 @@ async fn serve(
     };
     // The disk of the state folder can hang.
     let remembered = timeout(IO_LIMIT, remembered).await;
-    let remembered = remembered
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(Percent::FULL);
+    let remembered = remembered.ok().and_then(Result::ok).flatten();
+    if let Some(found) = remembered {
+        memory.found(found);
+    }
+    let remembered = remembered.unwrap_or(Percent::FULL);
     if let Ok(mut set) = player.hand_over(Command::Volume(remembered)) {
         let _ = timeout(COMMAND_LIMIT, set.finished()).await;
     }
@@ -448,8 +449,7 @@ async fn serve(
         drop(player);
         // It may have changed just now.
         if let Some(volume) = volume {
-            memory.note(volume);
-            memory.keep();
+            memory.end(volume);
         }
     });
     match timeout_at(end, stop).await {
@@ -467,6 +467,8 @@ async fn remember_volume(
 ) {
     // When the state folder gets it. Each further change puts that off.
     let mut settled: Option<Instant> = None;
+    // At most one, because that disk can hang. It takes the latest value when it writes.
+    let mut keeping: Option<JoinHandle<()>> = None;
     loop {
         let wait = async {
             match settled {
@@ -491,9 +493,15 @@ async fn remember_volume(
         };
         let memory = Arc::clone(&memory);
         if !changed {
-            settled = None;
-            // Not waited for, because that disk can hang.
-            drop(spawn_blocking(move || memory.keep()));
+            if keeping
+                .as_ref()
+                .is_some_and(|keeping| !keeping.is_finished())
+            {
+                settled = Some(Instant::now() + SETTLES);
+            } else {
+                settled = None;
+                keeping = Some(spawn_blocking(move || memory.keep()));
+            }
         } else if now != noted {
             noted = now;
             let noted = spawn_blocking(move || memory.note(now)).await;
