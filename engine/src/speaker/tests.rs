@@ -309,7 +309,13 @@ fn a_lost_packet_is_a_gap_and_moves_nothing() {
 }
 
 fn unconnected() -> Speaker {
-    let from = Address::new((Ipv4Addr::LOCALHOST, 5_004).into()).unwrap();
+    // A port that is free just now.
+    let from = loop {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        if let Some(from) = Address::new(socket.local_addr().unwrap()) {
+            break from;
+        }
+    };
     let options = Options {
         from,
         aplay: "/nonexistent".into(),
@@ -339,6 +345,10 @@ fn says_a_worse_word_at_once_and_a_better_one_when_it_lasts() {
         (34, 5),
         (44, 5),
         (45, 30),
+        // One good look at the end of ten seconds does not make it the best word.
+        (46, 7),
+        (55, 7),
+        (56, 3),
     ] {
         speaker.stream.error_ns = error * MS;
         speaker.tell_time(at * 1_000 * MS);
@@ -362,6 +372,7 @@ fn says_a_worse_word_at_once_and_a_better_one_when_it_lasts() {
         (33, 10),
         (44, 5),
         (45, 30),
+        (56, 10),
     ];
     assert_eq!(told, expected);
 }

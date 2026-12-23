@@ -99,8 +99,9 @@ does not apply here.
 - If packets take much longer in one direction than in the other, a speaker cannot notice
   which one it is. It then plays up to half the difference too early or too late, and its
   limit includes that.
-- It goes silent when the time can be wrong by more than 25 ms, and begins again below 20
-  ms. After the last answer from the player, that takes about 45 seconds.
+- It goes silent when the time can be wrong by more than 25 ms: about 45 seconds after the
+  last answer from the player. It begins again only below 20 ms, also after a pause in the
+  music.
 - Nothing is encrypted or authenticated. Anyone in the local network can listen and can
   forge the music or the time. Use it only in a network that you trust.
 - `aplay` runs with [the same limits](local-player.md#limits-of-ffmpeg-and-aplay) as in the

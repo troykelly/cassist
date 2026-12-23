@@ -269,8 +269,8 @@ struct Speaker {
     rejoin_at: u64,
     /// What was reported last, so that each change is reported once.
     reported: &'static str,
-    /// Since when a better word about the time would be true.
-    better_since: Option<u64>,
+    /// Since when a better word about the time would be true, and the worst since then.
+    better_since: Option<(u64, &'static str)>,
 }
 
 impl Speaker {
@@ -358,16 +358,22 @@ impl Speaker {
         }
     }
 
-    /// A worse word at once, a better one only when it lasts.
+    /// A worse word at once. A better one only after some time, and then the worst that
+    /// was true meanwhile.
     fn tell_time(&mut self, now: u64) {
-        let word = word_for(self.stream.error_ns);
-        if rank(word) >= rank(self.reported) {
-            self.better_since = None;
-            self.tell(word);
-        } else if now >= self.better_since.get_or_insert(now).saturating_add(CALM) {
-            self.better_since = None;
-            self.tell(word);
+        let mut word = word_for(self.stream.error_ns);
+        if rank(word) < rank(self.reported) {
+            let (since, worst) = self.better_since.get_or_insert((now, word));
+            if rank(word) > rank(worst) {
+                *worst = word;
+            }
+            if now < since.saturating_add(CALM) {
+                return;
+            }
+            word = *worst;
         }
+        self.better_since = None;
+        self.tell(word);
     }
 
     fn keep_time(&mut self, now: u64) {
