@@ -35,6 +35,8 @@ final class Home {
     String address = "", code = "";
     PairingFlow.Outcome problem;
     CommandResult answer;
+    /** The old pairing of this phone is still in the list of the player. */
+    boolean pairedAgain;
     BrowseResult listProblem;
     /** The folders above the open one. An empty string is the library. */
     final ArrayDeque<String> above = new ArrayDeque<>();
@@ -86,7 +88,7 @@ final class Home {
                             Math::random, (delay, work) -> {
                                 handler.postDelayed(work, delay);
                                 return () -> handler.removeCallbacks(work);
-                            }), this::markLive, pairing.expiresAtUnixSeconds() * 1000, pairing.wasLive());
+                            }), () -> markLive(pairing), pairing.expiresAtUnixSeconds() * 1000, pairing.wasLive());
                     runtime.observe(view -> changed());
                 }
                 connect();
@@ -96,7 +98,7 @@ final class Home {
     }
 
     // Losing this mark only means that the app asks before it tries again.
-    private void markLive() { worker.execute(() -> { try { file.markLive(); } catch (PairingFile.Failed ignored) { return; } }); }
+    private void markLive(PairingFile.Pairing pairing) { worker.execute(() -> { try { file.markLive(pairing); } catch (PairingFile.Failed ignored) { return; } }); }
 
     // The connection exists only while somebody looks.
 
@@ -145,14 +147,16 @@ final class Home {
         problem = null;
         String once = code;
         flow.pair(address, once).thenAccept(outcome -> {
-            problem = outcome == PairingFlow.Outcome.PAIRED ? null : outcome;
+            boolean paired = outcome == PairingFlow.Outcome.PAIRED || outcome == PairingFlow.Outcome.PAIRED_AGAIN;
+            pairedAgain = outcome == PairingFlow.Outcome.PAIRED_AGAIN;
+            problem = paired ? null : outcome;
             // Keep the code only if it was certainly not sent.
             switch (outcome) {
                 case INVALID_ADDRESS, INVALID_CODE, ADDRESS_MISMATCH, OTHER_PLAYER, NO_LOCAL_NETWORK, CANNOT_REACH,
-                     NOT_CONFIRMED, CANCELLED, NOT_SAVED -> { }
+                     NOT_CONFIRMED, CANCELLED, NOT_SAVED, STORE_UNAVAILABLE -> { }
                 default -> code = "";
             }
-            if (outcome == PairingFlow.Outcome.PAIRED) { page = Page.PLAYER; address = ""; }
+            if (paired) { page = Page.PLAYER; address = ""; }
             load();
         });
         changed();

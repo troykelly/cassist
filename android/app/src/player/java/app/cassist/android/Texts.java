@@ -6,7 +6,7 @@ final class Texts {
 
     static int pairing(PairingFlow.Outcome outcome) {
         return switch (outcome) {
-            case PAIRED -> throw new IllegalArgumentException("Not a problem");
+            case PAIRED, PAIRED_AGAIN -> throw new IllegalArgumentException("Not a problem");
             case INVALID_ADDRESS -> R.string.pair_invalid_address;
             case INVALID_CODE -> R.string.pair_invalid_code;
             case ADDRESS_MISMATCH -> R.string.pair_mismatch;
@@ -19,6 +19,8 @@ final class Texts {
             case UNCERTAIN -> R.string.pair_uncertain;
             case NOT_SAVED -> R.string.pair_not_saved;
             case UNREADABLE -> R.string.unreadable_text;
+            case SENT_BEFORE -> R.string.pair_sent_before;
+            case STORE_UNAVAILABLE -> R.string.store_unavailable_text;
         };
     }
 

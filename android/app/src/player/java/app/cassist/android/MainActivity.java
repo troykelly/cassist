@@ -77,6 +77,16 @@ public final class MainActivity extends Activity {
         var view = home.view();
         if (stored == null) { message("loading", R.string.connection_title, R.string.loading); return; }
         if (home.pairing() || home.page == Home.Page.PAIR && home.problem != PairingFlow.Outcome.UNCERTAIN) { pair(); return; }
+        if (stored.state() == PairingFile.State.UNAVAILABLE) {
+            var screen = message("unavailable", R.string.unreadable_title, R.string.store_unavailable_text);
+            if (screen != null) screen.primary(R.string.try_again, home::load);
+            return;
+        }
+        if (home.pairedAgain) {
+            var screen = message("again", R.string.paired_again_title, R.string.paired_again_text);
+            if (screen != null) screen.primary(R.string.done, () -> { home.pairedAgain = false; home.go(Home.Page.PLAYER); });
+            return;
+        }
         if (stored.state() == PairingFile.State.UNREADABLE) {
             var screen = message("unreadable", R.string.unreadable_title, R.string.unreadable_text);
             if (screen != null) screen.primary(R.string.try_again, home::load).other(R.string.remove_all, home::remove);

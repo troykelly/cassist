@@ -122,4 +122,8 @@
     <string name="track_last">LAST KNOWN TRACK</string>
     <string name="offline">OFFLINE</string>
     <string name="pair_command">cassist-engine player pair</string>
+    <string name="pair_sent_before">This phone has sent this code before, so it cannot be used again. Get a new one.</string>
+    <string name="store_unavailable_text">This phone cannot open its secure storage now. Nothing was sent or deleted. Try again. If that does not help, restart the phone.</string>
+    <string name="paired_again_title">Paired again</string>
+    <string name="paired_again_text">The player still lists the old pairing of this phone. You can remove it on the music computer. Run this to see the pairings, newest first:\ncassist-engine player paired\n\nKeep the newest one. Remove the older one of this phone with its ID:\ncassist-engine player unpair ID</string>
 </resources>
