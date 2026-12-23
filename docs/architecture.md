@@ -62,9 +62,10 @@ it made itself. For a name of the user's own, it gets one by
 the engine needs no open port to the internet for it. Cloudflare is the first DNS
 provider, behind an interface that lets others be added. The token for the DNS
 provider stays in the engine and gets the narrowest rights that the provider offers.
-With Cloudflare that is a whole zone, so tell the user. Who wants to give less can
-point `_acme-challenge` by CNAME to [a zone of its
-own](https://letsencrypt.org/docs/challenge-types/).
+With Cloudflare that is editing the DNS of one whole zone, not of one record, so tell
+the user. Support a CNAME of `_acme-challenge` to [a separate
+zone](https://letsencrypt.org/docs/challenge-types/) too: the engine must follow it and
+write there, with a token for that zone only.
 
 A new certificate must not lock out paired devices: they trust the engine's own key from
 the pairing, not this certificate. If renewing fails, everything goes on, and the web
