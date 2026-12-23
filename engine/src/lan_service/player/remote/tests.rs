@@ -173,6 +173,7 @@ fn an_error_that_the_contract_does_not_know_is_an_internal_one() {
                 last_error: name,
             }),
             error: Some(name),
+            volume: 100,
             jumps: 0,
         })
         .event;

@@ -20,6 +20,7 @@ mod protocol;
 pub(crate) mod remote;
 mod server;
 mod source;
+mod volume;
 
 use crate::speaker_stream::Address;
 use std::{
@@ -112,6 +113,13 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
         ("status", None) => Request::Status {},
         ("seek", Some(position)) => Request::Seek {
             milliseconds: position.parse().map_err(|_| USAGE)?,
+        },
+        ("volume", Some(percent)) => Request::Volume {
+            percent: percent
+                .parse::<u8>()
+                .ok()
+                .and_then(|percent| percent.try_into().ok())
+                .ok_or(USAGE)?,
         },
         _ => return Err(USAGE.into()),
     };

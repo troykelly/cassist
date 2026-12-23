@@ -763,6 +763,31 @@ fn seeks_are_exact_and_leave_one_decoder() {
 }
 
 #[test]
+fn a_volume_lasts_from_one_track_to_the_next() {
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    let mut speaker = Speaker::open(&rig);
+    let volume = |percent: u8| {
+        let percent = percent.try_into().unwrap();
+        player.wait(Order::Volume(percent)).unwrap();
+        assert_eq!(player.status().volume, percent);
+    };
+    volume(0);
+    for _ in 0..2 {
+        let before = speaker.received;
+        player.play(rig.track(PARTIAL)).unwrap();
+        assert_heard(&speaker.until(&player, State::Stopped), 0..0, "silent");
+        // The track was played all the same.
+        assert_eq!(speaker.received - before, PARTIAL as usize * 4);
+        assert_eq!(player.status().volume.get(), 0);
+    }
+    volume(100);
+    player.play(rig.track(PARTIAL)).unwrap();
+    let heard = speaker.until(&player, State::Stopped);
+    assert_heard(&heard, 0..PARTIAL, "full");
+}
+
+#[test]
 fn another_play_stops_the_old_sound_at_once() {
     let rig = Rig::new();
     let player = rig.player(STEADY);

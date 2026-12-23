@@ -98,6 +98,7 @@ impl Default for Show {
                 queue: None,
                 skipped: None,
                 error: None,
+                volume: Some(100),
                 jumps: 0,
             },
             position_ms: 0,
@@ -371,11 +372,20 @@ impl Rig {
     }
 
     fn connect_with(&self, capacity: usize, script: impl AsyncFnOnce(&mut Peer)) {
+        self.connect_as(self.admission(true), capacity, script);
+    }
+
+    fn connect_as(
+        &self,
+        admission: Admission<'_>,
+        capacity: usize,
+        script: impl AsyncFnOnce(&mut Peer),
+    ) {
         block_on(async {
             let (client, server) = tokio::io::duplex(capacity);
             let state = &self.service.state;
             let extension = Extension::On(Some(&self.player));
-            let serve = serve_with(server, state, self.admission(true), extension);
+            let serve = serve_with(server, state, admission, extension);
             let script = async {
                 let mut peer = Peer::new(client, self.track()).await;
                 assert_eq!(peer.json().await["maxInFlight"], 4);
@@ -1558,6 +1568,35 @@ fn a_player_watch_shows_every_change_once_it_may() {
         time::sleep(Duration::from_millis(1_100)).await;
         peer.quiet(6).await;
         peer.watch(7).await;
+    });
+}
+
+#[test]
+fn only_a_client_that_negotiated_the_volume_knows_it() {
+    const QUIETER: &str = r#"{"kind":"volume","percent":40}"#;
+    let (rig, mut events) = Rig::new();
+    rig.connect(async |peer| {
+        let (watch, first) = peer.watch(1).await;
+        assert_eq!(first.get("volume"), None);
+        peer.ack(&watch, 0).await;
+        rig.player.change(|show| show.event.volume = Some(70));
+        time::sleep(Duration::from_millis(1_100)).await;
+        // Or an event would come before this answer.
+        peer.quiet(2).await;
+        peer.request(3, "localplayer.command", QUIETER).await;
+        peer.code(3, "invalid_request").await;
+    });
+    let admission = rig.admission(true).with_volume(true);
+    rig.connect_as(admission, WIDE, async |peer| {
+        let (watch, first) = peer.watch(1).await;
+        assert_eq!(first["volume"], 70);
+        peer.ack(&watch, 0).await;
+        peer.request(2, "localplayer.command", QUIETER).await;
+        let command = events.recv().await.unwrap();
+        command.answer(Some(Control::Volume(40)), Outcome::Accepted);
+        peer.outcome(2, "accepted").await;
+        rig.player.change(|show| show.event.volume = Some(40));
+        assert_eq!(peer.event(&watch, 1).await["volume"], 40);
     });
 }
 

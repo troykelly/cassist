@@ -27,9 +27,15 @@ cassist-engine player previous
 cassist-engine player pause
 cassist-engine player resume
 cassist-engine player seek 90000            # milliseconds from the start
+cassist-engine player volume 40             # 0 to 100, heard after about 0.3 seconds
 cassist-engine player stop
 cassist-engine player status
 ```
+
+With several speakers it takes a little more than half a second. The volume applies to everything
+that is played, and stays after an update or a restart of the player. After a restart of the
+computer it is 100 again, which leaves the sound exactly as it is. The same happens after you log
+out, unless your services go on then. The volume of the sound card is not touched.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits
@@ -43,6 +49,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `state` | `stopped`, `playing`, `paused` or `failed` |
 | `track` | Path relative to the library, or null |
 | `renderedPositionMs` | Position in the audio the engine has rendered |
+| `volume` | Only if it is not 100 |
 | `error` | Error category, or null |
 | `presentation` | Always `unknown` |
 | `trackInstance` | Number of this playback, never used twice while the server runs |

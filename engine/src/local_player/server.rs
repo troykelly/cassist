@@ -3,7 +3,7 @@
 //! owner turned it on, runs beside it: see `lan.rs`.
 
 use super::{
-    audio::{Command, Error, Opener, Player, State},
+    audio::{Changes, Command, Error, Opener, Percent, Player, State},
     confirm::{self, Challenge},
     lan::{helpers_without_network_control, Lan, Off},
     library::{Library, Listing, Selection},
@@ -12,7 +12,7 @@ use super::{
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     remote::RemotePlayer,
-    ServeOptions,
+    volume, ServeOptions,
 };
 use crate::lan_service::PlayerLink;
 use nix::fcntl::{Flock, FlockArg};
@@ -347,10 +347,10 @@ async fn serve(
     let _child = handler(SignalKind::child())?;
 
     // Without network control, a passed listener is closed right here.
-    let runtime = path.parent().ok_or("server_io")?;
+    let runtime = path.parent().ok_or("server_io")?.to_owned();
     let lan = options
         .lan
-        .map(|options| Lan::new(options, passed, user, runtime));
+        .map(|options| Lan::new(options, passed, user, &runtime));
     if let Some(lan) = &lan {
         options.audio.helpers = tokio::select! {
             helpers = lan.claim(&options.audio) => helpers,
@@ -360,7 +360,7 @@ async fn serve(
             _ = hangup.recv() => return Ok(()),
         };
     } else {
-        options.audio.helpers = helpers_without_network_control(runtime);
+        options.audio.helpers = helpers_without_network_control(&runtime);
     }
     // From here on, only `status` differs from a player without network control.
     let off = lan.as_ref().and_then(|lan| lan.off(&options.audio));
@@ -373,7 +373,19 @@ async fn serve(
         .map_err(|_| "timed_out")?
         .map_err(|_| "server_io")?
         .map_err(|error| error.category())?;
+    // Before anything can be played.
+    let remembered = volume::load(&runtime);
+    if let Ok(mut set) = player.hand_over(Command::Volume(remembered)) {
+        let _ = timeout(COMMAND_LIMIT, set.finished()).await;
+    }
+    let changes = player.changes();
     let shared = Shared::new(library, player, user, lan.clone(), off);
+    let remember = tokio::spawn(remember_volume(
+        Arc::clone(&shared),
+        changes,
+        runtime.clone(),
+        remembered,
+    ));
 
     let result = match Socket::bind(path) {
         Ok(socket) => {
@@ -402,6 +414,8 @@ async fn serve(
         Err(error) => Err(error),
     };
 
+    remember.abort();
+    let _ = remember.await;
     let end = Instant::now() + SHUTDOWN_LIMIT;
     if let Some(lan) = lan {
         lan.stop(LAN_SHUTDOWN_LIMIT).await;
@@ -410,11 +424,36 @@ async fn serve(
     // lock is free again before the player is dropped, which can take long.
     let stop = spawn_blocking(move || {
         let player = lock_player(&shared).take();
+        let volume = player.as_ref().map(|player| player.status().volume);
         drop(player);
+        // It may have changed just now.
+        if let Some(volume) = volume {
+            volume::save(&runtime, volume);
+        }
     });
     match timeout_at(end, stop).await {
         Ok(Ok(())) => result,
         _ => Err("shutdown_incomplete"),
+    }
+}
+
+/// Whoever changes it. A disk is not expected there, but could hang all the same.
+async fn remember_volume(
+    shared: Arc<Shared>,
+    mut changes: Changes,
+    directory: PathBuf,
+    mut saved: Percent,
+) {
+    while changes.wait().await {
+        let now = lock_player(&shared)
+            .as_ref()
+            .map(|player| player.status().volume);
+        let Some(now) = now.filter(|now| *now != saved) else {
+            continue;
+        };
+        let directory = directory.clone();
+        let _ = spawn_blocking(move || volume::save(&directory, now)).await;
+        saved = now;
     }
 }
 
@@ -654,6 +693,7 @@ async fn execute(
             position_ms: milliseconds,
             instance: None,
         },
+        Request::Volume { percent } => Command::Volume(percent),
         Request::Pair { view_only } => return Ok(network(shared)?.pair(view_only)),
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
@@ -773,6 +813,7 @@ fn report(player: &Player) -> StatusReport {
         rendered_position_ms: status.rendered_position_ms,
         error: status.error.map(str::to_owned),
         presentation: "unknown".to_owned(),
+        volume: Some(status.volume).filter(|volume| *volume != Percent::FULL),
         track_instance: status.instance,
         duration_ms: status.instance.map(|_| status.duration_ms),
         queue_position: status.queue.map(|queue| queue.position),

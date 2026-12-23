@@ -10,7 +10,7 @@
 )]
 
 use super::{
-    audio::{Changes, Command, Completion, Error, Refusal, State, MAX_POSITION_MS},
+    audio::{Changes, Command, Completion, Error, Percent, Refusal, State, MAX_POSITION_MS},
     library::{
         self, displayable, natural_order, Library, Listing, Selection, COPIES, MAX_LISTED, MAX_NAME,
     },
@@ -79,6 +79,7 @@ impl RemotePlayer {
                 last_error: error,
             }),
             error: status.error,
+            volume: status.volume.get(),
             jumps: status.seeks + status.clock_breaks,
         })
     }
@@ -108,6 +109,9 @@ impl RemotePlayer {
                 position_ms,
                 instance: Some(instance),
             },
+            RemoteCommand::Volume(percent) => {
+                Command::Volume(percent.try_into().unwrap_or(Percent::FULL))
+            }
         };
         self.give(command).map_err(|(reason, _)| reason)
     }
@@ -281,6 +285,8 @@ pub(crate) struct Snapshot {
     pub(crate) skipped: Option<SkippedView>,
     /// Set exactly when the state is `Failed`: a name of the player.
     pub(crate) error: Option<&'static str>,
+    /// From 0 to 100, as it was set.
+    pub(crate) volume: u8,
     /// Rises with each seek, real pause, real resume and lost second. Not for
     /// the wire.
     pub(crate) jumps: u64,
@@ -336,6 +342,7 @@ impl Snapshot {
             && self.queue == earlier.queue
             && self.skipped == earlier.skipped
             && self.error == earlier.error
+            && self.volume == earlier.volume
             && self.jumps == earlier.jumps
     }
 }
@@ -352,6 +359,8 @@ pub(crate) enum RemoteCommand {
         position_ms: u64,
         instance: u64,
     },
+    /// Above 100 counts as 100.
+    Volume(u8),
 }
 
 /// Not queued: it has no effect, now or later. A file it held is closed on
@@ -1178,6 +1187,11 @@ mod tests {
             };
             assert_eq!(outcome(seek(0)).await, Outcome::NotActive);
             assert_eq!(outcome(seek(u64::MAX)).await, Outcome::InvalidPosition);
+            assert_eq!(outcome(RemoteCommand::Volume(40)).await, Outcome::Done);
+            let quieter = rig.remote.snapshot().unwrap();
+            assert_eq!((quieter.volume, quieter.jumps), (40, failed.jumps));
+            assert!(!quieter.is_same_event(&failed));
+            assert_eq!(outcome(RemoteCommand::Volume(100)).await, Outcome::Done);
             assert_eq!(outcome(RemoteCommand::Stop).await, Outcome::Done);
             let stopped = rig.remote.snapshot().unwrap();
             assert!(stopped.is_same_event(&before));
@@ -1217,6 +1231,7 @@ mod tests {
                 last_error: "not_found",
             }),
             error: None,
+            volume: 100,
             jumps,
         };
         let first = snapshot(0, 3, "a", None, 1);
