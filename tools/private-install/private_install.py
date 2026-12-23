@@ -1118,6 +1118,14 @@ class Installer:
             if not same:
                 problems.append(f'{name} in this folder is missing, or is not the one of this release. Download and '
                                 'unpack the release again.')
+        try:
+            open_to_others = [path for path in (Path(self.checkout), *Path(self.checkout).iterdir())
+                              if not path.is_symlink() and path.stat().st_mode & 0o022]
+        except OSError:
+            open_to_others = []
+        if open_to_others and not problems:
+            self.say(f'Warning: other accounts of this computer may change {shown(str(open_to_others[0]))}, and so '
+                     'what you run here.')
         if not problems:
             _, _, err = self.run([os.path.join(self.checkout, BINARY), 'player', 'status'], 30)
             if 'GLIBC_' in err:
@@ -1126,9 +1134,14 @@ class Installer:
         return problems
 
     def guide(self):
-        """Where the guide for this very tool is."""
-        return (f'{REPOSITORY}/blob/{self.version or self.read_release()["version"]}/docs/private-install.md'
-                if self.from_release else 'docs/private-install.md')
+        """Where the guide for this very tool is, or the newest one if this release does not say which it is."""
+        if not self.from_release:
+            return 'docs/private-install.md'
+        try:
+            version = self.version or self.read_release()['version']
+        except Refused:
+            version = 'main'
+        return f'{REPOSITORY}/blob/{version}/docs/private-install.md'
 
     def lan_verdict(self, entry):
         """The one place that decides whether network control may be on: (its settings or None, why not).
@@ -1809,9 +1822,14 @@ class Installer:
         folder = self.versions / name
         try:
             manifest = json.loads((folder / 'manifest.json').read_bytes())
-            return stored_name(manifest) == name and manifest['sha256'] == digest(folder / BINARY)
+            return (isinstance(manifest, dict) and stored_name(manifest) == name
+                    and manifest['sha256'] == digest(folder / BINARY))
         except (OSError, ValueError, KeyError, TypeError):
             return False
+
+    def other_bytes(self, entry):
+        """Whether the release here has another player than the stored one of the same version and commit."""
+        return self.from_release and digest(self.binary(entry)) != self.release['sha256']
 
     def knows_lan(self, name):
         """Whether a stored version has network control. An older player would refuse its options and not start."""
@@ -2988,7 +3006,8 @@ class Installer:
             self.unchanged(expected)
             self.recover()
             state = self.load()
-            if state['active'] == entry and not state['pending'] and self.applied(entry):
+            if (state['active'] == entry and not state['pending'] and self.intact(stored_name(entry))
+                    and not self.other_bytes(entry) and self.applied(entry)):
                 changed, doubt = self.drop_ins()
                 self.say(f'{version} is already installed and running.' + ('' if doubt else ' Nothing to do.'))
             else:
@@ -3008,7 +3027,7 @@ class Installer:
 
     def renew(self, entry):
         """Build entry if needed and switch to it. A build that then does not work is not kept."""
-        new = not self.intact(stored_name(entry))
+        new = not self.intact(stored_name(entry)) or self.other_bytes(entry)
         if not new:
             self.say(f'Version {label(entry)} is already {"stored" if self.from_release else "built"} and its digest '
                      'matches.')
@@ -3913,7 +3932,12 @@ def parser():
 def home_of_this_tool():
     """The release folder that this file lies in, or else the checkout."""
     here = Path(__file__).resolve()
-    return here.parent if os.path.lexists(here.with_name(RELEASE_FILE)) else here.parents[2]
+    if os.path.lexists(here.with_name(RELEASE_FILE)):
+        return here.parent
+    if here.parts[-3:-1] != ('tools', 'private-install'):
+        raise Refused(f'{RELEASE_FILE} is missing beside this tool, so this release folder is not complete. '
+                      f'Download the release again from {REPOSITORY}/releases and unpack it into a new folder.')
+    return here.parents[2]
 
 
 def main(argv=None, installer=None):
@@ -3924,9 +3948,9 @@ def main(argv=None, installer=None):
         return 2
     args = vars(parser().parse_args(argv))
     command = args.pop('command')
-    installer = installer or Installer(home_of_this_tool())
     handlers = {number: signal.signal(number, stop) for number in SIGNALS}
     try:
+        installer = installer or Installer(home_of_this_tool())
         return 1 if getattr(installer, command)(**args) is False else 0
     except Refused as error:
         print('Not done:', *(f'- {problem}' for problem in error.problems), sep='\n', file=sys.stderr)

@@ -4458,6 +4458,67 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertEqual(self.tree(), before)  # Nothing was installed or left behind.
         self.refuse('this is not a release folder', lambda: self.installer().check())
 
+    def test_a_stored_version_with_an_odd_manifest_is_damaged(self):
+        self.install()
+        self.upgrade_to('two')
+        self.save_world('two are there')
+        for content in ('[]', 'null', '1', '"x"', '{', '{}'):
+            self.load_world('two are there')
+            manifest = self.root / 'versions' / self.commits['two'] / 'manifest.json'
+            manifest.chmod(0o600)
+            manifest.write_text(content)
+            with self.subTest(content):
+                self.assertIn('missing or damaged', self.status_output())
+                self.install()  # Builds it again.
+                self.assert_running('two', 'one')
+                (self.root / 'versions' / self.commits['one'] / 'manifest.json').write_text(content)
+                self.refuse('missing or damaged', lambda: self.installer().rollback())
+
+    def test_status_works_in_a_damaged_release_folder(self):
+        self.sounds('ALSA <-> PulseAudio PCM I/O Plugin')
+        folder = self.release_folder()
+        self.install(self.from_release(folder), allow_sound_server=True)
+        (folder / 'release.json').write_text('{')
+        tool = self.from_release(folder)
+        self.assertTrue(tool.status(), tool.output)
+        self.assertIn('see "Sound" in https://github.com/troykelly/cassist/blob/main/docs/private-install.md',
+                      '\n'.join(tool.output))
+
+    def test_the_same_version_with_another_player_replaces_it(self):
+        folder = self.release_folder()
+        self.install(self.from_release(folder))
+        shutil.rmtree(folder)
+        folder = self.release_folder(label='other bytes')
+        self.assertNotIn('Nothing to do', '\n'.join(self.install(self.from_release(folder)).output))
+        self.assertIn('# other bytes', (self.root / 'current/cassist-engine').read_text())
+        self.healthy_output()
+        self.assertIn('Nothing to do', '\n'.join(self.install(self.from_release(folder)).output))
+
+    def test_a_release_folder_that_others_can_change_is_named(self):
+        folder = self.release_folder()
+        folder.chmod(0o755)
+        self.assertNotIn('Warning', '\n'.join(self.install(self.from_release(folder)).output))
+        for path, mode in ((folder, 0o777), (folder / 'cassist-engine', 0o775), (folder / 'install', 0o757)):
+            path.chmod(mode)
+            tool = self.from_release(folder)
+            tool.check()
+            with self.subTest(path.name):
+                self.assertIn(f'Warning: other accounts of this computer may change {path},', '\n'.join(tool.output))
+            path.chmod(0o755)
+
+    def test_a_folder_without_release_json_is_not_taken_for_a_checkout(self):
+        folder = self.release_folder()
+        (folder / 'release.json').unlink()
+        shallow = Path('/install')
+        for place in (folder / 'install', shallow):
+            with self.subTest(place), unittest.mock.patch.object(private_install, '__file__', str(place)):
+                with self.assertRaisesRegex(Refused, 'release.json is missing beside this tool'):
+                    private_install.home_of_this_tool()
+        said = subprocess.run([sys.executable, str(folder / 'install'), 'status'], capture_output=True, text=True,
+                              env={**self.env, 'PATH': os.environ['PATH']}, timeout=LIMIT)
+        self.assertEqual((said.returncode, said.stdout), (2, ''))
+        self.assertIn('this release folder is not complete', said.stderr)
+
     def test_the_tool_finds_its_own_release(self):
         folder = self.release_folder()
         self.assertEqual(private_install.home_of_this_tool(), Path(private_install.__file__).resolve().parents[2])

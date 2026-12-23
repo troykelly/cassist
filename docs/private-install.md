@@ -52,12 +52,12 @@ checkout. In a release folder, write `./install` instead.
 - For a release: the C library of Debian 12, Ubuntu 24.04 or newer. Older ones are refused.
 - For a checkout: git, a C compiler, and the exact Rust version pinned in
   [the CI workflow](../.github/workflows/scaffold.yml). The tool does not install them.
+  The checkout must be clean, with no uncommitted or untracked files. Any commit will do.
 - `ffmpeg` and `aplay`, a readable music folder, and a sound card that ALSA can use.
   Use a `plughw:` device: see [Sound](#sound). The player refuses raw `hw:` devices.
 - Permission for this account to create user namespaces, which systemd needs to
   protect a user service. Ubuntu 24.04 and 26.04 do not allow it by default: see
   [Where the install is not possible](#where-the-install-is-not-possible).
-  The checkout must be clean, with no uncommitted or untracked files. Any commit will do.
 
 ### Where the install is not possible
 
