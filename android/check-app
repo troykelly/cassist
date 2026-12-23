@@ -10,14 +10,8 @@ aapt2=${CASSIST_AAPT2:-"$sdk/build-tools/36.0.0/aapt2"}
 printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8 \
     gradle/wrapper/gradle-wrapper.jar | sha256sum -c -
 
-gradle=(./gradlew --no-daemon --console=plain --dependency-verification=strict)
-"${gradle[@]}" :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
-
-libraries=$("${gradle[@]}" --quiet :app:dependencies --configuration debugRuntimeClasspath)
-if ! grep -qx 'No dependencies' <<< "$libraries"; then
-    printf 'The app must have no library:\n%s\n' "$libraries" >&2
-    exit 1
-fi
+./gradlew --no-daemon --console=plain --dependency-verification=strict \
+    :app:checkNoLibrary :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
 
 # Compare all of the output: there is more than one kind of permission element.
 apk=app/build/outputs/apk/debug/app-debug.apk

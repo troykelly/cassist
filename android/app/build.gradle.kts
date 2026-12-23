@@ -53,3 +53,13 @@ dependencies {
     // Tests only. The app itself has no library.
     testImplementation("junit:junit:4.13.2")
 }
+
+// The dependency report lists only modules. This also sees a library that is a local file.
+tasks.register("checkNoLibrary") {
+    val libraries = configurations.named("debugRuntimeClasspath").map { it.incoming.files }
+    inputs.files(libraries)
+    doLast {
+        val names = inputs.files.map { it.name }
+        check(names.isEmpty()) { "The app must have no library: $names" }
+    }
+}
