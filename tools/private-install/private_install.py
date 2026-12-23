@@ -2222,7 +2222,10 @@ class Installer:
         try:
             # The kernel gives these files to root as long as the player keeps its memory closed.
             memory = os.stat(self.processes / pid / 'environ').st_uid == self.uid
-            folder = stat.S_IMODE(os.lstat(lan['state']).st_mode)
+            try:
+                folder = stat.S_IMODE(os.lstat(lan['state']).st_mode)
+            except FileNotFoundError:
+                folder = 0  # Lost. Then there is no key in it, and the player says that it has none.
         except OSError:
             return None
         return [what for what, is_open in (('the memory of the player', memory),
@@ -2249,7 +2252,9 @@ class Installer:
         devices = {mount.device for mount in outside}
         run, lan = real(self.run_folder), '--lan-listener' in words
         homes = {real(path) for path in self.home_folders}
-        hidden = {real(path) for path in HIDDEN} | {run} | ({*homes, Path('/run/user')} if lan else set())
+        # Each as given and without links: systemd mounts at the one or the other.
+        hidden = {path for name in (*HIDDEN, self.run_folder) for path in (Path(name), real(name))}
+        hidden |= {*homes, Path('/run/user')} if lan else set()
         own = {name: Path(words[words.index(name) + 1]) for name in ('--library', '--state') if name in words}
         shown_folders = [*(Path('/dev') / name for name in ('null', 'zero', 'full', 'random', 'urandom', 'snd')),
                          *(run / name for name in (RUNTIME, 'pulse', 'pipewire-0'))]
@@ -2258,10 +2263,10 @@ class Installer:
             shown_folders = [path for path in shown_folders if path.name not in {'pulse', 'pipewire-0'} - set(sound)]
         drive = entry['mount'] if entry else ''
         if drive.startswith('/run/'):
-            shown_folders.append(Path(drive))
+            shown_folders += [Path(drive), *(own[name] for name in ('--library',) if name in own)]
         if lan:
             shown_folders += [self.root, *own.values()]
-        shown_folders = {real(path) for path in shown_folders}
+        shown_folders = {*shown_folders, *map(real, shown_folders)}
         library = real(own['--library']) if '--library' in own else None
         # The kernel lists what was mounted later, and so reached the service from outside, after
         # all that systemd prepared before the start. The empty folders are the last of that.
@@ -2278,12 +2283,13 @@ class Installer:
                 # A new empty one, not one that the machine has, such as /run in the place of /tmp.
                 expected = mount.kind == b'tmpfs' and mount.device not in devices
             elif place in shown_folders:
-                device, base = original(place)
+                here = real(place)
+                device, base = original(here)
                 # The kernel adds '//deleted' to a folder that was made anew outside: see stale_sound().
                 expected = mount.device == device and mount.base in (base, base / 'deleted')
-                if drive and place in (library, real(drive)):  # It may be gone, or back as another device.
+                if drive and here in (library, real(drive)):  # It may be gone, or back as another device.
                     expected = (mount.base == base if self.is_drive(drive) else
-                                place != library or not entry['place'] or as_listed(mount.base) == entry['place'])
+                                here != library or not entry['place'] or as_listed(mount.base) == entry['place'])
             elif special or lan and at_home:  # What is mounted in a shown folder comes with it.
                 expected = below(place, shown_folders) and (place, mount.device, mount.base) in there
             elif mount.device not in devices:
@@ -2971,7 +2977,7 @@ class Installer:
             self.guard()
             self.unchanged(state)
             self.recover()
-            if active == entry and self.applied(entry):
+            if active == entry and os.path.isdir(recorded_lan(entry)['state']) and self.applied(entry):
                 self.say('Network control is already on there. Nothing to do.')
                 return
             self.make_state_folder(Path(recorded_lan(entry)['state']))

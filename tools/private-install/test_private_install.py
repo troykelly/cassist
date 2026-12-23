@@ -1669,6 +1669,7 @@ class PrivateInstallTest(unittest.TestCase):
             tool.uid = os.geteuid() if mine else os.geteuid() + 1  # As if it belonged to root.
             self.assertEqual(tool.key_is_open(lan), expected)
         folder.chmod(0o700)
+        self.assertEqual(tool.key_is_open({**lan, 'state': str(folder / 'gone')}), [])
 
     def test_lan_off_says_what_it_has_really_seen(self):
         self.with_lan()
@@ -1857,6 +1858,29 @@ class PrivateInstallTest(unittest.TestCase):
         (self.state / 'mountinfo').write_text(
             f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:1 /nested {escaped(self.music)}/nested rw - ext4 x rw\n')
         self.assertEqual(weakness(bound(self.music / 'nested', '/nested')), [])
+        # Music below a drive in /run/media, which some desktops use: systemd mounts it once more, read-only.
+        media = '/run/media/u/D'
+        (self.state / 'mountinfo').write_text(f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:98 / {media} rw - ext4 x rw\n')
+        plain = {**entry, 'lan': None, 'mount': media, 'place': '/Music', 'library': f'{media}/Music'}
+        none = (str(home), '/run/user', str(self.root), str(self.music), lan['state'])
+        rows = (media, '/', 'ro', 'ext4 98'), (f'{media}/Music', '/Music', 'ro', 'ext4 98')
+        listed = ('player', '--library', f'{media}/Music')
+        with unittest.mock.patch.object(Installer, 'is_drive', return_value=True):
+            self.assertEqual(weakness(*rows, words=listed, entry=plain, drop=none), [])
+            self.assertEqual(weakness(*rows, (f'{media}/Music', '/Other', 'ro', 'ext4 98'), words=listed, entry=plain,
+                                      drop=none), ['TemporaryFileSystem'])
+        # The music folder is a link: systemd mounts it there, not where the link leads.
+        (self.state / 'mountinfo').write_text('1 0 0:1 / / rw - ext4 x rw\n')
+        link = self.home / 'Music link'
+        link.symlink_to(self.music)
+        linked = (*words[:2], str(link), *words[3:])
+        self.assertEqual(weakness(bound(link, self.music), words=linked, drop=(str(self.music),)), [])
+        self.assertEqual(weakness(bound(link, home / '.ssh'), words=linked, drop=(str(self.music),)), ['ProtectHome'])
+        # So can /dev/shm be.
+        with unittest.mock.patch.object(private_install, 'HIDDEN', (*private_install.HIDDEN, str(self.world / 'shm'))):
+            (self.world / 'shm').symlink_to('/run/for shared memory')
+            self.assertEqual(weakness(('/run/for shared memory', '/', 'rw', 'tmpfs')), [])
+            self.assertEqual(weakness((str(self.world / 'shm'), '/', 'rw', 'tmpfs')), [])
         # A drive that was mounted later is writable. One that was so from the start was made so by another file.
         (self.state / 'mountinfo').write_text(
             '1 0 0:1 / / rw - ext4 x rw\n2 1 0:1 /disk /mnt/disk rw - ext4 x rw\n3 1 0:1 /proc /proc rw - proc x rw\n'
@@ -1908,6 +1932,17 @@ class PrivateInstallTest(unittest.TestCase):
         self.commit_all()
         self.install()
         self.assertFalse(self.installer().knows_lan(self.record()['active']['commit']))
+
+    def test_lan_on_again_makes_a_lost_state_folder(self):
+        self.install()
+        self.allow_lan()
+        self.answer_lan(state='running')
+        self.turn_on()
+        folder = Path(self.record()['active']['lan']['state'])
+        self.assertIn('Nothing to do', self.turn_on().output[-1])
+        folder.rmdir()
+        self.assertNotIn('Nothing to do', self.turn_on().output[-1])
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
 
     def test_a_restart_is_announced(self):
         self.assertNotIn('will be restarted', '\n'.join(self.install().output))
