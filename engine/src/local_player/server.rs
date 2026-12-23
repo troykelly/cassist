@@ -5,7 +5,7 @@
 use super::{
     audio::{Command, Error, Opener, Player, State},
     confirm::{self, Challenge},
-    lan::Lan,
+    lan::{helpers_without_network_control, Lan},
     library::{Library, Listing, Selection},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
@@ -280,7 +280,7 @@ pub(super) fn run(
 ) -> Result<(), &'static str> {
     let mut library = Library::open(&options.library)?;
     if let Some(copies) = &options.copies {
-        library = library.with_copies(copies)?;
+        library = library.with_copies(&options.library, copies)?;
     }
     let user = current_user()?;
     let directory = socket_directory(true)?;
@@ -338,6 +338,8 @@ async fn serve(
             _ = interrupt.recv() => return Ok(()),
             _ = hangup.recv() => return Ok(()),
         };
+    } else {
+        options.audio.helpers = helpers_without_network_control(runtime);
     }
     let library = Arc::new(library);
     let opener = opener(&library);

@@ -3,27 +3,29 @@
 //!
 //! It has the mode 0000 from the start, as a backup of the player has. A helper of
 //! the player runs as the same user, but its limits keep it from changing a mode. So
-//! the file is opened only while no helper with limits runs.
+//! the file is opened only while no player and no helper runs.
 
 use super::{Problem, INTERNAL};
 use crate::{
     audiobookshelf::Client,
-    local_player::{
-        identity::open_barrier,
-        owner::NO_RUNTIME,
-        protocol::{current_user, socket_directory},
-    },
+    local_player::{backup::stopped::Stopped, owner::NO_RUNTIME, protocol::current_user},
     url_source::{HttpsTrust, OriginRule},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nix::fcntl::OFlag;
+use nix::{
+    fcntl::OFlag,
+    sys::signal::{SigSet, SigmaskHow, Signal},
+};
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions, Permissions},
     io::{self, IsTerminal, Read, Write},
     net::IpAddr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsFd,
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::Path,
     time::Duration,
 };
@@ -65,8 +67,12 @@ another folder, and do not run this as root. Nothing was saved.";
 const MISSING: Problem = "The account file cannot be read. Check its name.";
 const UNKNOWN: Problem = "This is no account file, or it is from another version.";
 const PLAYER_RUNS: Problem = "\
-A player with network control is running, or one of its programs is. The API key
-is not opened then. Stop the player itself, run this again, and start the player.";
+A player is running, or one of its programs is. The API key is not opened then.
+Stop the player itself, run this again, and start the player. Or use the source
+service: see the player's guide.";
+const BAD_URL: Problem = "\
+This address cannot be used. The part after the name of the server may only have
+letters, digits, \"_\", \"-\" and single slashes.";
 
 pub(super) struct Account {
     url: String,
@@ -133,7 +139,13 @@ impl Account {
             url: url.to_owned(),
             address,
             roots,
-            key: read_key(io::stdin().lock()).ok_or(NO_KEY)?,
+            // Not through the buffer of `Stdin`, which nobody wipes.
+            key: io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .ok()
+                .and_then(|input| read_key(File::from(input)))
+                .ok_or(NO_KEY)?,
         })
     }
 
@@ -157,7 +169,7 @@ impl Account {
         };
         let roots: Vec<&[u8]> = roots.iter().map(Vec::as_slice).collect();
         let trust = HttpsTrust::from_der(&roots).map_err(|_| NO_ROOTS)?;
-        Client::authorize(&self.url, rule, trust, &self.key, WAIT).map_err(|_| NOT_HTTPS)
+        Client::authorize(&self.url, rule, trust, &self.key, WAIT).map_err(|_| BAD_URL)
     }
 
     /// Makes a file that nobody can open, not even its owner. Never replaces one.
@@ -203,7 +215,12 @@ impl Account {
     /// Not inside a runtime: see `current_user`.
     pub(super) fn open(path: &Path) -> Result<Self, Problem> {
         let owner = current_user().map_err(|_| INTERNAL)?;
-        let _alone = Alone::new()?;
+        // Also keeps a player from starting. So no helper of one can run meanwhile
+        // without the lock that this looks at.
+        let _stopped = Stopped::new().map_err(|error| match error {
+            "already_running" | "state_directory_not_ready" => PLAYER_RUNS,
+            _ => NO_RUNTIME,
+        })?;
         Self::read(path, owner)
     }
 
@@ -232,25 +249,6 @@ impl Account {
     }
 }
 
-/// No helper with limits runs while this exists: each of them shares this lock, and
-/// a player with network control takes it before it starts one.
-struct Alone(#[allow(dead_code, reason = "held for its lock")] File);
-
-impl Alone {
-    fn new() -> Result<Self, Problem> {
-        let directory = socket_directory(true).map_err(|_| NO_RUNTIME)?;
-        let barrier = open_barrier(&directory).map_err(|_| NO_RUNTIME)?;
-        for _ in 0..20 {
-            // Another of these commands holds it only for a moment.
-            if barrier.try_lock().is_ok() {
-                return Ok(Self(barrier));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err(PLAYER_RUNS)
-    }
-}
-
 /// Also returns the mode that it had.
 fn read_shut(path: &Path, owner: u32) -> Result<(Zeroizing<Vec<u8>>, u32), Problem> {
     let found = std::fs::symlink_metadata(path).map_err(|_| MISSING)?;
@@ -262,12 +260,20 @@ fn read_shut(path: &Path, owner: u32) -> Result<(Zeroizing<Vec<u8>>, u32), Probl
     if before != 0 && before != 0o400 {
         return Err(UNKNOWN);
     }
+    // An interrupt must not leave it open. There is only this thread yet.
+    let mut signals = SigSet::empty();
+    for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        signals.add(signal);
+    }
+    let before_this = signals.thread_swap_mask(SigmaskHow::SIG_BLOCK);
+    let before_this = before_this.map_err(|_| INTERNAL)?;
     let _ = std::fs::set_permissions(path, Permissions::from_mode(0o400));
     let opened = OpenOptions::new()
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
         .open(path);
     let shut = std::fs::set_permissions(path, Permissions::from_mode(0o0));
+    let _ = before_this.thread_set_mask();
     let file = opened.map_err(|_| MISSING)?;
     shut.map_err(|_| NO_MODES)?;
     let same = file

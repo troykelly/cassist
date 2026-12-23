@@ -430,8 +430,10 @@ impl Client {
         let bytes = self
             .request(self.endpoint(&path, Some("expanded=1")), None)
             .await?;
+        let (tracks, bytes) = wire::originals(&bytes, &target)?;
         Ok(Originals {
-            tracks: wire::originals(&bytes, &target)?,
+            tracks,
+            bytes,
             client: self,
             target,
         })
@@ -471,9 +473,15 @@ pub struct Originals<'a> {
     client: &'a Client,
     target: Target,
     tracks: Vec<Track>,
+    bytes: Option<u64>,
 }
 
 impl Originals<'_> {
+    /// What the server says, which nobody has checked.
+    pub fn bytes(&self) -> Option<u64> {
+        self.bytes
+    }
+
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
     }

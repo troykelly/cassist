@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Put this checkout's local player on one owner machine, for one user.
+"""Build this checkout's local player and install it on this computer, for one user.
 
-Read docs/private-install.md first. docs/releases.md currently allows deployment
-only through a GitHub Release, so install, upgrade and rollback refuse to run
-unless a reviewed record on main names the owner's exception for this machine.
+A developer preview from source, not a release. Read docs/private-install.md first.
 """
 
 import argparse
@@ -12,6 +10,7 @@ from contextlib import contextmanager
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -30,6 +30,7 @@ import time
 from typing import NamedTuple
 
 UNIT = 'cassist-player.service'
+SOCKET = 'cassist-player.socket'  # Only with network control. The service pulls it in.
 OLDEST_SYSTEMD = 252  # Older ones do not promise this protection to user services.
 RUNTIME = 'cassist'  # The player's folder below XDG_RUNTIME_DIR.
 UNIT_HEADER = '# Created by cassist tools/private-install. Changes here are overwritten.\n'
@@ -38,20 +39,30 @@ SCRATCH = '.cassist-private-install-scratch'  # Marks the build folder as this t
 TARGETS = {'aarch64': 'aarch64-unknown-linux-gnu', 'arm64': 'aarch64-unknown-linux-gnu',
            'x86_64': 'x86_64-unknown-linux-gnu'}
 PIN_FILE = '.github/workflows/scaffold.yml'
-# The owner's exception. Absent until the owner grants one and it is reviewed.
-EXCEPTION_FILE = 'tools/private-install/owner-exception.json'
-EXCEPTION_KEYS = {'schema', 'machine', 'decision'}  # 'owner' is optional: the repository is public.
 SETTINGS = ('library', 'device', 'ffmpeg', 'aplay')
-ENTRY_KEYS = {'commit', 'mount', 'sound', *SETTINGS}
+ENTRY_KEYS = {'commit', 'mount', 'place', 'sound', 'lan', *SETTINGS}
+LAN_KEYS = {'address', 'port', 'state'}
+# Off until the player also limits aplay, which runs beside its key. It has limits for
+# ffmpeg, which reads the music files.
+LAN_OFFERED = False
+# Addresses that the player accepts, but that are of no use. Only lan_on() refuses them, so that tests of the units
+# can use 127.0.0.1. No command or option gets past lan_on().
+UNREACHABLE = {**dict.fromkeys(('127.0.0.0/8', '::1/128'), 'only this machine itself can reach it'),
+               '169.254.0.0/16': 'a machine gives itself such an address, and it can change at any time'}
+LAN_FOLDERS = {'identity', 'pairings'}  # What the player makes in its state folder.
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 KEEP = 3  # Active, rollback and one more.
 # 'pending' is None, a version entry or UNINSTALL. 'unit_digest' is None, a digest or
 # RESTART_DUE. A new field, or a new word in either, needs a higher schema: older
 # versions would misread the record, and they write UNINSTALL into 'pending'.
-# Schema 2 added RESTART_DUE, and schema 3 'sound' in version entries. Older ones are
-# still read, and become 3 when written.
-EMPTY = {'schema': 3, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
-         'pending': None}
+# Schema 2 added RESTART_DUE, schema 3 'sound' in version entries, and schema 4 'lan':
+# None if network control is off, else its address, port and state folder. 'lan_off' is
+# the port that was open last, and whether it was proven closed; until then, network
+# control must be off, whatever an entry says. 'delete_pairings' is part of an uninstall
+# that has started. 'place' is where the music is on its drive: see music_place(). Older
+# ones are still read, and become 4 when written.
+EMPTY = {'schema': 4, 'unit': None, 'unit_digest': None, 'command': None, 'active': None, 'previous': None,
+         'pending': None, 'lan_off': None, 'delete_pairings': False}
 UNINSTALL = 'uninstall'
 # In place of the unit's digest until a player started from that unit was healthy.
 RESTART_DUE = 'restart due'
@@ -67,6 +78,9 @@ IO_URING = ('io_uring_setup', 'io_uring_enter', 'io_uring_register')
 # would need them, and it is refused.
 IPC = ('shmget', 'shmat', 'shmdt', 'shmctl', 'semget', 'semop', 'semtimedop', 'semctl', 'msgget', 'msgsnd', 'msgrcv',
        'msgctl', 'mq_open', 'mq_unlink', 'mq_timedsend', 'mq_timedreceive', 'mq_notify', 'mq_getsetattr')
+# LimitCORE keeps the player's memory, which can hold the key for network control, out
+# of core files. It does not stop a crash handler that the kernel pipes dumps to; the
+# player itself prevents those once it has a key.
 # The service's protection, except the lines for its music folder and its sound. The
 # order matters: the first SystemCallFilter line decides that only listed calls are
 # allowed, and the others take some away. The other way round, everything else would
@@ -78,15 +92,31 @@ IPC = ('shmget', 'shmat', 'shmdt', 'shmctl', 'semget', 'semop', 'semtimedop', 's
 # network of its own hides the sockets that have no file. Naming single paths to block
 # instead would always miss some, and can stop the service: systemd fails on a link
 # into a folder that this user may not open.
+# Not RestrictSUIDSGID=yes: systemd then blocks openat2() altogether, because it cannot
+# look into its arguments, and the player opens every music file with it. No installed
+# player could play. NoNewPrivileges stays, so set-user-ID files gain nothing in here.
+BLOCKS_MUSIC = 'RestrictSUIDSGID=yes'
 SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'ProtectHome=read-only',
            'PrivateNetwork=yes', 'TemporaryFileSystem=/tmp:mode=0700', 'TemporaryFileSystem=/var/tmp:mode=0700',
            'TemporaryFileSystem=/run:mode=0755,ro', 'TemporaryFileSystem=%t:mode=0700,ro',
            'TemporaryFileSystem=/dev:mode=0755,ro', 'TemporaryFileSystem=/dev/shm:mode=0700',
            'BindPaths=/dev/null /dev/zero /dev/full /dev/random /dev/urandom',
-           'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
+           'LockPersonality=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
+           'LimitCORE=0',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
            'SystemCallFilter=~' + ' '.join(IO_URING), 'SystemCallFilter=~' + ' '.join(IPC),
            'SystemCallErrorNumber=EPERM')
+# With network control, whoever takes over the player could send out what it reads. So
+# only its own folders are left of the home folders. 'seccomp' lets the player limit
+# ffmpeg; systemd before 257 does not count it to @system-service.
+HOMES = ('/home', '/root')
+LAN_SANDBOX = ('ProtectHome=tmpfs', 'SystemCallFilter=seccomp')
+# 'ProtectHome=tmpfs' alone leaves the empty folders writable before systemd 257. Read in
+# its source: append_static_mounts() drops "read-only" in 252.39, 253, 254, 255 and 256,
+# and keeps it in 257.13 (since systemd commit 0cc496b2d2). Two settings for one folder are merged, and "ro" counts from
+# either. Tried with 257 only, also with the older behaviour imitated.
+LAN_HOMES = ('TemporaryFileSystem=/home:mode=0755,ro', 'TemporaryFileSystem=/root:mode=0700,ro',
+             'TemporaryFileSystem=/run/user:mode=0755,ro')
 # What a sound device leads to, with what the service then sees besides: lines for
 # the unit, and names in %t. A sound server takes requests to load modules from every
 # client, so through it a program could get out; 'pulse' and 'pipewire' need the
@@ -101,18 +131,23 @@ SOUND = {'direct': (('BindPaths=-/dev/snd',), ()),
 # also checks SystemCallFilter, which systemd reports as a long list.
 RELIED_ON = {
     **{name: ('yes',) for name in (
-        'NoNewPrivileges', 'PrivateUsers', 'PrivateNetwork', 'LockPersonality', 'RestrictSUIDSGID',
+        'NoNewPrivileges', 'PrivateUsers', 'PrivateNetwork', 'LockPersonality',
         'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
     'TemporaryFileSystem': (),  # See in_place().
     'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
-    'RestrictAddressFamilies': ('AF_UNIX',), 'KillMode': ('control-group', 'mixed')}
+    'LimitCORE': ('0',), 'RestrictAddressFamilies': ('AF_UNIX',), 'KillMode': ('control-group', 'mixed')}
 HIDDEN = ('/tmp', '/var/tmp', '/run', '/dev', '/dev/shm')  # With %t, the folders that are empty for the service.
+WRITABLE_HIDDEN = ('/tmp', '/var/tmp', '/dev/shm')  # Of these, the ones it may write to.
 # Settings in other files that cannot weaken the protection. Anything not known
 # here is reported as unconfirmed, never as safe.
 HARMLESS = {'Description', 'Documentation', 'StartLimitIntervalSec', 'StartLimitInterval', 'StartLimitBurst',
             'TimeoutSec', 'TimeoutStartSec', 'TimeoutStopSec', 'TimeoutAbortSec', 'TimeoutStopFailureMode',
             'RestartSec', 'Nice', 'OOMScoreAdjust', 'CPUWeight', 'CPUQuota', 'IOWeight', 'MemoryHigh', 'MemoryMax',
-            'MemoryLimit', 'TasksMax', 'LimitCORE', 'LimitNOFILE', 'SyslogIdentifier'}
+            'MemoryLimit', 'TasksMax', 'LimitNOFILE', 'SyslogIdentifier'}
+# The same for the port: systemd runs a socket's programs outside the player's protection.
+SOCKET_CHANGES = {'Accept', 'Service', 'BindToDevice', 'FileDescriptorName', 'PassFileDescriptorsToExec'}
+SOCKET_HARMLESS = {'Description', 'Documentation', 'Backlog', 'KeepAlive', 'KeepAliveTimeSec', 'KeepAliveIntervalSec',
+                   'KeepAliveProbes', 'NoDelay', 'ReceiveBuffer', 'SendBuffer', 'TimeoutSec'}
 OLD_NAMES = {'ReadWriteDirectories': 'ReadWritePaths', 'ReadOnlyDirectories': 'ReadOnlyPaths'}
 CLEARING_REMOVES = {'ReadOnlyPaths', 'ExecStart', 'SystemCallFilter', 'SystemCallArchitectures'}
 # Groups that bring denied calls back when another file allows them again.
@@ -120,7 +155,8 @@ WITH_DENIED = {'@aio', '@ipc', '@system-service', '@known', *IO_URING, *IPC}
 # Tries, in the sandbox, what must be refused. Each attempt is harmless and also fails
 # where the kernel or a container refuses it anyway; only success counts, or for
 # io_uring EFAULT, its answer when it is not blocked. An argument is the network
-# outside, which the service cannot find out by itself.
+# outside, which the service cannot find out by itself. The last one must work: it is
+# openat2(), with the flags that the player uses to open music.
 PROBE = '''import ctypes, errno, os, socket, sys
 c = ctypes.CDLL(None, use_errno=True)
 if str(os.stat("/proc/self/ns/net").st_ino) in sys.argv[1:]: sys.exit(79)
@@ -133,10 +169,30 @@ if i >= 0: c.shmctl(i, 0, None); sys.exit(88)
 if c.unshare(0x10000000) == 0: sys.exit(87)
 if c.ptrace(0, 0, None, None) == 0: sys.exit(71)
 if c.personality(0x40000) >= 0: sys.exit(71)
-m = os.memfd_create("x")
-try: os.fchmod(m, 0o4700)
-except OSError: pass
-else: sys.exit(85)'''
+h = (ctypes.c_uint64 * 3)(os.O_DIRECTORY | os.O_CLOEXEC, 0, 14)
+if c.syscall(437, os.open("/", os.O_RDONLY), b".", h, 24) < 0: sys.exit(98)'''
+# Takes the player's place when a change with network control is tried. $1 is the player's
+# program. It starts a program with the player's own limits for ffmpeg, as the player
+# does, and tries what a taken-over one would. Each attempt must work without the limits,
+# or a refusal would prove nothing. Not part of the check at each start: there the player
+# itself keeps network control off, and the music goes on.
+LIMITS = '''import os, socket, subprocess, sys, tempfile
+def run(*words, limited=True):
+    first = (sys.argv[1], "player", "confined-helper", "decoder", str(os.getpid()), "no-lifeline") if limited else ()
+    try: return subprocess.run([*first, *words], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=15).returncode
+    except (OSError, subprocess.SubprocessError): return None
+if run("/") == 124: sys.exit(93)  # Without a program, so that no other exit code can look like this.
+if run("/bin/cat", "/dev/null") != 0: sys.exit(94)
+with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as server:
+    server.bind(folder + "/socket")
+    server.listen()
+    os.mkdir(folder + "/shut", 0o400)
+    for words in (("/bin/chmod", "0700", folder + "/shut"),
+                  ("/usr/bin/logger", "--socket-errors=on", "-u", folder + "/socket", "x")):
+        if run(*words, limited=False) != 0: sys.exit(94)
+        if run(*words) == 0: sys.exit(95)
+os.execv(sys.executable, [sys.executable, *sys.argv[2:]])'''
 # Runs in the service's own sandbox before every start. systemd can skip file
 # protection without an error when it lacks permission, so prove it is there. The
 # user can normally write to the first two folders tested, so a failed write test
@@ -151,12 +207,31 @@ else: sys.exit(85)'''
 # drop_ins() and the unit's digest.
 # $1 install folder, $2 music, $3 its drive, $4 ffmpeg, $5 aplay, $6 what may be in %t,
 # $7 the probe above. If it cannot run, that is no answer, so the player does not start.
+# With network control only: $8 the state folder, $9 where the music is on its drive. The
+# home folder is hidden then, and each folder shown in it is a mount of its own, also the
+# plain one that is left when the drive is missing. The kernel tells them apart: it names
+# the folder of the file system that a mount shows. On a machine whose own /home is a
+# tmpfs, an empty home folder that is not hidden goes unnoticed here; running_weakness()
+# compares it from outside.
+WRITABLE = '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70'
 CHECK = '; '.join((
     'PATH=/usr/bin:/bin',
     '[ -c /dev/null ] && [ -c /dev/urandom ] || exit 90',
     '[ -d "$(timeout -k 1 15 stat -c /proc/self "$2" 2>/dev/null)" ] && [ -d "$2" ] || exit 72',  # Or it hangs.
-    '[ -z "$3" ] || [ "$(stat -c %d "$3")" != "$(stat -c %d "$3/..")" ] || exit 72',
-    '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w "$1" ] || exit 70',
+    '[ -n "$8" ] || [ -z "$3" ] || [ "$(stat -c %d "$3")" != "$(stat -c %d "$3/..")" ] || exit 72',
+    'if [ -n "$8" ] && [ -n "$3" ]; then { m=$(sed -n "s/^mnt_id:[^0-9]*//p" /proc/self/fdinfo/3); } 3<"$2"; p=; '
+    'while read -r a b c r d; do [ "$a" != "$m" ] || p=$r; done < /proc/self/mountinfo; '
+    '[ -n "$p" ] && [ "$p" = "$9" ] || exit 72; fi',
+    # Every folder on the way to a shown one must be an empty one of ours, with only the next step in it.
+    # One that does not exist shows nothing: before the first "lan on", that is so for the state folder.
+    'if [ -n "$8" ]; then for t in /root/x "$HOME/x" "$1" "$2" "$8"; do d=${t%/*}; '
+    'while case "$d" in /home|/home/*|/root|/root/*) ;; *) false ;; esac; do '
+    '[ ! -e "$d" ] || [ "$(stat -f -c %T "$d" 2>/dev/null)" = tmpfs ] || exit 92; '
+    'for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$f" ] || continue; '
+    'case "$HOME/" in "$f"/*) continue ;; esac; case "$1/" in "$f"/*) continue ;; esac; '
+    'case "$2/" in "$f"/*) continue ;; esac; case "$8/" in "$f"/*) continue ;; esac; exit 92; done; '
+    'd=${d%/*}; done; done; fi',
+    WRITABLE,
     # Shown below /run is whatever folder has the drive's name, perhaps an empty leftover.
     'case "$3" in /run/*) [ "$(stat -f -c %T "$3")" != tmpfs ] || exit 72 ;; esac',
     '[ ! -w "$2" ] || exit 76',
@@ -171,16 +246,27 @@ CHECK = '; '.join((
     'grep -q "^Num" /proc/self/net/unix && ! grep -q " [/@]" /proc/self/net/unix || exit 79',
     'grep -Eq "^[0-9]+ [0-9]+ [^ ]+ [^ ]+ / ro[, ]" /proc/self/mountinfo || exit 83',
     'read -r a b c < /proc/self/uid_map && [ "$c" = 1 ] || exit 84',
+    '[ "$(ulimit -Hc)" = 0 ] || exit 91',
     'grep -q "^NoNewPrivs:.*1$" /proc/self/status || exit 85',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
     'timeout -k 1 15 python3 -I -S -c "$7" >/dev/null 2>&1; c=$?; '
-    'case $c in 0) ;; 71|75|8[5678]) exit $c ;; *) exit 89 ;; esac',
+    'case $c in 0) ;; 71|75|8[678]|98) exit $c ;; *) exit 89 ;; esac',
     'timeout -k 1 15 "$4" -version </dev/null >/dev/null 2>&1 || exit 73',
     'timeout -k 1 15 "$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
 CHECK_NAME = 'cassist-check'
 # Then the check's shell becomes the player. It must be the same process: in a user
 # manager, only the first command of a unit gets the separate network.
-START = CHECK + '; shift 7; exec "$@"'
+# The port for network control, if any, is open file 3. The shell closes it for all that
+# the check runs, and gets it back for the player: a program that ffmpeg left behind could
+# otherwise answer there. Numbers up to 9, in case another file adds a second port.
+# With network control, each case has a code of its own, and all three empty folders are
+# tested; $HOME is in /home, and so in the same empty one.
+# The unit without network control keeps its text, so that this does not restart the player.
+LAN_CHECK = CHECK.replace(WRITABLE, (
+    '[ -n "$HOME" ] && [ ! -w "$HOME" ] && [ ! -w /root ] && [ ! -w /run/user ] || exit 96; '
+    '[ ! -w "$1" ] || exit 97'))
+START = '{ ' + CHECK + '; } ' + ' '.join(f'{number}<&-' for number in range(3, 10)) + '; shift 9; exec "$@"'
+LAN_START = START.replace(CHECK, LAN_CHECK)
 CHOICES = ('The install is not possible on this machine as it is. The owner can choose a machine that allows it, such '
            'as one with Debian or Raspberry Pi OS, or have an administrator allow user namespaces here, which this '
            'tool never does. See "Where the install is not possible" in docs/private-install.md')
@@ -210,6 +296,18 @@ CHECK_FAILURES = {
     89: ('its protection could not be tested, because the test itself did not end properly: python3 is missing or does '
          'not work there, or part of the system call filter is missing'),
     90: 'the service lacks devices that every program needs, such as /dev/null',
+    91: 'a crash of the player could write its memory to disk',
+    92: ('the service sees more of the home folders than its own, although network control is on: whoever takes over '
+         'the player could send that out'),
+    93: 'this system can never limit ffmpeg, which network control needs. Without network control the player works',
+    94: ('it could not be tested whether the player can limit ffmpeg, which network control needs. The computer may be '
+         'busy: try again'),
+    95: ('ffmpeg could reach the key or the private socket of the player in spite of its limits, so network control is '
+         'not possible'),
+    96: 'the service could write to an empty folder that takes the place of the home folders, which must be read-only',
+    97: 'the service could write to the install folder, so its file protection is not in force',
+    98: ('the service cannot open music files the way the player does. Either Linux is older than 5.6, or another '
+         'systemd file sets RestrictSUIDSGID=yes'),
     126: 'the player or another program of the service cannot be run (exit {})',
     127: 'the player or another program of the service is missing (exit {})',
     203: 'the service could not run its program (exit {})',
@@ -221,8 +319,9 @@ CHECK_FAILURES = {
     230: 'systemd could not lock the execution domain of the service (exit {})',
     232: 'systemd could not limit the network access of the service (exit {})',
     233: 'systemd could not prepare the runtime folder (exit {})'}
-NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 91), 217, 225, 226, 227, 228, 230, 232}
-NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 217, 225, 226}  # Perhaps user namespaces are not allowed.
+NOT_PROTECTED = {70, 71, 75, 76, 77, 78, 79, *range(81, 93), 96, 97, 217, 225, 226, 227, 228, 230, 232}
+# Perhaps user namespaces are not allowed.
+NEED_NAMESPACES = {70, 76, 77, 78, 79, 81, 82, 83, 84, 96, 97, 217, 225, 226}
 # The player's answers that prove neither health nor failure.
 BUSY = {'player_busy', 'library_busy', 'busy', 'timed_out', 'request_timed_out'}
 
@@ -309,8 +408,27 @@ def in_place(name, value, run):
 
 
 def check_words(root, entry):
-    return [CHECK, CHECK_NAME, str(root), entry['library'], entry['mount'], entry['ffmpeg'], entry['aplay'],
-            ' '.join((RUNTIME, *SOUND[entry['sound']][1])), PROBE]
+    return [LAN_CHECK if recorded_lan(entry) else CHECK, CHECK_NAME, str(root), entry['library'], entry['mount'],
+            entry['ffmpeg'], entry['aplay'],
+            ' '.join((RUNTIME, *SOUND[entry['sound']][1])), PROBE,
+            *((recorded_lan(entry)['state'], entry['place']) if recorded_lan(entry) else ('', ''))]
+
+
+def start_command(entry):
+    return LAN_START if recorded_lan(entry) else START
+
+
+def sandbox_lines(root, entry, specifiers=True):
+    """The protection for this entry, except the read-only line for the music."""
+    lan = recorded_lan(entry)
+    lines = [*SANDBOX]
+    if lan:
+        lines[lines.index('ProtectHome=read-only')] = LAN_SANDBOX[0]
+        lines.insert(lines.index('SystemCallFilter=@system-service') + 1, LAN_SANDBOX[1])
+        lines += LAN_HOMES
+        lines += [f'BindReadOnlyPaths={quote("-" + path, specifiers)}' for path in (str(root), entry['library'])]
+        lines += [f'BindPaths={quote("-" + lan["state"], specifiers)}']
+    return [*lines, *SOUND[entry['sound']][0], *drive_lines(entry, specifiers)]
 
 
 def drive_lines(entry, specifiers=True):
@@ -319,17 +437,44 @@ def drive_lines(entry, specifiers=True):
             else [])
 
 
+def socket_text(root, lan):
+    """The unit in which systemd opens the port for the player, which may not open one itself."""
+    address = Installer.host(lan['address'])
+    # No [Install] section: enabled by itself, the port would be open while the player
+    # is off, and a connection would start the player. FreeBind lets it start before the
+    # address is there, so nothing waits for the network. BindsTo closes the port when the
+    # player fails, for example without a sound card. At each retry the service's Wants=
+    # opens it again: briefly if the check fails, for good if it passes.
+    return unit_header(root) + f'''[Unit]
+Description=Cassist local player: network control (private install)
+PartOf={UNIT}
+BindsTo={UNIT}
+
+[Socket]
+ListenStream={address}:{lan["port"]}
+FreeBind=yes
+Accept=no
+Backlog=32
+FileDescriptorName=cassist-lan
+'''
+
+
 def unit_text(binary, entry):
-    words = [START, *check_words(binary.parents[1], entry)[1:], str(binary), 'player', 'serve']
+    words = [start_command(entry), *check_words(binary.parents[1], entry)[1:], str(binary), 'player', 'serve']
     for name in SETTINGS:
         words += ['--' + name, entry[name]]
+    lan = recorded_lan(entry)
+    if lan:
+        words += ['--state', lan['state'], '--lan-listener', 'systemd']
     # The library is listed too, in case neither ProtectSystem nor ProtectHome covers it;
     # '-' lets the check report a missing one. None covers a filesystem that is mounted
     # after the start. A sound server's socket must be there first to be seen.
     library = quote('-' + entry['library'])
     command = ':/bin/sh -c ' + ' '.join(map(quote, words))
-    sandbox = '\n'.join((*SANDBOX, *SOUND[entry['sound']][0], *drive_lines(entry)))
+    sandbox = '\n'.join(sandbox_lines(binary.parents[1], entry))
     after = '' if entry['sound'] == 'direct' else 'After=pipewire.socket pipewire-pulse.socket pulseaudio.socket\n'
+    if lan:  # Only wanted: without the socket the player still starts and plays.
+        after += f'Wants={SOCKET}\nAfter={SOCKET}\n'
     # A late drive or sound card is retried slowly, forever: no start limit.
     # systemd must never delete the runtime folder: a player started by hand uses
     # the same one, and anything else in it is not ours.
@@ -429,27 +574,87 @@ def valid_path(value):
         return False
 
 
-def valid_entry(entry):
-    if (not isinstance(entry, dict) or set(entry) != ENTRY_KEYS
-            or not all(isinstance(value, str) for value in entry.values())):
+def lan_address(text, port):
+    """The address in its one normal form, or None if the player would refuse it: see mod.rs, private_address()."""
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if address.version == 4:
+        private = any(address in ipaddress.ip_network(network) for network in (
+            '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
+    else:
+        # Not is_loopback: some Python versions also say yes to ::ffff:127.0.0.1.
+        private = ((address in ipaddress.ip_network('fc00::/7') or address == ipaddress.ip_address('::1'))
+                   and not address.scope_id)
+    # Only the usual way to write it, so that one address is never taken for two.
+    return text if private and text == str(address) and type(port) is int and 1024 <= port <= 65535 else None
+
+
+def recorded_lan(entry):
+    """What an entry says of network control. Whether it may be on is for Installer.lan_verdict() to decide."""
+    return entry['lan'] if entry else None
+
+
+def valid_lan_off(port):
+    return port is None or (isinstance(port, dict) and set(port) == {'address', 'port', 'proven'}
+                            and type(port['proven']) is bool and isinstance(port['address'], str)
+                            and lan_address(port['address'], port['port']) == port['address'])
+
+
+def lan_fits(entry):
+    """Network control is only for a sound card used directly: a sound server could load code outside the protection."""
+    return not recorded_lan(entry) or entry['sound'] == 'direct'
+
+
+def but_for_lan(first, second):
+    """Whether two entries differ at most in network control, which is a choice of its own."""
+    same = {'lan': None, 'place': ''}  # The place follows from the music folder.
+    return bool(first and second) and {**first, **same} == {**second, **same}
+
+
+def valid_lan(lan):
+    """Whether this is a record of network control: None if it is off."""
+    if lan is None:
+        return True
+    if not isinstance(lan, dict) or set(lan) != LAN_KEYS or not valid_path(lan['state']):
         return False
     try:
-        for value in entry.values():
+        quote(lan['state'])
+    except ValueError:
+        return False
+    return isinstance(lan['address'], str) and lan_address(lan['address'], lan['port']) == lan['address']
+
+
+def valid_entry(entry):
+    if not isinstance(entry, dict) or set(entry) != ENTRY_KEYS or not valid_lan(entry['lan']):
+        return False
+    texts = [value for name, value in entry.items() if name != 'lan']
+    if not all(isinstance(value, str) for value in texts):
+        return False
+    try:
+        for value in texts:
             quote(value)  # Nothing else is ever installed.
     except ValueError:
         return False
-    return bool(COMMIT.match(entry['commit'])) and entry['sound'] in SOUND
+    return bool(COMMIT.match(entry['commit'])) and entry['sound'] in SOUND and lan_fits(entry)
 
 
 def newer(state):
     """Whether a record has fields that this version does not know."""
     entries = [state.get(key) for key in ('active', 'previous', 'pending')]
     return (type(state.get('schema')) is int and state['schema'] > EMPTY['schema'] or bool(set(state) - set(EMPTY))
-            or any(isinstance(entry, dict) and set(entry) - ENTRY_KEYS for entry in entries))
+            or any(isinstance(entry, dict) and (set(entry) - ENTRY_KEYS or isinstance(entry.get('lan'), dict)
+                                                and set(entry['lan']) - LAN_KEYS) for entry in entries))
 
 
 def real(path):
     return Path(os.path.realpath(path))
+
+
+def as_listed(path):
+    """A path as the kernel writes it in its lists of mounts."""
+    return re.sub(r'[ \t\n\\]', lambda match: f'\\{ord(match[0]):03o}', str(path))
 
 
 class Mount(NamedTuple):
@@ -458,22 +663,110 @@ class Mount(NamedTuple):
     device: bytes
     base: Path  # The folder within that filesystem.
     point: Path
+    options: tuple
+    kind: bytes  # The type of the filesystem.
+
+
+# In running_weakness(): the player sees another folder in its place. That is so if the folder
+# was replaced, but also if another file shows something else there: the kernel's list is the same.
+MUSIC = 'the music folder'
+
+
+# Run apart, because a read from a drive that hangs cannot be ended. The computer can go on showing the
+# folders of a drive that was pulled out, from memory. So this asks for the device, and reads past that memory.
+# 3: the device is gone. 4: nothing could be read, and the drive is the cause. 0: neither was found.
+READ_MUSIC = '''import errno, mmap, os, re, stat, sys
+library, devices, mounts = sys.argv[1:]
+DEAD = (errno.EIO, errno.ENXIO, errno.ENODEV, errno.ESHUTDOWN, errno.ESTALE, errno.ENOTCONN, errno.ENOMEDIUM,
+        errno.ETIMEDOUT, errno.EHOSTDOWN, errno.EREMOTEIO)
+failed, seen, tried = False, 0, 0
+def read(path, direct):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | direct)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_dev != device:
+            return False
+        with mmap.mmap(-1, 4096) as space:
+            os.readv(fd, [space])
+        return True
+    finally:
+        os.close(fd)
+try:
+    # Opened, because only that mounts a drive again that the computer mounts on demand.
+    device = os.fstat(os.open(library, os.O_RDONLY | os.O_DIRECTORY)).st_dev
+    # Major 0: a network or other file system without one device of its own.
+    if os.major(device) and os.path.isdir(devices) and os.listdir(devices):
+        if not os.path.lexists(f'{devices}/{os.major(device)}:{os.minor(device)}'):
+            sys.exit(3)
+    # Other drives inside the music are not judged, nor touched: they may hang while the music is fine.
+    with open(mounts, 'rb') as table:
+        inner = {re.sub(rb'\\\\([0-7]{3})', lambda match: bytes([int(match[1], 8)]), line.split(b' ')[4])
+                 for line in table}
+    folders = [os.path.realpath(library)]
+    while folders and seen < 1000 and tried < 5:
+        folder = folders.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for number, entry in enumerate(entries):
+                    seen += 1
+                    if number >= 200 or tried >= 5:
+                        break  # Not all of a long list, so that the folders in it get their turn.
+                    if os.fsencode(entry.path) in inner:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        try:
+                            try:
+                                done = read(entry.path, os.O_DIRECT)
+                            except OSError as error:
+                                if error.errno != errno.EINVAL:
+                                    raise
+                                done = read(entry.path, 0)  # This file system cannot read past the memory.
+                            if done:
+                                sys.exit(0)
+                        except OSError as error:
+                            if error.errno in DEAD:
+                                failed, tried = True, tried + 1
+        except OSError as error:
+            if error.errno in DEAD:
+                failed, tried = True, tried + 1
+except OSError as error:
+    failed = error.errno in DEAD
+sys.exit(4 if failed else 0)'''
+
+
+class Mounts(list):
+    """Mounts in the kernel's order, with what is needed to find the one that shows at a place."""
+
+    def __init__(self, mounts):
+        super().__init__(mounts)
+        self.top = None  # The last one shows.
+        self.over = {}  # What was mounted last on a mount at a place.
+        for mount in self:
+            if mount.point == Path('/'):
+                self.top = mount
+            if mount.parent != mount.number:
+                self.over[mount.parent, mount.point] = mount
 
 
 class Installer:
     poll_seconds = 1.0
     health_seconds = 45.0
     stable_seconds = 10.0
+    lan_seconds = 30.0
     status_seconds = 20.0  # The player's own client gives up after 18.
+    music_seconds = 20.0  # A disk that sleeps needs up to about ten to wake up.
     build_seconds = 6 * 3600
-    machine_id = Path('/etc/machine-id')
     kernel = Path('/proc/sys')
     processes = Path('/proc')
+    home_folders = tuple(map(Path, HOMES))
     card_folder = Path('/dev/snd')
     cards = Path('/proc/asound')
     hidden_folders = tuple(map(Path, HIDDEN))
     mountinfo = Path('/proc/self/mountinfo')
     cgroups = Path('/sys/fs/cgroup')
+    block_devices = Path('/sys/dev/block')
     meminfo = Path('/proc/meminfo')
     # Rough guesses, only used to warn. No build on a small machine was measured.
     build_disk = 2 << 30
@@ -503,12 +796,19 @@ class Installer:
         self.default_unit = self.unit
         self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
+        self.explained = ''
+        self.listed = None  # Whether the player showed any music, see music_failure().
+        self.proof = ''  # What the last look at the port has shown, see port_doubt().
         self.proven = False  # Whether a service file of ours names this install folder.
         self.newer_command = None  # From the record of a newer version.
         self.allow_sound_server = False
         self.lock_fd = None
         self.held = {}
         self.given_up = None
+
+    @property
+    def socket(self):
+        return self.unit.with_name(SOCKET)
 
     def base(self, variable, fallback):
         value = self.env.get(variable, '')
@@ -526,8 +826,10 @@ class Installer:
 
     # Commands
 
-    def run(self, argv, timeout, env=None, data=None, show_errors=False, cwd=None, keep=()):
+    def run(self, argv, timeout, env=None, data=None, show_errors=False, cwd=None, keep=(), leave=False):
         """Return (exit code or None on timeout, stdout, stderr), leaving nothing in its process group.
+
+        leave: do not wait for a process that cannot be ended yet, because it waits for a drive.
 
         Output goes to files, not pipes, so a process left behind cannot delay the answer.
         """
@@ -549,7 +851,13 @@ class Installer:
                     os.killpg(child.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
-                child.wait()
+                if ended or not leave:
+                    child.wait()
+                else:
+                    try:
+                        child.wait(1)
+                    except subprocess.TimeoutExpired:
+                        pass  # It ends by itself as soon as the drive answers or fails.
             if not ended:
                 return None, '', f'no answer within {timeout:g} seconds'
             texts = []
@@ -577,10 +885,13 @@ class Installer:
             raise Failed(f'systemctl --user {" ".join(args)} failed: {err.strip()[-500:]}')
 
     def service(self):
+        return self.describe(UNIT)
+
+    def describe(self, unit):
         names = ('LoadState', 'ActiveState', 'MainPID', 'NeedDaemonReload', 'FragmentPath', 'ControlGroup',
-                 'ExecMainCode', 'ExecMainStatus',
+                 'ExecMainCode', 'ExecMainStatus', 'Result',
                  'DropInPaths')
-        code, out, _ = self.systemctl('show', *(word for name in names for word in ('-p', name)), UNIT, timeout=10)
+        code, out, _ = self.systemctl('show', *(word for name in names for word in ('-p', name)), unit, timeout=10)
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
 
     def git(self, *args):
@@ -646,15 +957,20 @@ class Installer:
             state = None
         if isinstance(state, dict):
             state = {'unit_digest': None, 'command': None, **state}  # Older installs did not record these.
-            if state.get('schema') in (1, 2):
-                for entry in (state.get('active'), state.get('previous'), state.get('pending')):
-                    if isinstance(entry, dict):
-                        entry.setdefault('sound', 'any')
-        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3)
+            if state.get('schema') in (1, 2, 3):
+                state = {'lan_off': None, 'delete_pairings': False, **state}
+            for entry in (state.get('active'), state.get('previous'), state.get('pending')):
+                if isinstance(entry, dict) and state.get('schema') in (1, 2):
+                    entry.setdefault('sound', 'any')
+                if isinstance(entry, dict) and state.get('schema') in (1, 2, 3):
+                    entry.setdefault('lan', None)
+                    entry.setdefault('place', '')
+        if (not isinstance(state, dict) or set(state) != set(EMPTY) or state['schema'] not in (1, 2, 3, 4)
                 or not (state['unit_digest'] is None or isinstance(state['unit_digest'], str))
                 or not all(state[key] is None or valid_path(state[key]) for key in ('unit', 'command'))
                 or not all(state[key] is None or valid_entry(state[key]) for key in ('active', 'previous'))
-                or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))):
+                or not (state['pending'] in (None, UNINSTALL) or valid_entry(state['pending']))
+                or not valid_lan_off(state['lan_off']) or type(state['delete_pairings']) is not bool):
             if self.proven:
                 return dict(EMPTY)
             if isinstance(state, dict) and newer(state):
@@ -672,7 +988,7 @@ class Installer:
         self.write(self.state_file, json.dumps(state, indent=1, sort_keys=True).encode() + b'\n')
         return state
 
-    def mark_uninstall(self):
+    def mark_uninstall(self, delete_pairings=False):
         """Record that an uninstall has started. In a newer version's record, change nothing else."""
         try:
             data = self.state_file.read_bytes()
@@ -680,8 +996,11 @@ class Installer:
         except (OSError, ValueError):
             state = None
         if not isinstance(state, dict) or not newer(state):
-            self.save(pending=UNINSTALL)
+            self.save(pending=UNINSTALL, delete_pairings=delete_pairings)
             return
+        if delete_pairings:
+            self.say('A newer version wrote the install record, so it cannot be noted there that the key and the '
+                     'paired devices are to be deleted. If this is interrupted, run uninstall --delete-pairings again.')
         marked = with_uninstall(data)
         if marked is None:
             self.say('The install record was left unchanged, because this version cannot safely add to it that an '
@@ -784,40 +1103,24 @@ class Installer:
             raise Refused('git was not found. Install it: it is needed to install a new version.')
         code, out, err = self.git('rev-parse', '--verify', 'HEAD^{commit}')
         if code != 0 or not COMMIT.match(out.strip()):
-            raise Refused(f'{shown(self.checkout)} is not a usable git checkout with a commit: {err.strip()[-300:]}')
+            raise Refused(f'{shown(self.checkout)} is not a usable git checkout with a commit: '
+                          f'{err.strip()[-300:]}')
         return out.strip()
 
-    def require_exception(self, commit):
-        try:
-            identity = self.machine_id.read_bytes().strip()
-        except OSError:
-            identity = b''
-        if not identity:
-            raise Refused('This machine has no readable machine ID, so no owner exception can name it.')
-        # A one-way value: the repository is public and a machine ID is private.
-        key = hashlib.sha256(b'cassist private install\n' + identity).hexdigest()
-        advice = ('docs/releases.md allows deployment only through a GitHub Release. The owner must grant an '
-                  f'exception, recorded in {EXCEPTION_FILE} and merged to main after review. '
-                  f'This machine is {key}.')
-        if self.namespace_limit():  # Say so before the owner decides anything.
-            advice += (f' {self.namespace_limit()}Unless systemd is excepted, the install will be refused. '
-                       f'{CHOICES}.')
-        copies = [self.git('show', f'{commit}:{EXCEPTION_FILE}') for commit in ('refs/remotes/origin/main', commit)]
-        if any(code != 0 for code, _, _ in copies):
-            raise Refused(f'No owner exception is recorded on both main and this commit. {advice}')
-        if copies[0][1] != copies[1][1]:
-            raise Refused(f'The owner exception in this commit differs from the one on main. {advice}')
-        try:
-            record = json.loads(copies[0][1])
-        except ValueError:
-            record = None
-        if (not isinstance(record, dict) or set(record) - {'owner'} != EXCEPTION_KEYS
-                or type(record['schema']) is not int or record['schema'] != 1
-                or not all(isinstance(record[name], str) and record[name].strip()
-                           for name in set(record) - {'schema'})):
-            raise Refused(f'The recorded owner exception is not valid. {advice}')
-        if record['machine'] != key:
-            raise Refused(f'The recorded owner exception names another machine. {advice}')
+    def lan_verdict(self, entry):
+        """The one place that decides whether network control may be on: (its settings or None, why not).
+
+        The version must offer it, and nobody has turned it off.
+        """
+        lan = recorded_lan(entry)
+        if not lan:
+            return None, ''
+        port = self.load()['lan_off']
+        if port and not port['proven']:
+            return None, 'turning it off has started and is not finished'
+        if not LAN_OFFERED:
+            return None, 'this version does not offer it'
+        return lan, ''
 
     def hidden_problems(self, entry):
         """What the service needs must not be in a folder that is empty for it."""
@@ -832,6 +1135,35 @@ class Installer:
                     problems.append(f'{what} at {shown(str(path))} is in {folder}, where files are temporary. The '
                                     'service has its own empty folder there and would not see it. Use another place.')
                     break
+        return problems + (self.home_problems(entry) if recorded_lan(entry) else [])
+
+    def home_problems(self, entry):
+        """With network control, the home folders are hidden from the service but for the player's own folders."""
+        def inside(path):
+            return any(home in where.parents for where in (real(path), Path(path)) for home in self.home_folders)
+        problems, home, library = [], real(self.home), real(entry['library'] or '/')
+        if not all(any(place in (where, *where.parents) for place in self.home_folders)
+                   for where in (home, Path(self.home))):
+            problems.append(f'Your home folder {shown(self.home)} is not below /home, so systemd cannot hide it from '
+                            'the player. That is needed for network control.')
+        if home != Path(self.home) and not problems:
+            problems.append(f'Your home folder {shown(self.home)} is a link to {shown(str(home))}. With network '
+                            f'control on, systemd cannot hide it reliably. HOME must be {shown(str(home))}.')
+        if library == home or library in home.parents:
+            problems.append(f'The music folder {shown(entry["library"])} contains your whole home folder. With network '
+                            'control the player must not see that. Choose a folder that holds only music.')
+        for name in ('ffmpeg', 'aplay'):
+            if entry[name] and inside(entry[name]):
+                problems.append(f'{name} at {shown(entry[name])} is in a home folder, which is hidden from the player '
+                                f'when network control is on. Use the one of your system, for example --{name} '
+                                f'/usr/bin/{name}.')
+        # Tried with systemd 257: the service does not find such a folder. The cause is not known.
+        for what, path in (('The music folder', entry['library']), ('The install folder', str(self.root)),
+                           ('The folder for the key', recorded_lan(entry)['state'])):
+            if re.search(r'["\'\\\x00-\x1f\x7f]', path):
+                problems.append(f'{what} {shown(path)} has a quote, a backslash, a line break or another control '
+                                'character in its name. With network control on, systemd cannot show such a folder to '
+                                'the player.')
         return problems
 
     # Preflight: read-only, and collects every problem before refusing.
@@ -886,12 +1218,12 @@ class Installer:
         if not isinstance(owner, str):
             raise Refused(f'{shown(str(unit))} already exists and was not created by this tool. '
                           'Move it away first if you do not need it.')
-        self.same_root(owner, 'The service file')
+        self.same_root(owner, f'The service file {unit.name}')
         return True
 
     def same_root(self, owner, what):
         if not valid_path(owner) or real(owner) != real(self.root):
-            raise Refused(f'{what} {UNIT} belongs to the install in {shown(owner)}, not to '
+            raise Refused(f'{what} belongs to the install in {shown(owner)}, not to '
                           f'{shown(str(self.root))}. Run this again with the XDG_DATA_HOME used to install it.')
 
     def refuse_mounts(self):
@@ -921,7 +1253,7 @@ class Installer:
             if not program.endswith(f'/current/{BINARY}'):
                 raise Refused(f'The {UNIT} loaded in systemd runs {shown(program)}, which is not this install. '
                               + self.drop_ins(service)[0])
-            self.same_root(program[:-len(f'/current/{BINARY}')], 'The loaded service')
+            self.same_root(program[:-len(f'/current/{BINARY}')], f'The loaded service {UNIT}')
         elif service['LoadState'] == 'masked' or service['ActiveState'] not in ('inactive', 'failed'):
             if not fragment or real(fragment) == real(self.unit):
                 raise Refused(f'systemd has a {service["LoadState"]} {UNIT} that this tool cannot identify as its '
@@ -929,7 +1261,23 @@ class Installer:
         if (fragment and real(fragment) not in map(real, (self.unit, *units))
                 and not (removing and program)):  # The program was just shown to be ours.
             raise Refused(f'systemd already has {UNIT} from {shown(fragment)}, which this tool did not create.')
+        self.guard_socket(units, bool(program))
         return units
+
+    def guard_socket(self, units, service_is_ours):
+        """The same for the socket, which would start our service and hand it connections."""
+        port = self.describe(SOCKET)
+        if 'LoadState' not in port or 'ActiveState' not in port:
+            raise NoAnswer(f'Your systemd user manager did not describe {SOCKET}. Try again.')
+        fragment = port.get('FragmentPath')
+        if fragment and real(fragment) in map(real, units):
+            return
+        if fragment and real(fragment) != real(self.socket):
+            raise Refused(f'systemd already has {SOCKET} from {shown(fragment)}, which this tool did not create.')
+        # Its file has gone, or it never had one. Only beside our own service is it ours.
+        if port['ActiveState'] not in ('inactive', 'failed') and not (fragment and service_is_ours):
+            raise Refused(f'systemd has a {SOCKET} that this tool cannot identify as its own. '
+                          f'If it is yours, check it with: systemctl --user status {SOCKET}')
 
     def no_bus(self):
         """Why busctl may have no answer: it needs the user's D-Bus, while systemctl does not."""
@@ -973,10 +1321,11 @@ class Installer:
     def unit_files(self, more=()):
         """Our unit files that exist. Refuses any foreign file or link at the places checked."""
         found = {}
-        for place in (self.unit, self.default_unit, *more):
-            self.links(place)
-            if self.ours(place):
-                found.setdefault(real(place), place)
+        for service in (self.unit, self.default_unit, *more):
+            for place in (service, service.with_name(SOCKET)):
+                self.links(place)
+                if self.ours(place):
+                    found.setdefault(real(place), place)
         return list(found.values())
 
     def unit_path(self):
@@ -1001,16 +1350,20 @@ class Installer:
     def drop_ins(self, service=None):
         """What to say about other files that change our unit, and '', 'unsure' or 'removed' for its protection."""
         paths = (self.service() if service is None else service).get('DropInPaths', '').split()
+        about_socket, doubt = self.socket_drop_ins()
         if not paths:
-            return '', ''
+            return about_socket, doubt
         text = f'Other files change this service: {shown(" ".join(paths))}. '
         relied_on = (*RELIED_ON, 'SystemCallFilter')
-        code, out, _ = self.systemctl('show', *(word for name in relied_on for word in ('-p', name)), UNIT, '--all',
-                                      timeout=10)
+        blocker = BLOCKS_MUSIC.partition('=')[0]
+        asked = [word for name in (*relied_on, blocker) for word in ('-p', name)]
+        code, out, _ = self.systemctl('show', *asked, UNIT, '--all', timeout=10)
         in_force = dict(line.split('=', 1) for line in out.splitlines() if '=' in line) if code == 0 else {}
         if (self.service() if service is None else service).get('LoadState') != 'loaded':
             in_force = {}  # Only defaults: these files wait for a service that is not there yet.
         removed = {name for name in relied_on if in_place(name, in_force.get(name), self.run_folder) is False}
+        if self.for_lan() and in_force.get('ProtectHome', 'tmpfs') != 'tmpfs':
+            removed.add('ProtectHome')
         # Do not blame other files for what our own older service file lacks; status names that.
         missing = self.missing_protection()
         if (any(line.startswith('SystemCallFilter=~') for line in missing)
@@ -1033,15 +1386,67 @@ class Installer:
                 if effect:
                     (removed if effect == 'removed' else unsure).add(shown(name))
         unsure -= removed
+        blocked = in_force.get(blocker) == 'yes' and not self.blocks_music()
+        if blocked:
+            unsure.discard(blocker)
+            text += (f'They set {BLOCKS_MUSIC}, which keeps the player from opening music. It will not start the next '
+                     'time. Move them away and run install again. ')
         if removed:
             text += (f'They remove protection that this service needs ({", ".join(sorted(removed))}). '
                      'Move them away and run install again. ')
         if unsure:
             text += (f'Their effect on its protection could not be confirmed ({", ".join(sorted(unsure))}). '
                      'Check that you want them. ')
-        if not removed and not unsure:
+        if not removed and not unsure and not blocked:
             text += 'All of their settings are known not to weaken its protection.'
-        return text.strip(), 'removed' if removed else 'unsure' if unsure else ''
+        return (f'{text.strip()} {about_socket}'.strip(),
+                'removed' if removed or blocked or doubt == 'removed' else 'unsure' if unsure or doubt else '')
+
+    def waiting_for_socket(self):
+        """The files that would change our socket if it were there. systemd names them only once it is.
+
+        A file that systemd would pass over for another one of the same name is listed too.
+        """
+        found = []
+        prefix = SOCKET.partition('-')[0]
+        for folder in self.unit_path():
+            for name in (f'{SOCKET}.d', f'{prefix}-.socket.d', 'socket.d'):
+                try:
+                    found += [str(folder / name / file) for file in sorted(os.listdir(folder / name))
+                              if file.endswith('.conf')]
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                except OSError:
+                    found.append(str(folder / name))  # Then its effect cannot be confirmed.
+        return found
+
+    def socket_drop_ins(self, paths=None):
+        """What to say about other files that change our socket, and '', 'unsure' or 'removed' as in drop_ins()."""
+        if paths is None:
+            paths = self.describe(SOCKET).get('DropInPaths', '').split() if os.path.lexists(self.socket) else []
+        if not paths:
+            return '', ''
+        text = f'Other files change the port for network control: {shown(" ".join(paths))}. '
+        outside, unsure = set(), set()
+        for path in paths:
+            try:
+                settings = unit_settings(Path(path).read_text(encoding='utf-8-sig'))
+            except (OSError, ValueError):
+                unsure.add(shown(path))
+                continue
+            for _, name, _ in settings:
+                if name.startswith(('Exec', 'Listen')) or name in SOCKET_CHANGES:
+                    outside.add(shown(name))
+                elif name not in SOCKET_HARMLESS:
+                    unsure.add(shown(name))
+        if outside:
+            text += (f'They open another port or run programs outside the protection of the player '
+                     f'({", ".join(sorted(outside))}). Move them away and run install again. ')
+        if unsure:
+            text += f'Their effect could not be confirmed ({", ".join(sorted(unsure))}). Check that you want them. '
+        if not outside and not unsure:
+            text += 'All of their settings are known to be harmless.'
+        return text.strip(), 'removed' if outside else 'unsure' if unsure else ''
 
     def refuse_drop_ins(self, outcome):
         """Files that take protection away also keep the player from starting, so stop before any change."""
@@ -1062,6 +1467,8 @@ class Installer:
             return ''
         if section != '[Service]':
             return 'unsure'
+        if name == 'RestrictSUIDSGID' and value.lower() in ('no', 'false', 'off', '0', 'n', 'f'):
+            return ''
         if name in RELIED_ON:  # drop_ins() already compared what is in force.
             return '' if in_place(name, in_force.get(name), self.run_folder) else 'unsure'
         if name in ('ExecStartPre', 'ExecCondition') and value:  # Then the player is not the first command.
@@ -1075,7 +1482,8 @@ class Installer:
                 or (name, value) == ('SystemCallArchitectures', 'native')):
             return ''
         if name in ('BindPaths', 'BindReadOnlyPaths'):  # May bring back what is hidden.
-            hidden = [real(path) for path in (self.run_folder, *HIDDEN)]
+            hidden = [real(path) for path in (self.run_folder, *HIDDEN,
+                                              *(HOMES if in_force.get('ProtectHome') == 'tmpfs' else ()))]
             for word in value.replace('%t', self.run_folder).split():
                 source = real(word.strip('"\'').lstrip('+-').partition(':')[0])
                 if any(source == path or path in source.parents or source in path.parents for path in hidden):
@@ -1093,34 +1501,33 @@ class Installer:
                     return 'removed'
         return 'unsure'
 
-    def mounts(self):
-        """Every mount, in the kernel's order."""
+    def mounts(self, table=None):
+        """Every mount, in the kernel's order. table: that of another process."""
         def path(field):
             return Path(os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda match: bytes([int(match[1], 8)]), field)))
         try:
-            rows = [line.split(b' ') for line in self.mountinfo.read_bytes().splitlines()]
-            result = [Mount(row[0], row[1], row[2], path(row[3]), path(row[4])) for row in rows]
-        except (OSError, IndexError):
+            rows = [line.split(b' ') for line in (table or self.mountinfo).read_bytes().splitlines()]
+            result = [Mount(row[0], row[1], row[2], path(row[3]), path(row[4]), tuple(row[5].split(b',')),
+                            row[row.index(b'-', 6) + 1]) for row in rows]
+        except (OSError, IndexError, ValueError):
             result = []
         if not result:
             raise Refused('The list of mounted drives could not be read, so folders cannot be compared safely.')
-        return result
+        return Mounts(result)
 
     def visible(self, path, mounts):
         """The mount that path is really on, following mounts stacked on or over each other."""
-        numbers = {mount.number for mount in mounts}
-        tops = [mount for mount in mounts if mount.point == Path('/') and mount.parent not in numbers - {mount.number}]
-        if not tops:
+        table = mounts if isinstance(mounts, Mounts) else Mounts(mounts)
+        if not table.top:
             raise Refused('The list of mounted drives has no root, so folders cannot be compared safely.')
-        current, seen = tops[-1], set()
+        current, seen = table.top, set()
         for folder in reversed((path, *path.parents)):
             while current.number not in seen:
-                over = [mount for mount in mounts if mount.parent == current.number and mount.point == folder
-                        and mount.number != current.number]
+                over = table.over.get((current.number, folder))
                 if not over:
                     break
                 seen.add(current.number)
-                current = over[-1]
+                current = over
         return current
 
     def within(self, inner, outer, mounts):
@@ -1170,13 +1577,28 @@ class Installer:
         place = self.visible(real(library), self.mounts()).point
         return str(place) if self.is_drive(place) else ''
 
+    def music_place(self, entry):
+        """Where the music is on its drive, as the kernel writes it, or '' without a drive.
+
+        A device number would not do: it can change from one start to the next.
+        """
+        if not entry['mount']:
+            return ''
+        library = real(entry['library'])
+        mount = self.visible(library, self.mounts())
+        try:
+            place = str(mount.base / library.relative_to(mount.point))
+        except ValueError:
+            return ''
+        return as_listed(place)
+
     def is_drive(self, place):
         try:
             return os.stat(place).st_dev != os.stat(os.path.join(place, '..')).st_dev
         except OSError:
             return False
 
-    def overlap_problems(self, library):
+    def overlap_problems(self, library, what='The music folder'):
         # Everything this tool or systemd may remove. logind empties the whole
         # runtime folder at logout.
         places = (self.root, self.unit.parent, Path(self.env.get('XDG_RUNTIME_DIR') or '/run'),
@@ -1185,8 +1607,9 @@ class Installer:
             mounts = self.mounts()
             for path in places:
                 if self.within(library, path, mounts) or self.within(path, library, mounts):
-                    return [f'The music folder {shown(library)} overlaps {shown(str(path))}, where files '
-                            'are written and removed. Choose the folder that holds only music.']
+                    return [f'{what} {shown(library)} overlaps {shown(str(path))}, where files are written and '
+                            'removed. Choose another folder'
+                            + (', one that holds only music.' if what == 'The music folder' else '.')]
         except Refused as error:
             return list(error.problems)
         return []
@@ -1206,6 +1629,11 @@ class Installer:
                 problems.append(f'{name} was not found. Install it, or give its location with --{name}.')
             elif not os.path.isfile(path) or not os.access(path, os.X_OK):
                 problems.append(f'{name} at {shown(path)} is missing or cannot be run.')
+        dead, silent = self.dead_music(entry)
+        if dead:
+            problems.append(dead)
+        if silent:
+            return problems  # Everything below would wait for the drive.
         problems += self.hidden_problems(entry)
         library = entry['library']
         if entry['mount'] and not self.is_drive(entry['mount']):
@@ -1220,7 +1648,8 @@ class Installer:
             if not os.access(library, os.R_OK | os.X_OK):
                 raise PermissionError(errno.EACCES, 'Permission denied')
         except OSError as error:
-            problems.append(f'The music folder {shown(library)} cannot be read: {error.strerror}.')
+            if not dead:
+                problems.append(f'The music folder {shown(library)} cannot be read: {error.strerror}.')
         else:
             problems += self.overlap_problems(library)
         device = entry['device']
@@ -1365,6 +1794,13 @@ class Installer:
         except (OSError, ValueError, KeyError, TypeError):
             return False
 
+    def knows_lan(self, commit):
+        """Whether a stored version has network control. An older player would refuse its options and not start."""
+        try:
+            return json.loads((self.versions / commit / 'manifest.json').read_bytes()).get('network_control') is True
+        except (OSError, ValueError, AttributeError):
+            return False
+
     def clear_build(self):
         """Delete the build folder if it carries our mark. Anything else there is not ours and stays."""
         mark = self.build_dir / SCRATCH
@@ -1432,8 +1868,14 @@ class Installer:
                               'service\'s protection could not be tested on it.')
         # As in the unit: one command, in which the check becomes the player. Here a probe
         # takes the player's place.
-        code, err = self.sandboxed(entry, '/bin/sh', '-c', START, *check_words(place, entry)[1:], sys.executable, '-I',
-                                   '-S', '-c', PROBE, str(os.stat('/proc/self/ns/net').st_ino))
+        probe = ('-I', '-S', '-c', PROBE, str(os.stat('/proc/self/ns/net').st_ino))
+        limits = ()
+        if recorded_lan(entry) and 'commit' in entry:
+            engine = self.versions / entry['commit'] / BINARY
+            if engine.is_file():  # A new version is tried again once it is built: see renew().
+                limits = ('-I', '-S', '-c', LIMITS, str(engine))
+        code, err = self.sandboxed(place, entry, '/bin/sh', '-c', start_command(entry), *check_words(place, entry)[1:],
+                                   sys.executable, *limits, *probe)
         if code != 0 and self.runtime_full():
             raise Refused(f'Your runtime folder {shown(self.run_folder)} is full, so systemd cannot start a service. '
                           'Free some space there, or log out and in again. The new version was not installed.')
@@ -1453,10 +1895,9 @@ class Installer:
             return False
         return room.f_bavail * room.f_frsize < 1 << 16 or room.f_files > 0 and room.f_favail < 16
 
-    def sandboxed(self, entry, *words):
+    def sandboxed(self, place, entry, *words):
         # Here systemd takes paths as they are: %t works only in a unit file.
-        lines = (*(line.replace('%t', self.run_folder) for line in (*SANDBOX, *SOUND[entry['sound']][0])),
-                 *drive_lines(entry, specifiers=False),
+        lines = (*(line.replace('%t', self.run_folder) for line in sandbox_lines(place, entry, specifiers=False)),
                  'ReadOnlyPaths=' + quote('-' + entry['library'], specifiers=False), 'RuntimeMaxSec=60')
         code, _, err = self.run(['systemd-run', '--user', '--wait', '--collect', '--quiet',
                                  *(word for line in lines for word in ('-p', line)), '--',
@@ -1532,6 +1973,10 @@ class Installer:
         except tarfile.TarError as error:
             raise Failed(f'The exported commit could not be unpacked: {error}') from error
         self.verify_source(source)
+        options = source / 'engine/src/local_player/mod.rs'
+        limits = options.with_name('confine.rs')  # Without limits for ffmpeg, it must not have a key.
+        knows_lan = all(path.is_file() and word in path.read_text(errors='replace') for path, word in (
+            (options, '"--lan-listener"'), (limits, '"confined-helper"')))
         # Cargo reads configuration from CARGO_HOME and from every folder above its
         # working folder. Give it an empty home and start it at the top.
         for name in ('config', 'config.toml'):
@@ -1570,7 +2015,8 @@ class Installer:
         if digest(folder / BINARY) != expected:
             raise Failed('The stored player does not match the one just built. The disk may be faulty.')
         self.write(folder / 'manifest.json', json.dumps(
-            {'commit': self.commit, 'sha256': expected, 'target': target, 'toolchain': self.pin},
+            {'commit': self.commit, 'sha256': expected, 'target': target, 'toolchain': self.pin,
+             'network_control': knows_lan},
             indent=1, sort_keys=True).encode() + b'\n')
         sync_directory(self.versions)
         self.clear_build()
@@ -1670,6 +2116,7 @@ class Installer:
             report = None
         if not isinstance(report, dict):
             report = {}
+        self.explained = err[:2000]  # The player's own words about network control, for people.
         return code == 0 and report.get('state') in ('stopped', 'playing', 'paused', 'failed'), text, report
 
     def start_failure(self):
@@ -1712,22 +2159,68 @@ class Installer:
             if good:
                 since = self.clock() if since is None else since
                 if self.clock() - since >= self.stable_seconds:
-                    return ''
+                    return self.music_failure(entry, deadline)
                 reason = f'the player did not stay healthy for {self.stable_seconds:g} seconds'
             if self.clock() >= deadline:
                 return reason
             self.sleep(self.poll_seconds)
 
+    def music_failure(self, entry, deadline=0):
+        """Why the running player cannot read its music folder, or ''. Playing itself is not tested.
+
+        An empty folder, a slow drive and one that was just removed are no fault of the
+        version, so they are said, and nothing is undone for them.
+        """
+        while True:
+            code, out, err = self.run([str(self.binary(entry)), 'player', 'list'], self.status_seconds)
+            error = err.split('\n')[0].strip()
+            if code == 0:
+                self.listed = bool(out.strip())
+                if not self.listed:
+                    self.say('The music folder is empty, or holds nothing that the player can show.')
+                return ''
+            # One error of a drive that is just waking up must not undo a good version.
+            if error in ('unsupported_kernel', 'permission_denied') or self.clock() >= deadline:
+                break
+            self.sleep(self.poll_seconds)
+        if code is None or error in BUSY:
+            self.say('The player did not read the music folder in time, so it is not known whether it can. '
+                     'Try: cassist-engine player list')
+            return ''
+        if entry['mount'] and not self.is_drive(entry['mount']):
+            self.say('The drive with the music is not there now, so it could not be read.')
+            return ''
+        cause = {
+            'unsupported_kernel': 'something keeps the service from opening files the way the player does: '
+                                  + CHECK_FAILURES[98],
+            'permission_denied': 'this user may not read it',
+            'library_io': 'the drive or the file system reports an error'}.get(
+                error, 'the player says ' + (shown(error[:80]) or 'nothing'))
+        return f'the player runs, but cannot read the music folder: {cause}'
+
     def apply(self, entry, strict=False):
+        lan, why = self.lan_verdict(entry)
+        if why:  # When an interrupted run is repaired. finish_lan_off() then proves that the port is closed.
+            self.say(f'The player starts without network control, because {why}. The key and the paired '
+                     'devices are kept.')
+        entry = {**entry, 'lan': lan}  # Whatever the record says.
         self.guard()
         self.refuse_hand_started()
         self.switch(entry['commit'])
         text = unit_text(self.current / BINARY, entry).encode()
         # First, so that no failure can leave an older process running unnoticed.
         self.save(unit_digest=RESTART_DUE)
+        if recorded_lan(entry):
+            self.write(self.socket, socket_text(self.root, recorded_lan(entry)).encode())
         self.write(self.unit, text)
+        if not recorded_lan(entry):
+            self.stop_socket()
+            self.remove_socket()
         self.manage('daemon-reload')
         self.guard()  # systemd must now have loaded this file, not another one.
+        dead, silent = self.dead_music(entry)
+        if silent:  # Only now, when no port is open any more that must not be.
+            raise Failed(dead)
         if strict:  # Before a first install, systemd did not say which files change the service.
             self.refuse_drop_ins('The version was not changed.')
         self.manage('enable', UNIT)
@@ -1742,6 +2235,16 @@ class Installer:
             raise Failed(f'The service could not start: {failure}.' if failure else str(error)) from error
         self.step('check health')
 
+    def remove_socket(self):
+        self.step('remove socket')
+        if self.ours(self.socket) and self.unlink(self.socket):
+            sync_directory(self.socket.parent)
+
+    def units_digest(self):
+        """One digest for our unit files. Without a socket it is that of the service file, as ever."""
+        port = self.socket.read_bytes() if self.socket.exists() else b''
+        return hashlib.sha256(self.unit.read_bytes() + (b'\0' + port if port else b'')).hexdigest()
+
     def as_written(self, entry):
         """Whether the files on disk are exactly what this tool writes for entry."""
         try:
@@ -1749,7 +2252,10 @@ class Installer:
             # The same folder may have been given under another name; ours() checks it.
             root = Path(json.loads(text.split(b'\n')[1].partition(b': ')[2]))
             return (self.intact(entry['commit']) and os.readlink(self.current) == f'versions/{entry["commit"]}'
-                    and text == unit_text(root / 'current' / BINARY, entry).encode())
+                    and text == unit_text(root / 'current' / BINARY, entry).encode()
+                    and (self.socket.read_bytes() == socket_text(root, recorded_lan(entry)).encode()
+                         if recorded_lan(entry) else
+                         not os.path.lexists(self.socket)))
         except (OSError, ValueError, IndexError, TypeError):
             return False
 
@@ -1762,7 +2268,7 @@ class Installer:
             if os.readlink(self.current) != f'versions/{state["active"]["commit"]}':
                 return True
             if state['unit_digest']:
-                return digest(self.unit) != state['unit_digest']
+                return self.units_digest() != state['unit_digest']
         except OSError:
             return True
         return False if self.as_written(state['active']) else None
@@ -1779,7 +2285,8 @@ class Installer:
         for folder in self.unit_path():
             if folder.name.startswith(('generator', 'transient')):
                 continue  # systemd rewrites these by itself.
-            for name in (UNIT, 'cassist-.service', 'service'):
+            for name in (UNIT, 'cassist-.service', 'service', *(
+                    (SOCKET, 'cassist-.socket', 'socket') if os.path.lexists(self.socket) else ())):
                 try:
                     if (folder / f'{name}.d').stat().st_mtime > started + 1:  # Known to about 0.01 s.
                         return True
@@ -1798,8 +2305,136 @@ class Installer:
         except (FileNotFoundError, NotADirectoryError):
             return False
 
-    def running_weakness(self):
-        """Protection that the running player visibly lacks; None if that cannot be told.
+    def key_is_open(self, lan):
+        """What would let a program in the service reach the key of the running player: a list, None if unknown.
+
+        Both are made by the player itself once it runs, so no check before the start can see
+        them. This is about programs that a music file took over. Other programs of this user
+        outside the service can reach both anyway: the kernel gives whoever started a user
+        namespace every right in it, so even a player that closed its memory can be read.
+        """
+        pid = self.service().get('MainPID', '0')
+        try:
+            # The kernel gives these files to root as long as the player keeps its memory closed.
+            memory = os.stat(self.processes / pid / 'environ').st_uid == self.uid
+            # The one that the player has, which may have been renamed since, and the one there now.
+            # If both are lost, there is no key, and the player says that it has none.
+            folder = 0
+            for path in (self.processes / pid / 'root' / Path(lan['state']).relative_to('/'), lan['state']):
+                try:
+                    folder |= stat.S_IMODE(os.lstat(path).st_mode)
+                except FileNotFoundError:
+                    pass
+        except OSError:
+            return None
+        return [what for what, is_open in (('the memory of the player', memory),
+                                           ('the folder with its key', folder & 0o300)) if is_open]
+
+    def unexpected_mounts(self, process, words, entry):
+        """The settings whose effect is missing in a running player, by its complete list of mounts.
+
+        Compared is what is there with everything that the unit gives, not with a list of
+        dangers: whatever else shows below these folders was added by another file, which
+        may be gone by now.
+        """
+        def original(path):
+            """Where the machine itself has this: the device, and the folder there."""
+            mount = self.visible(path, outside)
+            return mount.device, mount.base / path.relative_to(mount.point)
+
+        def below(path, folders):
+            return any(folder in (path, *path.parents) for folder in folders)
+        outside, inside = self.mounts(), self.mounts(process / 'mountinfo')
+        mounts_here, mounts_there = ([(mount.point, mount.device, mount.base) for mount in table]
+                                     for table in (inside, outside))
+        there = set(mounts_there)
+        devices = {mount.device for mount in outside}
+        run, lan = real(self.run_folder), '--lan-listener' in words
+        homes = {real(path) for path in self.home_folders}
+        # Each as given and without links: systemd mounts at the one or the other.
+        hidden = {path for name in (*HIDDEN, self.run_folder) for path in (Path(name), real(name))}
+        hidden |= {*homes, Path('/run/user')} if lan else set()
+        scratch = {path for name in WRITABLE_HIDDEN for path in (Path(name), real(name))}
+        own = {name: Path(words[words.index(name) + 1]) for name in ('--library', '--state') if name in words}
+        shown_folders = [*(Path('/dev') / name for name in ('null', 'zero', 'full', 'random', 'urandom', 'snd')),
+                         *(run / name for name in (RUNTIME, 'pulse', 'pipewire-0'))]
+        if entry:
+            sound = SOUND[entry['sound']][1]
+            shown_folders = [path for path in shown_folders if path.name not in {'pulse', 'pipewire-0'} - set(sound)]
+        drive = entry['mount'] if entry else ''
+        if drive.startswith('/run/'):
+            shown_folders += [Path(drive), *(own[name] for name in ('--library',) if name in own)]
+        if lan:
+            shown_folders += [self.root, *own.values()]
+        shown_folders = {*shown_folders, *map(real, shown_folders)}
+        library = real(own['--library']) if '--library' in own else None
+        # The kernel lists what was mounted later, and so reached the service from outside, after
+        # all that systemd prepared before the start. The empty folders are the last of that.
+        last = max((position for position, mount in enumerate(inside)
+                    if mount.point in hidden and mount.device not in devices), default=len(inside))
+        # The unit's own empty folders. Before 255, systemd shows a part of one again at its own
+        # place, read-only: /run/user of the empty /run, for ProtectHome=read-only. Read in the
+        # source of 252.39, 253 and 254; 255 passes over a place that was missing at first.
+        empty = {mount.device: mount.point for mount in inside if mount.point in hidden and mount.kind == b'tmpfs'
+                 and mount.base == Path('/') and mount.device not in devices}
+        read_only = {path for name in (own.get('--library'), self.root, Path(drive) if drive else None) if name
+                     for path in (name, real(name))}
+        # The player writes there, also if it is on the same drive as the music, such as a /home of its own.
+        state = {path for name in (own.get('--state'),) if name for path in (name, real(name))}
+
+        def closed(path):
+            return below(path, read_only) and not below(path, state)
+        missing = set()
+        for position, mount in enumerate(inside):
+            place = mount.point
+            same = place, mount.device, mount.base
+            later = position > last and mounts_here.count(same) <= mounts_there.count(same)
+            at_home = below(place, homes)
+            special = not at_home and below(place, hidden)
+            if self.visible(place, inside).number != mount.number:
+                continue  # Covered by a later one.
+            if place in hidden:
+                # A new empty one, not one that the machine has, such as /run in the place of /tmp.
+                expected = (mount.kind == b'tmpfs' and mount.device not in devices
+                            and (b'ro' in mount.options or place in scratch))
+            elif (mount.device in empty and mount.base != Path('/') and b'ro' in mount.options
+                  and place == empty[mount.device] / mount.base.relative_to('/')):
+                expected = True
+            elif place in shown_folders:
+                here = real(place)
+                device, base = original(here)
+                # The kernel adds '//deleted' to a folder that was made anew outside: see stale_sound().
+                expected = mount.device == device and mount.base in (base, base / 'deleted') and (
+                    b'ro' in mount.options or later or not closed(place))
+                if drive and here in (library, real(drive)):  # It may be gone, or back as another device.
+                    expected = (mount.base == base if self.is_drive(drive) else
+                                here != library or not entry['place'] or as_listed(mount.base) == entry['place'])
+            elif (drive and library and real(place) == real(drive) and not self.is_drive(drive) and entry['place']
+                  and library.is_relative_to(real(drive))):
+                # The drive was removed, but the service keeps it as long as the music folder is mounted on it.
+                # Its device can still be there, if the machine has it mounted at another place too.
+                expected = (b'ro' in mount.options
+                            and as_listed(mount.base / library.relative_to(real(drive))) == entry['place'])
+            elif special or lan and at_home:  # What is mounted in a shown folder comes with it.
+                # The service can show a drive several times, so a later one in it too: not counted here. What the
+                # unit itself mounts in these folders is always before the last empty one, /var/tmp.
+                expected = below(place, shown_folders) and same in there and (
+                    b'ro' in mount.options or position > last or not closed(place))
+            elif mount.device not in devices:
+                expected = True  # A new empty folder, or a drive that was removed: nothing that the machine has now.
+            else:  # Everywhere else: the same as the machine has there, and read-only unless it was mounted later.
+                # systemd itself leaves the kernel's own folders and unused automounts writable.
+                kernel = below(place, (Path('/proc'), Path('/sys'))) or mount.kind == b'autofs'
+                expected = (mount.device, mount.base) == original(place) and (
+                    b'ro' in mount.options or later or kernel)
+            if not expected and library and real(place) == library:
+                missing.add(MUSIC)
+            elif not expected:
+                missing.add('ProtectHome' if at_home else 'TemporaryFileSystem' if special else 'ProtectSystem')
+        return missing
+
+    def running_weakness(self, entry=None):
+        """Protection that the running player visibly lacks; None if that cannot be told. entry: what it should run.
 
         A file that weakened it may be gone by now, while the player goes on as it was
         started. What cannot be seen from outside, such as single system calls, the
@@ -1813,17 +2448,24 @@ class Installer:
             status = dict(line.split(':', 1) for line in (process / 'status').read_text().splitlines() if ':' in line)
             users = (process / 'uid_map').read_text().split()
             network = os.stat(process / 'ns/net').st_ino == os.stat('/proc/self/ns/net').st_ino
+            limits = (process / 'limits').read_text()
             rows = [line.split(' ') for line in (process / 'mountinfo').read_text().splitlines()]
             root = [row[5].split(',') for row in rows if row[4] == '/'][-1]  # The last one shows.
             os.stat(process / 'root')
             seen = [path for path in {real(path) for path in (*HIDDEN, self.run_folder)} if self.sees(process, path)]
-        except (OSError, ValueError, IndexError):
+            words = [os.fsdecode(word) for word in (process / 'cmdline').read_bytes().split(b'\0')]
+            home = '--lan-listener' in words and self.sees(process, real(self.home))
+            more = self.unexpected_mounts(process, words, entry or self.load(any_unit=True)['active'])
+        except (OSError, ValueError, IndexError, Refused):
             return None
         weak = [name for name, missing in (
             ('NoNewPrivileges', status.get('NoNewPrivs', '').strip() != '1'),
             ('SystemCallFilter', status.get('Seccomp', '').strip() != '2'),
+            ('LimitCORE', not re.search(r'^Max core file size +0 +0 ', limits, re.M)),
             ('PrivateUsers', users[2:3] != ['1']), ('PrivateNetwork', network),
-            ('ProtectSystem', 'ro' not in root), ('TemporaryFileSystem', seen)) if missing]
+            ('ProtectSystem', 'ro' not in root or 'ProtectSystem' in more),
+            ('TemporaryFileSystem', seen or 'TemporaryFileSystem' in more),
+            ('ProtectHome', home or 'ProtectHome' in more), (MUSIC, MUSIC in more)) if missing]
         return weak
 
     def stale_sound(self, entry):
@@ -1857,6 +2499,107 @@ class Installer:
                 return None
         return stale
 
+    def stale_music(self, entry):
+        """Whether the player still uses a music folder that is no longer the one there; None if that cannot be told.
+
+        A drive that was removed and came back, or a folder that was made anew, is out of
+        its reach until it restarts: it opens the folder once, and the service may keep the
+        mount from its start.
+        """
+        pid = self.service().get('MainPID', '0')
+        library = Path(entry['library'])
+        try:
+            try:  # Opened, because only that mounts a drive again that the computer mounts on demand.
+                fd = os.open(library, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    now = os.fstat(fd)
+                finally:
+                    os.close(fd)
+            except PermissionError:
+                now = os.stat(library)
+        except OSError:
+            return False  # Not there now: see missing_music().
+        if pid == '0':
+            return None
+        process = self.processes / pid
+        try:
+            os.stat(process / 'root')
+            # Followed from here, a link leads to the folder of the machine. Then what comes below decides.
+            if not os.path.samestat(os.stat(process / 'root' / library.relative_to('/')), now):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            return True if os.path.lexists(process / 'root') else None
+        except OSError:
+            return None
+        known = [self.run_folder + '/' + RUNTIME, *([recorded_lan(entry)['state']] if recorded_lan(entry) else [])]
+        try:
+            known = [os.stat(path) for path in known if os.path.exists(path)]
+            folders = [found for found in (os.stat(process / 'fd' / name) for name in os.listdir(process / 'fd'))
+                       if stat.S_ISDIR(found.st_mode)]
+        except OSError:
+            # With network control the player closes this list. The unit then mounts the music folder,
+            # and that mount follows a folder that is renamed, so there is none at its place any more.
+            try:
+                places = {mount.point for mount in self.mounts(process / 'mountinfo')}
+            except Refused:
+                return None
+            return bool(recorded_lan(entry)) and not places & {library, real(library)}
+        others = [found for found in folders if not any(os.path.samestat(found, one) for one in known)]
+        return bool(others) and not any(os.path.samestat(found, now) for found in others)
+
+    def left_behind(self):
+        """What only a program that took over the player would leave where it may write: a list of sentences.
+
+        Neither the player nor this tool makes such files, or opens that folder to others.
+        """
+        found, folders = [], [Path(self.run_folder, RUNTIME), *map(Path, self.lan_folders())]
+        for folder in folders:
+            try:
+                if folder in map(Path, self.lan_folders()) and stat.S_IMODE(os.lstat(folder).st_mode) & 0o077:
+                    # As the player keeps it once there is a key. Without one, it would take that for a broken copy.
+                    mode = 400 if os.path.lexists(folder / 'identity') else 700
+                    found.append(f'{shown(str(folder))}, which can hold the key for network control, is open to other '
+                                 f'accounts of this computer. Close it: chmod {mode} {shlex.quote(str(folder))}')
+                for place, _, names in os.walk(folder):
+                    for name in names:
+                        info = os.lstat(os.path.join(place, name))
+                        if stat.S_ISREG(info.st_mode) and info.st_mode & (stat.S_ISUID | stat.S_ISGID):
+                            found.append(f'{shown(os.path.join(place, name))} is a program that runs with your rights '
+                                         'for whoever starts it. The player never makes one, so something may have '
+                                         'taken it over. Do not run it. Stop the player and ask for help.')
+            except OSError:
+                pass  # Closed by the player, or gone.
+        return found
+
+    def dead_music(self, entry):
+        """(what to say if the music's drive is still shown but cannot be read, whether it gave no answer at all)."""
+        code, _, _ = self.run([sys.executable, '-I', '-S', '-c', READ_MUSIC, entry['library'],
+                               str(self.block_devices), str(self.mountinfo)], self.music_seconds, leave=True)
+        if code is None:
+            return (f'The drive with the music gave no answer within {self.music_seconds:g} seconds. Check the drive, '
+                    'or the network if the music is on another computer. Then try again.'), True
+        if code not in (3, 4):
+            return '', False
+        cause = ('was pulled out or switched off, although the computer still shows its folders' if code == 3 else
+                 'cannot be read. It may have been pulled out, or it may be broken')
+        return (f'The drive with the music {cause}. Stop the player: systemctl --user stop {UNIT}. Then unmount the '
+                f'drive, connect and mount it again, and start the player: systemctl --user start {UNIT}'), False
+
+    def refuse_silent_music(self, entry):
+        """Before anything else looks at the music: that would wait for a drive that hangs, without end."""
+        dead, silent = self.dead_music(entry)
+        if silent:
+            raise Refused(dead)
+
+    def missing_music(self, entry):
+        """What to say if the music, or its drive, is not there now."""
+        if entry['mount'] and not self.is_drive(entry['mount']):
+            return ('The drive with the music is not there now. Connect it. If the player does not play from it then, '
+                    f'restart the player: systemctl --user restart {UNIT}')
+        if not os.path.isdir(entry['library']):
+            return 'The music folder is not there now. Put it back, or run install with another one.'
+        return ''
+
     def process_start(self, pid):
         """When a process started, on the clock that files use, or None."""
         try:
@@ -1865,13 +2608,31 @@ class Installer:
             return None
         return time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + ticks / os.sysconf('SC_CLK_TCK')
 
+    def for_lan(self):
+        """Whether the installed service file starts the player with network control."""
+        try:
+            return '"--lan-listener"' in self.unit.read_text()
+        except (OSError, ValueError):
+            return False
+
+    def blocks_music(self):
+        """Whether the installed service file is from before a setting was removed that blocked every music file."""
+        try:
+            return BLOCKS_MUSIC in self.unit.read_text().splitlines()
+        except (OSError, ValueError):
+            return False
+
     def missing_protection(self):
         """The protection lines that the installed service file does not have, from before they were added."""
         try:
             lines = self.unit.read_text().splitlines()
         except (OSError, ValueError):
             return []
-        missing = [line for line in SANDBOX if line not in lines]
+        wanted = [*SANDBOX]
+        if self.for_lan():
+            wanted[wanted.index('ProtectHome=read-only')] = LAN_SANDBOX[0]
+            wanted += [LAN_SANDBOX[1], *LAN_HOMES]
+        missing = [line for line in wanted if line not in lines]
         if lines and not any(line.startswith('ExecStart=') and f'"{CHECK_NAME}"' in line for line in lines):
             missing.append('the check and the player as one command, without which the player gets no separate network')
         return missing
@@ -1879,24 +2640,26 @@ class Installer:
     def applied(self, entry):
         """Whether everything already matches, so a repeat need not stop the music."""
         return (self.as_written(entry) and self.load()['unit_digest'] != RESTART_DUE
-                and not self.started_before_a_change() and not self.stale_sound(entry)
-                and not self.running_weakness()
+                and not self.started_before_a_change() and not self.stale_sound(entry) and not self.stale_music(entry)
+                and not self.running_weakness(entry)
                 and self.service().get('NeedDaemonReload') == 'no'
+                and (not recorded_lan(entry) or self.describe(SOCKET).get('ActiveState') == 'active')
                 and self.systemctl('is-enabled', UNIT)[0] == 0 and not self.healthy(entry, fresh=False))
 
     def remove_service(self):
         units = self.guard(removing=True)
         self.step('systemctl stop')
+        self.stop_socket()  # First, or a connection could start the player again.
         self.systemctl('stop', UNIT, timeout=120)
         self.confirm_stopped()
         # Links and files are removed here, not with systemctl disable, which fails
         # when the file has gone or systemd no longer looks in its folder.
         self.remove_links(units)
         self.step('remove unit')
-        for unit in {real(path): path for path in (self.unit, self.default_unit, *units)}.values():
+        for unit in {real(path): path for path in self.places(units)}.values():
             # The folder may be new, or its files replaced, since the first check.
             self.hold(unit.parent)
-            self.remove_unfinished(unit.with_name(f'.{UNIT}.tmp'))
+            self.remove_unfinished(unit.with_name(f'.{unit.name}.tmp'))
             if self.ours(unit) and self.unlink(unit):
                 sync_directory(unit.parent)
         self.manage('daemon-reload')
@@ -1907,6 +2670,22 @@ class Installer:
         self.unlink(self.root / '.current.tmp')
         if self.current.is_symlink():
             self.unlink(self.current)
+
+    def places(self, units):
+        """Every place where a unit of ours can be, the sockets first."""
+        services = dict.fromkeys(path.with_name(UNIT) for path in (self.unit, self.default_unit, *units))
+        return [*(path.with_name(SOCKET) for path in services), *services]
+
+    def stop_socket(self):
+        """Stop the socket. What is not there needs no stop.
+
+        This alone does not close the port: a running player has its own copy of it and still answers.
+        """
+        if self.describe(SOCKET).get('ActiveState', 'inactive') not in ('inactive', 'failed'):
+            self.systemctl('stop', SOCKET, timeout=60)
+            if self.describe(SOCKET).get('ActiveState') not in ('inactive', 'failed'):
+                raise Failed(f'{SOCKET} did not stop, or systemd did not confirm it, so the port for network control '
+                             'may still be open.')
 
     def remove_unfinished(self, path):
         """Remove a unit file whose writing was interrupted, if it can be ours."""
@@ -1922,7 +2701,7 @@ class Installer:
     def remove_links(self, units):
         """Returns how many were removed."""
         count = 0
-        for unit in (self.unit, self.default_unit, *units):
+        for unit in self.places(units):
             self.hold(unit.parent)
             for link in self.links(unit):
                 self.step('remove link')
@@ -1933,11 +2712,11 @@ class Installer:
 
     def links(self, unit):
         """The links that make systemd start our unit, even dangling; refuse any that are not ours."""
-        found = [folder / UNIT for pattern in ('*.wants', '*.requires') for folder in unit.parent.glob(pattern)
-                 if os.path.lexists(folder / UNIT)]
+        found = [folder / unit.name for pattern in ('*.wants', '*.requires') for folder in unit.parent.glob(pattern)
+                 if os.path.lexists(folder / unit.name)]
         for link in found:
-            if not link.is_symlink() or real(link) not in (real(unit), real(self.unit)):
-                raise Refused(f'{shown(str(link))} enables another {UNIT}, which this tool did not create.')
+            if not link.is_symlink() or real(link) not in (real(unit), real(self.unit.with_name(unit.name))):
+                raise Refused(f'{shown(str(link))} enables another {unit.name}, which this tool did not create.')
         return found
 
     # The command: a link in ~/.local/bin to the current program, for typing by hand.
@@ -2088,8 +2867,8 @@ class Installer:
     def confirm_stopped(self):
         service = self.service()
         if service.get('ActiveState') not in ('inactive', 'failed') or service.get('MainPID') != '0':
-            raise Failed('The player service did not stop, or systemd did not confirm it. '
-                         'Removal is not finished.')
+            raise Failed('The player service did not stop, or systemd did not confirm it.'
+                         + (' Removal is not finished.' if self.removing else ''))
         group = service.get('ControlGroup')
         if group:
             try:
@@ -2112,7 +2891,7 @@ class Installer:
         self.apply(active)
         reason = self.healthy(active)
         self.save(active=active, previous=state['previous'], pending=None,
-                  unit_digest=RESTART_DUE if reason else digest(self.unit))
+                  unit_digest=RESTART_DUE if reason else self.units_digest())
         if reason:
             return False, f'Version {active["commit"][:12]} was put back, but {reason}.'
         return True, f'Version {active["commit"][:12]} was put back and is healthy.'
@@ -2131,23 +2910,31 @@ class Installer:
     def usable(self, entry):
         return bool(entry) and self.intact(entry['commit'])
 
-    def settle(self):
-        """Repair an interrupted run before checking anything a new version needs."""
-        if not self.load()['pending']:
-            return True
-        problems = self.machine_problems() or self.manager_problems()
-        if problems:
-            raise Refused(*problems)
-        with self.locked():
-            self.guard()
-            return self.recover()
+    def settle(self, lan=True):
+        """Repair an interrupted run before checking anything a new version needs, and close a port that must not be."""
+        state, worked = self.load(), True
+        if state['pending']:
+            problems = self.machine_problems() or self.manager_problems()
+            if problems:
+                raise Refused(*problems)
+            # Not before lan off, which must close the port in any case: apply() looks again, after that.
+            if lan and state['active'] and state['pending'] != UNINSTALL:
+                self.refuse_silent_music(state['active'])
+            with self.locked():
+                self.guard()
+                worked = self.recover()
+        if lan:
+            self.finish_lan_off()
+        return worked
 
     def recover(self):
         """With the lock held, settle what an interrupted run left. Returns whether that worked."""
         state, worked = self.load(), True
         if state['pending'] == UNINSTALL:
             self.say('Finishing an uninstall that was interrupted.')
-            self.remove_files()
+            kept = self.lan_folders()
+            self.remove_files(delete=kept if state['delete_pairings'] else ())
+            self.say_kept(kept)
             return True
         if state['pending'] and state == self.given_up:
             worked = False  # It just failed; do not make the owner wait for the same failure.
@@ -2163,8 +2950,11 @@ class Installer:
         self.tidy()
         return worked
 
-    def activate(self, target):
-        """Switch to target, or put the active version back. The state write is the commit point."""
+    def activate(self, target, confirm=lambda: ''):
+        """Switch to target, or put the active version back. The state write is the commit point.
+
+        confirm() gives a further reason to go back, or ''.
+        """
         if not self.intact(target['commit']):
             raise Failed(f'The stored version {target["commit"][:12]} is missing or damaged.')
         before = self.load()
@@ -2172,11 +2962,12 @@ class Installer:
         try:
             self.save(pending=target)
             self.apply(target, strict=True)
-            reason = self.healthy(target)
+            reason = self.healthy(target) or confirm()
             if reason:
                 raise Failed(f'Version {target["commit"][:12]} did not start properly: {reason}.')
-            self.save(active=target, pending=None, unit_digest=digest(self.unit),
-                      previous=before['previous'] if old in (None, target) else old)
+            self.save(active=target, pending=None, unit_digest=self.units_digest(),
+                      lan_off=None if recorded_lan(target) else self.load()['lan_off'],
+                      previous=before['previous'] if old is None or but_for_lan(old, target) else old)
         except BaseException as error:
             with shielded():
                 self.say('The change did not finish. Putting things back.')
@@ -2199,9 +2990,11 @@ class Installer:
 
     def deploy(self, settings, expected=None):
         self.commit = self.head()
-        self.require_exception(self.commit)
         self.preflight(settings, source=True)
-        entry = {**settings, 'commit': self.commit}
+        entry = {**settings, 'commit': self.commit, 'place': self.music_place(settings)}
+        if not lan_fits(entry):
+            raise Refused('Network control is on, and it is not possible with a sound server: that could be used to '
+                          'reach its key. Use a plughw: device, or run lan off first.')
         self.refuse_drop_ins('The new version was not installed.')
         self.rehearse(entry)
         version = f'Version {self.commit[:12]}'
@@ -2214,6 +3007,8 @@ class Installer:
                 changed, doubt = self.drop_ins()
                 self.say(f'{version} is already installed and running.' + ('' if doubt else ' Nothing to do.'))
             else:
+                if state['active']:
+                    self.say('The player will be restarted, so the music stops for a moment.')
                 self.renew(entry)
                 changed, _ = self.drop_ins()
                 self.say(f'{version} is installed and healthy. ffmpeg and aplay can run inside the service. '
@@ -2234,7 +3029,15 @@ class Installer:
         try:
             if new:
                 self.build()
-            self.activate(entry)
+            if recorded_lan(entry) and not self.knows_lan(entry['commit']):
+                raise Failed('This version has no network control, which is on now. Run lan off first. '
+                             'The installed version was not changed.')
+            if recorded_lan(entry) and new:  # Its own limits for ffmpeg could not be tried before it was built.
+                try:
+                    self.rehearse(entry)
+                except Refused as error:
+                    raise Failed(f'{error} To install it without network control, run lan off first.') from error
+            self.activate(entry, confirm=lambda: self.exposed(entry))
         except Failed:
             state = self.load()
             kept = {state[key]['commit'] for key in ('active', 'previous') if state[key]}
@@ -2285,8 +3088,10 @@ class Installer:
         library = os.path.abspath(library) if library else ''
         self.allow_sound_server = allow_sound_server
         active = self.load()['active'] or {}
+        if library:
+            self.refuse_silent_music({'library': library})
         self.deploy({'library': library, 'device': device, 'mount': self.drive(library) if library else '',
-                     'sound': active['sound'] if active.get('device') == device else '',
+                     'sound': active['sound'] if active.get('device') == device else '', 'lan': recorded_lan(active),
                      'ffmpeg': tool('ffmpeg', ffmpeg), 'aplay': tool('aplay', aplay)})
 
     def installed(self):
@@ -2302,23 +3107,25 @@ class Installer:
         if self.load()['pending'] != UNINSTALL:
             self.settle()
         state = self.installed()
-        self.deploy({name: state['active'][name] for name in (*SETTINGS, 'mount', 'sound')}, state)
+        self.deploy({name: state['active'][name] for name in (*SETTINGS, 'mount', 'sound', 'lan')}, state)
 
     def rollback(self):
-        """Needs no permission, network or git: both versions are already installed."""
+        """Needs no network or git: both versions are already installed."""
         self.linux_only()
         state = self.load()
         if state['pending'] not in (None, UNINSTALL) and state['active']:
             worked = self.settle()
             # Only an interrupted rollback continues. Undoing any other change is
             # already what was asked for; going back once more would be too far.
-            if state['pending'] != state['previous']:
+            if not but_for_lan(state['pending'], state['previous']):
                 if worked:
                     self.say('The interrupted change was undone. Run rollback again only to go back one version more.')
                     return
                 if self.usable(state['active']) or not self.usable(state['previous']):
                     raise Failed(f'The interrupted change could not be undone. {self.advice(self.load())}'.strip())
                 self.say('Going back one version more, because the active one is damaged.')
+        else:
+            self.finish_lan_off()
         state = self.installed()
         target = state['previous']
         if not target:
@@ -2327,13 +3134,21 @@ class Installer:
             raise Refused(f'The earlier version {target["commit"][:12]} is missing or damaged. '
                           'To use it, check out that commit and run install. A tool older than this one cannot '
                           'manage this install, so run uninstall from this checkout first.')
+        self.refuse_silent_music(target)
+        # Going back never opens a port that is closed now.
+        lan = recorded_lan(state['active'])
+        lost = lan and not (self.knows_lan(target['commit']) and target['sound'] == 'direct')
+        target = {**target, 'lan': None if lost else lan, 'place': target['place'] or self.music_place(target)}
         self.preflight(target)
         self.refuse_drop_ins('The version was not changed.')
+        if lost:
+            self.close_unasked(state, 'that version, or its sound device, does not allow it')
+            state = self.installed()
         with self.locked():
             self.guard()
             self.unchanged(state)
             self.recover()
-            self.activate(target)
+            self.activate(target, confirm=lambda: self.exposed(target))
             self.say(f'Went back to version {target["commit"][:12]}. '
                      + ('Run rollback again to undo this.' if self.usable(state['active']) else
                         'The version it replaced is damaged, so rollback cannot undo this.')
@@ -2343,6 +3158,413 @@ class Installer:
             if changed:
                 self.say(changed)
             self.add_command(target)
+
+    # Network control
+
+    def lan(self, action, address=None, port=None):
+        self.linux_only()
+        if self.load()['pending'] != UNINSTALL:
+            self.settle(lan=action != 'off')
+        state = self.installed()
+        if action == 'off':
+            self.lan_off(state)
+        else:
+            self.lan_on(state, address, port)
+
+    def lan_on(self, state, address, port):
+        if not LAN_OFFERED:
+            raise Refused('Network control is not offered yet: the player cannot yet keep aplay, which plays '
+                          'the sound, away from its key.')
+        active = state['active']
+        normal = lan_address(address, port)
+        try:
+            usual = str(ipaddress.ip_address(address))
+        except ValueError:
+            usual = address
+        if not normal and usual != address and lan_address(usual, port):
+            raise Refused(f'Write the address in its usual form: {usual}')
+        if not normal:
+            raise Refused(f'{shown(str(address))} with port {port} cannot be used. Give one private address of this '
+                          'machine, such as 192.168.1.20, and a port from 1024 to 65535. IPv6 addresses that begin '
+                          'with fe80 change with the network device, so they cannot be used either.')
+        for network, reason in UNREACHABLE.items():
+            if ipaddress.ip_address(normal) in ipaddress.ip_network(network):
+                raise Refused(f'{normal} cannot be used: {reason}. Give the address that other devices use, such as '
+                              '192.168.1.20.')
+        last = self.load()['lan_off']
+        if last and not last['proven']:
+            raise Refused('Network control was turned off, but its last port is not known to be closed. '
+                          + self.port_doubt(last))
+        if active['sound'] != 'direct':
+            raise Refused('Network control needs a sound card that the player uses directly. '
+                          f'{shown(active["device"])} plays, or may play, through a sound server. That can be made to '
+                          'load program code outside the protection of the player, and so reach the key for network '
+                          'control. '
+                          + self.direct_devices(active) + ' Run install with such a device, then lan on again.')
+        self.require_protection()
+        if not self.knows_lan(active['commit']):
+            raise Refused('The installed version has no network control. Run upgrade first.')
+        current = recorded_lan(active)
+        folder = current['state'] if current else next(iter(self.lan_folders()), None)
+        self.refuse_silent_music(active)
+        entry = {**active, 'place': self.music_place(active), 'lan': {'address': normal, 'port': port,
+                                   'state': folder or str(self.base('XDG_STATE_HOME', '.local/state')
+                                                          / 'cassist-player')}}
+        problems = self.address_problems(recorded_lan(entry), current) + self.folder_problems(entry)
+        if problems:
+            raise Refused(*problems)
+        self.preflight(entry)
+        self.rehearse(entry)
+        with self.locked():
+            self.guard()
+            self.unchanged(state)
+            self.recover()
+            if active == entry and os.path.isdir(recorded_lan(entry)['state']) and self.applied(entry):
+                self.say('Network control is already on there. Nothing to do.')
+                return
+            self.make_state_folder(Path(recorded_lan(entry)['state']))
+            self.activate(entry, confirm=lambda: self.lan_failure(entry))
+        self.say(f'Network control is on at https://{self.host(normal)}:{port}. Keep this address the same, for '
+                 'example with a reservation in your router. This tool does not change a firewall. To pair a device, '
+                 'run: cassist-engine player pair')
+
+    def require_protection(self):
+        """The key depends on what the unit hides, so nothing about the installed service may be in doubt."""
+        problems = []
+        if self.missing_protection():
+            problems.append('The installed service lacks some protection. Run install again first.')
+        changed, doubt = self.drop_ins()
+        if doubt:
+            problems.append(changed)
+        if not os.path.lexists(self.socket):  # Before the player is touched. activate() checks what systemd says.
+            changed, doubt = self.socket_drop_ins(self.waiting_for_socket())
+            if doubt:
+                problems.append(changed)
+        weak = self.running_weakness()
+        if self.service().get('ActiveState') != 'active' or weak is None:
+            problems.append('The player does not run, or its protection could not be examined. Run status first.')
+        elif weak:
+            problems.append(f'The player that runs now lacks protection ({", ".join(weak)}). Run install again first.')
+        if problems:
+            raise Refused(*problems, 'Network control was not turned on.')
+
+    def close_port(self, state):
+        """Turn network control off and prove it: ('' or why the port may be open, '' or why the player does not run,
+        whether there was anything to turn off).
+
+        The player must stop for that: it has its own copy of the open port. The wish is
+        recorded first, so that the next command finishes it if this one is interrupted.
+        """
+        active, lan = state['active'], recorded_lan(state['active']) or state['lan_off']
+        reason = ''
+        with self.locked():
+            self.guard()
+            self.unchanged(state)
+            due = (bool(recorded_lan(active)) or os.path.lexists(self.socket) or state['unit_digest'] == RESTART_DUE
+                   or self.describe(SOCKET).get('ActiveState', 'inactive') not in ('inactive', 'failed'))
+            if due:
+                if lan:
+                    self.save(lan_off={'address': lan['address'], 'port': lan['port'], 'proven': False})
+                self.stop_socket()  # First, or a connection could start the player again.
+                self.systemctl('stop', UNIT, timeout=120)
+                try:
+                    self.confirm_stopped()
+                except Failed as error:
+                    raise Failed(f'{error} The port for network control may still be open.') from error
+                entry = {**active, 'lan': None}
+                self.save(active=entry, unit_digest=RESTART_DUE)
+                try:
+                    if self.intact(active['commit']):
+                        self.apply(entry)
+                        reason = self.healthy(entry)
+                    else:
+                        self.remove_socket()
+                        self.manage('daemon-reload')
+                        reason = self.damaged(self.load())
+                except (Failed, Refused, OSError) as error:
+                    reason = str(error)
+                if not reason:
+                    self.save(unit_digest=self.units_digest())
+            doubt = self.port_doubt(lan) if lan else ''
+            if lan:
+                self.save(lan_off={'address': lan['address'], 'port': lan['port'], 'proven': not doubt})
+        return doubt, reason, due
+
+    def lan_off(self, state):
+        doubt, reason, due = self.close_port(state)
+        if reason:
+            raise Failed(f'Network control is off{f". {doubt} Also," if doubt else " and its port is closed, but"} '
+                         f'the player did not start again properly: {reason} Run status.')
+        if doubt:
+            raise Failed(f'Network control is off. {doubt}')
+        self.say(f'Network control is {"" if due else "already "}off'
+                 + (f' and its port is closed: {self.proof}. The key and the paired devices were kept.'
+                    if self.load()['lan_off'] else '.'))
+
+    def finish_lan_off(self):
+        """Close a port that must not be open, before any command goes on: see lan_verdict()."""
+        state = self.load()
+        if state['pending'] or not state['active']:
+            return
+        port = state['lan_off']
+        if port and not port['proven']:
+            self.close_unasked(state, 'turning it off has started and is not finished')
+        elif recorded_lan(state['active']):
+            why = self.lan_verdict(state['active'])[1]
+            if why:
+                self.close_unasked(state, why)
+
+    def close_unasked(self, state, why):
+        """Close the port because it must not be open, and say so before and after."""
+        problems = self.machine_problems() or self.manager_problems()
+        if problems:
+            raise Refused(*problems)
+        self.say(f'Network control is turned off now, because {why}. The music stops for a moment. The key and the '
+                 'paired devices are kept.')
+        doubt, reason, _ = self.close_port(state)
+        lan = self.load()['lan_off']
+        self.say(f'Network control is off. {doubt or f"Its port is closed: {self.proof}."} '
+                 f'Only this command turns it on again, once that is possible: lan on --address {lan["address"]} '
+                 f'--port {lan["port"]}')
+        if reason:
+            self.say(f'The player did not start again properly: {reason}')
+
+    def port_state(self, lan):
+        """Really connects: 'open', 'closed', 'no address' if this machine does not have it now, or what went wrong."""
+        with socket.socket(socket.AF_INET6 if ':' in lan['address'] else socket.AF_INET, socket.SOCK_STREAM) as test:
+            test.settimeout(3)
+            try:
+                # From the same address, so that this never asks another device that has the address now.
+                test.bind((lan['address'], 0))
+                test.connect((lan['address'], lan['port']))
+            except OSError as error:
+                return {errno.ECONNREFUSED: 'closed', errno.EADDRNOTAVAIL: 'no address'}.get(
+                    error.errno, error.strerror or str(error))
+        return 'open'
+
+    def port_doubt(self, lan):
+        """'' if nothing answers at the port of network control any more, else what to say about it."""
+        where, state = f'{self.host(lan["address"])} port {lan["port"]}', self.port_state(lan)
+        if state == 'closed':
+            self.proof = 'a connection was refused just now'
+            return ''
+        users = self.port_users(lan) if state in ('open', 'no address') else None
+        if state == 'no address' and users == []:
+            self.proof = 'this machine does not have that address now, and nothing waits for connections there'
+            return ''
+        if state == 'open' or users:
+            who = ', '.join(name for name in users or () if name)
+            return (f'Something still answers at {where}{who and ": " + who}. It is not the player of this install, '
+                    'which was stopped. '
+                    f'To find it: ss -ltnp "sport = :{lan["port"]}"')
+        return (f'It could not be tested whether {where} is closed: '
+                + ('this machine does not have that address now' if state == 'no address' else state) + '.')
+
+    def port_users(self, lan):
+        """The names of the programs that wait for connections there, '' for one of another user; None if unknown."""
+        address = ipaddress.ip_address(lan['address'])
+        every = ipaddress.ip_address('::')
+        wanted = ({'tcp': {address, ipaddress.ip_address('0.0.0.0')},
+                   'tcp6': {every, ipaddress.ip_address(f'::ffff:{address}')}} if address.version == 4 else
+                  {'tcp6': {address, every}})
+        # The kernel writes each group of four bytes as one number.
+        names = {name: {b''.join(part[::-1] if sys.byteorder == 'little' else part for part in
+                                 (item.packed[at:at + 4] for at in range(0, len(item.packed), 4))).hex().upper()
+                        + f':{lan["port"]:04X}' for item in items} for name, items in wanted.items()}
+        sockets = set()
+        try:
+            for name, places in names.items():
+                for line in (self.processes / 'self/net' / name).read_text().splitlines()[1:]:
+                    words = line.split()
+                    if words[1] in places and words[3] == '0A':
+                        sockets.add(f'socket:[{words[9]}]')
+        except (OSError, IndexError):
+            return None
+        found = {}
+        for link in self.processes.glob('[1-9]*/fd/*') if sockets else ():
+            try:
+                target = os.readlink(link)
+                if target in sockets:
+                    found[target] = shown((link.parents[1] / 'comm').read_text().strip())
+            except OSError:
+                pass
+        return sorted(set(found.values())) + [''] * bool(sockets - set(found))
+
+    def lan_report(self, lan, active_state, player):
+        """What is wrong with network control, for status: the owner turned it on, so it should run."""
+        port, unit = self.port_state(lan), self.describe(SOCKET)
+        where = f'{self.host(lan["address"])} port {lan["port"]}'
+        if port == 'no address':
+            return [f'Network control cannot be reached: this machine does not have the address {lan["address"]} now. '
+                     'If it was given a new one, either give it the old one again, for example with a reservation in '
+                     'your router, or run: lan on --address NEW. The pairings stay valid. With a new address, enter it '
+                     'on each device; in Home Assistant, choose Reconfigure, which needs a new code.']
+        self.say(f'Port of network control, tried just now from this machine: {where} is '
+                 + {'open': 'open', 'closed': 'closed'}.get(port, f'in an unknown state: {port}') + '.')
+        again = f'systemctl --user reset-failed {SOCKET}; systemctl --user restart {UNIT}'
+        if unit.get('ActiveState') == 'failed':
+            result = unit.get('Result', '')
+            cause = ('something else answers there. To find it: '
+                     f'ss -ltnp "sport = :{lan["port"]}". Stop it' if port == 'open' else
+                     'there were too many attempts in a short time. Wait a minute' if result.endswith('limit-hit') else
+                     f'the cause is not known ({shown(result) or "no answer"}). See: journalctl --user -u {SOCKET}')
+            return [f'systemd could not keep that port open for the player: {cause}. Then run, which stops the music '
+                     f'for a moment: {again}']
+        if active_state != 'active':
+            self.say('It is closed while the player cannot start, and opens again together with the player.')
+            return []
+        report = player.get('lan')
+        report = report if isinstance(report, dict) else {}
+        unshut = self.key_is_open(lan) if report.get('state') == 'running' else []
+        if unshut:
+            return [f'The key of the running player is not closed to programs in the service ({", ".join(unshut)}). '
+                    'Run lan off.']
+        if report.get('state') == 'running' and port == 'open':
+            self.say('Network control runs. This does not show whether other devices get through a firewall.')
+            return []
+        if report.get('state') == 'running':
+            return ['The player says that network control runs, but it cannot be reached. Try again. If this stays, '
+                    f'run, which stops the music for a moment: {again}']
+        if report.get('state') in ('starting', 'failed') and self.explained.strip():
+            return [shown(line) for line in self.explained.strip().splitlines()]
+        return ['The player did not say that network control runs '
+                f'({shown(str(report.get("reason") or report.get("state") or "no answer"))}).']
+
+    @staticmethod
+    def host(address):
+        return f'[{address}]' if ':' in address else address
+
+    def address_problems(self, lan, current):
+        """This machine must have the address, and the port must be free. Nothing listens here, not even briefly."""
+        address, port = lan['address'], lan['port']
+        family = socket.AF_INET6 if ':' in address else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as test:
+            try:
+                test.connect((address, 9))  # Sends nothing. Only an address for all devices is not allowed here.
+            except PermissionError:
+                return [f'{address} is the address for all devices of a network, not that of this machine.']
+            except OSError:
+                pass
+        for number in (0, port):
+            if number and current and (current['address'], current['port']) == (address, port):
+                continue  # Our own socket has it now.
+            with socket.socket(family, socket.SOCK_STREAM) as test:
+                # As systemd does: what is left of a finished connection does not take the port.
+                test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    test.bind((address, number))
+                except OSError as error:
+                    if error.errno == errno.EADDRNOTAVAIL:
+                        return [f'This machine does not have the address {address}. "ip address" lists its addresses.']
+                    if error.errno == errno.EADDRINUSE:
+                        return [f'Another program uses port {port} at {address}. Stop it, or use another --port.']
+                    return [f'{address} port {port} cannot be used: {error.strerror}.']
+        return []
+
+    def folder_problems(self, entry):
+        """The folder for the key and the pairings must be private, ours, and apart from everything else."""
+        folder = Path(recorded_lan(entry)['state'])
+        problems = self.overlap_problems(str(folder), 'The folder for the key of network control')
+        try:
+            mounts = self.mounts()
+            if self.within(folder, entry['library'], mounts) or self.within(entry['library'], folder, mounts):
+                problems.append(f'{shown(str(folder))}, for the key of network control, overlaps the music folder.')
+        except Refused as error:
+            problems += error.problems
+        if any(hidden in (real(folder), *real(folder).parents) for hidden in self.hidden_folders):
+            problems.append(f'{shown(str(folder))} is in a folder that is emptied, so it cannot hold a key.')
+        try:
+            info = os.lstat(folder)
+            # Mode 0400 is how the running player closes it, and how a crash leaves it.
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) not in (0o700, 0o400)):
+                problems.append(f'{shown(str(folder))} exists, but is not a private folder of yours.')
+            elif set(os.listdir(folder)) - LAN_FOLDERS:
+                problems.append(f'{shown(str(folder))} holds files that are not from the player. Move them away.')
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            problems.append(self.blocked(error))
+        return problems
+
+    def make_state_folder(self, folder):
+        self.step('make state folder')
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            return  # Judged before. The player judges it again, and makes what is in it.
+        sync_directory(folder.parent)
+
+    def lan_failure(self, entry, needed=True):
+        """Wait until the player says that network control runs. Returns why it does not, or ''.
+
+        If it is not needed, only what would expose the key counts: the music goes on without network control.
+        """
+        deadline = self.clock() + self.lan_seconds
+        while True:
+            opened = self.describe(SOCKET)
+            _, _, report = self.probe(entry, self.status_seconds)
+            shown_lan = report.get('lan')
+            shown_lan = shown_lan if isinstance(shown_lan, dict) else {}
+            if shown_lan.get('state') == 'running':
+                # The check at the start has passed, or the player would not run. Look from outside too.
+                weak = self.running_weakness(entry)
+                if weak != []:
+                    return ('the protection of the running player could not be confirmed '
+                            f'({", ".join(weak or ["no answer"])})')
+                unshut = self.key_is_open(recorded_lan(entry))
+                return ('' if unshut == [] else 'the key of the running player is not closed to programs in the '
+                        f'service ({", ".join(unshut or ["no answer"])})')
+            failed = opened.get('ActiveState') == 'failed'
+            if failed or shown_lan.get('state') == 'failed' or self.clock() >= deadline:
+                reason = (f'{SOCKET} failed. For details: journalctl --user -u {SOCKET}' if failed else
+                          'network control does not run '
+                          f'({shown(str(shown_lan.get("reason") or "no answer yet"))})')
+                if needed:
+                    return reason
+                self.say(f'The player runs, but without network control: {reason}. Run status.')
+                return ''
+            self.sleep(self.poll_seconds)
+
+    def exposed(self, entry):
+        """Why a version that is being switched to must not run with network control, or ''."""
+        return self.lan_failure(entry, needed=False) if self.lan_verdict(entry)[0] else ''
+
+    def delete_state_folder(self, folder):
+        """Delete the key and the pairings. The player must have stopped, because it keeps the folder closed."""
+        folder = Path(folder)
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise Failed(f'{shown(str(folder))} is not a folder of yours, so nothing in it was deleted.')
+        if self.hand_started():
+            raise Failed('A player that this tool did not start is running. Stop it first. Nothing was deleted.')
+        # Without following a link, should the folder be replaced now.
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Failed(f'{shown(str(folder))} is in use. Stop the program that uses it. '
+                             'Nothing was deleted.') from None
+            os.fchmod(fd, 0o700)
+            names = sorted(LAN_FOLDERS & set(os.listdir(fd)))
+            for name in names:
+                if os.path.islink(f'/proc/self/fd/{fd}/{name}'):
+                    raise Failed(f'{shown(str(folder / name))} is a link, which the player never makes. Remove it '
+                                 'yourself if you do not need it. Nothing was deleted.')
+            self.step('delete pairings')
+            for name in names:
+                shutil.rmtree(f'/proc/self/fd/{fd}/{name}')  # Through the open folder. dir_fd= needs Python 3.11.
+            os.fsync(fd)
+            left = os.listdir(fd)
+        finally:
+            os.close(fd)
+        if left:
+            self.say(f'Left {shown(str(folder))}: it holds files that are not from the player.')
+        else:
+            os.rmdir(folder)
+        self.say('Deleted the key and the paired devices of network control.')
 
     def advice(self, state):
         if state['pending'] == UNINSTALL:
@@ -2354,7 +3576,7 @@ class Installer:
             return change + 'Run install to try again, or uninstall to remove what is left.'
         if not self.intact(state['active']['commit']):
             return change + self.damaged(state)
-        if state['pending'] == state['previous']:
+        if but_for_lan(state['pending'], state['previous']):
             return change + 'Run rollback to finish going back, or upgrade to install the current checkout.'
         return change + (f'Run rollback to put version {state["active"]["commit"][:12]} back, '
                          'or install or upgrade to try again.')
@@ -2382,7 +3604,7 @@ class Installer:
         active = state['active']
         if not active:
             running = self.service().get('ActiveState', 'inactive') not in ('inactive', 'failed')
-            left = present or running or self.links(self.unit)
+            left = present or self.ours(self.socket) or running or self.links(self.unit)
             command = [] if left else self.left_command()
             self.say('Not installed, but a service is still there. Run uninstall to remove it.' if left else
                      f'Not installed, but the command {shown(str(command[0]))} is still there. '
@@ -2392,6 +3614,14 @@ class Installer:
         self.say('Rollback version: ' + (state['previous']['commit'] if state['previous'] else 'none'))
         for name in SETTINGS:
             self.say(f'{name}: {shown(active[name])}')
+        (lan, why), raw, last = self.lan_verdict(active), recorded_lan(active), state['lan_off']
+        self.say('Network control: ' + (f'on, https://{self.host(lan["address"])}:{lan["port"]}' if lan else
+                                        f'not allowed, because {why}' if raw else 'off'))
+        if not raw and last and last['proven']:
+            self.say(f'It was last on at {self.host(last["address"])} port {last["port"]}. Neither rollback nor '
+                     'upgrade turns it on again.')
+        if not raw and LAN_OFFERED and self.lan_folders():
+            self.say('The key and the paired devices are kept. To turn it on: lan on --address ADDRESS')
         problems = self.manager_problems()
         if not problems and not self.intact(active['commit']):
             problems.append(self.damaged(state))
@@ -2409,7 +3639,10 @@ class Installer:
                 self.sleep(self.poll_seconds)
                 good, text, player = self.probe(active, max(1, deadline - self.clock()))
             self.say(f'Player: {text}')
-            changed, doubt = self.drop_ins()
+            gone, silent = self.dead_music(active)
+            if lan:
+                problems += self.lan_report(lan, active_state, player)
+            changed, doubt = ('', '') if silent else self.drop_ins()
             if doubt == 'removed':
                 problems.append(changed)
             elif changed:
@@ -2430,7 +3663,25 @@ class Installer:
             if active['sound'] != 'direct':
                 self.say('The player can reach a sound server. That is a risk: see "Sound" in docs/private-install.md. '
                          'A plughw: device avoids it.')
-            weak = self.running_weakness() if active_state == 'active' and not self.missing_protection() else []
+            weak = []
+            if silent:
+                gone += ' Until then, status cannot check the protection of the running player.'
+            else:
+                if active_state == 'active' and not self.missing_protection():
+                    weak = self.running_weakness()
+                gone = self.missing_music(active) or gone
+            problems += self.left_behind()
+            if gone:
+                problems.append(gone)
+            elif weak == [MUSIC]:
+                problems.append('The player sees another folder in the place of the music folder. Either that '
+                                'folder or its drive was replaced after the player started, or another systemd file '
+                                'showed something else there. Run install again to restart it.')
+                weak = []
+            elif active_state == 'active' and not weak and self.stale_music(active):
+                problems.append('The music folder or its drive was removed or replaced after the player started, and '
+                                'the player still uses the old one. Run install again, or restart the player: '
+                                f'systemctl --user restart {UNIT}')
             if weak:
                 problems.append(f'The player that runs now was started without all of its protection ({", ".join(weak)}'
                                 '). Run install again to restart it.')
@@ -2442,6 +3693,13 @@ class Installer:
             elif stale is None:
                 self.say('It could not be told whether the player still reaches its sound output. If there is no '
                          f'sound, restart the player: systemctl --user restart {UNIT}')
+            if self.blocks_music():
+                problems.append('This service was installed with a setting that keeps the player from opening any '
+                                f'music file ({BLOCKS_MUSIC}). Run upgrade, or install again, to renew it.')
+            elif good and player['state'] != 'failed' and not gone:
+                failure = self.music_failure(active, deadline)
+                if failure:
+                    problems.append(f'{failure[0].upper()}{failure[1:]}.')
             missing = self.missing_protection()
             if missing:
                 self.say(f'This service was installed without some protection that this version of the tool adds '
@@ -2461,12 +3719,21 @@ class Installer:
                     problems += [self.sound_users(), self.sound_help(active)]
             self.say(self.command_help())
             self.explain_linger()
+        if raw and why or last and not last['proven']:
+            port = self.port_state(raw or last)
+            why = why or 'turning it off has started and is not finished'
+            problems.append(f'Network control must be off, because {why}. Its port is '
+                            f'{port if port in ("open", "closed") else f"in an unknown state ({port})"}. '
+                            'Status changes nothing. Run lan off. The key and the paired devices are kept.')
         for problem in problems:
             self.say(problem)
         return not problems and not state['pending']
 
-    def remove_files(self):
+    def remove_files(self, delete=()):
         self.remove_service()
+        for folder in delete:  # While the record still names them, so that a repeat finds them.
+            if os.path.lexists(folder):
+                self.delete_state_folder(folder)
         self.clear_build()
         for folder in self.stored():
             self.remove_version(folder)
@@ -2476,14 +3743,16 @@ class Installer:
         self.unlink(self.root / '.state.json.tmp')
         self.unlink(self.state_file)
 
-    def uninstall(self):
+    def uninstall(self, delete_pairings=False):
         problems = self.machine_problems()
         if problems:
             raise Refused(*problems)
         self.removing = True
         problems = self.manager_problems()
         try:
-            recorded = self.load(any_unit=True)['unit']
+            record = self.load(any_unit=True)
+            recorded = record['unit']
+            delete_pairings = delete_pairings or record['delete_pairings']  # Asked for before an interruption.
         except NoRecord as error:
             recorded = self.prove(error, problems) or error.unit
         if recorded:
@@ -2491,17 +3760,20 @@ class Installer:
         if problems:
             self.disable_only(problems)
         units = self.guard(removing=True)
-        links = [link for unit in (self.unit, self.default_unit, *units) for link in self.links(unit)]
+        links = [link for unit in self.places(units) for link in self.links(unit)]
         service = self.service()
         if (not self.root.exists() and not units and not links and not self.left_command()
-                and service.get('LoadState') == 'not-found'):
+                and service.get('LoadState') == 'not-found'
+                and self.describe(SOCKET).get('LoadState', 'not-found') == 'not-found'
+                and not (delete_pairings and self.lan_folders())):
             self.say('Nothing to remove.')
             return
+        kept = self.lan_folders()
         try:
             with self.locked():
                 self.guard(removing=True)
-                self.mark_uninstall()
-                self.remove_files()
+                self.mark_uninstall(delete_pairings)
+                self.remove_files(delete=kept if delete_pairings else ())
         except OSError as error:
             raise Failed(f'The uninstall is not finished. {self.blocked(error)}\nThen run uninstall again.') from error
         others = [path for path in service.get('DropInPaths', '').split() if not path.startswith('/usr/')]
@@ -2510,7 +3782,14 @@ class Installer:
         for path in (self.root.iterdir() if self.root.is_dir() else ()):
             if path != self.versions:  # Already reported.
                 self.say(f'Left {shown(str(path))}: this tool did not create it.')
+        self.say_kept(kept)
         self.say('The player was removed. Your music folder was not touched.')
+
+    def say_kept(self, folders):
+        for folder in folders:
+            if os.path.lexists(folder):
+                self.say(f'Kept {shown(folder)}: it holds the key and the paired devices of network control. To delete '
+                         'them, run uninstall --delete-pairings.')
 
     def prove(self, record, problems):
         """Without a record we can use, prove that this folder is ours, or refuse with steps.
@@ -2531,9 +3810,11 @@ class Installer:
                 self.proven = True
                 self.say(f'{what} ' + ('The service file shows that this folder is its own' if units else
                                        'An uninstall had already started') + ', so the uninstall continues.')
-                return str(units[0]) if units else None
+                return str(units[0].with_name(UNIT)) if units else None
             reasons = ['No service file proves that this folder belongs to this tool.' if not units else
                        f'{shown(str(self.state_file))} is not an ordinary file.']
+            port = self.describe(SOCKET).get('LoadState', 'not-found') != 'not-found'
+            steps += [f'systemctl --user stop {SOCKET}'] if port else []
             steps += [f'systemctl --user stop {UNIT}']
             steps += [f'rm -- {shlex.quote(str(path))}' for path in (*units, *self.links(self.unit))]
             steps += ['systemctl --user daemon-reload']
@@ -2551,6 +3832,22 @@ class Installer:
                   f'rm -r --one-file-system -- {root}']
         raise Refused(what, *reasons, 'So nothing was removed. If the listing shows only files you do not need, you '
                       'can finish by hand with these commands:\n    ' + '\n    '.join(steps))
+
+    def lan_folders(self):
+        """The folders with keys and pairings that exist: those in the record first, then the usual one."""
+        usual = self.base('XDG_STATE_HOME', '.local/state') / 'cassist-player'
+        try:
+            state = self.load(any_unit=True)
+        except NoRecord:
+            state = EMPTY
+        entries = [state[key] for key in ('active', 'previous', 'pending') if isinstance(state[key], dict)]
+        folders = dict.fromkeys(recorded_lan(entry)['state'] for entry in entries if recorded_lan(entry))
+        try:  # Also after network control was turned off and forgotten.
+            if usual.is_dir() and not usual.is_symlink() and set(os.listdir(usual)) <= LAN_FOLDERS:
+                folders[str(usual)] = None
+        except OSError:
+            pass
+        return [folder for folder in folders if os.path.lexists(folder)]
 
     def disable_only(self, problems):
         """Without systemd nothing can be stopped or confirmed, so only prevent the next start."""
@@ -2607,7 +3904,15 @@ def parser():
     commands.add_parser('upgrade', help='move to this commit, keeping the settings')
     commands.add_parser('rollback', help='go back to the version before')
     commands.add_parser('status', help='show what is installed and whether it is healthy')
-    commands.add_parser('uninstall', help='remove everything this tool created')
+    remove = commands.add_parser('uninstall', help='remove everything this tool created')
+    remove.add_argument('--delete-pairings', action='store_true',
+                        help='also delete the key and the paired devices of network control')
+    lan = commands.add_parser('lan', help='control the player from other devices, off by default')
+    actions = lan.add_subparsers(dest='action', required=True)
+    turn_on = actions.add_parser('on', help='open one port at one private address of this machine')
+    turn_on.add_argument('--address', required=True, help='for example 192.168.1.20')
+    turn_on.add_argument('--port', type=int, default=8443)
+    actions.add_parser('off', help='close the port, and keep the paired devices')
     return result
 
 

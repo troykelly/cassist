@@ -42,7 +42,8 @@ cassist-engine player source serve --account FILE --cache FOLDER [--limit GIB]
 cassist-engine player source play ITEM [EPISODE]";
 const NOT_SHARED: Problem = "\
 The player does not find the copy. Start it with --source-cache and the same folder
-that the source service has after --cache.";
+that the source service has after --cache. If it has that, run this again: the copy
+may just have been removed.";
 const NOT_PLAYED: Problem = "\
 The copy is ready, but the player did not start it. To check the player, run:
 cassist-engine player status";
@@ -173,7 +174,7 @@ fn with_account(command: &str, args: &Args, file: &Path) -> Result<String, Probl
             _ => copy(&client, args).await,
         }
     };
-    runtime.block_on(async {
+    let result = runtime.block_on(async {
         let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| INTERNAL)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(|_| INTERNAL)?;
         let mut hangup = signal(SignalKind::hangup()).map_err(|_| INTERNAL)?;
@@ -189,7 +190,10 @@ fn with_account(command: &str, args: &Args, file: &Path) -> Result<String, Probl
             "serve" => Ok(String::new()),
             _ => Err(STOPPED),
         }
-    })
+    });
+    // The disk may still be busy with something that nobody waits for.
+    runtime.shutdown_background();
+    result
 }
 
 /// Lets the running service do it. This process never sees the key.

@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Runs the listener test in a Debian 12 virtual machine, with its own kernel and systemd 252.
+# Only for a throwaway GitHub runner: it installs QEMU and opens /dev/kvm to every user there.
+set -euo pipefail
+
+BUILD=20261217-2695
+IMAGE=debian-12-genericcloud-amd64-$BUILD.qcow2
+URL=https://cloud.debian.org/images/cloud/bookworm/$BUILD/$IMAGE
+# From Debian's SHA512SUMS, fetched over TLS. THAT LIST IS NOT SIGNED: Debian signs none of its
+# current cloud images. So this pin detects a later change, but not a bad original.
+SHA512=13fdbdd402156a8ba32e985c5fdf25288d6be4e0adb24a99ae3201335d0ccc960cdb484dcb9378ed7706cf56f3294bba74a4e81e2def278f3e7881abbd16d368
+
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+  echo 'Runs only on a GitHub-hosted runner.' >&2
+  exit 1
+fi
+tools=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d "${RUNNER_TEMP:?}/debian-12.XXXXXX")
+machine=
+
+not_ours() {
+  echo "::error title=Runner or download::Not caused by our code: $1 Nothing was tested on Debian 12."
+  exit 1
+}
+# shellcheck disable=SC2317 # The trap calls it.
+finish() {
+  local code=$?
+  trap - EXIT
+  if [[ -n $machine ]]; then kill "$machine" 2>/dev/null || true; fi
+  if ((code)) && [[ -s $work/console ]]; then
+    echo '::group::Last lines of the console'
+    tail -n 80 "$work/console" | tr -d '\r'
+    echo '::endgroup::'
+  fi
+  exit "$code"
+}
+trap finish EXIT
+# One more try, for a slow or silent server. What was already fetched is kept.
+twice() {
+  "$@" && return
+  echo '::notice title=Runner or download::The first try failed. This is the second and last.' >&2
+  "$@"
+}
+step() { printf '\n== %s (after %d s)\n' "$1" "$SECONDS"; }
+
+step 'Install QEMU'
+# Only from Ubuntu's own packages: the runner also lists other sources.
+own=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+  -o Acquire::http::Timeout=20)
+qemu=(--yes --no-install-recommends qemu-system-x86 qemu-utils genisoimage)
+twice sudo timeout --kill-after=10s 90s apt-get "${own[@]}" -o APT::Update::Error-Mode=any update >/dev/null ||
+  not_ours "Ubuntu's package list could not be fetched (two tries of 90 seconds)."
+twice sudo timeout --kill-after=10s 3m apt-get "${own[@]}" install --download-only "${qemu[@]}" >/dev/null ||
+  not_ours 'QEMU could not be fetched (two tries of 3 minutes).'
+sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --no-download \
+  "${qemu[@]}" >/dev/null || not_ours 'QEMU could not be installed.'
+[[ -c /dev/kvm ]] || not_ours 'This runner has no /dev/kvm. Without it, the machine would be far too slow.'
+sudo chmod 0666 /dev/kvm
+
+step 'Fetch the image'
+timeout --kill-after=10s 4m curl --fail --silent --show-error --location --proto =https \
+  --proto-redir =https --retry 3 --output "$work/$IMAGE" "$URL" || not_ours 'The image could not be fetched.'
+echo "$SHA512  $work/$IMAGE" | sha512sum --check --quiet ||
+  not_ours 'The image is not the one that was pinned. Do not use it.'
+
+step 'Start the machine'
+ssh-keygen -q -t ed25519 -N '' -f "$work/key"
+key=$(<"$work/key.pub")
+echo "instance-id: trial" >"$work/meta-data"
+cat >"$work/user-data" <<EOF
+#cloud-config
+ssh_pwauth: false
+users:
+  - name: setup
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    ssh_authorized_keys: ['$key']
+  - name: player
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys: ['$key']
+EOF
+genisoimage -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$work/user-data" "$work/meta-data"
+qemu-img create -q -f qcow2 -F qcow2 -b "$work/$IMAGE" "$work/disk.qcow2" 12G
+# No fallback to emulation. The port is open on this runner's loopback address only.
+qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 3072 -display none -monitor none \
+  -serial "file:$work/console" -drive "file=$work/disk.qcow2,if=virtio" \
+  -drive "file=$work/seed.iso,if=virtio,format=raw,readonly=on" \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22 &
+machine=$!
+started=$SECONDS
+
+inside() {
+  local user=$1
+  shift
+  ssh -q -i "$work/key" -p 2222 -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 \
+    -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known" "$user@127.0.0.1" "$@"
+}
+until inside setup true </dev/null 2>/dev/null; do
+  kill -0 "$machine" 2>/dev/null || not_ours 'QEMU ended by itself.'
+  ((SECONDS - started < 180)) || not_ours 'The machine did not answer in time.'
+  sleep 2
+done
+inside setup 'timeout 2m cloud-init status --wait' </dev/null || not_ours 'The machine was not set up in time.'
+
+step 'Install ffmpeg and aplay in the machine'
+packages='--yes --no-install-recommends ffmpeg alsa-utils dbus-user-session >/dev/null'
+twice inside setup 'sudo timeout 1m apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+  -o APT::Update::Error-Mode=any update >/dev/null' </dev/null ||
+  not_ours "Debian's package list could not be fetched (two tries of 1 minute)."
+twice inside setup "sudo timeout 3m apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+  install --download-only $packages" </dev/null ||
+  not_ours "Debian's packages could not be fetched (two tries of 3 minutes)."
+inside setup "sudo DEBIAN_FRONTEND=noninteractive timeout 2m apt-get install --no-download $packages" </dev/null ||
+  not_ours "Debian's packages could not be installed."
+# As in lan-listener.yml: an empty folder for a sound card, and a small file system for a stick with music.
+inside setup 'set -e; sudo mkdir -p /dev/snd /run/media/cassist-test
+  truncate -s 16M drive; sudo mkfs.ext4 -q drive; sudo mount -o loop drive /run/media/cassist-test
+  sudo chown player /run/media/cassist-test' </dev/null
+
+step 'What is tested'
+# Another account, without sudo, that logs in for the first time only now: as an owner would.
+# shellcheck disable=SC2016 # Expanded in the machine.
+inside player '. /etc/os-release; echo "$PRETTY_NAME, kernel $(uname -r), $(python3 --version)"
+  systemctl --version | head -n 1; echo "cgroups: $(stat -f -c %T /sys/fs/cgroup)"
+  echo "runtime folder: $XDG_RUNTIME_DIR"; ffmpeg -version | head -n 1; aplay --version' </dev/null
+tar -C "$tools" -c private_install.py lan-listener |
+  inside player 'mkdir -p tools/private-install && tar -C tools/private-install -x'
+
+# The test refuses to run outside a GitHub runner. This machine is one, in all that matters here.
+test='export GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted
+  timeout --kill-after=10s 2m python3 tools/private-install/lan-listener/test_listener.py'
+failed=0
+for part in Stock Listener; do
+  step "$part"
+  inside player "$test $part 2>&1" </dev/null | tee "$work/$part" || failed=1
+  # The Python there calls it a success even if there was no test to run.
+  if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' "$work/$part"; then
+    echo "::error::No test of the part $part ran in the machine."
+    failed=1
+  fi
+done
+step 'End'
+exit "$failed"

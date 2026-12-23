@@ -46,6 +46,8 @@ pub(super) const DECODER_TOKEN: u64 = 2;
 /// Per allocation. The index of a 40 hour M4B needs more than 256 MiB.
 const MAX_ALLOCATION: &str = "536870912";
 const REAP_LIMIT: Duration = Duration::from_secs(1);
+/// From the closed pipe of a program to its exit status.
+const EXIT_LIMIT: Duration = Duration::from_millis(250);
 /// 85 ms of S16 stereo at 48 kHz, so pause and seek are heard promptly.
 const OUTPUT_PIPE_BYTES: i32 = 16 * 1024;
 
@@ -149,7 +151,7 @@ fn confined_decoder_command(
 ) -> io::Result<Command> {
     let mut command = command(Path::new(confine::THIS_PROGRAM));
     command
-        .args(confine::decoder_arguments(lifelines))
+        .args(confine::arguments(confine::DECODER, lifelines))
         .arg(ffmpeg);
     with_decoder_arguments(command, file, format, position_ms)
 }
@@ -170,7 +172,9 @@ pub(in crate::local_player) fn try_limits(ffmpeg: &Path, limit: Duration) -> Tri
 fn is_not_possible(limit: Duration) -> bool {
     let mut launcher = command(Path::new(confine::THIS_PROGRAM));
     // No program, so this ends at the latest when it should be started.
-    launcher.args(confine::decoder_arguments(&[])).arg("/");
+    launcher
+        .args(confine::arguments(confine::DECODER, &[]))
+        .arg("/");
     launcher.stdin(Stdio::null()).stdout(Stdio::null());
     let Ok(child) = launcher.spawn() else {
         return false;
@@ -185,6 +189,39 @@ fn is_not_possible(limit: Duration) -> bool {
         }
     }
     false
+}
+
+/// Whether helpers of these kinds really have their limits, tried out now. Starts
+/// neither `ffmpeg` nor `aplay`. Blocks for `limit` at most, and `false` also means that
+/// it took longer or could not be tried.
+pub(in crate::local_player) fn have_limits<const N: usize>(
+    kinds: [&str; N],
+    limit: Duration,
+) -> [bool; N] {
+    // Side by side. Whatever is left is killed.
+    let mut running = kinds.map(|kind| {
+        let mut launcher = command(Path::new(confine::THIS_PROGRAM));
+        launcher.args(confine::probe_arguments(kind));
+        launcher.stdin(Stdio::null()).stdout(Stdio::null());
+        launcher.spawn().ok().map(|child| Process(Some(child)))
+    });
+    let mut limited = [false; N];
+    let end = Instant::now() + limit;
+    loop {
+        for (process, limited) in running.iter_mut().zip(&mut limited) {
+            let status = process.as_mut().map(Process::exit_status);
+            if !matches!(status, Some(Ok(None))) {
+                *process = None;
+            }
+            if let Some(Ok(Some(status))) = status {
+                *limited = confine::is_limited(status);
+            }
+        }
+        if running.iter().all(Option::is_none) || Instant::now() >= end {
+            return limited;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn can_decode(ffmpeg: &Path, limit: Duration) -> bool {
@@ -277,8 +314,19 @@ fn with_decoder_arguments(
     Ok(command)
 }
 
+/// With the limits of `confine` if `ffmpeg` has them, and never without them then. One
+/// exception: a sound server cannot be reached with them. Network control is off for
+/// such a device, and says so.
 fn output_command(config: &Config) -> Command {
-    let mut command = command(&config.aplay);
+    let mut command = if config.helpers.limits.apply() && config.is_direct() {
+        let mut command = command(Path::new(confine::THIS_PROGRAM));
+        command
+            .args(confine::arguments(confine::OUTPUT, &lifelines(config)))
+            .arg(&config.aplay);
+        command
+    } else {
+        command(&config.aplay)
+    };
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -292,6 +340,22 @@ fn output_command(config: &Config) -> Command {
         }
     }
     command
+}
+
+/// The numbers of the shared locks. They stay open, so the numbers stay right.
+fn lifelines(config: &Config) -> Vec<RawFd> {
+    let lifelines = config.helpers.lifelines.lock();
+    let lifelines = lifelines.unwrap_or_else(PoisonError::into_inner);
+    lifelines.iter().map(AsRawFd::as_raw_fd).collect()
+}
+
+/// Why `aplay` is gone. `None` if that is not known.
+pub(super) fn output_error(status: Option<ExitStatus>) -> Error {
+    match status {
+        Some(status) if confine::has_no_program(status) => Error::OutputUnavailable,
+        Some(status) if confine::did_not_start(status) => Error::OutputLimits,
+        _ => Error::OutputFailed,
+    }
 }
 
 pub(super) struct Decoder {
@@ -315,10 +379,7 @@ impl Decoder {
         let limits = &config.helpers.limits;
         let limits = limits.apply().then(|| Arc::clone(limits));
         let prepared = if limits.is_some() {
-            let lifelines = config.helpers.lifelines.lock();
-            let lifelines = lifelines.unwrap_or_else(PoisonError::into_inner);
-            // They stay open, so the numbers stay right without the lock.
-            let lifelines: Vec<RawFd> = lifelines.iter().map(AsRawFd::as_raw_fd).collect();
+            let lifelines = lifelines(config);
             confined_decoder_command(&config.ffmpeg, &lifelines, file, format, position_ms)
         } else {
             decoder_command(&config.ffmpeg, file, format, position_ms)
@@ -478,6 +539,18 @@ impl Output {
     pub(super) fn exit_status(&mut self) -> io::Result<Option<ExitStatus>> {
         self.process.exit_status()
     }
+
+    /// Why it takes no more sound. Its pipe closes a moment before its exit status is
+    /// there, so this waits for that, but not for long. The music has stopped anyway.
+    pub(super) fn failure(&mut self) -> Error {
+        let end = Instant::now() + EXIT_LIMIT;
+        loop {
+            match self.exit_status() {
+                Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(1)),
+                status => return output_error(status.ok().flatten()),
+            }
+        }
+    }
 }
 
 impl Drop for Output {
@@ -494,6 +567,26 @@ impl Drop for Output {
 mod tests {
     use super::*;
     use nix::sys::wait::waitpid;
+    use std::os::unix::process::ExitStatusExt;
+
+    /// No sound without the limits, and a name of its own for that.
+    #[test]
+    fn an_output_without_its_limits_has_its_own_error() {
+        for (code, error) in [
+            (124, Error::OutputLimits),
+            (125, Error::OutputLimits),
+            (126, Error::OutputUnavailable),
+            (1, Error::OutputFailed),
+            (0, Error::OutputFailed),
+        ] {
+            let status = ExitStatus::from_raw(code << 8);
+            assert_eq!(output_error(Some(status)), error, "{code}");
+        }
+        let killed = ExitStatus::from_raw(Signal::SIGKILL as i32);
+        assert_eq!(output_error(Some(killed)), Error::OutputFailed);
+        assert_eq!(output_error(None), Error::OutputFailed);
+        assert_eq!(Error::OutputLimits.category(), "output_limits");
+    }
 
     /// What an ignored SIGCHLD causes: the child is gone before we wait.
     fn reaped_elsewhere() -> Process {

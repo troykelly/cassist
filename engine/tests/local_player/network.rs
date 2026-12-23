@@ -332,7 +332,7 @@ fn pair_and_control(mut fixture: Fixture, address: &str, seek_ms: u64) {
     fixture.wait("progress", |fixture| fixture.position() > begun);
     // Silence comes first, and a real decoder gives other samples than the stub.
     fixture.wait("sound at the output", |fixture| {
-        fs::read(fixture.path("heard")).is_ok_and(|heard| heard.iter().any(|&byte| byte != 0))
+        fixture.received(0).iter().any(|&byte| byte != 0)
     });
 
     device.command(&json!({"kind": "pause"}));

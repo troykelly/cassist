@@ -199,7 +199,7 @@ fn added(shelf: &Shelf, fixture: &Fixture) {
 #[test]
 fn copies_a_book_that_the_player_then_plays_in_order() {
     let shelf = Shelf::open();
-    let fixture = Fixture::started();
+    let mut fixture = Fixture::idle();
     added(&shelf, &fixture);
     let account = fixture.path("account");
     let mode = || fs::metadata(&account).unwrap().mode() & 0o7777;
@@ -221,6 +221,9 @@ fn copies_a_book_that_the_player_then_plays_in_order() {
     shelf.file("12", answer("200 OK", "fLaC 30000"));
     let (copied, _, stderr) = fetch(&fixture, "book");
     assert!(copied, "{stderr}");
+    let (copied, _, stderr) = fetch(&fixture, "book");
+    assert!(!copied && stderr.contains("exists already"), "{stderr}");
+    fixture.start();
     let (_, stdout, _) = fixture.client(&["list", "book"]);
     assert_eq!(stdout, "book/1 .._.._z.flac\nbook/2 a.flac\n");
     let asked = shelf.asked.lock().unwrap().clone();
@@ -229,9 +232,6 @@ fn copies_a_book_that_the_player_then_plays_in_order() {
     fixture.accept(&["play", "book"]);
     fixture.wait("end of book", |fixture| fixture.status() == stopped());
     assert_eq!(fixture.runs(0), [0..24_000, 0..30_000]);
-
-    let (copied, _, stderr) = fetch(&fixture, "book");
-    assert!(!copied && stderr.contains("exists already"), "{stderr}");
 }
 
 #[test]
@@ -313,7 +313,7 @@ fn a_failed_copy_leaves_nothing() {
             body: Vec::new(),
         },
     );
-    fails("did not send a file");
+    fails("another address");
 }
 
 #[test]
@@ -338,6 +338,16 @@ fn saves_no_account_that_does_not_work() {
     command.args(http).arg(&account);
     let (saved, _, stderr) = texts(command);
     assert!(!saved && stderr.contains("https://"), "{stderr}");
+    let mut command = fixture.command();
+    let dotted = ["source", "add", "--address", "127.0.0.1", "--url"];
+    command.args(dotted).arg("https://books.invalid/a.b");
+    command.arg("--account").arg(&account);
+    let key = fs::File::open(fixture.path("key")).unwrap();
+    let (saved, _, stderr) = texts({
+        command.stdin(key);
+        command
+    });
+    assert!(!saved && stderr.contains("after the name"), "{stderr}");
     assert_eq!(shelf.asked.lock().unwrap().len(), asked);
     assert!(!account.exists());
 
@@ -357,7 +367,10 @@ fn does_not_open_the_key_while_a_limited_decoder_can_run() {
     added(&shelf, &fixture);
     let asked = shelf.asked.lock().unwrap().len();
     let (listed, _, stderr) = source(&fixture, "list", &[]);
-    assert!(!listed && stderr.contains("network control"), "{stderr}");
+    assert!(
+        !listed && stderr.contains("A player is running"),
+        "{stderr}"
+    );
     let mode = fs::metadata(fixture.path("account")).unwrap().mode();
     assert_eq!(mode & 0o7777, 0);
     assert_eq!(shelf.asked.lock().unwrap().len(), asked);

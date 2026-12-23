@@ -70,8 +70,16 @@ impl Library {
         })
     }
 
-    pub(super) fn with_copies(mut self, folder: &Path) -> Result<Self, &'static str> {
-        self.copies = Some(open_root(folder).map_err(|_| "source_cache_unavailable")?);
+    /// `root` is that of `open`. The copies must not be in it, where they could be
+    /// played without their lock.
+    pub(super) fn with_copies(mut self, root: &Path, folder: &Path) -> Result<Self, &'static str> {
+        const REFUSED: &str = "source_cache_unavailable";
+        let resolved = |path: &Path| path.canonicalize().map_err(|_| REFUSED);
+        let (root, copies) = (resolved(root)?, resolved(folder)?);
+        if copies.starts_with(&root) || root.starts_with(&copies) {
+            return Err(REFUSED);
+        }
+        self.copies = Some(open_root(folder).map_err(|_| REFUSED)?);
         Ok(self)
     }
 
@@ -415,6 +423,66 @@ mod tests {
         let process = Library::open(Path::new("/proc/self")).unwrap();
         let magic = process.open_beneath("cwd", OFlag::empty()).map(drop);
         assert_eq!(magic, Err("path_refused"));
+    }
+
+    #[test]
+    fn copies_are_found_only_by_their_own_paths() {
+        let scratch = Scratch::new();
+        let (root, copies) = (scratch.0.join("library"), scratch.0.join("copies"));
+        for folder in [root.join("source"), copies.join("book")] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("1.flac"), "").unwrap();
+        }
+        fs::write(scratch.0.join("outside.flac"), "").unwrap();
+        symlink("../outside.flac", copies.join("link.flac")).unwrap();
+        let found = |library: &Library, path: &str| library.select(path).map(drop);
+        let without = Library::open(&root).unwrap();
+        assert_eq!(found(&without, "/source/book"), Err("not_found"));
+        assert_eq!(found(&without, "source"), Ok(()));
+
+        let library = without.with_copies(&root, &copies).unwrap();
+        assert_eq!(found(&library, "/source/book"), Ok(()));
+        assert_eq!(found(&library, "/source/book/1.flac"), Ok(()));
+        for path in [
+            "/source",
+            "/source/",
+            "/source/.",
+            "/source//book",
+            "/source/../library/source",
+            "/source/book/../../outside.flac",
+            "/source/source//source/book",
+            "/source/link.flac",
+            "//source/book",
+            "/book",
+        ] {
+            assert_eq!(found(&library, path), Err("path_refused"), "{path}");
+        }
+        // The library itself has neither the copies nor their prefix.
+        for path in ["book", "source/book", "copies"] {
+            assert_eq!(found(&library, path), Err("not_found"), "{path}");
+        }
+
+        // It is locked for as long as its names are kept, and not found if it is
+        // being removed.
+        let removes = || File::open(copies.join("book")).unwrap();
+        let playing = library.select("/source/book");
+        assert!(removes().try_lock().is_err());
+        drop(playing);
+        let removing = removes();
+        removing.try_lock().unwrap();
+        assert_eq!(found(&library, "/source/book"), Err("not_found"));
+    }
+
+    #[test]
+    fn copies_inside_the_library_are_refused() {
+        let scratch = Scratch::new();
+        let inside = scratch.0.join("library/copies");
+        fs::create_dir_all(&inside).unwrap();
+        let root = scratch.0.join("library");
+        for (root, copies) in [(&root, &inside), (&root, &root), (&inside, &root)] {
+            let library = Library::open(root).unwrap();
+            assert!(library.with_copies(root, copies).is_err());
+        }
     }
 
     #[test]

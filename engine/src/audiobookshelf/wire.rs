@@ -633,7 +633,11 @@ struct ChapterWire {
     end: f64,
 }
 
-pub(super) fn originals(body: &[u8], target: &Target) -> Result<Vec<super::Track>, Error> {
+/// Also returns how large they are together, if the server says so.
+pub(super) fn originals(
+    body: &[u8],
+    target: &Target,
+) -> Result<(Vec<super::Track>, Option<u64>), Error> {
     #[derive(Deserialize)]
     struct Files {
         // Absent for a podcast, whose kind is checked below.
@@ -646,6 +650,11 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Vec<super::Track
         ino: Id,
         title: Option<String>,
         mime_type: Option<String>,
+        metadata: Option<Size>,
+    }
+    #[derive(Deserialize)]
+    struct Size {
+        size: Option<u64>,
     }
     #[derive(Deserialize)]
     struct Podcast {
@@ -695,12 +704,16 @@ pub(super) fn originals(body: &[u8], target: &Target) -> Result<Vec<super::Track
             return Err(Error::Malformed);
         }
     }
+    let size = |file: &File| file.metadata.as_ref()?.size;
+    let bytes = files
+        .iter()
+        .try_fold(0_u64, |sum, file| sum.checked_add(size(file)?));
     let track = |file: File| super::Track {
         id: file.ino,
         title: file.title,
         mime_type: file.mime_type,
     };
-    Ok(files.into_iter().map(track).collect())
+    Ok((files.into_iter().map(track).collect(), bytes))
 }
 
 pub(super) fn selection(

@@ -162,7 +162,7 @@ impl Service<'_> {
                     Some(episode) => Target::episode(id(&item)?, id(&episode)?),
                     None => Target::book(id(&item)?),
                 };
-                let cache = self.cache.try_lock().map_err(|_| COPYING)?;
+                let mut cache = self.cache.try_lock().map_err(|_| COPYING)?;
                 cache.get(self.client, target).await
             }
         }

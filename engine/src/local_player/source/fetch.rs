@@ -6,7 +6,7 @@
 
 use super::{explain, plain, Problem};
 use crate::{
-    audiobookshelf::{Client, Originals, Target},
+    audiobookshelf::{Client, Error, Originals, Target},
     local_player::{library::MAX_NAME, owner::is_plain},
     url_source::{self, Limits, MAX_READ_BYTES},
 };
@@ -100,7 +100,7 @@ pub(super) async fn fetch(
         _ => Path::new("."),
     };
     let originals = client.originals(target).await.map_err(explain)?;
-    copy(&originals, folder, parent, |_| Ok(())).await
+    copy(&originals, folder, parent, async |_| Ok(())).await
 }
 
 /// `room` is asked before each piece is written.
@@ -108,7 +108,7 @@ pub(super) async fn copy(
     originals: &Originals<'_>,
     folder: &Path,
     parent: &Path,
-    mut room: impl FnMut(u64) -> Result<(), Problem>,
+    mut room: impl AsyncFnMut(u64) -> Result<(), Problem>,
 ) -> Result<usize, Problem> {
     let tracks = originals.tracks();
     // Before anything is copied, as far as the server tells.
@@ -143,15 +143,23 @@ pub(super) async fn copy(
         let name = file_name(index, tracks.len(), track.title.as_deref(), extension);
         let mut file = File::create_new(staging.path().join(name)).map_err(disk)?;
         while filled > 0 {
-            room(filled as u64)?;
+            room(filled as u64).await?;
             file.write_all(&block[..filled]).map_err(disk)?;
             left = left.saturating_sub(filled as u64);
             filled = stream.read(&mut block).await.map_err(transfer)?;
         }
-        file.sync_all().map_err(disk)?;
+        // Can take long, and others are served meanwhile.
+        on_disk(move || file.sync_all()).await?.map_err(disk)?;
     }
     staging.finish(folder, parent)?;
     Ok(tracks.len())
+}
+
+/// Work that can take long, on a thread of its own. Giving up the wait does not end it.
+pub(super) async fn on_disk<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Problem> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| DISK)
 }
 
 fn disk(error: io::Error) -> Problem {
@@ -164,6 +172,7 @@ fn disk(error: io::Error) -> Problem {
 fn transfer(error: url_source::Error) -> Problem {
     match error {
         url_source::Error::BodyLimit => TOO_LARGE,
+        url_source::Error::RedirectLimit => explain(Error::Redirect),
         url_source::Error::Transport | url_source::Error::Timeout => BROKEN,
         _ => NOT_SENT,
     }
