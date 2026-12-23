@@ -4,6 +4,8 @@ This repository-only, offline lab tool measures recorded impulse arrivals for
 [#20](https://github.com/troykelly/cassist/issues/20). It does not start playback,
 access a device, qualify a stereo route, or certify a protocol. It uses Python
 3.10+ standard library only; no dependencies, network calls or install step.
+Only [the test of two speaker programs](#two-speaker-programs-on-one-computer)
+starts playback and uses devices. It needs Python 3.13.
 
 ```sh
 python3 -B tools/sync-lab/analyze.py /local/capture.wav /local/run.json
@@ -145,3 +147,103 @@ memory scale with the declared markers and pairs, and exact percentiles use
 sorting. No runtime or network overhead is added to cassist. Regression tests
 construct WAVs in memory, covering known signed offsets, misses, false candidates,
 clipping, discontinuities, drift and recovery. They provide no hardware evidence.
+
+## Two speaker programs on one computer
+
+`run_speakers.py` plays numbered clicks through the real player and two real speaker
+programs into the two cables of a loopback card, and records both. `compare.py` then
+says how far apart the speakers played each click. **No result exists yet:** the tests
+here use made-up recordings.
+
+### How to run
+
+It needs Linux with Python 3.13, `ffmpeg`, `alsa-utils` and `iproute2`, and a user who
+may use sound devices (group `audio`). Only loading the kernel modules needs root:
+
+```sh
+sudo modprobe -a snd-aloop veth sch_netem
+python3 -B tools/sync-lab/run_speakers.py --engine /path/to/cassist-engine \
+  --plan tools/sync-lab/plans/start.json --out /path/to/new-folder
+python3 -B tools/sync-lab/compare.py /path/to/new-folder
+```
+
+| Plan | Content | Length | Disk |
+| --- | --- | --- | --- |
+| `start.json` | Cold start | 30 s | 25 MB |
+| `full.json` | Cold start, one hour, busy processors, restart of one speaker, lost packets, network away and back | 77 min | 2.7 GB |
+| `off-speed.json` | One card runs 0.01 % slow | 21 min | 0.8 GB |
+
+Nothing else may use the loopback card. The programs run in a private network that ends
+with the run, so other computers hear nothing. The second speaker is behind a virtual
+cable, and only this one loses packets. Ctrl+C ends everything. The new folder keeps the
+recording, the plan and what each program printed: read these logs too.
+
+**The tolerance is fixed before the run.** It is `tolerance_ms` in the plan, is copied
+into the recording, and `compare.py` has no option to change it. To use another one,
+change the plan and record again. The plans say 15 ms. That is a choice and not a
+measurement: a speaker may be 5 ms off before it jumps to the right sample, so two may
+be 10 ms apart, and this method can be wrong by 4.1 ms.
+
+### Why the two recordings can be compared
+
+Two recorders start at different times, and nothing in the sound tells when. A mark in
+both recordings is impossible, because each cable takes sound from one program only.
+A time read beside the position would add an error of its own. But the driver has
+something better:
+
+- `snd-aloop` has no clock. It counts the ticks of the kernel (jiffies). There is one
+  counter for the whole computer, so both cables use the same one.
+- While a recording runs, it moves on by the same number of frames at each tick, whether
+  a speaker plays or not: 192 frames, or 4 ms, at 250 ticks a second.
+- `/proc/asound/Loopback/cable#0` names the position of each recording and the tick to
+  which it belongs. Tick times 192, less the position, is where the recording began.
+
+So both recordings are placed on one counter exactly, however far apart they started.
+This is read about ten times a second. Each reading must give the same beginning. If one
+differs, frames were lost, and there is no result. This follows from the source of the
+driver in Linux 6.12. It does not work if the card has a `timer_source`, which is refused.
+
+### How exact it is
+
+| Cause | Error of a difference between the speakers |
+| --- | --- |
+| Beginning of the recordings | 0 |
+| The driver hands over 4 ms of sound at once. Where a click lies within them says nothing about time | up to 4 ms |
+| A speaker reads the music between its samples, so the edge of a click can move | up to 2 frames, 0.04 ms |
+| A card at another speed: its position is known only at the readings, and rounded | one frame for each tick between two readings, and 2 more |
+
+The sum is `uncertainty_ms`: 4.1 ms if both cards run at normal speed, and more otherwise.
+It is a limit and not an average. A tolerance below it is refused.
+
+### What the result says
+
+For each phase:
+
+- `clicks`: how many were due. `speakers` counts for each speaker those that were `ok`,
+  `missing`, `ambiguous` (heard twice) or at an unknown time (`time_unknown`). `damaged`
+  counts sounds that are not a whole click. Such a click is also `missing`.
+- `difference_ms`: p50, p95, p99 and the largest distance between the speakers, from the
+  clicks that both played. `signed_ms`: the smallest and the largest value. Positive means
+  that the second speaker is later. Each value can be wrong by `uncertainty_ms`.
+- `surely_within_tolerance`, `surely_outside_tolerance`, and `undecided` where the
+  uncertainty does not allow an answer. Missing clicks are in none of them.
+
+`drift` is a straight line through the longest stretch of a phase without a missing
+click, and how wrong its slope can be. In a short phase that is too much to say anything.
+`recovery` is the time from the start of a phase until the first of `recovery_clicks`
+clicks in a row that are surely within the tolerance. There is one click every half
+second, so it is no finer than that.
+
+Each click carries its number. So a speaker that is late by one or more whole intervals
+is reported as that late, and not as in sync.
+
+### What it cannot show
+
+- **Anything about real sound.** There is no real card, amplifier, loudspeaker or room.
+- **Differences below about 4 ms.** This test cannot tell 0 from 4 ms.
+- **Two computers.** Both speakers use the same clock. So errors in learning the clock of
+  another computer are hardly tested. A made-up loss of packets is not a real network.
+- **Cards that drift like real ones.** A shifted card is off by a fixed amount.
+- **Whether both are late together.** Only the difference between them is measured.
+- **A wrong position report.** The speakers and this test rely on the same driver.
+- **The last 50 ms of a stream,** which the driver can lose. The track ends with silence.

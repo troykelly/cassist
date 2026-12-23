@@ -1,0 +1,15 @@
+{
+  "tolerance_ms": 15,
+  "recovery_clicks": 4,
+  "rate_shift": [100000, 100000],
+  "steps": [
+    {"phase": "cold_start", "seconds": 60},
+    {"phase": "steady_hour", "seconds": 3600},
+    {"phase": "load", "seconds": 300, "load": 4},
+    {"phase": "after_load", "seconds": 60},
+    {"phase": "restart", "seconds": 120, "restart": 1},
+    {"phase": "network_loss", "seconds": 300, "loss_percent": 5},
+    {"phase": "network_gone", "seconds": 15, "loss_percent": 100},
+    {"phase": "network_back", "seconds": 120}
+  ]
+}
