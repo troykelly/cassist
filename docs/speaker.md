@@ -43,6 +43,10 @@ It prints one word on standard error whenever this changes:
 After the last six, it tries again every second. `speaker_unavailable` ends the program:
 the network to the player is not there.
 
+The speaker never starts `aplay` without its limits. If this system can never set them, it
+stays silent and says `output_limits`. The advice for the player, to leave out `--state`,
+does not apply here.
+
 ## How it works
 
 1. It asks the player for [the time](../engine/shared-time.md) five times a second.

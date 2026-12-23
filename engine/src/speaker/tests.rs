@@ -433,6 +433,8 @@ fn a_packet_that_waited_beside_an_answer_is_not_lost() {
         // The loop reads the clock, and only then both arrive.
         speaker.ask_at = 0;
         speaker.keep_time(speaker.clock.now().unwrap());
+        // Only this question, or a stall would make each answer one too old.
+        speaker.ask_at = u64::MAX;
         while responder.answer(Some(&timeline), || clock.now()).unwrap() != Answered::Sent {
             thread::sleep(Duration::from_micros(100));
         }

@@ -48,6 +48,10 @@ impl Output {
             .stderr(Stdio::null())
             .args(["-q", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"])
             .args(["--buffer-time=120000", "--period-time=30000", "-D", device]);
+        // As in the player: the settings of ALSA for this user are found by it.
+        if let Some(home) = std::env::var_os("HOME") {
+            command.env("HOME", home);
+        }
         let mut child = command.spawn()?;
         let Some(pipe) = child.stdin.take() else {
             return Err(io::ErrorKind::BrokenPipe.into());
