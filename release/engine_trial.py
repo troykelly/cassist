@@ -185,8 +185,8 @@ def trial(engine, root, runtime, run, fault=None):
         require(ask("play", "noise.flac").returncode == 0, "the track was refused")
         # Docker itself sets one for every process here. The player adds one only with --state. The
         # stand-in shows that the limits refuse it a socket, not that they refuse everything they should.
-        # What the filters forbid is tested in engine/tests/confined_helper.rs, which bin/check runs; on
-        # GitHub only on x86-64.
+        # What the filters forbid is tested in engine/tests/confined_helper.rs, which bin/check runs,
+        # and confined-ffmpeg.yml on both processors.
         names = ["/usr/bin/ffmpeg", *([] if network else ["/usr/bin/aplay"])]
         added = {name: wait(name, lambda: running(name))[0] - filters(Path("/proc/self")) for name in names}
         require(set(added.values()) == {1 if network else 0}, f"system-call filters added: {added}")
