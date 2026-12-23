@@ -41,7 +41,9 @@ Give the music computer a fixed address, for example with a reservation in your 
 
 To open the player, go to **Settings > Devices & services > Cassist**, select **1 device**, and then select the player under **Controls**. You can also add it to a dashboard. After Stop there is no Play button: select Browse media, the icon with a triangle, and choose music.
 
-With a view-only pairing there are no buttons. The position bar is still shown, but you cannot move it.
+The volume slider sets the volume of the player, not of the sound card. 100% leaves the music as it is. The player keeps the volume over an update or a restart of its own. After a restart of the music computer it is 100% again, and also after its user has logged out, unless that user's services go on then. If there is no slider, the pairing is view only, or the player is too old: update it. There is no button to mute.
+
+With a view-only pairing there are no buttons and no slider. The position bar is still shown, but you cannot move it.
 
 | Entity | Shows |
 | --- | --- |

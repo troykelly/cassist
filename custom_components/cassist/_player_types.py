@@ -51,6 +51,7 @@ class Snapshot:
     skipped: Skipped | None
     error: str | None
     received: float  # loop.time() when the message arrived
+    volume: int | None = None  # 0 to 100; None if the player has no volume for us
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,10 +72,11 @@ class Page:
 
 @dataclass(frozen=True, slots=True)
 class Command:
-    kind: Literal["play", "pause", "resume", "next", "previous", "stop", "seek"]
+    kind: Literal["play", "pause", "resume", "next", "previous", "stop", "seek", "volume"]
     id: str | None = field(default=None, repr=False)  # play
     position_ms: int | None = None  # seek
     track_instance: int | None = None  # seek
+    percent: int | None = None  # volume
 
 
 @dataclass(frozen=True, slots=True)

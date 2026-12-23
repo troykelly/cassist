@@ -164,6 +164,32 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
                 self.engine.echo = value
                 await self.refused(NotNegotiated)
 
+    async def test_volume_is_an_extra(self):
+        link = await self.link(watching=True)  # an engine that does not know it
+        self.assertFalse(link.volume)
+        self.assertEqual(await link.command(Command("volume", percent=40)), Reply("not_sent"))
+        self.assertEqual(self.engine.commands, [])
+        await link.close()
+        self.engine.volume = 30
+        link = await self.link()
+        self.assertTrue(link.volume)
+        self.assertEqual((await link.watch()).volume, 30)
+        self.assertEqual(await link.command(Command("volume", percent=40)), ACCEPTED)
+        self.assertEqual(self.engine.commands, [{"kind": "volume", "percent": 40}])
+        self.engine.volume = 40
+        await self.engine.publish(self.snapshot())
+        await self.engine.settled()
+        self.assertEqual(self.events.snapshots[-1].volume, 40)
+        await link.close()
+        # Doubled, it does not count; the player itself still does.
+        self.engine.volume_echoes = 2
+        link = await self.link(watching=True)
+        self.assertFalse(link.volume)
+        await link.close()
+        # And without the player it means nothing.
+        self.engine.volume_echoes, self.engine.upgrade = 1, "no_echo"
+        await self.refused(NotNegotiated)
+
     async def test_refusals(self):
         self.engine.upgrade = "401"
         await self.refused(client.ReauthenticationRequired)

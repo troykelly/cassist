@@ -1,6 +1,7 @@
 """The runtime with the real link and a fake engine; not the real engine."""
 
 import asyncio
+import gc
 import shutil
 import tempfile
 import unittest
@@ -1129,6 +1130,234 @@ class CommandTest(RuntimeCase):
         self.assertEqual(await player.command(PAUSE, person=True), Reply("error", "not_found"))
         self.assertIs(player.access, Access.REMOVED)
         self.reauth.assert_called_once()
+
+
+class VolumeTest(RuntimeCase):
+    async def live(self, volume=40, **options):
+        self.engine.volume = volume
+        return await super().live(**options)
+
+    def ask(self, percent, *, person=True):
+        return asyncio.create_task(self.player.set_volume(percent, person=person))
+
+    def sent(self):
+        return [command.get("percent", command["kind"]) for command in self.engine.commands]
+
+    async def held(self, percent=10):
+        """A volume that the player has not answered."""
+        self.engine.answer(HOLD)
+        task = self.ask(percent)
+        await self.until(lambda: self.engine.commands)
+        return task
+
+    async def test_a_slow_drag_sends_one_at_a_time_and_ends_with_the_last(self):
+        await self.live()
+        first = await self.held(10)
+        later = [self.ask(percent) for percent in (20, 30, 50)]
+        await self.idle()
+        self.assertEqual(self.sent(), [10])
+        await self.engine.release()
+        self.assertEqual(await first, Reply("accepted"))
+        await self.idle()
+        self.assertEqual(self.sent(), [10])  # not before its turn
+        self.time.advance(runtime.VOLUME_SECONDS)
+        self.assertEqual(await asyncio.gather(*later), [Reply("accepted")] * 3)
+        self.assertEqual(self.sent(), [10, 50])
+
+    async def test_a_wheel_sends_few_messages(self):
+        player = await self.live()
+        asked = []
+        for step in range(100):  # two seconds
+            asked.append(self.ask(step % 90))
+            await self.idle()
+            self.time.advance(0.02)
+        self.time.advance(1)
+        self.assertEqual(set(await asyncio.gather(*asked)), {Reply("accepted")})
+        self.assertLessEqual(len(self.sent()), 10)
+        self.assertEqual(self.sent()[-1], 9)
+        self.assertIs(player.access, Access.LIVE)
+
+    async def test_the_same_value_twice_is_sent_once(self):
+        await self.live()
+        first = await self.held(10)
+        again = self.ask(10)
+        await self.idle()
+        await self.engine.release()
+        await first
+        await self.idle()
+        self.time.advance(runtime.VOLUME_SECONDS)
+        self.assertEqual(await again, Reply("accepted"))
+        self.assertEqual(self.sent(), [10])
+        # Later, somebody else may have changed it.
+        self.time.advance(5)
+        self.assertEqual(await self.ask(10), Reply("accepted"))
+        self.assertEqual(self.sent(), [10, 10])
+
+    async def test_the_same_value_after_a_long_wait_is_sent(self):
+        player = await self.live()
+        await self.ask(10)
+        self.engine.answer(HOLD)
+        following = asyncio.create_task(player.command(NEXT, person=True))
+        await self.until(lambda: len(self.engine.commands) == 2)
+        volume = self.ask(10)
+        await self.idle()
+        self.time.advance(3)
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(following, volume), [Reply("accepted")] * 2)
+        self.assertEqual(self.sent(), [10, "next", 10])
+
+    async def test_a_lost_connection_forgets_what_was_asked_for(self):
+        player = await self.live()
+        await self.ask(50)
+        await self.engine.drop()
+        await self.until(lambda: player.access is Access.WAITING)
+        self.assertIsNone(player.volume)
+
+    async def test_a_button_waits_for_the_volume_and_goes_before_the_next_one(self):
+        player = await self.live()
+        first = await self.held(10)
+        waiting = self.ask(20)
+        pause = asyncio.create_task(player.command(PAUSE, person=True))
+        await self.idle()
+        self.assertEqual(self.sent(), [10])
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(first, pause), [Reply("accepted")] * 2)
+        self.time.advance(1)
+        self.assertEqual(await waiting, Reply("accepted"))
+        self.assertEqual(self.sent(), [10, "pause", 20])
+
+    async def test_the_volume_waits_for_another_command(self):
+        player = await self.live()
+        self.engine.answer(HOLD)
+        following = asyncio.create_task(player.command(NEXT, person=True))
+        await self.until(lambda: self.engine.commands)
+        volume = self.ask(20)
+        await self.idle()
+        self.assertEqual(self.sent(), ["next"])
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(following, volume), [Reply("accepted")] * 2)
+        self.assertEqual(self.sent(), ["next", 20])
+
+    async def test_stop_never_waits_and_drops_a_waiting_button(self):
+        player = await self.live()
+        first = await self.held(10)
+        resume = asyncio.create_task(player.command(Command("resume"), person=True))
+        await self.idle()
+        stop = asyncio.create_task(player.command(STOP, person=True))
+        await self.until(lambda: self.sent() == [10, "stop"])
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(first, stop), [Reply("accepted")] * 2)
+        self.assertEqual(await resume, Reply("error", "cancelled"))
+        self.assertEqual(self.sent(), [10, "stop"])
+
+    async def test_nothing_that_waits_outlives_an_unknown_outcome(self):
+        player = await self.live()
+        first = await self.held(10)
+        waiting = [self.ask(20), asyncio.create_task(player.command(PAUSE, person=True))]
+        automation = asyncio.create_task(player.command(NEXT, person=False))
+        await self.idle()
+        self.expire()
+        self.assertEqual(await first, Reply("unknown"))
+        refused = await asyncio.gather(*waiting, automation, return_exceptions=True)
+        self.assertEqual([error.key for error in refused], ["still_checking"] * 2 + ["automation_refused"])
+        await self.until(lambda: not player._guard.needs_snapshot)
+        self.assertTrue(player.unconfirmed)
+        self.assertEqual(player.volume, 40)
+        with self.assertRaises(Refused):
+            await player.set_volume(30, person=False)
+        self.time.advance(60)
+        await self.idle()
+        self.assertEqual(self.sent(), [10])
+
+    async def test_two_blocks_can_wait_for_their_turn_at_once(self):
+        """The value of an earlier block must end too, and not hang."""
+        player = await self.live()
+        await self.ask(10)
+        old = self.ask(20)
+        await self.idle()
+        self.engine.answer(None)
+        following = asyncio.create_task(player.command(NEXT, person=True))
+        await self.until(lambda: len(self.engine.commands) == 2)
+        self.expire()
+        self.assertEqual(await following, Reply("unknown"))
+        await self.until(lambda: not player._guard.needs_snapshot)
+        new = self.ask(30)
+        await self.idle()
+        self.time.advance(1)
+        with self.assertRaises(Refused):
+            await old
+        self.assertEqual(await new, Reply("accepted"))
+        self.assertEqual(self.sent(), [10, "next", 30])
+
+    async def test_a_lost_connection_drops_a_waiting_value(self):
+        player = await self.live()
+        first = await self.held(10)
+        waiting = [self.ask(20), asyncio.create_task(player.command(PAUSE, person=True))]
+        await self.idle()
+        await self.engine.drop()
+        self.assertEqual(await first, Reply("unknown"))
+        self.assertEqual(await asyncio.gather(*waiting), [Reply("not_sent")] * 2)
+        self.assertEqual(await self.ask(30), Reply("not_sent"))
+        self.time.advance(2)
+        await self.until(lambda: player.access is Access.LIVE)
+        self.assertEqual(self.sent(), [10])
+        self.assertEqual(player.volume, 40)
+
+    async def test_steps_count_from_what_was_asked_for(self):
+        player = await self.live()
+        self.assertEqual(player.volume, 40)
+        self.assertEqual(await self.ask(50), Reply("accepted"))
+        self.assertEqual((player.volume, player.snapshot.volume), (50, 40))
+        self.time.advance(runtime.VOLUME_SHOWN_SECONDS)
+        self.assertEqual(player.volume, 40)
+        self.engine.answer({"code": "forbidden"})
+        self.assertEqual(await self.ask(60), Reply("error", "forbidden"))
+        self.assertEqual(player.volume, 40)
+
+    async def test_a_player_without_volume(self):
+        player = await self.live(volume=None)
+        self.assertIsNone(player.volume)
+        self.assertEqual(await self.ask(50), Reply("not_sent"))
+        self.assertEqual(self.sent(), [])
+
+    async def test_an_unload_ends_what_waits_and_is_clean(self):
+        await self.live()
+        await self.ask(10)
+        waiting = self.ask(20)
+        await self.idle()
+        self.assertTrue(await self.unload(self.entry))
+        self.assertEqual(await waiting, Reply("not_sent"))
+        self.assertEqual(self.time.timers, [])
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def test_a_refused_value_of_a_cancelled_script_is_not_logged(self):
+        player = await self.live()
+        problems = []
+        self.hass.loop.set_exception_handler(lambda _loop, context: problems.append(context["message"]))
+        await self.held(10)
+        script = self.ask(20, person=False)
+        await self.idle()
+        script.cancel()
+        await asyncio.wait([script])
+        self.expire()
+        await self.until(lambda: player.unconfirmed and player._volume_run is None)
+        await self.idle()
+        gc.collect()
+        self.assertEqual(problems, [])
+
+    async def test_a_cancelled_script_leaves_the_others(self):
+        await self.live()
+        first = await self.held(10)
+        script, person = self.ask(20, person=False), self.ask(20)
+        await self.idle()
+        script.cancel()
+        await asyncio.wait([script])
+        await self.engine.release()
+        await first
+        await self.idle()
+        self.time.advance(1)
+        self.assertEqual(await person, Reply("accepted"))
+        self.assertEqual(self.sent(), [10, 20])
 
 
 class BrowseTest(RuntimeCase):
