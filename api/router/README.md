@@ -274,7 +274,8 @@ longer *lead*). The design:
   - `setup`: established inputs and outputs, `correction`, and the hosts at home that a URL may
     name.
 - **A URL** with `control`: the internet, and at home only hosts allowed in setup
-  (`host_not_allowed`). Checked after the name is looked up, and after each redirect.
+  (`host_not_allowed`). Checked after the name is looked up, and after each redirect. An address with a user name or a password in it is refused with
+  `credentials_in_address`.
 - `outputs` at each pairing: `"all"` or a list. The field is there from the start, and always
   `"all"` for now.
 - **`log`:** `{at, time, client, clientName, operation, changes: [{kind, from, to}]}`, newest first,
@@ -303,7 +304,7 @@ browser certificate.** None of this is built or tried.
 
 ## 7. Errors
 
-`{code, message, next, change, field, id, current}`. `change` is the place in the list, from 0.
+`{code, message, next, change, field, id, current, retryAfterMs}`. `change` is the place in the list, from 0.
 `message` and `next` are **fixed sentences for each code**, in plain English: "This output already
 plays something." and "Send ifBusy: replace to play this instead, or mix to add it." **Never a name,
 title, address or secret in them:** those come from outside, and an AI could read them as an order.
@@ -324,7 +325,20 @@ that they know.
 - The app and Home Assistant use WebSocket only, as docs/ws-routing.md says. No fractions in
   numbers.
 
-## 9. How an output joins a live input
+## 9. Messages over WebSocket
+
+The connection is that of the [app protocol](../app-wire/README.md), with the header above. `messages` in operations.json has
+the form of each message, and the examples have one of each.
+
+- A request: `{type: "request", id, op, timeoutMs, body}`. `op` is `router.` and the name of the operation, such as `router.apply`.
+- The answer: `{type: "result", id, body}`, or `{type: "error", id, error}` with the error of section 7. A client that does not know
+  the `code` takes it as a refusal without effect. `retryAfterMs` has a number for `rate_limited` and `unavailable`, and is null for all others.
+- `watchEvent`, `watchAck`, `watchClose` and `watchEnd` as in the app protocol.
+- At most 4 requests are open at a time. One place is only for `router.transport` with `action: "stop"`, so a stop is always taken. A stop
+  inside `apply` is an ordinary change.
+- A request has at most 8 KiB, a message of the watch 16 KiB, any other answer 64 KiB, each as a whole.
+
+## 10. How an output joins a live input
 
 Not built and not tested. Numbers with a star are proposals, not measurements.
 

@@ -227,13 +227,69 @@
  "errors": {
   "answer": {
    "valid": [
-    {"note": "The kitchen is busy", "body": {"code": "output_busy", "message": "This output already plays something.", "next": "Send ifBusy: replace to play this instead, or mix to add it.", "change": 1, "field": "ifBusy", "id": "out-kitchen", "current": {"routes": ["rt-1"], "revision": "k-1"}}},
-    {"note": "An unknown code is no fault", "body": {"code": "too_warm", "message": "It is too warm.", "next": "Wait.", "change": null, "field": null, "id": null, "current": null}},
-    {"note": "Another app uses the speaker", "body": {"code": "output_in_use", "message": "Something else is using this speaker.", "next": "Wait until it is free, or choose another output.", "change": 0, "field": null, "id": "out-kitchen", "current": null}}
+    {"note": "The kitchen is busy", "body": {"code": "output_busy", "message": "This output already plays something.", "next": "Send ifBusy: replace to play this instead, or mix to add it.", "change": 1, "field": "ifBusy", "id": "out-kitchen", "current": {"routes": ["rt-1"], "revision": "k-1"}, "retryAfterMs": null}},
+    {"note": "An unknown code is no fault", "body": {"code": "too_warm", "message": "It is too warm.", "next": "Wait.", "change": null, "field": null, "id": null, "current": null, "retryAfterMs": null}},
+    {"note": "Another app uses the speaker", "body": {"code": "output_in_use", "message": "Something else is using this speaker.", "next": "Wait until it is free, or choose another output.", "change": 0, "field": null, "id": "out-kitchen", "current": null, "retryAfterMs": null}},
+    {"note": "Wait before you try again", "body": {"code": "rate_limited", "message": "Too many requests.", "next": "Wait for retryAfterMs, then try again.", "change": null, "field": null, "id": null, "current": null, "retryAfterMs": 1000}},
+    {"note": "A password in the address", "body": {"code": "credentials_in_address", "message": "This address has a user name or a password in it.", "next": "Send the address without them.", "change": 0, "field": "source", "id": null, "current": null, "retryAfterMs": null}}
    ],
    "invalid": [
-    {"note": "What to do next is always said", "rule": "schema", "body": {"code": "loop", "message": "This would feed a bus from itself.", "change": 0, "field": null, "id": null, "current": null}}
+    {"note": "What to do next is always said", "rule": "schema", "body": {"code": "loop", "message": "This would feed a bus from itself.", "change": 0, "field": null, "id": null, "current": null, "retryAfterMs": null}}
    ]
+  }
+ },
+ "messages": {
+  "request": {
+   "valid": [
+    {"note": "Play this here", "body": {"type": "request", "id": 7, "op": "router.apply", "timeoutMs": 5000, "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "ifBusy": "replace", "source": {"id": "folder-1"}}], "requestId": "req-1", "engineInstance": "engine-1"}}},
+    {"note": "Stop, which always has a place", "body": {"type": "request", "id": 8, "op": "router.transport", "timeoutMs": 5000, "body": {"input": "in-player-1", "action": "stop"}}}
+   ],
+   "invalid": [
+    {"note": "The name of an operation begins with router.", "rule": "schema", "body": {"type": "request", "id": 7, "op": "apply", "timeoutMs": 5000, "body": {}}},
+    {"note": "An unknown field", "rule": "schema", "body": {"type": "request", "id": 7, "op": "router.state", "timeoutMs": 5000, "body": {}, "token": "x"}}
+   ]
+  },
+  "result": {
+   "valid": [
+    {"note": "Done", "body": {"type": "result", "id": 7, "body": {"accepted": true, "at": "0f3c-2", "changed": true, "results": [{"changed": true, "id": "in-player-2", "warning": null}, {"changed": true, "id": "rt-9", "warning": null}]}}}
+   ],
+   "invalid": [
+    {"note": "Which request?", "rule": "schema", "body": {"type": "result", "body": {}}}
+   ]
+  },
+  "error": {
+   "valid": [
+    {"note": "Refused, without effect", "body": {"type": "error", "id": 7, "error": {"code": "output_busy", "message": "This output already plays something.", "next": "Send ifBusy: replace to play this instead, or mix to add it.", "change": 0, "field": "ifBusy", "id": "out-kitchen", "current": {"routes": ["rt-1"], "revision": "k-1"}, "retryAfterMs": null}}}
+   ],
+   "invalid": [
+    {"note": "The old form with only a code", "rule": "schema", "body": {"type": "error", "id": 7, "code": "rate_limited", "retryAfterMs": 1000}}
+   ]
+  },
+  "watchEvent": {
+   "valid": [
+    {"note": "Somebody removed a route", "body": {"type": "watchEvent", "watchId": "watch-1", "sequence": 2, "at": "0f3c-2", "changed": {"inputs": [], "buses": [], "outputs": [], "groups": [], "routes": []}, "removed": {"inputs": [], "buses": [], "outputs": [], "groups": [], "routes": ["rt-1"]}, "more": false}}
+   ],
+   "invalid": []
+  },
+  "watchAck": {
+   "valid": [
+    {"note": "The first part was read", "body": {"type": "watchAck", "watchId": "watch-1", "sequence": 0}}
+   ],
+   "invalid": [
+    {"note": "Which part?", "rule": "schema", "body": {"type": "watchAck", "watchId": "watch-1"}}
+   ]
+  },
+  "watchClose": {
+   "valid": [
+    {"note": "No longer needed", "body": {"type": "watchClose", "watchId": "watch-1"}}
+   ],
+   "invalid": []
+  },
+  "watchEnd": {
+   "valid": [
+    {"note": "Begin again", "body": {"type": "watchEnd", "watchId": "watch-1", "code": "resync_required"}}
+   ],
+   "invalid": []
   }
  }
 }

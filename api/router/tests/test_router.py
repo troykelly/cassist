@@ -57,12 +57,22 @@ class Router(unittest.TestCase):
     def parts(self):
         for operation, sides in EXAMPLES.items():
             for side, cases in sides.items():
-                yield operation, side, ({'$ref': '#/defs/error'} if operation == 'errors' else DOC['operations'][operation][side]), cases
+                yield operation, side, self.part(operation, side), cases
+
+    @staticmethod
+    def part(operation, side):
+        if operation == 'errors':
+            return {'$ref': '#/defs/error'}
+        return DOC['messages'][side] if operation == 'messages' else DOC['operations'][operation][side]
+
+    def test_only_a_wait_has_a_time(self):
+        for case in EXAMPLES['errors']['answer']['valid']:
+            self.assertEqual(case['body']['retryAfterMs'] is not None, case['body']['code'] in ('rate_limited', 'unavailable'))
 
     def test_the_description_itself(self):
         for _, _, part, _ in self.parts():
             Draft202012Validator.check_schema({'defs': DOC['defs'], **part})
-        self.assertEqual(set(DOC['operations']) | {'errors'}, set(EXAMPLES))
+        self.assertEqual(set(DOC['operations']) | {'errors', 'messages'}, set(EXAMPLES))
 
     def test_every_example(self):
         for operation, side, part, cases in self.parts():

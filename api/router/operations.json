@@ -953,6 +953,186 @@
    }
   }
  },
+ "messages": {
+  "request": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "const": "request"
+    },
+    "id": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 4294967295
+    },
+    "op": {
+     "enum": [
+      "router.state",
+      "router.changes",
+      "router.watch",
+      "router.browse",
+      "router.details",
+      "router.log",
+      "router.apply",
+      "router.transport",
+      "router.output"
+     ]
+    },
+    "timeoutMs": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 30000
+    },
+    "body": {
+     "type": "object"
+    }
+   },
+   "required": [
+    "type",
+    "id",
+    "op",
+    "timeoutMs",
+    "body"
+   ],
+   "additionalProperties": false
+  },
+  "result": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "const": "result"
+    },
+    "id": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 4294967295
+    },
+    "body": {
+     "type": "object"
+    }
+   },
+   "required": [
+    "type",
+    "id",
+    "body"
+   ]
+  },
+  "error": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "const": "error"
+    },
+    "id": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 4294967295
+    },
+    "error": {
+     "$ref": "#/defs/error"
+    }
+   },
+   "required": [
+    "type",
+    "id",
+    "error"
+   ]
+  },
+  "watchEvent": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "const": "watchEvent"
+    },
+    "watchId": {
+     "$ref": "#/defs/id"
+    },
+    "sequence": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 4294967295
+    },
+    "at": {
+     "$ref": "#/defs/at"
+    },
+    "changed": {
+     "$ref": "#/defs/lists"
+    },
+    "removed": {
+     "$ref": "#/defs/gone"
+    },
+    "more": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "type",
+    "watchId",
+    "sequence",
+    "at",
+    "changed",
+    "removed",
+    "more"
+   ]
+  },
+  "watchAck": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "const": "watchAck"
+    },
+    "watchId": {
+     "$ref": "#/defs/id"
+    },
+    "sequence": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4294967295
+    }
+   },
+   "required": [
+    "type",
+    "watchId",
+    "sequence"
+   ],
+   "additionalProperties": false
+  },
+  "watchClose": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "const": "watchClose"
+    },
+    "watchId": {
+     "$ref": "#/defs/id"
+    }
+   },
+   "required": [
+    "type",
+    "watchId"
+   ],
+   "additionalProperties": false
+  },
+  "watchEnd": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "const": "watchEnd"
+    },
+    "watchId": {
+     "$ref": "#/defs/id"
+    },
+    "code": {
+     "$ref": "#/defs/word"
+    }
+   },
+   "required": [
+    "type",
+    "watchId",
+    "code"
+   ]
+  }
+ },
  "errors": {
   "invalid_request": {
    "message": "This request is not valid.",
@@ -1037,6 +1217,10 @@
   "host_not_allowed": {
    "message": "This address in the home network is not allowed.",
    "next": "The owner can allow it in the setup."
+  },
+  "credentials_in_address": {
+   "message": "This address has a user name or a password in it.",
+   "next": "Send the address without them."
   },
   "request_id_reused": {
    "message": "This requestId was used for something else.",
@@ -2850,6 +3034,18 @@
        "type": "null"
       }
      ]
+    },
+    "retryAfterMs": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 86400000
+      },
+      {
+       "type": "null"
+      }
+     ]
     }
    },
    "required": [
@@ -2859,7 +3055,8 @@
     "change",
     "field",
     "id",
-    "current"
+    "current",
+    "retryAfterMs"
    ]
   }
  }
