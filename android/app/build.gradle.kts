@@ -49,6 +49,12 @@ tasks.withType<JavaCompile>().configureEach {
     options.compilerArgs.addAll(listOf("-Xlint:all", "-Werror"))
 }
 
+// The unit tests read these files of other components.
+tasks.withType<Test>().configureEach {
+    inputs.files("../../api/app-wire/local-player.examples.json", "../../custom_components/cassist/tests/upgrade_denial.json")
+        .withPropertyName("sharedExamples").withPathSensitivity(PathSensitivity.NONE)
+}
+
 dependencies {
     // Tests only. The app itself has no library.
     testImplementation("junit:junit:4.13.2")
