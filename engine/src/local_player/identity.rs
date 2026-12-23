@@ -553,10 +553,16 @@ impl Folder {
     }
 
     /// The time of the last backup, and whether the pairings were changed since.
-    /// `None` if there is none, or if the note cannot be read.
-    pub(super) fn last_backup(&self) -> Option<(u64, bool)> {
-        let note = self.read(BACKED_UP).ok()??;
-        let note = std::str::from_utf8(&note).ok()?.strip_suffix('\n')?;
+    /// `None` if there is none. An error if that cannot be told.
+    pub(super) fn last_backup(&self) -> Result<Option<(u64, bool)>, Error> {
+        match self.read(BACKED_UP)? {
+            Some(note) => self.read_note(&note).map(Some).ok_or(Error::UnsafeFile),
+            None => Ok(None),
+        }
+    }
+
+    fn read_note(&self, note: &[u8]) -> Option<(u64, bool)> {
+        let note = std::str::from_utf8(note).ok()?.strip_suffix('\n')?;
         let (time, saved) = note.split_once(' ')?;
         let pairings = restore::read_pairings(&self.pairings, self.owner).ok()?;
         let changed = saved != fingerprint(pairings.as_ref().map(|bytes| bytes.as_slice()));
@@ -582,7 +588,7 @@ impl Folder {
 /// Tells which devices the stored pairings name. The file itself also changes with
 /// each start.
 fn fingerprint(pairings: Option<&[u8]>) -> String {
-    let ids = pairings.and_then(|stored| crate::lan::stored_grants(stored));
+    let ids = pairings.and_then(crate::lan::stored_grants);
     let mut digest = Sha256::new();
     for id in ids.unwrap_or_default() {
         digest.update(id.as_bytes());

@@ -137,13 +137,17 @@ player. So keep it like a password, never in a shared or synced folder, and best
 not only on this computer.
 It holds the pairings of today. Make a new one after you pair or
 remove a device.
-Now no program can open it, and you cannot either. To copy it, when no music
-plays, run these. In them, FILE is the name above.
-1. chmod 400 \"FILE\"
-2. Copy it, with: cp \"FILE\" PLACE
-3. chmod 000 \"FILE\"
-Run chmod 000 on the copy too. A USB stick often cannot do that: then keep the
-whole stick like a password.
+Now you cannot open it, and neither can a program that the player limits. To
+copy it, do this. FILE is the name above.
+1. Stop the player itself. A pause is not enough: its programs still run then.
+   With the installer's service: systemctl --user stop cassist-player
+   Otherwise: press Ctrl+C in the terminal where it runs.
+2. chmod 400 \"FILE\"
+3. Copy it, with: cp \"FILE\" PLACE
+4. chmod 000 \"FILE\"
+   Do that with the copy too. A USB stick often cannot do it: then keep the
+   whole stick like a password.
+5. Start the player.
 To put it back one day, stop the player itself, and start with:
 cassist-engine player restore FILE
 ",

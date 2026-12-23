@@ -1042,7 +1042,11 @@ fn answers_the_owner_while_music_plays() {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
-    let expected = json!({"state": "running", "address": address});
+    let expected = json!({
+        "state": "running",
+        "address": address,
+        "lastBackup": {"time": null, "pairingsChanged": false},
+    });
     assert_eq!(fixture.status()["lan"], expected);
 
     let mut codes = Vec::new();
@@ -1392,7 +1396,11 @@ fn a_stopped_player_is_backed_up_and_restored() {
         assert!(key(&fixture) == before);
     }
     fixture.start();
-    let expected = json!({"state": "running", "address": address});
+    let expected = json!({
+        "state": "running",
+        "address": address,
+        "lastBackup": {"time": null, "pairingsChanged": false},
+    });
     fixture.wait("network control again", |fixture| {
         fixture.status()["lan"] == expected
     });

@@ -408,7 +408,8 @@ fn a_paired_device_connects_again_after_a_restore() {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
-    assert!(fixture.status()["lan"].get("lastBackup").is_none());
+    let none = json!({"time": null, "pairingsChanged": false});
+    assert_eq!(fixture.status()["lan"]["lastBackup"], none);
     let pair = |fixture: &Fixture| {
         let engine = Engine::from_code(&code(fixture, &address, &["pair"]));
         let (status, receipt) = engine.pair();

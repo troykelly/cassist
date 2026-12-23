@@ -227,7 +227,7 @@ pub(super) struct Lan {
     runtime: PathBuf,
     /// The time and the pairings of the backup that was handed over last, until the
     /// command says that it is on a disk.
-    exported: Mutex<Option<(u64, Option<Zeroizing<Vec<u8>>>)>>,
+    exported: Mutex<Option<HandedOver>>,
     /// For `status`: see `full_report`.
     looks: Arc<Semaphore>,
     /// Locked exclusively while the state folder is opened, and then shared with
@@ -239,6 +239,11 @@ pub(super) struct Lan {
     limits: OnceLock<Arc<Limits>>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
+}
+
+struct HandedOver {
+    time: u64,
+    pairings: Option<Zeroizing<Vec<u8>>>,
 }
 
 enum Phase {
@@ -912,21 +917,29 @@ impl Lan {
                 Some(look) => timeout(Duration::from_millis(200), look).await.ok(),
                 None => None,
             };
-            let found = found.and_then(Result::ok).flatten();
-            report.last_backup = found.map(|(time, pairings_changed)| LastBackup {
-                time,
-                pairings_changed,
-            });
+            // Left out if nobody can tell now.
+            report.last_backup = match found.and_then(Result::ok) {
+                Some(Ok(Some((time, pairings_changed)))) => Some(LastBackup {
+                    time: Some(time),
+                    pairings_changed,
+                }),
+                Some(Ok(None)) => Some(LastBackup {
+                    time: None,
+                    pairings_changed: false,
+                }),
+                Some(Err(_)) | None => None,
+            };
         }
         Some(report)
     }
 
     /// The backup of that time is safely on a disk.
     pub(super) async fn backed_up(&self, time: u64) -> Response {
-        let made = lock(&self.exported).take();
+        // Another backup may have been handed over since. That one stays.
+        let made = lock(&self.exported).take_if(|made| made.time == time);
         let folder = self.with_service(|running| Ok(Arc::clone(&running.folder)));
-        let noted = match (made.filter(|made| made.0 == time), folder) {
-            (Some((_, pairings)), Ok(folder)) => {
+        let noted = match (made, folder) {
+            (Some(HandedOver { pairings, .. }), Ok(folder)) => {
                 on_a_thread(move || {
                     let pairings = pairings.as_ref().map(|bytes| bytes.as_slice());
                     folder.note_backup(time, pairings).is_ok()
@@ -976,7 +989,7 @@ impl Lan {
         let left = end.saturating_duration_since(Instant::now()) + SETTLE_WAIT;
         match timeout(left, written).await {
             Ok(Ok(Ok(pairings))) => {
-                *lock(&self.exported) = Some((time, pairings));
+                *lock(&self.exported) = Some(HandedOver { time, pairings });
                 Ok(LanAnswer::Backup {})
             }
             // Network control itself still runs.

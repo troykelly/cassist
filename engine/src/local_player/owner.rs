@@ -630,13 +630,19 @@ Wait a few seconds. Then run this again."
         let _ = write!(text, "\nIts address is:\n{address}");
     }
     if lan.state == "running" {
-        text.push_str(&match &lan.last_backup {
-            None => "\nThere is no backup of its key. See: cassist-engine player backup FILE".to_owned(),
-            Some(last) if last.pairings_changed => format!(
-                "\nLast backup: {} UTC. The list of pairings has changed since then.\nMake a new one: cassist-engine player backup FILE",
-                date(last.time)
+        let last = lan.last_backup.as_ref();
+        text.push_str(&match last.map(|last| (last.time, last.pairings_changed)) {
+            None => String::new(),
+            Some((None, _)) => "\
+\nThis player knows of no backup of its key. To make one, run:\n\
+                 cassist-engine player backup FILE"
+                .to_owned(),
+            Some((Some(time), true)) => format!(
+                "\nLast backup: {} UTC. The list of pairings has changed since then.\n\
+                 Make a new one: cassist-engine player backup FILE",
+                date(time)
             ),
-            Some(last) => format!("\nLast backup: {} UTC.", date(last.time)),
+            Some((Some(time), false)) => format!("\nLast backup: {} UTC.", date(time)),
         });
     }
     text.push('\n');
@@ -699,9 +705,11 @@ If there is a folder in its folders \"identity\" or \"pairings\", move it out.
 Mount nothing in it, and give the folder's real path, not a link to it.
 Until this is solved, a damaged music file could reach the player's key.";
     const BACKUP: &str = "\
-Restore the folder from a backup. Without one, use a new, empty state folder
-and pair your devices again. After a restore, check the list of pairings:
-devices that you removed since that backup may be paired again.";
+Do you have a backup of the player? Stop the player itself, and run:
+cassist-engine player restore FILE
+It explains the next steps. Without a backup, use a new, empty state folder and
+pair your devices again. After a restore, check the list of pairings: devices
+that you removed since that backup may be paired again.";
     const CLOCK: &str = "Correct the date and time.";
     const DISK: &str = "Check the disk with the player's state folder.";
     let (cause, step) = match reason {

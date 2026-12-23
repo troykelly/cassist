@@ -337,7 +337,7 @@ fn a_mark_that_is_left_beside_the_key_changes_nothing_else() {
 fn a_noted_backup_keeps_a_new_key_away() {
     let state = Synthetic::seeded();
     state.open().unwrap().note_backup(1, None).unwrap();
-    assert_eq!(state.open().unwrap().last_backup(), Some((1, false)));
+    assert_eq!(state.open().unwrap().last_backup(), Ok(Some((1, false))));
     state.start(NOW).unwrap();
     for name in ["key.der", "certificate.der"] {
         fs::remove_file(state.path("identity").join(name)).unwrap();

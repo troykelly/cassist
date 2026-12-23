@@ -330,10 +330,14 @@ cassist-engine player backup --state "$HOME/cassist-state" "$HOME/cassist-player
 
 **The file holds the player's secret key.** Whoever can read it can pretend to be your player.
 Keep it like a password: never in a shared or synced folder, and best not only on this
-computer. It has the mode 0000, so that no program can open it, not even a music file that took
-over `ffmpeg`. To copy it when no music plays, run `chmod 400` on it, copy it, and run
-`chmod 000` on both files. A USB stick often cannot do that: then keep the whole stick like a
-password.
+computer. It has the mode 0000. So you cannot open it, and neither can `ffmpeg` while its limits
+apply. Without limits, as in every start without `--state`, a hostile music file could change
+that mode.
+
+To copy it, stop the player itself first. A pause is not enough, because `ffmpeg` still runs
+then, and a paired device can start the music again. Run `chmod 400` on the file, copy it, run
+`chmod 000` on both files, and start the player. A USB stick often cannot do that: then keep the
+whole stick like a password.
 
 Make a new backup after you pair or remove a device. `status` shows when the last one was made,
 and whether the pairings were changed since. It cannot know whether that file still exists.
