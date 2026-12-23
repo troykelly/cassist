@@ -59,6 +59,31 @@ fn steps_of_a_driver_do_not_shift_the_position() {
 }
 
 #[test]
+fn a_slow_or_fast_card_is_found_where_it_is() {
+    for ppm in [-200.0, 0.0, 200.0] {
+        let mut position = Position::default();
+        let rate = 48_000.0 * (1.0 + ppm / 1e6);
+        for look in 1..3_000_u64 {
+            let now = look * LOOK_EVERY;
+            let played = now as f64 / 1e9 * rate;
+            let status = Status {
+                began: [1; 32],
+                played: played as u64 / 192 * 192,
+            };
+            assert!(position.add(status, now));
+            if look > 100 {
+                // What is written now is heard 170 ms later.
+                let written = (played + 0.17 * rate) as u64;
+                let truth = written as f64 / rate * 1e9;
+                let off = position.heard_at(written).unwrap() as f64 - truth;
+                // One step in four parts, and what half a second makes of 200 ppm.
+                assert!((-200_000.0..=1_150_000.0).contains(&off), "{ppm}: {off}");
+            }
+        }
+    }
+}
+
+#[test]
 fn takes_only_complete_options() {
     let parse = |args: &[&str]| options(args.iter().map(OsString::from)).err();
     let good = [
@@ -92,7 +117,8 @@ const TIMELINE: Timeline = Timeline {
     starts: LEAD_NS,
 };
 
-/// The packets of frames that carry their own number, from 1 on.
+/// The packets of a steady climb: each frame carries its own number, from 1 on.
+/// So the value of any sample, also between two frames, tells its place.
 fn packets(count: usize) -> Vec<Vec<u8>> {
     let start = RtpStart {
         ssrc: TIMELINE.ssrc,
@@ -105,7 +131,7 @@ fn packets(count: usize) -> Vec<Vec<u8>> {
         let from = (index * PACKET_FRAMES) as u64;
         let to = from + PACKET_FRAMES as u64;
         let pcm: Vec<f32> = (from..to)
-            .flat_map(|frame| [(frame % 30_000 + 1) as f32 / 32_768.0; 2])
+            .flat_map(|frame| [(frame % CLIMB + 1) as f32 / 32_768.0; 2])
             .collect();
         let keep = |bytes: &[u8]| packets.push(bytes.to_vec());
         packetizer.push(from..to, &pcm, keep).unwrap();
@@ -113,29 +139,36 @@ fn packets(count: usize) -> Vec<Vec<u8>> {
     packets
 }
 
-/// A speaker with a card that began to play at its own moment, on a computer
-/// whose clock began at its own moment too.
+/// Frames until the climb begins again.
+const CLIMB: u64 = 30_000;
+
+/// A speaker with a card that began to play at its own moment and runs at its own
+/// speed, on a computer whose clock began at its own moment too.
 struct Imitation {
     stream: Stream,
     /// Local time minus the player's time.
     ahead: i64,
     card_began: i64,
+    /// Real length of each frame of the card, in nanoseconds.
+    frame_ns: f64,
     written: u64,
-    /// The player's time at which each block is heard, and the block.
-    heard: Vec<(i64, [u8; BLOCK_BYTES])>,
+    /// The player's time at which each frame is heard, and its value.
+    heard: Vec<(f64, i16)>,
 }
 
 impl Imitation {
-    fn new(responder: &Responder, ahead: i64, card_began: i64) -> Self {
+    fn new(responder: &Responder, ahead: i64, card_began: i64, card_ppm: f64) -> Self {
         let follower = Follower::connect(responder.local_addr().unwrap()).unwrap();
         Self {
             stream: Stream {
                 follower,
                 buffer: Buffer::new(),
                 cursor: None,
+                speed: Speed::default(),
             },
             ahead,
             card_began,
+            frame_ns: 1e9 / 48_000.0 / (1.0 + card_ppm / 1e6),
             written: 0,
             heard: Vec::new(),
         }
@@ -153,121 +186,114 @@ impl Imitation {
         }
     }
 
+    fn insert(&mut self, bytes: &[u8]) {
+        self.stream.buffer.insert(&Packet::parse(bytes).unwrap());
+    }
+
     /// Writes what the card needs until 170 ms after this time of the player.
     fn play(&mut self, player: i64) {
         let now = u64::try_from(player + self.ahead).unwrap();
         loop {
-            let frames = self.written as i64 * 1_000_000_000 / i64::from(SAMPLE_RATE);
-            let heard = self.card_began + frames;
-            if heard > player + 170 * MS as i64 {
+            let heard = self.card_began as f64 + self.written as f64 * self.frame_ns;
+            if heard > (player + 170 * MS as i64) as f64 {
                 return;
             }
             let mut block = [0; BLOCK_BYTES];
-            self.stream.fill(Some(heard + self.ahead), now, &mut block);
+            let local = heard as i64 + self.ahead;
+            self.stream.fill(Some(local), now, &mut block);
+            for (index, frame) in block.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(frame[..2], frame[2..]);
+                let value = i16::from_le_bytes([frame[0], frame[1]]);
+                self.heard
+                    .push((heard + index as f64 * self.frame_ns, value));
+            }
             self.written += BLOCK_FRAMES as u64;
-            self.heard.push((heard, block));
         }
     }
 
-    /// Each audible frame: its number, and by how much it was heard late.
-    fn result(&self) -> Vec<(usize, i64)> {
-        let mut result = Vec::new();
-        for (at, block) in &self.heard {
-            for (index, frame) in block.as_chunks::<4>().0.iter().enumerate() {
-                let number = i16::from_le_bytes([frame[0], frame[1]]);
-                assert_eq!(frame[..2], frame[2..]);
-                if number > 0 {
-                    let number = number as usize - 1;
-                    let heard = at + index as i64 * 1_000_000_000 / 48_000;
-                    let due = LEAD_NS as i64 + number as i64 * 1_000_000_000 / 48_000;
-                    result.push((number, heard - due));
-                }
+    /// By how many frames each audible sample is late. Leaves out the few around
+    /// the start of a climb, where the curve overshoots.
+    fn late(&self) -> Vec<(f64, f64)> {
+        let mut late = Vec::new();
+        for &(at, value) in &self.heard {
+            let due = (at - LEAD_NS as f64) * 48_000.0 / 1e9;
+            let place = due.rem_euclid(CLIMB as f64);
+            let edge = !(300.0..CLIMB as f64 - 300.0).contains(&place);
+            if value != 0 && !edge {
+                late.push((at, place - (f64::from(value) - 1.0)));
             }
         }
-        result
+        late
+    }
+}
+
+/// Runs speakers for `seconds` in steps of 5 ms, as packets arrive.
+fn run(responder: &Responder, speakers: &mut [&mut Imitation], seconds: usize, lost: &[usize]) {
+    for (index, bytes) in packets(seconds * 200).iter().enumerate() {
+        let player = index as i64 * 5 * MS as i64;
+        for speaker in speakers
+            .iter_mut()
+            .filter(|speaker| speaker.card_began <= player)
+        {
+            if index % 40 == 0 || speaker.stream.follower.ssrc().is_none() {
+                speaker.ask(responder, player);
+            }
+            if !lost.contains(&index) {
+                speaker.insert(bytes);
+            }
+            speaker.play(player);
+        }
     }
 }
 
 #[test]
-fn two_speakers_play_each_sample_at_the_same_time() {
+fn speakers_with_cards_of_different_speed_stay_together() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    // One was there before the music. The other one comes later, with a card
-    // that began at an odd moment, and its clock is far away.
-    let mut early = Imitation::new(&responder, 5_000 * MS as i64, -3_333_333);
-    let mut late = Imitation::new(&responder, 90_000_000 * MS as i64, 303_777_777);
-    let packets = packets(120);
-    let mut waiting: Option<&Vec<u8>> = None;
-    for (index, bytes) in packets.iter().enumerate() {
-        let player = index as i64 * 5 * MS as i64;
-        for (speaker, from) in [(&mut early, 0), (&mut late, 300)] {
-            if player < from * MS as i64 {
-                continue;
-            }
-            if index % 20 == 0 {
-                speaker.ask(&responder, player);
-            }
-            let packet = Packet::parse(bytes).unwrap();
-            speaker.stream.buffer.insert(&packet);
-            speaker.play(player);
-        }
-        // Every tenth packet comes to the early one a second time and late.
-        if let Some(old) = waiting.take() {
-            let packet = Packet::parse(old).unwrap();
-            early.stream.buffer.insert(&packet);
-        }
-        waiting = (index % 10 == 0).then_some(bytes);
-    }
-    // The rest of what was sent is heard without further packets.
-    for ms in (600..1_300).step_by(5) {
-        for speaker in [&mut early, &mut late] {
-            speaker.play(ms * MS as i64);
+    // One was there before the music. The others come later, with cards that began
+    // at odd moments, and clocks that are far away.
+    let ms = MS as i64;
+    let mut exact = Imitation::new(&responder, 5_000 * ms, -3_333_333, 0.0);
+    let mut fast = Imitation::new(&responder, 90_000_000 * ms, 303_777_777, 200.0);
+    let mut slow = Imitation::new(&responder, 77 * ms, 1_234_567_891, -200.0);
+    run(&responder, &mut [&mut exact, &mut fast, &mut slow], 60, &[]);
+    for (name, speaker) in [("exact", &exact), ("fast", &fast), ("slow", &slow)] {
+        let late = speaker.late();
+        assert!(late.len() > 55 * 47_000, "{name}: {}", late.len());
+        for (at, late) in late {
+            // While the speed of the card is still unknown, and after that. The
+            // value of a sample is a whole number, which is up to half a frame.
+            let limit = if at < 30e9 { 24.0 } else { 1.5 };
+            assert!(late.abs() <= limit, "{name}: {late} frames at {at}");
         }
     }
-    let (early, late) = (early.result(), late.result());
-    // All frames, once and in order, each at most half a frame off.
-    assert!(early
-        .iter()
-        .map(|(number, _)| *number)
-        .eq(0..120 * PACKET_FRAMES));
-    for (number, off) in early.iter().chain(&late) {
-        assert!(off.abs() <= 10_500, "frame {number} is {off} ns off");
-    }
-    // The late one has what was sent after it came, without a gap.
-    assert_eq!(late[0].0, 60 * PACKET_FRAMES);
-    assert_eq!(late.len(), 60 * PACKET_FRAMES);
-    assert!(late.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1));
 }
 
 #[test]
 fn a_lost_packet_is_a_gap_and_moves_nothing() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    let mut speaker = Imitation::new(&responder, 7 * MS as i64, 0);
-    speaker.ask(&responder, 0);
-    for (index, bytes) in packets(40).iter().enumerate() {
-        if index != 13 {
-            let packet = Packet::parse(bytes).unwrap();
-            speaker.stream.buffer.insert(&packet);
-        }
+    let mut speaker = Imitation::new(&responder, 7 * MS as i64, 0, 0.0);
+    // The 13th packet holds the frames from 3,120 on.
+    run(&responder, &mut [&mut speaker], 2, &[13]);
+    let begins = LEAD_NS as f64 + 13.0 * 5e6;
+    let silent = speaker
+        .heard
+        .iter()
+        .filter(|(at, value)| (begins..begins + 5e6).contains(at) && *value == 0);
+    assert!((236..=240).contains(&silent.count()));
+    let near = |at: f64| (begins - 1e6..begins + 6e6).contains(&at);
+    let late = speaker.late();
+    assert!(late.iter().filter(|(at, _)| *at > begins + 6e6).count() > 10_000);
+    for (at, late) in late {
+        assert!(near(at) || late.abs() <= 1.5, "{late} frames at {at}");
     }
-    speaker.ask(&responder, 450 * MS as i64);
-    for ms in (450..900).step_by(5) {
-        speaker.play(ms * MS as i64);
-    }
-    let result = speaker.result();
-    let lost = 13 * PACKET_FRAMES..14 * PACKET_FRAMES;
-    let expected = (0..40 * PACKET_FRAMES).filter(|number| !lost.contains(number));
-    assert!(result.iter().map(|(number, _)| *number).eq(expected));
-    assert!(result.iter().all(|(_, off)| off.abs() <= 10_500));
 }
 
 #[test]
 fn silence_while_anything_is_unknown() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-    let mut speaker = Imitation::new(&responder, 0, 0);
-    let all = packets(100);
-    for bytes in &all {
-        let packet = Packet::parse(bytes).unwrap();
-        speaker.stream.buffer.insert(&packet);
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    for bytes in packets(100) {
+        speaker.insert(&bytes);
     }
     let mut block = [1; BLOCK_BYTES];
     let due = 600 * MS as i64;

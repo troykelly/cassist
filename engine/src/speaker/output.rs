@@ -15,7 +15,7 @@ use std::{
 };
 
 const CARDS: &str = "/proc/asound";
-/// Looks without a playing card before it counts as a failure: two seconds.
+/// Looks without a playing card before it counts as a failure: about two seconds.
 const PATIENCE: u32 = 100;
 /// One page: 21 ms. With what `aplay` holds, about 170 ms are on their way, so
 /// packets have more than 300 ms for the network.

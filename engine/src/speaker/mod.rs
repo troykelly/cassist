@@ -9,6 +9,7 @@
 mod buffer;
 mod card;
 mod output;
+mod speed;
 
 use crate::{
     rtp::MulticastReceiver,
@@ -22,6 +23,7 @@ use nix::{
     sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
 };
 use output::Output;
+use speed::{between, Place, Speed};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -30,17 +32,18 @@ use std::{
 };
 
 const MS: u64 = 1_000_000;
-const SECOND: i128 = 1_000_000_000;
 const USAGE: &str = "invalid_arguments";
 
 const ASK_EVERY: u64 = 200 * MS;
-const LOOK_EVERY: u64 = 20 * MS;
+/// Not a multiple of the 4 or 10 ms in which some drivers move. Otherwise every look
+/// could come at the same moment of a step.
+const LOOK_EVERY: u64 = 21 * MS;
 const RETRY_AFTER: u64 = 1_000 * MS;
 /// Written to the card at once: 21 ms, one page of the pipe.
 const BLOCK_FRAMES: usize = 1_024;
 const BLOCK_BYTES: usize = BLOCK_FRAMES * 4;
 /// Further off than this (5 ms), the stream is taken up at the right sample again.
-const MAX_OFF: u32 = 240;
+const MAX_OFF: f64 = 240.0;
 /// Silence is better than music at a time that is known less well than this.
 const MAX_ERROR_NS: u64 = 10 * MS;
 /// Datagrams taken before anything else gets its turn.
@@ -110,23 +113,28 @@ fn report(category: &str) {
 struct Stream {
     follower: Follower,
     buffer: Buffer,
-    /// Timestamp of the next frame to be written. `None` while silent.
-    cursor: Option<u32>,
+    /// Place of the next frame to be written. `None` while silent.
+    cursor: Option<Place>,
+    speed: Speed,
 }
 
 impl Stream {
-    /// The timestamp of the frame that is due at local time `heard`.
-    fn due_at(&self, heard: i64, now: u64) -> Option<u32> {
+    /// The place in the stream that is due at local time `heard`.
+    fn due_at(&self, heard: i64, now: u64) -> Option<Place> {
         let ssrc = self.follower.ssrc()?;
         let known = self.buffer.latest(ssrc)?;
         let due = self.follower.due(ssrc, known, now)?;
         if due.error_ns > MAX_ERROR_NS {
             return None;
         }
-        let ns = i128::from(heard) - i128::from(due.ns);
-        let frames = (ns * i128::from(SAMPLE_RATE) + SECOND / 2).div_euclid(SECOND);
+        let ns = heard.checked_sub(due.ns)?;
+        let frames = ns as f64 * f64::from(SAMPLE_RATE) / 1e9;
         // The buffer finds nothing for a time that is far away.
-        Some(known.wrapping_add(i32::try_from(frames).ok()? as u32))
+        let known = Place {
+            frame: known,
+            part: 0.0,
+        };
+        (frames.abs() < f64::from(i32::MAX)).then(|| known.plus(frames))
     }
 
     /// Fills `block`, the first frame of which is heard at local time `heard`.
@@ -138,14 +146,28 @@ impl Stream {
         };
         let start = self
             .cursor
-            .filter(|cursor| (cursor.wrapping_sub(due) as i32).unsigned_abs() <= MAX_OFF)
+            .filter(|cursor| cursor.after(due).abs() <= MAX_OFF)
             .unwrap_or(due);
+        let step = self.speed.next(due.after(start), BLOCK_FRAMES);
         for (index, frame) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            if let Some(sound) = self.buffer.frame(start.wrapping_add(index as u32)) {
-                *frame = sound;
-            }
+            *frame = self.sound(start.plus(index as f64 * step));
         }
-        self.cursor = Some(start.wrapping_add(BLOCK_FRAMES as u32));
+        self.cursor = Some(start.plus(BLOCK_FRAMES as f64 * step));
+    }
+
+    /// One frame of S16LE stereo. What is missing is silence.
+    fn sound(&self, place: Place) -> [u8; 4] {
+        let near = [u32::MAX, 0, 1, 2].map(|next| {
+            let frame = self.buffer.frame(place.frame.wrapping_add(next));
+            let [a, b, c, d] = frame.unwrap_or_default();
+            [[a, b], [c, d]].map(|sample| f64::from(i16::from_le_bytes(sample)))
+        });
+        let [left, right] = [0, 1].map(|channel| {
+            let value = between(near.map(|frame| frame[channel]), place.part);
+            // The cast limits what the curve overshoots.
+            (value.round() as i16).to_le_bytes()
+        });
+        [left[0], left[1], right[0], right[1]]
     }
 }
 
@@ -195,6 +217,7 @@ impl Speaker {
                 follower,
                 buffer: Buffer::new(),
                 cursor: None,
+                speed: Speed::default(),
             },
             playing: None,
             ask_at: 0,

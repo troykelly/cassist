@@ -46,17 +46,21 @@ the network to the player is not there.
 
 1. It asks the player for [the time](../engine/shared-time.md) five times a second.
 2. The card plays all the time, silence if there is nothing else. The speaker reads the
-   position of the card from `/proc/asound` 50 times a second. So it knows when the next
+   position of the card from `/proc/asound` about 50 times a second. So it knows when the next
    sample that it writes will be heard.
 3. It writes the sample that is due at that moment. How fast a program or a card starts
    does not matter.
-4. A lost packet is 5 ms of silence. Everything after it keeps its time.
+4. Two cards never run at exactly the same speed. The speaker compares what is due with
+   what it is about to write, and reads the music up to 0.1 % faster or slower to make up
+   for the difference. That is far too little to be heard as another pitch.
+5. A lost packet is 5 ms of silence. Everything after it keeps its time.
 
 ## Limits
 
-- **Two cards never run at exactly the same speed, and this is not corrected smoothly
-  yet.** Once the sound is more than 5 ms off, the speaker jumps to the right sample,
-  which can be heard.
+- If the sound is more than 5 ms off, for example after the network was away, the speaker
+  jumps to the right sample, which can be heard.
+- The samples that reach the card are calculated between those of the file. They are not
+  the same bits.
 - The position in `/proc/asound` ends at the card's driver. Delays after it, in the card,
   an amplifier or a wireless speaker, are unknown and not corrected.
 - It is silent while the time can be wrong by more than 10 ms.

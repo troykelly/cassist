@@ -53,8 +53,9 @@ pub(super) fn has_stream_rate(parameters: &str) -> bool {
     })
 }
 
-/// Looks kept: at one every 20 ms, about two seconds.
-const LOOKS: usize = 100;
+/// Looks kept: about half a second. The best one can be the oldest if the card is
+/// slow, and is then wrong by what the card lost since: 0.05 ms at 100 ppm.
+const LOOKS: usize = 25;
 /// Fewer say too little about a driver that moves in steps.
 const MIN_LOOKS: usize = 10;
 
