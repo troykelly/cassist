@@ -141,7 +141,6 @@ class _VolumeRun:
     """A volume that was asked for and not sent yet; a newer value replaces it."""
 
     percent: int
-    person: bool
     link: _player_link.PlayerLink
     epoch: int
     task: asyncio.Task[Reply] | None = None
@@ -225,7 +224,7 @@ class PlayerRuntime:
             raise Refused(key)
         if stop:
             self._stops += 1
-        elif self._volume_task is not None and "stop" not in self._commands:
+        elif self._volume_task is not None:
             # Whoever presses a button knows nothing of a volume under way.
             epoch, stops = self._guard.epoch, self._stops
             await asyncio.wait([self._volume_task])
@@ -233,7 +232,8 @@ class PlayerRuntime:
                 return Reply("not_sent")
             if stops != self._stops:
                 return Reply("error", "cancelled")  # as the engine does with a play
-            self._check_epoch(epoch, person)
+            if epoch != self._guard.epoch:
+                raise self._undecided(person)
         # Nothing can have been sent after an open Stop, so its answer serves a
         # second one as well.
         task = self._commands.get("stop") if stop else None
@@ -269,11 +269,15 @@ class PlayerRuntime:
         run = self._volume_run
         # One that belongs to an earlier connection or block is about to be dropped.
         if run is not None and run.link is link and run.epoch == self._guard.epoch:
-            run.percent, run.person = percent, person
+            run.percent = percent
         else:
-            run = self._volume_run = _VolumeRun(percent, person, link, self._guard.epoch)
+            run = self._volume_run = _VolumeRun(percent, link, self._guard.epoch)
             run.task = self._spawn(self._send_volume(run), "volume")
-        return await asyncio.shield(run.task)
+        try:
+            return await asyncio.shield(run.task)
+        except Refused:
+            # Several people and automations can wait for one value.
+            raise self._undecided(person) from None
 
     async def browse_folder(self, id: str | None) -> tuple[Page, tuple[Item, ...]]:
         """Fetch all pages of a folder; one folder at a time."""
@@ -609,13 +613,13 @@ class PlayerRuntime:
     def _gone(self, link: _player_link.PlayerLink | None) -> bool:
         return self._stopped or link is None or link is not self._link or self.access is not Access.LIVE
 
-    def _check_epoch(self, epoch: int, person: bool) -> None:
-        """Refuse what was asked for before a command became unknown.
+    @staticmethod
+    def _undecided(person: bool) -> Refused:
+        """For what was asked for before a command became unknown.
 
         It needs a new decision, even if a new one would be allowed by now.
         """
-        if epoch != self._guard.epoch:
-            raise Refused("still_checking" if person else "automation_refused")
+        return Refused("still_checking" if person else "automation_refused")
 
     def _launch(self, link: _player_link.PlayerLink, command: Command) -> asyncio.Task[Reply]:
         """Send now, and hold the place of this kind until the reply."""
@@ -658,10 +662,15 @@ class PlayerRuntime:
         while True:
             if self._gone(run.link):
                 return Reply("not_sent")
-            self._check_epoch(run.epoch, run.person)
+            if run.epoch != self._guard.epoch:
+                raise self._undecided(True)  # set_volume() finds the words for each caller
             if self._commands:
                 await asyncio.wait(tuple(self._commands.values()))
-            elif (left := self._volume_over + VOLUME_SECONDS - self._around.now()) > 0:
+            elif (left := max(
+                self._volume_over + VOLUME_SECONDS - self._around.now(),
+                # Browsing can use up the messages of a second. The last value must not be lost.
+                run.link.command_delay(),
+            )) > 0:
                 turn = asyncio.Event()
                 # Of its own: after an unknown outcome, two can wait at once.
                 self._set_timer(f"volume {id(run)}", left, turn.set)

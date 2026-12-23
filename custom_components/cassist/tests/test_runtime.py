@@ -1250,6 +1250,58 @@ class VolumeTest(RuntimeCase):
         self.assertEqual(await resume, Reply("error", "cancelled"))
         self.assertEqual(self.sent(), [10, "stop"])
 
+    async def test_the_last_value_waits_until_the_link_may_send(self):
+        player = await self.live()
+        # As if somebody had just opened several large folders.
+        with patch.object(player._link, "command_delay", return_value=0.6):
+            volume = self.ask(20)
+            await self.idle()
+            self.assertEqual(self.waits()[0], 0.6)
+        self.assertEqual(self.sent(), [])
+        self.time.advance(0.6)
+        self.assertEqual(await volume, Reply("accepted"))
+        self.assertEqual(self.sent(), [20])
+
+    async def test_a_link_at_its_limit_delays_the_volume_and_loses_nothing(self):
+        player = await self.live()
+        for _ in range(_player_link._PACE_MESSAGES):
+            player._link._messages.pace.sent()
+        self.assertEqual(await player.command(PAUSE, person=True), Reply("error", "rate_limited"))
+        volume = self.ask(20)
+        await self.idle()
+        self.assertEqual(self.sent(), [])
+        while not volume.done():  # the link counts in real time, about a second
+            await asyncio.sleep(0.02)
+            self.time.advance(0.02)
+        self.assertEqual(await volume, Reply("accepted"))
+        self.assertEqual(self.sent(), [20])
+
+    async def test_each_caller_gets_the_words_for_itself(self):
+        await self.live()
+        first = await self.held(10)
+        for order in ((True, False), (False, True)):
+            waiting = [self.ask(20 + person, person=person) for person in order]
+        await self.idle()
+        self.expire()
+        self.assertEqual(await first, Reply("unknown"))
+        refused = await asyncio.gather(*waiting, return_exceptions=True)
+        self.assertEqual([error.key for error in refused], ["automation_refused", "still_checking"])
+
+    async def test_a_button_after_a_stop_goes_once_both_are_answered(self):
+        player = await self.live()
+        first = await self.held(10)
+        stop = asyncio.create_task(player.command(STOP, person=True))
+        await self.until(lambda: self.sent() == [10, "stop"])
+        following = asyncio.create_task(player.command(NEXT, person=True))
+        await self.idle()
+        self.assertFalse(following.done())
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(first, stop), [Reply("accepted")] * 2)
+        # Either it came after the reply to the stop, or it was refused; never before it.
+        reply = await following
+        self.assertIn(reply, (Reply("accepted"), Reply("error", "rate_limited")))
+        self.assertEqual(self.sent(), [10, "stop", *(["next"] if reply.outcome == "accepted" else [])])
+
     async def test_nothing_that_waits_outlives_an_unknown_outcome(self):
         player = await self.live()
         first = await self.held(10)
