@@ -8,6 +8,7 @@
 
 mod buffer;
 mod card;
+mod gap;
 mod output;
 mod speed;
 
@@ -18,6 +19,7 @@ use crate::{
 };
 use buffer::{Buffer, REACH_NS};
 use card::Position;
+use gap::loudness;
 use nix::{
     errno::Errno,
     sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
@@ -49,8 +51,9 @@ const BLOCK_FRAMES: usize = 1_024;
 const BLOCK_BYTES: usize = BLOCK_FRAMES * 4;
 /// Further off than this (5 ms), the stream is taken up at the right sample again.
 const MAX_OFF: f64 = 240.0;
-/// Silence is better than music at a time that is known less well than this.
-const MAX_ERROR_NS: u64 = 10 * MS;
+/// Silence is better than music at a time that is known less well than this. Two
+/// speakers can then be twice as far apart, and from about 50 ms on that is an echo.
+const MAX_ERROR_NS: u64 = 25 * MS;
 /// Known this well, the time tells whether a packet belongs here at all. It can be
 /// known better by the time that the packet is due.
 const MAX_TAKE_ERROR_NS: u64 = 50 * MS;
@@ -123,7 +126,32 @@ struct Stream {
     buffer: Buffer,
     /// Place of the next frame to be written. `None` while silent.
     cursor: Option<Place>,
+    /// How far the time of the latest block can be wrong.
+    error_ns: u64,
     speed: Speed,
+}
+
+/// What the owner is told while it plays. Only up to 10 ms is it called in sync.
+///
+/// The first step up comes as soon as the error is too large for what was said, and a
+/// step down only once it is a fifth smaller. So it does not change all the time.
+fn playing(error_ns: u64, before: &'static str) -> &'static str {
+    const STEPS: [(u64, &str); 3] = [
+        (5 * MS, "in_sync_within_5_ms"),
+        (10 * MS, "in_sync_within_10_ms"),
+        (MAX_ERROR_NS, "playing_within_25_ms"),
+    ];
+    let step = |error: u64| {
+        let found = STEPS.iter().position(|(limit, _)| error <= *limit);
+        found.unwrap_or(STEPS.len() - 1)
+    };
+    let least = step(error_ns);
+    let known = STEPS.iter().position(|(_, name)| *name == before);
+    let shown = match known {
+        Some(known) if known > least => known.min(step(error_ns.saturating_mul(5) / 4)),
+        _ => least,
+    };
+    STEPS[shown].1
 }
 
 impl Stream {
@@ -141,13 +169,14 @@ impl Stream {
     }
 
     /// The place in the stream that is due at local time `heard`.
-    fn due_at(&self, heard: i64, now: u64) -> Option<Place> {
+    fn due_at(&mut self, heard: i64, now: u64) -> Option<Place> {
         let ssrc = self.follower.ssrc()?;
         let known = self.buffer.latest(ssrc)?;
         let due = self.follower.due(ssrc, known, now)?;
         if due.error_ns > MAX_ERROR_NS {
             return None;
         }
+        self.error_ns = due.error_ns;
         let ns = heard.checked_sub(due.ns)?;
         let frames = ns as f64 * f64::from(SAMPLE_RATE) / 1e9;
         // The buffer finds nothing for a time that is far away.
@@ -181,15 +210,24 @@ impl Stream {
         self.cursor = any.then_some(end);
     }
 
-    /// One frame of S16LE stereo. What is missing is silence.
+    /// One frame of S16LE stereo. What is missing is silence, with soft edges.
     fn sound(&self, place: Place) -> [u8; 4] {
+        let whole = |timestamp| self.buffer.frame(timestamp).is_some();
+        // Outside of every packet. Between two frames, the first one counts.
+        if !whole(place.frame) {
+            return [0; 4];
+        }
+        let loudness = match self.buffer.edge() {
+            Some(edge) => loudness(place.frame, edge, whole),
+            None => 1.0,
+        };
         let near = [u32::MAX, 0, 1, 2].map(|next| {
             let frame = self.buffer.frame(place.frame.wrapping_add(next));
             let [a, b, c, d] = frame.unwrap_or_default();
             [[a, b], [c, d]].map(|sample| f64::from(i16::from_le_bytes(sample)))
         });
         let [left, right] = [0, 1].map(|channel| {
-            let value = between(near.map(|frame| frame[channel]), place.part);
+            let value = loudness * between(near.map(|frame| frame[channel]), place.part);
             // The cast limits what the curve overshoots.
             (value.round() as i16).to_le_bytes()
         });
@@ -239,6 +277,7 @@ impl Speaker {
                 follower,
                 buffer: Buffer::new(),
                 cursor: None,
+                error_ns: 0,
                 speed: Speed::default(),
             },
             playing: None,
@@ -391,7 +430,7 @@ impl Speaker {
             }
         }
         if self.stream.cursor.is_some() {
-            self.tell("playing");
+            self.tell(playing(self.stream.error_ns, self.reported));
         } else if playing.position.heard_at(0).is_some() {
             self.tell("waiting_for_player");
         }

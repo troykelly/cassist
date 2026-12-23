@@ -46,6 +46,11 @@ impl Buffer {
         (own == ssrc).then_some(timestamp)
     }
 
+    /// Where some packet of the stream begins, and so where all others do.
+    pub(super) fn edge(&self) -> Option<u32> {
+        self.latest.map(|latest| latest.1)
+    }
+
     /// Takes packets in any order. One of another stream begins anew, and so does one
     /// far from the latest: the caller takes only what is due soon, so then nothing
     /// came for a while. Returns `false` for one that is not of the agreed form.

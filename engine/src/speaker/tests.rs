@@ -178,6 +178,7 @@ impl Imitation {
                 follower,
                 buffer: Buffer::new(),
                 cursor: None,
+                error_ns: 0,
                 speed: Speed::default(),
             },
             ahead,
@@ -228,10 +229,10 @@ impl Imitation {
     /// By how many frames each audible sample is late. Leaves out the few around
     /// the start of a climb, where the curve overshoots.
     fn late(&self) -> Vec<(f64, f64)> {
-        // Between silence and the first sound, the curve belongs to neither.
+        // The first sound fades in, and so does a climb at its start.
         let first = self.heard.iter().position(|(_, value)| *value != 0);
         let mut late = Vec::new();
-        for &(at, value) in &self.heard[first.unwrap_or(0) + 8..] {
+        for &(at, value) in &self.heard[first.unwrap_or(0) + 80..] {
             let due = (at - LEAD_NS as f64) * 48_000.0 / 1e9;
             let place = due.rem_euclid(CLIMB as f64);
             let edge = !(300.0..CLIMB as f64 - 300.0).contains(&place);
@@ -297,11 +298,58 @@ fn a_lost_packet_is_a_gap_and_moves_nothing() {
         .iter()
         .filter(|(at, value)| (begins..begins + 5e6).contains(at) && *value == 0);
     assert!((236..=240).contains(&silent.count()));
-    let near = |at: f64| (begins - 1e6..begins + 6e6).contains(&at);
+    // With the fades on both sides.
+    let near = |at: f64| (begins - 2e6..begins + 7e6).contains(&at);
     let late = speaker.late();
-    assert!(late.iter().filter(|(at, _)| *at > begins + 6e6).count() > 10_000);
+    assert!(late.iter().filter(|(at, _)| *at > begins + 7e6).count() > 10_000);
     for (at, late) in late {
         assert!(near(at) || late.abs() <= 1.5, "{late} frames at {at}");
+    }
+}
+
+#[test]
+fn says_how_sure_it_is_and_calls_only_the_best_two_in_sync() {
+    let ms = |ms: u64| ms * MS;
+    let mut before = "waiting_for_player";
+    let mut told = Vec::new();
+    // Up, back and forth around a limit, and down again.
+    for error in [1, 5, 6, 5, 6, 4, 9, 10, 11, 10, 9, 11, 25, 8, 5, 4, 3] {
+        let now = playing(ms(error), before);
+        // Never better than it is.
+        let limit = match now {
+            "in_sync_within_5_ms" => 5,
+            "in_sync_within_10_ms" => 10,
+            "playing_within_25_ms" => 25,
+            other => panic!("{other}"),
+        };
+        assert!(error <= limit, "{error} ms: {now}");
+        if now != before {
+            told.push(limit);
+        }
+        before = now;
+    }
+    assert_eq!(told, [5, 10, 5, 10, 25, 10, 5]);
+}
+
+#[test]
+fn it_plays_while_the_time_is_known_within_25_ms() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+    let ms = MS as i64;
+    speaker.ask(&responder, 0);
+    // No more answers. The error grows by half a millisecond in each second.
+    for (seconds, plays) in [(8, true), (30, true), (48, true), (52, false)] {
+        let now = seconds * 1_000 * ms;
+        for next in 0..20 {
+            let bytes = packet_at((now / (5 * ms) + next) as u64);
+            speaker.insert(&bytes);
+        }
+        let mut block = [0; BLOCK_BYTES];
+        let heard = now + LEAD_NS as i64 + 10 * ms;
+        speaker.stream.fill(Some(heard), now as u64, &mut block);
+        assert_eq!(speaker.stream.cursor.is_some(), plays, "{seconds} s");
+        assert_eq!(block != [0; BLOCK_BYTES], plays, "{seconds} s");
+        speaker.stream.cursor = None;
     }
 }
 
@@ -331,7 +379,7 @@ fn silence_while_anything_is_unknown() {
     assert_eq!(block, [0; BLOCK_BYTES]);
     assert_eq!(speaker.stream.cursor, None);
     // The latest answer is too old to be right about.
-    let later = 40_000 * MS;
+    let later = 60_000 * MS;
     speaker.stream.fill(Some(later as i64), later, &mut block);
     assert_eq!(block, [0; BLOCK_BYTES]);
     assert_eq!(speaker.stream.cursor, None);
