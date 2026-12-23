@@ -39,17 +39,20 @@ pub(super) fn run() -> Result<(), &'static str> {
     shown.map_err(|_| "client_io")
 }
 
-/// Asks the options of `serve`, and starts nothing.
+/// Asks the options of `serve`, and starts nothing. Both forms count: the installer needs
+/// one to turn network control on, and the other to turn it off again.
 fn takes_a_listener() -> bool {
-    let options = [
-        ["--library", "/"],
-        ["--device", "plughw:0"],
-        ["--ffmpeg", "/"],
-        ["--aplay", "/"],
-        ["--state", "/"],
-        ["--lan-listener", "systemd"],
-    ];
-    serve_options(options.into_iter().flatten().map(OsString::from)).is_ok_and(
-        |options| matches!(options.lan, Some(lan) if lan.listener == LanListener::Systemd),
-    )
+    let takes = |name: &str, listener: LanListener| {
+        let options = [
+            ["--library", "/"],
+            ["--device", "plughw:0"],
+            ["--ffmpeg", "/"],
+            ["--aplay", "/"],
+            ["--state", "/"],
+            ["--lan-listener", name],
+        ];
+        serve_options(options.into_iter().flatten().map(OsString::from))
+            .is_ok_and(|options| options.lan.is_some_and(|lan| lan.listener == listener))
+    };
+    takes("systemd", LanListener::Systemd) && takes("none", LanListener::None)
 }

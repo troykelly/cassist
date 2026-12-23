@@ -71,6 +71,8 @@ const UNAVAILABLE: &str = "lan_unavailable";
 /// the next start.
 const STATE_NOT_READY: &str = "state_directory_not_ready";
 const STATE_OPENED: &str = "state_directory_opened";
+/// Nobody wants network control, but there can be a key.
+const OFF: &str = "lan_off";
 /// The lock for helpers in the runtime folder could not be made.
 const NO_LOCK: &str = "lan_lock_unavailable";
 const CLAIM_PAUSE: Duration = Duration::from_millis(50);
@@ -359,6 +361,7 @@ impl Lan {
             (LanListener::Systemd, Ok(Some(listener))) => Source::Passed(listener),
             (LanListener::Systemd, Ok(None)) => Source::Unusable("lan_listener_not_passed"),
             (LanListener::Systemd, Err(category)) => Source::Unusable(category),
+            (LanListener::None, _) => Source::Unusable(OFF),
         };
         let log = Log::start(io::stderr());
         let state = options.state;
@@ -413,7 +416,10 @@ impl Lan {
         const SHUT: u8 = 3;
         // First, because a helper could keep a way into this process.
         let protected = (self.system.protect)();
+        let off = self.is_off();
         let alone = match audio.is_direct() {
+            // The folder is not opened then, so nothing is waited for.
+            _ if off => Err(OFF),
             true => self.wait_until_alone().await,
             false => Err(SOUND_NOT_DIRECT),
         };
@@ -483,7 +489,9 @@ impl Lan {
             }
             // Only after the locks are there. This is the only moment in a run at which
             // the limits can go.
-            tried.shut.store(shut, Ordering::SeqCst);
+            // With network control off, not even an open key keeps the music from playing on
+            // a system without limits.
+            tried.shut.store(shut || off, Ordering::SeqCst);
             match shut {
                 true => result,
                 false => Err(identity::Error::NotClosed.category()),
@@ -520,6 +528,11 @@ impl Lan {
         let _ = self.claimed.set(result);
         let _ = self.limits.set(Arc::clone(&limits));
         Helpers { limits, lifelines }
+    }
+
+    /// Whether it was only made to keep the folder shut and the helpers limited.
+    pub(super) fn is_off(&self) -> bool {
+        matches!(self.source, Source::Unusable(OFF))
     }
 
     /// The reason to show. What is known about the limits can change after a start

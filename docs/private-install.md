@@ -105,8 +105,9 @@ first, the tool says so and prints the full path. It never edits shell profiles.
 
 ## Network control
 
-**Off, and not offered yet.** `lan on` refuses. The player now limits `ffmpeg` and
-`aplay`, but this tool does not yet check the limits of `aplay` on your computer.
+**Off, and not offered yet.** `lan on` refuses. With network control on, the
+player limits `ffmpeg` and `aplay`, but this tool does not yet check the limits of `aplay`
+on your computer.
 The rest of this section says how it will work. No real device has used it.
 
 ```sh

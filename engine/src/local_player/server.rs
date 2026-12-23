@@ -338,6 +338,8 @@ async fn serve(
     } else {
         options.audio.helpers = helpers_without_network_control(runtime);
     }
+    // From here on, it is like a player that never heard of network control.
+    let lan = lan.filter(|lan| !lan.is_off());
     let library = Arc::new(library);
     let opener = opener(&library);
     let start = spawn_blocking(move || Player::start(options.audio, opener));

@@ -442,13 +442,18 @@ It prints one line and ends with exit code 0:
 
 | Key | `true` means |
 | --- | --- |
-| `lanListener` | This engine knows the option `--lan-listener` |
+| `lanListener` | This engine knows the option `--lan-listener`, with `systemd` and with `none` |
 | `helperLimits.decoder` | A program started just now with the limits of `ffmpeg` really had them |
 | `helperLimits.output` | The same with the limits of `aplay` |
 
 `false` also means that it could not be tried, or took longer than 4 seconds: then run it once
 more. It does not start `ffmpeg` or `aplay`, so it does not show that they work with their
 limits. Other programs may rely on exactly these keys: any change gets another `schema`.
+
+**To keep the limits without network control,** start the player with `--state` and
+`--lan-listener none`, and without `--lan-address`. It opens no port and makes no key, keeps a
+state folder with a key shut, and `status` says nothing about network control. That is better
+than a start without `--state` for as long as there is a key.
 
 In two cases music plays without limits although `--state` is given. Network control is off in
 both:
