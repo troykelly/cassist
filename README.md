@@ -1,4 +1,4 @@
-# cassist · Cast Assist
+# Cassist
 
 Cassist is an audio server for your own network. Its purpose is to play audio in perfect
 sync across devices that have nothing in common: Google Cast speakers, multicast receivers
@@ -26,9 +26,12 @@ Cassist is not certified by Google or by any other owner of these protocols. The
 scope](docs/README.md#binding-scope) has the exact list, and the [acceptance
 gates](docs/broadcast-mvp.md) say when an item counts as done.
 
-**For developers only:** the [local player](docs/local-player.md) plays files through the
-sound card of a Linux computer. It helps to test the engine and the remote control from [Home
-Assistant](docs/home-assistant.md) and Android. It is not what Cassist is for.
+Control from [Home Assistant](docs/home-assistant.md) and from Android is part of Cassist. Both
+can control only the local player so far.
+
+**For developers only:** that [local player](docs/local-player.md) plays files through the sound
+card of a Linux computer. It helps to test the engine and the controls. It is not what Cassist
+is for.
 
 ## The parts of this repository
 

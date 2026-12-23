@@ -57,7 +57,7 @@ These minimum product cases do not replace normative requirements:
 - **JACK / NetJACK2:** follow the server's rate and block size, survive its
   restart, and test NetJACK2 between two computers with
   [jack2](https://github.com/jackaudio/jack2) on the other one. JACK is an exchange with
-  other programs, not a way to make the local sound card an output of cassist.
+  other programs, not a way to make the local sound card an output of Cassist.
 - **WebRTC:** [RFC 8825](https://www.rfc-editor.org/rfc/rfc8825), Opus at least,
   media directly between engine and peer. Record how sessions are set up. Test one
   browser and one program that is not a browser per direction.

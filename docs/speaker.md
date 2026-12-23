@@ -1,8 +1,8 @@
 # Speaker program
 
-> **A development tool, not the product.** Cassist is for [playing in sync across Google Cast,
-> multicast and other network devices](README.md#binding-scope). This page is for people who
-> work on it.
+> **For testing multicast sync.** This program receives Cassist's own multicast stream, so that
+> playing in sync across computers can be tried and measured. It is not one of the
+> [outputs that Cassist is for](README.md#binding-scope).
 
 `cassist-engine speaker` plays the music of a [player](local-player.md#several-speakers)
 on this Linux computer, at the time that the player names for each sample. Several

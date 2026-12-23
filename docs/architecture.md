@@ -1,6 +1,6 @@
 # ADR 0001 · Continuous local broadcast (accepted)
 
-The [binding scope](README.md#binding-scope) says what cassist is for: audio in
+The [binding scope](README.md#binding-scope) says what Cassist is for: audio in
 perfect sync across disparate devices, through Google Cast, multicast and the
 other listed protocols, each as input and output. Local sound-card playback is
 not one of its outputs. The [local player](local-player.md) is a development tool.
@@ -45,7 +45,7 @@ track. Video execution and device qualification remain outside the Audio MVP.
 
 ## Synchronisation is a release requirement
 
-This is the purpose of cassist, across devices of different kinds and protocols.
+This is the purpose of Cassist, across devices of different kinds and protocols.
 Target sample accuracy. Estimate each sink's presentation offset and drift against
 the engine clock. Schedule common starts, compensate measured latency plus user
 trim and correct drift continuously. Do not infer audible sync from send time.

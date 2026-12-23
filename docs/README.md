@@ -1,4 +1,4 @@
-# Cast Assist requirements
+# Cassist requirements
 
 ## Binding scope
 
