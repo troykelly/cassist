@@ -1869,6 +1869,16 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertEqual(weakness(*rows, words=listed, entry=plain, drop=none), [])
             self.assertEqual(weakness(*rows, (f'{media}/Music', '/Other', 'ro', 'ext4 98'), words=listed, entry=plain,
                                       drop=none), ['TemporaryFileSystem'])
+        # A drive that was removed, while its device is still mounted elsewhere: the service keeps both mounts.
+        media = '/media/u/D'
+        (self.state / 'mountinfo').write_text('1 0 0:1 / / rw - ext4 x rw\n2 1 0:98 / /mnt/same rw - ext4 x rw\n')
+        gone = {**entry, 'mount': media, 'place': '/Music', 'library': f'{media}/Music'}
+        listed = (*words[:2], f'{media}/Music', *words[3:])
+        kept = f'{media}/Music', '/Music', 'ro', 'ext4 98'
+        for drive_row, weak in (((media, '/', 'ro', 'ext4 98'), []),
+                                ((media, '/x', 'ro', 'ext4 98'), ['ProtectSystem']),
+                                ((media, '/', 'rw', 'ext4 98'), ['ProtectSystem'])):
+            self.assertEqual(weakness(drive_row, kept, words=listed, entry=gone, drop=(str(self.music),)), weak)
         # The music folder is a link: systemd mounts it there, not where the link leads.
         (self.state / 'mountinfo').write_text('1 0 0:1 / / rw - ext4 x rw\n')
         link = self.home / 'Music link'
@@ -4863,6 +4873,7 @@ class RealProtectionTest(unittest.TestCase):
                          *(('--bind', f'{here}/disk', '/home') if disk else ('--tmpfs', '/home')),
                          '--tmpfs', '/run', '--dir', '/run/systemd', '--tmpfs', '/tmp', '--tmpfs', '/var/tmp',
                          '--bind', here, here, '--dev', '/dev',
+                         *(('--tmpfs', '/media') if drive.startswith('/media/') else ()),
                          *(('--dir', drive, '--tmpfs', drive) if drive else ()),
                          '--dev-bind', '/dev/zero', '/dev/snd/pcmC0D0p', '--bind', '/proc', '/proc',
                          '--unshare-user', '--die-with-parent', '--clearenv',
@@ -5129,6 +5140,29 @@ class RealProtectionTest(unittest.TestCase):
                                    ('ProtectHome', 'read-only') if item[0] == 'ProtectHome' else item
                                    for item in settings])
         self.assertEqual(json.loads(output.split('\n')[1])[0], ['ProtectHome'])
+
+    def test_music_on_a_drive_is_no_weakness(self):
+        """Wherever the drive is, for its own folder and one below it, and through a link to that."""
+        state, link = '/home/player/.local/state/cassist-player', '/home/player/Linked'
+        wait = 'import time; print("up", flush=True); time.sleep(60)'
+        for drive in ('/media/player/D', '/run/media/player/D', '/home/player/D', '/mnt'):
+            for folder, place, linked in (('', '/', False), ('/Music', '/Music', False), ('/Music', '/Music', True)):
+                music = drive + folder
+                begin = START.replace('others = []\n', f'others = []\nos.makedirs({music!r}, exist_ok=True)\n'
+                                      + (f'os.symlink({music!r}, {link!r})\n' if linked else ''), 1)
+                library = link if linked else music
+                watch = WATCH.replace('entry = {"sound": "any"}', f'entry = {{"sound": "any", "mount": {drive!r}, '
+                                      f'"place": {place!r}}}').replace('running_weakness()', 'running_weakness(entry)')
+                self.assertNotIn('running_weakness()', watch)
+                for lan in (False, True):
+                    words = ('--library', library, *(('--state', state, '--lan-listener') if lan else ()))
+                    with self.subTest(library, drive=drive, lan=lan), unittest.mock.patch.object(
+                            sys.modules[__name__], 'START', begin):
+                        _, output = self.start(sys.executable, '-I', '-S', '-c', wait, *words, watch=watch, lan=lan,
+                                               check=False, drive=drive, music=library, mount=drive, place=place)
+                        self.assertEqual(json.loads(output.split('\n')[1])[0], [])
+                        if not drive.startswith('/run/'):  # There, the check refuses a tmpfs, which this drive is.
+                            self.ends(0, lan=lan, drive=drive, music=library, mount=drive, place=place)
 
     def test_folders_that_are_not_hidden_are_seen_from_outside(self):
         """Also where the machine's own folder is a tmpfs like the empty one that is missing."""

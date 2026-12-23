@@ -2290,6 +2290,12 @@ class Installer:
                 if drive and here in (library, real(drive)):  # It may be gone, or back as another device.
                     expected = (mount.base == base if self.is_drive(drive) else
                                 here != library or not entry['place'] or as_listed(mount.base) == entry['place'])
+            elif (drive and library and real(place) == real(drive) and not self.is_drive(drive) and entry['place']
+                  and library.is_relative_to(real(drive))):
+                # The drive was removed, but the service keeps it as long as the music folder is mounted on it.
+                # Its device can still be there, if the machine has it mounted at another place too.
+                expected = (b'ro' in mount.options
+                            and as_listed(mount.base / library.relative_to(real(drive))) == entry['place'])
             elif special or lan and at_home:  # What is mounted in a shown folder comes with it.
                 expected = below(place, shown_folders) and (place, mount.device, mount.base) in there
             elif mount.device not in devices:
