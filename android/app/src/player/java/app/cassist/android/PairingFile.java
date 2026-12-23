@@ -85,11 +85,12 @@ class PairingFile {
         enum Reason {
             /** This code may have been sent before. */
             SENT_BEFORE,
-            /** The owner has not yet confirmed what an earlier attempt may have left behind. */
-            ATTEMPT_OPEN,
             /** The file cannot be read, so it was not replaced. */
             UNREADABLE,
-            /** The disk or the key store failed. {@link #load} tells what is stored now. */
+            /**
+             * The disk or the key store failed. The old content is still there, unless only the
+             * last sync failed: {@link #load} tells. The same save or forget can be repeated.
+             */
             NOT_SAVED
         }
         final Reason reason;
@@ -150,12 +151,16 @@ class PairingFile {
         }
     }
 
-    /** Call before a code is sent, and send it only if this returns. The old pairing stays valid. */
+    /**
+     * Call before a code is sent, and send it only if this returns. The old pairing stays valid.
+     *
+     * <p>There is one mark for "open". Tell the owner about an open attempt before the next one
+     * starts, because the end of that one closes both.
+     */
     synchronized void beginAttempt(String grantHash) throws Failed {
         if (!matches(grantHash, HASH)) throw new IllegalArgumentException("Invalid mark");
         Content old = read();
         if (old.sent.contains(grantHash)) throw new Failed(Failed.Reason.SENT_BEFORE);
-        if (old.open) throw new Failed(Failed.Reason.ATTEMPT_OPEN);
         var sent = new ArrayList<>(old.sent);
         sent.add(grantHash);
         if (sent.size() > SENT_LIMIT) sent.remove(0);
