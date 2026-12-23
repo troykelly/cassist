@@ -7,7 +7,7 @@ use super::{
     confirm::{self, Challenge},
     lan::{helpers_without_network_control, Lan, Off},
     library::{Library, Listing, Selection},
-    preparing::{self, Preparing},
+    preparing::{self, Preparing, Press},
     protocol::{
         current_user, socket_directory, Request, Response, Skipped, StatusReport, COMMAND_LIMIT,
         IO_LIMIT, MAX_REQUEST, SOCKET,
@@ -617,6 +617,7 @@ async fn execute(
     request: Request,
 ) -> Result<Response, &'static str> {
     let mut listing = None;
+    let _press = matches!(request, Request::Play { .. }).then(|| Press::new(shared));
     let command = match request {
         Request::List { path } => {
             let list = move |library: &Library| library.list(path.as_deref());

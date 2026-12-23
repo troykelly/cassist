@@ -13,7 +13,7 @@ use super::{
     source::service,
 };
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, watch};
@@ -60,19 +60,45 @@ struct Slot {
     /// How many plays and stops the player took, and how many pauses it was sent.
     choices: u64,
     pauses: u64,
+    /// How many presses are still being checked.
+    unsettled: usize,
 }
 
-/// The moment of a press. The server is asked first, which takes a while, and what others
-/// wish meanwhile is later than the press.
-#[derive(Clone, Copy)]
+/// A press that is being checked: storage or the server is asked first, which takes a
+/// while. What others wish meanwhile is later than the press. And nothing older starts by
+/// itself until this is dropped, because this may be the last choice.
 pub(super) struct Press {
+    shared: Arc<Shared>,
     number: u64,
     choices: u64,
     pauses: u64,
 }
 
+impl Press {
+    pub(super) fn new(shared: &Arc<Shared>) -> Self {
+        let mut slot = shared.preparing.lock();
+        slot.last += 1;
+        slot.unsettled += 1;
+        Self {
+            shared: Arc::clone(shared),
+            number: slot.last,
+            choices: slot.choices,
+            pauses: slot.pauses,
+        }
+    }
+}
+
+impl Drop for Press {
+    fn drop(&mut self) {
+        self.shared.preparing.lock().unsettled -= 1;
+        self.shared.preparing.settled.notify_all();
+    }
+}
+
 pub(super) struct Preparing {
     slot: Mutex<Slot>,
+    /// Told when a press is settled.
+    settled: Condvar,
     changes: watch::Sender<()>,
 }
 
@@ -80,6 +106,7 @@ impl Default for Preparing {
     fn default() -> Self {
         Self {
             slot: Mutex::default(),
+            settled: Condvar::new(),
             changes: watch::Sender::new(()),
         }
     }
@@ -96,16 +123,6 @@ impl Preparing {
 
     pub(super) fn view(&self) -> Option<View> {
         self.lock().item.as_ref().map(|item| item.view.clone())
-    }
-
-    pub(super) fn press(&self) -> Press {
-        let mut slot = self.lock();
-        slot.last += 1;
-        Press {
-            number: slot.last,
-            choices: slot.choices,
-            pauses: slot.pauses,
-        }
     }
 
     /// Whether there was something.
@@ -180,7 +197,7 @@ fn give(shared: &Shared, command: Command) -> Result<Completion, (Option<Refusal
 
 /// Has it copied and then played, unless somebody chose otherwise since the press. Pressed
 /// again, the same item keeps its copy. `false` if the system has no thread to spare.
-pub(super) fn begin(shared: &Arc<Shared>, entry: Entry, press: Press) -> bool {
+pub(super) fn begin(shared: &Arc<Shared>, entry: Entry, press: &Press) -> bool {
     let mut slot = shared.preparing.lock();
     if slot.choices != press.choices || slot.begun > press.number {
         return true;
@@ -246,8 +263,14 @@ fn follow(shared: &Arc<Shared>, number: u64, path: &str, ended: oneshot::Receive
     finish(shared, number, command);
 }
 
+/// Can wait for as long as a press is checked, so only for a thread of its own.
 fn finish(shared: &Shared, number: u64, command: Result<Command, &'static str>) {
-    let mut slot = shared.preparing.lock();
+    let slot = shared.preparing.lock();
+    let mut slot = shared
+        .preparing
+        .settled
+        .wait_while(slot, |slot| command.is_ok() && slot.unsettled > 0)
+        .unwrap_or_else(PoisonError::into_inner);
     let Some(item) = slot.item.as_mut().filter(|item| item.number == number) else {
         return;
     };
@@ -400,34 +423,62 @@ mod tests {
     fn a_wish_counts_from_the_press_and_not_from_the_answer() {
         let (_scratch, shared) = shared();
         let other = |name: &str| shared.library.track(name).ok().unwrap();
-        let begun = |press: Press| {
+        let begun = |press: &Press| {
             assert!(begin(&shared, Entry::root(), press));
             let slot = shared.preparing.lock();
             slot.item.as_ref().map(|item| item.number)
         };
 
         for command in [Command::Stop, Command::Play(other("1.flac"))] {
-            let press = shared.preparing.press();
+            let press = Press::new(&shared);
             assert!(hand_over(&shared, command).is_ok());
-            assert_eq!(begun(press), None);
+            assert_eq!(begun(&press), None);
         }
 
         // An item that is there already shows the stage without any race.
         for (pause, wanted) in [(true, Stage::Held), (false, Stage::Copying)] {
             let (number, _ended) = wait_for(&shared, Entry::root());
-            let press = shared.preparing.press();
+            let press = Press::new(&shared);
             if pause {
                 until(|| hand_over(&shared, Command::Pause).is_ok());
             }
-            assert_eq!(begun(press), Some(number));
+            assert_eq!(begun(&press), Some(number));
             assert_eq!(stage(&shared), Some(wanted));
         }
         assert!(shared.preparing.forget());
 
         // The answer to the first press comes last.
-        let (first, second) = (shared.preparing.press(), shared.preparing.press());
-        assert_eq!(begun(second), Some(second.number));
-        assert_eq!(begun(first), Some(second.number));
+        let (first, second) = (Press::new(&shared), Press::new(&shared));
+        assert_eq!(begun(&second), Some(second.number));
+        assert_eq!(begun(&first), Some(second.number));
+    }
+
+    #[test]
+    fn a_copy_that_is_ready_waits_for_a_newer_press() {
+        let (_scratch, shared) = shared();
+        for overtaken in [true, false] {
+            let (number, _ended) = wait_for(&shared, Entry::root());
+            let press = Press::new(&shared);
+            let ready = std::thread::spawn({
+                let (shared, command) = (Arc::clone(&shared), track(&shared));
+                move || finish(&shared, number, Ok(command))
+            });
+            // Long enough for a wrong start, which would clear the stage.
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(stage(&shared), Some(Stage::Copying));
+            if overtaken {
+                assert!(hand_over(&shared, Command::Stop).is_ok());
+            }
+            drop(press);
+            ready.join().unwrap();
+            assert_eq!(stage(&shared), None);
+            if overtaken {
+                // Nothing was handed over, so nothing can still come.
+                assert_eq!(instance(&shared), None);
+            } else {
+                until(|| instance(&shared).is_some());
+            }
+        }
     }
 
     #[test]

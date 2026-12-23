@@ -2265,6 +2265,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     /// The body is valid. Then come the right, the permission and the limits.
     async fn admit(&mut self, id: u32, deadline: Instant, operation: flight::Operation) -> Open {
         use flight::Operation as Asked;
+        if operation == Asked::Control(Control::CancelPreparing) && !self.admission.preparing {
+            return self.fail(id, "invalid_request").await;
+        }
         let needed = match operation {
             Asked::Play(_) | Asked::Control(_) => Operation::ControlLocalPlayer,
             Asked::Watch | Asked::Browse(_) | Asked::Page(..) => Operation::ReadLocalPlayer,
@@ -2292,9 +2295,6 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             Asked::Browse(folder) => self.admit_browse(id, deadline, player, folder).await,
             Asked::Page(folder, cursor) => self.next_page(id, deadline, folder, cursor).await,
             Asked::Play(entry) => self.admit_play(id, deadline, player, entry).await,
-            Asked::Control(Control::CancelPreparing) if !self.admission.preparing => {
-                self.fail(id, "invalid_request").await
-            }
             Asked::Control(Control::Stop) => self.admit_stop(id, deadline).await,
             Asked::Control(control) => self.admit_control(id, deadline, control).await,
         }
@@ -2319,7 +2319,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
     ) -> Result<Option<(Shown, Value)>, Problem> {
         // One is enough, unless this process was stopped just in between.
         for _ in 0..3 {
-            let (snapshot, control) = self.admission.authorized(self.state, |user| {
+            let (mut snapshot, control) = self.admission.authorized(self.state, |user| {
                 user.authorize(Operation::ReadLocalPlayer)?;
                 let control = user.authorize(Operation::ControlLocalPlayer).is_ok();
                 let mut snapshot = player.snapshot().ok_or(Problem::Unavailable)?;
@@ -2335,6 +2335,10 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
             if let Some(mut json) = snapshot.json(control, std::time::Instant::now()) {
                 if self.admission.preparing {
                     json["preparing"] = self.show_preparing(&snapshot.event)?;
+                    if json["preparing"].is_null() {
+                        // So that it is shown as soon as there is room for it.
+                        snapshot.event.preparing = None;
+                    }
                 }
                 return Ok(Some(((snapshot.event, control), json)));
             }

@@ -121,10 +121,10 @@ impl RemotePlayer {
     pub(crate) fn play<H>(&self, mut prepared: Prepared<H>) -> (Result<Handed, NotTaken>, H) {
         const ONCE: &str = "only taken here or on drop";
         let held = prepared.held.take().expect(ONCE);
-        if let Some((entry, press)) = prepared.later.take() {
+        if let Some(entry) = prepared.later.take() {
             let result = if self.is_gone() {
                 Err(NotTaken::Gone)
-            } else if preparing::begin(&self.shared, entry, press) {
+            } else if preparing::begin(&self.shared, entry, &prepared.press) {
                 Ok(Handed(Answer::Now(Outcome::Done)))
             } else {
                 Err(NotTaken::Full)
@@ -210,32 +210,32 @@ impl RemotePlayer {
         waits: bool,
     ) -> Result<Prepared<H>, LibraryError> {
         let entry = entry.clone();
-        let press = self.shared.preparing.press();
-        self.read(held, move |shared, slot, held| {
+        // Not part of the call to storage, which can outlive this future.
+        let press = preparing::Press::new(&self.shared);
+        let read = self.read(held, move |shared, slot, held| {
             let directory = entry.kind == EntryKind::Folder;
             let opened = if entry.is_of_server() {
                 let Some(copy) = service::ready(&entry.path(), !waits)? else {
-                    return Ok(Prepared {
-                        opened: None,
-                        later: Some((entry, press)),
-                        held: Some(held),
-                    });
+                    return Ok((None, Some(entry), held));
                 };
                 open_found(&shared.library, copy)
             } else {
                 shared.library.open_listed(&entry.path(), directory)
             };
-            Ok(Prepared {
-                later: None,
-                opened: Some(Opened {
-                    command: command_for(opened?),
-                    slot,
-                    shared: Arc::clone(shared),
-                }),
-                held: Some(held),
-            })
+            let opened = Opened {
+                command: command_for(opened?),
+                slot,
+                shared: Arc::clone(shared),
+            };
+            Ok((Some(opened), None, held))
+        });
+        let (opened, later, held) = read.await?;
+        Ok(Prepared {
+            opened,
+            later,
+            held: Some(held),
+            press,
         })
-        .await
     }
 
     async fn read<T: Send + 'static, H: Send + 'static>(
@@ -748,8 +748,9 @@ impl FolderList {
 pub(crate) struct Prepared<H> {
     opened: Option<Opened>,
     /// Instead of that, something that is to be copied first.
-    later: Option<(Entry, preparing::Press)>,
+    later: Option<Entry>,
     held: Option<H>,
+    press: preparing::Press,
 }
 
 impl<H> Prepared<H> {
