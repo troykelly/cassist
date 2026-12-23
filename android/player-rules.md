@@ -1,0 +1,69 @@
+# What the app shows about the player
+
+This page is for people who write or test the screens. The full rules are in the
+[contract](../api/app-wire/local-player.md). The code is `PlayerRuntime`.
+
+The app is connected only while you can see it. It closes the connection when you leave,
+and connects again when you come back. The music goes on.
+
+## States
+
+| State | What the user sees | Why |
+| --- | --- | --- |
+| `CONNECTING` | The app is connecting | The app was opened, or the user pressed "Try again" |
+| `LIVE` | What is playing, folders and buttons | The player reports each change |
+| `WAITING` | The connection is lost. The app tries again by itself | The player worked with this pairing before |
+| `EXPIRED` | The pairing has ended. Pair again | The player refused, and the saved end date has passed |
+| `REMOVED` | The pairing no longer works. Pair again | The player refused before that date, or took the right away |
+| `NOT_CONFIRMED` | This may not be your player | It could not prove that it is the paired player. The app sent it nothing private |
+| `UPDATE_NEEDED` | The app and the player do not understand each other | One of them needs an update |
+| `NO_ANSWER` | The player does not answer | This pairing has never worked yet, so the app does not try again by itself |
+
+"Try again" works in `WAITING`, `NOT_CONFIRMED`, `UPDATE_NEEDED` and `NO_ANSWER`. In
+`WAITING` it works at most once in 2 seconds. It does not shorten the later waits.
+
+## Waiting
+
+The first wait is 2 seconds. Then the app waits 4, 8, 16, 32 and 60 seconds. It adds a random
+part of up to half, so that many phones do not come back at the same moment. The player can ask
+for a longer wait. The waits start at 2 seconds again after one minute without a problem.
+
+Leaving the app and coming back does not shorten a wait after a failure. Without a failure, the
+app connects at once.
+
+While the app waits or connects, it can still show the last title and folder. They are old and
+can be wrong. The screen must make that clear, and must not move the position. When the pairing
+ends, titles and folders disappear at once.
+
+## Commands
+
+The app sends each command once. It never sends one again by itself, and never keeps one for
+later. While a command runs, only Stop can be sent.
+
+Sometimes no reply comes. Then nobody knows whether the command worked. The app says so and asks
+the player for its state. Until the answer is here, only Stop works. After that, all buttons
+work again. The note "not confirmed" stays until the player accepts a new command, or for one
+quiet minute.
+
+The app saves on the phone that a command is open. So it is careful after a crash too. If it
+cannot save this, it does not send the command. This is also true for Stop.
+
+A pairing can be "view only". Then the user can look and browse, but the buttons do not work.
+
+## Folders
+
+One folder is open at a time. The app loads more of it only when the user asks. If the user
+opens another folder, the old one stops loading.
+
+| Result | What the user should do |
+| --- | --- |
+| `BROWSE_GONE` | The folder is gone, or the list is old. Start at the top again |
+| `BROWSE_EXPIRED` | The list became too old. Open the folder again |
+| `BROWSE_BUSY` | The player is busy. Try again in a moment |
+| `BROWSE_SLOW` | The disk of the player is slow. Check it, then try again |
+| `BROWSE_CLOSED` | There is no connection, or the player cannot read its disk |
+
+## Position
+
+The position is an estimate. It moves only while the player says that it plays, and never goes
+past a known length. It does not prove that you can hear the music.

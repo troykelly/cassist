@@ -1,0 +1,726 @@
+package app.cassist.android;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import app.cassist.android.Player.Kind;
+import app.cassist.android.Player.Outcome;
+import app.cassist.android.Player.Refusal;
+import app.cassist.android.Player.RequestFailed;
+import app.cassist.android.PlayerView.Access;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.Test;
+
+/** Connection and commands, after custom_components/cassist/tests/test_runtime.py. */
+public final class PlayerRuntimeTest extends PlayerFixture {
+    // Connection
+
+    @Test public void goesLive() {
+        create(false, false);
+        access(Access.CONNECTING);
+        assertEquals(0, openings.size());
+        player.start();
+        player.start();
+        assertEquals(1, openings.size());
+        connect("one");
+        access(Access.CONNECTING);
+        assertEquals(0, wasLive);
+        watch();
+        access(Access.LIVE);
+        assertTrue(view().commandsAllowed() && view().stopAllowed());
+        assertFalse(view().unconfirmed() || view().stale() || view().viewOnly());
+        assertEquals(1, wasLive);
+        assertEquals(List.of(), saved);
+    }
+
+    @Test public void showsLaterSnapshots() {
+        live();
+        var next = snapshot(false);
+        link.events.snapshot(next);
+        assertEquals(next, view().snapshot());
+        assertTrue(view().viewOnly());
+        assertFalse(view().commandsAllowed() || view().stopAllowed());
+    }
+
+    @Test public void nothingIsSentWhileNothingHappens() {
+        live();
+        int seen = views.size();
+        advance(20L * 86_400_000);
+        assertEquals(1, openings.size());
+        assertEquals(1, link.watches.size());
+        assertEquals(seen, views.size());
+        assertTrue(timers.isEmpty());
+    }
+
+    @Test public void delaysGrowToACapWithARandomPart() {
+        live();
+        link.lose();
+        for (long expected : new long[]{2, 4, 8, 16, 32, 60, 60}) {
+            access(Access.WAITING);
+            assertEquals(expected * 1000, delay());
+            advance(delay());
+            refuse(Refusal.UNAVAILABLE, 0);
+        }
+        chance = 1;
+        advance(delay());
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertEquals(90_000, delay());
+    }
+
+    @Test public void retryAfterIsTheLeastDelay() {
+        live();
+        link.lose();
+        advance(delay());
+        refuse(Refusal.UNAVAILABLE, 300_000);
+        assertEquals(300_000, delay());
+        chance = 1;
+        advance(delay());
+        refuse(Refusal.UNAVAILABLE, 300_000);
+        assertEquals(450_000, delay());
+        chance = 0;
+        advance(delay());
+        refuse(Refusal.UNAVAILABLE, 1);
+        assertEquals(16_000, delay());
+    }
+
+    @Test public void anEndlessRetryAfterStillWaits() {
+        live();
+        link.lose();
+        advance(delay());
+        refuse(Refusal.UNAVAILABLE, Long.MAX_VALUE);
+        player.stop();
+        player.start();
+        assertEquals(2, openings.size());
+        access(Access.WAITING);
+    }
+
+    @Test public void aWatchCanAskForALongerDelay() {
+        live();
+        link.events.watchEnded("unavailable");
+        advance(delay());
+        link.watches.get(1).completeExceptionally(new RequestFailed("rate_limited", 45_000));
+        assertEquals(45_000, delay());
+        assertFalse(link.closing);
+    }
+
+    @Test public void theOldConnectionEndsBeforeANewOneStarts() {
+        live();
+        closeAtOnce = false;
+        var result = send(Kind.PAUSE);
+        reply(Outcome.ERROR, "invalid_request");
+        is(CommandResult.PLAYER_CLOSED, result);
+        access(Access.WAITING);
+        noPrivateState();
+        advance(delay());
+        assertEquals(1, openings.size());
+        link.closed.complete(null);
+        assertEquals(2, openings.size());
+        goLive();
+    }
+
+    @Test public void whatHappensBeforeTheWatchReturnsCounts() {
+        live();
+        for (String code : new String[]{null, "unavailable", "not_found"}) {
+            link.events.watchEnded("resync_required");
+            advance(delay());
+            var first = snapshot(true);
+            now++;
+            var newer = snapshot(true);
+            if (code == null) link.events.snapshot(newer);
+            else link.events.watchEnded(code);
+            link.watches.get(link.watches.size() - 1).complete(first);
+            if (code == null) {
+                access(Access.LIVE);
+                assertEquals(newer, view().snapshot());
+            } else if (code.equals("unavailable")) {
+                access(Access.WAITING);
+                advance(delay());
+                watch();
+            } else {
+                access(Access.REMOVED);
+                noPrivateState();
+            }
+        }
+    }
+
+    @Test public void aConnectionLostBeforeItsUseIsAFailedAttempt() {
+        create(true, false).start();
+        link = new FakeLink("one", opening().events);
+        opening().events.lost();
+        opening().result.complete(link);
+        access(Access.WAITING);
+        assertTrue(link.closing);
+        assertEquals(2000, delay());
+    }
+
+    @Test public void theDelayStartsOverOnlyAfterALiveMinute() {
+        live();
+        long[][] cases = {{0, 2}, {59, 4}, {60, 2}};
+        for (long[] one : cases) {
+            advance(one[0] * 1000);
+            link.lose();
+            assertEquals(one[1] * 1000, delay());
+            assertTrue(view().stale());
+            assertNotNull(view().snapshot());
+            advance(delay());
+            goLive();
+        }
+    }
+
+    @Test public void anEndedWatchUsesTheSameConnectionAfterTheDelay() {
+        live();
+        String[] codes = {"resync_required", "unavailable"};
+        for (int i = 0; i < 2; i++) {
+            link.events.watchEnded(codes[i]);
+            access(Access.WAITING);
+            assertEquals(2000L << i, delay());
+            advance(delay());
+            watch();
+            access(Access.LIVE);
+        }
+        assertEquals(1, openings.size());
+        assertEquals(3, link.watches.size());
+    }
+
+    @Test public void anIdleCloseNeitherCountsNorShortensTheDelay() {
+        live();
+        link.events.watchEnded("unavailable");
+        advance(500);
+        link.lose();
+        assertEquals(1500, delay());
+        assertFalse(view().stopAllowed());
+        advance(1500);
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertEquals(4000, delay());
+    }
+
+    @Test public void aLongDelayClosesTheConnectionFirst() {
+        live();
+        for (int i = 0; i < 5; i++) {
+            link.events.watchEnded("unavailable");
+            assertFalse(link.closing);
+            advance(delay());
+            watch();
+        }
+        link.events.watchEnded("unavailable");
+        assertEquals(60_000, delay());
+        assertTrue(link.closing);
+    }
+
+    @Test public void aNewInstanceIsTheSamePlayer() {
+        live();
+        player.openFolder(null);
+        link.pages.get(0).complete(new Player.Page("root", null, List.of(new Player.Item("a", false, "A")), null, false));
+        link.lose();
+        advance(delay());
+        assertNotNull(view().folder());
+        connect("one");
+        assertNotNull("the identifiers are still good", view().folder());
+        link.lose();
+        advance(delay());
+        connect("two");
+        noPrivateState();
+        watch();
+        access(Access.LIVE);
+        assertNull(view().folder());
+    }
+
+    @Test public void aPlayerThatWasNeverLiveIsNotTriedAgain() {
+        create(false, false).start();
+        refuse(Refusal.UNAVAILABLE, 5000);
+        access(Access.NO_ANSWER);
+        advance(3_600_000);
+        player.stop();
+        player.start();
+        assertEquals(1, openings.size());
+        access(Access.NO_ANSWER);
+        player.retry();
+        access(Access.CONNECTING);
+        connect("one");
+        link.watches.get(0).completeExceptionally(new RequestFailed("rate_limited", 1000));
+        access(Access.NO_ANSWER);
+        nothingLeft();
+        player.retry();
+        goLive();
+        link.lose();
+        assertEquals(2000, delay()); // the first live watch permits it
+        assertEquals(1, wasLive);
+    }
+
+    @Test public void finalAnswersStopForGood() {
+        Object[][] cases = {{Refusal.UNAUTHORIZED, 0L, Access.REMOVED}, {Refusal.UNAUTHORIZED, 86_400_000L, Access.EXPIRED},
+                {Refusal.UPDATE_NEEDED, 0L, Access.UPDATE_NEEDED}, {Refusal.NOT_CONFIRMED, 0L, Access.NOT_CONFIRMED}};
+        for (Object[] one : cases) {
+            live();
+            link.lose();
+            advance(delay());
+            int attempts = openings.size();
+            wall += (Long) one[1];
+            refuse((Refusal) one[0], 0);
+            access((Access) one[2]);
+            noPrivateState();
+            advance(3_600_000);
+            player.stop();
+            player.start();
+            assertEquals(attempts, openings.size());
+            access((Access) one[2]);
+            nothingLeft();
+            boolean canTry = one[0] != Refusal.UNAUTHORIZED;
+            player.retry();
+            assertEquals(attempts + (canTry ? 1 : 0), openings.size());
+            if (canTry) goLive();
+        }
+    }
+
+    @Test public void anUnknownWatchErrorMeansUpdateNeeded() {
+        create(true, false).start();
+        connect("one");
+        link.watches.get(0).completeExceptionally(new RequestFailed("capability_unsupported", 0));
+        access(Access.UPDATE_NEEDED);
+        nothingLeft();
+    }
+
+    @Test public void aRightThatEndsDropsEverything() {
+        live();
+        var command = send(Kind.NEXT);
+        var folder = player.openFolder(null);
+        link.events.watchEnded("not_found");
+        access(Access.REMOVED);
+        is(CommandResult.COMMAND_UNCONFIRMED, command);
+        is(BrowseResult.BROWSE_CLOSED, folder);
+        noPrivateState();
+        nothingLeft();
+        assertFalse(view().commandsAllowed() || view().stopAllowed() || view().commandRunning());
+    }
+
+    @Test public void tryingAgainAfterADoubtNeedsAProof() {
+        live();
+        link.lose();
+        advance(delay());
+        refuse(Refusal.NOT_CONFIRMED, 0);
+        player.retry();
+        refuse(Refusal.UNAVAILABLE, 0);
+        access(Access.NOT_CONFIRMED); // silence proves nothing
+        nothingLeft();
+        player.retry();
+        refuse(Refusal.UNAVAILABLE, 7000); // this comes after the check of the pin
+        access(Access.WAITING);
+        assertEquals(7000, delay());
+    }
+
+    @Test public void anEarlyAttemptAtMostEveryTwoSeconds() {
+        live();
+        player.retry();
+        assertEquals(1, link.watches.size());
+        link.lose();
+        player.retry();
+        assertEquals(2, openings.size());
+        player.retry(); // one attempt at a time
+        assertEquals(2, openings.size());
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertEquals(4000, delay());
+        advance(1999);
+        player.retry();
+        assertEquals(2, openings.size());
+        access(Access.WAITING);
+        advance(1);
+        player.retry();
+        assertEquals(3, openings.size());
+        assertTrue(timers.isEmpty());
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertEquals(8000, delay());
+    }
+
+    // stop() and start()
+
+    @Test public void stopLeavesNothingBehind() {
+        live();
+        var command = send(Kind.NEXT);
+        var stop = send(Kind.STOP);
+        var folder = player.openFolder(null);
+        var more = player.moreOfFolder();
+        player.stop();
+        is(CommandResult.COMMAND_UNCONFIRMED, command);
+        is(CommandResult.COMMAND_UNCONFIRMED, stop);
+        is(BrowseResult.BROWSE_CLOSED, folder);
+        is(BrowseResult.BROWSE_CLOSED, more);
+        nothingLeft();
+        access(Access.CONNECTING);
+        assertTrue(view().stale());
+        is(CommandResult.PLAYER_CLOSED, send(Kind.STOP));
+        is(BrowseResult.BROWSE_CLOSED, player.openFolder(null));
+        is(BrowseResult.BROWSE_CLOSED, player.moreOfFolder());
+        player.retry();
+        advance(3_600_000);
+        assertEquals(1, openings.size());
+    }
+
+    @Test public void startAfterAStopConnectsAtOnceAndCountsNoFailure() {
+        live();
+        for (int i = 0; i < 10; i++) {
+            player.stop();
+            nothingLeft();
+            player.start();
+            goLive();
+        }
+        assertEquals(11, openings.size());
+        link.lose();
+        assertEquals(2000, delay());
+    }
+
+    @Test public void aFastStartWaitsForTheOldConnection() {
+        live();
+        closeAtOnce = false;
+        player.stop();
+        player.start();
+        player.stop();
+        player.start();
+        assertEquals(1, openings.size());
+        link.closed.complete(null);
+        assertEquals(2, openings.size());
+        goLive();
+    }
+
+    @Test public void aStopWhileTheOldConnectionClosesOpensNothing() {
+        live();
+        closeAtOnce = false;
+        player.stop();
+        player.start();
+        player.stop();
+        link.closed.complete(null);
+        assertEquals(1, openings.size());
+        nothingLeft();
+    }
+
+    @Test public void aStopWhileOpeningClosesTheLateConnection() {
+        create(true, false).start();
+        player.stop();
+        connect("one");
+        assertTrue(link.closing && link.watches.isEmpty());
+        nothingLeft();
+        player.start();
+        assertEquals(2, openings.size());
+        goLive();
+    }
+
+    @Test public void aStartWhileOpeningGoesOnWithTheSameAttempt() {
+        create(true, false).start();
+        player.stop();
+        player.start();
+        assertEquals(1, openings.size());
+        goLive();
+    }
+
+    @Test public void aStopWhileTheWatchIsRegistered() {
+        create(true, false).start();
+        connect("one");
+        player.stop();
+        nothingLeft();
+        access(Access.CONNECTING);
+        player.start();
+        goLive();
+        link.lose();
+        assertEquals(2000, delay());
+    }
+
+    @Test public void stopAndStartDoNotGetAroundTheDelay() {
+        live();
+        link.lose();
+        advance(delay());
+        refuse(Refusal.UNAVAILABLE, 300_000);
+        advance(1000);
+        for (int i = 0; i < 5; i++) {
+            player.stop();
+            nothingLeft();
+            player.start();
+            access(Access.WAITING);
+            assertEquals(299_000, delay());
+        }
+        player.stop();
+        advance(400_000);
+        assertEquals(2, openings.size());
+        player.start();
+        access(Access.CONNECTING);
+        assertEquals(3, openings.size());
+        // An attempt that stop() cuts off is no failure, but the delay before the next one stays.
+        connect("one");
+        player.stop();
+        player.start();
+        assertEquals(300_000, delay());
+        advance(delay());
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertEquals(8000, delay());
+    }
+
+    @Test public void anAttemptThatFailsAfterStopPlansNothing() {
+        create(true, false).start();
+        player.stop();
+        refuse(Refusal.UNAVAILABLE, 0);
+        nothingLeft();
+        player.start();
+        assertEquals(2000, delay());
+        assertEquals(1, openings.size());
+    }
+
+    @Test public void stopTakesBackATryThatOnlyTheUserMayMake() {
+        live();
+        link.lose();
+        advance(delay());
+        refuse(Refusal.NOT_CONFIRMED, 0);
+        player.retry();
+        player.stop();
+        access(Access.NOT_CONFIRMED);
+        connect("one");
+        access(Access.NOT_CONFIRMED);
+        player.start();
+        nothingLeft();
+        access(Access.NOT_CONFIRMED);
+        player.retry();
+        goLive();
+    }
+
+    @Test public void stopKeepsTheBlock() {
+        live();
+        unknown();
+        watch();
+        advance(59_000);
+        player.stop();
+        advance(3_600_000);
+        assertTrue(view().unconfirmed());
+        player.start();
+        connect("one");
+        assertFalse(view().commandsAllowed());
+        assertTrue(view().stopAllowed());
+        watch();
+        advance(59_999);
+        assertTrue(view().unconfirmed());
+        assertEquals(List.of(true), saved);
+        advance(1);
+        assertFalse(view().unconfirmed());
+        assertEquals(List.of(true, false), saved);
+    }
+
+    // Commands
+
+    @Test public void repliesPassThrough() {
+        live();
+        Object[][] cases = {{Outcome.ACCEPTED, null, CommandResult.ACCEPTED},
+                {Outcome.REJECTED, "stale_track", CommandResult.TRACK_CHANGED},
+                {Outcome.ERROR, "rate_limited", CommandResult.COMMAND_BUSY},
+                {Outcome.NOT_SENT, null, CommandResult.PLAYER_CLOSED}};
+        for (Object[] one : cases) {
+            var result = send(Kind.PAUSE);
+            assertTrue(view().commandRunning());
+            reply((Outcome) one[0], (String) one[1]);
+            is((CommandResult) one[2], result);
+            assertFalse(view().commandRunning() || view().unconfirmed());
+            access(Access.LIVE);
+        }
+        assertEquals(List.of(true, false, true, false, true, false, true, false), saved);
+    }
+
+    @Test public void forbiddenMarksThePairingAsViewOnly() {
+        live();
+        var result = send(Kind.PAUSE);
+        reply(Outcome.ERROR, "forbidden");
+        is(CommandResult.VIEW_ONLY, result);
+        assertTrue(view().viewOnly());
+        link.events.snapshot(snapshot(true));
+        assertTrue("an event is only a hint", view().viewOnly());
+        access(Access.LIVE);
+    }
+
+    @Test public void anUnknownCommandIsNeverSentAgain() {
+        live();
+        var old = view().snapshot();
+        unknown();
+        access(Access.LIVE);
+        assertTrue(view().unconfirmed() && view().stopAllowed());
+        assertFalse(view().commandsAllowed());
+        assertEquals(old, view().snapshot());
+        assertEquals(2, link.watches.size()); // at once, on the same connection
+        watch();
+        assertTrue(view().commandsAllowed());
+        advance(60_000);
+        assertFalse(view().unconfirmed());
+        assertEquals(1, link.commands.size());
+        assertEquals(1, openings.size());
+        assertEquals(2, link.watches.size());
+    }
+
+    @Test public void stopDoesNotWaitForTheSnapshot() {
+        live();
+        unknown();
+        is(CommandResult.STILL_CHECKING, send(Kind.PAUSE));
+        var stop = send(Kind.STOP);
+        reply(Outcome.ACCEPTED, null);
+        is(CommandResult.ACCEPTED, stop);
+        assertTrue(view().unconfirmed());
+        watch();
+        assertFalse(view().unconfirmed());
+        assertEquals(2, link.commands.size());
+    }
+
+    @Test public void stopNeedsNoWatch() {
+        live();
+        link.events.watchEnded("unavailable");
+        assertTrue(view().stopAllowed());
+        is(CommandResult.PLAYER_CLOSED, send(Kind.PAUSE));
+        var stop = send(Kind.STOP);
+        reply(Outcome.ACCEPTED, null);
+        is(CommandResult.ACCEPTED, stop);
+        assertEquals(1, link.commands.size());
+    }
+
+    @Test public void aSecondUnknownNeedsASecondWatch() {
+        live();
+        unknown();
+        var stop = send(Kind.STOP);
+        reply(Outcome.UNKNOWN, null);
+        is(CommandResult.COMMAND_UNCONFIRMED, stop);
+        assertEquals(2, link.watches.size());
+        watch();
+        assertEquals(3, link.watches.size());
+        is(CommandResult.STILL_CHECKING, send(Kind.PAUSE));
+        watch();
+        assertTrue(view().commandsAllowed() && view().unconfirmed());
+        assertEquals(3, link.watches.size());
+    }
+
+    @Test public void theAnswerToAnEarlierCommandProvesNothing() {
+        live();
+        var earlier = send(Kind.NEXT);
+        send(Kind.STOP);
+        reply(Outcome.UNKNOWN, null);
+        watch();
+        link.replies.get(0).complete(new Player.Reply(Outcome.ACCEPTED, null));
+        is(CommandResult.ACCEPTED, earlier);
+        assertTrue(view().unconfirmed());
+    }
+
+    @Test public void anAcceptedCommandEndsTheMinute() {
+        live();
+        unknown();
+        watch();
+        send(Kind.PAUSE);
+        reply(Outcome.ACCEPTED, null);
+        assertFalse(view().unconfirmed());
+        assertEquals("only the live minute", 1, timers.size());
+        assertEquals(List.of(true, false), saved);
+    }
+
+    @Test public void aLostConnectionWaitsAndNeedsANewMinute() {
+        live();
+        var result = send(Kind.NEXT);
+        link.lose();
+        is(CommandResult.COMMAND_UNCONFIRMED, result);
+        assertEquals(1, openings.size());
+        is(CommandResult.PLAYER_CLOSED, send(Kind.STOP));
+        advance(delay());
+        goLive();
+        assertTrue(link.commands.isEmpty());
+        advance(59_999);
+        assertTrue(view().unconfirmed());
+        advance(1);
+        assertFalse(view().unconfirmed());
+    }
+
+    @Test public void aSecondCommandIsNotSentButStopIs() {
+        live();
+        var first = send(Kind.NEXT);
+        is(CommandResult.COMMAND_BUSY, send(Kind.PAUSE));
+        var stop = send(Kind.STOP);
+        var again = send(Kind.STOP);
+        assertEquals(2, link.commands.size());
+        reply(Outcome.ACCEPTED, null);
+        is(CommandResult.ACCEPTED, stop);
+        is(CommandResult.ACCEPTED, again);
+        assertTrue(view().commandRunning());
+        link.replies.get(0).complete(new Player.Reply(Outcome.ERROR, "cancelled"));
+        is(CommandResult.STOPPED_FIRST, first);
+    }
+
+    @Test public void aRestartWithAnOpenCommandStartsBlocked() {
+        create(true, true).start();
+        assertTrue(view().unconfirmed());
+        goLive();
+        advance(60_000);
+        assertFalse(view().unconfirmed());
+        assertEquals(List.of(false), saved);
+    }
+
+    @Test public void nothingIsSentIfThatCannotBeSaved() {
+        live();
+        canSave = false;
+        is(CommandResult.NOT_SAVED, send(Kind.NEXT));
+        assertTrue(link.commands.isEmpty());
+        canSave = true;
+        send(Kind.NEXT);
+        canSave = false;
+        reply(Outcome.ACCEPTED, null);
+        assertEquals(List.of(true), saved); // the careful value stays
+        canSave = true;
+        player.stop();
+        assertEquals(List.of(true, false), saved);
+    }
+
+    @Test public void anErrorThatEndsAccessWhileAWatchIsRegistered() {
+        for (String code : new String[]{"invalid_request", "not_found"}) {
+            live();
+            unknown();
+            var stop = send(Kind.STOP);
+            reply(Outcome.ERROR, code);
+            is(CommandResult.PLAYER_CLOSED, stop);
+            assertTrue(link.closing);
+            noPrivateState();
+            boolean removed = code.equals("not_found");
+            access(removed ? Access.REMOVED : Access.WAITING);
+            assertEquals(removed ? 0 : 1, timers.size());
+        }
+    }
+
+    @Test public void aReplyThatBreaksTheContractIsUnknown() {
+        for (Outcome outcome : new Outcome[]{Outcome.REJECTED, Outcome.ERROR}) {
+            live();
+            var result = send(Kind.NEXT);
+            reply(outcome, "player_busy");
+            is(CommandResult.COMMAND_UNCONFIRMED, result);
+            assertTrue(view().unconfirmed() && link.closing);
+            access(Access.WAITING);
+            player.stop();
+        }
+    }
+
+    // The screen
+
+    @Test public void theScreenMayCallBackAndABadOneHarmsNobody() {
+        live();
+        List<Boolean> seen = new ArrayList<>();
+        player.observe(view -> {
+            seen.add(view.commandRunning());
+            if (seen.size() == 2) player.openFolder(null);
+        });
+        var result = send(Kind.NEXT);
+        assertEquals(1, link.browsed.size());
+        player.observe(view -> { if (view.unconfirmed()) throw new IllegalStateException("synthetic"); });
+        reply(Outcome.UNKNOWN, null);
+        is(CommandResult.COMMAND_UNCONFIRMED, result);
+        assertEquals(2, link.watches.size());
+        assertThrows(IllegalStateException.class, () -> player.observe(view -> { throw new IllegalStateException(); }));
+        player.observe(null);
+        player.stop();
+        nothingLeft();
+    }
+
+    @Test public void nothingPrivateIsShownAsText() {
+        live();
+        assertEquals("PlayerView LIVE", view().toString());
+        assertEquals("Folder", new PlayerView.Folder("secret", "secret", List.of(), false, false).toString());
+        assertFalse(player.toString().contains("rivate"));
+    }
+}
