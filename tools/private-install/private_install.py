@@ -692,7 +692,8 @@ def read(path, direct):
     finally:
         os.close(fd)
 try:
-    device = os.stat(library).st_dev
+    # Opened, because only that mounts a drive again that the computer mounts on demand.
+    device = os.fstat(os.open(library, os.O_RDONLY | os.O_DIRECTORY)).st_dev
     # Major 0: a network or other file system without one device of its own.
     if os.major(device) and os.path.isdir(devices) and os.listdir(devices):
         if not os.path.lexists(f'{devices}/{os.major(device)}:{os.minor(device)}'):
@@ -2369,6 +2370,11 @@ class Installer:
                  and mount.base == Path('/') and mount.device not in devices}
         read_only = {path for name in (own.get('--library'), self.root, Path(drive) if drive else None) if name
                      for path in (name, real(name))}
+        # The player writes there, also if it is on the same drive as the music, such as a /home of its own.
+        state = {path for name in (own.get('--state'),) if name for path in (name, real(name))}
+
+        def closed(path):
+            return below(path, read_only) and not below(path, state)
         missing = set()
         for position, mount in enumerate(inside):
             place = mount.point
@@ -2390,7 +2396,7 @@ class Installer:
                 device, base = original(here)
                 # The kernel adds '//deleted' to a folder that was made anew outside: see stale_sound().
                 expected = mount.device == device and mount.base in (base, base / 'deleted') and (
-                    b'ro' in mount.options or later or not below(place, read_only))
+                    b'ro' in mount.options or later or not closed(place))
                 if drive and here in (library, real(drive)):  # It may be gone, or back as another device.
                     expected = (mount.base == base if self.is_drive(drive) else
                                 here != library or not entry['place'] or as_listed(mount.base) == entry['place'])
@@ -2401,8 +2407,10 @@ class Installer:
                 expected = (b'ro' in mount.options
                             and as_listed(mount.base / library.relative_to(real(drive))) == entry['place'])
             elif special or lan and at_home:  # What is mounted in a shown folder comes with it.
+                # The service can show a drive several times, so a later one in it too: not counted here. What the
+                # unit itself mounts in these folders is always before the last empty one, /var/tmp.
                 expected = below(place, shown_folders) and same in there and (
-                    b'ro' in mount.options or later or not below(place, read_only))
+                    b'ro' in mount.options or position > last or not closed(place))
             elif mount.device not in devices:
                 expected = True  # A new empty folder, or a drive that was removed: nothing that the machine has now.
             else:  # Everywhere else: the same as the machine has there, and read-only unless it was mounted later.
@@ -2492,7 +2500,14 @@ class Installer:
         pid = self.service().get('MainPID', '0')
         library = Path(entry['library'])
         try:
-            now = os.stat(library)
+            try:  # Opened, because only that mounts a drive again that the computer mounts on demand.
+                fd = os.open(library, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                try:
+                    now = os.fstat(fd)
+                finally:
+                    os.close(fd)
+            except PermissionError:
+                now = os.stat(library)
         except OSError:
             return False  # Not there now: see missing_music().
         if pid == '0':
@@ -2532,8 +2547,10 @@ class Installer:
         for folder in folders:
             try:
                 if folder in map(Path, self.lan_folders()) and stat.S_IMODE(os.lstat(folder).st_mode) & 0o077:
+                    # As the player keeps it once there is a key. Without one, it would take that for a broken copy.
+                    mode = 400 if os.path.lexists(folder / 'identity') else 700
                     found.append(f'{shown(str(folder))}, which can hold the key for network control, is open to other '
-                                 f'accounts of this computer. Close it: chmod 700 {shlex.quote(str(folder))}')
+                                 f'accounts of this computer. Close it: chmod {mode} {shlex.quote(str(folder))}')
                 for place, _, names in os.walk(folder):
                     for name in names:
                         info = os.lstat(os.path.join(place, name))

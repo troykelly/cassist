@@ -1689,7 +1689,10 @@ class PrivateInstallTest(unittest.TestCase):
                 self.assertIn(f'{left} is a program that runs with your rights for whoever starts it', said)
             left.unlink()
         folder.chmod(0o755)
-        self.assertIn('is open to other accounts of this computer. Close it: chmod 700 ', self.status_output())
+        self.assertIn('is open to other accounts of this computer. Close it: chmod 400 ', self.status_output())
+        (folder / 'identity').rename(self.world / 'identity')
+        self.assertIn('Close it: chmod 700 ', self.status_output())
+        (self.world / 'identity').rename(folder / 'identity')
         for mode in (0o700, 0o400):  # As this tool makes it, and as the player keeps it.
             folder.chmod(mode)
             self.healthy_output()
@@ -1746,6 +1749,44 @@ class PrivateInstallTest(unittest.TestCase):
         self.assertIn('gave no answer within 0.2 seconds', said)
         self.assertTrue(silent)
 
+    def test_the_real_answers_reach_the_owner(self):
+        """The question and what is made of it together, with a real folder. Only the calls are made to fail."""
+        (self.music / 'song.flac').write_bytes(b'x' * 5000)
+        tool = self.installer()
+        tool.block_devices = self.state / 'devices'
+        tool.block_devices.mkdir()
+        (tool.block_devices / '8:1').touch()
+        entry = {'library': str(self.music)}
+        begin = 'import os\nos.major = lambda device: {}\nos.minor = lambda device: {}\n'
+        broken = 'def broken(*words):\n    raise OSError(5, "x")\nos.readv = broken\n'
+        for before, text in ((begin.format(8, 1), ''), (begin.format(8, 17), 'was pulled out or switched off'),
+                             (begin.format(8, 1) + broken, 'cannot be read. It may have been pulled out')):
+            with self.subTest(text), unittest.mock.patch.object(
+                    private_install, 'READ_MUSIC', before + private_install.READ_MUSIC):
+                said, silent = tool.dead_music(entry)
+                self.assertFalse(silent)
+                self.assertIn(text, said) if text else self.assertEqual(said, '')
+
+    def test_a_drive_that_is_mounted_on_demand_is_opened_first(self):
+        """Only opening its folder mounts such a drive again. A stand-in: no automount can be made here."""
+        self.install()
+        self.player_sees(self.music)
+        empty, real_stat = os.stat(self.stubs), os.stat
+        opened = []
+
+        def look(path, *words, **more):
+            return empty if str(path) == str(self.music) and not opened else real_stat(path, *words, **more)
+        real_open = os.open
+
+        def note(path, *words, **more):
+            if str(path) == str(self.music):
+                opened.append(path)
+            return real_open(path, *words, **more)
+        entry = self.record()['active']
+        with unittest.mock.patch.object(os, 'stat', look), unittest.mock.patch.object(os, 'open', note):
+            self.assertFalse(self.installer().stale_music(entry))
+        self.assertTrue(opened)
+
     def test_a_process_that_waits_for_a_drive_is_left(self):
         tool = self.installer()
         waited = []
@@ -1793,10 +1834,18 @@ def broken(*words, real=os.{0}, **more):
     return real(*words, **more)
 os.{0} = broken
 '''
-        for error, code in (('EIO', 4), ('ENODEV', 4), ('ESTALE', 4), ('EACCES', 0), ('ENOENT', 0)):
-            for call in ('stat', 'scandir', 'open', 'readv'):
+        dead = ('EIO', 'ENXIO', 'ENODEV', 'ESHUTDOWN', 'ESTALE', 'ENOTCONN', 'ENOMEDIUM', 'ETIMEDOUT', 'EHOSTDOWN',
+                'EREMOTEIO')
+        for error, code in (*((name, 4) for name in dead), ('EACCES', 0), ('ENOENT', 0)):
+            for call in ('fstat', 'scandir', 'open', 'readv') if error in ('EIO', 'EACCES', 'ENOENT') else ('readv',):
                 with self.subTest(call=call, error=error):
                     self.assertEqual(ask(number + fail.format(call, 'True', error)), code)
+        # A song on another drive, mounted inside the music, is no sign of life. The folder itself is asked first.
+        other = ('import types\nasked = []\nreal_fstat = os.fstat\ndef other(fd):\n    info = real_fstat(fd)\n'
+                 '    asked.append(1)\n    return types.SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, '
+                 'st_dev=info.st_dev + (1 < len(asked) < 4))\nos.fstat = other\n')
+        self.assertEqual(ask(number + other + fail.format('readv', 'True', 'EIO')), 4)
+        self.assertEqual(ask(number + other.replace('< 4', '< 40') + fail.format('readv', 'True', 'EIO')), 0)
         # One bad song is not a dead drive, and not every file system can read past the memory.
         self.assertEqual(ask(number + 'calls = []\n' + fail.format('readv', 'not calls.append(1) and len(calls) < 2',
                                                                    'EIO')), 0)
@@ -2103,6 +2152,32 @@ os.{0} = broken
                 closed = *row[:2], 'ro', 'ext4'
                 self.assertEqual(weakness(*outer, closed, last, **options), [])
                 self.assertEqual(weakness(*outer, row, **options), [])
+        # Shown several times by the service, but once on the machine: later is fine, from the start is not.
+        (self.state / 'mountinfo').write_text(
+            '1 0 0:1 / / rw - ext4 x rw\n2 1 0:98 / /run/media/u/D rw - ext4 x rw\n'
+            '3 2 0:97 / /run/media/u/D/Music/usb rw - ext4 x rw\n')
+        several = {'words': ('player', '--library', '/run/media/u/D/Music'), 'drop': none, 'entry': {
+            **entry, 'lan': None, 'mount': '/run/media/u/D', 'place': '/Music'}}
+        outer = [('/run/media/u/D', '/', 'ro', 'ext4 98'), ('/run/media/u/D/Music', '/Music', 'ro', 'ext4 98')]
+        usb = '/run/media/u/D/Music/usb', '/', 'rw', 'ext4 97'
+        with unittest.mock.patch.object(Installer, 'is_drive', return_value=True):
+            self.assertEqual(weakness(*outer, last, usb, usb, usb, **several), [])
+            self.assertEqual(weakness(*outer, usb, usb, last, usb, **several), [])  # Only the one on top counts.
+            self.assertEqual(weakness(*outer, usb, last, **several), ['TemporaryFileSystem'])
+        # The home folders are a drive of their own, so the music and the state folder are on the same one.
+        (self.state / 'mountinfo').write_text(
+            f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:98 / {escaped(home)} rw - ext4 x rw\n'
+            f'3 2 0:98 /in {escaped(lan["state"])}/in rw - ext4 x rw\n')
+        inside = {str(place): '/' + str(Path(place).relative_to(home)) for place in (lan['state'], self.root)}
+        parts = [(place, base, 'rw' if place == lan['state'] else 'ro', 'ext4 98') for place, base in inside.items()]
+        shared = {'entry': {**entry, 'mount': str(home), 'place': '/Music', 'library': f'{home}/Music'},
+                  'words': (*words[:2], f'{home}/Music', *words[3:]), 'drop': (*inside, str(self.music))}
+        parts.append((f'{home}/Music', '/Music', 'ro', 'ext4 98'))
+        with unittest.mock.patch.object(Installer, 'is_drive', return_value=True):
+            self.assertEqual(weakness(*parts, last, **shared), [])
+            self.assertEqual(weakness(*parts, (f'{lan["state"]}/in', '/in', 'rw', 'ext4 98'), last, **shared), [])
+            opened = [(*part[:2], 'rw', part[3]) for part in parts]
+            self.assertEqual(weakness(parts[0], opened[1], parts[2], last, **shared), ['ProtectHome'])
         # The state folder is there to be written to, also where something is mounted in it.
         (self.state / 'mountinfo').write_text(
             f'1 0 0:1 / / rw - ext4 x rw\n2 1 0:1 /in {escaped(lan["state"])}/in rw - ext4 x rw\n')
