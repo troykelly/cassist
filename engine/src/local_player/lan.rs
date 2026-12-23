@@ -8,6 +8,7 @@
 
 use super::{
     audio::{self, try_limits, Helpers, Limits, Trial},
+    backup::{spool, Archive},
     identity::{self, Access, Folder},
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
@@ -222,6 +223,8 @@ pub(super) struct Lan {
     /// Pairings up to this number may look for an earlier address, or 0. Known
     /// only to the start that changed it, so it is kept until the player ends.
     moved_with: Arc<AtomicU32>,
+    /// The private directory of the socket.
+    runtime: PathBuf,
     /// Locked exclusively while the state folder is opened, and then shared with
     /// every helper. `None` if it could not be made.
     barrier: Option<File>,
@@ -351,6 +354,7 @@ impl Lan {
         let state = options.state;
         let mut lan = Self::with(source, state, owner, TIMING, SYSTEM, log);
         lan.barrier = identity::open_barrier(runtime).ok();
+        lan.runtime = runtime.to_owned();
         Arc::new(lan)
     }
 
@@ -372,6 +376,7 @@ impl Lan {
             log,
             latest_code: Mutex::default(),
             moved_with: Arc::default(),
+            runtime: PathBuf::new(),
             barrier: None,
             claimed: OnceLock::new(),
             limits: OnceLock::new(),
@@ -876,6 +881,40 @@ impl Lan {
                     .collect(),
             })
         }))
+    }
+
+    /// Writes everything that a restore needs into the file that the command made.
+    pub(super) async fn backup(&self, file: String) -> Response {
+        respond(self.save_and_export(file).await)
+    }
+
+    async fn save_and_export(&self, file: String) -> Result<LanAnswer, Refusal> {
+        const NOT_MADE: &str = "backup_not_made";
+        let end = Instant::now() + REMOVAL_WAIT;
+        // A device that was removed must not be in it.
+        let (save, folder) = self.with_service(|running| {
+            let save = running.service.save_pairings(Self::reopen(running));
+            Ok((save.map_err(refusal)?, Arc::clone(&running.folder)))
+        })?;
+        if !matches!(saved_by(save, end).await, RemovalSave::Saved) {
+            return Err("backup_pairings_not_saved".into());
+        }
+        let (runtime, owner, now) = (self.runtime.clone(), self.owner, self.system.now);
+        let written = on_a_thread(move || {
+            let archive = Archive {
+                time: now().ok_or(CLOCK_WRONG)?,
+                content: folder.export().map_err(identity::Error::category)?,
+            };
+            let content = archive.encode()?;
+            let mut file = spool::take(&runtime, &file, owner).map_err(|_| NOT_MADE)?;
+            file.write_all(&content).map_err(|_| NOT_MADE)
+        });
+        let left = end.saturating_duration_since(Instant::now()) + SETTLE_WAIT;
+        match timeout(left, written).await {
+            Ok(Ok(Ok(()))) => Ok(LanAnswer::Backup {}),
+            Ok(Ok(Err(NOT_MADE))) | Ok(Err(_)) | Err(_) => Err(NOT_MADE.into()),
+            Ok(Ok(Err(category))) => Err(Refusal::failed(category)),
+        }
     }
 
     pub(super) async fn unpair(&self, pairing: &str) -> Response {

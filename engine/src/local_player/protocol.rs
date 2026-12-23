@@ -54,6 +54,10 @@ pub(super) enum Request {
     Unpair {
         pairing: String,
     },
+    /// `file` is an empty file beside the socket: see `backup::spool`.
+    Backup {
+        file: String,
+    },
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -106,6 +110,8 @@ pub(super) enum LanAnswer {
         found: bool,
         saved: RemovalSave,
     },
+    /// Everything is in the file.
+    Backup {},
 }
 
 /// Times are in Unix seconds, by the clock of the player.

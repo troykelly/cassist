@@ -56,6 +56,7 @@ use std::{
 use x509_parser::{parse_x509_certificate, time::ASN1Time};
 use zeroize::Zeroizing;
 
+#[allow(dead_code, reason = "`player restore` comes with the next commit")]
 pub(super) mod restore;
 #[cfg(test)]
 mod tests;

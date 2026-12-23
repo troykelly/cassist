@@ -522,7 +522,7 @@ async fn confirmed(
 ) -> Result<(), &'static str> {
     let about_pairing = matches!(
         request,
-        Request::Pair { .. } | Request::Paired {} | Request::Unpair { .. }
+        Request::Pair { .. } | Request::Paired {} | Request::Unpair { .. } | Request::Backup { .. }
     );
     // Without network control, all of them are refused anyway.
     if !about_pairing || shared.lan.is_none() {
@@ -621,6 +621,7 @@ async fn execute(
         Request::Pair { view_only } => return Ok(network(shared)?.pair(view_only)),
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
+        Request::Backup { file } => return Ok(network(shared)?.backup(file).await),
     };
     carry_out(shared, permit, command)
         .await

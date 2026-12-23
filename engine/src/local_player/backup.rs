@@ -4,6 +4,10 @@
 //! It holds the private key, so nothing here has a derived `Debug`, and the content
 //! is wiped after use. The checksum finds damage, not a change on purpose.
 
+pub(super) mod command;
+pub(super) mod spool;
+pub(super) mod target;
+
 use super::identity::Exported;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -11,7 +15,8 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8; 22] = b"cassist-player-backup\n";
 const VERSION: u32 = 1;
 const DIGEST: usize = 32;
-/// The name, the version, the time and three lengths.
+/// The name, the version, the time and three lengths. Only the name and the version
+/// keep their place in every later version.
 const HEAD: usize = MAGIC.len() + 4 + 8 + 3 * 4;
 /// More than a key, a certificate and all pairings can take.
 pub(super) const MAX_FILE: usize = 128 * 1024;
@@ -146,5 +151,8 @@ mod tests {
         let mut newer = bytes.to_vec();
         newer[MAGIC.len() + 3] = 2;
         assert_eq!(error(&newer), Some("backup_file_newer"));
+        // Nothing after the number has to look like today.
+        let other = [&MAGIC[..], &7_u32.to_be_bytes(), b"anything"].concat();
+        assert_eq!(error(&other), Some("backup_file_newer"));
     }
 }

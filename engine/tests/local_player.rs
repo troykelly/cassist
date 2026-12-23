@@ -166,6 +166,8 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 
 struct Fixture {
     root: PathBuf,
+    /// `XDG_RUNTIME_DIR`.
+    runtime: PathBuf,
     server: Option<Child>,
     /// Further options for the server.
     options: Vec<String>,
@@ -190,6 +192,7 @@ impl Fixture {
         private.mode(0o700);
         private.create(&root).unwrap();
         let fixture = Self {
+            runtime: PathBuf::from("/dev/shm").join(root.file_name().unwrap()),
             root,
             server: None,
             options: Vec::new(),
@@ -197,7 +200,8 @@ impl Fixture {
             reports_fail: false,
             _serial: serial,
         };
-        private.create(fixture.path("run")).unwrap();
+        // In memory, as with systemd: a backup needs that.
+        private.create(&fixture.runtime).unwrap();
         fs::create_dir(fixture.path("library")).unwrap();
         for (name, text) in [("ffmpeg", FFMPEG), ("aplay", APLAY)] {
             let path = fixture.path(name);
@@ -233,7 +237,7 @@ impl Fixture {
     }
 
     fn socket(&self) -> PathBuf {
-        self.path("run/cassist/player.sock")
+        self.runtime.join("cassist/player.sock")
     }
 
     fn track(&self, name: &str, text: &str) {
@@ -246,7 +250,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cassist-engine"));
         command
             .arg("player")
-            .env("XDG_RUNTIME_DIR", self.path("run"))
+            .env("XDG_RUNTIME_DIR", &self.runtime)
             .stdin(Stdio::null());
         command
     }
@@ -276,7 +280,7 @@ impl Fixture {
             .arg("--aplay")
             .arg(self.path("aplay"))
             .args(&self.options)
-            .env("XDG_RUNTIME_DIR", self.path("run"))
+            .env("XDG_RUNTIME_DIR", &self.runtime)
             .stdin(stdin)
             .stdout(Stdio::null())
             .stderr(stderr)
@@ -522,6 +526,7 @@ impl Drop for Fixture {
         let open = fs::Permissions::from_mode(0o700);
         let _ = fs::set_permissions(self.path("state"), open);
         let _ = fs::remove_dir_all(&self.root);
+        let _ = fs::remove_dir_all(&self.runtime);
     }
 }
 
@@ -1249,7 +1254,7 @@ fn gives_no_code_to_someone_who_cannot_change_a_mode() {
     fixture.wait("network control", |fixture| {
         fixture.status()["lan"]["state"] == "running"
     });
-    let directory = fixture.path("run/cassist");
+    let directory = fixture.runtime.join("cassist");
     let count = || fs::read_dir(&directory).unwrap().count();
     let before = count();
     for request in [
@@ -1284,6 +1289,60 @@ fn gives_no_code_to_someone_who_cannot_change_a_mode() {
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(answer, json!({"error": "confirmation_unavailable"}));
     }
+}
+
+/// The music goes on, and what is left on the disk can be opened by nobody.
+#[test]
+fn a_running_player_makes_a_backup() {
+    let (fixture, _) = networked();
+    let file = fixture.path("player.backup");
+    let name = file.to_str().unwrap();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    fixture.play_long_track();
+    let before = fs::read_dir(fixture.runtime.join("cassist"))
+        .unwrap()
+        .count();
+    let (made, stdout, stderr) = fixture.client(&["backup", name]);
+    assert!(made, "{stderr}");
+    assert!(stdout.starts_with("The backup is made ("), "{stdout}");
+    assert!(stdout.contains(name) && stdout.contains("secret key"));
+    let found = fs::metadata(&file).unwrap();
+    assert_eq!(found.mode() & 0o7777, 0);
+    assert!(fs::File::open(&file).is_err());
+    let after = fs::read_dir(fixture.runtime.join("cassist"))
+        .unwrap()
+        .count();
+    assert_eq!(after, before);
+
+    // Never replaced, and a refused one leaves nothing.
+    let (made, _, stderr) = fixture.client(&["backup", name]);
+    assert!(!made && stderr.contains("already"), "{stderr}");
+    assert_eq!(fs::metadata(&file).unwrap().ino(), found.ino());
+    fixture.assert_undisturbed();
+
+    // It holds the key of this player.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+    let content = fs::read(&file).unwrap();
+    let state = fixture.path("state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = fs::read(state.join("identity/key.der")).unwrap();
+    assert!(content.windows(key.len()).any(|part| part == key));
+}
+
+#[test]
+fn a_backup_that_is_refused_leaves_no_file() {
+    let fixture = Fixture::started();
+    let file = fixture.path("player.backup");
+    let (made, stdout, stderr) = fixture.client(&["backup", file.to_str().unwrap()]);
+    assert!(!made && stdout.is_empty());
+    assert!(stderr.starts_with("Network control of this player is off."));
+    assert!(stderr.ends_with("No backup was made.\n"));
+    assert!(!file.exists());
+    // The name comes from the client, so the player checks it.
+    let request = b"{\"command\":\"backup\",\"file\":\"../state\"}\n";
+    assert_eq!(fixture.raw(request, true), json!({"error": "lan_off"}));
 }
 
 #[test]
@@ -1413,7 +1472,7 @@ fn recovers_from_silent_connections() {
 fn allows_one_private_server() {
     let fixture = Fixture::started();
     let mode = |path: PathBuf| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(fixture.path("run/cassist")), 0o700);
+    assert_eq!(mode(fixture.runtime.join("cassist")), 0o700);
     assert_eq!(mode(fixture.socket()), 0o600);
     fixture.play_long_track();
 

@@ -75,6 +75,8 @@ OUTCOMES = {
         'confirmation_unavailable', 'lan_lock_unavailable',
         'decoder_limits', 'lan_helpers_unclear', 'lan_key_unprotected',
         'backup_file_damaged', 'backup_file_newer', 'backup_file_unknown', 'restore_key_exists', 'restore_other_begun', 'restore_pairings_present', 'restore_unfinished',
+        'backup_disk_failed', 'backup_disk_full', 'backup_disk_without_modes', 'backup_file_exists', 'backup_folder_missing',
+        'backup_folder_refused', 'backup_not_made', 'backup_pairings_not_saved', 'backup_spool_failed', 'backup_spool_not_in_memory',
         'address_changed', 'identity_key_created', 'lan_service_failed', 'pairing_directory_in_use', 'pairing_save_unconfirmed',
         ), NEVER),
 }

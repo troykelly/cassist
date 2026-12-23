@@ -18,10 +18,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const NO_PLAYER: &str = "\
+pub(super) const NO_PLAYER: &str = "\
 No player is running for this user.
 Start the player, or run this as the user who started it.";
-const NO_RUNTIME: &str = "\
+pub(super) const NO_RUNTIME: &str = "\
 This command cannot look for a player: this login has no private runtime folder.
 Log in directly as the user who started the player, without sudo or su.
 Then run this again.";
@@ -191,6 +191,12 @@ fn is_address(address: &str) -> bool {
         .is_some_and(|rest| rest.parse::<std::net::SocketAddr>().is_ok())
 }
 
+/// Whether a name cannot control a terminal, or hide a part of itself.
+pub(super) fn is_plain(name: &str) -> bool {
+    let hides = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    !name.chars().any(|c| c.is_control() || hides(c))
+}
+
 /// A name that this version does not know, safe to print.
 fn unknown(name: &str) -> &str {
     let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
@@ -319,7 +325,7 @@ fn dated(relative: &str, time: u64) -> String {
 }
 
 /// The date in UTC, such as `2026-12-22`.
-fn date(unix_seconds: u64) -> String {
+pub(super) fn date(unix_seconds: u64) -> String {
     // The last second of the year 9999.
     if unix_seconds > 253_402_300_799 {
         return "unknown date".into();
@@ -628,7 +634,7 @@ Wait a few seconds. Then run this again."
 }
 
 /// Why network control does not run, and what to do.
-fn lan_failed(reason: &str) -> String {
+pub(super) fn lan_failed(reason: &str) -> String {
     let (cause, step) = lan_reason(reason).unwrap_or_else(|| {
         let name = unknown(reason);
         (
