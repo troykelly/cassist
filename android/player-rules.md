@@ -12,7 +12,7 @@ and connects again when you come back. The music goes on.
 | --- | --- | --- |
 | `CONNECTING` | The app is connecting | The app was opened, or the user pressed "Try again" |
 | `LIVE` | What is playing, folders and buttons | The player reports each change |
-| `WAITING` | The connection is lost. The app tries again by itself | The player worked with this pairing before |
+| `WAITING` | No connection. The app tries again by itself | The connection is lost and the player worked with this pairing before, or the player asked the app to wait |
 | `EXPIRED` | The pairing has ended. Pair again | The player refused, and the saved end date has passed |
 | `REMOVED` | The pairing no longer works. Pair again | The player refused before that date, or took the right away |
 | `NOT_CONFIRMED` | This may not be your player | It could not prove that it is the paired player. The app sent it nothing private |

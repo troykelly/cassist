@@ -555,6 +555,29 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         goLive();
     }
 
+    @Test public void aFinalAnswerCountsAlsoAfterAStop() {
+        cancelAtOnce = false;
+        for (boolean back : new boolean[]{true, false}) {
+            for (var refusal : new Refusal[]{Refusal.UNAUTHORIZED, Refusal.NOT_CONFIRMED, Refusal.UPDATE_NEEDED}) {
+                var expected = switch (refusal) {
+                    case UNAUTHORIZED -> Access.REMOVED;
+                    case NOT_CONFIRMED -> Access.NOT_CONFIRMED;
+                    default -> Access.UPDATE_NEEDED;
+                };
+                int before = openings.size();
+                create(true).start();
+                player.stop();
+                if (back) player.start();
+                refuse(refusal, 0);
+                if (!back) player.start();
+                access(expected);
+                assertEquals("nobody asks again", before + 1, openings.size());
+                player.stop();
+                nothingLeft();
+            }
+        }
+    }
+
     @Test public void aStopWhileTheWatchIsRegistered() {
         create(true).start();
         connect("one");

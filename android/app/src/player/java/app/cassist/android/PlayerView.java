@@ -21,7 +21,7 @@ record PlayerView(Access access, Player.Snapshot snapshot, Folder folder, boolea
     enum Access {
         CONNECTING,
         LIVE,
-        /** Lost. The app tries again by itself. */
+        /** Lost, or the player asked the app to wait. The app tries again by itself. */
         WAITING,
         /** The time of the pairing is over. */
         EXPIRED,

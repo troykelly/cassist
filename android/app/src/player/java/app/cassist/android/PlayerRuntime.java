@@ -316,6 +316,10 @@ final class PlayerRuntime {
             close(opened);
             return;
         }
+        if (cause(error) instanceof Player.NotConnected last && last.refusal != Player.Refusal.UNAVAILABLE) {
+            failed(error); // A final answer stays one, whoever still waits for it.
+            return;
+        }
         if (cause(error) instanceof Player.NotConnected refused && refused.retryAfterMs > 0) {
             askedToWait(refused.retryAfterMs);
             boolean later = notBefore == null || engineNotBefore - notBefore > 0;
