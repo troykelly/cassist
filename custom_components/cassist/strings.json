@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Pair with a Cassist player",
-        "description": "Open a terminal on the computer that plays the music and run:\n\n`{pair_command}`\n\nIt shows an address and a code. The code works once, for 5 minutes.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nPeople who use this Home Assistant will see the names of folders and files in the player's library.",
+        "description": "Open a terminal on the computer that plays the music and run:\n\n`{pair_command}`\n\nIt shows an address and a code. The code works once, for 5 minutes.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nPeople who use this Home Assistant will see the names of folders and files in the player's library, and titles from a music server that is connected to it.",
         "data": {
           "address": "Address",
           "code": "One-time code"
@@ -246,7 +246,7 @@
           "failed_no_permission": "File may not be read. Change its permissions",
           "failed_not_playable": "Not a playable file. Choose another",
           "failed_damaged": "File could not be played. Choose another",
-          "failed_storage": "Cannot read the music. Check the disk",
+          "failed_storage": "Cannot read the music. Check disk or server",
           "failed_program": "ffmpeg or aplay did not start. Install both",
           "failed_output": "No sound output. Check the speaker",
           "failed_system": "System too old. Update the music computer",
@@ -302,13 +302,13 @@
       "message": "The player cannot play this file. Choose another one."
     },
     "folder_without_music": {
-      "message": "This folder has no music files of its own. Open a folder inside it."
+      "message": "This folder has no music files of its own. Open a folder inside it, or choose another one."
     },
     "storage_busy": {
-      "message": "Not started. The player is busy reading files. Try again in a moment."
+      "message": "Not started. The player is busy reading or copying files, which can take minutes. Try again later: it does not start by itself."
     },
     "storage_failed": {
-      "message": "The player could not read its music. Check its disk or network storage."
+      "message": "The player could not read its music. Check its disk or network storage. If this came from a music server, check that the server is on and can be reached."
     },
     "system_too_old": {
       "message": "The player's operating system is too old to open music files. Update it."
@@ -317,7 +317,7 @@
       "message": "This player plays only its own files. Choose music with Browse media."
     },
     "folder_cut": {
-      "message": "The player lists at most 1,024 items of a folder. To see the rest, move some files to other folders."
+      "message": "The player lists at most 1,024 items of a folder. If they are files on the music computer, move some of them to other folders to see the rest."
     },
     "browse_gone": {
       "message": "This folder is no longer there, or the list is old. Open Browse media again."
@@ -329,10 +329,10 @@
       "message": "The player is busy with another list. Try again in a moment."
     },
     "browse_slow": {
-      "message": "The folder took too long to open. Check the player's disk or network storage, then try again."
+      "message": "The folder took too long to open. Check the player's disk, network storage or music server, then try again."
     },
     "browse_closed": {
-      "message": "The player cannot show its music now. Check that the music computer is on, the player is running and its disk can be read."
+      "message": "The player cannot show its music now. Check that the music computer is on, the player is running and its disk can be read. If you opened a folder of a music server, check that server too."
     },
     "automation_cannot_choose": {
       "message": "An automation cannot start chosen music yet, because the player forgets its list when it restarts. Choose music with Browse media."

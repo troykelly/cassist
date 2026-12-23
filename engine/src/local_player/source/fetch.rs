@@ -180,7 +180,7 @@ fn transfer(error: url_source::Error) -> Problem {
 
 /// Whether the type that the server names leaves a chance. It calls every file that
 /// it does not know `audio/mpeg`, WAV among them.
-fn may_play(mime: Option<&str>) -> bool {
+pub(super) fn may_play(mime: Option<&str>) -> bool {
     mime.is_none_or(|mime| ["audio/mpeg", "audio/mp4", "audio/aac", "audio/flac"].contains(&mime))
 }
 

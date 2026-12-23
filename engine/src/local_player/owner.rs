@@ -221,7 +221,10 @@ fn pair_text(
     };
     // Room for everything, so that growing leaves no copy of the code behind.
     let mut text = String::with_capacity(4 * 1024);
-    text.push_str("A device that you pair sees the names of your music folders and files.\n");
+    text.push_str(
+        "A device that you pair sees the names of your music folders and files. If you\n\
+         connected a music server, it also sees the titles there.\n",
+    );
     text.push_str(control);
     text.push_str("\n\n");
     if new_key {

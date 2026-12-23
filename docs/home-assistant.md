@@ -55,9 +55,13 @@ If Status says that the versions do not match, update both sides: the player on 
 
 If Status says there is no answer and asks you to reload, check the player first. Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reload**.
 
-## Who can see your file names
+## Who can see your names and titles
 
 Titles are file names. Everyone who uses this Home Assistant can see the names of your folders and files, and Home Assistant keeps the title of the current track in its history. View only hides the buttons and Browse media on the screen, but it does not keep names secret: Home Assistant's action `media_player.browse_media` can still read them, also in automations.
+
+If you connect the player to an [Audiobookshelf server](local-player.md#audiobookshelf), the same is true for the titles of your books and podcasts. Everyone who uses this Home Assistant can see them, and the one that plays stays in its history.
+
+A book or an episode from the server is copied when somebody plays it for the first time. Home Assistant then says that the player is busy. Play it again later: it does not start by itself, and nothing shows when the copy is ready. For a long book that can take minutes. Meanwhile you can play your own files, and books that were copied before.
 
 ## When the player does not confirm a command
 
@@ -81,6 +85,9 @@ buttons. The wait ends sooner when the player accepts a command from a person.
   are refused, **also when you ask them to stop the music**. Use the buttons instead.
 
 ## Stop does nothing while there is no connection
+
+If the network breaks, Home Assistant can still show the player as playing for up to about
+half a minute. The music on the player goes on.
 
 While the media player is "unavailable", Home Assistant drops every command to it,
 also Stop, and shows no error. The music can go on. To stop it, run this on the music
@@ -248,6 +255,10 @@ In a browser, also in a window as small as a phone, these were tried once with C
 media, a player that ends and starts again, pairing again, and removal. That was a build
 from before the first release, with Home Assistant and the player on one computer, synthetic
 music and no real sound.
+
+Once more in a browser, with player and Home Assistant in two separate networks on one
+computer, and with a virtual sound card: the buttons, with the sound compared to the files,
+and a connection that breaks and comes back.
 
 Not tried: Operating System, Container, the download of the Python packages, two separate
 computers, a real phone, and real sound.
