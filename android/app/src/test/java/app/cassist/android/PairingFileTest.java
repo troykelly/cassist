@@ -178,6 +178,32 @@ public final class PairingFileTest {
         fails(Reason.SENT_BEFORE, () -> file().beginAttempt(hash(1)));
     }
 
+    @Test public void takesBackOnlyTheCodeThatWasNotSent() throws Exception {
+        file().beginAttempt(hash(1));
+        file().endAttempt();
+        file().unsent(hash(2), false); // It has no mark.
+        fails(Reason.SENT_BEFORE, () -> file().beginAttempt(hash(1)));
+        file().beginAttempt(hash(2));
+        file().unsent(hash(2), false);
+        stored(State.EMPTY, null, false);
+        fails(Reason.SENT_BEFORE, () -> file().beginAttempt(hash(1)));
+        file().beginAttempt(hash(2));
+        file().beginAttempt(hash(3));
+        file().unsent(hash(3), true);
+        stored(State.EMPTY, null, true);
+        fails(Reason.SENT_BEFORE, () -> file().beginAttempt(hash(2)));
+    }
+
+    @Test public void aMarkWhoseLastSyncFailedCanBeTakenBack() throws Exception {
+        stopAt = Step.SYNC_FOLDER;
+        fails(Reason.NOT_SAVED, () -> file().beginAttempt(hash(1)));
+        stored(State.EMPTY, null, true);
+        fails(Reason.NOT_SAVED, () -> file().unsent(hash(1), false));
+        stored(State.EMPTY, null, false);
+        stopAt = null;
+        file().beginAttempt(hash(1));
+    }
+
     @Test public void onlyTheOwnerEndsALeftover() throws Exception {
         file().beginAttempt(hash(1));
         file().beginAttempt(hash(2));

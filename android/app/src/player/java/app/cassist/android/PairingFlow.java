@@ -115,15 +115,21 @@ final class PairingFlow {
         boolean leftover = stored.attemptOpen();
         try { file.beginAttempt(code.mark); }
         catch (PairingFile.Failed failed) {
-            return failed.reason == PairingFile.Failed.Reason.SENT_BEFORE ? Outcome.CODE_REFUSED : Outcome.NOT_SAVED;
+            return switch (failed.reason) {
+                case SENT_BEFORE -> Outcome.CODE_REFUSED;
+                case UNAVAILABLE -> Outcome.STORE_UNAVAILABLE;
+                case UNREADABLE -> Outcome.UNREADABLE;
+                // Without this, a mark that was written all the same would block a code that was never sent.
+                case NOT_SAVED -> unsent(code, leftover, Outcome.NOT_SAVED);
+            };
         }
         PairingClient.Credential credential;
         try {
-            if (!run.use(client)) return unsent(leftover, Outcome.CANCELLED);
+            if (!run.use(client)) return unsent(code, leftover, Outcome.CANCELLED);
             credential = client.redeemTrustedEnvelope(code.envelope);
         } catch (PairingClient.Failure failure) {
             if (!client.sent())
-                return unsent(leftover, run.isCancelled() ? Outcome.CANCELLED : client.unproven() ? Outcome.NOT_CONFIRMED : Outcome.CANNOT_REACH);
+                return unsent(code, leftover, run.isCancelled() ? Outcome.CANCELLED : client.unproven() ? Outcome.NOT_CONFIRMED : Outcome.CANNOT_REACH);
             if (failure.outcome != PairingClient.Failure.Outcome.DENIED) return Outcome.UNCERTAIN;
             // The player has no new pairing. If this is not saved, the app only asks once too often.
             if (!leftover) try { file.endAttempt(); } catch (PairingFile.Failed ignored) { return Outcome.CODE_REFUSED; }
@@ -136,9 +142,10 @@ final class PairingFlow {
         } catch (PairingFile.Failed lost) { return Outcome.UNCERTAIN; }
     }
 
-    private Outcome unsent(boolean leftover, Outcome outcome) {
-        // With a leftover the mark stays open: the owner has not looked at the player yet.
-        try { file.unsent(leftover); } catch (PairingFile.Failed stillMarked) { return Outcome.NOT_SAVED; }
+    /** With a leftover the attempt stays open: the owner has not looked at the player yet. */
+    private Outcome unsent(PairingCode code, boolean leftover, Outcome outcome) {
+        try { file.unsent(code.mark, leftover); }
+        catch (PairingFile.Failed stillMarked) { /* This code is lost, and the app asks once too often. The reason is the same. */ }
         return outcome;
     }
 }

@@ -161,6 +161,7 @@ class PairingFile {
 
     /**
      * Call before a code is sent, and send it only if this returns. The old pairing stays valid.
+     * After NOT_SAVED the mark may be there all the same: take it back with {@link #unsent}.
      *
      * <p>There is one mark for "open". Ask {@link #load} first whether an attempt is open, and give
      * the answer to {@link #save} or {@link #unsent} as <code>leftover</code>, so that it stays open.
@@ -185,14 +186,13 @@ class PairingFile {
     }
 
     /**
-     * The code of the newest attempt certainly never left this device, so it can be used again.
-     * <code>leftover</code>: an attempt before it was still open, and stays so.
+     * This code certainly never left this device, so it can be used again. Changes nothing if it has
+     * no mark. <code>leftover</code>: an attempt before it was still open, and stays so.
      */
-    synchronized void unsent(boolean leftover) throws Failed {
+    synchronized void unsent(String grantHash, boolean leftover) throws Failed {
         Content old = read();
-        if (!old.open) return;
-        var sent = List.copyOf(old.sent.subList(0, old.sent.size() - 1));
-        write(new Content(old.pairing, sent, leftover && !sent.isEmpty()));
+        var sent = new ArrayList<>(old.sent);
+        if (sent.remove(grantHash)) write(new Content(old.pairing, sent, leftover && old.open && !sent.isEmpty()));
     }
 
     /**

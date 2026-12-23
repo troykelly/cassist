@@ -11,6 +11,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -34,7 +35,12 @@ public final class PairingFlowTest {
     @Rule public final TemporaryFolder folder = new TemporaryFolder();
     private final List<Runnable> waiting = new ArrayList<>();
     private PairingFile file;
-    private boolean full, stopped, keyStoreFails;
+    private boolean stopped, keyStoreFails;
+    /** This step fails, after it has worked so many times, and then so many times. */
+    private PairingFile.Step failing;
+    private int good, failures = Integer.MAX_VALUE;
+    /** Another cause damages the file just before this reading of it. */
+    private int damagedReading;
     private Consumer<DirectLocalSession.Binding> network;
     private PairingFlow flow;
 
@@ -59,7 +65,10 @@ public final class PairingFlowTest {
             }
             @Override public void delete() { key = null; }
         }) {
-            @Override void before(Step step) throws IOException { if (full && step == Step.WRITE) throw new IOException("full"); }
+            @Override void before(Step step) throws IOException {
+                if (step == Step.READ && --damagedReading == 0) Files.write(folder.getRoot().toPath().resolve("pairing"), new byte[]{1, 2, 3});
+                if (step == failing && good-- <= 0 && failures-- > 0) throw new IOException("synthetic");
+            }
             @Override void pause(long milliseconds) { /* No need to wait here. */ }
         };
         flow = new PairingFlow(file, new PairingFlow.Networks() {
@@ -139,7 +148,7 @@ public final class PairingFlowTest {
 
     @Test public void sendsNothingIfTheMarkCannotBeSaved() throws Exception {
         try (var player = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            full = true;
+            failing = PairingFile.Step.WRITE;
             var result = flow.pair("127.0.0.1:" + player.getLocalPort(), code(player.getLocalPort(), 'p', 'g'));
             network.accept(loopback());
             assertEquals(Outcome.NOT_SAVED, now(result));
@@ -163,6 +172,38 @@ public final class PairingFlowTest {
         }
     }
 
+    private Outcome pairWithNobody(int port) {
+        var result = flow.pair("127.0.0.1:" + port, code(port, 'p', 'g'));
+        network.accept(loopback());
+        return now(result);
+    }
+
+    @Test public void aMarkThatWasNotSavedForSureIsTakenBack() throws Exception {
+        int port = closedPort();
+        failing = PairingFile.Step.SYNC_FOLDER;
+        assertEquals(Outcome.NOT_SAVED, pairWithNobody(port));
+        assertFalse(file.load().attemptOpen());
+        failing = null;
+        assertEquals("the code still works", Outcome.CANNOT_REACH, pairWithNobody(port));
+    }
+
+    @Test public void keepsTheReasonIfTheMarkCannotBeTakenBack() throws Exception {
+        failing = PairingFile.Step.WRITE;
+        good = 1;
+        assertEquals(Outcome.CANNOT_REACH, pairWithNobody(closedPort()));
+        assertTrue(file.load().attemptOpen());
+    }
+
+    @Test public void saysWhyTheMarkCouldNotBeSaved() throws Exception {
+        int port = closedPort();
+        failing = PairingFile.Step.READ;
+        good = 1;
+        assertEquals(Outcome.STORE_UNAVAILABLE, pairWithNobody(port));
+        failing = null;
+        damagedReading = 2;
+        assertEquals(Outcome.UNREADABLE, pairWithNobody(port));
+    }
+
     @Test public void cancelBeforeANetworkEndsAtOnce() {
         var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
         flow.cancel();
@@ -182,7 +223,7 @@ public final class PairingFlowTest {
     }
 
     @Test public void saysWhenTheStoreCannotBeRead() throws Exception {
-        java.nio.file.Files.write(folder.getRoot().toPath().resolve("pairing"), new byte[]{1, 2, 3});
+        Files.write(folder.getRoot().toPath().resolve("pairing"), new byte[]{1, 2, 3});
         var result = flow.pair("127.0.0.1:8443", code(8443, 'p', 'g'));
         network.accept(loopback());
         assertEquals(Outcome.UNREADABLE, now(result));
