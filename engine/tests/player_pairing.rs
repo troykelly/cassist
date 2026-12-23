@@ -488,7 +488,7 @@ fn refusals_say_what_to_do_next() {
             "\
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT.
+--lan-address ADDRESS:PORT. Its --device must begin with plughw:.
 ",
         ),
         (

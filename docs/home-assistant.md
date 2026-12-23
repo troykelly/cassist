@@ -125,11 +125,12 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
 - **Better wait until the [private installer](private-install.md) offers network control.**
   Its service cannot be reached over the network yet. Starting the player by hand with
   network control is possible, but **not recommended**, because it then runs without the
-  protection of that service. A damaged or hostile music file that takes over the player,
-  or the program that decodes your music, could then change your files and use the network
-  as you. It could also read or change the player's secret key and its pairings, and pair a
-  device of its own. Read the security limit in the [player's guide](local-player.md#pairing-devices)
-  first.
+  protection of that service. The program that decodes your music has limits, so a damaged or
+  hostile music file that takes it over cannot reach the player's secret key or pair a
+  device. It could still read your other files. The program that plays the sound has no limits
+  yet: if that one is taken over, it can do anything that your user may do, which includes
+  the secret key and pairing. Read the security limit in the
+  [player's guide](local-player.md#pairing-devices) first.
 - If you do it anyway: only one player can run for your user. So stop the service with
   `systemctl --user stop cassist-player`, and start the player by hand as that guide
   shows. It ends with its terminal. After the trial, press Ctrl+C there and run

@@ -77,31 +77,56 @@ the player or only view it.
 
 **Known security limit: turn this on only if you trust where your music files come
 from.** The player keeps a private key and the list of pairings in its state folder.
-`ffmpeg` and `aplay` run as the same user as the player. A music file that is made to
-take over `ffmpeg` could therefore:
+Whoever has the key can pretend to be your player.
 
-- read or change the key and the pairings, and so pretend to be your player;
-- pair a device of its own.
+| | Can it reach the key or pair a device? |
+| --- | --- |
+| `ffmpeg`, which reads your music files | Not while [its limits](#limits-of-ffmpeg) apply, even if a music file takes it over. They apply only when the player is started with `--state` |
+| `aplay`, which plays the sound | **Yes, if it is taken over:** it has no limits yet. It gets only plain sound from the player, never a music file |
+| Any other program of your user | **Yes.** The player cannot prevent that |
 
-Even with network control off, such a file could do anything that your user may do. The
-installer's service narrows that. A player started by hand does not. Network control
-adds the key and the pairings to what it can reach.
+A music file that takes over `ffmpeg` can also still read your other files. **Without network
+control, `ffmpeg` has no limits, and such a file can do anything that your user may do.** The
+installer's service narrows that for `ffmpeg` and `aplay`. A player started by hand does not
+have that, and the installer does not offer network control yet.
 
-The player does not prevent this yet. So use network control only on a computer where
-you accept that risk. The installer does not offer it for this reason. This warning goes
-away once `ffmpeg` and `aplay` can reach neither the state folder nor the player's
-commands, directly or through another program of your user. If you suspect such a file,
-[make a new key](#if-the-key-may-be-known-to-others).
+What you should do:
 
-To turn network control on, make a private folder once, and add two options to the
-`serve` command:
+- Play only files from sources that you trust.
+- If you start the player by hand, restart the computer before you turn network control on:
+  the first time, and after an update from an earlier version. That ends programs that a
+  music file left behind and that are still running. It does not help against one that was
+  set up to start again. Do this before you make a new key.
+- Did you use network control with an earlier version? `ffmpeg` had no limits then, so treat
+  the key as exposed: [make a new key](#if-the-key-may-be-known-to-others) before you go on.
+- Does the installer's service run too? It starts again with the computer. Stop it before you
+  start the player by hand: `systemctl --user stop cassist-player`
+
+Network control needs a sound card that the player uses directly. List the names, and
+choose one that begins with `plughw:`:
+
+```sh
+aplay -L | grep '^plughw:'
+```
+
+If the list is empty, run `aplay -l`. A line such as `card 0: Device [...], device 0: ...`
+means that the name is `plughw:CARD=Device,DEV=0`. If that list is empty too, this computer
+has no card that network control can use.
+
+Then make a private folder once, and start the player with two more options. In the command
+below, replace `plughw:CARD=Device,DEV=0` with the whole name from your list:
 
 ```sh
 mkdir -m 700 -p "$HOME/cassist-state"
-cassist-engine player serve --library /srv/music --device default \
+cassist-engine player serve --library /srv/music --device plughw:CARD=Device,DEV=0 \
   --ffmpeg /usr/bin/ffmpeg --aplay /usr/bin/aplay \
   --state "$HOME/cassist-state" --lan-address 192.168.1.20:8443
 ```
+
+Other programs cannot use that card while the player plays.
+
+If you used `default` or a sound server until now,
+[network control goes off with this version](#if-you-used-default-or-a-sound-server).
 
 Use this computer's own private address, and a port from 1024 up. `ip -4 address` lists
 its addresses.
@@ -210,7 +235,7 @@ Start the player, or run this as the user who started it.
 ```text
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT.
+--lan-address ADDRESS:PORT. Its --device must begin with plughw:.
 ```
 
 ```text
@@ -286,6 +311,14 @@ the first one. It does not help if you delete `helpers` or start the next player
 another `XDG_RUNTIME_DIR`. If it cannot be made, network control stays off and says
 `lan_lock_unavailable`.
 
+#### If you used `default` or a sound server
+
+If you used network control with `default` or a sound server, it goes off with this version:
+`status` says `lan_sound_not_direct`. The music goes on, and your pairings are kept. To get
+network control back, start the player with a `plughw:` device, as in the example above.
+
+#### Limits of ffmpeg
+
 With network control on, `ffmpeg` runs with limits: it can read files and decode, but not
 write, use the network, start programs, or reach the player. `aplay` has no such limits yet.
 
@@ -307,13 +340,17 @@ with a key there, no music plays at all, and `status` says `lan_key_unprotected`
 get music back.
 
 **Without limits, a damaged music file can read a key that is already there.** That goes for
-every start without `--state`, and for `lan_helpers_not_protected`. Treat that key as exposed,
-and make a new one before you use network control again.
+every start without `--state`, and for `lan_helpers_not_protected`. Treat that key
+as exposed: restart the computer, and then
+[make a new key](#if-the-key-may-be-known-to-others) before you use network control again.
 
 If you start the player by hand, a helper without limits can also outlive it, hide, and remove
-the locks. So restart the computer before you turn network control on for the first time, and
-again after a start without limits. The installed service does not need this, because systemd
-ends all its processes together. That has not been tested on a real machine yet.
+the locks. So restart the computer before you turn network control on: the first time, after
+an update from an earlier version, and after every start without limits. That ends what is
+still running, but not a program that was set up to start again. Do this before you make a
+new key, which such a program could read too. The installed service does not need
+this, because systemd ends all its processes together. That has not been tested on a real
+machine yet.
 
 Network control works only if the player uses a sound card directly, with a `--device`
 that begins with `plughw:`. With PulseAudio, PipeWire or `default` it stays off and says
@@ -345,13 +382,16 @@ https://192.168.1.20:8443
 
 #### If the key may be known to others
 
-Do this if you suspect that a music file has taken over `ffmpeg`, or that somebody has
-copied the state folder:
+Do this if `ffmpeg` ran without limits while there was a key, if you suspect that a music
+file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the state folder:
 
 1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs. If the
    installer's service runs it, use `systemctl --user stop cassist-player`. The command
-   `cassist-engine player stop` only ends the music and is not enough. Remove the
-   suspicious file from your music.
+   `cassist-engine player stop` only ends the music and is not enough. Remove a
+   suspicious file from your music. If you start the player by hand, restart the computer
+   now: that ends programs that such a file left behind and that are still running. It does
+   not help against one that was set up to start again: see step 3. After the restart, stop
+   the installer's service again if you use it.
 2. Rename the state folder and make a new, empty one. With the example above:
 
    ```sh
@@ -570,7 +610,8 @@ the [broadcast architecture](architecture.md).
 **`ffmpeg` and `aplay` are external programs.** The owner supplies both paths. The
 engine gains no codec or ALSA dependency, and neither program is bundled or distributed.
 Decoder faults stay in a separate process, but that process has the rights of the same
-user, so it is [no protection](#pairing-devices) against a hostile file. The cost is
+user. Only with network control on does `ffmpeg` get [limits](#limits-of-ffmpeg) against a
+hostile file, and `aplay` has none yet. The cost is
 extra processes, and the installed `ffmpeg` must include decoders for the codecs above.
 
 **The folder queue is private to this player.** The [v1 API](../api/v1/README.md)

@@ -510,7 +510,7 @@ fn refused(command: Command, error: &str) -> String {
             return "\
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT."
+--lan-address ADDRESS:PORT. Its --device must begin with plughw:."
                 .into()
         }
         "lan_starting" => {
@@ -729,7 +729,7 @@ paired devices, remove the player on each of them now: they still trust the key.
 To stop this message, start the player without --state and --lan-address.
 Network control needs 64-bit Linux on an ARM or Intel/AMD processor, and a
 container or service must allow programs to limit themselves. Once that is so:
-1. Restart this computer. That ends every program that may be left over.
+1. Restart this computer. That ends programs that are left over and still run.
 2. Start the player with a new, empty state folder, and pair each device again.",
             ),
         ),
