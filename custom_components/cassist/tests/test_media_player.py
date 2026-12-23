@@ -232,14 +232,15 @@ class MediaPlayerTest(PlayerCase):
         self.assertNotIn("media_artist", self.state().attributes)
 
     async def test_a_book_that_is_copied_first(self):
+        self.runtime.copies_first = True
         await self.add_player()
         stopped, playing, paused = PlayerState.STOPPED, PlayerState.PLAYING, PlayerState.PAUSED
         play = Feature.PLAY
         for player, copy, state, title, features in (
             (stopped, preparing(), "buffering", BOOK, IDLE | Feature.PAUSE),
-            (stopped, preparing("held"), "idle", None, IDLE | play),
-            (stopped, preparing("ready"), "idle", None, IDLE | play),
-            (stopped, preparing("failed", error="library_io"), "idle", None, IDLE | play),
+            (stopped, preparing("held"), "idle", None, IDLE | play | Feature.PAUSE),
+            (stopped, preparing("ready"), "idle", None, IDLE | play | Feature.PAUSE),
+            (stopped, preparing("failed", error="library_io"), "idle", None, IDLE | play | Feature.PAUSE),
             (PlayerState.FAILED, preparing(), "buffering", BOOK, IDLE | Feature.PAUSE),
             (playing, preparing(), "playing", TITLE, ACTIVE | Feature.SEEK),
             (paused, preparing("held"), "paused", TITLE, ACTIVE | Feature.SEEK),
@@ -275,6 +276,7 @@ class MediaPlayerTest(PlayerCase):
         self.assertEqual(self.runtime.commands, [])
 
     async def test_a_pause_keeps_a_book_from_starting(self):
+        self.runtime.copies_first = True
         self.runtime.snapshot = snapshot(PlayerState.STOPPED, preparing=preparing())
         await self.add_player()
         # The player heeds a pause while nothing plays, and rejects it all the same.
@@ -296,10 +298,19 @@ class MediaPlayerTest(PlayerCase):
         self.assertEqual(self.state().state, "idle")
         release.set()
         await pause
-        # Without a copy it is an ordinary error.
+        # A book chosen just now: the player has not told of it yet.
+        self.runtime.waiting.clear()
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED))
+        await self.call("media_pause", Context())
+        self.assertEqual(self.runtime.commands.pop(), (Command("pause"), False))
+        # While something plays, or with a player that never copies, it is an ordinary error.
         self.runtime.reply = Reply("rejected", "not_active")
         self.runtime.publish(snapshot=snapshot())
         await self.assert_refused("nothing_playing", self.call("media_pause"))
+        self.runtime.copies_first = False
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED))
+        with self.assertRaises(ServiceNotSupported):
+            await self.call("media_pause")
 
     async def press(self, context=None):
         await self.hass.services.async_call(

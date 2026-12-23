@@ -83,7 +83,7 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
         coming = self._attr_state is MediaPlayerState.IDLE and copy is not None and copy.state == "copying"
         if coming:
             self._attr_state = MediaPlayerState.BUFFERING
-        self._attr_supported_features = _features(snapshot)
+        self._attr_supported_features = _features(snapshot, runtime.copies_first)
         self._attr_extra_state_attributes = _attributes(snapshot)
         self._attr_volume_level = (
             snapshot.volume / 100 if snapshot and snapshot.volume is not None else None
@@ -148,10 +148,14 @@ class CassistPlayer(CassistEntity, MediaPlayerEntity):
     async def async_media_pause(self) -> None:
         """Pause, or keep a book that is copied from starting by itself.
 
-        If nothing plays, the player rejects the pause and still heeds it.
+        If nothing plays, the player rejects the pause and still heeds it. That is
+        no error: a book may have been chosen just now, and nobody knows of it yet.
         """
+        waits = self._runtime.copies_first and self._attr_state in (
+            MediaPlayerState.IDLE,
+            MediaPlayerState.BUFFERING,
+        )
         person = await is_person(self.hass, self._context)
-        waits = self._attr_state is MediaPlayerState.BUFFERING
         await self._done(
             self._runtime.command(Command("pause"), person=person),
             fine=Reply("rejected", "not_active") if waits else None,
@@ -251,20 +255,20 @@ def _still(snapshot: Snapshot | None) -> Snapshot | None:
     )
 
 
-def _features(snapshot: Snapshot | None) -> Feature:
+def _features(snapshot: Snapshot | None, copies_first: bool) -> Feature:
     if snapshot is None or not snapshot.control_allowed:
         return Feature(0)
     if snapshot.volume is None:  # an older player
-        return _playback_features(snapshot)
-    return _playback_features(snapshot) | Feature.VOLUME_SET
+        return _playback_features(snapshot, copies_first)
+    return _playback_features(snapshot, copies_first) | Feature.VOLUME_SET
 
 
-def _playback_features(snapshot: Snapshot) -> Feature:
+def _playback_features(snapshot: Snapshot, copies_first: bool) -> Feature:
     if snapshot.state not in (PlayerState.PLAYING, PlayerState.PAUSED):
-        if _waiting(snapshot) is not None:
-            return _IDLE | Feature.PLAY
-        # Without Pause, Core would drop that of a doorbell automation, and the book would start.
-        return _IDLE if snapshot.preparing is None else _IDLE | Feature.PAUSE
+        idle = _IDLE if _waiting(snapshot) is None else _IDLE | Feature.PLAY
+        # Without Pause, Core would drop that of a doorbell automation, and a book
+        # would start, also one that was chosen just before.
+        return idle | Feature.PAUSE if copies_first else idle
     if snapshot.track is None or snapshot.track.duration_ms is None:
         return _ACTIVE
     return _ACTIVE | Feature.SEEK
