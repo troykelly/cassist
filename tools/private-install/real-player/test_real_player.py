@@ -20,8 +20,9 @@ RATE, FRAME = 48000, 4  # 16 bits, two channels.
 SECONDS = 5
 # The loopback card loses the end of a stream that is not a whole number of periods: aplay alone does too.
 CARD_LOSES = 2400
-# After a jump, sound that was already queued may still be heard for a moment, but not for longer than this.
-QUEUED = RATE // 2
+# After resume and a jump right behind it, a moment of the old place may be heard. Older players went on for up to
+# 0.34 s, and this one was silent at once in every recording.
+QUEUED = RATE // 10
 # Up to so long after the end, it also repeats a little of what is still in the recorder's buffer: aplay alone does too.
 RECORDER_BUFFER = 24000
 CODECS = {'1 one.flac': ['flac'], '2 two.mp3': ['libmp3lame', '-b:a', '256k'],
