@@ -180,6 +180,7 @@ impl Imitation {
                 cursor: None,
                 error_ns: 0,
                 speed: Speed::default(),
+                fade: Fade::default(),
             },
             ahead,
             card_began,
@@ -307,49 +308,148 @@ fn a_lost_packet_is_a_gap_and_moves_nothing() {
     }
 }
 
-#[test]
-fn says_how_sure_it_is_and_calls_only_the_best_two_in_sync() {
-    let ms = |ms: u64| ms * MS;
-    let mut before = "waiting_for_player";
-    let mut told = Vec::new();
-    // Up, back and forth around a limit, and down again.
-    for error in [1, 5, 6, 5, 6, 4, 9, 10, 11, 10, 9, 11, 25, 8, 5, 4, 3] {
-        let now = playing(ms(error), before);
-        // Never better than it is.
-        let limit = match now {
-            "in_sync_within_5_ms" => 5,
-            "in_sync_within_10_ms" => 10,
-            "playing_within_25_ms" => 25,
-            other => panic!("{other}"),
-        };
-        assert!(error <= limit, "{error} ms: {now}");
-        if now != before {
-            told.push(limit);
-        }
-        before = now;
-    }
-    assert_eq!(told, [5, 10, 5, 10, 25, 10, 5]);
+fn unconnected() -> Speaker {
+    let from = Address::new((Ipv4Addr::LOCALHOST, 5_004).into()).unwrap();
+    let options = Options {
+        from,
+        aplay: "/nonexistent".into(),
+        device: "plughw:none".into(),
+    };
+    Speaker::new(options).unwrap()
 }
 
 #[test]
-fn it_plays_while_the_time_is_known_within_25_ms() {
+fn says_a_worse_word_at_once_and_a_better_one_when_it_lasts() {
+    let mut speaker = unconnected();
+    speaker.reported = "waiting_for_player";
+    let mut told = Vec::new();
+    // Seconds, and by how many milliseconds the time can be wrong.
+    for (at, error) in [
+        (0, 12),
+        (1, 4),
+        (9, 4),
+        (10, 7),
+        (12, 7),
+        (20, 7),
+        (21, 11),
+        (22, 3),
+        (31, 3),
+        (32, 3),
+        (33, 6),
+        (34, 5),
+        (44, 5),
+        (45, 30),
+    ] {
+        speaker.stream.error_ns = error * MS;
+        speaker.tell_time(at * 1_000 * MS);
+        // Never better than it is.
+        let limit = match speaker.reported {
+            "in_sync_within_5_ms" => 5,
+            "in_sync_within_10_ms" => 10,
+            "playing_within_30_ms" => 30,
+            other => panic!("{other}"),
+        };
+        assert!(error <= limit, "at {at} s: {error} ms");
+        if told.last().map(|(_, known)| *known) != Some(limit) {
+            told.push((at, limit));
+        }
+    }
+    let expected = [
+        (0, 30),
+        (12, 10),
+        (21, 30),
+        (32, 5),
+        (33, 10),
+        (44, 5),
+        (45, 30),
+    ];
+    assert_eq!(told, expected);
+}
+
+/// A steady tone, so that any step in it is an edge of a gap.
+fn steps(block: &[u8; BLOCK_BYTES], before: &mut i32) -> i32 {
+    let mut largest = 0;
+    for frame in block.as_chunks::<4>().0 {
+        let value = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
+        largest = largest.max((value - *before).abs());
+        *before = value;
+    }
+    largest
+}
+
+#[test]
+fn a_packet_that_is_lost_or_late_makes_no_hard_edge() {
+    let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let lost = usize::MAX;
+    // How many blocks later than all others one packet comes, and which one that is.
+    for (late, which) in (0..6)
+        .chain([lost])
+        .flat_map(|late| (40..56).map(move |which| (late, which)))
+    {
+        let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
+        speaker.ask(&responder, 0);
+        for index in (0..100).filter(|index| *index != which) {
+            speaker.insert(&packet_at(index));
+        }
+        let mut before = 0;
+        let mut silent = 0;
+        // From before the first sound until after the last one.
+        for index in 0..26 {
+            // The block with the start of that packet is number 9 or a later one.
+            if late != lost && index == 8 + late {
+                speaker.insert(&packet_at(which));
+            }
+            let begins = 490 * MS as i64 + (index * BLOCK_FRAMES * 1_000_000 / 48) as i64;
+            let mut block = [0; BLOCK_BYTES];
+            speaker.stream.fill(Some(begins), 0, &mut block);
+            let largest = steps(&block, &mut before);
+            assert!(largest <= 400, "{late} {which}: {largest}");
+            silent += block
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|it| **it == [0; 4])
+                .count();
+        }
+        assert_eq!(before, 0);
+        if late == lost {
+            // Only 99 packets were there. The rest is silence, but for a few edges.
+            let expected = 26 * BLOCK_FRAMES - 99 * PACKET_FRAMES;
+            assert!(silent.abs_diff(expected) <= 8, "{which}: {silent}");
+        }
+    }
+}
+
+#[test]
+fn it_begins_within_20_ms_and_goes_on_within_25() {
     let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     let mut speaker = Imitation::new(&responder, 0, 0, 0.0);
-    let ms = MS as i64;
     speaker.ask(&responder, 0);
     // No more answers. The error grows by half a millisecond in each second.
-    for (seconds, plays) in [(8, true), (30, true), (48, true), (52, false)] {
-        let now = seconds * 1_000 * ms;
+    for (seconds, begins, goes_on) in [
+        (8, true, true),
+        (38, true, true),
+        (42, false, true),
+        (48, false, true),
+        (52, false, false),
+    ] {
+        let now = seconds * 1_000 * MS;
         for next in 0..20 {
-            let bytes = packet_at((now / (5 * ms) + next) as u64);
-            speaker.insert(&bytes);
+            speaker.insert(&packet_at(now / (5 * MS) + next));
         }
-        let mut block = [0; BLOCK_BYTES];
-        let heard = now + LEAD_NS as i64 + 10 * ms;
-        speaker.stream.fill(Some(heard), now as u64, &mut block);
-        assert_eq!(speaker.stream.cursor.is_some(), plays, "{seconds} s");
-        assert_eq!(block != [0; BLOCK_BYTES], plays, "{seconds} s");
-        speaker.stream.cursor = None;
+        for (before, plays) in [(false, begins), (true, goes_on)] {
+            // Any place counts as playing. A wrong one is replaced.
+            let cursor = Place {
+                frame: 0,
+                part: 0.0,
+            };
+            speaker.stream.cursor = before.then_some(cursor);
+            let mut block = [0; BLOCK_BYTES];
+            let heard = (now + LEAD_NS + 10 * MS) as i64;
+            speaker.stream.fill(Some(heard), now, &mut block);
+            assert_eq!(speaker.stream.cursor.is_some(), plays, "{seconds} s");
+            assert_eq!(block != [0; BLOCK_BYTES], plays, "{seconds} s");
+        }
     }
 }
 
@@ -421,7 +521,12 @@ fn music_returns_after_a_pause_of_any_length() {
         let heard = (now + LEAD_NS + 10 * MS) as i64;
         speaker.stream.fill(Some(heard), now, &mut block);
         assert!(speaker.stream.cursor.is_some(), "after {hours} hours");
-        assert_eq!(block[..2], 8_192_i16.to_le_bytes(), "after {hours} hours");
+        // After the fade at the start.
+        assert_eq!(
+            block[800..802],
+            8_192_i16.to_le_bytes(),
+            "after {hours} hours"
+        );
         speaker.stream.cursor = None;
     }
 }

@@ -19,7 +19,7 @@ use crate::{
 };
 use buffer::{Buffer, REACH_NS};
 use card::Position;
-use gap::loudness;
+use gap::Fade;
 use nix::{
     errno::Errno,
     sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
@@ -54,6 +54,10 @@ const MAX_OFF: f64 = 240.0;
 /// Silence is better than music at a time that is known less well than this. Two
 /// speakers can then be twice as far apart, and from about 50 ms on that is an echo.
 const MAX_ERROR_NS: u64 = 25 * MS;
+/// But it begins only below this, or it could go on and off all the time.
+const MAX_START_ERROR_NS: u64 = 20 * MS;
+/// A better word about the time is said only after it has been true for so long.
+const CALM: u64 = 10_000 * MS;
 /// Known this well, the time tells whether a packet belongs here at all. It can be
 /// known better by the time that the packet is due.
 const MAX_TAKE_ERROR_NS: u64 = 50 * MS;
@@ -129,29 +133,27 @@ struct Stream {
     /// How far the time of the latest block can be wrong.
     error_ns: u64,
     speed: Speed,
+    fade: Fade,
 }
 
-/// What the owner is told while it plays. Only up to 10 ms is it called in sync.
-///
-/// The first step up comes as soon as the error is too large for what was said, and a
-/// step down only once it is a fifth smaller. So it does not change all the time.
-fn playing(error_ns: u64, before: &'static str) -> &'static str {
-    const STEPS: [(u64, &str); 3] = [
-        (5 * MS, "in_sync_within_5_ms"),
-        (10 * MS, "in_sync_within_10_ms"),
-        (MAX_ERROR_NS, "playing_within_25_ms"),
-    ];
-    let step = |error: u64| {
-        let found = STEPS.iter().position(|(limit, _)| error <= *limit);
-        found.unwrap_or(STEPS.len() - 1)
-    };
-    let least = step(error_ns);
-    let known = STEPS.iter().position(|(_, name)| *name == before);
-    let shown = match known {
-        Some(known) if known > least => known.min(step(error_ns.saturating_mul(5) / 4)),
-        _ => least,
-    };
-    STEPS[shown].1
+/// What the owner is told while it plays, from best to worst. Only up to 10 ms is it
+/// called in sync.
+const WORDS: [(u64, &str); 3] = [
+    (5 * MS, "in_sync_within_5_ms"),
+    (10 * MS, "in_sync_within_10_ms"),
+    // The greatest error with which it plays, and what it may be catching up.
+    (u64::MAX, "playing_within_30_ms"),
+];
+
+fn word_for(error_ns: u64) -> &'static str {
+    let found = WORDS.iter().find(|(most, _)| error_ns <= *most);
+    found.map_or(WORDS[2].1, |(_, word)| word)
+}
+
+/// `None` for anything that is not about the time. It is less than every other rank, so
+/// the first word after it is said at once.
+fn rank(word: &str) -> Option<usize> {
+    WORDS.iter().position(|(_, known)| *known == word)
 }
 
 impl Stream {
@@ -173,7 +175,11 @@ impl Stream {
         let ssrc = self.follower.ssrc()?;
         let known = self.buffer.latest(ssrc)?;
         let due = self.follower.due(ssrc, known, now)?;
-        if due.error_ns > MAX_ERROR_NS {
+        let most = match self.cursor {
+            Some(_) => MAX_ERROR_NS,
+            None => MAX_START_ERROR_NS,
+        };
+        if due.error_ns > most {
             return None;
         }
         self.error_ns = due.error_ns;
@@ -192,13 +198,17 @@ impl Stream {
         block.fill(0);
         let Some(due) = heard.and_then(|heard| self.due_at(heard, now)) else {
             self.cursor = None;
+            self.fade.reset();
             return;
         };
         let start = self
             .cursor
             .filter(|cursor| cursor.after(due).abs() <= MAX_OFF)
             .unwrap_or(due);
-        let step = self.speed.next(due.after(start), BLOCK_FRAMES);
+        let behind = due.after(start);
+        // What it is still catching up counts too.
+        self.error_ns += (behind.abs() * 1e9 / f64::from(SAMPLE_RATE)) as u64;
+        let step = self.speed.next(behind, BLOCK_FRAMES);
         for (index, frame) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *frame = self.sound(start.plus(index as f64 * step));
         }
@@ -211,16 +221,15 @@ impl Stream {
     }
 
     /// One frame of S16LE stereo. What is missing is silence, with soft edges.
-    fn sound(&self, place: Place) -> [u8; 4] {
+    fn sound(&mut self, place: Place) -> [u8; 4] {
         let whole = |timestamp| self.buffer.frame(timestamp).is_some();
         // Outside of every packet. Between two frames, the first one counts.
-        if !whole(place.frame) {
+        let edge = self.buffer.edge().filter(|_| whole(place.frame));
+        let Some(edge) = edge else {
+            self.fade.reset();
             return [0; 4];
-        }
-        let loudness = match self.buffer.edge() {
-            Some(edge) => loudness(place.frame, edge, whole),
-            None => 1.0,
         };
+        let loudness = self.fade.next(place.frame, edge, whole);
         let near = [u32::MAX, 0, 1, 2].map(|next| {
             let frame = self.buffer.frame(place.frame.wrapping_add(next));
             let [a, b, c, d] = frame.unwrap_or_default();
@@ -260,6 +269,8 @@ struct Speaker {
     rejoin_at: u64,
     /// What was reported last, so that each change is reported once.
     reported: &'static str,
+    /// Since when a better word about the time would be true.
+    better_since: Option<u64>,
 }
 
 impl Speaker {
@@ -279,6 +290,7 @@ impl Speaker {
                 cursor: None,
                 error_ns: 0,
                 speed: Speed::default(),
+                fade: Fade::default(),
             },
             playing: None,
             ask_at: 0,
@@ -286,6 +298,7 @@ impl Speaker {
             start_at: 0,
             rejoin_at: REJOIN_AFTER,
             reported: "",
+            better_since: None,
         })
     }
 
@@ -342,6 +355,18 @@ impl Speaker {
         if self.reported != category {
             self.reported = category;
             report(category);
+        }
+    }
+
+    /// A worse word at once, a better one only when it lasts.
+    fn tell_time(&mut self, now: u64) {
+        let word = word_for(self.stream.error_ns);
+        if rank(word) >= rank(self.reported) {
+            self.better_since = None;
+            self.tell(word);
+        } else if now >= self.better_since.get_or_insert(now).saturating_add(CALM) {
+            self.better_since = None;
+            self.tell(word);
         }
     }
 
@@ -430,7 +455,7 @@ impl Speaker {
             }
         }
         if self.stream.cursor.is_some() {
-            self.tell(playing(self.stream.error_ns, self.reported));
+            self.tell_time(now);
         } else if playing.position.heard_at(0).is_some() {
             self.tell("waiting_for_player");
         }
