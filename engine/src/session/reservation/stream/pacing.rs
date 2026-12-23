@@ -356,6 +356,8 @@ fn jittered_wakes_stay_bounded() {
     const JITTER: u64 = 300_000;
     let mut state = 1_u64;
     let run = run(CASE, |_| {
+        // The two numbers are those of Knuth's MMIX generator: The Art of Computer
+        // Programming, volume 2. Only the numbers are used, no program.
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);

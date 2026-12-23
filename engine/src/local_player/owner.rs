@@ -334,6 +334,8 @@ pub(super) fn date(unix_seconds: u64) -> String {
     if unix_seconds > 253_402_300_799 {
         return "unknown date".into();
     }
+    // The method is `civil_from_days` by Howard Hinnant, given to the public domain:
+    // https://howardhinnant.github.io/date_algorithms.html
     // Years begin in March here, so that a leap day comes last. An era has 400.
     let days = unix_seconds / DAY + 719_468;
     let day = days % 146_097;
