@@ -316,11 +316,11 @@ class ArchiveTests(unittest.TestCase):
         files = {engine.FIAT_PATH + path: digest for path, digest in engine.FIAT_SOURCE_SHA256.items()}
         self.assertEqual(len(files), 10)
         evidence = engine.ring_fiat_provenance(RING_SHA256, dict(files, **{"crypto/unrelated.c": "not matched"}), vcs)
-        self.assertEqual(evidence["status"], "source-reference-only")
+        self.assertEqual(evidence["status"], "source-reference-and-authors")
         self.assertTrue(evidence["archive_vcs_dirty"])
         self.assertEqual(evidence["authors"], {
             "path": "third_party/fiat/AUTHORS", "git_blob": "b67f8f97c1585893b44d009ee717b341f79d4ead",
-            "sha256": "ad74c036a6afaedc418fed65f171c877c2f74a4c70938a03930aa11c98a20508", "bundled": False,
+            "sha256": "ad74c036a6afaedc418fed65f171c877c2f74a4c70938a03930aa11c98a20508", "bundled": True,
         })
         for path in files:
             with self.subTest(path=path):
