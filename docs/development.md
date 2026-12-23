@@ -61,6 +61,11 @@ in the checkout.
 CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
 before enabling their checks on `main`.
 
+`bin/check-confined-ffmpeg` runs the two ignored tests that need a real `/usr/bin/ffmpeg`:
+it has to decode a FLAC, MP3, AAC and WAV file, and M4A files with AAC and with ALAC, with the
+player's limits. The player also has to start network control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64
+and 64-bit ARM.
+
 `bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`
 in Linux CI, using the release test binary that `bin/check` built. It needs
 passwordless sudo, util-linux and iproute2 to create private network, PID and

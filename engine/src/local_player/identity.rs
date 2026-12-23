@@ -12,11 +12,18 @@
 //! ring's own copies, here and in the TLS server, cannot be wiped.
 #![allow(dead_code, reason = "only Debug reads the errno in an error")]
 
+use super::server::thread_builder;
 use nix::{
     errno::Errno,
-    fcntl::{open, openat, renameat, AtFlags, Flock, FlockArg, OFlag},
-    sys::stat::{fchmod, fstat, fstatat, mkdirat, FileStat, Mode, SFlag},
-    unistd::{fsync, read, unlinkat, write, UnlinkatFlags},
+    fcntl::{fcntl, open, openat, renameat, AtFlags, FcntlArg, FdFlag, Flock, FlockArg, OFlag},
+    sys::{
+        stat::{fchmod, fstat, fstatat, mkdirat, FileStat, Mode, SFlag},
+        statfs::{
+            fstatfs, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC,
+            TMPFS_MAGIC, XFS_SUPER_MAGIC,
+        },
+    },
+    unistd::{fsync, mkdir, read, unlinkat, write, UnlinkatFlags},
 };
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyUsagePurpose,
@@ -31,10 +38,20 @@ use ring::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use std::{
+    collections::HashSet,
+    ffi::OsString,
     fmt,
+    fs::{File, Permissions, TryLockError},
     net::IpAddr,
-    os::fd::{AsRawFd, OwnedFd},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::{
+            ffi::OsStringExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
+    },
     path::{Path, PathBuf},
+    time::Duration,
 };
 use x509_parser::{parse_x509_certificate, time::ASN1Time};
 use zeroize::Zeroizing;
@@ -65,6 +82,12 @@ pub(super) enum Error {
     /// a new key.
     StateMissing,
     UnsafeDirectory,
+    /// Its mode does not keep this user out, for example because the player runs
+    /// as root or the disk has no modes.
+    NotClosed,
+    /// Another program of this user is inside, for example a terminal. The way in
+    /// through `/proc` stays open to a helper then.
+    Entered,
     /// Another player uses this state. The only error that may go away.
     InUse,
     UnsafeFile,
@@ -85,6 +108,8 @@ impl Error {
         match self {
             Self::StateMissing => "state_directory_missing",
             Self::UnsafeDirectory => "identity_unsafe_directory",
+            Self::NotClosed => "state_directory_not_closed",
+            Self::Entered => "state_directory_entered",
             Self::InUse => "identity_in_use",
             Self::UnsafeFile => "identity_unsafe_file",
             Self::KeyMissing => "identity_key_missing",
@@ -167,40 +192,223 @@ impl fmt::Debug for Identity {
     }
 }
 
-/// The open state directory. Keep it for as long as the LAN service runs: it
-/// keeps other players away from the key.
+/// What becomes of the state directory once its folders are open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    /// Nobody gets to the key by its path any more, not even this user, who is
+    /// also the user of the helper programs. Their filter keeps them from
+    /// changing that. It stays so when the player ends.
+    Closed,
+    /// So that tests can look inside.
+    #[cfg(test)]
+    Open,
+}
+
+const OPEN: u32 = 0o700;
+/// Without a way through it. It can still be opened, to lock it.
+const CLOSED: u32 = 0o400;
+
+/// The open state directory. Keep it until the player ends: everything is
+/// reached through it, and it keeps other players away from the key.
 pub(super) struct Folder {
-    state: OwnedFd,
+    /// Locked, together with every lifeline: exclusively while it is opened, and
+    /// shared from then on. Closing it does not unlock those, which `Flock` would
+    /// do. Never turned back into an exclusive lock: a failed try can lose it.
+    state: File,
+    path: PathBuf,
+    /// Also locked, because an older player locks only this one.
     identity: Flock<OwnedFd>,
+    pairings: OwnedFd,
     owner: u32,
+    /// When the directory was closed. Any later change of its mode shows here.
+    closed_at: Option<(i64, i64)>,
+}
+
+/// A folder that may not be durable yet, and may have somebody inside. It gives
+/// out neither the key nor the pairings before `settle`.
+#[must_use]
+pub(super) struct Unsettled(Folder);
+
+impl Unsettled {
+    /// See `Folder::lifeline`. The lock is there already.
+    pub(super) fn lifeline(&self) -> Result<OwnedFd, Error> {
+        self.0.lifeline()
+    }
+
+    /// Makes sure that the folder is durable and closed, and that nobody else is
+    /// inside. Removes what a crash left. Can wait for the disk.
+    pub(super) fn settle(self) -> Result<Folder, Error> {
+        self.0.settle()
+    }
 }
 
 impl Folder {
-    /// `state` must exist, be private (0700), belong to `owner`, who is the
-    /// user of this process, and not be a symlink.
-    pub(super) fn open(state: &Path, owner: u32) -> Result<Self, Error> {
+    /// `state` must exist, be private (0700, or 0400 as an earlier player left
+    /// it), belong to `owner`, who is the user of this process, and not be a
+    /// symlink.
+    ///
+    /// It is open for a moment here, so no helper program of this user's player
+    /// may run. `begin` is asked last, right before that: `false` means that it
+    /// is too late, and leaves everything as it is. Nothing here waits for a
+    /// disk to write. Call `settle` before anything else.
+    pub(super) fn open(
+        state: &Path,
+        owner: u32,
+        access: Access,
+        begin: impl FnOnce() -> bool,
+    ) -> Result<Unsettled, Error> {
         // Without a slash at the end, which would follow a symlink.
         let path: PathBuf = state.components().collect();
         let state = open(&path, FOLDER, Mode::empty()).map_err(|error| match error {
             Errno::ENOENT => Error::StateMissing,
             other => folder_error(other),
         })?;
-        check_folder(&state, owner)?;
-        let identity = make_folder(&state, "identity", owner)?;
-        let identity = Flock::lock(identity, FlockArg::LockExclusiveNonblock).map_err(
-            |(_, error)| match error {
-                Errno::EWOULDBLOCK => Error::InUse,
-                other => other.into(),
-            },
-        )?;
-        let folder = Self {
+        let state = File::from(state);
+        state.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => Error::InUse,
+            TryLockError::Error(error) => errno(&error).into(),
+        })?;
+        let stat = fstat(&state)?;
+        let is = |mode| is_private(&stat, SFlag::S_IFDIR, mode, owner);
+        if !is(CLOSED) && !is(OPEN) {
+            return Err(Error::UnsafeDirectory);
+        }
+        // A closed folder cannot be copied, but its empty shell can. A backup of
+        // that must not look like a new player, or every device would have to be
+        // paired again. Its names can be read before it is opened.
+        if is(CLOSED) && !has_identity(&state)? {
+            return Err(Error::KeyMissing);
+        }
+        if access == Access::Closed && !keeps_modes(&state)? {
+            return Err(Error::NotClosed);
+        }
+        if !begin() {
+            return Err(Error::InUse);
+        }
+        let was_closed = is(CLOSED);
+        fchmod(&state, Mode::from_bits_truncate(OPEN))?;
+        let folders = open_all(&state, owner);
+        let mut closed_at = None;
+        // Also after an error, unless nothing is in it yet: a closed folder
+        // without a key would be taken for an empty copy.
+        let has_key = || has_identity(&state) != Ok(false);
+        if access == Access::Closed && (folders.is_ok() || was_closed || has_key()) {
+            close(&state)?;
+            closed_at = Some(changed_at(&state)?);
+            // Linux does this in one step, so nobody else gets the lock. If that
+            // is ever not so, this fails, or `settle` sees the change.
+            state.try_lock_shared().map_err(|_| Error::InUse)?;
+        }
+        let (identity, pairings) = folders?;
+        Ok(Unsettled(Self {
             state,
+            path,
             identity,
+            pairings,
             owner,
-        };
+            closed_at,
+        }))
+    }
+
+    fn settle(self) -> Result<Self, Error> {
+        // Also if nothing was made: an earlier player may have stopped before this.
+        step(Step::SyncState, || fsync(&self.state))?;
+        if self.closed_at.is_some() {
+            if !self.is_closed()? || !self.is_untouched() {
+                return Err(Error::NotClosed);
+            }
+            // Only now, as nobody else gets in from here on.
+            if self.is_entered()? {
+                return Err(Error::Entered);
+            }
+        }
         // Left by a crash. Nothing ever used it.
-        folder.remove_temporary()?;
-        Ok(folder)
+        self.remove_temporary()?;
+        Ok(self)
+    }
+
+    /// Tries to get in by the path, as a helper program would. Any other answer
+    /// than the expected one is no proof.
+    fn is_closed(&self) -> Result<bool, Error> {
+        let refused = |name| {
+            let inside = open(&self.path.join(name), FOLDER, Mode::empty());
+            matches!(inside, Err(Errno::EACCES))
+        };
+        Ok(self.has_closed_mode()? && refused("identity") && refused("pairings"))
+    }
+
+    fn has_closed_mode(&self) -> Result<bool, Error> {
+        let stat = fstat(&self.state)?;
+        Ok(is_private(&stat, SFlag::S_IFDIR, CLOSED, self.owner))
+    }
+
+    /// Whether nobody opened the directory since, not even for a moment. Does not
+    /// wait for a disk.
+    pub(super) fn is_untouched(&self) -> bool {
+        let same = changed_at(&self.state).is_ok_and(|time| Some(time) == self.closed_at);
+        same && self.has_closed_mode() == Ok(true)
+    }
+
+    /// Whether another process has its own way in, which `/proc` would show to a
+    /// helper. One that this user may not look at is no way for a helper either:
+    /// both have the same rights. Any other failure is no proof. Can hang if a
+    /// program uses a dead network drive.
+    pub(super) fn is_entered(&self) -> Result<bool, Error> {
+        // If something else is mounted there, it has another way in.
+        let mount = mount_of(&self.state)?;
+        if mount_of(&*self.identity)? != mount || mount_of(&self.pairings)? != mount {
+            return Err(Error::UnsafeDirectory);
+        }
+        // By their numbers, because another mount shows other paths.
+        let mut inside = HashSet::new();
+        for folder in [&*self.identity, &self.pairings] {
+            let stat = fstat(folder)?;
+            inside.insert((stat.st_dev, stat.st_ino));
+            let entries = std::fs::read_dir(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+            for entry in entries.map_err(|error| errno(&error))? {
+                let entry = entry.map_err(|error| errno(&error))?;
+                let any = OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                let name = entry.file_name();
+                let file = match openat(folder, name.as_os_str(), any, Mode::empty()) {
+                    Ok(file) => File::from(file),
+                    // A temporary file that is gone by now.
+                    Err(Errno::ENOENT) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if mount_of(&file)? != mount {
+                    return Err(Error::UnsafeDirectory);
+                }
+                if let Ok(stat) = file.metadata() {
+                    // No player makes one. Somebody deeper inside would not be
+                    // noticed below.
+                    if stat.is_dir() {
+                        return Err(Error::UnsafeDirectory);
+                    }
+                    inside.insert((stat.dev(), stat.ino()));
+                }
+            }
+        }
+        // A process that is just being started has everything open for a moment.
+        for _ in 0..10 {
+            if !someone_is_in(&inside)? {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(true)
+    }
+
+    /// The directory of the pairings, as the next start will find it.
+    pub(super) fn find_pairings(&self) -> Result<OwnedFd, Error> {
+        let found = open(&self.path, FOLDER, Mode::empty())?;
+        let (held, found) = (fstat(&self.state)?, fstat(&found)?);
+        let same = (held.st_dev, held.st_ino) == (found.st_dev, found.st_ino);
+        if same && self.is_closed()? {
+            // Nobody could have replaced what is inside.
+            return self.pairings();
+        }
+        let path = self.path.join("pairings");
+        open(&path, FOLDER, Mode::empty()).map_err(folder_error)
     }
 
     /// Reads the key and certificate, and makes what may be made. `now` is in
@@ -263,15 +471,19 @@ impl Folder {
     /// The directory for the pairing store. Call `load` first: once there are
     /// pairings, a missing key is never made again.
     pub(super) fn pairings(&self) -> Result<OwnedFd, Error> {
-        make_folder(&self.state, "pairings", self.owner)
+        Ok(self.pairings.try_clone().map_err(|error| errno(&error))?)
+    }
+
+    /// For the helper programs, which all inherit it. The directory stays locked
+    /// until the player and every helper are gone, so the next player cannot open
+    /// it while an old one still runs.
+    pub(super) fn lifeline(&self) -> Result<OwnedFd, Error> {
+        as_lifeline(self.state.try_clone().map_err(|error| errno(&error))?)
     }
 
     /// Whether the pairing store ever saved anything, readable or not.
     fn has_pairings(&self) -> Result<bool, Error> {
-        let Some(folder) = open_folder(&self.state, "pairings", self.owner)? else {
-            return Ok(false);
-        };
-        Ok(!is_empty(&folder)?)
+        Ok(!is_empty(&self.pairings)?)
     }
 
     /// The content of a private file of ours, with at most one byte more than
@@ -384,6 +596,283 @@ fn folder_error(error: Errno) -> Error {
     }
 }
 
+/// A folder in the private directory of the socket, which is in memory. It is
+/// locked like the state directory, and at once also if the disk is slow. Only
+/// the lock counts, so it is never removed.
+pub(super) fn open_barrier(directory: &Path) -> Result<File, Error> {
+    let path = directory.join("helpers");
+    match mkdir(&path, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(open(&path, FOLDER, Mode::empty())?.into())
+}
+
+pub(super) fn as_lifeline(locked: File) -> Result<OwnedFd, Error> {
+    // Tests run side by side in one process, and start programs that would keep
+    // the locks of others.
+    if cfg!(not(test)) {
+        fcntl(&locked, FcntlArg::F_SETFD(FdFlag::empty()))?;
+    }
+    Ok(locked.into())
+}
+
+/// For a run of the player that cannot use the state directory. Its helpers must
+/// not find it open, for example after an update of the player. One that outlives
+/// this run must keep the next player from opening it: that is what the lifeline
+/// is for. It shares the lock with everybody who does not open the folder. If
+/// another player keeps that for long, `late` gets the lifeline afterwards.
+///
+/// Also returns whether no key lies open now.
+pub(super) fn keep_shut(
+    state: &Path,
+    late: impl FnOnce(OwnedFd) + Send + 'static,
+) -> (Option<OwnedFd>, bool) {
+    let path: PathBuf = state.components().collect();
+    let find = || open(&path, FOLDER, Mode::empty()).map(File::from).ok();
+    // Another player has it for itself only for the moment of opening it.
+    let lock = |state: &File| {
+        (0..20).any(|before| {
+            if before > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            state.try_lock_shared().is_ok()
+        })
+    };
+    let found = find();
+    let mut locked = found.as_ref().is_some_and(lock);
+    let shut = shut_in(&path);
+    // Some modes let nobody look at the folder before that.
+    let state = found.or_else(|| {
+        let state = find()?;
+        locked = lock(&state);
+        Some(state)
+    });
+    let Some(state) = state else {
+        return (None, shut);
+    };
+    if locked {
+        return (as_lifeline(state).ok(), shut);
+    }
+    // Without this thread, only the lock in the runtime folder is left.
+    let _ = thread_builder("local-player-lock").spawn(move || {
+        if state.lock_shared().is_ok() {
+            if let Ok(lifeline) = as_lifeline(state) {
+                late(lifeline);
+            }
+        }
+    });
+    (None, shut)
+}
+
+/// Closes the directory if a player ever made a key in it, whatever its mode is
+/// and also behind a symlink, as a helper would follow that too. Returns whether
+/// no key lies open.
+fn shut_in(path: &Path) -> bool {
+    // Needs no right to read it.
+    let any = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let state = match open(path, any, Mode::empty()) {
+        Ok(state) => state,
+        // Nor does a helper get there: it has the same rights.
+        Err(error) => {
+            let nothing = [Errno::ENOENT, Errno::ENOTDIR, Errno::EACCES, Errno::ELOOP];
+            return nothing.contains(&error);
+        }
+    };
+    let lets_in = || fstat(&state).map_or(true, |stat| stat.st_mode & 0o111 != 0);
+    // The names keep a wrong path from shutting an ordinary folder.
+    if !lets_in() || !holds_key(&state) {
+        return true;
+    }
+    let itself = format!("/proc/self/fd/{}", state.as_raw_fd());
+    let _ = std::fs::set_permissions(itself, Permissions::from_mode(CLOSED));
+    !lets_in()
+}
+
+fn close(state: &File) -> Result<(), Error> {
+    let closed = || fchmod(state, Mode::from_bits_truncate(CLOSED));
+    // Once more, because helpers run next to it otherwise.
+    closed().or_else(|_| closed()).map_err(|_| Error::NotClosed)
+}
+
+fn changed_at(state: &File) -> Result<(i64, i64), Error> {
+    let stat = fstat(state)?;
+    Ok((stat.st_ctime, stat.st_ctime_nsec))
+}
+
+/// Whether a player ever made a key here. Also `true` if that cannot be told.
+fn holds_key(state: &OwnedFd) -> bool {
+    [KEY, CERTIFICATE].iter().any(|name| {
+        let path = Path::new("identity").join(name);
+        let found = fstatat(state, &path, AtFlags::AT_SYMLINK_NOFOLLOW);
+        !matches!(found, Err(Errno::ENOENT | Errno::ENOTDIR))
+    })
+}
+
+/// The number of the mount that an open folder was reached through.
+fn mount_of(folder: &impl AsRawFd) -> Result<String, Error> {
+    let path = format!("/proc/self/fdinfo/{}", folder.as_raw_fd());
+    let text = std::fs::read_to_string(path).map_err(|error| errno(&error))?;
+    let number = text.lines().find_map(|line| line.strip_prefix("mnt_id:"));
+    let number = number.ok_or(Error::Unavailable(Errno::ENODATA))?;
+    Ok(number.trim().to_owned())
+}
+
+/// Works on a closed directory too, because it only reads the names.
+fn has_identity(state: &File) -> Result<bool, Error> {
+    let entries = std::fs::read_dir(format!("/proc/self/fd/{}", state.as_raw_fd()));
+    for entry in entries.map_err(|error| errno(&error))? {
+        if entry.map_err(|error| errno(&error))?.file_name() == "identity" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Where a line of `mountinfo` mounts something that is named like one of the
+/// inner folders, or lies in such a folder. Without the slash at the beginning.
+fn mounted_alone(line: &[u8]) -> Option<PathBuf> {
+    let mut fields = line.split(|byte| *byte == b' ').skip(3);
+    let (root, place) = (fields.next()?, fields.next()?);
+    let mut names = root.rsplit(|byte| *byte == b'/').take(2);
+    if !names.any(|name| name == b"identity" || name == b"pairings") {
+        return None;
+    }
+    // Spaces and the like are written as a backslash and three octal digits.
+    let mut path = Vec::with_capacity(place.len());
+    let mut rest = place.strip_prefix(b"/")?;
+    while let Some((first, after)) = rest.split_first() {
+        let digits = after.get(..3).filter(|_| *first == b'\\');
+        let digits = digits.and_then(|digits| std::str::from_utf8(digits).ok());
+        match digits.and_then(|digits| u8::from_str_radix(digits, 8).ok()) {
+            Some(byte) => {
+                path.push(byte);
+                rest = &after[3..];
+            }
+            None => {
+                path.push(*first);
+                rest = after;
+            }
+        }
+    }
+    Some(OsString::from_vec(path).into())
+}
+
+/// Whether any other process works in one of these places or has it open.
+fn someone_is_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
+    // It has ended, or this user may not look at it.
+    fn unless_hidden<T>(result: std::io::Result<T>) -> Result<Option<T>, Error> {
+        match result {
+            Ok(found) => Ok(Some(found)),
+            Err(error) => match errno(&error) {
+                Errno::ENOENT | Errno::ESRCH | Errno::EACCES | Errno::EPERM => Ok(None),
+                other => Err(other.into()),
+            },
+        }
+    }
+    let is_in = |link: PathBuf| -> Result<bool, Error> {
+        let found = unless_hidden(std::fs::metadata(link))?;
+        Ok(found.is_some_and(|found| inside.contains(&(found.dev(), found.ino()))))
+    };
+    // Also one that was removed below such a place, which still leads back there.
+    let is_below = |mut link: PathBuf| -> Result<bool, Error> {
+        loop {
+            if is_in(link.clone())? {
+                return Ok(true);
+            }
+            link.push("..");
+            let parent = match std::fs::metadata(&link) {
+                // Not a folder.
+                Err(error) if errno(&error) == Errno::ENOTDIR => return Ok(false),
+                parent => unless_hidden(parent)?,
+            };
+            match parent {
+                Some(parent) if parent.nlink() == 0 => {}
+                Some(_) => return is_in(link),
+                None => return Ok(false),
+            }
+        }
+    };
+    let list = |folder: PathBuf| -> Result<Vec<PathBuf>, Error> {
+        let Some(entries) = unless_hidden(std::fs::read_dir(folder))? else {
+            return Ok(Vec::new());
+        };
+        let entries = entries.map(|entry| unless_hidden(entry.map(|entry| entry.path())));
+        entries.filter_map(Result::transpose).collect()
+    };
+    let own = std::process::id().to_string();
+    for process in list("/proc".into())? {
+        let name = process.file_name().and_then(|name| name.to_str());
+        let name = name.unwrap_or_default();
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        // One of the folders or files can be mounted alone at another place. A
+        // process that has ended has no mounts, which is an error of its own.
+        let mounts = match std::fs::read(process.join("mountinfo")) {
+            Err(error) if errno(&error) == Errno::EINVAL => Vec::new(),
+            mounts => unless_hidden(mounts)?.unwrap_or_default(),
+        };
+        for place in mounts
+            .split(|byte| *byte == b'\n')
+            .filter_map(mounted_alone)
+        {
+            if is_in(process.join("root").join(place))? {
+                return Ok(true);
+            }
+        }
+        // What this process has open is meant to be.
+        if name == own {
+            continue;
+        }
+        // Each thread can have a working directory of its own.
+        for thread in list(process.join("task"))? {
+            if is_below(thread.join("cwd"))? || is_below(thread.join("root"))? {
+                return Ok(true);
+            }
+            // It can have files of its own too, and outlive the first thread.
+            for file in list(thread.join("fd"))? {
+                if is_below(file)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Opens both folders, and makes what may be made.
+fn open_all(state: &File, owner: u32) -> Result<(Flock<OwnedFd>, OwnedFd), Error> {
+    let identity = lock(make_folder(state, "identity", owner)?)?;
+    Ok((identity, make_folder(state, "pairings", owner)?))
+}
+
+/// Only file systems of this computer that are known to refuse by mode. Others,
+/// above all those of a network, may answer from memory or not at all.
+fn keeps_modes(folder: &File) -> Result<bool, Error> {
+    let kind = fstatfs(folder)?.filesystem_type();
+    let known = [
+        EXT4_SUPER_MAGIC,
+        BTRFS_SUPER_MAGIC,
+        XFS_SUPER_MAGIC,
+        F2FS_SUPER_MAGIC,
+        OVERLAYFS_SUPER_MAGIC,
+        TMPFS_MAGIC,
+    ];
+    Ok(known.contains(&kind))
+}
+
+fn errno(error: &std::io::Error) -> Errno {
+    Errno::from_raw(error.raw_os_error().unwrap_or(0))
+}
+
+fn lock(folder: OwnedFd) -> Result<Flock<OwnedFd>, Error> {
+    Flock::lock(folder, FlockArg::LockExclusiveNonblock).map_err(|(_, error)| match error {
+        Errno::EWOULDBLOCK => Error::InUse,
+        other => other.into(),
+    })
+}
+
 fn check_folder(folder: &OwnedFd, owner: u32) -> Result<(), Error> {
     if is_private(&fstat(folder)?, SFlag::S_IFDIR, 0o700, owner) {
         Ok(())
@@ -401,7 +890,7 @@ fn is_empty(folder: &OwnedFd) -> Result<bool, Error> {
 }
 
 /// Opens a folder in the state directory, if there is one.
-fn open_folder(state: &OwnedFd, name: &str, owner: u32) -> Result<Option<OwnedFd>, Error> {
+fn open_folder(state: &File, name: &str, owner: u32) -> Result<Option<OwnedFd>, Error> {
     let folder = match openat(state, name, FOLDER, Mode::empty()) {
         Ok(folder) => folder,
         Err(Errno::ENOENT) => return Ok(None),
@@ -419,22 +908,17 @@ fn open_folder(state: &OwnedFd, name: &str, owner: u32) -> Result<Option<OwnedFd
     Ok(Some(folder))
 }
 
-/// Opens a folder in the state directory, and makes it if there is none. Its
-/// own entry is durable after this.
-fn make_folder(state: &OwnedFd, name: &str, owner: u32) -> Result<OwnedFd, Error> {
-    let folder = if let Some(folder) = open_folder(state, name, owner)? {
-        folder
-    } else {
-        match step(Step::MakeFolder, || mkdirat(state, name, Mode::S_IRWXU)) {
-            // Another player was faster. The lock decides between them.
-            Ok(()) | Err(Errno::EEXIST) => {}
-            Err(error) => return Err(error.into()),
-        }
-        open_folder(state, name, owner)?.ok_or(Error::Unavailable(Errno::ENOENT))?
-    };
-    // Also if it was there: an earlier player may have stopped before this.
-    step(Step::SyncState, || fsync(state))?;
-    Ok(folder)
+/// Opens a folder in the state directory, and makes it if there is none.
+fn make_folder(state: &File, name: &str, owner: u32) -> Result<OwnedFd, Error> {
+    if let Some(folder) = open_folder(state, name, owner)? {
+        return Ok(folder);
+    }
+    match step(Step::MakeFolder, || mkdirat(state, name, Mode::S_IRWXU)) {
+        // Another player was faster. The lock decides between them.
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    open_folder(state, name, owner)?.ok_or(Error::Unavailable(Errno::ENOENT))
 }
 
 fn is_private(stat: &FileStat, kind: SFlag, mode: u32, owner: u32) -> bool {
