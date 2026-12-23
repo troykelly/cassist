@@ -61,10 +61,12 @@ in the checkout.
 CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
 before enabling their checks on `main`.
 
-`bin/check-confined-ffmpeg` runs the two ignored tests that need a real `/usr/bin/ffmpeg`:
-it has to decode a FLAC, MP3, AAC and WAV file, and M4A files with AAC and with ALAC, with the
-player's limits. The player also has to start network control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64
-and 64-bit ARM.
+`bin/check-confined-ffmpeg` runs what depends on the processor. First come the tests in
+`engine/tests/confined_helper.rs`: attacks that the player's limits must refuse. Then come the two
+ignored tests that need a real `/usr/bin/ffmpeg`: it has to decode a FLAC, MP3, AAC and WAV file,
+and M4A files with AAC and with ALAC, with these limits, and the player has to start network
+control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64 and
+64-bit ARM.
 
 `bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`
 in Linux CI, using the release test binary that `bin/check` built. It needs
@@ -185,8 +187,33 @@ container (`--device /dev/kvm` and group access). Start `emulator -avd cassist
 -no-window -no-audio` and check `adb devices`. Do not nest virtualisation under
 emulation. On Apple Silicon use a host Android Studio ARM64 AVD or real device;
 run instrumented tests from that host. Prefer real devices for discovery and
-Cast. Generate the Gradle wrapper with the first Android project, then use
-`./gradlew lint test connectedCheck` with the appropriate SDK and device.
+Cast.
+
+`android/check-app` builds the app, runs lint and the JVM tests, and checks that the
+app has no library, and no permission or component that nobody asked for. It needs JDK 17 or
+later and `ANDROID_HOME` with platform 36 and build-tools 36.0.0. The Gradle wrapper and
+every file that Gradle downloads must match a recorded SHA-256. The
+[Android app job](../.github/workflows/android-app.yml) runs the same script.
+
+On ARM Linux, Gradle downloads its own `aapt2` for ARM, but the one in the SDK is for
+x86-64. The script needs one to read the finished APK. So unpack all of
+`aapt2-9.5.3-16666295-linux_arm64.jar` from Google Maven, make its `aapt2` executable, and
+set `CASSIST_AAPT2` to the path of that program.
+
+After a deliberate change of a version, record the new checksums and review them. This
+command records `aapt2` only for the system it runs on. Add the others by hand: Linux on
+x86-64, Linux on ARM, and macOS.
+
+```sh
+cd android
+./gradlew --write-verification-metadata sha256 :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+```
+
+The app has its sources in two places. `android/app/src/main/java` holds plain Java that
+compiles without Android resources, because the packaging probe below compiles every file
+there. `android/app/src/player` holds the manifest, the resources and all new code.
+The app is not usable yet: it cannot connect to a player. Its name in the repository,
+`example.synthetic.cassist`, is made up.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
 packaging probe on a preprovisioned x86-64 runner. It is not an app build, a
@@ -243,6 +270,29 @@ The [Debian 12 check](../.github/workflows/debian-12.yml) runs the same test in 
 machine with Debian's own cloud image, kernel and systemd 252. It is not a required
 check. Debian does not sign that image: it is pinned by its SHA-512, which detects a
 later change, but not a bad original. The engine and its launcher are not tested there.
+
+## The real player, installed and heard
+
+The [real player check](../.github/workflows/real-player.yml) uses no stand-in. In a
+virtual machine with Debian 13 it does what an owner does: the real installer builds the
+engine and installs it, and systemd runs it with the system's `ffmpeg` and `aplay`. The
+sound goes into ALSA's loopback card, and its other end is recorded and compared with the
+source, sample by sample: four formats, a folder without gaps, the part after a jump, and
+a file after a restart of the service. A pause must be silent for about as long as it
+lasted.
+
+Tests with a small program in the player's place cannot see that the real player is kept
+from its music. That happened once: the install was called healthy and could not play a
+single file.
+
+A release can call this check for its own commit. It then gets the commit and the number of
+tests that ran and were skipped, as the test program counted them. If the machine cannot
+start, or a test is skipped, the check fails.
+
+It is not a required check. Debian does not sign that image: it is pinned by its SHA-512,
+as for Debian 12. A pass says nothing about a physical sound card, network control, a
+sound server, Raspberry Pi OS or a restart of the machine. The loopback card loses up to
+50 ms at the end of a file, also with `aplay` alone, so that part is not judged.
 
 ## Home Assistant
 

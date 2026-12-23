@@ -421,6 +421,37 @@ impl Client {
         wire::selection(&bytes, target, rate)
     }
 
+    /// The original files of a target, in playing order. Unlike `select`, this
+    /// needs neither usable chapters nor a usable position.
+    pub async fn originals(&self, target: Target) -> Result<Originals<'_>, Error> {
+        check_target(&target)?;
+        let _permit = self.acquire()?;
+        let path = format!("items/{}", target.item.as_str());
+        let bytes = self
+            .request(self.endpoint(&path, Some("expanded=1")), None)
+            .await?;
+        let (tracks, bytes) = wire::originals(&bytes, &target)?;
+        Ok(Originals {
+            tracks,
+            bytes,
+            client: self,
+            target,
+        })
+    }
+
+    /// Follows no redirect, and ignores every URL that the provider names.
+    fn file(&self, target: &Target, id: &Id, limits: Limits) -> Result<HttpSource, Error> {
+        let path = format!("items/{}/file/{}", target.item.as_str(), id.as_str());
+        Ok(HttpSource::authorize(
+            self.endpoint(&path, None).as_str(),
+            vec![self.rule.clone()],
+            Some(self.tls.clone()),
+            self.headers.clone(),
+            limits,
+        )?
+        .without_redirects())
+    }
+
     /// Resolve a queued target just before playback. A finished cursor is not
     /// restarted implicitly; use the reconciler's checkpoint to report it.
     pub async fn select(&self, target: Target, rate: NonZeroU32) -> Result<Selection<'_>, Error> {
@@ -434,6 +465,30 @@ impl Client {
             baseline,
             started: false,
         })
+    }
+}
+
+/// Files to copy, with no position and no progress.
+pub struct Originals<'a> {
+    client: &'a Client,
+    target: Target,
+    tracks: Vec<Track>,
+    bytes: Option<u64>,
+}
+
+impl Originals<'_> {
+    /// What the server says, which nobody has checked.
+    pub fn bytes(&self) -> Option<u64> {
+        self.bytes
+    }
+
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    pub fn source(&self, index: usize, limits: Limits) -> Result<HttpSource, Error> {
+        let track = self.tracks.get(index).ok_or(Error::Unplayable)?;
+        self.client.file(&self.target, &track.id, limits)
     }
 }
 
@@ -465,20 +520,7 @@ impl Selection<'_> {
     /// owner must revoke/drop the grant on source teardown.
     pub fn track_source(&self, index: usize, limits: Limits) -> Result<HttpSource, Error> {
         let track = self.meta.tracks.get(index).ok_or(Error::Unplayable)?;
-        let path = format!(
-            "items/{}/file/{}",
-            self.target.item.as_str(),
-            track.id.as_str()
-        );
-        let url = self.client.endpoint(&path, None);
-        Ok(HttpSource::authorize(
-            url.as_str(),
-            vec![self.client.rule.clone()],
-            Some(self.client.tls.clone()),
-            self.client.headers.clone(),
-            limits,
-        )?
-        .without_redirects())
+        self.client.file(&self.target, &track.id, limits)
     }
 
     /// Start one reconciler for this selection. The exclusive borrow prevents

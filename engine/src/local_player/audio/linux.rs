@@ -26,9 +26,10 @@ use super::{
     board::{Board, Changes, View},
     handover::{Command, Completion, Handover, Place, Refused, Taken},
     length,
-    process::{output_error, Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
+    process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
-    Config, Error, Folder, Format, Opener, QueueStatus, State, Status, Track,
+    speakers::Speakers,
+    Config, Error, Folder, Format, Opener, QueueStatus, Sink, State, Status, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -162,9 +163,13 @@ impl Player {
         opener: Opener,
         timing: Timing,
     ) -> Result<Self, Error> {
-        if config.device == "hw" || config.device.starts_with("hw:") {
-            return Err(Error::UnsupportedDevice);
-        }
+        let speakers = match &config.sink {
+            Sink::Card { device, .. } if device == "hw" || device.starts_with("hw:") => {
+                return Err(Error::UnsupportedDevice);
+            }
+            Sink::Card { .. } => None,
+            Sink::Speakers(address) => Some(Speakers::start(*address)?),
+        };
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).map_err(|_| Error::Unavailable)?;
         let wake = EventFd::from_flags(EfdFlags::EFD_CLOEXEC | EfdFlags::EFD_NONBLOCK)
             .map_err(|_| Error::Unavailable)?;
@@ -190,6 +195,7 @@ impl Player {
             measured: 0,
             measurers: Arc::new(()),
             active: None,
+            speakers,
             opener,
             queue: None,
             opening: None,
@@ -366,7 +372,7 @@ impl Block {
         self.end = 0;
     }
 
-    /// Content rendered before a seek but not yet written becomes silence. It
+    /// Content rendered before another `play` but not yet written becomes silence. It
     /// keeps its length: those programme frames already passed.
     fn silence_pending(&mut self) {
         const OUTPUT_FRAME_BYTES: usize = CHANNELS * size_of::<i16>();
@@ -478,6 +484,8 @@ struct Owner {
     /// Shared with every thread that is reading a length, to count them.
     measurers: Arc<()>,
     active: Option<Active>,
+    /// They hear one stream for as long as the player runs.
+    speakers: Option<Speakers>,
     opener: Opener,
     /// Only while a folder is playing, and then `active` is present too.
     queue: Option<Queue>,
@@ -494,6 +502,7 @@ struct Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.active = None;
+        self.speakers = None;
         if thread::panicking() {
             self.board.update(|shown| {
                 shown.view.state = State::Failed;
@@ -753,8 +762,14 @@ impl Owner {
             // It may have been heard already, which `reached` still tells.
             queue.go_on();
         }
+        // As in `replace_output`, and the old output is gone before the next one needs
+        // the device. One that was given nothing yet has nothing to discard. It is kept,
+        // so that a burst of seeks does not start one each. While paused, each does,
+        // because silence is sent at once.
+        let fed = active.fed;
+        let output = (!fed).then_some((active.output, fed));
         if let Err(error) = self
-            .begin_output(active.paused, Some((active.output, active.fed)))
+            .begin_output(active.paused, output)
             .and_then(|()| self.begin(track, position_ms))
         {
             self.fail(error);
@@ -778,7 +793,8 @@ impl Owner {
             }
             None => {
                 self.block.clear();
-                (Output::spawn(&self.epoll, &self.config)?, false)
+                let speakers = self.speakers.as_ref();
+                (Output::spawn(&self.epoll, &self.config, speakers)?, false)
             }
         };
         self.active = Some(Active {
@@ -1330,13 +1346,14 @@ impl Owner {
         let Some(active) = self.active.as_mut() else {
             return Ok(None);
         };
-        match active.output.exit_status() {
-            Ok(Some(status)) if status.success() => {
+        match active.output.has_drained() {
+            Ok(true) => {
                 self.end();
                 Ok(None)
             }
-            Ok(None) if since.elapsed() < DRAIN_LIMIT => Ok(Some(EXIT_POLL)),
-            status => Err(output_error(status.ok().flatten())),
+            Ok(false) if since.elapsed() < DRAIN_LIMIT => Ok(Some(EXIT_POLL)),
+            Ok(false) => Err(Error::OutputFailed),
+            Err(error) => Err(error),
         }
     }
 

@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit;
 
 /** One explicit v1 redemption on one selected LAN; no discovery trust or session startup. */
 final class PairingClient implements AutoCloseable {
-    private static final String SECRET = "[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]";
+    static final String SECRET = "[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]";
     private static final long RECOVERY_NS = TimeUnit.SECONDS.toNanos(60);
     private static final int MAX_RESPONSE = 4096;
     private static final SecureRandom RANDOM = new SecureRandom();
