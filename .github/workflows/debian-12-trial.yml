@@ -1,0 +1,27 @@
+name: Debian 12 trial
+
+# A trial, not a required check. It runs only for this branch, and must not be merged like this.
+on:
+  push:
+    branches: [ship/cassist/debian-12-trial]
+
+# Read only, no secrets. Nothing from the virtual machine is kept: no artifact and no cache.
+permissions:
+  contents: read
+
+concurrency:
+  group: debian-12-trial
+  cancel-in-progress: true
+
+jobs:
+  listener:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # Debian does not sign its current cloud images. The script pins this one by SHA-512, which
+      # detects any later change, but not an image that was already bad when it was pinned.
+      - name: Test the player's service in Debian 12
+        run: exec tools/private-install/lan-listener/debian-12-vm
