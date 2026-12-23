@@ -437,6 +437,44 @@ class EndToEndTest(WholeCase):
         await self.wait(3600)
         self.assertEqual(self.asked(), [])
 
+    async def test_a_request_that_was_dismissed_does_not_come_back(self):
+        entry = await self.pair()
+        form = await self.start_flow(entry)
+        await self.access_ends()
+        await self.wait(10)
+        await self.close(form)
+        window, = self.hass.config_entries.flow.async_progress()
+        self.assertEqual(window["step_id"], "reauth_removed")
+        await self.close(window)
+        await self.wait(3600)
+        self.assertEqual(self.asked(), [])
+
+    async def test_closing_one_window_gives_the_others_no_more_time(self):
+        entry = await self.pair()
+        first = await self.start_flow(entry)
+        await self.start_flow(entry)
+        await self.access_ends()
+        await self.wait(100)
+        await self.close(first)
+        self.assertEqual(self.asked(), ["reconfigure"])
+        await self.wait(199)
+        self.assertEqual(self.asked(), ["reconfigure"])
+        await self.wait(1)
+        self.assertEqual(self.asked(), ["reauth_removed"])
+
+    async def test_the_time_of_a_later_window_begins_when_the_first_one_closes(self):
+        entry = await self.pair()
+        first = await self.start_flow(entry)
+        await self.access_ends()
+        await self.wait(50)
+        await self.start_flow(entry)
+        await self.wait(50)
+        await self.close(first)
+        await self.wait(299)
+        self.assertEqual(self.asked(), ["reconfigure"])
+        await self.wait(1)
+        self.assertEqual(self.asked(), ["reauth_removed"])
+
     async def test_a_window_that_brought_access_back_asks_for_nothing(self):
         entry = await self.pair()
         form = await self.start_flow(entry)

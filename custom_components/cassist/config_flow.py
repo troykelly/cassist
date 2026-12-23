@@ -395,6 +395,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
     def _ask_again(self) -> None:
         """Access can have ended while this window kept Core from saying so."""
         entry = self._entry()
+        # After a code that worked, Core is reloading the entry, so the state below
+        # already says no. _in_use() keeps that true if Core changes the order.
         if self.source != SOURCE_RECONFIGURE or entry is None or self._in_use() or self.hass.is_stopping:
             return
         if entry.state is ConfigEntryState.LOADED and isinstance(
