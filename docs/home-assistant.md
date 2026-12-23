@@ -360,8 +360,8 @@ Home Assistant then reports "Integration cassist not found":
 
 ## What network control risks
 
-**Use the [private installer](private-install.md#network-control) and its command `lan
-on`.** Starting the player by hand with network control is possible, but **not
+**Use the [private installer](private-install.md#network-control) and its command
+`lan on`.** Starting the player by hand with network control is possible, but **not
 recommended**, because it then runs without the protection of that service. The program that
 decodes your music has limits, so a damaged or hostile music file that takes it over cannot
 reach the player's secret key or pair a device. It could still read your other files. The
@@ -372,8 +372,8 @@ guide](local-player.md#pairing-devices) first.
 
 If you start it by hand anyway: only one player can run for your user. So stop the service
 with `systemctl --user stop cassist-player`, and start the player by hand as that guide
-shows. It ends with its terminal. After the trial, press Ctrl+C there and run `systemctl
---user start cassist-player`. The service also starts by itself at your next login or
+shows. It ends with its terminal. After the trial, press Ctrl+C there and run
+`systemctl --user start cassist-player`. The service also starts by itself at your next login or
 restart.
 
 ## What was tried
