@@ -4,6 +4,7 @@ import json
 import re
 import struct
 import unittest
+import zlib
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -117,7 +118,15 @@ class TextsTest(unittest.TestCase):
     def test_brand_images_are_what_home_assistant_asks_for(self):
         sizes = {}
         for path in (HERE / "brand").iterdir():
-            head = path.read_bytes()[:26]
+            data = path.read_bytes()
+            head, at, kinds = data[:26], 8, []
+            while at < len(data):  # every part is whole, and nothing follows the last
+                size, kind = struct.unpack(">I4s", data[at:at + 8])
+                end = at + 12 + size
+                self.assertEqual(data[end - 4:end], struct.pack(">I", zlib.crc32(data[at + 4:end - 4])), path.name)
+                kinds.append(kind)
+                at = end
+            self.assertEqual((kinds[0], kinds[-1], kinds.count(b"IEND")), (b"IHDR", b"IEND", 1), path.name)
             self.assertEqual((head[:8], head[12:16], head[25]), (b"\x89PNG\r\n\x1a\n", b"IHDR", 6), path.name)
             sizes[path.name] = struct.unpack(">II", head[16:24])
         self.assertEqual(sizes.keys(), {

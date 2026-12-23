@@ -2,8 +2,8 @@
 """Draw Cassist's icon and logo for Home Assistant.
 
 The drawing is a simple form of the tide and sun in
-receiver/presentation/receiver.mjs, which was made for this project, in the
-same colours. Nothing else is used but the word "Cassist" in Liberation Sans
+receiver/presentation/receiver.mjs, which was made for this project, in
+its colours, with the crest and the swell made brighter. Nothing else is used but the word "Cassist" in Liberation Sans
 Bold; the images hold its pixels, not the font.
 
     tools/ha-brand/render.py OUTPUT-FOLDER [SVG-FOLDER]
@@ -59,7 +59,8 @@ def draw(drawing, scale, target, sources):
             f"--force-device-scale-factor={scale}", f"--window-size={width},{height}",
             f"--screenshot={shot}", page.as_uri(),
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-        # Without empty edges, dates or other notes. An icon has none to cut.
+        # Without dates or other notes. A logo loses its empty edges; an icon
+        # keeps its narrow one, because its size is fixed.
         trim = [] if width == height else ["-trim", "+repage"]
         subprocess.run(["/usr/bin/magick", shot, *trim, "-strip", "-define", "png:compression-level=9",
                         "-define", "png:exclude-chunks=date,time", f"PNG32:{target}"], check=True)
