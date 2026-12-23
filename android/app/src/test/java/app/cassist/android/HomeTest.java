@@ -147,6 +147,18 @@ public final class HomeTest extends PlayerFixture {
         assertTrue(timers.isEmpty());
     }
 
+    @Test public void thePrivacyPolicyLeadsBackToWhereItWasOpened() throws Exception {
+        home = new Home(file, net, forPairing, Runnable::run, Runnable::run, around(), (pairing, binding) -> opener());
+        home.go(Home.Page.PRIVACY);
+        assertTrue(home.canGoBack());
+        home.back();
+        assertEquals("nothing is paired", Home.Page.PLAYER, home.page);
+        play();
+        home.go(Home.Page.PRIVACY);
+        home.back();
+        assertEquals(Home.Page.OPTIONS, home.page);
+    }
+
     // Folders
 
     @Test public void theWayBackHasOnlyFoldersThatWereOpen() throws Exception {

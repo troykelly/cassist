@@ -20,10 +20,10 @@ ICON = f"""<rect width="256" height="256" fill="{NIGHT}"/><g fill="none" stroke-
 <path d="M-70 206L-6 206Q70 190 140 203T262 202" stroke="{SWELL}"/></g>"""
 # No name in it: Google Play shows the icon and the name next to it.
 FEATURE = f"""<rect width="1024" height="500" fill="{GREEN}"/><g fill="none" stroke-width="26">
-<circle cx="590" cy="150" r="62" fill="{SUN}"/>
-<path d="M-40 268Q200 336 430 262T820 262T1080 256" stroke="{CREST}"/>
+<circle cx="590" cy="112" r="58" fill="{SUN}"/>
+<path d="M-40 236Q200 304 430 230T820 230T1080 224" stroke="{CREST}"/>
 <path d="M-40 352Q220 306 470 346T850 342T1080 346" stroke="{MINT}"/>
-<path d="M-40 430Q220 386 470 424T850 420T1080 424" stroke="{SWELL}"/></g>"""
+<path d="M-40 444Q220 400 470 438T850 434T1080 438" stroke="{SWELL}"/></g>"""
 
 
 def draw(name, width, height, box, body, kind):

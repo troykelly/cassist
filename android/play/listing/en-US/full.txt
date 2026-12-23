@@ -8,7 +8,7 @@ What you can do
 
 What you need
 • A Linux computer with your music files and speakers.
-• The free Cassist player on that computer. The app does not work with other players.
+• The Cassist player on that computer. The app does not work with other players.
 • Your phone in the same local network.
 
 You pair the phone once, with an address and a code from the player. The code works once. After that the app recognises your player and uses an encrypted connection.

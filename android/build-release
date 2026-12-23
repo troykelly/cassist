@@ -52,6 +52,7 @@ out=$(cd "$result" && pwd)
 # Anything that names the package goes to this private file only.
 log=$out/private.log
 cd android
+trap 'rm -rf -- app/build' EXIT # What Gradle leaves there names the package too.
 printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8 \
     gradle/wrapper/gradle-wrapper.jar | sha256sum -c - > "$log"
 # The configuration cache would keep the name on the disk. The key does not reach Gradle.
