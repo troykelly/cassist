@@ -79,6 +79,7 @@ public final class PlayerLinkTest {
         private static final char[] PASSWORD = "synthetic-test".toCharArray();
         private final File file;
         private final Process keytool;
+        KeyStore keys;
         SSLContext context;
         String pin;
 
@@ -90,16 +91,33 @@ public final class PlayerLinkTest {
                     "-storepass", new String(PASSWORD)).redirectErrorStream(true).start();
         }
 
-        Identity read() throws Exception {
-            var said = new ByteArrayOutputStream();
-            for (int c; (c = keytool.getInputStream().read()) >= 0;) said.write(c);
-            assertEquals(said.toString("UTF-8"), 0, keytool.waitFor());
+        /** The certificate of one with the key of another: all that somebody can copy. */
+        Identity(Identity certificate, Identity key) throws Exception {
+            file = null;
+            keytool = null;
             var keys = KeyStore.getInstance("PKCS12");
-            try (InputStream input = new FileInputStream(file)) { keys.load(input, PASSWORD); }
+            keys.load(null, null);
+            keys.setKeyEntry("synthetic", key.keys.getKey("synthetic", PASSWORD), PASSWORD,
+                    certificate.keys.getCertificateChain("synthetic"));
+            pin = certificate.pin;
+            use(keys);
+        }
+
+        private void use(KeyStore from) throws Exception {
+            keys = from;
             var manager = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             manager.init(keys, PASSWORD);
             context = SSLContext.getInstance("TLS");
             context.init(manager.getKeyManagers(), null, null);
+        }
+
+        Identity read() throws Exception {
+            var said = new ByteArrayOutputStream();
+            for (int c; (c = keytool.getInputStream().read()) >= 0;) said.write(c);
+            assertEquals(said.toString("UTF-8"), 0, keytool.waitFor());
+            var saved = KeyStore.getInstance("PKCS12");
+            try (InputStream input = new FileInputStream(file)) { saved.load(input, PASSWORD); }
+            use(saved);
             pin = Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256")
                     .digest(keys.getCertificate("synthetic").getPublicKey().getEncoded()));
             return this;
@@ -119,6 +137,8 @@ public final class PlayerLinkTest {
     private final class Engine {
         final ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
         final Identity identity;
+        /** Null for all that Java offers. */
+        String protocol;
 
         Engine(Identity identity) throws IOException {
             this.identity = identity;
@@ -136,6 +156,7 @@ public final class PlayerLinkTest {
         Peer handshake() throws IOException {
             var tls = (SSLSocket) identity.context.getSocketFactory().createSocket(accept(), null, server.getLocalPort(), true);
             tls.setUseClientMode(false);
+            if (protocol != null) tls.setEnabledProtocols(new String[]{protocol});
             open.add(tls);
             tls.startHandshake();
             return new Peer(tls);
@@ -617,6 +638,17 @@ public final class PlayerLinkTest {
         for (var identity : List.of(valid, expired, early, elsewhere)) {
             var engine = new Engine(identity);
             var client = new Client(engine.server.getLocalPort(), identity == valid ? elsewhere.pin : identity.pin, SocketFactory.getDefault());
+            client.open();
+            assertEquals(-1, firstByte(engine));
+            client.refused(Refusal.NOT_CONFIRMED, 0);
+        }
+    }
+
+    @Test public void sendsNothingToACopiedCertificate() throws Exception {
+        for (String protocol : List.of("TLSv1.3", "TLSv1.2")) {
+            var engine = new Engine(new Identity(valid, elsewhere));
+            engine.protocol = protocol;
+            var client = new Client(engine);
             client.open();
             assertEquals(-1, firstByte(engine));
             client.refused(Refusal.NOT_CONFIRMED, 0);
