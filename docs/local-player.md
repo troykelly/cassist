@@ -453,7 +453,7 @@ limits. Other programs may rely on exactly these keys: any change gets another `
 `schema` 1, `lanListener` said nothing about `none`.
 
 **To keep the limits without network control,** start the player with `--state` and
-`--lan-listener none`, and without `--lan-address`. It opens no port and makes no key, keeps a
+`--lan-listener none`, and without `--lan-address`. It opens no port, makes no key, and keeps a
 state folder with a key shut. `aplay` needs a `plughw:` device for its limits here too. That is
 better than a start without `--state` for as long as there is a key. `status` mentions network
 control then only if the key may be in reach. It says `off` and the worst reason:
