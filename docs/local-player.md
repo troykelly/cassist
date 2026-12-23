@@ -82,7 +82,7 @@ Whoever has the key can pretend to be your player.
 | | Can it reach the key or pair a device? |
 | --- | --- |
 | `ffmpeg`, which reads your music files | Not while [its limits](#limits-of-ffmpeg-and-aplay) apply, even if a music file takes it over. They apply only when the player is started with `--state` |
-| `aplay`, which plays the sound | Not directly while [its limits](#limits-of-ffmpeg-and-aplay) apply. **But if it is taken over, it could change other files of your user,** and what it leaves there may later run without limits. It could also listen to a microphone on this computer. It gets only plain sound from the player, never a music file |
+| `aplay`, which plays the sound | Not directly while [its limits](#limits-of-ffmpeg-and-aplay) apply. They apply only with `--state` and a `plughw:` device: **[with `default` or a sound server](#if-you-used-default-or-a-sound-server), it could reach a key that is there.** **But if it is taken over, it could change other files of your user,** and what it leaves there may later run without limits. It could also listen to a microphone on this computer. It gets only plain sound from the player, never a music file |
 | Any other program of your user | **Yes.** The player cannot prevent that |
 
 A music file that takes over `ffmpeg` can also still read your other files. **Without
@@ -371,9 +371,15 @@ was stolen, do not restore it:** [make a new key](#if-the-key-may-be-known-to-ot
 #### If you used `default` or a sound server
 
 If you used network control with `default` or a sound server, it goes off with this version:
-`status` says `lan_sound_not_direct`. The music goes on, and your pairings are kept, but `aplay`
-has no limits then: a sound server cannot be reached with them. To get
-network control back, start the player with a `plughw:` device, as in the example above.
+`status` says `lan_sound_not_direct`. The music goes on, and your pairings are kept. **But `aplay`
+runs without limits then,** because it could not reach a sound server with them. The key that you
+made earlier stays in the state folder, and an `aplay` that was taken over could read it.
+
+- **If you stay with `default` or a sound server,** start the player without `--state` and
+  `--lan-address`. The folder and its key stay where they are.
+- **Before you use network control again,**
+  [make a new key](#if-the-key-may-be-known-to-others), and pair your devices again. Then start
+  the player with a `plughw:` device, as in the example above.
 
 #### Limits of ffmpeg and aplay
 
@@ -438,8 +444,9 @@ with a key there, no music plays at all, and `status` says `lan_key_unprotected`
 get music back.
 
 **Without limits, a damaged music file can read a key that is already there.** That goes for
-every start without `--state`, and for `lan_helpers_not_protected`. Treat that key
-as exposed: restart the computer, and then
+every start without `--state`, and for `lan_helpers_not_protected`. With `lan_sound_not_direct`,
+only `aplay` has no limits, but it could read the key too. In all these cases, treat that key as
+exposed: restart the computer, and then
 [make a new key](#if-the-key-may-be-known-to-others) before you use network control again.
 
 If you start the player by hand, a helper without limits can also outlive it, hide, and remove

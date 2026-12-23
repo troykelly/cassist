@@ -809,10 +809,14 @@ control again, restart this computer and use a new, empty state folder.",
         "lan_sound_not_direct" => (
             "\
 The music plays. The player uses a sound server, or a device that can lead to
-one. Network control works only with a sound card that the player uses directly.",
+one. Network control works only with a sound card that the player uses directly.
+Until then, aplay runs without limits. A key that is already in the player's
+state folder counts as exposed.",
             Restart(
                 "\
-To see the cards, run: aplay -L
+To stay with this device, start the player without --state and --lan-address.
+To use network control, first make a new key: use a new, empty state folder, and
+pair each device again. To see the cards, run: aplay -L
 Start the player with --device and a name from that list that begins with
 plughw:. Other programs cannot use that card at the same time.",
             ),

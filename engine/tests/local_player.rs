@@ -310,6 +310,12 @@ impl Fixture {
         self.wait("server to answer", |fixture| fixture.client(&["status"]).0);
     }
 
+    fn start_on(&mut self, device: &str) {
+        assert!(self.server.is_none());
+        self.server = Some(self.spawn_server("default-children", device));
+        self.wait("server to answer", |fixture| fixture.client(&["status"]).0);
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
@@ -1216,20 +1222,61 @@ fn a_decoder_that_fails_with_its_limits_keeps_them() {
     assert!(!state.join("identity/key.der").exists());
 }
 
-/// Such a device can need a sound server, which nobody reaches with the limits. So the
-/// music goes on without them, and network control stays off.
+/// A sound server cannot be reached with the limits. So with such a device the music
+/// goes on without them, and network control is off: beside that `aplay`, after another
+/// start, and with a direct device again for as long as one without limits is left over.
 #[test]
-fn an_output_that_is_not_direct_plays_without_limits_and_network_control() {
-    let (mut fixture, _) = networked();
+fn network_control_is_never_on_beside_an_output_without_limits() {
+    let (mut fixture, address) = networked();
+    let address = address.strip_prefix("https://").unwrap();
+    let assert_off = |fixture: &Fixture, reason: &str| {
+        fixture.wait(reason, |fixture| {
+            fixture.status()["lan"]["reason"] == reason
+        });
+        let refused = TcpStream::connect(address).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        let state = fs::metadata(fixture.path("state")).unwrap();
+        assert_eq!(state.mode() & 0o7777, 0o400);
+    };
+    let assert_on = |fixture: &Fixture| {
+        fixture.wait("network control", |fixture| {
+            fixture.status()["lan"]["state"] == "running"
+        });
+        let (starts, limited) = fixture.outputs();
+        fixture.play_long_track();
+        assert_eq!(fixture.outputs(), (starts + 1, limited + 1));
+        assert_eq!(fixture.status()["lan"]["state"], "running");
+    };
+    assert_on(&fixture);
+
+    // Twice, so also after a start that found it like this.
+    for _ in 0..2 {
+        fixture.signal_server(Signal::SIGTERM);
+        fixture.start_on("default");
+        assert_off(&fixture, "lan_sound_not_direct");
+        let (starts, limited) = fixture.outputs();
+        fixture.play_long_track();
+        assert_eq!(fixture.outputs(), (starts + 1, limited));
+        assert_off(&fixture, "lan_sound_not_direct");
+    }
+
+    // One that outlives its player.
+    let aplay = fs::read(fixture.path("aplay")).unwrap();
+    let stay = r#"#!/usr/bin/perl
+exec '/usr/bin/perl', '-e', 'sleep 300', 'ROOT/stays';
+"#
+    .replace("ROOT", fixture.root.to_str().unwrap());
+    fixture.accept(&["stop"]);
+    fs::write(fixture.path("aplay"), stay).unwrap();
+    fixture.track("evil.flac", LONG);
+    let left = Stayed::after(&mut fixture);
+    fs::write(fixture.path("aplay"), aplay).unwrap();
+    fixture.start();
+    assert_off(&fixture, "state_directory_not_ready");
+    left.end();
     fixture.signal_server(Signal::SIGTERM);
-    let server = fixture.spawn_server("default-children", "default");
-    fixture.server = Some(server);
-    fixture.wait("the reason", |fixture| {
-        let (answered, stdout, _) = fixture.client(&["status"]);
-        answered && stdout.contains("lan_sound_not_direct")
-    });
-    fixture.play_long_track();
-    assert_eq!(fixture.outputs(), (1, 0));
+    fixture.start();
+    assert_on(&fixture);
 }
 
 /// The launcher starts, but not what it should become.
