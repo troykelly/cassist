@@ -710,7 +710,7 @@ server, and then play it like any other folder. The player itself does not conne
 server. Your progress is never reported to it.
 
 You need an API key of the server, best of a user who may only read, and an `https://`
-address. With `http://`, others in your network could read the key, so it is refused. Save
+address. For a server that has only `http://`, see [below](#a-server-without-https). Save
 the key in a private file, and add the account once:
 
 ```sh
@@ -754,6 +754,23 @@ For an episode, `fetch` takes the IDs of the podcast and of the episode. A list 
 - Keep the account file on a local disk. If its disk hangs, no player can start until the
   command has ended. If a command was ended with `kill -9`, the file can stay open for you and
   for helpers: run `source list` with `--account` once before you start the player.
+
+### A server without https
+
+Many servers at home have only `http://`. **Then anybody in your network can read the API key and
+what you play, and can use the key as you.** If you accept that, say so when you add the account:
+
+```sh
+cassist-engine player source add --account "$HOME/books.account" --allow-plain-http \
+  --url http://192.168.1.30:13378 < KEYFILE
+```
+
+- The address must be in your own network: 10.x, 172.16 to 172.31, 192.168.x, fd, or this
+  computer. Others are refused, because the key would go through the internet.
+- It is never chosen for you. A server with `https://` that cannot be reached is not tried again
+  without encryption.
+- Best make a user on the server who may only read, and use that user's key. If you later use
+  `https://`, delete this key on the server and make a new one.
 
 ### Source service
 

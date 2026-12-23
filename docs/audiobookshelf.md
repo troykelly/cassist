@@ -13,6 +13,8 @@ or drop all outstanding media grants when discarding or replacing the account.
 
 - Provision an API key or access token, exact HTTPS origin, vetted IP pin,
   explicit TLS roots and optional literal mount prefix in trusted engine config.
+  `Client::authorize_plain_http` is the one exception to HTTPS: only after the
+  owner agreed to it for this server, and only for a private or loopback address.
   No HTTP downgrade, redirects, proxies, runtime DNS, credential query fields,
   auto-login, or retry. Bearer credentials are only request headers. The parser
   ignores server paths, enclosures and `contentUrl` rather than forwarding them.

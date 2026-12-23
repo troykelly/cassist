@@ -27,12 +27,17 @@ fn answer(status: &str, body: impl Into<Vec<u8>>) -> Answer {
 struct Shelf {
     port: u16,
     certificate: Vec<u8>,
+    scheme: &'static str,
     answers: Arc<Mutex<HashMap<String, Answer>>>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Shelf {
     fn open() -> Self {
+        Self::speaking("https")
+    }
+
+    fn speaking(scheme: &'static str) -> Self {
         let made = rcgen::generate_simple_self_signed(vec!["books.invalid".into()]).unwrap();
         let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
         #[allow(deprecated)]
@@ -47,6 +52,7 @@ impl Shelf {
         let shelf = Self {
             port: listener.local_addr().unwrap().port(),
             certificate: made.cert.der().to_vec(),
+            scheme,
             answers: Arc::default(),
             asked: Arc::default(),
         };
@@ -61,7 +67,15 @@ impl Shelf {
                 // Others are answered while one connection is held open. A client that
                 // does not trust the certificate ends it early.
                 std::thread::spawn(move || {
-                    let _ = serve(StreamOwned::new(tls, socket), &answers, &asked);
+                    if scheme == "http" {
+                        let _ = serve(&mut { socket }, &answers, &asked);
+                        return;
+                    }
+                    let mut stream = StreamOwned::new(tls, socket);
+                    if serve(&mut stream, &answers, &asked).is_ok() {
+                        stream.conn.send_close_notify();
+                        let _ = stream.flush();
+                    }
                 });
             }
         });
@@ -129,7 +143,10 @@ impl Shelf {
         let mut command = fixture.command();
         command
             .args(["source", "add", "--address", "127.0.0.1", "--url"])
-            .arg(format!("https://books.invalid:{}/shelf", self.port))
+            .arg(format!(
+                "{}://books.invalid:{}/shelf",
+                self.scheme, self.port
+            ))
             .arg("--account")
             .arg(fixture.path(account))
             .args(more)
@@ -139,7 +156,7 @@ impl Shelf {
 }
 
 fn serve(
-    mut stream: StreamOwned<ServerConnection, TcpStream>,
+    stream: &mut (impl Read + Write),
     answers: &Mutex<HashMap<String, Answer>>,
     asked: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
@@ -170,7 +187,6 @@ fn serve(
         stream.flush()?;
         let _ = stream.read(&mut [0]);
     }
-    stream.conn.send_close_notify();
     stream.flush()
 }
 
@@ -822,4 +838,46 @@ fn a_book_begins_where_the_account_stopped() {
     assert_eq!(play(&[]), (1, 0));
     let asked = shelf.asked.lock().unwrap().clone();
     assert!(asked.iter().all(|path| !path.contains("/me/")));
+}
+
+/// Only if the owner says so, and only within the own network.
+#[test]
+fn a_server_without_encryption_needs_a_word_of_the_owner() {
+    const ALLOW: &str = "--allow-plain-http";
+    let shelf = Shelf::speaking("http");
+    let fixture = Fixture::idle();
+    let account = fixture.path("account");
+    let (saved, _, stderr) = shelf.add_with(&fixture, "account", KEY, &[]);
+    assert!(!saved && stderr.contains(ALLOW), "{stderr}");
+    assert!(stderr.contains("anybody in your network can read the API key"));
+    // An address of nobody, outside every private network.
+    let (saved, _, stderr) = {
+        let mut command = fixture.command();
+        command.args(["source", "add", ALLOW, "--address", "192.0.2.1", "--url"]);
+        command.arg("http://books.invalid").arg("--account");
+        let key = fs::File::open(fixture.path("key")).unwrap();
+        command.arg(&account).stdin(key);
+        texts(command)
+    };
+    assert!(!saved && stderr.contains("not private"), "{stderr}");
+    assert!(shelf.asked.lock().unwrap().is_empty() && !account.exists());
+
+    let (saved, stdout, stderr) = shelf.add_with(&fixture, "account", KEY, &[ALLOW]);
+    assert!(saved, "{stderr}");
+    assert!(
+        stdout.starts_with("Without encryption, anybody"),
+        "{stdout}"
+    );
+    shelf.book(&[("11", "one.flac", "audio/flac")]);
+    shelf.file("11", answer("200 OK", "fLaC 24000"));
+    let (copied, _, stderr) = fetch(&fixture, "book");
+    assert!(copied, "{stderr}");
+    let file = fixture.path("library/book/1 one.flac");
+    assert_eq!(fs::read_to_string(file).unwrap(), "fLaC 24000");
+
+    // Not a way round a certificate, and never a second try after one.
+    let shelf = Shelf::open();
+    let (saved, _, stderr) = shelf.add_with(&fixture, "other", KEY, &[ALLOW]);
+    assert!(!saved && stderr.contains("only for an address"), "{stderr}");
+    assert!(shelf.asked.lock().unwrap().is_empty());
 }

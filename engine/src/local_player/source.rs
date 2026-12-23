@@ -11,7 +11,7 @@ use crate::audiobookshelf::{Client, Error, Id, MediaType, Target};
 use account::Account;
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     io::{self, Write as _},
     net::IpAddr,
@@ -37,7 +37,8 @@ cassist-engine player source list --account FILE
 cassist-engine player source list --account FILE LIBRARY [PAGE]
 cassist-engine player source episodes --account FILE PODCAST
 cassist-engine player source fetch --account FILE --into FOLDER ITEM [EPISODE]
-\"add\" also takes --address IP and --ca CERTIFICATES.
+\"add\" also takes --address IP and --ca CERTIFICATES,
+and --allow-plain-http for a server in your own network that has only http://.
 Or keep one running, and then leave out --account:
 cassist-engine player source serve --account FILE --cache FOLDER [--limit GIB]
 cassist-engine player source play [--from-start] ITEM [EPISODE]";
@@ -51,10 +52,16 @@ const NOT_PLAYED: Problem = "\
 The copy is ready, but the player did not start it. To check the player, run:
 cassist-engine player status";
 const FROM_START: &str = "--from-start";
+const PLAIN_HTTP: &str = "--allow-plain-http";
+const FLAGS: [&str; 2] = [FROM_START, PLAIN_HTTP];
 /// In GiB.
 const DEFAULT_LIMIT: u64 = 20;
 const MAX_LIMIT: u64 = 16 * 1024;
 const INTERNAL: Problem = "This command could not start. Run it again.";
+const IN_THE_CLEAR: &str = "\
+Without encryption, anybody in your network can read the API key and what you play,
+and can use the key as you. Best give it to a user who may only read.
+";
 const STOPPED: Problem = "Stopped. Nothing was kept.";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -73,22 +80,25 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
 struct Args {
     options: HashMap<String, String>,
     names: Vec<String>,
-    from_start: bool,
+    flags: HashSet<String>,
 }
 
 impl Args {
-    /// Each of `known` but one takes a value, and none may come twice.
+    /// Each of `known` takes a value, but for `FLAGS`. None may come twice.
     fn read(mut args: impl Iterator<Item = OsString>, known: &[&str]) -> Option<Self> {
         let mut read = Self {
             options: HashMap::new(),
             names: Vec::new(),
-            from_start: false,
+            flags: HashSet::new(),
         };
         while let Some(arg) = args.next() {
             let arg = arg.into_string().ok()?;
-            if arg == FROM_START && known.contains(&FROM_START) && !read.from_start {
-                read.from_start = true;
-            } else if arg != FROM_START && known.contains(&arg.as_str()) {
+            let is_known = known.contains(&arg.as_str());
+            if is_known && FLAGS.contains(&arg.as_str()) {
+                if !read.flags.insert(arg) {
+                    return None;
+                }
+            } else if is_known {
                 let value = args.next()?.into_string().ok()?;
                 if value.is_empty() || read.options.insert(arg, value).is_some() {
                     return None;
@@ -129,7 +139,7 @@ fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Cow<'st
     let command = args.next().ok_or(USAGE)?;
     let command = command.to_str().ok_or(USAGE)?;
     let known: &[&str] = match command {
-        "add" => &["--account", "--url", "--address", "--ca"],
+        "add" => &["--account", "--url", "--address", "--ca", PLAIN_HTTP],
         "list" | "episodes" => &["--account"],
         "fetch" => &["--account", "--into"],
         "serve" => &["--account", "--cache", "--limit"],
@@ -218,7 +228,10 @@ fn with_service(command: &str, args: &Args) -> Result<String, Cow<'static, str>>
         ("play", 1 | 2) => {
             let episode = args.id(1)?.map(|id| id.as_str().to_owned());
             let copy = service::copy(first()?, episode)?;
-            play(&copy.name, copy.start.filter(|_| !args.from_start))
+            play(
+                &copy.name,
+                copy.start.filter(|_| !args.flags.contains(FROM_START)),
+            )
         }
         _ => Err(USAGE.into()),
     }
@@ -247,15 +260,21 @@ fn new_account(args: &Args) -> Result<Account, Problem> {
                 .map_err(|_| "--address needs an IP address.")
         })
         .transpose()?;
-    Account::new(url, address, args.path("--ca").as_deref())
+    let plain_http = args.flags.contains(PLAIN_HTTP);
+    Account::new(url, address, args.path("--ca").as_deref(), plain_http)
 }
 
 async fn add(client: &Client, account: &Account, file: &Path) -> Result<String, Problem> {
     // Before anything is saved, so that a wrong key is noticed now.
     let found = client.libraries().await.map_err(explain)?;
     account.save(file)?;
+    let warning = match account.is_plain_http() {
+        true => IN_THE_CLEAR,
+        false => "",
+    };
     Ok(format!(
         "\
+{warning}\
 The account is saved. Libraries that it can see: {}.
 Its address is {}. If that changes, delete the file and add the account again.
 The file holds the API key. Keep it like a password. It is closed, so that even you

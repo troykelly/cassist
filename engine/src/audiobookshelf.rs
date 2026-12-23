@@ -246,7 +246,8 @@ fn coordinates(layout: Layout<'_>, position: Position) -> Result<Coordinates, Er
 pub struct Client {
     base: Url,
     rule: OriginRule,
-    tls: HttpsTrust,
+    /// `None` if the owner agreed to plain HTTP.
+    tls: Option<HttpsTrust>,
     headers: PrivateHeaders,
     wait: Duration,
     active: Semaphore,
@@ -266,12 +267,40 @@ impl Client {
         wait: Duration,
     ) -> Result<Self, Error> {
         let url = url_source::parse_absolute(base).map_err(|_| Error::Configuration)?;
+        if url.scheme() != "https" {
+            return Err(Error::Configuration);
+        }
+        Self::build(base, url, rule, Some(tls), bearer, wait)
+    }
+
+    /// The same without encryption: everybody on the way can read the key and what is
+    /// played. Only for an owner who agreed to that, and only for a private address.
+    pub fn authorize_plain_http(
+        base: &str,
+        rule: OriginRule,
+        bearer: &str,
+        wait: Duration,
+    ) -> Result<Self, Error> {
+        let url = url_source::parse_absolute(base).map_err(|_| Error::Configuration)?;
+        if url.scheme() != "http" || !rule.allows_plain_http() {
+            return Err(Error::Configuration);
+        }
+        Self::build(base, url, rule, None, bearer, wait)
+    }
+
+    fn build(
+        base: &str,
+        url: Url,
+        rule: OriginRule,
+        tls: Option<HttpsTrust>,
+        bearer: &str,
+        wait: Duration,
+    ) -> Result<Self, Error> {
         let path = base
             .split_once("://")
             .and_then(|(_, authority)| authority.find('/').map(|split| &authority[split..]))
             .unwrap_or("/");
-        if url.scheme() != "https"
-            || rule.destination(&url).is_none()
+        if rule.destination(&url).is_none()
             || url.query().is_some()
             || url.path() != path
             || path.len() > 512
@@ -324,7 +353,7 @@ impl Client {
         let (status, body) = url_source::provider_json(
             &url,
             &self.rule,
-            &self.tls,
+            self.tls.as_ref(),
             &self.headers,
             patch,
             self.wait,
@@ -462,14 +491,14 @@ impl Client {
     /// Follows no redirect, and ignores every URL that the provider names.
     fn file(&self, target: &Target, id: &Id, limits: Limits) -> Result<HttpSource, Error> {
         let path = format!("items/{}/file/{}", target.item.as_str(), id.as_str());
-        Ok(HttpSource::authorize(
-            self.endpoint(&path, None).as_str(),
-            vec![self.rule.clone()],
-            Some(self.tls.clone()),
-            self.headers.clone(),
-            limits,
-        )?
-        .without_redirects())
+        let (url, headers) = (self.endpoint(&path, None), self.headers.clone());
+        let rule = self.rule.clone();
+        let Some(tls) = self.tls.clone() else {
+            let source = HttpSource::authorize_in_the_clear(url.as_str(), rule, headers, limits);
+            return Ok(source?);
+        };
+        let source = HttpSource::authorize(url.as_str(), vec![rule], Some(tls), headers, limits)?;
+        Ok(source.without_redirects())
     }
 
     /// Resolve a queued target just before playback. A finished cursor is not

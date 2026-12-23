@@ -48,7 +48,15 @@ const WAIT: Duration = Duration::from_secs(20);
 
 const NOT_HTTPS: Problem = "\
 The address must begin with https:// and must be complete, without a user, a
-question mark or a \"#\". With http, others in your network could read the API key.";
+question mark or a \"#\".
+With http://, anybody in your network can read the API key and what you play. If the
+server has only that and you accept it, add --allow-plain-http to this command.";
+const NOT_PLAIN: Problem = "\
+--allow-plain-http is only for an address that begins with http://, and cannot be used
+with --ca. Leave it out for https://, which is better.";
+const NOT_PRIVATE: Problem = "\
+Without encryption, only a server in your own network can be used. The address of this
+one is not private, so the API key would go through the internet. Use https://.";
 const NO_ADDRESS: Problem = "\
 No usable IP address was found for this server. Check the name, or name the IP
 address with --address.";
@@ -79,6 +87,8 @@ pub(super) struct Account {
     address: IpAddr,
     /// Empty for those of the system.
     roots: Vec<Vec<u8>>,
+    /// The owner agreed that everybody in the network can read the key.
+    plain_http: bool,
     key: Zeroizing<String>,
 }
 
@@ -91,6 +101,8 @@ struct Stored<'a> {
     url: &'a str,
     address: IpAddr,
     roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    plain_http: bool,
     key: &'a str,
 }
 
@@ -102,28 +114,36 @@ impl Account {
         url: &str,
         address: Option<IpAddr>,
         ca: Option<&Path>,
+        plain_http: bool,
     ) -> Result<Self, Problem> {
         // It would show the key while it is typed.
         if io::stdin().is_terminal() {
             return Err(NO_KEY);
         }
         let parsed = Url::parse(url).map_err(|_| NOT_HTTPS)?;
-        if !url.starts_with("https://") {
+        if plain_http && (!url.starts_with("http://") || ca.is_some()) {
+            return Err(NOT_PLAIN);
+        }
+        if !plain_http && !url.starts_with("https://") {
             return Err(NOT_HTTPS);
         }
-        let rule = |ip| OriginRule::new(&parsed.origin().ascii_serialization(), ip);
+        let origin = parsed.origin().ascii_serialization();
+        let rule = |ip| {
+            let rule = OriginRule::new(&origin, ip).map_err(|_| NO_ADDRESS)?;
+            let fits = !plain_http || rule.allows_plain_http();
+            fits.then_some(()).ok_or(NOT_PRIVATE)
+        };
         let address = match address {
             Some(address) => address,
             // Only now. Later, the same address is used whatever the name means.
-            None => parsed
-                .socket_addrs(|| None)
-                .map_err(|_| NO_ADDRESS)?
-                .iter()
-                .map(|found| found.ip())
-                .find(|ip| rule(*ip).is_ok())
-                .ok_or(NO_ADDRESS)?,
+            None => {
+                let found = parsed.socket_addrs(|| None).map_err(|_| NO_ADDRESS)?;
+                let first = found.first().ok_or(NO_ADDRESS)?.ip();
+                let mut found = found.iter().map(|found| found.ip());
+                found.find(|ip| rule(*ip).is_ok()).unwrap_or(first)
+            }
         };
-        rule(address).map_err(|_| NO_ADDRESS)?;
+        rule(address)?;
         let roots = match ca {
             Some(path) => {
                 let roots = certificates(path, MAX_OWN).ok_or(BAD_CA)?;
@@ -139,6 +159,7 @@ impl Account {
             url: url.to_owned(),
             address,
             roots,
+            plain_http,
             // Not through the buffer of `Stdin`, which nobody wipes.
             key: io::stdin()
                 .as_fd()
@@ -149,6 +170,10 @@ impl Account {
         })
     }
 
+    pub(super) fn is_plain_http(&self) -> bool {
+        self.plain_http
+    }
+
     pub(super) fn address(&self) -> IpAddr {
         self.address
     }
@@ -157,6 +182,11 @@ impl Account {
         let url = Url::parse(&self.url).map_err(|_| UNKNOWN)?;
         let origin = url.origin().ascii_serialization();
         let rule = OriginRule::new(&origin, self.address).map_err(|_| UNKNOWN)?;
+        // It checks the address and the scheme itself, and so does the one below.
+        if self.plain_http {
+            let client = Client::authorize_plain_http(&self.url, rule, &self.key, WAIT);
+            return client.map_err(|_| BAD_URL);
+        }
         let system;
         let roots = if self.roots.is_empty() {
             let mut found = SYSTEM.iter();
@@ -180,6 +210,7 @@ impl Account {
             url: &self.url,
             address: self.address,
             roots: self.roots.iter().map(|der| STANDARD.encode(der)).collect(),
+            plain_http: self.plain_http,
             key: &self.key,
         };
         // Never grows, which would leave a copy of the key behind.
@@ -244,6 +275,7 @@ impl Account {
             url: stored.url.to_owned(),
             address: stored.address,
             roots: roots.collect::<Option<_>>()?,
+            plain_http: stored.plain_http,
             key: Zeroizing::new(stored.key.to_owned()),
         })
     }
@@ -332,6 +364,7 @@ mod tests {
             url: "https://books.invalid/shelf".into(),
             address: [127, 0, 0, 1].into(),
             roots: vec![b"synthetic".to_vec()],
+            plain_http: false,
             key: Zeroizing::new("synthetic-key".into()),
         }
     }
@@ -357,6 +390,38 @@ mod tests {
             assert_eq!(*read.key, *account().key);
         }
         assert_eq!(Account::read(&path, owner + 1).err(), Some(MISSING));
+    }
+
+    /// The address alone never turns encryption off, and neither does the mark.
+    #[test]
+    fn only_both_together_mean_plain_http() {
+        let client = |url: &str, plain_http, address: [u8; 4]| {
+            let account = Account {
+                url: url.into(),
+                address: address.into(),
+                roots: Vec::new(),
+                plain_http,
+                key: Zeroizing::new("synthetic-key".into()),
+            };
+            account.client().map(drop).err()
+        };
+        let home = [192, 168, 1, 20];
+        assert_eq!(client("http://books.invalid:13378", true, home), None);
+        assert_eq!(client("http://books.invalid", true, [127, 0, 0, 1]), None);
+        for (url, plain_http, address) in [
+            ("http://books.invalid", false, home),
+            ("https://books.invalid", true, home),
+            ("http://books.invalid", true, [192, 0, 2, 1]),
+            ("http://books.invalid", true, [100, 64, 0, 1]),
+        ] {
+            assert!(client(url, plain_http, address).is_some(), "{url}");
+        }
+        // What an account with https looks like has not changed.
+        let scratch = Scratch::new();
+        let path = scratch.0.join("account");
+        account().save(&path).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("plain"));
     }
 
     #[test]
