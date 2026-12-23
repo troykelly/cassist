@@ -9,7 +9,8 @@
     <string name="queue_place_cut">Track %1$d of %2$d. The folder holds more.</string>
     <string name="state_playing">Playing</string>
     <string name="state_paused">Paused</string>
-    <string name="state_last_known">Last known state</string>
+    <string name="state_last_playing">Last known: playing</string>
+    <string name="state_last_paused">Last known: paused</string>
     <string name="position">Position</string>
     <string name="position_unknown_length">Length unknown</string>
     <string name="position_spoken">%1$s of %2$s</string>
@@ -134,4 +135,14 @@
     <string name="remove_failed_title">Not removed completely</string>
     <string name="searching_title">Looking for your home network…</string>
     <string name="searching_text">If Wi-Fi is off, turn it on.</string>
+    <string name="simulation_label">Simulated player. No\u00A0sound.</string>
+    <string name="simulation_open">Try Cassist without a player</string>
+    <string name="simulation_title">Try a simulated player</string>
+    <string name="simulation_text">See how Cassist works, with made-up music. No sound is played.\n\nIt needs no player, network or account. It changes nothing outside this simulation.</string>
+    <string name="simulation_start">Start simulation</string>
+    <string name="simulation_options">Simulation options</string>
+    <string name="simulation_options_text">This player exists only in this app. If you leave, the simulation is reset.</string>
+    <string name="simulation_reset">Restart the simulation</string>
+    <string name="simulation_exit">Leave the simulation</string>
+    <string name="back">Back</string>
 </resources>

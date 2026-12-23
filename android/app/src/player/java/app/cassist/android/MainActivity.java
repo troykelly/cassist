@@ -2,10 +2,12 @@ package app.cassist.android;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -17,24 +19,31 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
 
-/** The app's only window. It chooses the screen; {@link Home} holds the state. */
-public final class MainActivity extends Activity {
+/** The window of the app. It chooses the screen; {@link Home} holds the state. */
+public class MainActivity extends Activity {
     private Home home;
     private Object screen;
     private String shown;
     private OnBackInvokedCallback back;
 
+    Home home() { return ((CassistApp) getApplication()).home(); }
+    /** The screens show something private. */
+    boolean secret() { return true; }
+    void place(int layout) { setContentView(layout); }
+    /** Each part of a screen that has the first line of the app passes here once. */
+    void header(View root) { }
+
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         // The screens show an address, a code and what somebody listens to. Test builds hold only
         // made-up data and can be photographed.
-        if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0)
+        if (secret() && (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0)
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         // The theme says so too, but Android can keep the old colour when the theme changes while the app runs.
         boolean light = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES;
         int bars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         getWindow().getDecorView().getWindowInsetsController().setSystemBarsAppearance(light ? bars : 0, bars);
-        home = ((CassistApp) getApplication()).home();
+        home = home();
         home.answerMillis = getSystemService(AccessibilityManager.class).getRecommendedTimeoutMillis(10_000,
                 AccessibilityManager.FLAG_CONTENT_TEXT);
         render();
@@ -108,9 +117,20 @@ public final class MainActivity extends Activity {
             screen.other(R.string.later, () -> { home.leftoverLater = true; home.go(Home.Page.PLAYER); });
             return;
         }
+        if (view == null && home.page == Home.Page.SIMULATION) {
+            var screen = message("simulation", R.string.simulation_title, R.string.simulation_text);
+            if (screen == null) return;
+            findViewById(R.id.reach).setVisibility(View.INVISIBLE); // "LAN only" is not about a simulation.
+            screen.primary(R.string.simulation_start, () -> {
+                home.go(Home.Page.PLAYER);
+                startActivity(new Intent(this, SimulatedPlayerActivity.class));
+            }).other(R.string.back, home::back);
+            return;
+        }
         if (view == null) {
             var screen = message("start", R.string.connection_title, R.string.connection_text);
-            if (screen != null) screen.primary(R.string.pair_open, () -> home.go(Home.Page.PAIR));
+            if (screen != null) screen.primary(R.string.pair_open, () -> home.go(Home.Page.PAIR))
+                    .other(R.string.simulation_open, () -> home.go(Home.Page.SIMULATION));
             return;
         }
         switch (home.page) {
@@ -147,7 +167,7 @@ public final class MainActivity extends Activity {
             if (renew) screen.primary(R.string.pair_again, () -> home.go(Home.Page.PAIR));
             screen.other(R.string.options, () -> home.go(Home.Page.OPTIONS));
         } else if (home.page == Home.Page.BROWSE) {
-            if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home);
+            if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home, this::header);
             ((BrowseScreen) screen).show(view, Shown.of(view, home.answer, home.network()));
         } else {
             if (fresh("playing", R.layout.playing, R.string.playing_title)) {
@@ -163,7 +183,7 @@ public final class MainActivity extends Activity {
         ((PairScreen) screen).show();
     }
 
-    private void options(PairingFile.Pairing pairing) {
+    void options(PairingFile.Pairing pairing) {
         String ends = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).format(
                 Instant.ofEpochSecond(Math.min(pairing.expiresAtUnixSeconds(), 253_402_300_799L)).atZone(ZoneId.systemDefault()));
         if (!fresh("options", R.layout.message, R.string.options_title)) return;
@@ -175,7 +195,7 @@ public final class MainActivity extends Activity {
     }
 
     /** Null if this very message is shown already. */
-    private MessageScreen message(String name, int title, int text) {
+    MessageScreen message(String name, int title, int text) {
         if (!fresh(name + text, R.layout.message, title)) return null;
         var next = new MessageScreen(findViewById(android.R.id.content), title, getString(text));
         screen = next;
@@ -186,7 +206,7 @@ public final class MainActivity extends Activity {
         if (name.equals(shown)) return false;
         if (screen instanceof PlayingScreen playing) playing.visible(false);
         shown = name;
-        setContentView(layout);
+        place(layout);
         this.<ViewGroup>findViewById(android.R.id.content).getChildAt(0).setAccessibilityPaneTitle(getString(title));
         return true;
     }

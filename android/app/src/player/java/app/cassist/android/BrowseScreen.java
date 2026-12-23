@@ -9,6 +9,7 @@ import android.widget.Button;
 import android.widget.ListView;
 import android.widget.TextView;
 import java.util.List;
+import java.util.function.Consumer;
 
 /** One folder of the player's library. A track plays when it is chosen; a folder opens. */
 final class BrowseScreen {
@@ -39,7 +40,7 @@ final class BrowseScreen {
         }
     };
 
-    BrowseScreen(View root, Home home) {
+    BrowseScreen(View root, Home home, Consumer<View> header) {
         this.home = home;
         list = root.findViewById(R.id.list);
         opened = home.opened - 1;
@@ -52,6 +53,7 @@ final class BrowseScreen {
         list.addHeaderView(top, null, false);
         list.addFooterView(end, null, false);
         list.setItemsCanFocus(true);
+        header.accept(top);
         title = top.findViewById(R.id.title);
         play = top.findViewById(R.id.play_folder);
         more = end.findViewById(R.id.more);

@@ -81,9 +81,7 @@
             android:layout_height="wrap_content"
             android:contentDescription="@string/position"
             android:minHeight="48dp"
-            android:progressBackgroundTint="@color/edge"
-            android:progressBackgroundTintMode="src_in"
-            android:progressTint="@color/accent"
+            android:progressDrawable="@drawable/position"
             android:thumbTint="@color/accent" />
 
         <TextView

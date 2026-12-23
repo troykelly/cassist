@@ -9,9 +9,11 @@ sound card yet: [Tests and limits](#tests-and-limits) says what was tested.
 There are two ways:
 
 - **[From a release](#from-a-release):** download the finished player. No Rust, Git or
-  compiler is needed. **There is no release yet.**
-- **From a checkout:** the tool builds the player from the source first. That is an
-  unreleased developer preview.
+  compiler is needed.
+- **From a checkout:** the tool builds the player from the source first. That is a
+  developer preview, and the only way until the first version is on the
+  [releases page](https://github.com/troykelly/cassist/releases). [First install](first-install.md)
+  leads through it, step by step, on Debian 13 or Raspberry Pi OS 13.
 
 ## From a release
 
@@ -35,7 +37,8 @@ There are two ways:
      --source-ref refs/heads/main --deny-self-hosted-runners
    ```
 
-   There is no release yet, so nobody has tried this command on one.
+   If it reports an error, first check that GitHub CLI is signed in: `gh auth status`. If
+   the error stays, do not unpack the archive, and run nothing from it.
 3. Unpack it, and check that it fits this computer:
 
    ```sh
@@ -267,6 +270,11 @@ If there is no sound, run `status`. `output_unavailable` or `output_failed` mean
 that `aplay` could not use the device from the service. If the same device works
 with `aplay` in a terminal, the service's protection probably blocks what the
 device needs. Run `install` again with a `plughw:` device from `aplay -L`.
+
+If you have just added your account to the group `audio`, restart the computer first.
+Logging in again is not always enough: the player gets its rights from a part of the system
+that can go on running with the old ones. `install` and `upgrade` refuse then, and `status`
+says so.
 
 If a run is interrupted, run `status` first. It says which command continues or
 undoes the change. Repeating a finished `rollback` would undo it. The next

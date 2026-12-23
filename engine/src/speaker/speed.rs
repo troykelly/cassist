@@ -59,15 +59,6 @@ impl Speed {
     }
 }
 
-/// The value at `part` of the way from `b` to `c`, on a smooth curve through all
-/// four neighbours (Catmull-Rom). Exactly `b` if `part` is 0.
-pub(super) fn between([a, b, c, d]: [f64; 4], part: f64) -> f64 {
-    let first = c - a;
-    let second = 2.0 * a - 5.0 * b + 4.0 * c - d;
-    let third = 3.0 * (b - c) + d - a;
-    b + 0.5 * part * (first + part * (second + part * third))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,21 +80,6 @@ mod tests {
         }
         .plus(-1e-300);
         assert!(tiny.frame == 4 && (0.0..1.0).contains(&tiny.part));
-    }
-
-    #[test]
-    fn a_curve_meets_its_samples_and_follows_a_tone() {
-        assert_eq!(between([9.0, 3.0, 5.0, -7.0], 0.0), 3.0);
-        assert_eq!(between([9.0, 3.0, 5.0, -7.0], 1.0), 5.0);
-        assert_eq!(between([1.0, 2.0, 3.0, 4.0], 0.25), 2.25);
-        // 1 kHz at 48 kHz.
-        let tone = |at: f64| (at * std::f64::consts::TAU / 48.0).sin();
-        for step in 0..4_800 {
-            let at = f64::from(step) / 100.0;
-            let whole = at.floor();
-            let near = [-1.0, 0.0, 1.0, 2.0].map(|next| tone(whole + next));
-            assert!((between(near, at - whole) - tone(at)).abs() < 0.000_2);
-        }
     }
 
     /// `card` is how much faster than it should the card runs.

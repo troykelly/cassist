@@ -2,7 +2,7 @@
   "schema": 1,
   "jobs": {
     "installed_player": {
-      "": {"name": "Debian 13", "minimum": 6}
+      "": {"name": "Debian 13", "minimum": 8}
     },
     "integration_with_player": {
       "_2026_10_4": {"name": "Home Assistant 2026.10.4", "minimum": 35},

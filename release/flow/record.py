@@ -343,7 +343,7 @@ NAMES = {
     "cloud-management": "Cloud: management web app", "cloud-support": "Cloud: support web app",
     "cloud-telemetry": "Cloud: telemetry", "engine-container": "Player as a container image",
     "engine-linux-amd64": "Player for Linux on Intel and AMD computers (64-bit)",
-    "engine-linux-arm64": "Player for Linux on ARM computers (64-bit), such as a Raspberry Pi",
+    "engine-linux-arm64": "Player for Linux on ARM computers (64-bit)",
     "engine-macos-amd64": "Player for Macs with Intel processors",
     "engine-macos-arm64": "Player for Macs with Apple processors",
     "home-assistant-app": "Home Assistant app (runs the player inside Home Assistant)",
