@@ -40,6 +40,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import javax.net.SocketFactory;
 import javax.net.ssl.KeyManagerFactory;
@@ -848,29 +849,27 @@ public final class PlayerLinkTest {
         client.quiet();
     }
 
-    /** Sends commands until one is held back, and notes when each arrived. */
-    private void fillThePace(Client client, Peer peer, List<Long> arrived) throws Exception {
-        long due = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PATIENCE_MS);
-        while (System.nanoTime() - due < 0) {
+    /** Sends commands until one is held back. The clock of the client must stand still. */
+    private int fillThePace(Client client, Peer peer) throws Exception {
+        for (int sent = 0; sent < 100; sent++) {
             var reply = client.on(() -> client.link.command(Player.Command.of(Kind.NEXT)));
             if (client.on(reply::isDone)) {
                 assertEquals(new Player.Reply(Player.Outcome.ERROR, "rate_limited"), reply.get());
-                return;
+                return sent;
             }
-            var asked = peer.command("{\"kind\":\"next\"}");
-            arrived.add(System.nanoTime());
-            peer.accept(asked);
+            peer.accept(peer.command("{\"kind\":\"next\"}"));
             assertEquals(Player.Outcome.ACCEPTED, reply.get(PATIENCE_MS, TimeUnit.MILLISECONDS).outcome());
         }
-        fail("No command was held back");
+        throw new AssertionError("No command was held back");
     }
 
     @Test public void nothingIsHeldBackAfterTheEnd() throws Exception {
         var engine = new Engine(valid);
         for (boolean lost : new boolean[]{true, false}) {
             var client = new Client(engine);
+            client.clock = () -> 7;
             var peer = engine.connect(client);
-            fillThePace(client, peer, new ArrayList<>());
+            fillThePace(client, peer);
             if (lost) peer.close(); else client.end();
             client.expect(lost ? "lost" : "close: done");
             client.browse(null, null);
@@ -1154,17 +1153,22 @@ public final class PlayerLinkTest {
     @Test public void holdsCommandsBackButNeverAStop() throws Exception {
         var engine = new Engine(valid);
         var client = new Client(engine);
+        var time = new AtomicLong();
+        client.clock = time::get;
         var peer = engine.connect(client);
-        var arrived = new ArrayList<Long>();
-        for (int round = 0; round < 3; round++) {
-            fillThePace(client, peer, arrived);
-            client.send(Kind.STOP);
-            var stop = peer.command("{\"kind\":\"stop\"}");
-            arrived.add(System.nanoTime());
-            peer.accept(stop);
-            client.expect("STOP: ACCEPTED");
+        var sent = new ArrayList<Long>();
+        for (int step = 0; step < 12; step++) {
+            for (int i = fillThePace(client, peer); i > 0; i--) sent.add(time.get());
+            if (step % 4 == 0) {
+                client.send(Kind.STOP);
+                peer.accept(peer.command("{\"kind\":\"stop\"}"));
+                sent.add(time.get());
+                client.expect("STOP: ACCEPTED");
+            }
+            time.addAndGet(250_000_000);
         }
-        atMost(24, arrived);
+        atMost(24, sent);
+        assertTrue("the places come back", sent.size() > 40);
     }
 
     @Test public void aBrowseThatWaitsEndsWithTheLink() throws Exception {
