@@ -9,7 +9,7 @@
           "code": "One-time code"
         },
         "data_description": {
-          "address": "Copy it from the player, for example {example_address}.",
+          "address": "Copy it from the player, for example `{example_address}`.",
           "code": "Copy and paste the whole code. It is long because it also proves that this is your player."
         },
         "submit": "Pair"
@@ -73,14 +73,14 @@
       "address_mismatch": "This address does not belong to the code. The code was not used. Copy both from the player again."
     },
     "abort": {
-      "already_configured": "This player is already set up as {name}. The code was not used. To pair it again, go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**.",
+      "already_configured": "This player is already set up as {name}. The code was not used. To pair it again, go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**.",
       "pairing_uncertain": "The player's answer was lost, so pairing may have worked or not. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If the first one was made just now, remove it with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then add Cassist again.",
       "no_player": "Pairing worked, but it gives no access to a music player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the newest one with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then add Cassist again.",
-      "update_needed": "Pairing worked, but this version of Cassist is too old to use with Home Assistant. Update Cassist on the music computer, then pair again.",
+      "update_needed": "Pairing worked, but Cassist on the music computer and Cassist in Home Assistant do not work together in these versions. Update both, restart Home Assistant, then pair again with a new code.",
       "reauth_successful": "Paired again. The player's page in Home Assistant shows when the new approval ends.",
       "reconfigure_successful": "[%key:component::cassist::config::abort::reauth_successful%]",
-      "pairing_uncertain_again": "The player's answer was lost, so pairing may have worked or not. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If the first one was made just now, remove it with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**.",
-      "no_player_again": "Pairing worked, but it gives no access to a music player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the newest one with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**."
+      "pairing_uncertain_again": "The player's answer was lost, so pairing may have worked or not. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If the first one was made just now, remove it with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**.",
+      "no_player_again": "Pairing worked, but it gives no access to a music player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the newest one with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**."
     },
     "create_entry": {
       "default": "Paired. Approval usually lasts 30 days. The player's page in Home Assistant shows when it ends, and you get a reminder 7 days before."
@@ -108,7 +108,7 @@
         "step": {
           "confirm": {
             "title": "Cannot confirm your player",
-            "description": "The device at the saved address did not prove that it is {name}. Home Assistant sent it nothing and stopped connecting.\n\n- **Same address:** check the date and time on both devices, then select **Try again**.\n- **New address:** go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**.\n- **Player set up again from the start:** remove it from Home Assistant and add it as new.",
+            "description": "The device at the saved address did not prove that it is {name}. Home Assistant sent it nothing and stopped connecting.\n\n- **Same address:** check the date and time on both devices, then select **Try again**.\n- **New address:** go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**.\n- **Player set up again from the start:** remove it from Home Assistant and add it as new.",
             "submit": "Try again"
           }
         },
@@ -131,12 +131,12 @@
       }
     },
     "update_needed": {
-      "title": "{name} needs an update",
-      "description": "This version of Cassist is too old to use with Home Assistant. Update Cassist on the music computer. Then go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reload**."
+      "title": "Update Cassist for {name}",
+      "description": "Cassist on the music computer and Cassist in Home Assistant do not work together in these versions. Update both to the newest version. Then restart Home Assistant."
     },
     "no_connection": {
       "title": "No connection to {name} for a day or more",
-      "description": "Home Assistant has had no working connection to {name} for a day or more. It keeps trying, and this message goes away by itself when the connection works.\n\n- Check that the music computer is on, the player is running and both are on your network.\n- If the player has a new address, go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**.\n\nIf you turned the player off on purpose, you can ignore this message."
+      "description": "Home Assistant has had no working connection to {name} for a day or more. It keeps trying, and this message goes away by itself when the connection works.\n\n- Check that the music computer is on, the player is running and both are on your network.\n- If the player has a new address, go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**.\n\nIf you turned the player off on purpose, you can ignore this message."
     },
     "pairings_unreadable": {
       "title": "Old Cassist pairings may be left on the player",
@@ -180,7 +180,7 @@
         "step": {
           "confirm": {
             "title": "Check for a leftover pairing",
-            "description": "Pairing {name} again was not finished, so the player may have a pairing that nobody uses. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If a pairing was made when you tried to pair again, remove it with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. When it is removed, or if there is none, select **Done**.\n\nTo pair again, go to **Settings > Devices & services > Cassist**, open the three dots next to the player and select **Reconfigure**.",
+            "description": "Pairing {name} again was not finished, so the player may have a pairing that nobody uses. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If a pairing was made when you tried to pair again, remove it with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. When it is removed, or if there is none, select **Done**.\n\nTo pair again, go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**.",
             "submit": "Done"
           }
         }
@@ -240,7 +240,7 @@
           "reconnecting": "No connection. Check that the player is on",
           "pair_again": "No access. Pair again",
           "not_confirmed": "Not connected. See Repairs",
-          "update_needed": "Too old. Update Cassist on the music computer",
+          "update_needed": "Cassist versions do not match. Update both",
           "no_answer": "No answer. Check the player, then reload Cassist",
           "failed_missing": "File is gone. Choose another",
           "failed_no_permission": "File may not be read. Change its permissions",
@@ -281,7 +281,7 @@
       "message": "Not done. The player is not ready. Check that the music computer is on and the player is running."
     },
     "view_only": {
-      "message": "Not done. This pairing is view only. To get control, run {pair_command} on the music computer. Then go to Settings > Devices & services > Cassist, open the three dots next to the player, select Reconfigure and enter the new code."
+      "message": "Not done. This pairing is view only. To get control, run {pair_command} on the music computer. Then go to Settings > Devices & services > Cassist, open the upper three dots beside the player's name, select Reconfigure and enter the new code."
     },
     "nothing_playing": {
       "message": "Nothing is playing. Choose music with Browse media."
@@ -341,7 +341,7 @@
       "message": "The saved pairing is missing. Pair again with a new code."
     },
     "pairing_unreadable": {
-      "message": "Home Assistant could not read or save its pairings with Cassist players, so it did not connect. Try these in order. 1. Check that the disk of Home Assistant works and is not full. Then go to Settings > Devices & services > Cassist, open the three dots next to the player and select Reload. 2. If you went back to an older version of Home Assistant or Cassist, update it again. 3. Remove all Cassist players from Home Assistant, then add them again with new codes. Names, history and automations may need fixing afterwards. 4. Only if nothing else helps, restore a backup of Home Assistant. It can bring back an old pairing that no longer works."
+      "message": "Home Assistant could not read or save its pairings with Cassist players, so it did not connect. Try these in order. 1. Check that the disk of Home Assistant works and is not full. Then go to Settings > Devices & services > Cassist, open the upper three dots beside the player's name and select Reload. 2. If you went back to an older version of Home Assistant or Cassist, update it again. 3. Remove all Cassist players from Home Assistant, then add them again with new codes. Names, history and automations may need fixing afterwards. 4. Only if nothing else helps, restore a backup of Home Assistant. It can bring back an old pairing that no longer works."
     }
   },
   "common": {

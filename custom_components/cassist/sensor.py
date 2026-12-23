@@ -9,6 +9,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from ._player_types import PlayerState
 from .entity import CassistEntity, PlayerEntry
@@ -90,14 +91,14 @@ class StatusSensor(CassistEntity, SensorEntity):
 
 
 class ApprovalSensor(CassistEntity, SensorEntity):
-    """When the approval ends."""
+    """The day the approval ends. For a time, Home Assistant shows only "Next month"."""
 
-    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_device_class = SensorDeviceClass.DATE
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, entry: PlayerEntry) -> None:
         super().__init__(entry, "approval_ends")
 
     def _read(self) -> Hashable:
-        self._attr_native_value = self._runtime.expires
+        self._attr_native_value = dt_util.as_local(self._runtime.expires).date()
         return self._attr_native_value
