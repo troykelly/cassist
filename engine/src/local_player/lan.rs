@@ -1133,9 +1133,6 @@ fn health_names(health: &PairingHealth, paired: usize, stuck: bool) -> Vec<Strin
     .collect()
 }
 
-/// Whether `aplay` talks to the sound card itself. A sound server can load modules
-/// for its clients, which run without any limits. What `default` means depends on
-/// the system, so it does not count.
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }

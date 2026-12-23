@@ -1260,7 +1260,7 @@ fn network_control_is_never_on_beside_an_output_without_limits() {
         assert_off(&fixture, "lan_sound_not_direct");
     }
 
-    // One that outlives its player.
+    // The last of these players is killed, and its output stays, without limits.
     let aplay = fs::read(fixture.path("aplay")).unwrap();
     let stay = r#"#!/usr/bin/perl
 exec '/usr/bin/perl', '-e', 'sleep 300', 'ROOT/stays';
@@ -1270,6 +1270,13 @@ exec '/usr/bin/perl', '-e', 'sleep 300', 'ROOT/stays';
     fs::write(fixture.path("aplay"), stay).unwrap();
     fixture.track("evil.flac", LONG);
     let left = Stayed::after(&mut fixture);
+    // It has no filter but those that the tests run under themselves.
+    let filters = |process: &str| -> Vec<String> {
+        let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+        let lines = status.lines().filter(|line| line.starts_with("Seccomp"));
+        lines.map(str::to_owned).collect()
+    };
+    assert_eq!(filters(&left.0.to_string()), filters("self"));
     fs::write(fixture.path("aplay"), aplay).unwrap();
     fixture.start();
     assert_off(&fixture, "state_directory_not_ready");

@@ -437,11 +437,16 @@ It prints one line and ends with exit code 0:
 more. It does not start `ffmpeg` or `aplay`, so it does not show that they work with their
 limits. Other programs may rely on exactly these keys: any change gets another `schema`.
 
-Only a system that can never limit a program plays music without limits although `--state` is
-given: `lan_helpers_not_protected`. That is any processor other than 64-bit ARM and x86-64, or
-a kernel or container that refuses such a filter. If the player cannot close a state folder
-with a key there, no music plays at all, and `status` says `lan_key_unprotected` and how to
-get music back.
+In two cases music plays without limits although `--state` is given. Network control is off in
+both:
+
+- `lan_helpers_not_protected`: neither program has limits, because this system can never limit
+  one. That is any processor other than 64-bit ARM and x86-64, or a kernel or container that
+  refuses such a filter.
+- `lan_sound_not_direct`: `aplay` has none, because the device does not begin with `plughw:`.
+
+If the player cannot close a state folder with a key there, no music plays at all, and `status`
+says `lan_key_unprotected` and how to get music back.
 
 **Without limits, a damaged music file can read a key that is already there.** That goes for
 every start without `--state`, and for `lan_helpers_not_protected`. With `lan_sound_not_direct`,
