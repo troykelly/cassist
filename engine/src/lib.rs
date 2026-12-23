@@ -21,6 +21,7 @@ pub mod lan_service;
 #[cfg(target_os = "linux")]
 pub mod local_player;
 mod network_pcm;
+pub mod osc;
 pub mod private_engine;
 pub mod processing;
 pub mod rtp;
