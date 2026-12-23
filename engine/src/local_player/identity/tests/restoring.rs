@@ -149,6 +149,37 @@ fn a_crash_at_any_step_never_leads_to_a_new_key() {
     }
 }
 
+/// A power cut can take back whatever was not synced, although it was seen. So a
+/// second run has to sync both folders itself before it removes the mark.
+#[test]
+fn nothing_is_trusted_that_a_power_cut_could_take_back() {
+    let backup = Backup::new();
+    for with_pairings in [true, false] {
+        fault::start(None);
+        backup.run(&Synthetic::new(), with_pairings).unwrap();
+        let steps = fault::finish();
+        for at in 0..steps.len() {
+            let state = Synthetic::new();
+            fault::start(Some((at, Fault::DieAfter)));
+            assert!(backup.run(&state, with_pairings).is_err());
+            fault::finish();
+            let had_key = inside(&state).0.is_some();
+            fault::start(None);
+            backup.run(&state, with_pairings).unwrap();
+            let second = fault::finish();
+            // The mark goes only after both folders were synced again.
+            let unmarked = second
+                .iter()
+                .rposition(|&step| step == Step::RemoveTemporary);
+            let before = &second[..unmarked.unwrap_or(0)];
+            let synced = before.iter().filter(|&&step| step == Step::SyncDirectory);
+            if had_key && unmarked.is_some() {
+                assert!(synced.count() >= 2, "{at}: {second:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_failure_at_any_step_is_reported_and_can_be_repeated() {
     let backup = Backup::new();
@@ -246,6 +277,34 @@ fn an_unfinished_restore_goes_on_only_as_it_began() {
     assert_eq!(state.key(), None);
     backup.run(&state, true).unwrap();
     assert!(start(&state).is_ok());
+}
+
+/// Someone tries another backup first, or moved the pairings away.
+#[test]
+fn a_folder_with_the_key_is_always_closed_and_says_what_is_missing() {
+    let backup = Backup::new();
+    let state = Synthetic::new();
+    backup.run(&state, true).unwrap();
+    state.mode("", RESTORING);
+    let mut other = Backup::new();
+    other.id = [8; 32];
+    assert_eq!(other.run(&state, true), Err(Error::KeyExists));
+    assert_eq!(mode(&state), 0o400);
+    state.mode("", 0o700);
+    fs::rename(state.path("pairings"), state.path("pairings-old")).unwrap();
+    let again = backup.run(&state, true);
+    assert_eq!(again, Ok(Restored::FinishedWithoutPairings));
+    assert_eq!(mode(&state), 0o400);
+}
+
+/// A crash can leave a whole key under the name of the temporary file.
+#[test]
+fn half_a_restore_is_shut_in_too() {
+    let state = Synthetic::new();
+    fs::create_dir(state.path("identity")).unwrap();
+    fs::write(state.path("identity/new.tmp"), "synthetic key").unwrap();
+    assert!(keep_shut(&state.path(""), drop).1);
+    assert_eq!(mode(&state), 0o400);
 }
 
 /// An older player ignores the mark, and may have removed a device since.

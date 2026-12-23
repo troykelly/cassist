@@ -875,7 +875,8 @@ damaged music file could reach the player's key until this is solved.",
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
 2. Run the same \"player restore\" command again, with the same backup file and
-   the same choice. It goes on where it stopped.
+   the same choice. It goes on where it stopped. If it refuses each time, run
+   chmod 700 FOLDER, where FOLDER is what the option --state names, and try again.
 3. Start the player.
    With the installer's service: systemctl --user start cassist-player",
             ),

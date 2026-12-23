@@ -42,10 +42,12 @@ pub(in crate::local_player) struct Restore<'a> {
 pub(in crate::local_player) enum Restored {
     /// Those of the backup, or none.
     FromBackup,
-    /// Those that were there. They are newer.
+    /// Those that were there. Usually, they are newer.
     Kept,
     /// This key is there already. At most a mark was left, and nothing else changed.
     Finished,
+    /// The same, but no pairings are there, although they were asked for.
+    FinishedWithoutPairings,
 }
 
 pub(super) fn is_marked(pairings: &OwnedFd) -> Result<bool, Error> {
@@ -141,8 +143,9 @@ impl Restore<'_> {
         let found = match self.look(&state, owner) {
             Ok(found) => found,
             Err(error) => {
-                // With a key in it, a helper must not find it open.
-                let after = if look == OPEN { CLOSED } else { before };
+                // With a key in it, a helper must not find it open, and nothing
+                // is left to restore.
+                let after = if holds_key(&state) { CLOSED } else { before };
                 let _ = set_mode(&state, after);
                 return Err(error);
             }
@@ -153,7 +156,10 @@ impl Restore<'_> {
             if let Some(pairings) = found.pairings {
                 unmark(&pairings, owner)?;
             }
-            return Ok(Restored::Finished);
+            return Ok(match self.with_pairings && !found.has_stored {
+                true => Restored::FinishedWithoutPairings,
+                false => Restored::Finished,
+            });
         }
 
         // From here on until the end, no player makes a key.
@@ -195,7 +201,7 @@ impl Restore<'_> {
         set_mode(&state, CLOSED)?;
         sync_state(&state)?;
         unmark(&pairings, owner)?;
-        Ok(match found.is_newer {
+        Ok(match found.is_other {
             true => Restored::Kept,
             false => Restored::FromBackup,
         })
@@ -205,6 +211,11 @@ impl Restore<'_> {
     fn look(&self, state: &File, owner: u32) -> Result<Found, Error> {
         let identity = open_folder(state, "identity", owner)?;
         let pairings = open_folder(state, "pairings", owner)?;
+        // An earlier attempt may have stopped just before this. What is only seen
+        // here could be gone after a power cut, and the mark goes because of it.
+        for folder in [&identity, &pairings].into_iter().flatten() {
+            step(Step::SyncDirectory, || fsync(folder))?;
+        }
         let read = |folder: &Option<OwnedFd>, name| match folder {
             Some(folder) => read_private(folder, name, owner, MAX_FILE),
             None => Ok(None),
@@ -219,14 +230,15 @@ impl Restore<'_> {
             }
             // They would stay, so this choice would not do what it says.
             let stored = pairings.as_ref().map(|folder| read_pairings(folder, owner));
-            if !self.with_pairings && stored.transpose()?.flatten().is_some() {
+            let has_stored = stored.transpose()?.flatten().is_some();
+            if !self.with_pairings && has_stored {
                 return Err(Error::PairingsPresent);
             }
             return Ok(Found {
                 is_finished: true,
                 is_marked: true,
-                has_stored: true,
-                is_newer: false,
+                has_stored,
+                is_other: false,
                 pairings,
             });
         }
@@ -248,7 +260,7 @@ impl Restore<'_> {
             is_marked: mark.is_some(),
             has_stored: stored.is_some(),
             // Those of an earlier attempt are the same.
-            is_newer: stored.is_some_and(|stored| Some(stored.as_slice()) != self.pairings),
+            is_other: stored.is_some_and(|stored| Some(stored.as_slice()) != self.pairings),
             pairings,
         })
     }
@@ -260,7 +272,7 @@ struct Found {
     is_marked: bool,
     has_stored: bool,
     /// There are pairings that are not those of the backup.
-    is_newer: bool,
+    is_other: bool,
     pairings: Option<OwnedFd>,
 }
 

@@ -402,7 +402,12 @@ fn refuses_folders_that_are_not_private() {
         for mode in [0o755, 0o750, 0o701, 0o1700, 0o000] {
             let state = Synthetic::seeded();
             state.mode(name, mode);
-            state.fails(Error::UnsafeDirectory);
+            // An unfinished restore leaves the outer folder like that.
+            let expected = match (name, mode) {
+                ("", restore::RESTORING) => Error::RestoreUnfinished,
+                _ => Error::UnsafeDirectory,
+            };
+            state.fails(expected);
             state.mode(name, 0o700);
         }
         let state = Synthetic::seeded();

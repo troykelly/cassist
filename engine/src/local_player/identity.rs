@@ -44,7 +44,7 @@ use std::{
     fs::{File, Permissions, TryLockError},
     net::IpAddr,
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
             ffi::OsStringExt,
             fs::{MetadataExt, PermissionsExt},
@@ -763,8 +763,9 @@ fn changed_at(state: &File) -> Result<(i64, i64), Error> {
 }
 
 /// Whether a player ever made a key here. Also `true` if that cannot be told.
-fn holds_key(state: &OwnedFd) -> bool {
-    [KEY, CERTIFICATE].iter().any(|name| {
+fn holds_key(state: &impl AsFd) -> bool {
+    // The last one can hold a whole key after a crash.
+    [KEY, CERTIFICATE, TEMPORARY].iter().any(|name| {
         let path = Path::new("identity").join(name);
         let found = fstatat(state, &path, AtFlags::AT_SYMLINK_NOFOLLOW);
         !matches!(found, Err(Errno::ENOENT | Errno::ENOTDIR))
