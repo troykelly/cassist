@@ -88,7 +88,7 @@ final class PlayerRuntime {
     private CompletableFuture<Void> closing;
     /** An attempt is under way: it waits for the old connection, opens one, or registers a watch. */
     private boolean trying;
-    private boolean opening;
+    private Player.Opening opening;
     /** The final state from which the user asked for this attempt, or null. */
     private Access askedFrom;
     private boolean watched;
@@ -153,9 +153,7 @@ final class PlayerRuntime {
         lane(() -> {
             if (started) return;
             started = true;
-            if (trying) { // stop() cannot recall an attempt, so this one goes on
-                access = Access.CONNECTING;
-            } else if (access == Access.CONNECTING || access == Access.WAITING) {
+            if (access == Access.CONNECTING || access == Access.WAITING) {
                 long left = notBefore == null ? 0 : notBefore - now();
                 if (left > 0) {
                     access = Access.WAITING;
@@ -168,7 +166,7 @@ final class PlayerRuntime {
         });
     }
 
-    /** The app is hidden, or the pairing is being removed. Leaves no timer and no connection. */
+    /** The app is hidden, or the pairing is being removed. Leaves no timer, and soon no connection. */
     void stop() {
         lane(() -> {
             if (!started) return;
@@ -176,11 +174,15 @@ final class PlayerRuntime {
             guard.tick();
             retry.clear();
             forgetWatch();
-            if (!opening) trying = false;
+            trying = false;
             dropLink();
             if (askedFrom != null) access = askedFrom; // only the user may try this again
             else if (access == Access.LIVE) access = Access.CONNECTING;
-            if (!trying) askedFrom = null;
+            askedFrom = null;
+            if (opening != null) { // the next one waits until this has ended
+                events = null;
+                opening.cancel().run();
+            }
         });
     }
 
@@ -202,9 +204,7 @@ final class PlayerRuntime {
             if (engineNotBefore != null && engineNotBefore - now() > 0) {
                 // Then it is made as soon as that time is over. After stop() and start() too, but
                 // from a final state only if the user asks again.
-                access = Access.WAITING;
-                lastEarly = notBefore = engineNotBefore;
-                retry.set(millis(notBefore - now()), this::attempt);
+                waitForEngine();
                 return;
             }
             access = Access.CONNECTING;
@@ -288,32 +288,56 @@ final class PlayerRuntime {
         // If stop() cuts this attempt off, start() must not get around the delay.
         notBefore = lastDelay == 0 ? null : now() + lastDelay * 1_000_000;
         if (link != null) register();
-        else if (closing == null) open(); // otherwise closed() goes on: a controller has one connection
+        else if (closing == null && opening == null) open(); // otherwise the end of the old one goes on: a controller has one connection
     }
 
     private void open() {
-        opening = true;
         var mine = events = new LinkEvents();
-        CompletableFuture<Player.Link> attempt;
+        Player.Opening attempt;
         try {
             attempt = opener.open(mine);
         } catch (RuntimeException broken) { // a failed attempt like any other
-            opening = false;
             failed(broken);
             return;
         }
-        attempt.whenComplete((opened, error) -> lane(() -> {
-            opening = false;
-            if (error != null) {
-                failed(error);
-            } else if (!started) {
-                trying = false;
-                askedFrom = null;
-                close(opened);
-            } else {
-                opened(opened, mine);
-            }
+        opening = attempt;
+        attempt.link().whenComplete((opened, error) -> lane(() -> {
+            opening = null;
+            if (events != mine) cut(opened, error);
+            else if (error != null) failed(error);
+            else opened(opened, mine);
         }));
+    }
+
+    /** An attempt that stop() ended is over. It is no failure, but the engine can have asked for time. */
+    private void cut(Player.Link opened, Throwable error) {
+        if (error == null) {
+            close(opened);
+            return;
+        }
+        if (cause(error) instanceof Player.NotConnected refused && refused.retryAfterMs > 0) {
+            askedToWait(refused.retryAfterMs);
+            boolean later = notBefore == null || engineNotBefore - notBefore > 0;
+            if (trying || started && access == Access.WAITING && later) {
+                trying = false;
+                waitForEngine();
+            } else if (later) {
+                notBefore = engineNotBefore;
+            }
+        } else if (trying) {
+            open();
+        }
+    }
+
+    /** Plans the attempt that the user or start() wants, without a random part. */
+    private void waitForEngine() {
+        access = Access.WAITING;
+        lastEarly = notBefore = engineNotBefore;
+        retry.set(millis(notBefore - now()), this::attempt);
+    }
+
+    private static Throwable cause(Throwable failure) {
+        return failure instanceof CompletionException && failure.getCause() != null ? failure.getCause() : failure;
     }
 
     private void opened(Player.Link opened, LinkEvents mine) {
@@ -374,8 +398,7 @@ final class PlayerRuntime {
     /** Decide between waiting and stopping for good. */
     private void failed(Throwable failure) {
         trying = false;
-        Throwable error = failure instanceof CompletionException && failure.getCause() != null
-                ? failure.getCause() : failure;
+        Throwable error = cause(failure);
         if (error instanceof Player.RequestFailed refused) {
             if (refused.code.equals("not_found")) {
                 end(Access.REMOVED);
@@ -486,7 +509,7 @@ final class PlayerRuntime {
         closing = old.close();
         closing.whenComplete((nothing, error) -> lane(() -> {
             closing = null;
-            if (trying && !opening && link == null) open();
+            if (trying && opening == null && link == null) open();
         }));
     }
 
@@ -517,7 +540,7 @@ final class PlayerRuntime {
             lane(() -> {
                 if (events != this) return;
                 if (malformed) forgetState();
-                if (opening) dead = true;
+                if (opening != null) dead = true;
                 else if (trying || access == Access.LIVE) failed(new Player.RequestFailed("lost", 0));
                 else dropLink(); // the engine closed an idle connection; the delay goes on
             });
@@ -615,8 +638,7 @@ final class PlayerRuntime {
     }
 
     private void browseFailed(Throwable failure) {
-        Throwable error = failure instanceof CompletionException && failure.getCause() != null
-                ? failure.getCause() : failure;
+        Throwable error = cause(failure);
         BrowseResult result = BrowseResult.failed(
                 error instanceof Player.RequestFailed refused ? refused.code : null);
         if (result == BrowseResult.BROWSE_EXPIRED

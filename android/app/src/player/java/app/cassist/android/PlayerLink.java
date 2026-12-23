@@ -50,15 +50,16 @@ final class PlayerLink implements Player.Link {
             this.silence = silence;
         }
 
-        @Override public CompletableFuture<Player.Link> open(Player.Events events) {
+        @Override public Player.Opening open(Player.Events events) {
             var result = new CompletableFuture<Player.Link>();
             var network = binding.get();
-            thread("Cassist player").newThread(() -> connect(network, events, result)).start();
-            return result;
+            var socket = new WatchSocket();
+            thread("Cassist player").newThread(() -> connect(socket, network, events, result)).start();
+            return new Player.Opening(result, () -> socket.abandon(CLOSE_MS));
         }
 
-        private void connect(DirectLocalSession.Binding network, Player.Events events, CompletableFuture<Player.Link> result) {
-            var socket = new WatchSocket();
+        private void connect(WatchSocket socket, DirectLocalSession.Binding network, Player.Events events,
+                             CompletableFuture<Player.Link> result) {
             Player.NotConnected failure;
             try {
                 if (network == null) throw new IOException("No home network");

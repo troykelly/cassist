@@ -516,22 +516,42 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         nothingLeft();
     }
 
-    @Test public void aStopWhileOpeningClosesTheLateConnection() {
+    @Test public void aStopWhileOpeningEndsTheAttempt() {
         create(true).start();
         player.stop();
-        connect("one");
-        assertTrue(link.closing && link.watches.isEmpty());
+        assertTrue(opening().cancelled);
         nothingLeft();
+        access(Access.CONNECTING);
         player.start();
         assertEquals(2, openings.size());
         goLive();
+        link.lose();
+        assertEquals("that was no failure", 2000, delay());
     }
 
-    @Test public void aStartWhileOpeningGoesOnWithTheSameAttempt() {
+    @Test public void aConnectionThatComesAfterTheStopIsClosedFirst() {
+        cancelAtOnce = closeAtOnce = false;
+        create(true).start();
+        player.stop();
+        player.start();
+        assertEquals("one attempt at a time", 1, openings.size());
+        connect("one");
+        assertTrue(link.closing && link.watches.isEmpty());
+        assertEquals(1, openings.size());
+        link.closed.complete(null);
+        assertEquals(2, openings.size());
+        goLive();
+        closeAtOnce = true;
+    }
+
+    @Test public void aStartWaitsForTheEndOfTheCancelledAttempt() {
+        cancelAtOnce = false;
         create(true).start();
         player.stop();
         player.start();
         assertEquals(1, openings.size());
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertEquals(2, openings.size());
         goLive();
     }
 
@@ -576,14 +596,39 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         assertEquals(8000, delay());
     }
 
-    @Test public void anAttemptThatFailsAfterStopPlansNothing() {
-        create(true).start();
+    @Test public void anAttemptThatFailsAfterStopPlansNothingButKeepsTheTime() {
+        cancelAtOnce = false;
+        for (boolean startFirst : new boolean[]{false, true}) {
+            create(true).start();
+            int attempts = openings.size();
+            player.stop();
+            if (startFirst) player.start();
+            refuse(Refusal.UNAVAILABLE, 7000);
+            if (!startFirst) {
+                nothingLeft();
+                player.start();
+            }
+            access(Access.WAITING);
+            assertEquals(7000, delay());
+            assertEquals(attempts, openings.size());
+            advance(7000);
+            goLive();
+        }
+    }
+
+    @Test public void aLateWishOfTheEngineMovesThePlannedAttempt() {
+        live();
+        link.lose();
+        advance(delay());
+        cancelAtOnce = false;
         player.stop();
-        refuse(Refusal.UNAVAILABLE, 0);
-        nothingLeft();
         player.start();
         assertEquals(2000, delay());
-        assertEquals(1, openings.size());
+        refuse(Refusal.UNAVAILABLE, 30_000);
+        assertEquals(30_000, delay());
+        advance(30_000);
+        assertEquals(3, openings.size());
+        goLive();
     }
 
     @Test public void stopTakesBackATryThatOnlyTheUserMayMake() {
@@ -592,6 +637,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         advance(delay());
         refuse(Refusal.NOT_CONFIRMED, 0);
         player.retry();
+        cancelAtOnce = false;
         player.stop();
         access(Access.NOT_CONFIRMED);
         connect("one");

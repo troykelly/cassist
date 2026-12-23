@@ -303,6 +303,7 @@ public final class PlayerLinkTest {
         volatile boolean noticesSilence = true;
         volatile Runnable inSnapshot = () -> { };
         CompletableFuture<Player.Link> opening;
+        Runnable cancel;
         volatile Player.Link link;
 
         Client(Engine engine) throws IOException { this(engine.server.getLocalPort(), engine.identity.pin, SocketFactory.getDefault()); }
@@ -328,7 +329,9 @@ public final class PlayerLinkTest {
 
         void open() throws Exception {
             var opener = opener();
-            opening = on(() -> opener.open(this));
+            var attempt = on(() -> opener.open(this));
+            opening = attempt.link();
+            cancel = attempt.cancel();
         }
 
         /** The rules on top of the real connection. No delay ever ends here. */
@@ -654,6 +657,41 @@ public final class PlayerLinkTest {
         client.binding = null;
         client.open();
         client.refused(Refusal.UNAVAILABLE, 0);
+    }
+
+    @Test public void aCancelledOpeningSendsNoCredentials() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        client.open();
+        var raw = engine.accept();
+        assertEquals(22, raw.getInputStream().read()); // The engine is slow with TLS.
+        client.on(() -> { client.cancel.run(); return null; });
+        client.refused(Refusal.UNAVAILABLE, 0);
+        try { while (raw.getInputStream().read() >= 0) { /* The rest of the first message. */ } }
+        catch (SocketTimeoutException silent) { throw new AssertionError("The connection stays open", silent); }
+        catch (IOException reset) { /* Also an end. */ }
+    }
+
+    @Test public void aCancelledOpeningEndsSoonAfterTheCredentials() throws Exception {
+        var engine = new Engine(valid);
+        var client = new Client(engine);
+        client.open();
+        var peer = engine.handshake();
+        String request = peer.request();
+        client.on(() -> { client.cancel.run(); return null; });
+        peer.write(Peer.accepted(request)); // The engine holds a place now, and says no more.
+        client.refused(Refusal.UNAVAILABLE, 0);
+        assertEquals(List.of(), peer.rest());
+
+        client.open();
+        peer = engine.handshake();
+        request = peer.request();
+        client.on(() -> { client.cancel.run(); return null; });
+        peer.write(Peer.accepted(request));
+        peer.send(HELLO);
+        client.connected(); // So it can be closed politely.
+        client.end();
+        client.expect("close: done");
     }
 
     @Test public void silenceIsUnavailable() throws Exception {

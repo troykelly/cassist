@@ -55,6 +55,7 @@ final class WatchSocket implements AutoCloseable {
     private SSLSocket tls;
     private BufferedInputStream input;
     private OutputStream output;
+    private volatile boolean offered, abandoned; // The credentials may have left; nobody wants this any more.
     private long firstByteNanos;
     private int controlLimit, controls; // 0: no limit
     private long controlsSince;
@@ -217,7 +218,11 @@ final class WatchSocket implements AutoCloseable {
             byte[] upgrade = ("GET /v1/app HTTP/1.1\r\nHost: " + origin.authority() + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                     + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + SUBPROTOCOL
                     + "\r\nCassist-Local-Player: 1\r\nAuthorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
-            try { output.write(upgrade); } finally { java.util.Arrays.fill(upgrade, (byte) 0); }
+            offered = true;
+            try {
+                if (abandoned) throw new IOException("Socket cancelled");
+                output.write(upgrade);
+            } finally { java.util.Arrays.fill(upgrade, (byte) 0); }
             output.flush();
             acceptPlayer(key);
             controlLimit = 8;
@@ -226,6 +231,15 @@ final class WatchSocket implements AutoCloseable {
             close();
             throw bad;
         } finally { timeout.cancel(false); }
+    }
+
+    /**
+     * Ends an opening from another thread. If the credentials have left already, the engine may hold
+     * a place for this connection. So its answer may still come, for a short time.
+     */
+    void abandon(long millis) {
+        abandoned = true;
+        if (offered) expireAfter(millis); else close();
     }
 
     // Only our own checks of the certificate say that this is another engine. An alert or a hang-up
@@ -487,7 +501,8 @@ final class WatchSocket implements AutoCloseable {
     @Override public void close() {
         closed = true;
         var held = transport;
-        if (held != null) { held.close(); return; }
+        // Whoever comes second waits, so that the network is free for the next socket afterwards.
+        if (held != null) { synchronized (held) { held.close(); } return; }
         Socket socket = raw;
         if (socket != null) try { socket.close(); } catch (IOException ignored) { }
     }

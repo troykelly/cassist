@@ -30,6 +30,7 @@ class PlayerFixture {
     static final class Opening {
         final Player.Events events;
         final CompletableFuture<Player.Link> result = new CompletableFuture<>();
+        boolean cancelled;
         Opening(Player.Events events) { this.events = events; }
     }
 
@@ -108,6 +109,7 @@ class PlayerFixture {
     /** The opener throws this. */
     RuntimeException openerThrows;
     boolean closeAtOnce = true;
+    boolean cancelAtOnce = true;
     /** The link then answers before it returns. */
     Reply replyAtOnce;
     Snapshot watchAtOnce;
@@ -145,7 +147,11 @@ class PlayerFixture {
                 opening.result.cancel(false);
                 throw openerThrows;
             }
-            return opening.result;
+            return new Player.Opening(opening.result, () -> {
+                must("only an open attempt is cancelled", !opening.result.isDone());
+                opening.cancelled = true;
+                if (cancelAtOnce) opening.result.completeExceptionally(new NotConnected(Refusal.UNAVAILABLE, 0));
+            });
         };
         player = new PlayerRuntime(opener, around, () -> wasLive++, wall + 86_400_000L, live);
         player.observe(views::add);

@@ -129,8 +129,15 @@ final class Player {
         CompletableFuture<Void> close();
     }
 
+    /**
+     * @param link fails with NotConnected
+     * @param cancel ends the attempt soon, without credentials if they have not left yet. A link can
+     *               still come from it, and must then be closed. Only for the lane
+     */
+    record Opening(CompletableFuture<Link> link, Runnable cancel) { }
+
     interface Opener {
-        /** One attempt. Fails with NotConnected. */
-        CompletableFuture<Link> open(Events events);
+        /** One attempt. */
+        Opening open(Events events);
     }
 }
