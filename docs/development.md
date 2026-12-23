@@ -185,8 +185,33 @@ container (`--device /dev/kvm` and group access). Start `emulator -avd cassist
 -no-window -no-audio` and check `adb devices`. Do not nest virtualisation under
 emulation. On Apple Silicon use a host Android Studio ARM64 AVD or real device;
 run instrumented tests from that host. Prefer real devices for discovery and
-Cast. Generate the Gradle wrapper with the first Android project, then use
-`./gradlew lint test connectedCheck` with the appropriate SDK and device.
+Cast.
+
+`android/check-app` builds the app, runs lint and the JVM tests, and checks that the
+app has no library, and no permission or component that nobody asked for. It needs JDK 17 or
+later and `ANDROID_HOME` with platform 36 and build-tools 36.0.0. The Gradle wrapper and
+every file that Gradle downloads must match a recorded SHA-256. The
+[Android app job](../.github/workflows/android-app.yml) runs the same script.
+
+On ARM Linux, Gradle downloads its own `aapt2` for ARM, but the one in the SDK is for
+x86-64. The script needs one to read the finished APK. So unpack all of
+`aapt2-9.5.3-16666295-linux_arm64.jar` from Google Maven, make its `aapt2` executable, and
+set `CASSIST_AAPT2` to the path of that program.
+
+After a deliberate change of a version, record the new checksums and review them. This
+command records `aapt2` only for the system it runs on. Add the others by hand: Linux on
+x86-64, Linux on ARM, and macOS.
+
+```sh
+cd android
+./gradlew --write-verification-metadata sha256 :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+```
+
+The app has its sources in two places. `android/app/src/main/java` holds plain Java that
+compiles without Android resources, because the packaging probe below compiles every file
+there. `android/app/src/player` holds the manifest, the resources and all new code.
+The app is not usable yet: it cannot connect to a player. Its name in the repository,
+`example.synthetic.cassist`, is made up.
 
 The separate [diagnostic APK check](../android/native-build/README.md) is an
 packaging probe on a preprovisioned x86-64 runner. It is not an app build, a
