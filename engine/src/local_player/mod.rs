@@ -5,6 +5,7 @@
 
 mod audio;
 mod backup;
+mod capabilities;
 mod client;
 mod confine;
 mod confirm;
@@ -37,6 +38,9 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if command == Some(confine::MODE) {
         confine::run(args.skip(1));
     }
+    if command == Some(confine::PROBE) {
+        confine::probe(args.skip(1));
+    }
     match command {
         Some("backup") => return backup::command::run(args.skip(1)),
         Some("restore") => return backup::restore::run(args.skip(1)),
@@ -64,6 +68,12 @@ fn dispatch(mut args: impl Iterator<Item = OsString>) -> Result<(), Cow<'static,
         let options = serve_options(args)?;
         server::run(options, passed)?;
         return Ok(());
+    }
+    if command == "capabilities" {
+        return match args.next() {
+            None => Ok(capabilities::run()?),
+            Some(_) => Err(USAGE.into()),
+        };
     }
     let argument = args
         .next()

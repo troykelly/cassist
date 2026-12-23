@@ -408,6 +408,29 @@ The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
 with a real `ffmpeg` on Debian 12, on Debian 13 on x86-64, or on Raspberry Pi OS.
 
+To see whether both programs really get their limits on this computer, run this. It needs no
+running player, no key and no sound card, and changes nothing:
+
+```sh
+cassist-engine player capabilities
+```
+
+It prints one line and ends with exit code 0:
+
+```json
+{"schema":1,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}
+```
+
+| Key | `true` means |
+| --- | --- |
+| `lanListener` | This engine knows the option `--lan-listener` |
+| `helperLimits.decoder` | A program started just now with the limits of `ffmpeg` really had them |
+| `helperLimits.output` | The same with the limits of `aplay` |
+
+`false` also means that it could not be tried, or took longer than 4 seconds: then run it once
+more. It does not start `ffmpeg` or `aplay`, so it does not show that they work with their
+limits. Other programs may rely on exactly these keys: any change gets another `schema`.
+
 Only a system that can never limit a program plays music without limits although `--state` is
 given: `lan_helpers_not_protected`. That is any processor other than 64-bit ARM and x86-64, or
 a kernel or container that refuses such a filter. If the player cannot close a state folder

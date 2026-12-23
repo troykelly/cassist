@@ -226,4 +226,4 @@ impl Error {
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
 pub(super) use linux::{Player, MAX_POSITION_MS};
-pub(super) use process::try_limits;
+pub(super) use process::{have_limits, try_limits};

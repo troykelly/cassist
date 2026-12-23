@@ -26,12 +26,18 @@ use seccompiler::{
 use std::{
     collections::BTreeMap,
     ffi::OsString,
+    io::Write,
     os::{fd::RawFd, unix::process::CommandExt},
     process::{Command, ExitStatus},
 };
 
 /// The first argument after `player`. Not for owners, so it is in no help.
 pub(super) const MODE: &str = "confined-helper";
+
+/// The same for the program that looks at its limits from the inside.
+pub(super) const PROBE: &str = "confined-probe";
+/// How that ends if they are there. Nothing else here ends like this.
+const LIMITED: i32 = 42;
 
 /// Even if its file was replaced or removed since the player started.
 pub(super) const THIS_PROGRAM: &str = "/proc/self/exe";
@@ -81,6 +87,37 @@ pub(super) fn is_not_possible(status: ExitStatus) -> bool {
 /// Whether it had its limits, but there is no such program, or it cannot be run.
 pub(super) fn has_no_program(status: ExitStatus) -> bool {
     status.code() == Some(NOT_STARTED)
+}
+
+/// What makes the launcher look at its own limits, instead of starting a helper.
+pub(super) fn probe_arguments(kind: &str) -> Vec<String> {
+    let mut arguments = arguments(kind, &[]).to_vec();
+    arguments.extend([THIS_PROGRAM, "player", PROBE, kind].map(String::from));
+    arguments
+}
+
+pub(super) fn is_limited(status: ExitStatus) -> bool {
+    status.code() == Some(LIMITED)
+}
+
+/// Runs in the place of a helper, and ends with `LIMITED` only if this process has the
+/// limits of that kind. It tries a call that no helper may make, and one that tells the
+/// two kinds apart. The answer must be the one of the filter here: that of systemd, or
+/// of a container, has another number.
+pub(super) fn probe(mut args: impl Iterator<Item = OsString>) -> ! {
+    let refused = |error: std::io::Error| error.raw_os_error() == Some(libc::ENOSYS);
+    let no_socket = std::os::unix::net::UnixStream::pair().is_err_and(refused);
+    let device = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/null");
+    let kind = args.next();
+    let limited = match kind.as_ref().and_then(|kind| kind.to_str()) {
+        Some(DECODER) => device.is_err_and(refused),
+        Some(OUTPUT) => device.is_ok_and(|mut device| device.write_all(b"x").is_err_and(refused)),
+        _ => false,
+    };
+    std::process::exit(if no_socket && limited { LIMITED } else { 1 })
 }
 
 /// Takes the kind of helper, the player's process number, the lifelines with

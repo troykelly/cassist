@@ -191,6 +191,39 @@ fn is_not_possible(limit: Duration) -> bool {
     false
 }
 
+/// Whether helpers of these kinds really have their limits, tried out now. Starts
+/// neither `ffmpeg` nor `aplay`. Blocks for `limit` at most, and `false` also means that
+/// it took longer or could not be tried.
+pub(in crate::local_player) fn have_limits<const N: usize>(
+    kinds: [&str; N],
+    limit: Duration,
+) -> [bool; N] {
+    // Side by side. Whatever is left is killed.
+    let mut running = kinds.map(|kind| {
+        let mut launcher = command(Path::new(confine::THIS_PROGRAM));
+        launcher.args(confine::probe_arguments(kind));
+        launcher.stdin(Stdio::null()).stdout(Stdio::null());
+        launcher.spawn().ok().map(|child| Process(Some(child)))
+    });
+    let mut limited = [false; N];
+    let end = Instant::now() + limit;
+    loop {
+        for (process, limited) in running.iter_mut().zip(&mut limited) {
+            let status = process.as_mut().map(Process::exit_status);
+            if !matches!(status, Some(Ok(None))) {
+                *process = None;
+            }
+            if let Some(Ok(Some(status))) = status {
+                *limited = confine::is_limited(status);
+            }
+        }
+        if running.iter().all(Option::is_none) || Instant::now() >= end {
+            return limited;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn can_decode(ffmpeg: &Path, limit: Duration) -> bool {
     const SAMPLES: [(Format, &[u8]); 5] = [
         (Format::Flac, include_bytes!("silence/silence.flac")),

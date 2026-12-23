@@ -593,6 +593,58 @@ fn what_cannot_be_limited_is_not_started() {
     assert_eq!(status.signal(), Some(libc::SIGKILL));
 }
 
+fn engine(args: &[&str]) -> Command {
+    let mut command = Command::new(ENGINE);
+    command.arg("player").args(args);
+    command.env_clear().stdin(Stdio::null());
+    command
+}
+
+/// Byte for byte, because the installer and the release build read it. It needs neither
+/// a runtime folder nor anything else from its surroundings.
+#[test]
+fn capabilities_are_told_in_one_line() {
+    let output = engine(&["capabilities"]).output().unwrap();
+    let expected =
+        r#"{"schema":1,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}"#;
+    assert_eq!(text(&output), format!("{expected}\n"));
+    assert_eq!(output.stderr, b"");
+    assert!(output.status.success());
+
+    let output = engine(&["capabilities", "more"]).output().unwrap();
+    assert_eq!((text(&output), output.status.code()), ("", Some(1)));
+    assert_eq!(output.stderr, b"invalid_arguments\n");
+}
+
+/// Here it can start no other process, so nothing can be tried.
+#[test]
+fn capabilities_that_cannot_be_tried_are_not_claimed() {
+    let output = decoder("no-lifeline")
+        .args([ENGINE, "player", "capabilities"])
+        .output()
+        .unwrap();
+    let expected =
+        r#"{"schema":1,"lanListener":true,"helperLimits":{"decoder":false,"output":false}}"#;
+    assert_eq!(text(&output), format!("{expected}\n"));
+    assert!(output.status.success());
+}
+
+/// So `capabilities` cannot take one kind for the other, or none for either.
+#[test]
+fn a_probe_recognises_only_its_own_limits() {
+    const LIMITED: Option<i32> = Some(42);
+    let probe = |kind| ["player", "confined-probe", kind];
+    for kind in ["decoder", OUTPUT] {
+        let free = Command::new(ENGINE).args(probe(kind)).status().unwrap();
+        assert_eq!(free.code(), Some(1), "{kind}");
+        for limits in ["decoder", OUTPUT] {
+            let mut launcher = helper(limits, std::process::id(), "no-lifeline");
+            let status = launcher.arg(ENGINE).args(probe(kind)).status().unwrap();
+            assert_eq!(status.code() == LIMITED, kind == limits, "{kind} {limits}");
+        }
+    }
+}
+
 /// A shell stands in for the player. Its helper tries to stay, and the next
 /// player must not get the lock while any of them is left.
 #[test]
