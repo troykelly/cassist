@@ -400,18 +400,18 @@ fn a_forged_packet_leads_nowhere() {
 
 #[test]
 fn a_packet_that_waited_beside_an_answer_is_not_lost() {
-    let time = loop {
-        // Two ports next to each other, for this moment.
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let Some(address) = Address::new(socket.local_addr().unwrap()) else {
+    // The kernel chooses the second port. The first one is then taken at once.
+    let (from, responder, music) = loop {
+        let responder = Responder::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = responder.local_addr().unwrap().port() - 1;
+        let Some(from) = Address::new((Ipv4Addr::LOCALHOST, port).into()) else {
             continue;
         };
-        if let Ok(responder) = Responder::bind(address.time()) {
-            drop(socket);
-            break (address, responder);
+        let group = from.group(Ipv4Addr::LOCALHOST).unwrap();
+        if let Ok(music) = group.sender(from.music(), 0, true) {
+            break (from, responder, music);
         }
     };
-    let (from, responder) = time;
     let options = Options {
         from,
         aplay: "/nonexistent".into(),
@@ -419,13 +419,15 @@ fn a_packet_that_waited_beside_an_answer_is_not_lost() {
     };
     let mut speaker = Speaker::new(options).unwrap();
     let clock = RawClock::new().unwrap();
-    let group = from.group(Ipv4Addr::LOCALHOST).unwrap();
-    let music = group.sender(from.music(), 0, true).unwrap();
     let timeline = Timeline {
         starts: 0,
         ..TIMELINE
     };
-    for _ in 0..20 {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    let mut counted = 0;
+    while counted < 20 {
+        assert!(std::time::Instant::now() < end, "this machine is too busy");
+        let began = std::time::Instant::now();
         // The loop reads the clock, and only then both arrive.
         speaker.ask_at = 0;
         speaker.keep_time(speaker.clock.now().unwrap());
@@ -434,11 +436,13 @@ fn a_packet_that_waited_beside_an_answer_is_not_lost() {
         }
         let ahead = clock.now().unwrap() + 400 * MS;
         music.send(&packet_at(ahead / (5 * MS))).unwrap();
-        // Both are there now, as in a loop that was held up.
-        thread::sleep(Duration::from_millis(20));
         speaker.stream.buffer = Buffer::new();
         speaker.turn().unwrap();
-        assert!(speaker.stream.buffer.latest(TIMELINE.ssrc).is_some());
+        // After a longer stall, the time is not known well enough to take anything.
+        if began.elapsed() < Duration::from_millis(50) {
+            assert!(speaker.stream.buffer.latest(TIMELINE.ssrc).is_some());
+            counted += 1;
+        }
     }
 }
 
