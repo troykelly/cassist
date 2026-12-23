@@ -192,7 +192,8 @@ miss it. Whoever has a copy of the key can pretend to be this player.
 A new version has about 45 seconds to prove itself: one process must answer as
 healthy for 10 seconds without restarting. A busy answer counts neither way and
 is asked again. A player that reports `failed` right after starting is not
-healthy. If the version does not pass, the previous version and settings are put
+healthy, and neither is one that cannot list the music folder. An empty folder is fine.
+If the folder does not answer in time, the tool says so and changes nothing back. If the version does not pass, the previous version and settings are put
 back, and the new build is removed. A failed first install removes the service.
 
 Before `install` or `upgrade` changes anything, short-lived services with the same
@@ -317,6 +318,9 @@ It does **not** protect against
   others on request, that is a way out;
 - a sound server, if you allow one: see [Sound](#sound);
 - signals: it can stop, slow down or disturb your other programs;
+- making a set-user-ID file in its own temporary folders or in `$XDG_RUNTIME_DIR/cassist`.
+  systemd could forbid that, but only together with the way in which the player opens
+  music safely. Inside the service such a file gains nothing;
 - recording: a sound card that can record is within its reach;
 - a drive mounted later, even inside the music folder: it stays writable to the
   service until the service restarts;

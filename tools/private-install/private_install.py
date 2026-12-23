@@ -93,12 +93,16 @@ IPC = ('shmget', 'shmat', 'shmdt', 'shmctl', 'semget', 'semop', 'semtimedop', 's
 # network of its own hides the sockets that have no file. Naming single paths to block
 # instead would always miss some, and can stop the service: systemd fails on a link
 # into a folder that this user may not open.
+# Not RestrictSUIDSGID=yes: systemd then blocks openat2() altogether, because it cannot
+# look into its arguments, and the player opens every music file with it. No installed
+# player could play. NoNewPrivileges stays, so set-user-ID files gain nothing in here.
+BLOCKS_MUSIC = 'RestrictSUIDSGID=yes'
 SANDBOX = ('NoNewPrivileges=yes', 'PrivateUsers=yes', 'ProtectSystem=strict', 'ProtectHome=read-only',
            'PrivateNetwork=yes', 'TemporaryFileSystem=/tmp:mode=0700', 'TemporaryFileSystem=/var/tmp:mode=0700',
            'TemporaryFileSystem=/run:mode=0755,ro', 'TemporaryFileSystem=%t:mode=0700,ro',
            'TemporaryFileSystem=/dev:mode=0755,ro', 'TemporaryFileSystem=/dev/shm:mode=0700',
            'BindPaths=/dev/null /dev/zero /dev/full /dev/random /dev/urandom',
-           'LockPersonality=yes', 'RestrictSUIDSGID=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
+           'LockPersonality=yes', 'RestrictNamespaces=yes', 'RestrictAddressFamilies=AF_UNIX',
            'LimitCORE=0',
            'SystemCallArchitectures=native', 'SystemCallFilter=@system-service',
            'SystemCallFilter=~' + ' '.join(IO_URING), 'SystemCallFilter=~' + ' '.join(IPC),
@@ -128,7 +132,7 @@ SOUND = {'direct': (('BindPaths=-/dev/snd',), ()),
 # also checks SystemCallFilter, which systemd reports as a long list.
 RELIED_ON = {
     **{name: ('yes',) for name in (
-        'NoNewPrivileges', 'PrivateUsers', 'PrivateNetwork', 'LockPersonality', 'RestrictSUIDSGID',
+        'NoNewPrivileges', 'PrivateUsers', 'PrivateNetwork', 'LockPersonality',
         'RestrictNamespaces', 'RuntimeDirectoryPreserve')},
     'TemporaryFileSystem': (),  # See in_place().
     'ProtectSystem': ('strict',), 'ProtectHome': ('read-only', 'yes', 'tmpfs'),
@@ -152,7 +156,8 @@ WITH_DENIED = {'@aio', '@ipc', '@system-service', '@known', *IO_URING, *IPC}
 # Tries, in the sandbox, what must be refused. Each attempt is harmless and also fails
 # where the kernel or a container refuses it anyway; only success counts, or for
 # io_uring EFAULT, its answer when it is not blocked. An argument is the network
-# outside, which the service cannot find out by itself.
+# outside, which the service cannot find out by itself. The last one must work: it is
+# openat2(), with the flags that the player uses to open music.
 PROBE = '''import ctypes, errno, os, socket, sys
 c = ctypes.CDLL(None, use_errno=True)
 if str(os.stat("/proc/self/ns/net").st_ino) in sys.argv[1:]: sys.exit(79)
@@ -165,10 +170,8 @@ if i >= 0: c.shmctl(i, 0, None); sys.exit(88)
 if c.unshare(0x10000000) == 0: sys.exit(87)
 if c.ptrace(0, 0, None, None) == 0: sys.exit(71)
 if c.personality(0x40000) >= 0: sys.exit(71)
-m = os.memfd_create("x")
-try: os.fchmod(m, 0o4700)
-except OSError: pass
-else: sys.exit(85)'''
+h = (ctypes.c_uint64 * 3)(os.O_DIRECTORY | os.O_CLOEXEC, 0, 14)
+if c.syscall(437, os.open("/", os.O_RDONLY), b".", h, 24) < 0: sys.exit(98)'''
 # Takes the player's place when a change with network control is tried. $1 is the player's
 # program. It starts a program with the player's own limits for ffmpeg, as the player
 # does, and tries what a taken-over one would. Each attempt must work without the limits,
@@ -248,7 +251,7 @@ CHECK = '; '.join((
     'grep -q "^NoNewPrivs:.*1$" /proc/self/status || exit 85',
     'grep -q "^Seccomp:.*2$" /proc/self/status || exit 71',
     'timeout -k 1 15 python3 -I -S -c "$7" >/dev/null 2>&1; c=$?; '
-    'case $c in 0) ;; 71|75|8[5678]) exit $c ;; *) exit 89 ;; esac',
+    'case $c in 0) ;; 71|75|8[678]|98) exit $c ;; *) exit 89 ;; esac',
     'timeout -k 1 15 "$4" -version </dev/null >/dev/null 2>&1 || exit 73',
     'timeout -k 1 15 "$5" --version </dev/null >/dev/null 2>&1 || exit 74'))
 CHECK_NAME = 'cassist-check'
@@ -304,6 +307,8 @@ CHECK_FAILURES = {
          'not possible'),
     96: 'the service could write to an empty folder that takes the place of the home folders, which must be read-only',
     97: 'the service could write to the install folder, so its file protection is not in force',
+    98: ('the service cannot open music files the way the player does. Either Linux is older than 5.6, or another '
+         'systemd file sets RestrictSUIDSGID=yes'),
     126: 'the player or another program of the service cannot be run (exit {})',
     127: 'the player or another program of the service is missing (exit {})',
     203: 'the service could not run its program (exit {})',
@@ -722,6 +727,7 @@ class Installer:
         self.command = Path(self.home or '/') / '.local/bin' / BINARY
         self.removing = False
         self.explained = ''
+        self.listed = None  # Whether the player showed any music, see music_failure().
         self.proof = ''  # What the last look at the port has shown, see port_doubt().
         self.proven = False  # Whether a service file of ours names this install folder.
         self.newer_command = None  # From the record of a newer version.
@@ -1377,6 +1383,8 @@ class Installer:
             return ''
         if section != '[Service]':
             return 'unsure'
+        if name == 'RestrictSUIDSGID' and value.lower() in ('no', 'false', 'off', '0', 'n', 'f'):
+            return ''
         if name in RELIED_ON:  # drop_ins() already compared what is in force.
             return '' if in_place(name, in_force.get(name), self.run_folder) else 'unsure'
         if name in ('ExecStartPre', 'ExecCondition') and value:  # Then the player is not the first command.
@@ -2061,11 +2069,43 @@ class Installer:
             if good:
                 since = self.clock() if since is None else since
                 if self.clock() - since >= self.stable_seconds:
-                    return ''
+                    return self.music_failure(entry, deadline)
                 reason = f'the player did not stay healthy for {self.stable_seconds:g} seconds'
             if self.clock() >= deadline:
                 return reason
             self.sleep(self.poll_seconds)
+
+    def music_failure(self, entry, deadline=0):
+        """Why the running player cannot read its music folder, or ''. Playing itself is not tested.
+
+        An empty folder, a slow drive and one that was just removed are no fault of the
+        version, so they are said, and nothing is undone for them.
+        """
+        while True:
+            code, out, err = self.run([str(self.binary(entry)), 'player', 'list'], self.status_seconds)
+            error = err.split('\n')[0].strip()
+            if code == 0:
+                self.listed = bool(out.strip())
+                if not self.listed:
+                    self.say('The music folder is empty, or holds nothing that the player can show.')
+                return ''
+            if code is not None and error not in BUSY or self.clock() >= deadline:
+                break
+            self.sleep(self.poll_seconds)
+        if code is None or error in BUSY:
+            self.say('The player did not read the music folder in time, so it is not known whether it can. '
+                     'Try: cassist-engine player list')
+            return ''
+        if entry['mount'] and not self.is_drive(entry['mount']):
+            self.say('The drive with the music is not there now, so it could not be read.')
+            return ''
+        cause = {
+            'unsupported_kernel': 'something keeps the service from opening files the way the player does: '
+                                  + CHECK_FAILURES[98],
+            'permission_denied': 'this user may not read it',
+            'library_io': 'the drive or the file system reports an error'}.get(
+                error, 'the player says ' + (shown(error[:80]) or 'nothing'))
+        return f'the player runs, but cannot read the music folder: {cause}'
 
     def apply(self, entry, strict=False):
         lan, why = self.lan_verdict(entry)
@@ -2360,6 +2400,13 @@ class Installer:
         """Whether the installed service file starts the player with network control."""
         try:
             return '"--lan-listener"' in self.unit.read_text()
+        except (OSError, ValueError):
+            return False
+
+    def blocks_music(self):
+        """Whether the installed service file is from before a setting was removed that blocked every music file."""
+        try:
+            return BLOCKS_MUSIC in self.unit.read_text().splitlines()
         except (OSError, ValueError):
             return False
 
@@ -3407,6 +3454,13 @@ class Installer:
             elif stale is None:
                 self.say('It could not be told whether the player still reaches its sound output. If there is no '
                          f'sound, restart the player: systemctl --user restart {UNIT}')
+            if self.blocks_music():
+                problems.append('This service was installed with a setting that keeps the player from opening any '
+                                f'music file ({BLOCKS_MUSIC}). Run upgrade, or install again, to renew it.')
+            elif good and player['state'] != 'failed':
+                failure = self.music_failure(active, deadline)
+                if failure:
+                    problems.append(f'{failure[0].upper()}{failure[1:]}.')
             missing = self.missing_protection()
             if missing:
                 self.say(f'This service was installed without some protection that this version of the tool adds '

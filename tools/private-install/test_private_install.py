@@ -111,8 +111,13 @@ address_changed identity_key_created lan_service_failed pairing_directory_in_use
 NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake_case', 'ended', 's'}
 ENGINE = r'''#!/bin/sh
 # {label}
-[ "$*" = "player status" ] || exit 64
+[ "$*" = "player status" ] || [ "$*" = "player list" ] || exit 64
 [ -e {active} ] || {{ echo not_running >&2; exit 1; }}
+if [ "$2" = list ]; then
+  if [ -e {active}-list ]; then cat {active}-list >&2; exit 1; fi
+  [ -e {active}-empty ] || echo song.flac
+  exit 0
+fi
 busy=$(cat {active}-busy 2>/dev/null)
 if [ "${{busy:-0}}" -gt 0 ]; then
   echo $((busy - 1)) > {active}-busy
@@ -2870,7 +2875,7 @@ class PrivateInstallTest(unittest.TestCase):
             path.write_text(wrong)
             self.assertEqual(check(), code)
             path.write_text(text)
-        for answer in (71, 75, 85, 86, 87, 88):
+        for answer in (71, 75, 86, 87, 88, 98):
             answers(answer)
             self.assertEqual(check(), answer)
         for answer in (1, 79, 124, 127):  # Python itself failed or hung: no answer is not a good one.
@@ -2893,22 +2898,21 @@ class PrivateInstallTest(unittest.TestCase):
     def test_every_attempt_of_the_probe_would_succeed_without_protection(self):
         """Otherwise a refusal would prove nothing. Each attempt is tried alone, outside any service."""
         lines = private_install.PROBE.split('\n')
-        attempts = {'personality': 71, 'shmget': 88, 'fchmod': 85, 'AF_INET': 86}
+        attempts = {'personality': 71, 'shmget': 88, 'AF_INET': 86}
         for word, code in attempts.items():
             first = next(number for number, line in enumerate(lines) if word in line)
-            if word in ('fchmod', 'AF_INET'):
+            if word == 'AF_INET':
                 block = lines[first:first + 3]
             else:
                 block = [lines[first], *([lines[first + 1]] if word == 'shmget' else [])]
-            before = [lines[first - 1]] if word == 'fchmod' else []
-            script = '\n'.join([*lines[:2], *before, *block])
+            script = '\n'.join([*lines[:2], *block])
             with self.subTest(word):
                 self.assertEqual(subprocess.run([sys.executable, '-I', '-S', '-c', script], env={},
                                                 timeout=LIMIT).returncode, code)
 
     def test_every_answer_of_the_probe_counts(self):
         codes = set(re.findall(r'sys\.exit\((\d+)\)', private_install.PROBE))
-        self.assertEqual(codes, {'71', '75', '79', '85', '86', '87', '88'})
+        self.assertEqual(codes, {'71', '75', '79', '86', '87', '88', '98'})
         codes |= set(re.findall(r'sys\.exit\((\d+)\)', private_install.LIMITS))
         self.assertLessEqual(set(map(int, codes)), set(private_install.CHECK_FAILURES))
         exits = set(map(int, re.findall(r'exit (\d+)', private_install.CHECK + private_install.LAN_CHECK)))
@@ -4024,6 +4028,82 @@ class PrivateInstallTest(unittest.TestCase):
         self.installer().uninstall()
         self.assertTrue((folder / 'player.sock').exists())
 
+    def test_a_player_that_cannot_read_its_music_is_not_healthy(self):
+        lists = self.state / 'active-list'
+        lists.write_text('unsupported_kernel\nError: synthetic\n')
+        with self.assertRaisesRegex(Failed, 'cannot read the music folder: .*RestrictSUIDSGID=yes'):
+            self.install()
+        self.assertFalse(self.unit.exists())
+        lists.unlink()
+        self.install()
+        for error, text in (('unsupported_kernel', 'RestrictSUIDSGID=yes'), ('permission_denied', 'may not read it'),
+                            ('library_io', 'reports an error'), ('something_new', 'the player says something_new')):
+            lists.write_text(f'{error}\nError: synthetic\n')
+            with self.subTest(error):
+                self.assertRegex(self.status_output(), f'The player runs, but cannot read the music folder: .*{text}')
+        lists.unlink()
+        self.assertNotIn('music folder is empty', '\n'.join(self.healthy_output()))
+        # No fault of the version: said, and nothing is undone.
+        (self.state / 'active-empty').touch()
+        self.assertIn('The music folder is empty', '\n'.join(self.healthy_output()))
+        self.assertIn('The music folder is empty', '\n'.join(self.upgrade_to('two').output))
+        self.assert_running('two', 'one')
+        (self.state / 'active-empty').unlink()
+        lists.write_text('library_busy\nError: synthetic\n')
+        self.assertIn('not known whether it can', '\n'.join(self.upgrade_to('three').output))
+        self.assertEqual(self.record()['active']['commit'], self.commits['three'])
+        lists.write_text('library_io\nError: synthetic\n')
+        tool = self.installer()
+        self.assertEqual(tool.music_failure({**self.record()['active'], 'mount': str(self.music)}), '')
+        self.assertIn('drive with the music is not there now', tool.output[-1])
+
+    def test_an_install_that_could_never_play_is_repaired(self):
+        """As main's tool installed it. Its unit kept the player from opening any music file."""
+        lists = self.state / 'active-list'
+
+        def broken(label):
+            self.use(label)
+            self.install()
+            text = self.unit.read_text().replace('LockPersonality=yes\n', 'LockPersonality=yes\nRestrictSUIDSGID=yes\n')
+            self.unit.write_text(text)
+            (self.state / 'loaded').write_text(text)
+            self.edit_record(unit_digest=self.installer().units_digest())
+            lists.write_text('unsupported_kernel\nError: synthetic\n')
+
+        def starts(tool):
+            """The real player can read music once the setting is gone."""
+            real = tool.systemctl
+
+            def systemctl(verb, *args, **options):
+                if verb == 'restart' and private_install.BLOCKS_MUSIC not in self.unit.read_text().splitlines():
+                    lists.unlink(missing_ok=True)
+                return real(verb, *args, **options)
+            tool.systemctl = systemctl
+            return tool
+        for name, label, command in (
+                ('install', 'one', lambda: self.install(starts(self.installer()))),
+                ('upgrade', 'two', lambda: starts(self.installer()).upgrade())):
+            self.load_world('fresh')
+            broken('one')
+            said = self.status_output()
+            self.assertIn('keeps the player from opening any music file (RestrictSUIDSGID=yes). Run upgrade', said)
+            self.use(label)
+            with self.subTest(name):
+                command()
+                self.assertNotIn('RestrictSUIDSGID', self.unit.read_text())
+                self.assertEqual(self.record()['active']['commit'], self.commits[label])
+                self.healthy_output()
+        starts(self.installer()).rollback()  # The version from before gets the new unit too.
+        self.assert_running('one', 'two')
+        # An upgrade that fails for another reason also leaves a player that can play.
+        self.load_world('fresh')
+        broken('one')
+        self.use('unhealthy')
+        with self.assertRaisesRegex(Failed, 'was put back and is healthy'):
+            starts(self.installer()).upgrade()
+        self.assertNotIn('RestrictSUIDSGID', self.unit.read_text())
+        self.assert_running('one')
+
     def test_any_clean_commit_can_be_installed(self):
         """Also one that exists only here, on no branch and without any remote."""
         self.assertEqual(self.git('remote') + self.git('for-each-ref', 'refs/remotes'), '')
@@ -4897,7 +4977,7 @@ class RealProtectionTest(unittest.TestCase):
                 ('BindPaths', '/dev/null', 90), ('SystemCallErrorNumber', '', 89),
                 ('TemporaryFileSystem', '/run', 82), ('TemporaryFileSystem', '/dev:', 81),
                 ('RestrictAddressFamilies', '', 86), ('RestrictNamespaces', '', 87),
-                ('LockPersonality', '', 71), ('RestrictSUIDSGID', '', 85),
+                ('LockPersonality', '', 71),
                 *([('LimitCORE', '', 91)] if needs_core_files(self) else ()),
                 ('SystemCallFilter', '~io_uring', 75), ('SystemCallFilter', '~shmget', 88)):
             with self.subTest(name=name, start=start):
@@ -4908,6 +4988,25 @@ class RealProtectionTest(unittest.TestCase):
         self.ends(80, sound='direct', change=without_line('BindPaths', '-/dev/snd'))
         self.ends(79, change=without('PrivateNetwork'))
         self.ends(79, network=False)  # The setting is there, but could not be followed.
+        # As it was once released: openat2(), with which the player opens music, was blocked.
+        self.assertNotIn('RestrictSUIDSGID', ' '.join(private_install.SANDBOX))
+        self.ends(98, change=lambda settings: [*settings, ('RestrictSUIDSGID', 'yes')])
+
+    def test_music_can_be_opened_as_the_player_does(self):
+        source = (Path(private_install.__file__).parents[2] / 'engine/src/local_player/library.rs').read_text()
+        self.assertIn('openat2(&self.root, path, how)', source)
+        for flag in ('RESOLVE_BENEATH', 'RESOLVE_NO_SYMLINKS', 'RESOLVE_NO_MAGICLINKS'):  # 8, 4 and 2.
+            self.assertIn(flag, source)
+        opens = (sys.executable, '-I', '-S', '-c', (
+            'import ctypes, os; c = ctypes.CDLL(None, use_errno=True)\n'
+            'how = (ctypes.c_uint64 * 3)(os.O_CLOEXEC, 0, 14)\n'
+            'folder = os.open(os.environ["HOME"] + "/Music", os.O_RDONLY)\n'
+            'done = c.syscall(437, folder, b"sub", how, 24)\n'
+            'print("ok" if done >= 0 else os.strerror(ctypes.get_errno()))'))
+        for lan in (False, True):
+            self.assertEqual(self.start(*opens, lan=lan), (0, 'ok\n'))
+            self.assertEqual(self.start(*opens, lan=lan, check=False, change=lambda settings: [
+                *settings, ('RestrictSUIDSGID', 'yes')]), (0, 'Function not implemented\n'))
 
     def test_a_second_command_would_not_get_the_separate_network(self):
         """Why the check and the player are one command. systemd itself only logs this and goes on."""

@@ -419,7 +419,8 @@ class Listener(Service):
             (81, without('TemporaryFileSystem', '=/dev:'), {}),
             (82, ['BindReadOnlyPaths=/run/systemd'], {}),
             (83, ['ProtectSystem=no'], {}),
-            (85, ['RestrictSUIDSGID=no'], {}),
+            (98, ['RestrictSUIDSGID=yes'], {}),  # It blocks openat2(), with which the player opens music.
+            (98, ['RestrictSUIDSGID=yes'], {'lan': True}),
             (86, ['RestrictAddressFamilies='], {}),
             (87, ['RestrictNamespaces=no'], {}),
             (88, without('SystemCallFilter', 'shmget'), {}),
