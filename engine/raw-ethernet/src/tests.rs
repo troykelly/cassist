@@ -43,6 +43,7 @@ fn frames_tags_groups_and_protocols() {
         source: from,
         length: 60,
         vlan: Some(0x6002),
+        stamp: None,
     };
     assert_eq!((got, into), (expected, body));
 
@@ -61,4 +62,36 @@ fn frames_tags_groups_and_protocols() {
     assert_eq!(receiver.receive(&mut into).unwrap(), None);
     sender.set_timeout(Duration::from_millis(50)).unwrap();
     assert_eq!(sender.receive(&mut into).unwrap(), None);
+}
+
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn both_ends_get_the_time_of_a_frame() {
+    // Another protocol than in the other test, which can run at the same time.
+    let sender = Socket::open("raw-a", 0x88f7).unwrap();
+    let receiver = Socket::open("raw-b", 0x88f7).unwrap();
+    receiver.set_timeout(Duration::from_millis(200)).unwrap();
+    sender.set_stamps(false).unwrap();
+    receiver.set_stamps(false).unwrap();
+    let mut into = [0; 100];
+    assert_eq!(sender.sent(&mut into).unwrap(), None);
+
+    let now = || {
+        std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_nanos() as u64
+    };
+    let before = now();
+    for number in 0..3 {
+        let whole = frame(receiver.mac(), sender.mac(), &[0x88, 0xf7], &[number; 50]);
+        sender.send(&whole).unwrap();
+        let got = receiver.receive(&mut into).unwrap().unwrap();
+        let (length, sent) = sender.sent(&mut into).unwrap().unwrap();
+        assert_eq!(into[..length], whole);
+        let received = got.stamp.unwrap();
+        assert!(!sent.card && !received.card);
+        assert!(before <= sent.ns && sent.ns <= received.ns && received.ns <= now());
+    }
+    assert_eq!(sender.sent(&mut into).unwrap(), None);
 }

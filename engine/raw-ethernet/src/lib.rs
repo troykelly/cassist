@@ -39,6 +39,17 @@ pub struct Received {
     pub length: usize,
     /// Priority and number, as in the tag. `None` if the frame had none.
     pub vlan: Option<u16>,
+    /// `None` without `set_stamps`.
+    pub stamp: Option<Stamp>,
+}
+
+/// When a frame passed. Not converted in any way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub ns: u64,
+    /// From the network card, in the time of its own clock. Otherwise from the kernel, in
+    /// `CLOCK_REALTIME`.
+    pub card: bool,
 }
 
 fn check(result: c_int) -> io::Result<c_int> {
@@ -191,83 +202,159 @@ impl Socket {
         Ok(())
     }
 
+    /// Asks the kernel for the time of each frame, received and sent. `card` also asks for
+    /// the times of the network card, which come only if somebody has turned them on there.
+    ///
+    /// Linux begins with it in the background: the first frames after this can have none.
+    pub fn set_stamps(&self, card: bool) -> io::Result<()> {
+        let mut flags = libc::SOF_TIMESTAMPING_SOFTWARE
+            | libc::SOF_TIMESTAMPING_RX_SOFTWARE
+            | libc::SOF_TIMESTAMPING_TX_SOFTWARE;
+        if card {
+            flags |= libc::SOF_TIMESTAMPING_RAW_HARDWARE
+                | libc::SOF_TIMESTAMPING_RX_HARDWARE
+                | libc::SOF_TIMESTAMPING_TX_HARDWARE;
+        }
+        set(&self.fd, libc::SOL_SOCKET, libc::SO_TIMESTAMPING, &flags)
+    }
+
     /// Puts the payload of the next frame into `into`. `None` if the time ran out, or if the
-    /// frame was our own or longer than `into`.
+    /// frame was longer than `into`.
+    ///
+    /// If the interface goes down or away, Linux gives **one** error, and after that only
+    /// silence. `send` fails each time.
     pub fn receive(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
         let mut header = [0u8; HEADER];
+        let Some(message) = self.take(&mut header, into, 0)? else {
+            return Ok(None);
+        };
+        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = header;
+        Ok(message.length.checked_sub(HEADER).map(|length| Received {
+            destination: [a, b, c, d, e, f],
+            source: [g, h, i, j, k, l],
+            length,
+            vlan: message.vlan,
+            stamp: message.stamp,
+        }))
+    }
+
+    /// When an earlier frame was sent, if that is known by now. It can come late or never.
+    /// Puts the whole frame into `into`, as it was given to `send`, so that the caller can
+    /// tell which one it was. Never waits.
+    pub fn sent(&self, into: &mut [u8]) -> io::Result<Option<(usize, Stamp)>> {
+        let flags = libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT;
+        let message = self.take(&mut [], into, flags)?;
+        Ok(message.and_then(|message| Some((message.length, message.stamp?))))
+    }
+
+    /// One message, first into `head` and then into `body`.
+    fn take(&self, head: &mut [u8], body: &mut [u8], flags: c_int) -> io::Result<Option<Message>> {
         // Words, so that it is aligned for the control messages.
-        let mut control = [0u64; 16];
+        let mut control = [0u64; 32];
         let mut parts = [
             libc::iovec {
-                iov_base: header.as_mut_ptr().cast::<c_void>(),
-                iov_len: header.len(),
+                iov_base: head.as_mut_ptr().cast::<c_void>(),
+                iov_len: head.len(),
             },
             libc::iovec {
-                iov_base: into.as_mut_ptr().cast::<c_void>(),
-                iov_len: into.len(),
+                iov_base: body.as_mut_ptr().cast::<c_void>(),
+                iov_len: body.len(),
             },
         ];
-        // SAFETY: plain C structs of integers and pointers, for which all zeroes is a value.
-        let (mut from, mut message): (libc::sockaddr_ll, libc::msghdr) =
-            unsafe { (zeroed(), zeroed()) };
-        message.msg_name = (&raw mut from).cast();
-        message.msg_namelen = size_of_val(&from) as libc::socklen_t;
+        // SAFETY: a plain C struct of integers and pointers, for which all zeroes is a value.
+        let mut message: libc::msghdr = unsafe { zeroed() };
         message.msg_iov = parts.as_mut_ptr();
         message.msg_iovlen = parts.len() as _;
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = size_of_val(&control) as _;
-        // SAFETY: every pointer in `message` goes to a buffer above or to `into`, with its
-        // true length, and all of them outlive the call.
-        let got = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut message, 0) };
-        let Ok(got) = usize::try_from(got) else {
+        // SAFETY: every pointer in `message` goes to a buffer above, to `head` or to `body`,
+        // with its true length, and all of them outlive the call.
+        let got = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &raw mut message, flags) };
+        let Ok(length) = usize::try_from(got) else {
             let error = io::Error::last_os_error();
             return match error.kind() {
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(None),
                 _ => Err(error),
             };
         };
-        if got < HEADER
-            || from.sll_pkttype == libc::PACKET_OUTGOING
-            || message.msg_flags & libc::MSG_TRUNC != 0
-        {
+        if message.msg_flags & libc::MSG_TRUNC != 0 {
             return Ok(None);
         }
-        let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = header;
-        Ok(Some(Received {
-            destination: [a, b, c, d, e, f],
-            source: [g, h, i, j, k, l],
-            length: got - HEADER,
-            vlan: tag(&message),
+        let (vlan, stamp) = extras(&message);
+        Ok(Some(Message {
+            length,
+            vlan,
+            stamp,
         }))
     }
 }
 
-/// `message` must be as `recvmsg` left it, with its control buffer still there.
-fn tag(message: &libc::msghdr) -> Option<u16> {
+struct Message {
+    length: usize,
+    vlan: Option<u16>,
+    stamp: Option<Stamp>,
+}
+
+/// What came beside the frame. `message` must be as `recvmsg` left it, with its control
+/// buffer still there.
+fn extras(message: &libc::msghdr) -> (Option<u16>, Option<Stamp>) {
+    let (mut vlan, mut stamp) = (None, None);
     // SAFETY: the kernel has set the control buffer and its length.
     let mut item = unsafe { libc::CMSG_FIRSTHDR(message) };
     while !item.is_null() {
         // SAFETY: `CMSG_FIRSTHDR` and `CMSG_NXTHDR` give null or a whole header inside the
         // buffer, which is aligned for it.
         let head = unsafe { &*item };
-        // SAFETY: no access, only a computed length.
-        let whole = unsafe { libc::CMSG_LEN(size_of::<libc::tpacket_auxdata>() as u32) };
-        if head.cmsg_level == libc::SOL_PACKET
-            && head.cmsg_type == libc::PACKET_AUXDATA
-            && head.cmsg_len as usize >= whole as usize
-        {
-            // SAFETY: the length says that a whole value is there. It may be unaligned.
-            let data: libc::tpacket_auxdata = unsafe {
-                libc::CMSG_DATA(item)
-                    .cast::<libc::tpacket_auxdata>()
-                    .read_unaligned()
-            };
-            return (data.tp_status & libc::TP_STATUS_VLAN_VALID != 0).then_some(data.tp_vlan_tci);
+        match (head.cmsg_level, head.cmsg_type) {
+            (libc::SOL_PACKET, libc::PACKET_AUXDATA) => {
+                // SAFETY: the kernel puts a `tpacket_auxdata` into this kind of item.
+                let data: Option<libc::tpacket_auxdata> = unsafe { value(item) };
+                vlan = data
+                    .filter(|data| data.tp_status & libc::TP_STATUS_VLAN_VALID != 0)
+                    .map(|data| data.tp_vlan_tci);
+            }
+            (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING) => {
+                // The kernel's time, one that is no longer used, and the card's.
+                // SAFETY: the kernel puts three `timespec` into this kind of item.
+                let times: Option<[libc::timespec; 3]> = unsafe { value(item) };
+                stamp = times.and_then(|[kernel, _, card]| {
+                    let card = nanoseconds(card).map(|ns| Stamp { ns, card: true });
+                    card.or(nanoseconds(kernel).map(|ns| Stamp { ns, card: false }))
+                });
+            }
+            _ => {}
         }
         // SAFETY: `item` came from the same message.
         item = unsafe { libc::CMSG_NXTHDR(message, item) };
     }
-    None
+    (vlan, stamp)
+}
+
+/// `None` if the item is too short for it.
+///
+/// # Safety
+/// `item` is a whole item in a control buffer, and the kernel wrote a `T` into it.
+unsafe fn value<T: Copy>(item: *const libc::cmsghdr) -> Option<T> {
+    // SAFETY: no access, only a computed length.
+    let whole = unsafe { libc::CMSG_LEN(size_of::<T>() as u32) };
+    // SAFETY: the caller promises a whole header.
+    let length = unsafe { (*item).cmsg_len };
+    #[allow(clippy::unnecessary_cast, reason = "with musl it is a u32")]
+    if (length as usize) < whole as usize {
+        return None;
+    }
+    // SAFETY: the length says that a whole value is there. It may be unaligned.
+    Some(unsafe { libc::CMSG_DATA(item).cast::<T>().read_unaligned() })
+}
+
+/// All zeroes mean that there is none.
+fn nanoseconds(time: libc::timespec) -> Option<u64> {
+    let seconds = u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?;
+    seconds
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
+        .filter(|ns| *ns != 0)
 }
 
 impl AsFd for Socket {
@@ -279,6 +366,7 @@ impl AsFd for Socket {
 /// Plain C values that a socket option can have.
 trait Plain {}
 impl Plain for c_int {}
+impl Plain for libc::c_uint {}
 impl Plain for libc::timeval {}
 impl Plain for libc::packet_mreq {}
 impl Plain for libc::sock_fprog {}
