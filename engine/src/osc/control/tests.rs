@@ -371,7 +371,7 @@ fn a_bundle_waits_for_its_time() {
     let play = "/cassist/input/player/play";
     let stop = "/cassist/input/player/stop";
     let done = || house.done.lock().unwrap().len();
-    let mut take = |session: &mut Session, time, addresses: &[&str]| {
+    let take = |session: &mut Session, time, addresses: &[&str]| {
         shown(&session.take(&bundle(time, addresses), NOW, &house))
     };
     assert!(take(&mut session, NOW + 2 * second, &[stop, play]).is_empty());

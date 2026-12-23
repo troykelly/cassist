@@ -5,7 +5,7 @@ use crate::osc::{
     control::{Command, Output, State},
     parse, Arg, Message,
 };
-use std::sync::Mutex;
+use std::{future::Future, sync::Mutex};
 
 const VOLUME: &str = "/cassist/output/kitchen/volume";
 

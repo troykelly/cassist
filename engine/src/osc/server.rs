@@ -64,7 +64,7 @@ async fn until_due(sessions: impl Iterator<Item = u64>) {
     match sessions.min() {
         None => std::future::pending().await,
         Some(due) => {
-            let left = u128::from(due.saturating_sub(ntp_now())) * 1_000_000_000 >> 32;
+            let left = (u128::from(due.saturating_sub(ntp_now())) * 1_000_000_000) >> 32;
             sleep(Duration::from_nanos(left as u64 + 1)).await;
         }
     }
