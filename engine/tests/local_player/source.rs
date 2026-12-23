@@ -184,7 +184,7 @@ fn serve(
     };
     asked.lock().unwrap().push(path);
     if answer.head.contains(SLOW) {
-        std::thread::sleep(Duration::from_millis(1_200));
+        std::thread::sleep(Duration::from_millis(1_500));
     }
     stream.write_all(answer.head.as_bytes())?;
     stream.write_all(&answer.body)?;
@@ -1036,33 +1036,29 @@ fn a_book_that_starts_never_looks_stopped_in_between() {
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{SLOW}\r\n",
         body.len()
     );
-    for round in 0..3 {
+    for round in 0..6 {
         // Other files each time, so there is no copy yet.
         let (ino, title) = (format!("1{round}"), format!("{round}.flac"));
         shelf.book(&[(&ino, &title, "audio/flac")]);
         let (head, body) = (head.clone(), body.clone().into_bytes());
         shelf.file(&ino, Answer { head, body });
         let title = title.trim_end_matches(".flac").to_owned();
-        let by_itself = round == 0;
+        let (by_itself, beside_music) = (round % 2 == 0, round >= 4);
         let mut command = |body: &Value| {
             assert_eq!(device.ask("localplayer.command", body), accepted, "{body}");
         };
         command(&kind("stop"));
-        // At most one event comes in a second. The next one must not have to wait, or it
-        // leaves out what was in between.
-        let quiet = || std::thread::sleep(Duration::from_millis(1_200));
-        if round == 2 {
+        if beside_music {
             command(&own);
         }
-        quiet();
         command(&book);
-        if by_itself {
-            device.until("a copy", state("copying"));
-        } else {
-            // It counts at once, also if nothing plays that it could pause.
+        device.until("a copy", state("copying"));
+        if !by_itself {
             let _ = device.ask("localplayer.command", &kind("pause"));
             device.until("a copy that starts nothing", state("ready"));
-            quiet();
+            // At most one event comes in a second. The next one must not have to wait, or
+            // it leaves out what was in between.
+            std::thread::sleep(Duration::from_millis(1_200));
         }
         let from = device.seen.len() - 1;
         if !by_itself {
