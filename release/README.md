@@ -1,6 +1,6 @@
 # Release identity primitives
 
-This Python 3.10+ library implements the identity part of the [release policy](../docs/releases.md). It does not create tags, approve or publish releases, sign artifacts, or access any provider. The one artifact it builds is the [Home Assistant package](#build-the-home-assistant-package). There are no third-party runtime dependencies.
+This Python 3.10+ library implements the identity part of the [release policy](../docs/releases.md). It does not create tags, approve or publish releases, sign artifacts, or access any provider. It builds two kinds of artifact: the [Home Assistant package](#build-the-home-assistant-package) and the [engine archives](#build-the-engine-archives). There are no third-party runtime dependencies.
 
 ## Parse and map
 
@@ -18,12 +18,26 @@ The canonical string is at most 60 ASCII characters and fits the [OCI tag syntax
 
 ## Build the Home Assistant package
 
-`python3 -B -m release.ha_integration --version <CalVer> --commit <full commit> --output <existing folder>` writes `cassist-home-assistant.zip`. It publishes nothing, and no workflow calls it yet.
+`python3 -B -m release.ha_integration --version <CalVer> --commit <full commit> --output <existing folder>` writes `cassist-home-assistant.zip`. It publishes nothing. The [release build](../.github/workflows/release-build.yml) calls it.
 
 - **Contents:** the integration's runtime files directly at the top of the ZIP, without a folder, plus the Apache-2.0 text as `LICENSE`. Tests and developer notes stay out. A file of a new kind is refused until someone decides in `ha_integration.py` whether it ships.
-- **Source:** the files come from the commit, not from the working copy. Only `manifest.json` changes: it keeps `0.0.0` in the repository and gets the release's `semver` form in the ZIP. So Home Assistant shows release `2026.01.09.2` as `2026.109.2`. It refuses the canonical form of a preview, and does not order the `pep440` form from the tenth candidate of a day on.
-- **Repeatable:** the same commit and version give the same bytes. An existing file is never replaced, and a failed write leaves no file.
+- **Source:** the files come from the commit, not from the working copy. Only `manifest.json` changes: it keeps `0.0.0` in the repository and gets the release's `semver` form in the ZIP. So Home Assistant shows release `2026.01.09.2` as `2026.109.2`. It refuses the canonical form of a preview, and, from the tenth candidate of a day on, does not order that candidate's previews and release in the `pep440` form.
+- **Repeatable:** the same commit and version give the same bytes. An existing file is never replaced, and a failed write leaves no file, unless the process is killed; then delete the file before you try again.
 - **HACS:** the root [`hacs.json`](../hacs.json) makes HACS install this file from a release and nothing else. Without it, HACS would install the unreleased `main` branch, with its tests, as version 0.0.0. Until a release exists, HACS refuses to install.
+
+## Build the engine archives
+
+The [release build](../.github/workflows/release-build.yml) makes `cassist-engine-<CalVer>-linux-arm64.tar` and `-linux-amd64.tar`, each on its own type of processor. It publishes nothing. Pull requests run it with a made-up version and keep no files.
+
+1. **Build:** `release.engine_build` builds the engine in a pinned Debian 12 image with Rust, offline after one fetch. It refuses an engine that needs a C library newer than 2.36.
+2. **Pack:** `release.engine_archive` writes the archive, reads it back with separate code, and never replaces a file. The same input gives the same bytes. Two builds of the engine have not been compared. `network_control` in `release.json` is `false`, set by hand, because `aplay` has no limits yet.
+3. **Try:** `release.engine_trial` runs the packed engine on a clean Debian 12, with Debian's own `ffmpeg` and `aplay`. It lists a library and plays a FLAC file to the end, without and with network control. Every sample that `aplay` passes on must be the one in the file. With network control, `ffmpeg` must have its limits, and an unpaired device must be refused.
+
+**What the trial does not show:** there is no sound card, so ALSA writes the sound to a file. Real cards, timing, other formats, pairing and other systems are not tried here.
+
+**Licences:** `THIRD-PARTY-NOTICES.txt` has the notices of every package that the build uses, of ring's Fiat code with its `AUTHORS`, and of Rust's standard library. The build stops if the toolchain's own notices are not the reviewed ones. This is not a legal approval, and `rust-sbom.json` still says `blocked`.
+
+`zune-core` and `zune-jpeg` are left out of the notices, because part of `zune-jpeg` comes from stb on unsettled terms. The build stops if the linker's map shows any code of theirs, or if the program contains their name. Neither can rule out code that the compiler copied into a function of another package. An arm64 build with line tables was searched for that once, on 23 December 2026, and named no source file of theirs. No build repeats that search.
 
 ## Bind an Android code to an immutable manifest
 

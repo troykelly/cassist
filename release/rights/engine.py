@@ -99,8 +99,7 @@ FIAT_SOURCE_SHA256 = {
 }
 NATIVE_BLOCKERS = (
     "Verify target-specific native C and assembly input manifests, bundle attribution and generated/static outputs.",
-    "Verify inclusion of the applicable Fiat AUTHORS text and per-file attribution in the intended distribution; "
-    "the source record contains references and digests only.",
+    "Verify inclusion of the per-file attribution in the intended distribution.",
     "Verify final links, linked runtime/toolchain inputs and redistribution obligations on the intended build hosts.",
 )
 UNICODE_DATA = {"icu_normalizer_data@2.4.0", "icu_properties_data@2.4.0", "unicode-ident@1.0.27"}
@@ -410,11 +409,11 @@ def ring_fiat_provenance(checksum, files, vcs):
             and vcs["git"]["dirty"] is True, "unsupported ring archive or VCS pin for Fiat evidence")
     subtree = {path.removeprefix(FIAT_PATH): digest for path, digest in files.items() if path.startswith(FIAT_PATH)}
     require(subtree == FIAT_SOURCE_SHA256, "ring Fiat source subtree membership or digest mismatch")
-    return {"status": "source-reference-only", "repository": RING_REPO, "revision": RING_VCS,
+    return {"status": "source-reference-and-authors", "repository": RING_REPO, "revision": RING_VCS,
             "archive_vcs_dirty": True, "path": FIAT_PATH.removesuffix("/"),
             "matched_source_sha256": subtree,
             "authors": {"path": FIAT_PATH + "AUTHORS", "git_blob": FIAT_AUTHORS_BLOB,
-                        "sha256": FIAT_AUTHORS_SHA256, "bundled": False}}
+                        "sha256": FIAT_AUTHORS_SHA256, "bundled": True}}
 
 
 def verify_crate(package, locked, policy, cache, read_upstream):
@@ -459,6 +458,13 @@ def verify_crate(package, locked, policy, cache, read_upstream):
         vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
         require(files.get(".cargo_vcs_info.json") == sha(vcs), "ring VCS evidence changed during verification")
         component["fiat_provenance"] = ring_fiat_provenance(checksum, files, decode(vcs, "ring crate VCS"))
+        authors = read_upstream("release/rights/upstream/ring-0.17.14/AUTHORS")
+        require(sha(authors) == FIAT_AUTHORS_SHA256, "Fiat AUTHORS checksum mismatch")
+        notices[f"upstream/{FIAT_PATH}AUTHORS"] = authors
+        # The licence files do not repeat the names in the single sources.
+        lines = {line.strip(b" \t/*#;@!-") for name in files if name.startswith(("crypto/", "include/", "src/", "third_party/"))
+                 for line in (extracted / name).read_bytes().splitlines() if re.search(rb"(?i)copyright .*[0-9]{4}", line)}
+        notices["copyright lines in the source files"] = b"\n".join(sorted(lines)) + b"\n"
         component["native"] = {"links": RING_LINKS, "status": "unverified", "blockers": NATIVE_BLOCKERS,
                                "candidate_source_sha256": {name: files[name] for name in files
                                 if name == "build.rs" or name.startswith(("crypto/", "include/", "pregenerated/",
@@ -514,6 +520,26 @@ def production_targets(root, package):
 
 
 def generate(root, commit, target, cargo_home):
+    """The source evidence: its SBOM, and the notices of every package."""
+    sbom, own_license, texts = collect(root, commit, target, cargo_home)
+    parts = [b"Cassist Rust library and foreground binary source notices; standalone release rights remain blocked.\n"
+             b"These are packaged source notices, not an inventory of final linked bytes.\n\n"
+             b"cassist-engine: Apache-2.0\n\n", own_license, b"\n"]
+    for component in sbom["components"]:
+        key = component["id"]
+        if "redistribution" in component:
+            parts.extend([f"\n--- {key}: REDISTRIBUTION BLOCKED ---\n".encode(),
+                          component["redistribution"]["blocker"].encode(), b"\n"])
+        parts.append(notice_text(component, texts[key]))
+    return {"rust-sbom.json": canonical(sbom), "third-party-notices.txt": b"".join(parts)}
+
+
+def notice_text(component, notices):
+    return b"".join(f"\n--- {component['id']}/{name} (selected: {component['license_selected']}) ---\n".encode() + data + b"\n"
+                    for name, data in sorted(notices.items()))
+
+
+def collect(root, commit, target, cargo_home):
     require(target in TARGETS, "unsupported engine target")
     require(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", commit) is not None, "full commit required")
     require_clean(root, commit)
@@ -565,15 +591,12 @@ def generate(root, commit, target, cargo_home):
         require(key in locked and locked[key].get("source") == packages[key]["source"] == SOURCE and
                 HEX.fullmatch(locked[key].get("checksum", "")) is not None and
                 policy["crates"][key]["sha256"] == locked[key]["checksum"], f"unlocked or changed union crate: {key}")
-    components, notice_parts = [], []
+    components, texts = [], {}
     own_license = committed_input(root, commit, "LICENSES/Apache-2.0.txt")
     for name in ("Cargo.toml", "engine/Cargo.toml"):
         committed_input(root, commit, name)
     for artifact in artifacts:
         committed_input(root, commit, artifact["path"])
-    notice_parts.extend([b"Cassist Rust library and foreground binary source notices; standalone release rights remain blocked.\n"
-                         b"These are packaged source notices, not an inventory of final linked bytes.\n\n"
-                         b"cassist-engine: Apache-2.0\n\n", own_license, b"\n"])
     for key in sorted({u[0] for u in units}):
         require(key in locked, f"package not in lock: {key}")
         if key == root_key:
@@ -581,18 +604,10 @@ def generate(root, commit, target, cargo_home):
         component, notices = verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry",
                                          lambda name: committed_input(root, commit, name))
         components.append(component)
-        if "redistribution" in component:
-            notice_parts.extend([f"\n--- {key}: REDISTRIBUTION BLOCKED ---\n".encode(),
-                                 component["redistribution"]["blocker"].encode(), b"\n"])
-        if "fiat_provenance" in component:
-            notice_parts.append(b"\n--- ring Fiat attribution: source reference only ---\n"
-                                b"The AUTHORS text is not bundled; see fiat_provenance in rust-sbom.json.\n"
-                                b"Native outputs and redistribution remain unverified and blocked, respectively.\n")
-        for name, data in sorted(notices.items()):
-            notice_parts.extend([f"\n--- {key}/{name} (selected: {component['license_selected']}) ---\n".encode(), data, b"\n"])
+        texts[key] = notices
     def unit(u):
         return {"package": u[0], "role": u[1], "features": list(u[2])}
-    sbom = canonical({"schema": 3, "scope": "rust-library-and-foreground-source-closure", "commit": commit,
+    sbom = {"schema": 3, "scope": "rust-library-and-foreground-source-closure", "commit": commit,
                      "target": target, "release_target": TARGETS[target], "host": host,
                      "cargo_version": cargo.splitlines()[0], "rustc_version": rustc.splitlines()[0],
                      "root_license_sha256": sha(own_license),
@@ -603,10 +618,9 @@ def generate(root, commit, target, cargo_home):
                      "components": components, "units": [unit(u) for u in units],
                      "edges": [{"from": unit(a), "to": unit(b), "kind": k} for a, b, k in edges],
                      "limits": ["No linked executable, native/system libraries, toolchain runtime, container or other packaging clearance.",
-                                "Cargo source graph, not proof of linked bytes or generated code; build scripts not executed."]})
-    notices = b"".join(notice_parts)
+                                "Cargo source graph, not proof of linked bytes or generated code; build scripts not executed."]}
     require_clean(root, commit)
-    return {"rust-sbom.json": sbom, "third-party-notices.txt": notices}
+    return sbom, own_license, texts
 
 
 def committed_input(root, commit, name):
