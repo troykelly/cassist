@@ -5,6 +5,7 @@
 # Only for a throwaway GitHub runner: it installs QEMU and opens /dev/kvm to every user there.
 set -euo pipefail
 
+TESTS=6 # At least so many. Raise it with every new test.
 BUILD=20261217-2695
 IMAGE=debian-13-generic-amd64-$BUILD.qcow2
 URL=https://cloud.debian.org/images/cloud/trixie/$BUILD/$IMAGE
@@ -21,7 +22,21 @@ repository=$(cd "$here/../../.." && pwd)
 work=$(mktemp -d "${RUNNER_TEMP:?}/debian-13.XXXXXX")
 machine=
 
+# Whatever the machine prints goes into this log, and GitHub's runner obeys some lines in a log. So it is told
+# to obey none, except where this script speaks itself. One stream, so that the order is kept.
+exec 2>&1
+token=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+quiet=
+machine_speaks() {
+  [[ -n $quiet ]] || echo "::stop-commands::$token"
+  quiet=yes
+}
+we_speak() {
+  [[ -z $quiet ]] || printf '\n::%s::\n' "$token"
+  quiet=
+}
 not_ours() {
+  we_speak
   echo "::error title=Runner or download::Not caused by our code: $1 The player was not tested."
   exit 1
 }
@@ -31,8 +46,11 @@ finish() {
   trap - EXIT
   if [[ -n $machine ]]; then kill "$machine" 2>/dev/null || true; fi
   if ((code)) && [[ -s $work/console ]]; then
+    we_speak
     echo '::group::Last lines of the console'
+    machine_speaks
     tail -n 80 "$work/console" | tr -d '\r'
+    we_speak
     echo '::endgroup::'
   fi
   exit "$code"
@@ -41,7 +59,12 @@ trap finish EXIT
 # One more try, for a slow or silent server. What was already fetched is kept.
 twice() {
   "$@" && return
-  echo '::notice title=Runner or download::The first try failed. This is the second and last.'
+  local before=$quiet
+  { # Not to the output, which some callers throw away.
+    we_speak
+    echo '::notice title=Runner or download::The first try failed. This is the second and last.'
+    [[ -z $before ]] || machine_speaks
+  } >&2
   "$@"
 }
 step() { printf '\n== %s (after %d s)\n' "$1" "$SECONDS"; }
@@ -86,7 +109,8 @@ users:
 EOF
 genisoimage -quiet -output "$work/seed.iso" -volid cidata -joliet -rock "$work/user-data" "$work/meta-data"
 qemu-img create -q -f qcow2 -F qcow2 -b "$work/$IMAGE" "$work/disk.qcow2" 16G
-# No fallback to emulation. The port is open on this runner's loopback address only.
+# Its network can reach the internet and also services on this runner's own loopback address. The runner holds
+# no secret and is thrown away. No fallback to emulation. The port is open on this runner's loopback address only.
 qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 6144 -display none -monitor none \
   -serial "file:$work/console" -drive "file=$work/disk.qcow2,if=virtio" \
   -drive "file=$work/seed.iso,if=virtio,format=raw,readonly=on" \
@@ -100,6 +124,7 @@ inside() {
   ssh -q -i "$work/key" -p 2222 -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 \
     -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known" "$user@127.0.0.1" "$@"
 }
+machine_speaks
 until inside setup true </dev/null 2>/dev/null; do
   kill -0 "$machine" 2>/dev/null || not_ours 'QEMU ended by itself.'
   ((SECONDS - started < 180)) || not_ours 'The machine did not answer in time.'
@@ -128,8 +153,14 @@ git -C "$repository" archive --format=tar "$commit" >"$work/source.tar"
 rust=$(sed -n "s/^  RUSTUP_TOOLCHAIN: '\(.*\)'$/\1/p" "$repository/.github/workflows/scaffold.yml")
 [[ $rust =~ ^[0-9.]+$ ]]
 inside player 'set -e; mkdir cassist; tar -C cassist -x; cd cassist
-  git init -q --object-format=sha256; git add -A
+  git init -q --object-format=sha256; git add -A -f
   git -c user.name=test -c user.email=test@invalid commit -q -m "The commit under test"' <"$work/source.tar"
+tree=$(inside player 'git -C cassist rev-parse "HEAD^{tree}"' </dev/null)
+if [[ $tree != "$(git -C "$repository" rev-parse "$commit^{tree}")" ]]; then
+  we_speak
+  echo '::error::The source in the machine is not that of the commit. The player was not tested.'
+  exit 1
+fi
 twice inside player "timeout 3m rustup toolchain install $rust --profile minimal >/dev/null 2>&1" </dev/null ||
   not_ours 'Rust could not be fetched (two tries of 3 minutes).'
 
@@ -144,16 +175,24 @@ step 'Install the player and listen to it'
 failed=0
 inside player 'CASSIST_THROWAWAY_MACHINE=yes timeout --kill-after=30s 14m python3 -I -B \
   cassist/tools/private-install/real-player/test_real_player.py cassist 2>&1' </dev/null | tee "$work/result" || failed=1
+we_speak
 # The test program's own count, exactly once. Whoever calls this workflow gets it and the commit.
 counted=$(grep -Ex 'tests_run=[1-9][0-9]{0,3} tests_skipped=[0-9]{1,4}' "$work/result") || counted=
 if [[ -z $counted || $counted == *$'\n'* ]]; then
   echo '::error::No test was counted: the install failed, or the test program did not end.'
   failed=1
 else
-  printf '%s\n' "commit=$commit" "${counted% *}" "${counted#* }" >>"$GITHUB_OUTPUT"
+  ran=${counted% *}
+  if ((${ran#*=} < TESTS)); then
+    echo "::error::Only ${ran#*=} tests ran, not $TESTS."
+    failed=1
+  fi
+  printf '%s\n' "commit=$commit" "$ran" "${counted#* }" >>"$GITHUB_OUTPUT"
 fi
 if ((failed)); then
+  machine_speaks
   inside player 'journalctl --user -u cassist-player -n 30 --no-pager -o cat' </dev/null || true
 fi
+we_speak
 step 'End'
 exit "$failed"

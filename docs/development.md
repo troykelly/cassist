@@ -250,8 +250,9 @@ The [real player check](../.github/workflows/real-player.yml) uses no stand-in. 
 virtual machine with Debian 13 it does what an owner does: the real installer builds the
 engine and installs it, and systemd runs it with the system's `ffmpeg` and `aplay`. The
 sound goes into ALSA's loopback card, and its other end is recorded and compared with the
-source, sample by sample: four formats, a folder without gaps, pause and seek, and a
-restart of the service.
+source, sample by sample: four formats, a folder without gaps, the part after a jump, and
+a file after a restart of the service. A pause must be silent for about as long as it
+lasted.
 
 Tests with a small program in the player's place cannot see that the real player is kept
 from its music. That happened once: the install was called healthy and could not play a

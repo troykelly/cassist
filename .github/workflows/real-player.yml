@@ -16,7 +16,7 @@ on:
         description: The commit that was tested, from the checkout.
         value: ${{ jobs.listen.outputs.commit }}
       tests_run:
-        description: How many tests ran, counted by the test program. Empty if it did not finish.
+        description: How many tests ran, counted by the test program. Empty if it did not finish. Check the result too.
         value: ${{ jobs.listen.outputs.tests_run }}
       tests_skipped:
         description: How many of them were skipped. The job fails if any was.
@@ -41,7 +41,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
 
-# Read only, no secrets. Nothing from the virtual machine is kept: no artifact and no cache.
+# Read only, no secrets. Of the virtual machine, only its log lines and the count of its
+# tests are kept: no artifact and no cache.
 permissions:
   contents: read
 

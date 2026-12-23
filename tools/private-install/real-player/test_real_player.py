@@ -90,6 +90,15 @@ def until(what, limit=30):
     raise AssertionError(f'not within {limit} s: {now}')
 
 
+def longest_silence(recorded):
+    """In frames."""
+    longest = now = 0
+    for frame in memoryview(recorded).cast('i'):
+        now = 0 if frame else now + 1
+        longest = max(longest, now)
+    return longest
+
+
 class Recorder:
     """The other end of the card."""
 
@@ -149,6 +158,14 @@ class RealPlayer(unittest.TestCase):
         self.assertGreaterEqual(same, len(sound) // FRAME - may_lose, f'{name} is right only at the start.')
         return at + len(sound)
 
+    def assert_silent(self, recorded, where):
+        self.assertFalse(any(recorded), f'Something else was heard {where}.')
+
+    def assert_heard_alone(self, recorded, name):
+        end = self.assert_heard(recorded, name)
+        self.assert_silent(recorded[:end - len(self.sounds[name])], 'before it')
+        self.assert_silent(recorded[end:], 'after it')
+
     def test_it_runs_as_the_installed_service(self):
         """Or the rest would say nothing about it."""
         show = output('systemctl', '--user', 'show', '-p', 'MainPID', '-p', 'ActiveState', SERVICE).decode()
@@ -165,29 +182,39 @@ class RealPlayer(unittest.TestCase):
     def test_each_format_is_heard(self):
         for name in CODECS:
             with self.subTest(name):
-                self.assert_heard(self.record(f'Album/{name}'), name)
+                self.assert_heard_alone(self.record(f'Album/{name}'), name)
 
     def test_a_folder_is_heard_in_order_without_a_gap(self):
         recorded, end = self.record('Album'), None
         for name in CODECS:  # By number: 2 before 10.
             began = place(recorded, self.sounds[name], end or 0)
-            if end is not None:
+            if end is None:
+                self.assert_silent(recorded[:max(began, 0)], 'before the folder')
+            else:
                 self.assertEqual(began, end, f'Something lies between {name} and the file before it.')
             end = self.assert_heard(recorded, name, end or 0, CARD_LOSES if name == list(CODECS)[-1] else 0)
+        self.assert_silent(recorded[end:], 'after the folder')
 
     def test_pause_and_seek(self):
         name, second = '1 one.flac', RATE * FRAME
+        sound = self.sounds[name]
         with Recorder() as recorder:
             player('play', f'Album/{name}')
-            until(lambda now: now['renderedPositionMs'] > 1000)
+            until(lambda now: now['renderedPositionMs'] > 500)
             player('pause')
             self.assertEqual(status()['state'], 'paused')
             time.sleep(1)
             player('resume')
             player('seek', '3000')
             until(lambda now: now['state'] == 'stopped')
-        self.assertGreaterEqual(place(recorder.sound, self.sounds[name]), 0)
-        self.assertGreaterEqual(place(recorder.sound, self.sounds[name][3 * second:4 * second]), 0)
+        recorded = recorder.sound
+        began, jumped = place(recorded, sound), place(recorded, sound[3 * second:])
+        self.assertGreaterEqual(began, 0, 'Its beginning was not heard.')
+        self.assertGreater(jumped, began, 'Nothing was heard from the place it was sent to.')
+        self.assertGreaterEqual(frames_equal(recorded, jumped, sound[3 * second:]), 2 * RATE - CARD_LOSES)
+        self.assertEqual(place(recorded, sound[5 * second // 2:3 * second]), -1, 'It did not jump: it played on.')
+        # A jump alone is silent for less than half a second. Paused for one second, it must be longer.
+        self.assertGreater(longest_silence(recorded[began:jumped]), .8 * RATE, 'It did not pause.')
 
     def test_it_plays_again_after_a_restart(self):
         output('systemctl', '--user', 'restart', SERVICE)
@@ -195,7 +222,7 @@ class RealPlayer(unittest.TestCase):
         while run(CLIENT, 'player', 'status').returncode:
             self.assertLess(time.monotonic(), end, 'It does not answer after a restart.')
             time.sleep(.2)
-        self.assert_heard(self.record('Album/11 four.wav'), '11 four.wav')
+        self.assert_heard_alone(self.record('Album/11 four.wav'), '11 four.wav')
 
 
 if __name__ == '__main__':
