@@ -631,6 +631,62 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         await PairingFile.get(again).end_attempt(left.attempt)
         self.assertEqual((self.disk()["pairings"], self.disk()["attempts"]), ({}, {}))
 
+    async def another_core(self):
+        """A restart: another Core on the same files."""
+        again = HomeAssistant(self.hass.config.config_dir)
+        self.addAsyncCleanup(again.async_stop, force=True)
+        again.config.skip_pip = True
+        loader.async_setup(again)
+        again.config_entries = ConfigEntries(again, {})
+        frame.async_setup(again)
+        translation.async_setup(again)
+        device_registry.async_setup(again)
+        await issue_registry.async_load(again)
+        await again.config_entries.async_initialize()
+        await device_registry.async_load(again)
+        await entity_registry.async_load(again)
+        again.data[loader.DATA_INTEGRATIONS][DOMAIN] = self.hass.data[loader.DATA_INTEGRATIONS][DOMAIN]
+        again.data[loader.DATA_COMPONENTS].update(self.hass.data[loader.DATA_COMPONENTS])
+        self.hass, self.flows, self.file = again, again.config_entries.flow, PairingFile.get(again)
+
+    async def test_key_of_a_player_that_core_removed_without_us(self):
+        self.issues.recover = lambda hass: PairingFile.get(hass).recover()
+        entry = await self.added()
+        await self.tidy({entry.data[CONF_PAIRING]})
+        with patch.object(ConfigEntry, "async_remove", AsyncMock()):  # our files are missing
+            await self.hass.config_entries.async_remove(entry.entry_id)
+        await self.core_saves()
+        self.assertEqual(len(self.disk()["pairings"]), 1)
+        await self.another_core()
+        flow = await self.start()
+        self.assertEqual((flow["type"], self.disk()["pairings"]), (FORM, {}))
+        self.assertEqual(len(self.disk()["orphaned"]), 1)
+        self.assertIs((await self.submit(flow))["type"], CREATED)
+        self.assertEqual(len(self.disk()["pairings"]), 1)
+
+    async def test_key_of_a_player_that_does_not_run_stays(self):
+        entry = await self.added()
+        await self.tidy({entry.data[CONF_PAIRING]})
+        for state in ("disabled", "failed"):
+            with self.subTest(state):
+                if state == "disabled":
+                    await self.hass.config_entries.async_set_disabled_by(entry.entry_id, ConfigEntryDisabler.USER)
+                else:
+                    with patch.object(cassist, "async_setup_entry", side_effect=RuntimeError("synthetic")), \
+                            self.assertLogs(level="ERROR"):
+                        await self.hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+                    self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+                # Each proof alone is enough: first Core's list, then its file.
+                self.core_forgets()
+                self.assertEqual((await self.file.recover()).orphaned, [])
+                await self.core_saves()
+                with patch.object(self.hass.config_entries, "async_entries", return_value=[]):
+                    self.assertEqual((await self.file.recover()).orphaned, [])
+                self.assertEqual(self.disk()["pairings"].keys(), {entry.data[CONF_PAIRING]})
+
+    def core_forgets(self):
+        self.path.with_name("core.config_entries").write_text('{"data": {"entries": []}}', encoding="utf-8")
+
     # Closing the window
 
     async def test_close_the_form(self):
