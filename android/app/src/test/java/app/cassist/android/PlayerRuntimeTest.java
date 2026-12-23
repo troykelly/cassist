@@ -236,6 +236,29 @@ public final class PlayerRuntimeTest extends PlayerFixture {
         assertEquals(900_000, delay());
     }
 
+    @Test public void aMalformedMessageWhileWaitingChangesNoDelay() {
+        live();
+        link.events.watchEnded("unavailable");
+        assertEquals(2000, delay());
+        link.lose(true);
+        noPrivateState();
+        access(Access.WAITING);
+        assertEquals(2000, delay());
+    }
+
+    /** The contract: such an answer means that this function fails, not that an update is needed. */
+    @Test public void aRefusedRequestIsNoReasonToUpdate() {
+        live();
+        for (long delay : new long[]{2000, 4000}) {
+            send(Kind.NEXT);
+            reply(Outcome.ERROR, "invalid_request");
+            access(Access.WAITING);
+            assertEquals(delay, delay());
+            advance(delay);
+            goLive();
+        }
+    }
+
     @Test public void aPlayerThatNeverWorkedAndCannotBeReadIsLeftAlone() {
         create(false).start();
         connect("one");

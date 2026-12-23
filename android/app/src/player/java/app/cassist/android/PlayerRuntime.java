@@ -491,6 +491,13 @@ final class PlayerRuntime {
         access = why;
     }
 
+    /** Each message could be read, but the answer does not fit the request. The usual delay is enough. */
+    private void notFitting() {
+        dropLink();
+        forgetState();
+        waitFor(0);
+    }
+
     /**
      * The engine broke the contract: use nothing of it. Once, that can be a mishap. If it comes
      * again, or before a watch was live, the engine may be newer than this app, or older.
@@ -582,7 +589,11 @@ final class PlayerRuntime {
                 if (opening != null) {
                     dead = true;
                     this.malformed = malformed;
-                } else if (malformed) cannotRead(access == Access.LIVE);
+                } else if (malformed && (trying || access == Access.LIVE)) cannotRead(access == Access.LIVE);
+                else if (malformed) { // the delay goes on
+                    dropLink();
+                    forgetState();
+                }
                 else if (trying || access == Access.LIVE) failed(new Player.RequestFailed("lost", 0));
                 else dropLink(); // the engine closed an idle connection; the delay goes on
             });
@@ -622,7 +633,7 @@ final class PlayerRuntime {
             boolean error = reply.outcome() == Outcome.ERROR;
             if (error && "not_found".equals(reply.code())) end(Access.REMOVED);
             else if (error ? !COMMAND_ERRORS.contains(String.valueOf(reply.code()))
-                    : unknown && reply.outcome() == Outcome.REJECTED) cannotRead(access == Access.LIVE);
+                    : unknown && reply.outcome() == Outcome.REJECTED) notFitting();
             // Once and at once, on this connection. The old snapshot stays until then.
             else if (unknown && access == Access.LIVE && !trying) attempt();
         }
@@ -674,7 +685,7 @@ final class PlayerRuntime {
                 add(page);
                 endRun(BrowseResult.LOADED);
             } else {
-                cannotRead(access == Access.LIVE);
+                notFitting();
             }
         }));
     }
