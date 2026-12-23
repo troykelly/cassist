@@ -66,6 +66,8 @@ const KEY: &str = "key.der";
 const CERTIFICATE: &str = "certificate.der";
 /// When the last backup was made. Only a help for the owner.
 const BACKED_UP: &str = "backup.time";
+/// Not `TEMPORARY`: the service can renew its certificate at the same moment.
+const NEW_BACKED_UP: &str = "backup.tmp";
 /// One name is enough: the lock on the directory admits a single writer.
 const TEMPORARY: &str = "new.tmp";
 /// What the LAN service accepts, and far more than either file needs.
@@ -454,7 +456,10 @@ impl Folder {
                 if restore::is_marked(&self.pairings)? {
                     return Err(Error::RestoreUnfinished);
                 }
-                if self.has_pairings()? || self.read(CERTIFICATE)?.is_some() {
+                if self.has_pairings()?
+                    || self.read(CERTIFICATE)?.is_some()
+                    || self.was_backed_up()?
+                {
                     return Err(Error::KeyMissing);
                 }
                 check_clock(now)?;
@@ -509,6 +514,15 @@ impl Folder {
         as_lifeline(self.state.try_clone().map_err(|error| errno(&error))?)
     }
 
+    /// Then there was a key, whatever else is lost.
+    fn was_backed_up(&self) -> Result<bool, Error> {
+        match fstatat(&*self.identity, BACKED_UP, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::ENOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Whether the pairing store ever saved anything, readable or not.
     fn has_pairings(&self) -> Result<bool, Error> {
         Ok(!is_empty(&self.pairings)?)
@@ -534,7 +548,8 @@ impl Folder {
     /// Notes that a backup was made at `time`, in Unix seconds, and of which pairings.
     pub(super) fn note_backup(&self, time: u64, pairings: Option<&[u8]>) -> Result<(), Error> {
         let note = format!("{time} {}\n", fingerprint(pairings));
-        self.replace(BACKED_UP, note.as_bytes())
+        let note = note.as_bytes();
+        replace_private(&self.identity, NEW_BACKED_UP, BACKED_UP, self.owner, note)
     }
 
     /// The time of the last backup, and whether the pairings were changed since.

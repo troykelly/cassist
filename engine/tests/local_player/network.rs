@@ -470,22 +470,22 @@ fn a_removal_beside_a_backup_is_never_lost() {
         assert_eq!(engine.pair().0, 201);
         let file = fixture.path(&format!("{number}.backup"));
         let id = number.to_string();
-        let grant = engine.grant.clone();
-        let (made, is_removed) = std::thread::scope(|scope| {
-            let backup = scope.spawn(|| fixture.client(&["backup", file.to_str().unwrap()]));
-            let removed = fixture.client(&["unpair", &id]).0;
-            (backup.join().unwrap().0, removed)
-        });
+        // A process of its own, and the removal beside it.
+        let mut backup = fixture.command();
+        backup.arg("backup").arg(&file);
+        backup.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut backup = backup.spawn().unwrap();
+        let is_removed = fixture.client(&["unpair", &id]).0;
+        let made = backup.wait().unwrap().success();
         assert!(made && is_removed);
         // Whatever this one holds, the next one does not hold the device.
         let next = fixture.path(&format!("{number}.next"));
         assert!(fixture.client(&["backup", next.to_str().unwrap()]).0);
         fs::set_permissions(&next, fs::Permissions::from_mode(0o400)).unwrap();
         let held = fs::read(&next).unwrap();
-        let grant_id = held
-            .windows(grant.len())
-            .any(|part| part == grant.as_bytes());
-        assert!(!grant_id, "the secret of a code is never in it");
+        // Nor does any of them hold the secret of a code.
+        let grant = engine.grant.as_bytes();
+        assert!(!held.windows(grant.len()).any(|part| part == grant));
         let id = format!("\"number\":{number},");
         assert!(!held.windows(id.len()).any(|part| part == id.as_bytes()));
     }

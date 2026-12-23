@@ -633,7 +633,7 @@ Wait a few seconds. Then run this again."
         text.push_str(&match &lan.last_backup {
             None => "\nThere is no backup of its key. See: cassist-engine player backup FILE".to_owned(),
             Some(last) if last.pairings_changed => format!(
-                "\nLast backup: {} UTC. A device was paired or removed since.\nMake a new one: cassist-engine player backup FILE",
+                "\nLast backup: {} UTC. The list of pairings has changed since then.\nMake a new one: cassist-engine player backup FILE",
                 date(last.time)
             ),
             Some(last) => format!("\nLast backup: {} UTC.", date(last.time)),

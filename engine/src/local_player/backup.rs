@@ -63,10 +63,15 @@ impl Archive {
 
     /// Also returns the checksum, which tells one backup from another.
     pub(super) fn decode(bytes: &[u8]) -> Result<(Self, [u8; DIGEST]), &'static str> {
-        let (magic, rest) = bytes.split_first_chunk().ok_or(DAMAGED)?;
-        if magic != MAGIC {
-            return Err("backup_file_unknown");
-        }
+        let Some(rest) = bytes.strip_prefix(MAGIC) else {
+            // Cut in the middle of the name, or something else.
+            let is_cut = !bytes.is_empty() && MAGIC.starts_with(bytes);
+            return Err(if is_cut {
+                DAMAGED
+            } else {
+                "backup_file_unknown"
+            });
+        };
         let (version, _) = rest.split_first_chunk().ok_or(DAMAGED)?;
         if u32::from_be_bytes(*version) != VERSION {
             return Err("backup_file_newer");
@@ -150,6 +155,8 @@ mod tests {
             error(b"another file, not one of ours"),
             Some("backup_file_unknown")
         );
+        assert_eq!(error(b"short"), Some("backup_file_unknown"));
+        assert_eq!(error(&MAGIC[..5]), Some(DAMAGED));
         // A newer format is not called damage.
         let mut newer = bytes.to_vec();
         newer[MAGIC.len() + 3] = 2;

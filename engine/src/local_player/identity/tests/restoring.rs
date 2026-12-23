@@ -332,6 +332,20 @@ fn a_mark_that_is_left_beside_the_key_changes_nothing_else() {
     assert!(!state.path("pairings/restore.mark").exists());
 }
 
+/// The note of a backup shows that there was a key.
+#[test]
+fn a_noted_backup_keeps_a_new_key_away() {
+    let state = Synthetic::seeded();
+    state.open().unwrap().note_backup(1, None).unwrap();
+    assert_eq!(state.open().unwrap().last_backup(), Some((1, false)));
+    state.start(NOW).unwrap();
+    for name in ["key.der", "certificate.der"] {
+        fs::remove_file(state.path("identity").join(name)).unwrap();
+    }
+    state.fails(Error::KeyMissing);
+    assert_eq!(state.key(), None);
+}
+
 /// Its owner would be shut out of a folder that was named by mistake.
 #[test]
 fn an_ordinary_folder_is_neither_used_nor_shut() {

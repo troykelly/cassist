@@ -39,7 +39,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::oneshot,
+    sync::{oneshot, Semaphore},
     time::{sleep, timeout, Instant},
 };
 use zeroize::Zeroizing;
@@ -228,6 +228,8 @@ pub(super) struct Lan {
     /// The time and the pairings of the backup that was handed over last, until the
     /// command says that it is on a disk.
     exported: Mutex<Option<(u64, Option<Zeroizing<Vec<u8>>>)>>,
+    /// For `status`: see `full_report`.
+    looks: Arc<Semaphore>,
     /// Locked exclusively while the state folder is opened, and then shared with
     /// every helper. `None` if it could not be made.
     barrier: Option<File>,
@@ -381,6 +383,7 @@ impl Lan {
             moved_with: Arc::default(),
             runtime: PathBuf::new(),
             exported: Mutex::default(),
+            looks: Arc::new(Semaphore::new(1)),
             barrier: None,
             claimed: OnceLock::new(),
             limits: OnceLock::new(),
@@ -894,9 +897,22 @@ impl Lan {
         let mut report = self.report()?;
         if let Some(Ok(folder)) = self.claimed.get() {
             let folder = Arc::clone(folder);
-            let look = on_a_thread(move || folder.last_backup());
-            let found = timeout(Duration::from_millis(200), look).await;
-            let found = found.ok().and_then(Result::ok).flatten();
+            // One look at a time, or they would pile up on a disk that hangs.
+            let look = Arc::clone(&self.looks)
+                .try_acquire_owned()
+                .ok()
+                .map(|permit| {
+                    on_a_thread(move || {
+                        let found = folder.last_backup();
+                        drop(permit);
+                        found
+                    })
+                });
+            let found = match look {
+                Some(look) => timeout(Duration::from_millis(200), look).await.ok(),
+                None => None,
+            };
+            let found = found.and_then(Result::ok).flatten();
             report.last_backup = found.map(|(time, pairings_changed)| LastBackup {
                 time,
                 pairings_changed,

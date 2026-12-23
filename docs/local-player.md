@@ -286,10 +286,11 @@ state folder. Its folder `identity` holds the player's key.
 
 The player closes its state folder (mode 0400) and leaves it so when it stops. Then not
 even your own programs can look inside. To change something in it,
-stop the player and run `chmod 700` on the folder first. A backup program saves the closed
-folder empty, so use [`player backup`](#backup). Never run `chmod` on it while
-the player runs: network control then ends until the next start. The player closes the
-folder again when it starts.
+stop the player and run `chmod 700` on the folder first. Then any program of yours can read
+the key, until the next start with `--state` closes the folder again. Do not start the player
+without `--state` in between. A backup program saves the closed folder empty, so use
+[`player backup`](#backup). Never run `chmod` on it while the player runs: network control then
+ends until the next start. The player closes the folder again when it starts.
 
 If it cannot close the folder, network control stays off. This happens as root, on a disk
 without file modes, and on network drives. It also stays off if another program of yours,
@@ -297,7 +298,8 @@ such as a terminal, is inside the folder. `status` says which it is. If the play
 even close it again, the music still plays, and a damaged music file could then reach the
 key. A version of the
 player from before this change refuses a closed folder with `identity_unsafe_directory`:
-run `chmod 700` before you go back to it.
+run `chmod 700` before you go back to it. That version runs `ffmpeg` without limits, so treat
+the key as exposed from then on.
 
 If the disk hangs in the very moment in which the player has the folder open at its start,
 the music waits until it answers. This protects the key. In all other cases, a problem

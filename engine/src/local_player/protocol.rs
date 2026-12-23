@@ -242,7 +242,7 @@ pub(super) struct LanReport {
 pub(super) struct LastBackup {
     /// In Unix seconds.
     pub(super) time: u64,
-    /// A device was paired or removed since.
+    /// A device was paired or removed since, or a pairing has ended.
     pub(super) pairings_changed: bool,
 }
 
