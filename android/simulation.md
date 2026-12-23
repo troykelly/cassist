@@ -33,6 +33,20 @@ Use these instructions only after the release build was checked with them. They 
 to a real player. Pairing, removing a player and connection problems need one, and the simulation does
 not show them. Whether Google accepts that is not known yet; say it openly in the form.
 
+## Checks by hand
+
+The JVM tests cover the simulated player. The windows need a look on a device, without any network:
+
+1. Start it, play, open **Simulation options**, **Leave the simulation**, and start it again at once.
+   Nothing must play. Turn the phone: the simulation must stay open.
+2. **Restart the simulation** while a track plays. It must begin with nothing playing.
+3. Leave the app and come back, through the recent apps and through its icon.
+4. Turn on "Don't keep activities" in the developer options, and repeat 1 and 3.
+5. Look at every screen in both themes, with 200% text, and in landscape. The label must stay visible.
+
+This was done on an Android 16 emulator, with steps 2, 3 and 5 only in part. A real phone, TalkBack and a
+release build are open.
+
 # Earlier model
 
 The rest of this page is about `SimulatedWorkspace`, an earlier model for those boards. The app does

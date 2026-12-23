@@ -33,6 +33,8 @@ services.
 
 ## Simulated player
 
+This part was added after the reviewed source revision that the rest of this text describes.
+
 People without a player can try the app with a simulated one. It shows made-up folders and
 tracks, and makes no sound. It needs no account, player, network or permission. It stores nothing,
 sends nothing, and shares no data with a real connection.

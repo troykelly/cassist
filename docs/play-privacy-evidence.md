@@ -27,7 +27,7 @@ SDK inventory. Do not use non-ancestor prototypes or test tools as release evide
 | Library and provider data | An explicit request over the same connection retrieves a bounded page of provider projections, labels, opaque navigation references/cursors and, when negotiated, limited Emby Audio detail. The engine, not the controller, contacts the configured source. | [Library adapter](../android/library.md). Current pane data is held in memory; no speculative fetch, artwork fetch, provider credential transfer by the controller, or direct provider connection. Engine and external provider retention must be assessed separately. |
 | Remote sign-in and registration | No Android browser OAuth, cloud session or registration in these sources. The planned Aperim Identity flow would provide a validated issuer/pairwise subject scoped to the approved environment and RP group; Cassist session issuance and role, device, tenant and subscription authority are separate. | [Identity contract](identity-contract.md), [private portal adapters](../cloud/customer/README.md), [remote control policy](../cloud/backend/remote-control/README.md). Verify actual client registration, recipients and records before disclosure. |
 | Private portal session authority | The offline SQLite proof issues and checks local sessions. Its pinned authority scope is separate from the matching opaque subject stored with the session. It stores digests of the browser binding and bearer, not their raw values; the proof does not persist provider codes/tokens or raw cookies. Expiry denies use but does not erase rows. | [Private SQLite session proof](../cloud/customer/portal-session.md#proof-and-ownership). Exact logout or explicit expiry scrub clears subject and browser digest; replay-prevention records remain until eligible, explicit prune. Idle storage can retain expired rows indefinitely. Neither local logout nor expiry implements account deletion, provider-session revocation or tenant revocation. No hosted store, automatic cleanup or physical erasure claim. |
-| Simulated player | A clearly labeled player with made-up folders and tracks, for all users while no player is paired. No credentials, real devices, network, storage or entitlements. | [Simulated player](../android/simulation.md). Tests cover its behavior on the JVM. It was tried by hand on an emulator without a network. Qualify the exact release bundle as specified below. |
+| Simulated player | Added after the baseline. A clearly labeled player with made-up folders and tracks, for all users while no player is paired. No credentials, real devices, network, storage or entitlements. | [Simulated player](../android/simulation.md). Tests cover its behavior on the JVM. It was tried by hand on an emulator without a network. Qualify the exact release bundle as specified below. |
 | Remote browse, artwork, and previews | The planned paid remote service would process limited catalogue display data and engine-derived still artwork through Cloudflare after explicit engine registration and per-library enablement. No playback or provider credentials through cloud. Future bounded Android-only video previews are a separate scope, not an Audio MVP data flow. | [Remote browse design and cache limits](remote-browse.md). Adapter and storage tests are not live processing or a retention guarantee. Verify rights, recipients, access, retention and purge before any activation. |
 | Payments | No checkout, app purchase or payment credentials in the Android source. Private offline Stripe verification accepts bounded authenticated snapshots and yields event type plus event, customer and subscription references for reconciliation. | [Stripe verifier scope](../cloud/customer/README.md#private-stripe-event-verification). No live route, account linkage, payment or entitlement authority, processor retention claim, or proof of Play-compliant purchase flow. |
 | Diagnostics | No Android analytics or network sender found in these classes. Engine registration and telemetry are independent and off by default. The policy holds a volatile aggregate of two coarse fault counts and drops pending reports on revocation. | [Telemetry policy](../cloud/telemetry/README.md). No automatic collection, persistent consent, live ingress, or retained reports in this slice. A future transport has network metadata even if its body has no identifiers; verify it and any platform/provider logs. |
@@ -45,15 +45,14 @@ SDK inventory. Do not use non-ancestor prototypes or test tools as release evide
    exceptions independently under [Play Data Safety](https://support.google.com/googleplay/android-developer/answer/10787469?hl=en);
    encryption in transit alone is not evidence for an exemption. Do not guess
    the live Console answers.
-2. **Qualify the simulation separately.** On the exact app bundle,
-   demonstrate that every user can enter, reset and exit a clearly labeled
-   simulation. Compare behavior with and without network access. Trace network
-   and device-discovery activity; require none from the simulated connection.
-   Require synthetic session, queue and library state only, with no credential
-   lookup, account or entitlement check. Verify that entering, resetting and
-   exiting cannot copy identifiers, data or commands in either direction
-   between simulation and a real connection. Do not declare this behavior
-   supported based on the documentation alone.
+2. **Qualify the simulation separately.** On the exact app bundle, demonstrate that every
+   user without a paired player can enter, restart and leave a clearly labeled simulation.
+   Compare behavior with and without network access. Trace network and device-discovery
+   activity; require none from the simulation. Require made-up folders, tracks and playback
+   state only, with no credential lookup, account or entitlement check. Verify that entering,
+   restarting and leaving cannot copy identifiers, data or commands in either direction
+   between the simulation and a real connection. Do not declare this behavior supported
+   based on the documentation alone.
 3. **Finish and verify the policy.** Confirm the release data categories,
    purposes, recipients, safeguards, actual retention/deletion practices and a
    working privacy contact. Include support records, provider/service roles,
