@@ -1,25 +1,9 @@
-# Private install on one owner machine
+# Private installer
 
-**This cannot be used on a real machine yet.** The [release policy](releases.md)
-allows deployment only through a GitHub Release. This tool is not a release, so
-it needs the owner's exception for one named machine. No exception exists today.
-
-`install` and `upgrade` refuse to put a version on a machine unless
-`tools/private-install/owner-exception.json` is committed, is identical on
-`origin/main` and in the commit being installed, and names this machine:
-
-| Field | Value |
-| --- | --- |
-| `schema` | `1` |
-| `machine` | The one-way value the refusal prints for this machine, not its machine ID |
-| `owner` | Optional: who granted the exception. This repository is public |
-| `decision` | Where the decision and its limits are recorded |
-
-Only the owner can grant it, and it needs the usual review. The tool reads the
-local copy of `origin/main` and never fetches, so it notices a revoked exception
-only after `git fetch`. Repairing an interrupted run, `rollback`, `status` and
-`uninstall` need no exception, Git or network. This guards against mistakes. It is not a security
-boundary: anyone who can edit the tool or the local Git data can get past it.
+**An unreleased developer preview, for one computer and one user.** It builds the
+player from this checkout and installs it for you. There is no release to download,
+and nothing updates by itself. Nobody has tried a whole install with a real sound card
+yet. [Tests and limits](#tests-and-limits) says what was tested.
 
 The tool builds the committed engine and runs its local player as a service for
 one ordinary user. It uploads nothing, opens no network listener, and needs no
@@ -38,7 +22,8 @@ account. It never uses `sudo` and never writes to the music folder.
 - Permission for this account to create user namespaces, which systemd needs to
   protect a user service. Ubuntu 24.04 and 26.04 do not allow it by default: see
   [Where the install is not possible](#where-the-install-is-not-possible).
-- A clean checkout of the commit to install, with no untracked files.
+- A clean checkout of the commit to install, with no uncommitted or untracked files.
+  Any commit will do.
 
 ### Where the install is not possible
 
@@ -118,12 +103,99 @@ If `~/.local/bin` is not on your `PATH`, or another program with that name comes
 first, the tool says so and prints the full path. It never edits shell profiles.
 `status` repeats this advice.
 
+## Network control
+
+**Off, and not offered yet.** `lan on` refuses. With network control on, the player limits
+`ffmpeg` and `aplay`, but this tool does not yet check the limits of `aplay` on your
+computer.
+The rest of this section says how it will work. No real device has used it.
+
+```sh
+tools/private-install/private_install.py lan on --address 192.168.1.20
+tools/private-install/private_install.py lan off
+```
+
+`lan on` opens one port, 8443 unless you give `--port`, at one private address of
+this machine. It needs all of these, or it refuses:
+
+- a sound card used directly. With a sound server, a hostile music file could get
+  outside the protection and reach the key;
+- an installed service whose full protection is confirmed, before and after;
+- a port that is free, and an address that this machine has and other devices can
+  use. So 127.0.0.1 is refused, and so are addresses that change by themselves
+  (169.254.x.x, fe80::). Keep the address the same, for example with a reservation in
+  your router.
+
+Your home folder is then hidden from the player, except for its own folders and the
+music. What is left of it is empty and read-only. For that,
+
+- the home folder must be below `/home`, and `HOME` must not be a link;
+- the music folder must not be your whole home folder, and must not have a quote or a
+  backslash in its name;
+- `ffmpeg` and `aplay` must be outside the home folders, as those of the system are;
+- a sound device that only your `~/.asoundrc` defines does not work. Use a `plughw:`
+  device.
+
+Before `lan on`, and before a new version while it is on, the tool starts programs with
+the player's own limits for `ffmpeg` and tries what a hostile music file would. If the
+limits do not work or cannot be tried, nothing changes. Later starts do not depend on
+this: the player itself then keeps network control off, and the music goes on. Once the
+player runs, the tool also looks whether its memory and the folder with its key are
+closed to other programs in the service. Programs that you run outside the service are
+not kept out: they act as you, and can read both. It does not test the limits for
+`aplay` yet.
+
+If the player does not confirm that network control runs, the earlier settings are
+put back. The tool does not change a firewall. `lan off` stops the player to close the
+port, then starts it again without it, so the music stops. It then really tries to
+connect, every time you run it, and says "closed" only if that is refused. Otherwise it
+names what still answers, if the system says so, or says that it could not test it. If it
+is interrupted, the next `install`, `upgrade` or `rollback` finishes it. `rollback` never opens a port
+that is closed, and turns network control off if the earlier version cannot have it.
+A later `upgrade` does not turn it on again: run `lan on`.
+
+Every command that changes the install also closes the port if network control is not
+allowed, because this version does not offer it, or because turning it off was
+interrupted. It says so before and afterwards, with the reason. `status` only reports it.
+
+While the player cannot start, for example without a sound card, the port is closed. It
+opens for a moment at each retry, every 15 seconds, and stays open once the player runs.
+If the check before the start hangs, for example on a dead network drive, the port is
+open for about 15 seconds at each retry. Nobody answers there then.
+
+`status` tries the port from this machine and says whether it is open. It names an
+address that this machine no longer has, a port that systemd could not keep open, and
+the player's own reason if network control does not run. Each of these makes `status`
+fail, although the music goes on. It cannot see a firewall or other devices.
+
+If the address changed, run `lan on --address NEW`. The pairings stay valid. Enter the
+new address on each device; in Home Assistant, choose Reconfigure, which needs a new
+code.
+
+Music does not depend on any of this. The player also starts without the folder below
+or without the port. The programs of the check before each start never get the open
+port. Other systemd files for the port that start programs or open another port are
+outside the player's protection: `status` reports them, and `lan on`, `install`,
+`upgrade` and `rollback` refuse.
+
+**The key and the paired devices** are in `~/.local/state/cassist-player`, or below
+`XDG_STATE_HOME`. `lan off` and `uninstall` keep them and `uninstall` names the
+folder. `uninstall --delete-pairings` deletes them: every device must then be paired
+again. If the tool cannot remove the install and prints steps to do by hand, that
+folder is yours to keep or delete after the player has stopped.
+
+**Before a backup of that folder, stop the player:**
+`systemctl --user stop cassist-player.socket cassist-player.service`. While it runs,
+and after a crash, the folder is closed even to you (mode 0400), so a backup would
+miss it. Whoever has a copy of the key can pretend to be this player.
+
 ## If something goes wrong
 
 A new version has about 45 seconds to prove itself: one process must answer as
 healthy for 10 seconds without restarting. A busy answer counts neither way and
 is asked again. A player that reports `failed` right after starting is not
-healthy. If the version does not pass, the previous version and settings are put
+healthy, and neither is one that cannot list the music folder. An empty folder is fine.
+If the folder does not answer in time, the tool says so and changes nothing back. If the version does not pass, the previous version and settings are put
 back, and the new build is removed. A failed first install removes the service.
 
 Before `install` or `upgrade` changes anything, short-lived services with the same
@@ -156,9 +228,8 @@ it only removes the links that start the service, says whether it found any,
 lists what is left and says how to finish.
 
 If the active version is missing or damaged, the tool does not start it. If the
-earlier version is intact, `rollback` uses it, without an exception. Otherwise
-run `install` from this checkout or a newer one, which replaces it and needs the
-owner's exception, or run `uninstall`.
+earlier version is intact, `rollback` uses it. Otherwise run `install` from this checkout
+or a newer one, which replaces it, or run `uninstall`.
 
 Always manage an install with the tool from the checkout that made it, or a newer
 one. An older tool cannot manage it: depending on its age, it says that a newer
@@ -193,6 +264,8 @@ the player runs needs a service restart after it returns.
 | --- | --- |
 | Versions, settings and lock | `~/.local/share/cassist-private-player/` |
 | Service | `~/.config/systemd/user/cassist-player.service` |
+| Port for network control, only while it is on | `~/.config/systemd/user/cassist-player.socket` |
+| Key and paired devices, only if network control was ever on | `~/.local/state/cassist-player/` |
 | Command | `~/.local/bin/cassist-engine`, a link to `current/cassist-engine` in the data folder |
 
 `XDG_DATA_HOME` and `XDG_CONFIG_HOME` are respected. The service file names the
@@ -237,15 +310,28 @@ the player. Such a program can
 
 It does **not** protect against
 
-- reading: it can read what you can read, though it has no network to send it;
+- reading: it can read what you can read. Without network control it has no network
+  to send it. With network control on, whoever takes over the player itself could send
+  it to a connected device. So the home folders are hidden then, except for the
+  player's own folders and the music. Everything outside them stays readable, such as
+  `/etc`, other drives in `/mnt` or `/media`, the command lines of your other programs,
+  and your home folder itself if it is also mounted at another place;
 - sockets that a program keeps in your home folder. If such a program starts
   others on request, that is a way out;
 - a sound server, if you allow one: see [Sound](#sound);
 - signals: it can stop, slow down or disturb your other programs;
+- leaving a program that runs with your rights (a set-user-ID file) where it may write.
+  systemd could forbid that, but only together with the way in which the player opens
+  music safely, so no music would play. Without network control, such files can only be in
+  folders that other accounts of this computer cannot enter. With network control on, the
+  folder with the key is one more place: a program that took over the player could open
+  that folder, and another account of this computer could then run the file as you;
 - recording: a sound card that can record is within its reach;
 - a drive mounted later, even inside the music folder: it stays writable to the
   service until the service restarts;
 - faults in Linux or systemd.
+
+A crash of the player writes no core file, because its memory could hold secrets.
 
 What this rests on: the settings and the check were run with systemd 257, on a test
 system without control groups, a sound card or a sound server. Systemd 252, as in
@@ -318,5 +404,4 @@ systemd, which answers but protects nothing. Where systemd 257, `bwrap` and user
 namespaces are available, a few tests also run the service's own settings and
 check through systemd's real start program; elsewhere they are skipped as "NOT
 COVERED". No test proves a real build, user service, sound device, late drive,
-reboot or target machine. Check those on the named machine once its
-exception is recorded.
+reboot or target machine.

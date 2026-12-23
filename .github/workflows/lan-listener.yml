@@ -5,11 +5,25 @@ on:
     paths:
       - '.github/workflows/lan-listener.yml'
       - 'tools/private-install/**'
+      # What the engine's launcher for ffmpeg depends on. Not the whole engine.
+      - 'engine/src/local_player/confine.rs'
+      - 'engine/src/local_player/mod.rs'
+      - 'engine/src/main.rs'
+      - 'engine/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   push:
     branches: [main]
     paths:
       - '.github/workflows/lan-listener.yml'
       - 'tools/private-install/**'
+      # What the engine's launcher for ffmpeg depends on. Not the whole engine.
+      - 'engine/src/local_player/confine.rs'
+      - 'engine/src/local_player/mod.rs'
+      - 'engine/src/main.rs'
+      - 'engine/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
 
 permissions:
   contents: read
@@ -21,7 +35,7 @@ concurrency:
 jobs:
   listener:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15 # More than all limits below together, so that a step can say what went wrong.
+    timeout-minutes: 29 # More than all limits below together, so that a step can say what went wrong.
     strategy:
       fail-fast: false
       matrix:
@@ -30,6 +44,18 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      # With network control, the service needs a sound card, and runners have none. It only looks for
+      # this folder, so an empty one is enough. No sound is played.
+      - name: Stand in for a sound card
+        run: sudo mkdir -p /dev/snd
+      # A small file system of its own. A folder would not do: the installer treats drives differently.
+      - name: Stand in for a stick with music
+        run: |
+          truncate -s 16M "$RUNNER_TEMP/drive"
+          mkfs.ext4 -q "$RUNNER_TEMP/drive"
+          sudo mkdir -p /run/media/cassist-test
+          sudo mount -o loop "$RUNNER_TEMP/drive" /run/media/cassist-test
+          sudo chown "$(id -u)" /run/media/cassist-test
       # Ubuntu 24.04 and later do not let a user service have PrivateUsers=yes. This shows it, and
       # that the installer refuses with the reason, before the next step changes the machine.
       - name: Show what the installer says on the stock system
@@ -45,19 +71,40 @@ jobs:
       - name: Install ffmpeg and aplay
         run: |
           list=/etc/apt/sources.list.d/ubuntu.sources
-          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=-)
+          # A connection that says nothing for 20 seconds is given up.
+          own=(-o "Dir::Etc::sourcelist=$list" -o Dir::Etc::sourceparts=- -o Acquire::http::Timeout=20)
+          # One more try, for a slow or silent server. What was already fetched is kept.
+          twice() {
+            "$@" && return
+            echo '::notice title=Package source of the runner::The first try failed. This is the second and last.'
+            "$@"
+          }
           source_failed() {
             echo "::error title=Package source of the runner::Not caused by our code: $1 The listener was not tested."
             exit 1
           }
           [ -s "$list" ] || source_failed "$list is missing or empty."
-          sudo timeout --kill-after=10s 2m apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
-            source_failed "Ubuntu's package list could not be fetched (limit: 2 minutes)."
-          sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
+          twice sudo timeout --kill-after=10s 90s apt-get "${own[@]}" -o APT::Update::Error-Mode=any update ||
+            source_failed "Ubuntu's package list could not be fetched (two tries of 90 seconds)."
+          twice sudo timeout --kill-after=10s 4m apt-get "${own[@]}" install --yes --no-install-recommends \
             --download-only ffmpeg alsa-utils ||
-            source_failed "ffmpeg and alsa-utils could not be fetched (limit: 4 minutes)."
+            source_failed "ffmpeg and alsa-utils could not be fetched (two tries of 4 minutes)."
           sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=10s 1m apt-get "${own[@]}" install --yes \
             --no-install-recommends --no-download ffmpeg alsa-utils
           test -x /usr/bin/ffmpeg && test -x /usr/bin/aplay
       - name: Test the passed listener
         run: timeout --kill-after=10s 3m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Listener
+      # systemd 255 does not allow services the call that the engine limits ffmpeg with, unless the
+      # unit names it. So this one system is enough. The engine is used here only, never kept.
+      - name: Build the engine
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.0' # As in scaffold.yml.
+        run: |
+          timeout --kill-after=10s 1m rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          timeout --kill-after=10s 6m cargo build --locked --release --package cassist-engine --bin cassist-engine
+      - name: Limit ffmpeg with the real engine in the service
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          CASSIST_ENGINE: ${{ github.workspace }}/target/release/cassist-engine
+        run: timeout --kill-after=10s 1m /usr/bin/python3 tools/private-install/lan-listener/test_listener.py Launcher

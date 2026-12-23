@@ -517,8 +517,8 @@ fn refused(command: Command, error: &str) -> String {
             return "\
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT. Its --device must begin with plughw:.
-With --speakers, it needs no --device."
+--lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
+Its --device must begin with plughw:. With --speakers, it needs no --device."
                 .into()
         }
         "lan_starting" => {
@@ -623,6 +623,7 @@ Network control of this player is still starting.
 Wait a few seconds. Then run this again."
             .into(),
         "failed" => lan_failed(lan.reason.as_deref().unwrap_or("lan_unavailable")),
+        "off" => explained("off", lan.reason.as_deref().unwrap_or("lan_unavailable")),
         other => format!(
             "Network control of this player is in a state this command does not know: {}",
             unknown(other)
@@ -663,6 +664,10 @@ pub(super) fn state_problem(reason: &str) -> Option<Cow<'static, str>> {
 
 /// Why network control does not run, and what to do.
 pub(super) fn lan_failed(reason: &str) -> String {
+    explained("not running", reason)
+}
+
+fn explained(state: &str, reason: &str) -> String {
     let (cause, step) = lan_reason(reason).unwrap_or_else(|| {
         let name = unknown(reason);
         (
@@ -682,7 +687,7 @@ The player tries again by itself. To check, run: cassist-engine player status"
             "Restart the player. If this stays, look at the player's own messages.".into()
         }
     };
-    format!("Network control of this player is not running.\n{cause}\n{step}")
+    format!("Network control of this player is {state}.\n{cause}\n{step}")
 }
 
 enum Step {
@@ -762,11 +767,13 @@ as exposed from now on: a damaged music file could have read it.",
                 "\
 The music plays, and you need to do nothing to keep it playing. If you had
 paired devices, remove the player on each of them now: they still trust the key.
-To stop this message, start the player without --state and --lan-address.
+To stop this message, start the player without --state, --lan-address and
+--lan-listener.
 Network control needs 64-bit Linux on an ARM or Intel/AMD processor, and a
 container or service must allow programs to limit themselves. Once that is so:
 1. Restart this computer. That ends programs that are left over and still run.
-2. Start the player with a new, empty state folder, and pair each device again.",
+2. Start the player with a new, empty state folder, and pair each device again.
+   If it has --lan-listener none, use --lan-address instead.",
             ),
         ),
         "lan_key_unprotected" => (
@@ -781,7 +788,8 @@ To hear music again at once:
    With the installer's service: systemctl --user stop cassist-player
    Otherwise: press Ctrl+C in the terminal where it runs.
    The command \"player stop\" only ends the music and is not enough.
-2. Start the player without the options --state and --lan-address.
+2. Start the player without the options --state, --lan-address and
+   --lan-listener.
 Then treat the key as exposed: on each device, remove the player. Network
 control cannot be used on this system, so do not pair again.",
             ),
@@ -802,21 +810,30 @@ busy, and starting the player again is enough.",
 Only if tracks fail and \"status\" shows decoder_limits: install the ffmpeg
 package of your distribution, then do steps 1 and 2 again.
 If that does not help, you can hear music without network control: do step 1,
-and start the player without the options --state and --lan-address. The key then
-counts as exposed: on each device, remove the player. Before you use network
-control again, restart this computer and use a new, empty state folder.",
+and start the player without --state, --lan-address and --lan-listener. The key
+then counts as exposed: on each device, remove the player. Before you use
+network control again, restart this computer and use a new, empty state folder.",
             ),
         ),
         "lan_sound_not_direct" => (
             "\
 The music plays. The player uses a sound server, or a device that can lead to
-one. Network control works only with a sound card that the player uses directly.",
-            Restart(
+one. Network control works only with a sound card that the player uses directly.
+Until then, aplay runs without limits. A key that is already in the player's
+state folder counts as exposed.",
+            Follow(
                 "\
-To see the cards, run: aplay -L
-Start the player with --device and a name from that list that begins with
-plughw:. Other programs cannot use that card at the same time. A player that
-sends to speakers on the network, with --speakers, needs no card.",
+To stay with this device, change nothing: --state keeps the limits of ffmpeg.
+To use network control again:
+1. Stop the player itself, and restart this computer. That ends programs that
+   are left over and still run.
+2. To see the cards, run: aplay -L
+3. Start the player with a new, empty state folder, and with --device and a name
+   from that list that begins with plughw:. Other programs cannot use that card
+   at the same time. A player that sends to speakers on the network, with
+   --speakers, needs no card. If it has --lan-listener none, use --lan-address
+   instead.
+4. On each device, remove the player, then pair it again.",
             ),
         ),
         "lan_unavailable" => ("The cause is not known.", Check),

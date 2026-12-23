@@ -173,6 +173,8 @@ fn playback_error(name: &'static str) -> &'static str {
         | "not_a_regular_file"
         | "unsupported_type"
         | "unsupported_kernel" => name,
+        // For a device it is the same: this player cannot use its sound program.
+        "output_limits" => "output_unavailable",
         _ => "internal",
     }
 }

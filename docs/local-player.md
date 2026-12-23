@@ -81,12 +81,12 @@ Whoever has the key can pretend to be your player.
 
 | | Can it reach the key or pair a device? |
 | --- | --- |
-| `ffmpeg`, which reads your music files | Not while [its limits](#limits-of-ffmpeg) apply, even if a music file takes it over. They apply only when the player is started with `--state` |
-| `aplay`, which plays the sound | **Yes, if it is taken over:** it has no limits yet. It gets only plain sound from the player, never a music file |
+| `ffmpeg`, which reads your music files | Not while [its limits](#limits-of-ffmpeg-and-aplay) apply, even if a music file takes it over. They apply only when the player is started with `--state` |
+| `aplay`, which plays the sound | Not directly while [its limits](#limits-of-ffmpeg-and-aplay) apply. They apply only with `--state` and a `plughw:` device: **[with `default` or a sound server](#if-you-used-default-or-a-sound-server), it could reach a key that is there.** **But if it is taken over, it could change other files of your user,** and what it leaves there may later run without limits. It could also listen to a microphone on this computer. It gets only plain sound from the player, never a music file |
 | Any other program of your user | **Yes.** The player cannot prevent that |
 
-A music file that takes over `ffmpeg` can also still read your other files. **Without network
-control, `ffmpeg` has no limits, and such a file can do anything that your user may do.** The
+A music file that takes over `ffmpeg` can also still read your other files. **Without
+`--state`, neither program has limits, and such a file can do anything that your user may do.** The
 installer's service narrows that for `ffmpeg` and `aplay`. A player started by hand does not
 have that, and the installer does not offer network control yet.
 
@@ -235,8 +235,8 @@ Start the player, or run this as the user who started it.
 ```text
 Network control of this player is off, so it cannot be used from other devices.
 To turn it on, start the player with the options --state FOLDER and
---lan-address ADDRESS:PORT. Its --device must begin with plughw:.
-With --speakers, it needs no --device.
+--lan-address ADDRESS:PORT. If it has --lan-listener none, leave that out.
+Its --device must begin with plughw:. With --speakers, it needs no --device.
 ```
 
 ```text
@@ -312,7 +312,9 @@ player's socket. While any of them is left, the next player does not open the st
 and says `state_directory_not_ready`. The second lock is for a disk that is too slow to give
 the first one. It does not help if you delete `helpers` or start the next player with
 another `XDG_RUNTIME_DIR`. If it cannot be made, network control stays off and says
-`lan_lock_unavailable`.
+`lan_lock_unavailable`. A player without `--state` gives its helpers the second lock too. They
+have no limits, so one that was taken over could remove it: restart the computer after such a
+start, before you turn network control on.
 
 #### Backup
 
@@ -372,34 +374,110 @@ was stolen, do not restore it:** [make a new key](#if-the-key-may-be-known-to-ot
 #### If you used `default` or a sound server
 
 If you used network control with `default` or a sound server, it goes off with this version:
-`status` says `lan_sound_not_direct`. The music goes on, and your pairings are kept. To get
-network control back, start the player with a `plughw:` device, as in the example above.
+`status` says `lan_sound_not_direct`. The music goes on, and your pairings are kept. **But `aplay`
+runs without limits then,** because it could not reach a sound server with them. The key that you
+made earlier stays in the state folder, and an `aplay` that was taken over could read it.
 
-#### Limits of ffmpeg
+- **If you stay with `default` or a sound server,** keep the options `--state` and
+  `--lan-address`. They keep the limits of `ffmpeg`, which reads your music files.
+- **Before you use network control again,** restart the computer. Then
+  [make a new key](#if-the-key-may-be-known-to-others), start the player with a `plughw:`
+  device, and pair your devices again.
+- **If you never want network control again,** remove the player on each paired device first.
+  Then stop the player, and delete the key and the pairings. With the example above:
 
-With network control on, `ffmpeg` runs with limits: it can read files and decode, but not
-write, use the network, start programs, or reach the player. `aplay` has no such limits yet.
+  ```sh
+  chmod 700 "$HOME/cassist-state"
+  rm -r "$HOME/cassist-state"
+  mkdir -m 700 "$HOME/cassist-state"
+  ```
 
-At its start, the player tries this out with its own samples of silence. If that fails,
-network control stays off until the next start: `lan_helpers_unclear`. The computer may just
-have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
+  Start the player with the same options as before. It makes no new key while it uses such a
+  device.
+
+#### Limits of ffmpeg and aplay
+
+With `--state`, both run with limits, `aplay` only with a `--device` that begins with
+`plughw:`. Network control needs such a device anyway.
+
+- **`ffmpeg`** can read files and decode, but not write, use the network, start programs, or
+  reach the player.
+- **`aplay`** can use the sound card, but not use the network, start programs, or reach the
+  player. It can still change existing files of your user, because a sound card is opened in
+  the same way. The installed service makes your home folder read-only against that. It can
+  also record from a microphone on this computer.
+
+If the limits for `aplay` cannot be set, there is no sound, and `status` says `output_limits`.
+Start the player again. If that does not help, start it without `--state`, `--lan-address` and
+`--lan-listener` to hear music at once; read below first what that means for your key.
+
+**What was tried with `aplay`:** version 1.2.14 on Debian 13, x86-64, with ALSA's virtual
+loopback card, also while ALSA converted the sound. Nothing was refused. **Not tried:** any
+physical sound card, USB, HDMI, a Raspberry Pi, and version 1.2.8 of Debian 12, whose source
+needs the same calls. A rare card that takes each channel by itself and cannot be mapped into
+memory stays silent.
+
+At its start, the player tries out the limits of `ffmpeg` with its own samples of silence. If
+that fails, network control stays off until the next start: `lan_helpers_unclear`. The
+computer may just have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
 took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
 tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution, or start the
-player without `--state` and `--lan-address` to hear music at once.
+player without `--state`, `--lan-address` and `--lan-listener` to hear music at once.
 
-The limits are tested automatically with the `ffmpeg` of Ubuntu 24.04, on 64-bit ARM and
+The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64-bit ARM and
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
 with a real `ffmpeg` on Debian 12, on Debian 13 on x86-64, or on Raspberry Pi OS.
 
-Only a system that can never limit a program plays music without limits although `--state` is
-given: `lan_helpers_not_protected`. That is any processor other than 64-bit ARM and x86-64, or
-a kernel or container that refuses such a filter. If the player cannot close a state folder
-with a key there, no music plays at all, and `status` says `lan_key_unprotected` and how to
-get music back.
+To see whether both programs really get their limits on this computer, run this. It needs no
+running player, no key and no sound card, and changes nothing:
+
+```sh
+cassist-engine player capabilities
+```
+
+It prints one line and ends with exit code 0:
+
+```json
+{"schema":2,"lanListener":true,"helperLimits":{"decoder":true,"output":true}}
+```
+
+| Key | `true` means |
+| --- | --- |
+| `lanListener` | This engine knows the option `--lan-listener`, with `systemd` and with `none` |
+| `helperLimits.decoder` | A program started just now with the limits of `ffmpeg` really had them |
+| `helperLimits.output` | The same with the limits of `aplay` |
+
+`false` also means that it could not be tried, or took longer than 4 seconds: then run it once
+more. It does not start `ffmpeg` or `aplay`, so it does not show that they work with their
+limits. Other programs may rely on exactly these keys: any change gets another `schema`. In
+`schema` 1, `lanListener` said nothing about `none`.
+
+**To keep the limits without network control,** start the player with `--state` and
+`--lan-listener none`, and without `--lan-address`. It opens no port, makes no key, and keeps a
+state folder with a key shut. `aplay` needs a `plughw:` device for its limits here too. That is
+better than a start without `--state` for as long as there is a key. `status` mentions network
+control then only if the key may be in reach. It says `off` and the worst reason:
+`state_directory_not_closed` if the folder could not be shut, `state_directory_not_ready` or
+`lan_unavailable` if the player does not know, or else one of those below. It tells how it was
+at the start, and only about the programs of this player: so restart the computer after a start
+without limits here too.
+
+In two cases music plays without limits although `--state` is given. Network control is off in
+both, and `status` names them:
+
+- `lan_helpers_not_protected`: neither program has limits, because this system can never limit
+  one. That is any processor other than 64-bit ARM and x86-64, or a kernel or container that
+  refuses such a filter.
+- `lan_sound_not_direct`: `aplay` has none, because the device does not begin with `plughw:`.
+
+If such a system also keeps the player from closing a state folder with a key there, no music
+plays at all, and `status` says `lan_key_unprotected` and how to get music back. With
+`--lan-listener none`, the music plays all the same.
 
 **Without limits, a damaged music file can read a key that is already there.** That goes for
-every start without `--state`, and for `lan_helpers_not_protected`. Treat that key
-as exposed: restart the computer, and then
+every start without `--state`, and for `lan_helpers_not_protected`. With `lan_sound_not_direct`,
+only `aplay` has no limits, but it could read the key too. In all these cases, treat that key as
+exposed: restart the computer, and then
 [make a new key](#if-the-key-may-be-known-to-others) before you use network control again.
 
 If you start the player by hand, a helper without limits can also outlive it, hide, and remove
@@ -442,7 +520,7 @@ https://192.168.1.20:8443
 
 #### If the key may be known to others
 
-Do this if `ffmpeg` ran without limits while there was a key, if you suspect that a music
+Do this if `ffmpeg` or `aplay` ran without limits while there was a key, if you suspect that a music
 file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the state folder:
 
 1. Stop the player itself: press Ctrl+C in the terminal where `serve` runs. If the
@@ -462,10 +540,12 @@ file has taken over `ffmpeg` or `aplay`, or if somebody may have copied the stat
    If `cassist-state-old` already exists, use another unused name.
 3. Could such a file have left a program behind that runs as your user, now or later? It
    could read the new key too. If you cannot rule that out, start the player without
-   network control (without `--state` and `--lan-address`), only remove the player on each
+   network control (without `--state`, `--lan-address` and `--lan-listener`), only remove the player on each
    device, and stop here: skip steps 4 and 5.
 4. Start the player, for the installer's service with
-   `systemctl --user start cassist-player`. It makes a new key, and no device is paired.
+   `systemctl --user start cassist-player`. It makes a new key, and no device is paired. If you
+   start it by hand with `--lan-listener none`, use `--lan-address` instead: it makes no key
+   otherwise.
 5. On each device, remove the player first, then pair it as a new one. This matters:
    until you remove it, the device still trusts the old key. In Home Assistant, check your
    automations and dashboards afterwards.
@@ -513,6 +593,7 @@ What to know before you turn it on:
   many questions of a stranger can keep your speakers from getting an answer.
 - A firewall on this computer must let UDP in on the second port.
 - A paused player goes on sending silence.
+- The player starts no `aplay` then, so only the limits of `ffmpeg` matter for its key.
 - If the network fails, the player goes on and the packets are lost.
 - If the address does not belong to this computer, or a port is taken, the player does
   not start: `speakers_unavailable`.
@@ -662,7 +743,9 @@ or that the system has no thread to spare. The other commands still work.
   [Folders](#folders). The first audio after a seek may take 30 seconds, except that
   a seek to 0 has the ordinary 15 second limit. MP3 is decoded from the start to
   find the position, so it gets a further twentieth of the position, up to 5 minutes
-  in total. Until then the output is silent. A pause ends a stall that has not
+  in total. Until then the output is silent: before `aplay` gets
+  its first sound, the player sends it nothing at all unless it is paused, so that this sound
+  does not have to wait behind silence. A pause ends a stall that has not
   failed yet, and after the resume the decoder gets its full time again. So
   alternating `pause` and `resume` can postpone the failure. Repeating `resume`
   alone changes nothing.
@@ -716,8 +799,8 @@ the [broadcast architecture](architecture.md).
 **`ffmpeg` and `aplay` are external programs.** The owner supplies both paths. The
 engine gains no codec or ALSA dependency, and neither program is bundled or distributed.
 Decoder faults stay in a separate process, but that process has the rights of the same
-user. Only with network control on does `ffmpeg` get [limits](#limits-of-ffmpeg) against a
-hostile file, and `aplay` has none yet. The cost is
+user. Only with `--state` do both get [limits](#limits-of-ffmpeg-and-aplay) against a
+hostile file. The cost is
 extra processes, and the installed `ffmpeg` must include decoders for the codecs above.
 
 **The folder queue is private to this player.** The [v1 API](../api/v1/README.md)
