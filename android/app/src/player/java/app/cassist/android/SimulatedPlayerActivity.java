@@ -2,6 +2,7 @@ package app.cassist.android;
 
 import android.os.Bundle;
 import android.view.LayoutInflater;
+import android.view.View;
 import android.view.ViewGroup;
 
 /**
@@ -27,6 +28,9 @@ public final class SimulatedPlayerActivity extends MainActivity {
     @Override void place(int layout) {
         super.place(R.layout.simulated);
         LayoutInflater.from(this).inflate(layout, this.<ViewGroup>findViewById(R.id.simulated_content), true);
+        // It speaks about a connection, and here is none. The label above says what this is.
+        View reach = findViewById(R.id.reach);
+        if (reach != null) reach.setVisibility(View.INVISIBLE);
     }
 
     @Override void options(PairingFile.Pairing pairing) {
@@ -36,7 +40,9 @@ public final class SimulatedPlayerActivity extends MainActivity {
     }
 
     private void reset() {
-        ((CassistApp) getApplication()).endSimulation();
+        var app = (CassistApp) getApplication();
+        app.endSimulation();
+        app.simulation(); // A new one is there at once, so onCreate() does not take it for lost.
         recreate();
     }
 }

@@ -1,11 +1,26 @@
-# Offline simulated connection
+# Simulated player
 
-The public simulated connection lets users explore bounded sample sessions,
-library navigation and queue editing without any engine, network, credentials,
-account, entitlement or Android permission. It is not a fallback for a failed
-connection and never returns live-protocol responses. The production domain
-slice is implemented; the Android entry, shared presentation and protected
-window split are still pending. This does not change [live routing](routing.md).
+People without a player can try the app: **Connection > Try it without a player > Start
+simulation**. It is there for everybody, also for the reviewers of Google Play. It needs no
+player, network, account or permission, and makes no sound.
+
+- `SimulatedPlayer` takes the place of the connection to a player. The screens and the rules
+  around it are those of the real app, so what people see is what they get.
+- It has two folders with five made-up tracks. Play, pause, next, previous, moving in a track and stop
+  work. Time runs on while nobody looks, but nothing runs in the background.
+- `SimulatedPlayerActivity` is a window of its own. It is never reached from outside. The label
+  "Simulated player. No sound." is above everything that scrolls. It shows only made-up data, so
+  screenshots are allowed there. The other window forbids them in a release build.
+- It opens no socket, and reads and writes no file. The real pairing and the simulation know nothing
+  of each other. If the user leaves the simulation, or Android ends the app, its state is gone.
+- It is offered only while no player is paired.
+
+It differs from the [approved boards](design/simulation/README.md) in two points. They show
+sessions and a queue that can be edited, which the app does not offer. And leaving with Back asks no
+question, because nothing of value is lost.
+
+The rest of this page is about `SimulatedWorkspace`, an earlier model for those boards. The app does
+not use it.
 
 ## Domain contract
 
@@ -44,19 +59,12 @@ This type boundary is not evidence that future Activity transitions are isolated
 
 ## Draft Play App Access instructions — do not submit yet
 
-> Open Cassist. From **Connection**, choose **More options → Try simulated
-> connection → Start simulation**. No sign-in, engine, permission or internet
-> connection is required for this mode. Select **Listening session** to try
-> **Move up**, **Move down** or **Remove from queue**, or open **Library → Sample
-> music → Early tide** and open any track's details. The persistent **Simulated
-> connection** label distinguishes sample data from a real engine. In
-> **Simulation options**, choose **Reset simulation** to restore the sample
-> state, or **Exit simulation** to return to Connection. This mode does not play
-> media or control devices.
+> Open Cassist and choose **Try it without a player**, then **Start simulation**. No sign-in, music
+> player, permission or internet connection is needed. Choose **Choose music**, open **Early tide**
+> and choose **Play these tracks**. **Back to the player** shows the controls. The label "Simulated
+> player. No sound." marks sample data. This mode makes no sound and controls no device.
 
-Use these instructions only after verified packaged UI implements that path for
-everyone. No review account, hidden path, real engine or protected pixels are
-needed for this mode. Do not claim that instructions qualify live product access.
+Use these instructions only after the release build was checked with them.
 
 ## Verification and capture gates
 
