@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The first line of every approved board. -->
+<!-- The first line of every approved board, with the mark that all of Cassist has now. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
@@ -9,9 +9,8 @@
     <ImageView
         android:layout_width="36dp"
         android:layout_height="36dp"
-        android:background="@drawable/brand"
         android:importantForAccessibility="no"
-        android:src="@drawable/signal" />
+        android:src="@drawable/mark" />
 
     <TextView
         android:layout_width="wrap_content"

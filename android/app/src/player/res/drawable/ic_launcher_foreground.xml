@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The tide and sun of receiver/presentation/receiver.mjs, in the shapes of tools/ha-brand/render.py. -->
+<!-- The launcher shows the middle 72 of 108 units: exactly the disc. The rest is for its movements. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <path android:strokeColor="#172107" android:strokeWidth="5" android:strokeLineCap="round"
-        android:pathData="M32,49V59 M43,43V65 M54,34V74 M65,43V65 M76,49V59" />
+    <group android:scaleX="0.28125" android:scaleY="0.28125" android:translateX="18" android:translateY="18">
+        <path android:fillColor="#F5BF80" android:pathData="M142,66 A25,25 0 1,1 192,66 A25,25 0 1,1 142,66 Z" />
+        <path android:strokeColor="#E0A45F" android:strokeWidth="13" android:pathData="M-70,125 L-6,125 Q62,154 122,120 T262,122 L326,122" />
+        <path android:strokeColor="#B5E3DE" android:strokeWidth="13" android:pathData="M-70,171 L-6,171 Q70,155 140,168 T262,167 L326,167" />
+        <path android:strokeColor="#7FB3AE" android:strokeWidth="13" android:pathData="M-70,206 L-6,206 Q70,190 140,203 T262,202 L326,202" />
+    </group>
 </vector>
