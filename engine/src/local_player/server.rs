@@ -13,7 +13,8 @@ use super::{
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     remote::RemotePlayer,
-    volume, ServeOptions,
+    volume::Memory,
+    ServeOptions,
 };
 use crate::lan_service::PlayerLink;
 use nix::fcntl::{Flock, FlockArg};
@@ -33,7 +34,7 @@ use tokio::{
     signal::unix::{signal, SignalKind},
     sync::{oneshot, OwnedSemaphorePermit, Semaphore},
     task::{spawn_blocking, JoinSet},
-    time::{timeout, timeout_at, Instant},
+    time::{sleep_until, timeout, timeout_at, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -50,6 +51,8 @@ const LOCK_LIMIT: Duration = Duration::from_secs(2);
 const ANSWER_LIMIT: Duration = Duration::from_secs(4);
 /// For the whole shutdown. An installed service is killed after 15 seconds.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
+/// Without another change of the volume for so long, it goes to the disk.
+const SETTLES: Duration = Duration::from_secs(2);
 /// The part of it that the network may use. It needs about 3 seconds if the
 /// disk hangs. The rest is enough for the player, which needs 4 at most.
 const LAN_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
@@ -377,7 +380,20 @@ async fn serve(
         .map_err(|_| "server_io")?
         .map_err(|error| error.category())?;
     // Before anything can be played.
-    let remembered = volume::load(&runtime);
+    let memory = Arc::new(Memory::new(
+        runtime.clone(),
+        lan.as_ref().and_then(|lan| lan.folder()),
+    ));
+    let remembered = {
+        let memory = Arc::clone(&memory);
+        spawn_blocking(move || memory.load())
+    };
+    // The disk of the state folder can hang.
+    let remembered = timeout(IO_LIMIT, remembered).await;
+    let remembered = remembered
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Percent::FULL);
     if let Ok(mut set) = player.hand_over(Command::Volume(remembered)) {
         let _ = timeout(COMMAND_LIMIT, set.finished()).await;
     }
@@ -386,7 +402,7 @@ async fn serve(
     let remember = tokio::spawn(remember_volume(
         Arc::clone(&shared),
         changes,
-        runtime.clone(),
+        Arc::clone(&memory),
         remembered,
     ));
 
@@ -432,7 +448,8 @@ async fn serve(
         drop(player);
         // It may have changed just now.
         if let Some(volume) = volume {
-            volume::save(&runtime, volume);
+            memory.note(volume);
+            memory.keep();
         }
     });
     match timeout_at(end, stop).await {
@@ -441,23 +458,52 @@ async fn serve(
     }
 }
 
-/// Whoever changes it. A disk is not expected there, but could hang all the same.
+/// Whoever changes it.
 async fn remember_volume(
     shared: Arc<Shared>,
     mut changes: Changes,
-    directory: PathBuf,
-    mut saved: Percent,
+    memory: Arc<Memory>,
+    mut noted: Percent,
 ) {
-    while changes.wait().await {
+    // When the state folder gets it. Each further change puts that off.
+    let mut settled: Option<Instant> = None;
+    loop {
+        let wait = async {
+            match settled {
+                Some(at) => sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let changed = tokio::select! {
+            more = changes.wait() => {
+                if !more {
+                    return;
+                }
+                true
+            }
+            () = wait => false,
+        };
         let now = lock_player(&shared)
             .as_ref()
             .map(|player| player.status().volume);
-        let Some(now) = now.filter(|now| *now != saved) else {
-            continue;
+        let Some(now) = now else {
+            return;
         };
-        let directory = directory.clone();
-        let _ = spawn_blocking(move || volume::save(&directory, now)).await;
-        saved = now;
+        let memory = Arc::clone(&memory);
+        if !changed {
+            settled = None;
+            // Not waited for, because that disk can hang.
+            drop(spawn_blocking(move || memory.keep()));
+        } else if now != noted {
+            noted = now;
+            let noted = spawn_blocking(move || memory.note(now)).await;
+            let wait = if matches!(noted, Ok(true)) {
+                SETTLES
+            } else {
+                Duration::ZERO
+            };
+            settled = Some(Instant::now() + wait);
+        }
     }
 }
 

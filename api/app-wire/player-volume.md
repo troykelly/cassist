@@ -31,9 +31,9 @@ any other value, it is an `invalid_request`.
 - A change of the value causes an event. Changes within one second can come as one. Setting the value that it already has is `accepted` and
   causes none. It is no jump, and `trackInstance` stays the same.
 - There is no mute. A client may set 0, and later the value that it had before.
-- The value belongs to the player, not to a controller. It outlasts tracks, `stop` and a restart of the
-  player. After a restart of the computer it is 100 again, and also after its owner has logged out,
-  unless that user's services go on then.
+- The value belongs to the player, not to a controller. It outlasts tracks, `stop`, and a restart of the
+  player or of the computer. It is 100 again only if the player cannot save it, or after an older version
+  without a volume.
 
 ## Many values in a row
 
