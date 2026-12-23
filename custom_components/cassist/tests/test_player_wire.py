@@ -250,6 +250,33 @@ class PlayerWireTest(unittest.TestCase):
             with self.subTest(value=value):
                 refused(value, volume=True)
 
+    def test_tags_only_if_they_were_negotiated(self):
+        event = frame("watchEvent", "A bad file was skipped")
+        nothing = frame("watchResult", "Nothing playing")["body"]
+
+        def shown(value, **options):
+            return wire.message(raw(event | {"snapshot": event["snapshot"] | {"tags": value}}), 0.0, **options).snapshot
+
+        names = {"title": "Synthetic: tone / one", "artist": "Synthetic artist", "album": None}
+        snapshot = shown(names, tags=True)
+        self.assertEqual(
+            (snapshot.tags.title, snapshot.tags.artist, snapshot.tags.album), tuple(names.values()))
+        self.assertNotIn("Synthetic", repr(snapshot))
+        self.assertIsNone(shown(None, tags=True).tags)
+        self.assertEqual(shown(names | {"artist": "é" * 127}, tags=True).tags.artist, "é" * 127)
+        for wrong in ({}, {"title": "Synthetic"}, names | {"genre": None}, "Synthetic", [],
+                      *(names | {"artist": bad} for bad in ("", 7, "a\nb", "a\u202eb", "a" * 256, "é" * 128))):
+            with self.subTest(wrong=wrong), self.assertRaises(client.ProtocolFailure):
+                shown(wrong, tags=True)
+        with self.assertRaises(client.ProtocolFailure):
+            shown(None)
+        with self.assertRaises(client.ProtocolFailure):
+            wire.message(raw(event), 0.0, tags=True)
+        # Without a track they are null.
+        wire.watch_result(nothing | {"snapshot": nothing["snapshot"] | {"tags": None}}, 0.0, tags=True)
+        with self.assertRaises(client.ProtocolFailure):
+            wire.watch_result(nothing | {"snapshot": nothing["snapshot"] | {"tags": names}}, 0.0, tags=True)
+
     def test_volume_command(self):
         for percent in (0, 40, 100):
             self.assertEqual(wire.command_body(Command("volume", percent=percent)), {"kind": "volume", "percent": percent})

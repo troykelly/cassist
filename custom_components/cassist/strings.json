@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Pair with a Cassist player",
-        "description": "Open a terminal on the computer that plays the music and run:\n\n`{pair_command}`\n\nIt shows an address and a code. The code works once, for 5 minutes.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nPeople who use this Home Assistant will see the names of folders and files in the player's library, and titles from a music server that is connected to it.",
+        "description": "Open a terminal on the computer that plays the music and run:\n\n`{pair_command}`\n\nIt shows an address and a code. The code works once, for 5 minutes.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nPeople who use this Home Assistant will see the names of folders and files in the player's library, the title, artist and album of what plays, and titles from a music server that is connected to it.",
         "data": {
           "address": "Address",
           "code": "One-time code"

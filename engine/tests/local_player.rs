@@ -2065,6 +2065,67 @@ fn the_volume_outlasts_a_restart() {
     }
 }
 
+/// A restart of the computer empties the runtime directory.
+#[test]
+fn the_volume_outlasts_a_restart_of_the_computer_with_network_control() {
+    let (mut fixture, _) = networked();
+    let runtime = fixture.runtime.join("cassist");
+    let running = |fixture: &Fixture| {
+        fixture.wait("network control", |fixture| {
+            fixture.status()["lan"]["state"] == "running"
+        });
+    };
+    running(&fixture);
+    let state = fixture.path("state");
+    let key = || {
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let key = fs::read(state.join("identity/key.der")).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o400)).unwrap();
+        key
+    };
+    let mut first = None;
+    for percent in [30, 60] {
+        // As from a slider: only the last one counts.
+        for step in [90, 80, percent] {
+            fixture.accept(&["volume", &step.to_string()]);
+        }
+        fixture.signal_server(Signal::SIGTERM);
+        let now = key();
+        assert_eq!(first.get_or_insert_with(|| now.clone()), &now);
+        fs::remove_dir_all(&runtime).unwrap();
+        fixture.start();
+        assert_eq!(fixture.status()["volume"], percent);
+        running(&fixture);
+    }
+    // The player crashes before the state folder has the newest value: 60 is still there.
+    let noted = runtime.join("volume");
+    fixture.accept(&["volume", "10"]);
+    fixture.wait("the volume to be noted", |_| {
+        fs::read_to_string(&noted).is_ok_and(|text| text == "10\n")
+    });
+    fixture.signal_server(Signal::SIGKILL);
+    fixture.start();
+    assert_eq!(fixture.status()["volume"], 10);
+
+    // After the next restart of the computer, the player cannot look into its folder. So it
+    // plays at 100, which must not replace the value there.
+    running(&fixture);
+    fixture.signal_server(Signal::SIGTERM);
+    fs::remove_dir_all(&runtime).unwrap();
+    let options = fixture.options.clone();
+    fixture.options.drain(..2); // --lan-address
+    fixture
+        .options
+        .extend(["--lan-listener", "none"].map(String::from));
+    fixture.start();
+    assert_eq!(fixture.status().get("volume"), None);
+    fixture.signal_server(Signal::SIGTERM);
+    assert!(!noted.exists());
+    fixture.options = options;
+    fixture.start();
+    assert_eq!(fixture.status()["volume"], 10);
+}
+
 #[test]
 fn reaps_children_when_started_with_sigchld_ignored() {
     let mut fixture = Fixture::idle();
