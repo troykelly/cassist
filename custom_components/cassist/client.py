@@ -106,9 +106,12 @@ _PROTOCOL = "cassist.app.v1"
 _PLAYER_HEADER = b"cassist-local-player"
 _VOLUME_HEADER = b"cassist-player-volume"
 _TAGS_HEADER = b"cassist-player-tags"
+_PREPARING_HEADER = b"cassist-player-preparing"
 # Offered together. Each echo stands on its own, but none means anything without the first.
 # release/flow/record.py reads the first one, and `echo == ...` below, from this text.
-_PLAYER_OFFERS = ((_PLAYER_HEADER, b"1"), (_VOLUME_HEADER, b"1"), (_TAGS_HEADER, b"1"))
+_PLAYER_OFFERS = (
+    (_PLAYER_HEADER, b"1"), (_VOLUME_HEADER, b"1"), (_TAGS_HEADER, b"1"), (_PREPARING_HEADER, b"1"),
+)
 _IO_TIMEOUT = 5
 _UPGRADE_LIMIT = 8192
 _REFUSAL_LIMIT = 1024

@@ -34,7 +34,7 @@ from homeassistant.setup import async_setup_component
 
 from custom_components.cassist import client, config_flow, runtime
 from custom_components.cassist.const import DOMAIN
-from custom_components.cassist.tests.fake_engine import FakeEngine
+from custom_components.cassist.tests.fake_engine import HOLD, FakeEngine
 from custom_components.cassist.tests.runtime_fixture import DAY, FakeTime
 
 PLAYER = "media_player.cassist_player"
@@ -616,6 +616,76 @@ class VolumeTest(WholeCase):
             await self.shows("working")
             self.assertEqual(self.level(), level)
             await self.call("media_stop")
+
+
+class PreparingTest(WholeCase):
+    """A book that must be copied first. Not against the real player: that needs a music server."""
+
+    def make_engine(self):
+        engine = FakeEngine()
+        engine.preparing_known = True
+        return engine
+
+    async def copy(self, state, percent=None, error=None):
+        self.engine.preparing = state and {
+            "id": "T" * 21 + "A", "title": "Synthetic book", "state": state, "percent": percent, "error": error}
+        await self.engine.publish(self.engine.snapshot)
+        await self.engine.settled()
+
+    async def test_a_book_starts_by_itself_or_waits_for_a_person(self):
+        await self.pair()
+        await self.copy("copying", 0)
+        await self.shows("copying")
+        self.assertEqual(self.state(), "buffering")
+        self.assertEqual(self.hass.states.get(PLAYER).attributes["media_title"], "Synthetic book")
+        # A doorbell automation pauses. Core must pass it on, although nothing plays.
+        self.engine.answer({"outcome": "rejected", "reason": "not_active"})
+        await self.call("media_pause", person=False)
+        self.assertEqual(self.sent(), ["pause"])
+        self.engine.commands.clear()
+        await self.copy("held", 60)
+        await self.shows("copy_held")
+        self.assertEqual(self.state(), "idle")
+        await self.copy("ready")
+        await self.shows("copy_ready")
+        await self.refused("automation_cannot_choose", "media_play", person=False)
+        await self.call("media_play")
+        self.assertEqual(self.engine.commands, [{"kind": "play", "id": "T" * 21 + "A"}])
+        self.engine.preparing = None
+        await self.play()
+        await self.shows("skipped")
+        self.assertEqual(self.state(), "playing")
+        for secret in ("Synthetic book", "T" * 21 + "A"):
+            self.assertNotIn(secret, "\n".join(self.logged))
+
+    async def test_the_doorbell_rings_while_the_player_looks_for_the_book(self):
+        """A slow music server: the choice itself has no answer yet."""
+        await self.pair()
+        root = (await self.call("browse_media", response=True))[PLAYER].as_dict()
+        choice = {"media_content_id": root["children"][-1]["media_content_id"], "media_content_type": "music"}
+        self.engine.answer(HOLD, {"outcome": "rejected", "reason": "not_active"})
+        play = self.hass.async_create_task(self.call("play_media", **choice))
+        await self.until(lambda: self.sent() == ["play"])
+        pause = self.hass.async_create_task(self.call("media_pause", person=False))
+        for _ in range(50):
+            await asyncio.sleep(0)
+        self.assertFalse(pause.done())
+        await self.engine.release()
+        await asyncio.gather(play, pause)
+        self.assertEqual(self.sent(), ["play", "pause"])
+
+    async def test_a_person_changes_their_mind(self):
+        await self.pair()
+        button = "button.cassist_player_cancel_copy"
+        self.assertEqual(self.state(button), "unavailable")
+        await self.copy("copying", 5)
+        await self.until(lambda: self.state(button) != "unavailable")
+        await self.hass.services.async_call(
+            "button", "press", {"entity_id": button}, blocking=True, context=Context(user_id=self.person.id))
+        await self.copy(None)
+        await self.shows("working")
+        self.assertEqual((self.state(), self.state(button)), ("idle", "unavailable"))
+        self.assertEqual(self.sent(), ["cancelPreparing"])
 
 
 if __name__ == "__main__":
