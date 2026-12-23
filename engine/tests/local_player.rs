@@ -142,7 +142,10 @@ my %arg = map { $ARGV[$_] => $ARGV[$_ + 1] } 0 .. $#ARGV - 1;
 open(my $track, '<', $arg{'-i'} =~ s/^file://r) or exit 1;
 my $end = <$track> =~ s/^fLaC //r;
 # A real sample, with which the player tries out its decoder.
-$end = 1 if $end !~ /^\d+$/;
+if ($end !~ /^\d+$/) {
+    $end = 1;
+    sleep 1 while -e "$root/busy";
+}
 my $frame = int(($arg{'-ss'} // 0) * 48000 + 0.5);
 binmode STDOUT;
 while ($frame < $end) {
@@ -804,6 +807,15 @@ fn plays_pauses_resumes_seeks_and_stops() {
     let starts: Vec<_> = fixture.runs(0).iter().map(|run| run.start).collect();
     assert_eq!(starts, [0, 90_000 * 48, 5_000 * 48]);
 
+    for (command, value) in [("repeat", "one"), ("shuffle", "on")] {
+        fixture.accept(&[command, value]);
+        fixture.accept(&["stop"]);
+        assert_eq!(fixture.status()["repeat"], "one");
+    }
+    assert_eq!(fixture.status()["shuffle"], true);
+    for command in ["repeat", "shuffle"] {
+        fixture.accept(&[command, "off"]);
+    }
     fixture.accept(&["volume", "40"]);
     assert_eq!(fixture.status()["volume"], 40);
     fixture.accept(&["stop"]);
@@ -927,6 +939,59 @@ fn plays_a_folder_in_natural_order() {
     fixture.accept(&["previous"]);
     fixture.accept(&["stop"]);
     assert_eq!(fixture.status(), stopped());
+    assert!(fixture.children_gone());
+}
+
+/// It can be opened, and its decoder then fails. The next one is open by then.
+#[test]
+fn a_damaged_file_does_not_end_what_repeats() {
+    let fixture = Fixture::started();
+    for (name, text) in [
+        ("some/1.flac", "damaged"),
+        ("some/2.flac", LONG),
+        ("none/1.flac", "damaged"),
+        ("none/2.flac", "damaged"),
+    ] {
+        fixture.track(name, text);
+    }
+    for mode in ["one", "all"] {
+        fixture.accept(&["repeat", mode]);
+        let before = fixture.heard_frames();
+        fixture.accept(&["play", "some"]);
+        fixture.wait("the good file", |fixture| {
+            fixture.heard(before).iter().any(Option::is_some)
+        });
+        let status = fixture.status();
+        assert_eq!(
+            (&status["track"], &status["skippedTracks"]),
+            (&json!("some/2.flac"), &json!(1))
+        );
+        fixture.accept(&["play", "none"]);
+        fixture.wait("the failure", |fixture| {
+            fixture.status()["state"] == "failed"
+        });
+        assert_eq!(fixture.status()["error"], "decoder_failed");
+        assert_eq!(fixture.status()["skippedTracks"], 2);
+    }
+}
+
+/// Twenty milliseconds of sound must not start decoders without a pause.
+#[test]
+fn a_very_short_file_repeats_at_most_once_a_second() {
+    let fixture = Fixture::started();
+    fixture.track("short/1.flac", "960");
+    fixture.accept(&["repeat", "all"]);
+    for path in ["short", "short/1.flac"] {
+        let before = fixture.lines("ffmpeg.log").len();
+        let begun = Instant::now();
+        fixture.accept(&["play", path]);
+        fixture.wait("four rounds", |fixture| {
+            fixture.lines("ffmpeg.log").len() >= before + 4
+        });
+        assert!(begun.elapsed() >= Duration::from_millis(2_500));
+        assert_eq!(fixture.status()["state"], "playing");
+    }
+    fixture.accept(&["stop"]);
     assert!(fixture.children_gone());
 }
 
@@ -1122,6 +1187,9 @@ fn refuses_bad_requests_without_disturbing_playback() {
         &["volume"],
         &["volume", "101"],
         &["volume", "-1"],
+        &["repeat"],
+        &["repeat", "on"],
+        &["shuffle", "all"],
         &["pause", "now"],
         &["play"],
         &["play", "a.flac", "b.flac"],
@@ -1200,6 +1268,72 @@ fn answers_the_owner_while_music_plays() {
     let (status, log) = fixture.signal_server(Signal::SIGTERM);
     assert!(status.success());
     assert_eq!(log, "identity_key_created\n");
+}
+
+/// As when a small computer starts, and everything on it at once.
+#[test]
+fn a_computer_that_is_busy_at_the_start_gets_network_control_later() {
+    let (mut fixture, address) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let (status, _) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    fs::write(fixture.path("busy"), "").unwrap();
+    let start_slowly = |fixture: &mut Fixture| {
+        fixture.start();
+        fixture.wait("the slow trial", |fixture| {
+            fixture.status()["lan"]["reason"] == "lan_helpers_slow"
+        });
+        assert_eq!(
+            fs::metadata(fixture.path("state")).unwrap().mode() & 0o7777,
+            0o400
+        );
+    };
+    // The volume outlasts a restart of the computer also while network control waits, and
+    // the player ends at once beside a trial.
+    start_slowly(&mut fixture);
+    fixture.accept(&["volume", "35"]);
+    if Path::new("/usr/bin/nice").exists() {
+        fixture.wait("a trial with the lowest priority", |fixture| {
+            let ffmpeg = fixture.path("ffmpeg").into_os_string().into_encoded_bytes();
+            let processes = fs::read_dir("/proc").unwrap().flatten();
+            processes.map(|process| process.path()).any(|process| {
+                let line = fs::read(process.join("cmdline")).unwrap_or_default();
+                let stat = fs::read_to_string(process.join("stat")).unwrap_or_default();
+                // After the name, which can have spaces, the 17th field.
+                let nice = stat
+                    .rsplit(") ")
+                    .next()
+                    .and_then(|rest| rest.split(' ').nth(16));
+                line.split(|byte| *byte == 0).any(|part| part == ffmpeg) && nice == Some("19")
+            })
+        });
+    }
+    let ended = Instant::now();
+    fixture.signal_server(Signal::SIGTERM);
+    assert!(ended.elapsed() < Duration::from_secs(3));
+    fs::remove_dir_all(fixture.runtime.join("cassist")).unwrap();
+    start_slowly(&mut fixture);
+    assert_eq!(fixture.status()["volume"], 35);
+    // Only then can the test tell the music from its sound.
+    fixture.accept(&["volume", "100"]);
+    fixture.play_long_track();
+    let (paired, _, stderr) = fixture.client(&["pair"]);
+    assert!(!paired);
+    assert!(stderr.contains("tries again by itself"), "{stderr}");
+    let refused = TcpStream::connect(address.strip_prefix("https://").unwrap()).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+
+    fs::remove_file(fixture.path("busy")).unwrap();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    assert!(fixture.client(&["pair"]).0);
+    fixture.assert_undisturbed();
+    let (status, log) = fixture.signal_server(Signal::SIGTERM);
+    assert!(status.success());
+    assert_eq!(log, "lan_helpers_slow\n");
 }
 
 /// It could fail because of a helper that was taken over, so it keeps its limits.

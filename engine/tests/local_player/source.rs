@@ -1001,10 +1001,15 @@ fn a_book_starts_by_itself_when_its_copy_is_ready() {
 }
 
 /// Nobody may take the moment before the music for the end of it. The device keeps every
-/// snapshot that it gets. The moment is short, so this seldom fails without what
-/// `preparing::Starting` does, and with `taskset -c 0` only now and then. The test beside
-/// that type holds the player still in that moment, and always fails without it.
+/// snapshot that it gets.
+///
+/// Not in the gate: it takes 22 seconds, and mostly passes without what
+/// `preparing::Starting` does, because the moment is so short. The guard is the library
+/// test `no_moment_between_the_waiting_and_the_track_looks_idle`, which holds the player
+/// still in that moment. After a change there, run this several times on one processor:
+/// `taskset -c 0 cargo test --test local_player a_book_that_starts -- --ignored`
 #[test]
+#[ignore = "slow, and only a chance to see a short moment: see its comment"]
 fn a_book_that_starts_never_looks_stopped_in_between() {
     let shelf = Shelf::open();
     let (mut fixture, address) = networked();
@@ -1115,6 +1120,40 @@ fn a_device_sees_which_book_plays() {
         shown["tags"] == named("Either-Or: 02")
     });
     assert_eq!(fixture.status()["title"], "Either-Or: 02");
+    // A file of it that repeats is opened only once, and still has its name each time.
+    shelf.set(
+        BOOK,
+        json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+               "media": {"metadata": {"title": "Short"}, "tracks": [
+                   {"ino": "21", "title": "a.flac", "mimeType": "audio/flac"},
+                   {"ino": "22", "title": "b.flac", "mimeType": "audio/flac"}]}}),
+    );
+    shelf.file("21", answer("200 OK", "fLaC 48000"));
+    shelf.file("22", answer("200 OK", "fLaC 48000"));
+    let mut items = |id: Option<&Value>| {
+        let body = id.map_or(json!({}), |id| json!({ "id": id }));
+        device.ask("localplayer.browse", &body)["items"].take()
+    };
+    let server = items(None)[0]["id"].clone();
+    let library = items(Some(&server))[1]["id"].clone();
+    let book = items(Some(&library))[0]["id"].clone();
+    let file = items(Some(&book))[1]["id"].clone();
+    fixture.accept(&["repeat", "one"]);
+    let play = json!({"kind": "play", "id": file});
+    let limit = Instant::now() + LIMIT;
+    while device.ask("localplayer.command", &play) != json!({"outcome": "accepted"}) {
+        assert!(Instant::now() < limit, "still busy");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let short = json!({"title": "Short: b", "artist": null, "album": "Short"});
+    let mut rounds = Vec::new();
+    while rounds.len() < 3 {
+        device.until("another round", |shown| {
+            shown["tags"] == short && !rounds.contains(&shown["track"]["trackInstance"])
+        });
+        rounds.push(device.shown["track"]["trackInstance"].clone());
+    }
+    fixture.accept(&["repeat", "off"]);
     // Nothing of it stays for other music.
     fixture.accept(&["play", "own.flac"]);
     device.until("other music", |shown| shown["track"]["title"] == "own");

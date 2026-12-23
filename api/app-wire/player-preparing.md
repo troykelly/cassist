@@ -59,8 +59,8 @@ forgets it when it is restarted.
   `stop` or another `play` that the player receives while it still checks the `play` is later.
 - The last choice wins. A `play` of anything else, or a `stop`, from any controller or from the owner's
   command line, ends the waiting, and the copy too unless it is complete. That `stop` is `accepted`
-  also when nothing plays, as always. `seek`, `next`, `previous`, `resume` and a new
-  [volume](player-volume.md) do not end it.
+  also when nothing plays, as always. `seek`, `next`, `previous`, `resume`, a new
+  [volume](player-volume.md), and [repeat and shuffle](player-modes.md) do not end it.
 - A `play` of the same item while it is `copying` or `held` keeps its copy: the state is `copying`, and
   the 15 minutes begin again. When it is `ready`, a `play` starts it. When it has `failed`, a `play`
   tries again.

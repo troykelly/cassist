@@ -28,6 +28,8 @@ cassist-engine player pause
 cassist-engine player resume
 cassist-engine player seek 90000            # milliseconds from the start
 cassist-engine player volume 40             # 0 to 100, heard after about 0.3 seconds
+cassist-engine player repeat all            # the folder; or: one, off
+cassist-engine player shuffle on            # or: off
 cassist-engine player stop
 cassist-engine player status
 ```
@@ -51,6 +53,8 @@ non-zero and prints one short error category, such as `not_found`,
 | `track` | Path relative to the library, or null |
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `volume` | Only if it is not 100 |
+| `repeat` | `all` or `one`, only if it is on |
+| `shuffle` | `true`, only if it is on |
 | `error` | Error category, or null |
 | `presentation` | Always `unknown` |
 | `trackInstance` | Number of this playback, never used twice while the server runs |
@@ -413,10 +417,16 @@ needs the same calls. A rare card that takes each channel by itself and cannot b
 memory stays silent.
 
 At its start, the player tries out the limits of `ffmpeg` with its own samples of silence. If
-that fails, network control stays off until the next start: `lan_helpers_unclear`. The
-computer may just have been busy. `ffmpeg` keeps its limits all the same, because a program that a music file
-took over could make the trial fail on purpose. If `ffmpeg` really does not work with them,
-tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution.
+the computer is too busy for that, `status` says `lan_helpers_slow`. The music plays, and the
+player tries again by itself, with pauses that grow to a minute. Network control starts once
+that has worked. If you give the player itself the lowest priority, these later trials can cause
+a short silence in the music. If the computer is so busy that the start itself runs out of time,
+`status` says `state_directory_not_ready`, and network control stays off until the next start. It
+also stays off until the next start if `ffmpeg` fails or cannot be started, or if the player
+cannot be sure that the programs of this trial have ended, which can happen on a very busy
+computer: `lan_helpers_unclear`. `ffmpeg` keeps its limits all the same, because a program that a
+music file took over could make the trial fail on purpose. If `ffmpeg` really does not work with
+them, tracks fail with `decoder_limits`. Then use the `ffmpeg` of your distribution.
 
 The limits of `ffmpeg` are tested automatically with that of Ubuntu 24.04, on 64-bit ARM and
 x86-64, and were tried by hand with that of Debian 13 on 64-bit ARM. They have not been tested
@@ -638,6 +648,15 @@ only when its turn comes or shortly before, so files may change until then.
   queued for the device. Past the end of the file, it moves on to the next one. `stop` clears
   the queue.
 - With nothing playing, `next` and `previous` are refused with `not_active`.
+- `repeat all` begins the folder again after its last file, and `next` goes from the last file to
+  the first. `repeat one` plays the same file again and again; `next` still moves on. A single file
+  repeats with both, and can have a short gap before it begins again; `next` ends it. A round with
+  less than a second of sound lasts a second. If no file in the folder can be played, it ends as `failed`.
+- `shuffle on` plays every file of the folder once, in any order. What plays goes on, and
+  `previous` goes back through the files that came before in this order. `shuffle off` goes on from
+  the present file in the order of the folder. With `repeat all`, the same order comes again.
+- Both can be set at any time, and stay until the player ends. A whole book or episode from a music
+  server is never shuffled, and does not begin again; one of its files, played alone, repeats.
 
 A file that cannot be opened or decoded is skipped and noted in `status`. If it fails
 part of the way through, the part before is heard. A file that is tried again and

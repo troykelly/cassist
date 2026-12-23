@@ -549,10 +549,29 @@ Every value was within its prediction, for both engines, in all 13 phases. The
 speakers of ee0258e2 also say how exact they are, and never claimed more than was measured
 (the check sees only both limits together). Those of 695270de do not say it.
 
+**76 minutes,** `full.json`, engine ee0258e2, limit 15 ms, uncertainty 4.1 ms:
+
+| Phase | Clicks measured | Largest difference |
+| --- | --- | --- |
+| Start, 1 minute | 115 of 115 | 0.1 ms |
+| Quiet, 1 hour | 7189 of 7189 | 0.6 ms |
+| 2 busy processes on 4 processors, 5 minutes | 599 of 599 | 0.3 ms |
+| After that, 1 minute | 120 of 120 | 0.2 ms |
+| One speaker restarted, 2 minutes | 239 of 240 | 0.4 ms |
+| 5 % of packets to one speaker lost, 5 minutes | 599 of 599 | 0.3 ms |
+| No packets to that speaker, 15 seconds | 1 of 30 | not usable |
+| Network back, 2 minutes | 239 of 240 | 0.3 ms |
+
+In the hour, the speakers did not drift apart: 0.0 ppm, uncertainty 3.4. The one cut off fell
+silent, and was in sync again 0.8 s after its network came back. Both cards share one clock, so
+this says nothing about the drift of real ones.
+
 **What this shows:** on a quiet network, the two were no further apart than about 5 ms. The
 smaller numbers are below what the method can tell. Lost packets no longer make many gaps.
 **With an unequal delay, the speakers play about 7 ms apart and cannot know it.**
 
-**What it does not show:** one computer, one clock and virtual cards. The bad network was made
+**What it does not show:** all runs were made before the speakers got their new sound filter
+(`engine/src/speaker/filter.rs`). An engine with it has not been measured. One computer, one
+clock and virtual cards. The bad network was made
 by the kernel, and its values are mostly assumptions. No real sound card, loudspeaker, second
 computer or Wi-Fi was used, and nobody listened.

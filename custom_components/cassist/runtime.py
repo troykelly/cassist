@@ -56,7 +56,7 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = (Platform.MEDIA_PLAYER, Platform.SENSOR)
+PLATFORMS = (Platform.BUTTON, Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
 STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400
@@ -155,6 +155,7 @@ class PlayerRuntime:
     ) -> None:
         self.access = Access.CONNECTING
         self.snapshot: Snapshot | None = None
+        self.copy_failed_last = False  # after the player itself failed, if that did too
         self.expires = datetime.fromtimestamp(min(stored.expires, LAST_DATE), UTC)
         self.instance: str | None = None
         self._hass = hass
@@ -189,6 +190,8 @@ class PlayerRuntime:
         self._stops = 0  # a Stop drops what was asked for before it and still waits
         self._volume_run: _VolumeRun | None = None
         self._volume_task: asyncio.Task[Reply] | None = None  # sent, without a reply
+        self._other = ""  # the kind of the open command that is no Stop
+        self._last_stop: asyncio.Task[Reply] | None = None
         self._volume_sent: int | None = None  # the last value that was accepted
         self._volume_over = float("-inf")  # when the last reply came
         self._volume_aim: int | None = None
@@ -207,6 +210,11 @@ class PlayerRuntime:
         """The quiet minute has not ended."""
         return self._guard.blocked
 
+    @property
+    def copies_first(self) -> bool:
+        """The player copies an item of a music server and then starts it by itself."""
+        return self._link is not None and "preparing" in self._link.extras
+
     def subscribe(self, changed: Callable[[], None]) -> Callable[[], None]:
         """Call `changed` on the event loop whenever something may differ."""
         self._subscribers.append(changed)
@@ -224,25 +232,49 @@ class PlayerRuntime:
             raise Refused(key)
         if stop:
             self._stops += 1
-        elif self._volume_task is not None:
-            # Whoever presses a button knows nothing of a volume under way.
-            epoch, stops = self._guard.epoch, self._stops
-            await asyncio.wait([self._volume_task])
-            if self._gone(link):
-                return Reply("not_sent")
-            if stops != self._stops:
-                return Reply("error", "cancelled")  # as the engine does with a play
-            if epoch != self._guard.epoch:
-                raise self._undecided(person)
+        elif (ended := await self._wait_turn(link, command.kind, person)) is not None:
+            return ended
         # Nothing can have been sent after an open Stop, so its answer serves a
-        # second one as well.
-        task = self._commands.get("stop") if stop else None
+        # second one as well. The same is true of a pause, as far as our own
+        # commands go: another device could have resumed in that short time.
+        task = self._commands.get("stop") if stop else self._open("pause") if command.kind == "pause" else None
         if task is None:
             if self._commands and not stop:
                 return Reply("error", "rate_limited")  # as the engine would say
             task = self._launch(link, command)
+        if stop:
+            self._last_stop = task
         # A cancelled script must not lose the outcome.
         return await asyncio.shield(task)
+
+    async def _wait_turn(self, link: _player_link.PlayerLink, kind: str, person: bool) -> Reply | None:
+        """Wait for what must not get in the way; return a reply if this may not be sent any more.
+
+        Whoever presses a button knows nothing of a volume under way. And a pause
+        must not be lost behind any other command, least of all while the player
+        still looks for a book: it would start in the middle of a phone call.
+        """
+        epoch, stops = self._guard.epoch, self._stops
+        while (before := self._volume_task or (self._in_the_way() if kind == "pause" else None)) is not None:
+            await asyncio.wait([before])
+            if stops != self._stops:
+                # Only a Stop that worked makes this needless.
+                stops = self._stops
+                if await asyncio.shield(self._last_stop) == Reply("accepted"):
+                    return Reply("error", "cancelled")  # as the engine does with a play
+            if self._gone(link):
+                return Reply("not_sent")
+            if epoch != self._guard.epoch:
+                raise self._undecided(person)
+        return None
+
+    def _in_the_way(self) -> asyncio.Task[Reply] | None:
+        """What a pause waits for: everything but a pause, whose answer it shares."""
+        return None if self._other == "pause" else self._commands.get("other")
+
+    def _open(self, kind: str) -> asyncio.Task[Reply] | None:
+        """The command of this kind that has no reply yet."""
+        return self._commands.get("other") if self._other == kind else None
 
     @property
     def volume(self) -> int | None:
@@ -260,7 +292,7 @@ class PlayerRuntime:
         Everybody who waited gets the reply to the value that was sent.
         """
         link = self._link
-        if self._gone(link) or not link.volume:
+        if self._gone(link) or "volume" not in link.extras:
             return Reply("not_sent")
         self._quiet_over()
         if (key := self._guard.refusal("volume", person=person)) is not None:
@@ -457,7 +489,7 @@ class PlayerRuntime:
         if self.access is not Access.LIVE:
             _LOGGER.info("Connected to %s", self._entry.title)
         self.access = Access.LIVE
-        self.snapshot = snapshot
+        self._take(snapshot)
         self._set_timer("live", LIVE_SECONDS, self._lived)
         self._arm_quiet()
         if not self._watched:
@@ -582,8 +614,19 @@ class PlayerRuntime:
         if self._trying:
             events.latest = snapshot
         elif self.access is Access.LIVE:
-            self.snapshot = snapshot
+            self._take(snapshot)
             self._notify()
+
+    def _take(self, snapshot: Snapshot) -> None:
+        """Keep it, and note which of two failures came last: it does not say."""
+        old, self.snapshot = self.snapshot, snapshot
+        copy = snapshot.preparing
+        if copy is None or copy.state != "failed" or old is None:
+            self.copy_failed_last = False
+        elif copy != old.preparing:
+            self.copy_failed_last = True
+        elif (snapshot.state, snapshot.error) != (old.state, old.error):
+            self.copy_failed_last = False
 
     def _on_watch_ended(self, events: _Events, code: str) -> None:
         if events is not self._events or self._stopped:
@@ -628,6 +671,8 @@ class PlayerRuntime:
         if task.done():  # the link answered by itself
             return task
         self._commands[slot] = task
+        if slot == "other":
+            self._other = command.kind
         if command.kind == "volume":
             self._volume_task = task
 

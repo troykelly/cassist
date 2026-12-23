@@ -20,6 +20,8 @@ Set these at any time; they apply from the next request:
   as at first, is an engine without it. ``volume_echoes``: how often it echoes.
 - ``tags``: null or an object, once ``tags_known`` says that it echoes the offer of
   ``player-tags.md``.
+- ``preparing``: the same for ``player-preparing.md``, once ``preparing_known``.
+- ``modes``: an object, if it echoes the offer of ``player-modes.md``. None: it does not.
 - ``retry_after``: seconds in a 429 or 503. ``right``: control, read, none.
 - ``snapshot``: what the next watch starts with; ``publish()`` replaces it.
 - ``folders``: result bodies per folder ID, and None for the root. A cursor
@@ -125,6 +127,20 @@ def _sets_volume(value) -> bool:
     return type(percent) is int and 0 <= percent <= 100 and client_frame(value | {"body": {"kind": "stop"}}) == "commandRequest"
 
 
+def _cancels(value) -> bool:
+    """Whether this is a valid command of ``player-preparing.md``."""
+    stop = value | {"body": {"kind": "stop"}}
+    return value.get("body") == {"kind": "cancelPreparing"} and client_frame(stop) == "commandRequest"
+
+
+def _sets_mode(value) -> bool:
+    """Whether this is a valid command of ``player-modes.md``."""
+    body = value.get("body")
+    repeats = body in [{"kind": "repeat", "mode": mode} for mode in ("off", "all", "one")]
+    shuffles = isinstance(body, dict) and body.keys() == {"kind", "on"} and body["kind"] == "shuffle" and type(body["on"]) is bool
+    return (repeats or shuffles) and client_frame(value | {"body": {"kind": "stop"}}) == "commandRequest"
+
+
 class _Fault(Exception):
     """The client broke the contract."""
 
@@ -139,7 +155,7 @@ class _Held:
 class _Connection:
     def __init__(self, writer, wire, token) -> None:
         self.writer, self.wire, self.token = writer, wire, token
-        self.player = self.volume = self.tags = False
+        self.player = self.volume = self.tags = self.preparing = self.modes = False
         self.last_id = 0
         self.watch: str | None = None
         self.old_watches: set[str] = set()
@@ -180,6 +196,9 @@ class FakeEngine:
         self.volume_echoes = 1
         self.tags_known = False
         self.tags: dict | None = None
+        self.preparing_known = False
+        self.modes: dict | None = None
+        self.preparing: dict | None = None
         self.retry_after = 1
         self.acknowledge_seconds = 10
         self.message_limit = 32
@@ -417,6 +436,10 @@ class FakeEngine:
             value for name, value in fields if name == b"cassist-player-volume"] == [b"1"]
         tags = offered and self.tags_known and [
             value for name, value in fields if name == b"cassist-player-tags"] == [b"1"]
+        preparing = offered and self.preparing_known and [
+            value for name, value in fields if name == b"cassist-player-preparing"] == [b"1"]
+        modes = offered and self.modes is not None and [
+            value for name, value in fields if name == b"cassist-player-modes"] == [b"1"]
         self.upgrades += 1
         self._changed.set()
         if self.upgrade == "hang":
@@ -437,12 +460,14 @@ class FakeEngine:
         connection = _Connection(writer, wire, token)
         connection.player = offered and self.upgrade == "accept"
         echoes = {"no_echo": 0, "double_echo": 2}.get(self.upgrade, 1) if offered else 0
-        connection.tags = tags
+        connection.tags, connection.preparing, connection.modes = tags, preparing, modes
         connection.volume = volume and self.volume_echoes == 1
         writer.write(wire.send(events.AcceptConnection(subprotocol="cassist.app.v1", extra_headers=[
             *[(b"Cassist-Local-Player", self.echo)] * echoes,
             *[(b"Cassist-Player-Volume", b"1")] * (self.volume_echoes if volume else 0),
             *[(b"Cassist-Player-Tags", b"1")] * tags,
+            *[(b"Cassist-Player-Preparing", b"1")] * preparing,
+            *[(b"Cassist-Player-Modes", b"1")] * modes,
         ])))
         self._open.append(connection)
         self._changed.set()
@@ -488,7 +513,11 @@ class FakeEngine:
     # Messages
 
     async def _message(self, connection: _Connection, value: dict) -> None:
-        name = "commandRequest" if connection.volume and _sets_volume(value) else client_frame(value)
+        extra = (
+            (connection.volume and _sets_volume(value)) or (connection.preparing and _cancels(value))
+            or (connection.modes and _sets_mode(value))
+        )
+        name = "commandRequest" if extra else client_frame(value)
         self._need(name is not None, "not a valid client message")
         self._need(connection.player, "the player was not negotiated")
         if name == "watchAck":
@@ -574,6 +603,10 @@ class FakeEngine:
         extras = {"volume": self.volume} if connection.volume else {}
         if connection.tags:
             extras["tags"] = self.tags if self.snapshot["track"] else None
+        if connection.preparing:
+            extras["preparing"] = self.preparing
+        if connection.modes:
+            extras["modes"] = self.modes
         return self._seen() | extras
 
     async def _command(self, connection: _Connection, number: int, body: dict) -> None:

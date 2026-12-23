@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import unittest
+from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from homeassistant.util.ulid import ulid_at_time
 from custom_components.cassist import browse, media_player
 from custom_components.cassist._player_types import (
     Command,
+    Modes,
     PlayerState,
     Queue,
     Refused,
@@ -29,6 +31,8 @@ from custom_components.cassist._player_types import (
 )
 from custom_components.cassist.entity import is_person
 from custom_components.cassist.tests.player_fixture import (
+    BOOK,
+    CANCEL,
     DOMAIN,
     FOLDER_ID,
     FORMER,
@@ -46,6 +50,7 @@ from custom_components.cassist.tests.player_fixture import (
     file,
     folder,
     page,
+    preparing,
     snapshot,
     track,
 )
@@ -227,6 +232,170 @@ class MediaPlayerTest(PlayerCase):
         # They never stay for the next track.
         self.runtime.publish(snapshot=snapshot())
         self.assertNotIn("media_artist", self.state().attributes)
+
+    async def test_a_book_that_is_copied_first(self):
+        self.runtime.copies_first = True
+        await self.add_player()
+        stopped, playing, paused = PlayerState.STOPPED, PlayerState.PLAYING, PlayerState.PAUSED
+        play = Feature.PLAY
+        for player, copy, state, title, features in (
+            (stopped, preparing(), "buffering", BOOK, IDLE | Feature.PAUSE),
+            (stopped, preparing("held"), "idle", None, IDLE | play | Feature.PAUSE),
+            (stopped, preparing("ready"), "idle", None, IDLE | play | Feature.PAUSE),
+            (stopped, preparing("failed", error="library_io"), "idle", None, IDLE | play | Feature.PAUSE),
+            (PlayerState.FAILED, preparing(), "buffering", BOOK, IDLE | Feature.PAUSE),
+            (playing, preparing(), "playing", TITLE, ACTIVE | Feature.SEEK),
+            (paused, preparing("held"), "paused", TITLE, ACTIVE | Feature.SEEK),
+        ):
+            with self.subTest(player=player, copy=copy.state):
+                error = "library_io" if player is PlayerState.FAILED else None
+                self.runtime.publish(snapshot=snapshot(player, preparing=copy, error=error))
+                shown = self.state()
+                self.assertEqual((shown.state, shown.attributes.get("media_title")), (state, title))
+                self.assertEqual(shown.attributes["supported_features"], features)
+                self.assertEqual(shown.attributes["copy_title"], BOOK)
+                self.assertEqual(shown.attributes["copy_percent"], copy.percent)
+                self.assertEqual("media_position" in shown.attributes, player in (playing, paused))
+        self.runtime.publish(snapshot=snapshot(preparing=preparing("ready"), control_allowed=False))
+        self.assertEqual(self.state().attributes["supported_features"], Feature(0))
+        self.runtime.publish(snapshot=snapshot())
+        self.assertNotIn("copy_title", self.state().attributes)
+        self.assertLessEqual({"copy_title", "copy_percent"}, type(self.entity())._unrecorded_attributes)
+
+    async def test_play_starts_the_copy_only_if_nothing_can_be_resumed(self):
+        await self.add_player()
+        for state in ("held", "ready", "failed"):
+            copy = preparing(state, error="library_io" if state == "failed" else None)
+            self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, preparing=copy))
+            await self.call("media_play")
+            self.assertEqual(self.runtime.commands.pop(), (Command("play", id=FOLDER_ID), True))
+            # Which book is a choice, so an automation cannot make it.
+            await self.assert_refused("automation_cannot_choose", self.call("media_play", Context()))
+        for shown in (snapshot(PlayerState.PAUSED, preparing=preparing("ready")), snapshot(PlayerState.PAUSED)):
+            self.runtime.publish(snapshot=shown)
+            await self.call("media_play")
+            self.assertEqual(self.runtime.commands.pop(), (Command("resume"), True))
+        self.assertEqual(self.runtime.commands, [])
+
+    async def test_a_pause_keeps_a_book_from_starting(self):
+        self.runtime.copies_first = True
+        self.runtime.snapshot = snapshot(PlayerState.STOPPED, preparing=preparing())
+        await self.add_player()
+        # The player heeds a pause while nothing plays, and rejects it all the same.
+        self.runtime.reply = Reply("rejected", "not_active")
+        for context, person in ((Context(), False), (None, True)):
+            await self.call("media_pause", context)
+            self.assertEqual(self.runtime.commands.pop(), (Command("pause"), person))
+        for reply, key in ((Reply("unknown"), "command_unconfirmed"), (Refused("automation_refused"), "automation_refused")):
+            self.runtime.reply = reply
+            await self.assert_refused(key, self.call("media_pause"))
+        # The news can come before the reply. What counts is the moment of the call.
+        self.runtime.reply = Reply("rejected", "not_active")
+        self.runtime.waiting["pause"] = release = asyncio.Event()
+        self.runtime.commands.clear()
+        pause = self.hass.async_create_task(self.call("media_pause"))
+        while not self.runtime.commands:
+            await asyncio.sleep(0)
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, preparing=preparing("held")))
+        self.assertEqual(self.state().state, "idle")
+        release.set()
+        await pause
+        # A book chosen just now: the player has not told of it yet.
+        self.runtime.waiting.clear()
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED))
+        await self.call("media_pause", Context())
+        self.assertEqual(self.runtime.commands.pop(), (Command("pause"), False))
+        # A Stop that came while the pause waited has done the same, whatever played.
+        for state in (PlayerState.STOPPED, PlayerState.PLAYING):
+            self.runtime.reply = Reply("error", "cancelled")
+            self.runtime.publish(snapshot=snapshot(state))
+            await self.call("media_pause", Context())
+        self.runtime.reply = Reply("rejected", "not_active")
+        # While something plays, or with a player that never copies, it is an ordinary error.
+        self.runtime.reply = Reply("rejected", "not_active")
+        self.runtime.publish(snapshot=snapshot())
+        await self.assert_refused("nothing_playing", self.call("media_pause"))
+        self.runtime.copies_first = False
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED))
+        with self.assertRaises(ServiceNotSupported):
+            await self.call("media_pause")
+        await self.assert_refused("nothing_playing", self.entity().async_media_pause())
+
+    async def press(self, context=None):
+        await self.hass.services.async_call(
+            "button", "press", {"entity_id": CANCEL}, blocking=True, context=context or Context(user_id=PERSON))
+
+    async def test_cancel_copy(self):
+        self.runtime.snapshot = snapshot(PlayerState.STOPPED)
+        await self.add_button()
+        self.assertEqual(self.state(CANCEL).state, "unavailable")
+        await self.press()
+        self.assertEqual(self.runtime.commands, [])
+        for state in ("copying", "held", "ready", "failed"):
+            copy = preparing(state, error="library_io" if state == "failed" else None)
+            for player in (PlayerState.STOPPED, PlayerState.PLAYING):
+                self.runtime.publish(snapshot=snapshot(player, preparing=copy))
+                self.assertNotEqual(self.state(CANCEL).state, "unavailable")
+                await self.press()
+                self.assertEqual(self.runtime.commands.pop(), (Command("cancelPreparing"), True))
+        await self.press(Context())
+        self.assertEqual(self.runtime.commands.pop(), (Command("cancelPreparing"), False))
+        self.runtime.reply = Reply("rejected", "not_active")
+        await self.press()  # it is gone already, as wanted
+        for reply, key in ((Reply("unknown"), "command_unconfirmed"), (Refused("still_checking"), "still_checking")):
+            self.runtime.reply = reply
+            await self.assert_refused(key, self.press())
+        for changes in ({"snapshot": snapshot(preparing=copy, control_allowed=False)},
+                        {"snapshot": snapshot(preparing=copy), "access": Access.WAITING}):
+            self.runtime.publish(**changes)
+            self.assertEqual(self.state(CANCEL).state, "unavailable")
+
+    async def test_busy_does_not_speak_of_copying_if_the_player_copies_by_itself(self):
+        await self.add_player()
+        self.runtime.reply = Reply("rejected", "library_busy")
+        for copies_first, key in ((False, "storage_busy"), (True, "storage_slow")):
+            self.runtime.copies_first = copies_first
+            await self.assert_refused(key, self.play())
+
+    async def test_repeat_and_shuffle(self):
+        both = Feature.REPEAT_SET | Feature.SHUFFLE_SET
+        self.runtime.snapshot = snapshot(modes=Modes("all", False, True))
+        state = await self.add_player()
+        self.assertEqual((state.attributes["repeat"], state.attributes["shuffle"]), ("all", False))
+        self.assertEqual(state.attributes["supported_features"], ACTIVE | Feature.SEEK | both)
+        for service, data, command in (
+            *(("repeat_set", {"repeat": mode}, Command("repeat", mode=mode)) for mode in ("off", "all", "one")),
+            *(("shuffle_set", {"shuffle": on}, Command("shuffle", on=on)) for on in (True, False)),
+        ):
+            for context, person in ((None, True), (Context(), False)):  # it chooses no music
+                await self.call(service, context, **data)
+                self.assertEqual(self.runtime.commands.pop(), (command, person))
+        # A change alone is shown, also while nothing plays.
+        self.runtime.publish(snapshot=snapshot(PlayerState.STOPPED, modes=Modes("one", True, True)))
+        self.assertEqual(self.state().attributes["supported_features"], IDLE | both)
+        self.assertEqual((self.state().attributes["repeat"], self.state().attributes["shuffle"]), ("one", True))
+        for shown in (snapshot(), snapshot(modes=Modes("all", True, True), control_allowed=False)):
+            self.runtime.publish(snapshot=shown)
+            for service, data in (("repeat_set", {"repeat": "off"}), ("shuffle_set", {"shuffle": True})):
+                with self.assertRaises(ServiceNotSupported):
+                    await self.call(service, **data)
+        self.assertEqual(self.runtime.commands, [])
+
+    async def test_repeat_and_shuffle_during_a_book(self):
+        """They change nothing now, and count for the next folder. An automation must not fail."""
+        self.runtime.snapshot = snapshot(modes=Modes("off", False, False))
+        before = await self.add_player()
+        self.assertEqual(
+            before.attributes["supported_features"], ACTIVE | Feature.SEEK | Feature.REPEAT_SET | Feature.SHUFFLE_SET)
+        await self.call("shuffle_set", Context(), shuffle=True)
+        await self.call("repeat_set", Context(), repeat="all")
+        self.assertEqual(self.runtime.commands, [
+            (Command("shuffle", on=True), False), (Command("repeat", mode="all"), False)])
+        self.runtime.publish(snapshot=replace(self.runtime.snapshot, modes=Modes("all", True, False)))
+        after = self.state()
+        self.assertEqual((after.attributes["repeat"], after.attributes["shuffle"]), ("all", True))
+        for name in ("media_title", "queue_position", "queue_length", "media_position"):
+            self.assertEqual(after.attributes[name], before.attributes[name], name)
 
     async def test_quick_volume_steps_add_up(self):
         self.runtime.snapshot = snapshot(volume=75)

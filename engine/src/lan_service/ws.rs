@@ -127,9 +127,10 @@ pub(super) struct Handshake(
     bool,
     bool,
     bool,
+    bool,
 );
 impl Handshake {
-    const HEADERS: [&'static str; 13] = [
+    const HEADERS: [&'static str; 14] = [
         "Connection",
         "Upgrade",
         "Sec-WebSocket-Key",
@@ -143,6 +144,7 @@ impl Handshake {
         "Cassist-Player-Volume",
         "Cassist-Player-Tags",
         "Cassist-Player-Preparing",
+        "Cassist-Player-Modes",
     ];
     pub(super) fn is_upgrade_header(name: &str) -> bool {
         Self::HEADERS
@@ -166,14 +168,18 @@ impl Handshake {
     pub(super) fn preparing_offered(&self) -> bool {
         self.8
     }
+    pub(super) fn modes_offered(&self) -> bool {
+        self.9
+    }
     pub(super) fn parse(headers: &[httparse::Header<'_>]) -> Result<Self, Problem> {
-        let mut values = [None; 13];
+        let mut values = [None; 14];
         let mut duplicate_detail = false;
         let mut duplicate_local_wave = false;
         let mut duplicate_local_player = false;
         let mut duplicate_volume = false;
         let mut duplicate_tags = false;
         let mut duplicate_preparing = false;
+        let mut duplicate_modes = false;
         for field in headers {
             if let Some(index) = Self::HEADERS
                 .iter()
@@ -204,6 +210,10 @@ impl Handshake {
                         duplicate_preparing = true;
                         continue;
                     }
+                    if index == 13 {
+                        duplicate_modes = true;
+                        continue;
+                    }
                     return Err(Problem::Invalid);
                 }
             } else if field
@@ -214,7 +224,7 @@ impl Handshake {
                 return Err(Problem::Invalid);
             }
         }
-        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave, local_player, volume, tags, preparing] =
+        let [Some(connection), Some(upgrade), Some(key), Some(b"13"), Some(protocol), watch, commands, detail, local_wave, local_player, volume, tags, preparing, modes] =
             values
         else {
             return Err(Problem::Invalid);
@@ -241,6 +251,7 @@ impl Handshake {
             !duplicate_volume && volume == Some(b"1"),
             !duplicate_tags && tags == Some(b"1"),
             !duplicate_preparing && preparing == Some(b"1"),
+            !duplicate_modes && modes == Some(b"1"),
         ))
     }
     /// `local_player` is whether that extension is echoed.
@@ -298,7 +309,12 @@ impl Handshake {
         } else {
             ""
         };
-        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}{local_player}{volume}{tags}{preparing}\r\n");
+        let modes = if admission.modes {
+            "Cassist-Player-Modes: 1\r\n"
+        } else {
+            ""
+        };
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {value}\r\nSec-WebSocket-Protocol: {SUBPROTOCOL}\r\n{watch}{commands}{detail}{local_wave}{local_player}{volume}{tags}{preparing}{modes}\r\n");
         stream.write_all(reply.as_bytes()).await?;
         stream.flush().await
     }
@@ -391,6 +407,8 @@ pub(super) struct Admission<'a> {
     pub(super) tags: bool,
     /// Its snapshots have one more field.
     pub(super) preparing: bool,
+    /// Its snapshots show repeat and shuffle, and it may set them.
+    pub(super) modes: bool,
     /// Fixed for this binding revision, like every right.
     only_player: bool,
 }
@@ -466,6 +484,7 @@ impl<'a> Admission<'a> {
             volume: false,
             tags: false,
             preparing: false,
+            modes: false,
             only_player,
         })
     }
@@ -484,6 +503,10 @@ impl<'a> Admission<'a> {
     }
     pub(super) fn with_preparing(mut self, offered: bool) -> Self {
         self.preparing = offered;
+        self
+    }
+    pub(super) fn with_modes(mut self, offered: bool) -> Self {
+        self.modes = offered;
         self
     }
     pub(super) fn with_local_player(mut self, ready: bool) -> Self {
@@ -2312,6 +2335,7 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
         let known = match operation {
             Asked::Control(Control::Volume(_)) => self.admission.volume,
             Asked::Control(Control::CancelPreparing) => self.admission.preparing,
+            Asked::Control(Control::Repeat(_) | Control::Shuffle(_)) => self.admission.modes,
             _ => true,
         };
         if !known {
@@ -2379,6 +2403,9 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin> PlayerSocket<'_, 'a, S> {
                 }
                 if !self.admission.tags {
                     snapshot.event.tags = None;
+                }
+                if !self.admission.modes {
+                    snapshot.event.modes = None;
                 }
                 if !self.admission.preparing {
                     snapshot.event.preparing = None;

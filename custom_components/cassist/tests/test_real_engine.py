@@ -31,7 +31,7 @@ from custom_components.cassist.tests.real_engine import (
 )
 
 DONE = "CASSIST_HA_REAL_PLAYER_OK"
-MINIMUM = 36
+MINIMUM = 37
 RESULT = "CASSIST_REAL_PLAYER_RESULT"  # names a file for the two numbers
 # Only the fake engine can do what these need. Every other test runs here too,
 # also one that is added later.
@@ -257,6 +257,43 @@ class VolumeTest(RealPlayer, test_end_to_end.WholeCase):
         await self.until(lambda: self.state() == "unavailable")
         await self.shows("working")
         self.assertEqual((self.level(), self.kept()), (0.39, 39))
+
+
+class ModesTest(RealPlayer, test_end_to_end.WholeCase):
+    """Repeat and shuffle, from Home Assistant and from the player's own command line."""
+
+    def shown(self):
+        state = self.hass.states.get(test_end_to_end.PLAYER).attributes
+        return state.get("repeat"), state.get("shuffle")
+
+    def kept(self):
+        """The player names each only if it is on."""
+        status = self.engine.status()
+        return status.get("repeat", "off"), status.get("shuffle", False)
+
+    async def test_modes_both_ways(self):
+        await self.pair()
+        self.assertEqual((self.state(), self.shown(), self.kept()), ("idle", ("off", False), ("off", False)))
+        await asyncio.to_thread(self.engine.owner, "repeat", "all")
+        await self.until(lambda: self.shown() == ("all", False))
+        await self.play()
+        queue = self.hass.states.get(test_end_to_end.PLAYER).attributes["queue_length"]
+        await self.call("shuffle_set", person=False, shuffle=True)
+        await self.call("repeat_set", repeat="one")
+        self.assertEqual(self.kept(), ("one", True))
+        await self.until(lambda: self.shown() == ("one", True))
+        # What plays goes on, and is now the first of the folder.
+        state = self.hass.states.get(test_end_to_end.PLAYER)
+        self.assertEqual((state.state, state.attributes["queue_position"], state.attributes["queue_length"]),
+                         ("playing", 1, queue))
+        # Both stay through a stop, and end with the player.
+        await self.call("media_stop")
+        await self.until(lambda: self.state() == "idle")
+        self.assertEqual(self.shown(), ("one", True))
+        await self.engine.restart()
+        await self.until(lambda: self.state() == "unavailable")
+        await self.shows("working")
+        self.assertEqual((self.shown(), self.kept()), (("off", False), ("off", False)))
 
 
 def main():

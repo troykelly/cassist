@@ -334,6 +334,8 @@ pub(super) fn date(unix_seconds: u64) -> String {
     if unix_seconds > 253_402_300_799 {
         return "unknown date".into();
     }
+    // The method is `civil_from_days` by Howard Hinnant, given to the public domain:
+    // https://howardhinnant.github.io/date_algorithms.html
     // Years begin in March here, so that a leap day comes last. An era has 400.
     let days = unix_seconds / DAY + 719_468;
     let day = days % 146_097;
@@ -800,11 +802,17 @@ If you had paired devices, remove the player on each of them. Network control
 cannot be used on this system.",
             ),
         ),
+        "lan_helpers_slow" => (
+            "\
+The music plays. This computer was too busy when the player checked that ffmpeg
+works with its limits. Network control starts once that check has passed.",
+            Retries("If this stays, close other programs."),
+        ),
         "lan_helpers_unclear" => (
             "\
-The music plays. Network control is off, because at its start the player could
-not check that ffmpeg works with its limits. Often this computer was only too
-busy, and starting the player again is enough.",
+The music plays. Network control is off, because ffmpeg failed when the player
+checked that it works with its limits. Sometimes this computer was only too busy
+or short of memory, and starting the player again is enough.",
             Follow(
                 "\
 1. Stop the player itself.
@@ -1039,7 +1047,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 51] = [
+    const REASONS: [&str; 52] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -1050,6 +1058,7 @@ mod tests {
         "lan_service_ended",
         "lan_process_not_protected",
         "lan_helpers_not_protected",
+        "lan_helpers_slow",
         "lan_helpers_unclear",
         "lan_key_unprotected",
         "lan_sound_not_direct",
