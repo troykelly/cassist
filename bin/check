@@ -34,6 +34,7 @@ python3 -B -m unittest -v release.test_engine_archive release.test_engine_build
 python3 -B -m unittest -v release.authority.test_policy
 python3 -B -m unittest -v release.recovery.test_state release.recovery.test_quarantine release.recovery.test_native release.recovery.test_selection
 python3 -B -m unittest -v release.inventory.test_preflight release.inventory.test_staged
+python3 -B -m unittest -v release.flow.test_start release.flow.test_flow release.flow.test_record
 python3 -B -m unittest -v release.rights.test_engine release.rights.test_link
 python3 -B -m unittest discover -s cloud/cost -v
 python3 -B -m unittest discover -s tools/sync-lab -v
