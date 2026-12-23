@@ -518,6 +518,9 @@ If the name with `-old` already exists, use another one. On each device, remove 
 first, then pair it again: until then, the device trusts the old key. In Home Assistant, check
 your automations and dashboards afterwards. Do not use the old folder or a backup of it again.
 
+The new folder does not have the old volume. After the next restart of the computer, the volume can
+be 100 again, so set it before you play music.
+
 ### Several speakers
 
 This is for the same music on several speakers at the same time. Each speaker runs the
