@@ -41,6 +41,8 @@ def _player(snapshot: Snapshot | None) -> dict[str, Any] | None:
         "state": str(snapshot.state),
         "control_allowed": snapshot.control_allowed,
         "volume": snapshot.volume,
+        "repeat": snapshot.modes.repeat if snapshot.modes else None,
+        "shuffle": snapshot.modes.shuffle if snapshot.modes else None,
         "failure": None if snapshot.error is None else failure(snapshot.error),
         "has_track": track is not None,
         "length_known": track is not None and track.duration_ms is not None,

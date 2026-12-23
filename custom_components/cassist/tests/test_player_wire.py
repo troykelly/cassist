@@ -312,6 +312,38 @@ class PlayerWireTest(unittest.TestCase):
         with self.assertRaises(client.ProtocolFailure):
             wire.message(raw(event), 0.0, PREPARING)
 
+    def test_modes_only_if_they_were_negotiated(self):
+        event, known = frame("watchEvent", "A bad file was skipped"), frozenset({"modes"})
+
+        def shown(value, extras=known):
+            return wire.message(raw(event | {"snapshot": event["snapshot"] | {"modes": value}}), 0.0, extras).snapshot
+
+        valid = {"repeat": "all", "shuffle": True, "applies": False}
+        modes = shown(valid).modes
+        self.assertEqual((modes.repeat, modes.shuffle, modes.applies), ("all", True, False))
+        for repeat in ("off", "one"):
+            self.assertEqual(shown(valid | {"repeat": repeat}).modes.repeat, repeat)
+        for wrong in (None, {}, [], valid | {"repeat": "none"}, valid | {"repeat": None}, valid | {"shuffle": 1},
+                      valid | {"applies": None}, valid | {"more": 1}, {"repeat": "all", "shuffle": True}):
+            with self.subTest(wrong=wrong), self.assertRaises(client.ProtocolFailure):
+                shown(wrong)
+        with self.assertRaises(client.ProtocolFailure):
+            shown(valid, frozenset())
+        with self.assertRaises(client.ProtocolFailure):
+            wire.message(raw(event), 0.0, known)
+
+    def test_mode_commands(self):
+        for command, body in (
+            (Command("repeat", mode="off"), {"kind": "repeat", "mode": "off"}),
+            (Command("shuffle", on=False), {"kind": "shuffle", "on": False}),
+        ):
+            self.assertEqual(wire.command_body(command), body)
+        for wrong in (Command("repeat"), Command("repeat", mode="none"), Command("repeat", on=True), Command("shuffle"),
+                      Command("shuffle", on=1), Command("shuffle", mode="all"), Command("pause", on=True),
+                      Command("pause", mode="all")):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                wire.command_body(wrong)
+
     def test_volume_command(self):
         for percent in (0, 40, 100):
             self.assertEqual(wire.command_body(Command("volume", percent=percent)), {"kind": "volume", "percent": percent})

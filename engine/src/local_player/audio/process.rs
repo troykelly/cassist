@@ -49,6 +49,11 @@ pub(super) const DECODER_TOKEN: u64 = 2;
 /// Per allocation. The index of a 40 hour M4B needs more than 256 MiB.
 const MAX_ALLOCATION: &str = "536870912";
 const REAP_LIMIT: Duration = Duration::from_secs(1);
+/// The same for a trial on a busy computer, where also ending takes its time.
+const TRIAL_REAP_LIMIT: Duration = Duration::from_secs(3);
+const LATER_REAP_LIMIT: Duration = Duration::from_secs(30);
+/// Not in every system.
+const NICE: &str = "/usr/bin/nice";
 /// From the closed pipe of a program to its exit status.
 const EXIT_LIMIT: Duration = Duration::from_millis(250);
 /// 85 ms of S16 stereo at 48 kHz, so pause and seek are heard promptly.
@@ -73,36 +78,75 @@ impl Process {
     }
 }
 
-impl Drop for Process {
-    fn drop(&mut self) {
-        let Some(mut child) = self.0.take() else {
-            return;
+impl Process {
+    /// Kills it with its whole group. `false` if nobody can tell whether it is gone.
+    fn kill(&mut self) -> bool {
+        let Some(child) = self.0.as_mut() else {
+            return true;
         };
         let Ok(id) = i32::try_from(child.id()) else {
-            return;
+            return false;
         };
         let id = Pid::from_raw(id);
         // A child running or not yet reaped reserves its process group. If it
         // was reaped elsewhere (ignored SIGCHLD does that) signal nothing.
         let peek = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
         if waitid(Id::Pid(id), peek) == Err(Errno::ECHILD) {
-            return;
+            self.0 = None;
+            return false;
         }
         let _ = killpg(id, Signal::SIGKILL);
         let _ = child.kill();
-        let deadline = Instant::now() + REAP_LIMIT;
+        true
+    }
+
+    /// Whether it was reaped until `deadline`.
+    fn reap(&mut self, deadline: Instant) -> bool {
         while Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(None) => thread::sleep(Duration::from_micros(500)),
-                Ok(Some(_)) | Err(_) => return,
+            match self.0.as_mut().map(Child::try_wait) {
+                None => return true,
+                Some(Ok(None)) => thread::sleep(Duration::from_micros(500)),
+                Some(Ok(Some(_))) => {
+                    self.0 = None;
+                    return true;
+                }
+                Some(Err(_)) => {
+                    self.0 = None;
+                    return false;
+                }
             }
         }
+        self.0.is_none()
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.0.is_none() || !self.kill() || self.reap(Instant::now() + REAP_LIMIT) {
+            return;
+        }
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
         // Killed, but stuck in an uninterruptible kernel call (failed disk or
         // sound driver). Reap it when the kernel lets go; do not block audio.
         let _ = thread::Builder::new()
             .name("local-player-reap".into())
             .spawn(move || child.wait());
     }
+}
+
+/// Whether all of them are gone. A decoder with its limits cannot start another process.
+fn end_all(processes: &mut [Process], limit: Duration) -> bool {
+    let mut gone = true;
+    for process in processes.iter_mut() {
+        gone &= process.kill();
+    }
+    let deadline = Instant::now() + limit;
+    for process in processes {
+        gone &= process.reap(deadline);
+    }
+    gone
 }
 
 fn set_nonblocking(pipe: impl AsFd) -> io::Result<()> {
@@ -144,54 +188,114 @@ pub(super) fn decoder_command(
     with_decoder_arguments(command(ffmpeg), file, format, position_ms)
 }
 
+/// This very program, to start a helper.
+fn launcher() -> Command {
+    command(Path::new(confine::THIS_PROGRAM))
+}
+
+/// The same with the lowest priority, for what must not disturb the music. `nice` becomes
+/// the launcher, so the process number and the parent stay the same.
+fn gentle_launcher() -> io::Result<Command> {
+    if !Path::new(NICE).exists() {
+        return Ok(launcher());
+    }
+    let mut nice = command(Path::new(NICE));
+    // There, the usual path would mean `nice` itself, and the file may have been replaced.
+    // No descriptor for it is left open for other programs this way.
+    nice.args(["-n", "19", "/proc/self/fd/2"])
+        .stderr(File::open(confine::THIS_PROGRAM)?);
+    Ok(nice)
+}
+
 /// The same with the limits of `confine`, by way of this very program.
 fn confined_decoder_command(
+    launcher: Command,
     ffmpeg: &Path,
     lifelines: &[RawFd],
     file: &File,
     format: Format,
     position_ms: u64,
 ) -> io::Result<Command> {
-    let mut command = command(Path::new(confine::THIS_PROGRAM));
+    let mut command = launcher;
     command
         .args(confine::arguments(confine::DECODER, lifelines))
         .arg(ffmpeg);
     with_decoder_arguments(command, file, format, position_ms)
 }
 
-/// Decodes a moment of silence in every format, with limits. Blocks for twice
-/// `limit` at most.
+/// Decodes a moment of silence in every format, with limits, before there is any music.
+/// Blocks for twice `limit` and a few seconds at most.
 pub(in crate::local_player) fn try_limits(ffmpeg: &Path, limit: Duration) -> Trial {
-    if can_decode(ffmpeg, limit) {
-        Trial::Work
-    } else if is_not_possible(limit) {
-        Trial::NotPossible
-    } else {
-        Trial::Unclear
+    let start = || Ok(launcher());
+    run_trial(ffmpeg, start, limit, TRIAL_REAP_LIMIT, &|| false)
+}
+
+/// The same beside the music. `give_up` is asked all the time.
+pub(in crate::local_player) fn try_limits_again(
+    ffmpeg: &Path,
+    limit: Duration,
+    give_up: &dyn Fn() -> bool,
+) -> Trial {
+    run_trial(ffmpeg, gentle_launcher, limit, LATER_REAP_LIMIT, give_up)
+}
+
+fn run_trial(
+    ffmpeg: &Path,
+    launcher: impl Fn() -> io::Result<Command>,
+    limit: Duration,
+    reap_limit: Duration,
+    give_up: &dyn Fn() -> bool,
+) -> Trial {
+    let end = Instant::now() + limit;
+    let shown = decode_samples(
+        ffmpeg,
+        &launcher,
+        &|| Instant::now() >= end || give_up(),
+        reap_limit,
+    );
+    if shown == Trial::Work || give_up() {
+        return shown;
+    }
+    let end = Instant::now() + limit;
+    match is_not_possible(
+        &launcher,
+        &|| Instant::now() >= end || give_up(),
+        reap_limit,
+    ) {
+        Some(true) => Trial::NotPossible,
+        Some(false) => shown,
+        None => Trial::Unclear,
     }
 }
 
-/// Asks the launcher alone, so that no exit status of `ffmpeg` can look like this.
-fn is_not_possible(limit: Duration) -> bool {
-    let mut launcher = command(Path::new(confine::THIS_PROGRAM));
+/// Asks the launcher alone, so that no exit status of `ffmpeg` can look like this. `None` if
+/// it may still be there.
+fn is_not_possible(
+    launcher: impl Fn() -> io::Result<Command>,
+    is_over: &dyn Fn() -> bool,
+    reap_limit: Duration,
+) -> Option<bool> {
     // No program, so this ends at the latest when it should be started.
-    launcher
-        .args(confine::arguments(confine::DECODER, &[]))
-        .arg("/");
-    launcher.stdin(Stdio::null()).stdout(Stdio::null());
-    let Ok(child) = launcher.spawn() else {
-        return false;
+    let child = launcher().and_then(|mut launcher| {
+        launcher
+            .args(confine::arguments(confine::DECODER, &[]))
+            .arg("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+    });
+    let Ok(child) = child else {
+        return Some(false);
     };
     let mut process = Process(Some(child));
-    let end = Instant::now() + limit;
-    while Instant::now() < end {
+    while !is_over() {
         match process.exit_status() {
             Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Ok(Some(status)) => return confine::is_not_possible(status),
-            Err(_) => return false,
+            Ok(Some(status)) => return Some(confine::is_not_possible(status)),
+            Err(_) => return None,
         }
     }
-    false
+    end_all(std::slice::from_mut(&mut process), reap_limit).then_some(false)
 }
 
 /// Whether helpers of these kinds really have their limits, tried out now. Starts
@@ -227,7 +331,13 @@ pub(in crate::local_player) fn have_limits<const N: usize>(
     }
 }
 
-fn can_decode(ffmpeg: &Path, limit: Duration) -> bool {
+/// Never says `NotPossible`.
+fn decode_samples(
+    ffmpeg: &Path,
+    launcher: impl Fn() -> io::Result<Command>,
+    is_over: &dyn Fn() -> bool,
+    reap_limit: Duration,
+) -> Trial {
     const SAMPLES: [(Format, &[u8]); 5] = [
         (Format::Flac, include_bytes!("silence/silence.flac")),
         (Format::Mp3, include_bytes!("silence/silence.mp3")),
@@ -240,37 +350,41 @@ fn can_decode(ffmpeg: &Path, limit: Duration) -> bool {
         let input = memory("sample")?;
         (&input).write_all(sample)?;
         let decoded = memory("decoded")?;
-        let child = confined_decoder_command(ffmpeg, &[], &input, format, 0)?
+        let child = confined_decoder_command(launcher()?, ffmpeg, &[], &input, format, 0)?
             .stdout(decoded.try_clone()?)
             .spawn()?;
         Ok((Process(Some(child)), decoded))
     };
-    // All at once, as each of them mostly waits. Whatever is left is killed.
+    // All at once, as each of them mostly waits. After a failure, whatever is left is killed.
     let running = SAMPLES
         .into_iter()
         .map(start)
         .collect::<Result<Vec<_>, _>>();
-    let Ok(mut running) = running else {
-        return false;
+    let Ok(running) = running else {
+        return Trial::Unclear;
     };
-    let end = Instant::now() + limit;
-    while Instant::now() < end {
-        let mut waiting = Vec::new();
-        for (mut process, decoded) in running {
-            let has_audio = || decoded.metadata().is_ok_and(|file| file.len() > 0);
-            match process.exit_status() {
-                Ok(None) => waiting.push((process, decoded)),
-                Ok(Some(status)) if status.success() && has_audio() => {}
-                _ => return false,
+    let (mut running, mut decoded): (Vec<_>, Vec<_>) = running.into_iter().unzip();
+    while !is_over() {
+        for index in (0..running.len()).rev() {
+            let has_audio = || decoded[index].metadata().is_ok_and(|file| file.len() > 0);
+            match running[index].exit_status() {
+                Ok(None) => {}
+                Ok(Some(status)) if status.success() && has_audio() => {
+                    running.swap_remove(index);
+                    decoded.swap_remove(index);
+                }
+                _ => return Trial::Unclear,
             }
         }
-        if waiting.is_empty() {
-            return true;
+        if running.is_empty() {
+            return Trial::Work;
         }
-        running = waiting;
         thread::sleep(Duration::from_millis(5));
     }
-    false
+    match end_all(&mut running, reap_limit) {
+        true => Trial::Slow,
+        false => Trial::Unclear,
+    }
 }
 
 fn with_decoder_arguments(
@@ -383,7 +497,14 @@ impl Decoder {
         let limits = limits.apply().then(|| Arc::clone(limits));
         let prepared = if limits.is_some() {
             let lifelines = lifelines(config);
-            confined_decoder_command(&config.ffmpeg, &lifelines, file, format, position_ms)
+            confined_decoder_command(
+                launcher(),
+                &config.ffmpeg,
+                &lifelines,
+                file,
+                format,
+                position_ms,
+            )
         } else {
             decoder_command(&config.ffmpeg, file, format, position_ms)
         };
