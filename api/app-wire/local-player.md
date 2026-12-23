@@ -533,6 +533,7 @@ client, the private socket or startup, and must not reach the wire.
 | `unsupported_kernel` | rejected `unsupported_kernel` | `unavailable` | same name |
 | `decoder_failed`, `decoder_unavailable` | never | never | same name |
 | `output_failed`, `output_unavailable` | never | never | same name |
+| `output_limits` | never | never | `output_unavailable` |
 | `internal` | **unknown** | `unavailable` | same name |
 | `list_truncated` | never | no error; sets `truncated` | never |
 | `malformed_request`, `request_too_large`, `request_timed_out` | never | never | never |

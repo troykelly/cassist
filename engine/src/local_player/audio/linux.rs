@@ -26,7 +26,7 @@ use super::{
     board::{Board, Changes, View},
     handover::{Command, Completion, Handover, Place, Refused, Taken},
     length,
-    process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
+    process::{output_error, Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
     Config, Error, Folder, Format, Opener, QueueStatus, State, Status, Track,
 };
@@ -1190,8 +1190,9 @@ impl Owner {
 
     fn output_event(&mut self, flags: EpollFlags) {
         let lost = flags.intersects(EpollFlags::EPOLLERR | EpollFlags::EPOLLHUP);
-        if lost && self.active.is_some() {
-            self.fail(Error::OutputFailed);
+        if let Some(active) = self.active.as_mut().filter(|_| lost) {
+            let error = active.output.failure();
+            self.fail(error);
         }
     }
 
@@ -1289,7 +1290,7 @@ impl Owner {
                     };
                     return self.wait(true, left);
                 }
-                Err(_) => return Err(Error::OutputFailed),
+                Err(_) => return Err(active.output.failure()),
             }
         }
         // More can be written; let commands and decoder events in first.
@@ -1328,7 +1329,7 @@ impl Owner {
                 Ok(None)
             }
             Ok(None) if since.elapsed() < DRAIN_LIMIT => Ok(Some(EXIT_POLL)),
-            _ => Err(Error::OutputFailed),
+            status => Err(output_error(status.ok().flatten())),
         }
     }
 

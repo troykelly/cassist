@@ -105,8 +105,8 @@ first, the tool says so and prints the full path. It never edits shell profiles.
 
 ## Network control
 
-**Off, and not offered yet.** `lan on` refuses. The player cannot yet keep a
-taken-over `ffmpeg` or `aplay` away from the key that protects this connection.
+**Off, and not offered yet.** `lan on` refuses. The player now limits `ffmpeg` and
+`aplay`, but this tool does not yet check the limits of `aplay` on your computer.
 The rest of this section says how it will work. No real device has used it.
 
 ```sh
@@ -141,7 +141,8 @@ limits do not work or cannot be tried, nothing changes. Later starts do not depe
 this: the player itself then keeps network control off, and the music goes on. Once the
 player runs, the tool also looks whether its memory and the folder with its key are
 closed to other programs in the service. Programs that you run outside the service are
-not kept out: they act as you, and can read both. It does not test limits for `aplay`: there are none yet.
+not kept out: they act as you, and can read both. It does not test the limits for
+`aplay` yet.
 
 If the player does not confirm that network control runs, the earlier settings are
 put back. The tool does not change a firewall. `lan off` stops the player to close the

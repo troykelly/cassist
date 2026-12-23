@@ -194,6 +194,8 @@ fn an_error_that_the_contract_does_not_know_is_an_internal_one() {
     ] {
         assert_eq!(shows(name), (name, name));
     }
+    let unavailable = "output_unavailable";
+    assert_eq!(shows("output_limits"), (unavailable, unavailable));
     for name in [
         "identity_in_use",
         "player_busy",

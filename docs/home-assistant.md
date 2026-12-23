@@ -140,9 +140,10 @@ Home Assistant, in writing and for one exact commit. There are no automatic upda
   network control is possible, but **not recommended**, because it then runs without the
   protection of that service. The program that decodes your music has limits, so a damaged or
   hostile music file that takes it over cannot reach the player's secret key or pair a
-  device. It could still read your other files. The program that plays the sound has no limits
-  yet: if that one is taken over, it can do anything that your user may do, which includes
-  the secret key and pairing. Read the security limit in the
+  device. It could still read your other files. The program that plays the sound has limits
+  too, if you use a `plughw:` device. But if that one is taken over, it could change other
+  files of your user, and what it leaves there may later run without limits and reach the
+  secret key. Read the security limit in the
   [player's guide](local-player.md#pairing-devices) first.
 - If you do it anyway: only one player can run for your user. So stop the service with
   `systemctl --user stop cassist-player`, and start the player by hand as that guide
