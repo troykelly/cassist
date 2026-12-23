@@ -13,6 +13,8 @@ pub(super) struct Queue {
     /// Attempts since a track produced audio, or since somebody chose one. When the folder
     /// repeats, only this ends a search.
     fruitless: usize,
+    /// The candidate begins another round of the folder, or of the one track.
+    pub(super) again: bool,
     /// For each track, its latest attempt, counted over the whole queue.
     tried: Vec<u64>,
     attempts: u64,
@@ -41,6 +43,7 @@ impl Queue {
             modes: Modes::default(),
             order: (0..folder.names.len()).collect(),
             fruitless: 0,
+            again: false,
             tried: vec![0; folder.names.len()],
             attempts: 0,
             failed: vec![None; folder.names.len()],
@@ -74,6 +77,8 @@ impl Queue {
                 self.current = 0;
             }
             self.candidate = self.candidate.map(|_| self.current);
+            // Others follow now, so a search begins again.
+            self.fruitless = 0;
         }
         self.modes = modes;
     }
@@ -104,6 +109,7 @@ impl Queue {
         let index = self.candidate.take()?;
         self.attempts += 1;
         self.fruitless += 1;
+        self.again = false;
         self.tried[self.order[index]] = self.attempts;
         Some(index)
     }
@@ -111,6 +117,7 @@ impl Queue {
     /// Chooses what to try after `index`. If going back finds nothing playable
     /// before the start, it turns round, so a search always ends.
     pub(super) fn step(&mut self, index: usize) {
+        self.again = false;
         if self.backwards && index > 0 {
             self.candidate = Some(index - 1);
             return;
@@ -121,6 +128,7 @@ impl Queue {
         self.candidate = self
             .after(index)
             .filter(|_| self.modes.repeat == Repeat::Off || self.fruitless < self.len());
+        self.again = self.candidate.is_some_and(|next| next <= index);
     }
 
     /// The place after `index`. The last one is followed by the first if the folder repeats.
@@ -144,6 +152,7 @@ impl Queue {
     pub(super) fn request(&mut self, index: usize, backwards: bool) {
         self.backwards = backwards;
         self.fruitless = 0;
+        self.again = false;
         self.candidate = Some(index);
     }
 
@@ -156,6 +165,7 @@ impl Queue {
         self.step(self.current);
         if self.reached && self.modes.repeat == Repeat::One {
             self.candidate = Some(self.current);
+            self.again = true;
         }
     }
 
@@ -303,6 +313,21 @@ mod tests {
         queue.set_modes(modes(Repeat::Off, true));
         let (place, _) = queue.last_skipped().unwrap();
         assert_eq!(queue.label(place), "album/7.flac");
+    }
+
+    #[test]
+    fn a_new_order_begins_a_search_again() {
+        const LENGTH: usize = 20;
+        let mut queue = Queue::new(folder(LENGTH), modes(Repeat::All, false));
+        for _ in 0..LENGTH - 1 {
+            let place = queue.take().unwrap();
+            queue.set_failed(place, Some(Error::DecoderFailed));
+            queue.arrive(place);
+        }
+        queue.set_modes(modes(Repeat::All, true));
+        let tried: BTreeSet<_> = search(&mut queue).into_iter().collect();
+        assert_eq!(tried.len(), LENGTH);
+        assert!(queue.all_failed().is_some());
     }
 
     #[test]

@@ -789,7 +789,7 @@ fn a_volume_lasts_from_one_track_to_the_next() {
 
 #[test]
 fn a_file_and_a_folder_repeat_without_a_gap() {
-    const LENGTH: u64 = 30_000;
+    const LENGTH: u64 = 60_000;
     let rig = Rig::new();
     let player = rig.player(STEADY);
     player.wait(Order::Repeat(Repeat::All)).unwrap();
@@ -840,6 +840,39 @@ fn one_track_repeats_and_next_still_moves_on() {
     assert_at(&player, 1, 2);
     player.stop().unwrap();
     rig.assert_no_children();
+}
+
+/// They can be opened, but not decoded. By the time that this shows, the next one is open.
+#[test]
+fn a_repeated_folder_passes_damaged_tracks() {
+    const LENGTH: u64 = 480_000;
+    let rig = Rig::new();
+    let player = rig.player(STEADY);
+    for repeat in [Repeat::One, Repeat::All] {
+        player.wait(Order::Repeat(repeat)).unwrap();
+        for good in [1, 4] {
+            let mut speaker = Speaker::open(&rig);
+            let mut album = rig.album(&vec![Some(LENGTH); good + 1]);
+            for index in 0..good {
+                rig.spoil(&mut album, index, "late");
+            }
+            player.play_folder(album).unwrap();
+            speaker.expect(0..1_000);
+            assert_at(&player, good + 1, good + 1);
+            assert_eq!(player.status().skipped, good);
+            player.stop().unwrap();
+            rig.assert_no_children();
+        }
+        let mut speaker = Speaker::open(&rig);
+        let mut album = rig.album(&[Some(LENGTH); 3]);
+        for index in 0..3 {
+            rig.spoil(&mut album, index, "late");
+        }
+        player.play_folder(album).unwrap();
+        assert_heard(&speaker.until(&player, State::Failed), 0..0, "damaged");
+        assert_eq!(player.status().skipped, 3);
+        rig.assert_no_children();
+    }
 }
 
 /// Nothing in it can be played any more, so repeating it must end.

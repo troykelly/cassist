@@ -55,6 +55,9 @@ const BLOCKS_PER_TURN: usize = 8;
 const END_LIMIT: Duration = Duration::from_secs(4);
 const DECODER_EXIT_LIMIT: Duration = Duration::from_secs(2);
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+/// A round of a repeated file or folder with less sound than this lasts as long all the same.
+/// Otherwise files with hardly any sound would start decoders without a pause.
+const LEAST_ROUND: Duration = Duration::from_secs(1);
 /// Rendering may run ahead of its speed limit by this much, to fill buffers.
 const BURST: Duration = Duration::from_secs(1);
 /// An MP3 seek decodes everything before its target. Decoding is expected to
@@ -198,6 +201,7 @@ impl Player {
             active: None,
             speakers,
             modes: Modes::default(),
+            round: (now, 0),
             opener,
             queue: None,
             opening: None,
@@ -502,6 +506,8 @@ struct Owner {
     /// They hear one stream for as long as the player runs.
     speakers: Option<Speakers>,
     modes: Modes,
+    /// When the present round of a repeated file or folder began, and the frames of sound in it.
+    round: (Instant, u64),
     opener: Opener,
     /// Only while a folder is playing, and then `active` is present too.
     queue: Option<Queue>,
@@ -676,6 +682,7 @@ impl Owner {
 
     /// Starts `status` afresh for a new file or folder.
     fn show(&mut self, label: &str, queue: Option<QueueStatus>, start_ms: u64) {
+        self.round = (Instant::now(), 0);
         let start_frame = start_ms * FRAMES_PER_MS;
         let instance = self.new_instance(start_frame);
         self.board.update(|shown| {
@@ -786,7 +793,7 @@ impl Owner {
     }
 
     /// A single file from its start, without a new output. One without audio fails instead of
-    /// getting here, so this cannot spin.
+    /// getting here. A very short one costs a decoder for each round.
     fn once_more(&mut self) -> Result<Option<Next>, Error> {
         let source = self.active.as_mut().and_then(|active| active.source.take());
         let Some(Source { track, decoder, .. }) = source else {
@@ -794,6 +801,7 @@ impl Owner {
         };
         drop(decoder);
         let decoder = self.decoder(&track, 0)?;
+        self.round = (Instant::now(), 0);
         let instance = self.new_instance(0);
         self.board.update(|shown| {
             shown.view.instance = instance;
@@ -803,6 +811,15 @@ impl Owner {
         });
         self.attach(track, decoder, 0)?;
         Ok(Some(Next::Changed))
+    }
+
+    /// How long the next round has to wait. Silence is played until then.
+    fn round_left(&self) -> Duration {
+        let (began, frames) = self.round;
+        if frames >= LEAST_ROUND.as_secs() * u64::from(SAMPLE_RATE) {
+            return Duration::ZERO;
+        }
+        LEAST_ROUND.saturating_sub(began.elapsed())
     }
 
     /// Drops everything about the current track and opens another instead.
@@ -1021,6 +1038,8 @@ impl Owner {
                 }
             }
         }
+        // Looked at again with every block of silence.
+        let early = !self.round_left().is_zero();
         let needed = self.active.as_ref().is_some_and(|active| {
             let source = active.source.as_ref();
             source.is_none_or(|source| source.decoder_ended.is_some())
@@ -1035,9 +1054,16 @@ impl Owner {
             // Tried again when one of them answers.
             return Ok(());
         }
+        if queue.again && early {
+            return Ok(());
+        }
+        let again = queue.again;
         let Some(index) = queue.take() else {
             return Ok(());
         };
+        if again {
+            self.round = (Instant::now(), 0);
+        }
         let label = queue.label(index);
         let (reply, answer) = mpsc::sync_channel(1);
         let opener = Arc::clone(&self.opener);
@@ -1115,6 +1141,9 @@ impl Owner {
                 return Ok(Some(Next::Changed));
             }
             if self.queue.is_none() && self.modes.repeat != Repeat::Off {
+                if !self.round_left().is_zero() {
+                    return Ok(None);
+                }
                 return self.once_more();
             }
             return Ok(Some(Next::Finished));
@@ -1160,8 +1189,12 @@ impl Owner {
             }
         };
         self.skip(index, error);
-        if self.queue.as_mut().is_some_and(Queue::give_up) {
-            // It may be this very file, opened once more.
+        // With repeat one, it may be this very file that is opened once more. If another one is
+        // open, the search has gone on to that already.
+        let open = self.opening.as_ref().map(|opening| opening.index);
+        let open = open.or(self.prepared.as_ref().map(|prepared| prepared.index));
+        if open.is_none_or(|open| open == index) && self.queue.as_mut().is_some_and(Queue::give_up)
+        {
             self.cancel_upcoming();
         }
         self.decoded.clear();
@@ -1579,6 +1612,7 @@ impl Owner {
             self.paced.max(now.checked_sub(BURST).unwrap_or(now)) + length / self.timing.speed;
         if let Some(source) = source.filter(|_| rendered.primary_frames > 0) {
             source.next_frame += rendered.primary_frames;
+            self.round.1 += rendered.primary_frames;
             let frame = source.next_frame;
             #[cfg(test)]
             let now = self.timing.moved_forward(now);
