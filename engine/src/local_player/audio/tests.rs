@@ -26,6 +26,7 @@ use nix::{
 
 use super::{
     board::Changes,
+    frames::Index,
     handover::{Command as Order, Completion, Refusal},
     length,
     linux::Timing,
@@ -2686,6 +2687,71 @@ fn the_length_is_shown_once_it_is_read() {
     rig.assert_no_children();
 }
 
+/// From a frame of the index, the sound is the same as from a decoder of the whole file, from
+/// the first sample on.
+#[test]
+#[ignore = "needs /usr/bin/ffmpeg with an MP3 encoder"]
+fn real_ffmpeg_begins_at_an_indexed_frame() {
+    let ffmpeg = Path::new("/usr/bin/ffmpeg");
+    let rig = Rig::empty();
+    for (name, rate, options) in [
+        ("constant", 44_100.0, "-ar 44100 -b:a 128k"),
+        ("variable", 44_100.0, "-ar 44100 -q:a 4"),
+        ("low", 22_050.0, "-ar 22050 -b:a 32k"),
+        ("lowest", 11_025.0, "-ar 11025 -ac 1 -b:a 8k"),
+        ("low-constant", 44_100.0, "-ar 44100 -b:a 32k"),
+        ("no-table", 48_000.0, "-ar 48000 -b:a 64k -write_xing 0"),
+    ] {
+        let path = rig.0.join(format!("{name}.mp3"));
+        let status = Command::new(ffmpeg)
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("aevalsrc=0.4*sin(2*PI*(200*t+15*t*t)):d=60:s=48000")
+            .args(["-metadata", "title=Synthetic", "-c:a", "libmp3lame"])
+            .args(options.split(' '))
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+        let file = File::open(&path).unwrap();
+        let index = Index::read(&file, || true).unwrap();
+        let decode = |position_ms, jump| {
+            let output = decoder_command(ffmpeg, &file, Format::Mp3, position_ms, jump)
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}");
+            let (samples, _) = output.stdout.as_chunks::<4>();
+            let left = samples.iter().step_by(2);
+            left.map(|raw| f32::from_le_bytes(*raw)).collect::<Vec<_>>()
+        };
+        let whole = decode(0, None);
+        for position_ms in [1_100, 9_999, 15_337, 33_333, 58_001] {
+            let jump = index.jump(&file, position_ms).unwrap();
+            let start = position_ms as usize * 48;
+            let tail = decode(position_ms, Some(jump));
+            let lengths = (tail.len(), whole.len() - start);
+            assert!(
+                lengths.0.abs_diff(lengths.1) <= 5,
+                "{name} {position_ms}: {lengths:?}"
+            );
+            let difference = |from: usize| {
+                let pairs = tail[from..from + 4_800].iter().zip(&whole[start + from..]);
+                pairs.map(|(one, other)| (one - other).abs()).sum::<f32>() / 4_800.0
+            };
+            let (first, later) = (difference(0), difference(20_000));
+            // One sample of the file apart, for a tone of this many hertz.
+            let hertz = 200.0 + 0.03 * position_ms as f32;
+            let one = hertz / 30_000.0 * 48_000.0 / rate;
+            assert!(later <= one, "{name} {position_ms}: {later} {one}");
+            // Damage from a missing run-in is only at the start.
+            assert!(
+                first <= later + 0.002,
+                "{name} {position_ms}: {first} {later}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs /usr/bin/ffmpeg with FLAC, MP3, AAC and ALAC encoders"]
 fn real_ffmpeg_decodes_and_seeks_each_format() {
@@ -2738,7 +2804,7 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
         // The decoder must not depend on the shared descriptor offset.
         file.seek(SeekFrom::End(0)).unwrap();
         let decode = |position_ms| {
-            let output = decoder_command(ffmpeg, &file, format, position_ms)
+            let output = decoder_command(ffmpeg, &file, format, position_ms, None)
                 .unwrap()
                 .output()
                 .unwrap();

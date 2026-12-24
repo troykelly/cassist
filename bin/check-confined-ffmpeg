@@ -50,6 +50,7 @@ refuses
 run --test confined_helper real_ffmpeg_decodes_the_same_when_confined
 # A place in an MP3 is found without decoding up to it. Another ffmpeg could land elsewhere.
 run --lib local_player::audio::tests::real_ffmpeg_decodes_and_seeks_each_format
+run --lib local_player::audio::tests::real_ffmpeg_begins_at_an_indexed_frame
 run --test local_player network::a_device_controls_real_ffmpeg
 run --test local_player speakers::real_ffmpeg_reaches_the_network_unchanged
 printf 'Limits and confined ffmpeg check passed on %s\n' "$(uname -m)"

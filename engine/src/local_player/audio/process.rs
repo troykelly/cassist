@@ -38,6 +38,7 @@ use nix::{
 };
 
 use super::{
+    frames::Jump,
     speakers::{Playing, Speakers},
     Config, Error, Format, Limits, Sink, Trial,
 };
@@ -183,13 +184,16 @@ fn command(program: &Path) -> Command {
 /// every frame up to there, which is exact. Never add `-usetoc` or `-fflags +fastseek`:
 /// with the table or an estimate it lands minutes away. After the input, `-ss` decodes and
 /// discards: for MP3 the last second, so that the sound is whole from its first sample.
+///
+/// With a `jump`, it begins to read at that frame of an MP3 instead, and reads nothing before.
 pub(super) fn decoder_command(
     ffmpeg: &Path,
     file: &File,
     format: Format,
     position_ms: u64,
+    jump: Option<Jump>,
 ) -> io::Result<Command> {
-    with_decoder_arguments(command(ffmpeg), file, format, position_ms)
+    with_decoder_arguments(command(ffmpeg), file, format, position_ms, jump)
 }
 
 /// This very program, to start a helper.
@@ -219,12 +223,13 @@ fn confined_decoder_command(
     file: &File,
     format: Format,
     position_ms: u64,
+    jump: Option<Jump>,
 ) -> io::Result<Command> {
     let mut command = launcher;
     command
         .args(confine::arguments(confine::DECODER, lifelines))
         .arg(ffmpeg);
-    with_decoder_arguments(command, file, format, position_ms)
+    with_decoder_arguments(command, file, format, position_ms, jump)
 }
 
 /// Decodes a moment of silence in every format, with limits, before there is any music.
@@ -354,7 +359,7 @@ fn decode_samples(
         let input = memory("sample")?;
         (&input).write_all(sample)?;
         let decoded = memory("decoded")?;
-        let child = confined_decoder_command(launcher()?, ffmpeg, &[], &input, format, 0)?
+        let child = confined_decoder_command(launcher()?, ffmpeg, &[], &input, format, 0, None)?
             .stdout(decoded.try_clone()?)
             .spawn()?;
         Ok((Process(Some(child)), decoded))
@@ -396,6 +401,7 @@ fn with_decoder_arguments(
     file: &File,
     format: Format,
     position_ms: u64,
+    jump: Option<Jump>,
 ) -> io::Result<Command> {
     let (demuxer, codecs) = match format {
         Format::Flac => ("flac", "flac"),
@@ -415,7 +421,22 @@ fn with_decoder_arguments(
         let position = || format!("{}.{:03}", ms / 1000, ms % 1000);
         (ms > 0).then(|| ["-ss".to_owned(), position()])
     };
-    let (input_seek, output_seek) = (seek(position_ms - discarded_ms), seek(discarded_ms));
+    let mut length = None;
+    let (before_input, output_seek) = match jump {
+        Some(Jump {
+            byte,
+            discard_us,
+            length_us,
+        }) => {
+            // The decoder does not see the header that states where the sound ends.
+            length = length_us.map(|us| ["-t".to_owned(), format!("{us}us")]);
+            (
+                Some(["-skip_initial_bytes".to_owned(), byte.to_string()]),
+                Some(["-ss".to_owned(), format!("{discard_us}us")]),
+            )
+        }
+        None => (seek(position_ms - discarded_ms), seek(discarded_ms)),
+    };
     command
         .stdin(Stdio::from(file.try_clone()?))
         .stdout(Stdio::piped())
@@ -426,9 +447,10 @@ fn with_decoder_arguments(
         .args(["-max_streams", "32", "-probesize", "5000000"])
         .args(["-analyzeduration", "5000000", "-vn", "-sn", "-dn"])
         .args(["-f", demuxer])
-        .args(input_seek.into_iter().flatten())
+        .args(before_input.into_iter().flatten())
         .args(["-i", "file:/proc/self/fd/0"])
         .args(output_seek.into_iter().flatten())
+        .args(length.into_iter().flatten())
         .args(["-map", "0:a:0"])
         .args(["-ac", "2", "-ar", "48000", "-c:a", "pcm_f32le"])
         .args(["-f", "f32le", "pipe:1"]);
@@ -508,9 +530,10 @@ impl Decoder {
                 file,
                 format,
                 position_ms,
+                None,
             )
         } else {
-            decoder_command(&config.ffmpeg, file, format, position_ms)
+            decoder_command(&config.ffmpeg, file, format, position_ms, None)
         };
         let mut child = prepared
             .and_then(|mut command| command.spawn())

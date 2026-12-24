@@ -20,6 +20,9 @@ use std::{
 
 mod anchor;
 mod board;
+// Tested, but the player does not use it yet.
+#[cfg_attr(not(test), expect(dead_code))]
+mod frames;
 mod handover;
 mod length;
 mod linux;
