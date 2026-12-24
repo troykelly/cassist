@@ -216,7 +216,7 @@ class Router(unittest.TestCase):
         self.assertEqual({name: set(one['request']['properties']) for name, one in browser.items()}, asked)
         told = {'pair': {'paired', 'right'}, 'move': {'url', 'ticket', 'leftMs'}, 'arrive': {'moved'}, 'request': {'body', 'change'}}
         self.assertEqual({name: set(browser[name]['answer']['properties']) for name in told}, told)
-        self.assertEqual([set(one['properties']) for one in browser['session']['answer']['oneOf']], [{'paired'}, {'paired', 'right', 'saved'}])
+        self.assertEqual([set(one['properties']) for one in browser['session']['answer']['oneOf']], [{'paired', 'leaving'}, {'paired', 'right', 'saved'}])
         self.assertEqual(browser['move']['request']['properties']['to']['enum'], ['name', 'number'])
         for name in ('watch', 'move', 'request'):
             self.assertIn('not_paired', browser[name]['errors'], name)
