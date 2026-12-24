@@ -3,7 +3,10 @@
 //!
 //! AVB does not use IP, so the engine needs a packet socket. The safe crates that it has do
 //! not offer one with the VLAN tag of a received frame. The engine forbids unsafe code, so
-//! the few calls that need it are here, and nothing else is. It needs `CAP_NET_RAW`.
+//! the few calls that need it are here. It needs `CAP_NET_RAW`.
+//!
+//! Beside that, `netlink` hears from the kernel which interfaces, addresses and routes there
+//! are. It is here for the same reason, and needs no right.
 
 #![cfg(target_os = "linux")]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -17,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+pub mod netlink;
 mod pass;
 pub use pass::{receive_descriptor, send_descriptor};
 
