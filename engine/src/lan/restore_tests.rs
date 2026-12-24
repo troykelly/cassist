@@ -115,6 +115,15 @@ impl Fake {
 
     /// Starts a new process from what the disk holds now.
     fn start(&self, unix_seconds: u64) -> Result<Player, StoreError> {
+        self.start_after(unix_seconds, Arc::default())
+    }
+
+    /// The same process goes on, and only the service in it starts again.
+    fn start_after(
+        &self,
+        unix_seconds: u64,
+        removals: Arc<Removals>,
+    ) -> Result<Player, StoreError> {
         let loaded = {
             let content = self.0.lock().unwrap();
             Loaded {
@@ -129,7 +138,8 @@ impl Fake {
             monotonic: Instant::now(),
             unix_seconds,
         };
-        let (authority, store) = LanAuthority::start_with(now, Box::new(self.clone()), &loaded)?;
+        let (authority, store) =
+            LanAuthority::start_with(now, Box::new(self.clone()), &loaded, &removals)?;
         Ok(Player::new(authority, store, now))
     }
 }
@@ -2477,4 +2487,36 @@ fn removals_are_never_confirmed_while_a_save_runs() {
         assert_eq!(confirmed, Ok(true));
         assert_eq!(removed().len(), 1);
     }
+}
+
+/// However the service ended: whoever was removed stays out of the next one in this process,
+/// although the disk still has him.
+#[test]
+fn a_new_start_in_the_same_process_leaves_out_whom_it_removed() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let removals = Arc::clone(&player.authority.lock().unwrap().removals);
+    let (grant, gone) = player.pair(Permission::Setup);
+    let (_, stays) = player.pair(Permission::Read);
+    // Nobody knows whether this one is on the disk. It never got its token.
+    disk.plan(&[Outcome::Unknown(true), Outcome::Old(Cause::NoSpace)]);
+    let lost = player.issue(Permission::Setup);
+    player.redeem(&lost, 1).unwrap_err();
+    disk.plan(&[Outcome::Old(Cause::NoSpace)]);
+    assert!(player.revoke(grant.id).saved.is_err());
+    assert_eq!(disk.count(), 3);
+
+    let again = disk.start_after(START + 1, Arc::clone(&removals)).unwrap();
+    assert!(!again.accepts(&gone.access_token) && again.accepts(&stays.access_token));
+    assert_eq!(again.numbers(), [2]);
+    assert_eq!(disk.count(), 1, "its first save takes them out");
+    let much_later = disk.start(START + 2).unwrap();
+    assert_eq!(much_later.numbers(), [2]);
+    // Only the end of the whole process forgets them.
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (grant, gone) = player.pair(Permission::Setup);
+    disk.plan(&[Outcome::Old(Cause::NoSpace)]);
+    assert!(player.revoke(grant.id).saved.is_err());
+    assert!(disk.start(START + 1).unwrap().accepts(&gone.access_token));
 }

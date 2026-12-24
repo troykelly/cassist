@@ -439,6 +439,29 @@ impl Controller {
         stored.map_or(&Kind::Client, |stored| &stored.made_for.kind)
     }
 }
+/// Every stored controller that this process has removed. A service that starts again in it
+/// leaves them out, however the one before has ended, and whatever the disk still holds.
+/// IDs are never used again, so nothing is ever taken out here.
+#[derive(Default)]
+pub struct Removals(std::sync::Mutex<Vec<ControllerId>>);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl Removals {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<ControllerId>> {
+        // A list of numbers cannot be half changed.
+        let list = self.0.lock();
+        list.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, id: ControllerId) {
+        self.list().push(id);
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.list().iter().any(|gone| gone.wire() == id)
+    }
+}
+
 /// A stored controller that has no access any more.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Removed {
@@ -632,6 +655,8 @@ pub struct LanAuthority {
     /// start looks. They have no access. A restart before that brings them back.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     removed: Vec<Removed>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    removals: Arc<Removals>,
     /// Makes the grant that a browser's short code stands for. So neither the code nor
     /// that grant is kept, and the code alone says nothing about the grant.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -786,6 +811,7 @@ impl LanAuthority {
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
             removed: Vec::new(),
+            removals: Arc::default(),
             code_key: random()?,
             code_tries: [None; 2],
             address_tries: Vec::new(),
@@ -1275,6 +1301,7 @@ impl LanAuthority {
         };
         let controller = self.controllers.remove(index);
         if controller.stored.is_some() {
+            self.removals.add(id);
             self.unsaved = true;
             self.unsaved_removal = true;
             self.removed.push(Removed {
@@ -2125,8 +2152,19 @@ mod durable {
             pin: [u8; 32],
             now: ClockSample,
         ) -> Result<(LanAuthority, Self), StoreError> {
+            Self::open_after(dir, origin, pin, now, &Arc::default())
+        }
+
+        /// The same after an earlier one in this process, whose removals these are.
+        pub fn open_after(
+            dir: OwnedFd,
+            origin: &str,
+            pin: [u8; 32],
+            now: ClockSample,
+            removals: &Arc<Removals>,
+        ) -> Result<(LanAuthority, Self), StoreError> {
             let (store, loaded) = Store::open(dir, &identity(origin, pin))?;
-            LanAuthority::start_persistent(now, store, loaded)
+            LanAuthority::start_with(now, Box::new(store), &loaded, removals)
         }
 
         /// Discards all stored controllers and the stored time. Only for an
@@ -2281,6 +2319,7 @@ mod durable {
             };
             let result = snapshot.save(disk.as_mut());
 
+            let id = prepared.id;
             let mut locked = self.lock_own(authority)?;
             snapshot.settle(&mut locked, result);
             // The lock is held until it is known who is paired.
@@ -2314,6 +2353,7 @@ mod durable {
             if redeemed.is_err() {
                 // The disk may hold a controller that does not exist. Remove it
                 // now, or else at the next save, which `unsaved` makes due.
+                locked.removals.add(id);
                 locked.unsaved = true;
                 locked.unsaved_removal = true;
                 drop(locked);
@@ -2763,13 +2803,14 @@ mod durable {
             store: Store,
             loaded: Loaded,
         ) -> Result<(Self, PairingStore), StoreError> {
-            Self::start_with(now, Box::new(store), &loaded)
+            Self::start_with(now, Box::new(store), &loaded, &Arc::default())
         }
 
         pub(super) fn start_with(
             now: ClockSample,
             mut disk: Box<dyn Disk>,
             loaded: &Loaded,
+            removals: &Arc<Removals>,
         ) -> Result<(Self, PairingStore), StoreError> {
             let now = ClockSample {
                 monotonic: now.monotonic,
@@ -2778,8 +2819,9 @@ mod durable {
             let mut authority = Self::start(now)?;
             authority.next_number = loaded.next_number;
             authority.ever_paired = loaded.ever_paired;
+            authority.removals = Arc::clone(removals);
             for stored in &loaded.records {
-                if stored.expires_at <= now.unix_seconds {
+                if stored.expires_at <= now.unix_seconds || removals.has(&stored.controller_id) {
                     continue;
                 }
                 let controller = restore(stored, now)?;

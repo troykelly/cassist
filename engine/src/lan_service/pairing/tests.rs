@@ -60,11 +60,16 @@ impl Fixture {
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
     pub(in crate::lan_service) fn start(&self) -> Result<LocalService, PairingStartError> {
+        self.start_after(&Arc::default())
+    }
+
+    /// In the process of an earlier service, whose removals these are.
+    fn start_after(&self, removals: &Arc<Removals>) -> Result<LocalService, PairingStartError> {
         let address = self.address();
         let origin = format!("https://{address}");
         let (identity, tls) =
             Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
-        let state = open(identity, self.directory(), given(None))?;
+        let state = open(identity, self.directory(), given(None), removals)?;
         LocalService::listen_with_pairings(self.listener.try_clone().unwrap(), state, tls)
     }
 }
@@ -1714,7 +1719,7 @@ fn the_service_counts_open_connections_by_itself() {
     let origin = format!("https://{address}");
     let (identity, tls) =
         Identity::configure(address, &origin, fixture.leaf.clone(), &fixture.key()).unwrap();
-    let mut state = open(identity, fixture.directory(), given(None)).unwrap();
+    let mut state = open(identity, fixture.directory(), given(None), &Arc::default()).unwrap();
     Arc::get_mut(&mut state).unwrap().use_interval = Duration::from_millis(20);
     let listener = fixture.listener.try_clone().unwrap();
     let service = LocalService::listen_with_pairings(listener, state, tls).unwrap();
@@ -2001,30 +2006,69 @@ fn a_code_that_was_used_while_it_waited_gets_no_429() {
     assert_eq!(service.paired_controllers().unwrap().len(), 1);
 }
 
-/// A thread fails while it changes the pairings. That must not lock everybody out for good,
-/// and must not let anybody in who was removed.
+/// However a service ends, its owner starts the next one from the disk. Nobody stays locked
+/// out by that, and nobody who was removed gets in, although the disk could not be written.
 #[test]
-fn a_service_whose_pairings_broke_ends_unless_a_removal_would_come_back() {
-    let fixture = Fixture::new();
-    let service = fixture.start().unwrap();
-    let grant = player(&service);
-    let token = pair(&service, &grant);
-    settled(&service);
-    panic_holding(|| service.state.authority.lock().unwrap());
-    assert_eq!(upgrade(&service, &token), 503);
-    // Its owner starts it again: see `Lan::run`.
-    wait_for("the end of the service", || service.is_terminated());
-    assert!(service.shutdown().is_err());
-    let service = fixture.start().unwrap();
-    assert_eq!(upgrade(&service, &token), 101);
+fn a_removed_device_stays_out_however_the_service_ends() {
+    let end_by = |service: &LocalService, way: &str| match way {
+        // A thread fails while it changes the pairings.
+        "pairings" => panic_holding(|| service.state.authority.lock().unwrap()),
+        // The service itself fails, for example its listener.
+        "service" => service.fail_soon(),
+        // Its owner stops it, for example because the clock was changed.
+        _ => {}
+    };
+    for way in ["pairings", "service", "owner"] {
+        let (fixture, removals) = (Fixture::new(), Arc::default());
+        let service = fixture.start_after(&removals).unwrap();
+        let (gone, stays) = (player(&service), player(&service));
+        let tokens = [&gone, &stays].map(|grant| pair(&service, grant));
+        settled(&service);
+        let blocker = fixture.path.join("controllers.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        let (found, save) = revoke(&service, &fixture, gone.id);
+        assert!(found && matches!(save, RevocationSave::NotSaved(Some(_))));
+        settled(&service);
+        end_by(&service, way);
+        if way == "pairings" {
+            assert_eq!(upgrade(&service, &tokens[1]), 503);
+        }
+        if way != "owner" {
+            wait_for("the end of the service", || service.is_terminated());
+        }
+        assert!(service.shutdown().is_err(), "{way}");
+        fs::remove_dir(&blocker).unwrap();
+        assert!(stores(&fixture, gone.id), "{way}: a test of nothing");
 
+        let service = fixture.start_after(&removals).unwrap();
+        assert_eq!(upgrade(&service, &tokens[0]), 401, "{way}");
+        assert_eq!(upgrade(&service, &tokens[1]), 101, "{way}");
+        assert!(!stores(&fixture, gone.id), "{way}");
+        service.shutdown().unwrap();
+    }
+}
+
+/// A request that panics ends the service too, with whatever it had locked.
+#[test]
+fn a_service_that_a_request_broke_starts_again_without_the_removed_device() {
+    let (fixture, removals) = (Fixture::new(), Arc::default());
+    let service = fixture.start_after(&removals).unwrap();
+    let (gone, stays) = (player(&service), player(&service));
+    let tokens = [&gone, &stays].map(|grant| pair(&service, grant));
+    settled(&service);
     let blocker = fixture.path.join("controllers.json.tmp");
     fs::create_dir(&blocker).unwrap();
-    let (found, save) = revoke(&service, &fixture, grant.id);
-    assert!(found && matches!(save, RevocationSave::NotSaved(Some(_))));
+    let _ = revoke(&service, &fixture, gone.id);
     settled(&service);
-    panic_holding(|| service.state.authority.lock().unwrap());
-    thread::sleep(super::super::MAINTENANCE_INTERVAL * 5 / 2);
-    assert!(!service.is_terminated());
-    assert_eq!(upgrade(&service, &token), 503, "closed, and not open again");
+    service
+        .state
+        .breaks
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(service.address).unwrap();
+    wait_for("the end of the service", || service.is_terminated());
+    assert!(service.shutdown().is_err());
+    fs::remove_dir(&blocker).unwrap();
+    let service = fixture.start_after(&removals).unwrap();
+    assert_eq!(upgrade(&service, &tokens[0]), 401);
+    assert_eq!(upgrade(&service, &tokens[1]), 101);
 }

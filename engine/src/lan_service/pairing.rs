@@ -7,7 +7,7 @@ use super::{
 use crate::lan::{
     AccessReason, AccessRefused, AccessState, BrowserCode, ClockSample, CodeFrom, CodeRefused,
     ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore, Permission,
-    RedeemError, Revocation, StoreError,
+    RedeemError, Removals, Revocation, StoreError,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -209,18 +209,9 @@ pub(super) struct Pairings {
 
 /// Whether a thread has failed while it changed the pairings. Nobody gets in then, and only
 /// a new start helps, which reads them from the disk again. The owner of the service starts
-/// it again if it ends.
-///
-/// Not if a removal may not be on the disk: a new start would let that device in again. Then
-/// everything stays closed until somebody restarts the player and looks at the list.
+/// it again if it ends, and `Removals` keeps out who was removed.
 pub(super) fn needs_a_new_start(state: &State) -> bool {
-    let Err(failed) = state.authority.lock() else {
-        return false;
-    };
-    let authority = failed.into_inner();
-    state.pairings.is_some()
-        && !authority.removal_unsaved()
-        && authority.removed_controllers().is_empty()
+    state.pairings.is_some() && state.authority.is_poisoned()
 }
 
 /// Called with the regular maintenance. Requests are refused while the
@@ -611,6 +602,7 @@ impl LocalService {
             directory,
             player,
             Arc::default(),
+            &Arc::default(),
             |_| TcpListener::bind(address),
         )
     }
@@ -634,6 +626,7 @@ impl LocalService {
             directory,
             player,
             Arc::default(),
+            &Arc::default(),
             |_| Ok(listener),
         )
     }
@@ -654,11 +647,12 @@ impl LocalService {
         directory: OwnedFd,
         player: Option<&PlayerLink>,
         web: Arc<WebName>,
+        removals: &Arc<Removals>,
         listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let (identity, tls) = Identity::configure_with(address, origin, leaf, &key, web)?;
-        let state = open(identity, directory, given(player))?;
+        let state = open(identity, directory, given(player), removals)?;
         let pairings = state.pairings.as_ref();
         let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());
         Self::listen_with_pairings(listener(moved_with)?, state, tls)
@@ -973,6 +967,7 @@ fn open(
     identity: Identity,
     directory: OwnedFd,
     player: ws::LocalPlayer,
+    removals: &Arc<Removals>,
 ) -> Result<Arc<State>, PairingStartError> {
     let mut pin = [0; 32];
     let decoded = URL_SAFE_NO_PAD.decode_slice(&identity.pin, &mut pin);
@@ -980,7 +975,8 @@ fn open(
         return Err(io::Error::other("invalid local identity pin").into());
     }
     let now = ClockSample::now()?;
-    let (authority, store) = PairingStore::open(directory, &identity.origin, pin, now)?;
+    let origin = &identity.origin;
+    let (authority, store) = PairingStore::open_after(directory, origin, pin, now, removals)?;
     // One instance for the store, sessions and clients alike.
     let instance = store.instance();
     let mut state = State::with_authority(identity, instance, authority, None, None, None, player)?;

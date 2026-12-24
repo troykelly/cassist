@@ -17,8 +17,8 @@ use super::{
 use crate::{
     lan::{
         last_used, AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused,
-        ControllerId, GrantId, PairedController, PairingError, Permission, RedeemError, GRANT_SECS,
-        MAX_PAIRINGS,
+        ControllerId, GrantId, PairedController, PairingError, Permission, RedeemError, Removals,
+        GRANT_SECS, MAX_PAIRINGS,
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
@@ -334,6 +334,8 @@ pub(super) struct Lan {
     /// The owner's own name for this engine, with its certificate, for every start of the
     /// service.
     web: Arc<WebName>,
+    /// Whom any service of this process has removed, for the next one.
+    removals: Arc<Removals>,
     clock: Arc<Mutex<Clock>>,
 }
 
@@ -616,6 +618,7 @@ impl Lan {
             ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
             web: Arc::default(),
+            removals: Arc::default(),
             clock: Arc::default(),
         }
     }
@@ -938,6 +941,7 @@ impl Lan {
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
         let web = Arc::clone(&self.web);
+        let removals = Arc::clone(&self.removals);
         let (clock, settled) = (Arc::clone(&self.clock), self.timing.settled);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
@@ -971,7 +975,9 @@ impl Lan {
             if is_unsettled && folder.has_ended(address.ip(), now) {
                 return Err(CLOCK_WRONG);
             }
-            open(folder, address, system.now, &player, web, listener, &log)
+            open(
+                folder, address, system.now, &player, web, &removals, listener, &log,
+            )
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -1713,12 +1719,17 @@ fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
 
 /// Opens the key and the store, and starts the service. Blocks on the disk,
 /// without a limit.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each has its own type and meaning"
+)]
 fn open(
     folder: Arc<Folder>,
     address: SocketAddr,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
     web: Arc<WebName>,
+    removals: &Arc<Removals>,
     listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
@@ -1742,6 +1753,7 @@ fn open(
         pairings,
         Some(player),
         web,
+        removals,
         listener,
     )
     .map_err(|error| start_category(&error))?;
