@@ -28,7 +28,11 @@ The folder after --cache cannot be used. It must exist, and you must be allowed 
 write there.";
 const NOT_EMPTY: Problem = "\
 The folder after --cache has other things in it. The service removes old copies there
-by itself, so give it a new folder of its own, not one with your music.";
+by itself, so it needs a folder of its own, not one with your music. Nothing was changed.
+Your own music still plays. For books, stop the player and make a new folder:
+mkdir -p \"$HOME/.cache/cassist-source\"
+Start this service again with --cache \"$HOME/.cache/cassist-source\", and then the player
+with --source-cache and the same folder. Books are copied again when you play them.";
 const IN_USE: Problem = "Another source service uses this cache folder.";
 const NO_ROOM: Problem = "\
 There is no room for this in the cache. Nothing was kept. Start the source service

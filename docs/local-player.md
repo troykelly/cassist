@@ -816,6 +816,17 @@ with anything else in it, such as music; only hidden files and `lost+found` may 
 you put something into a copy, or a disk is mounted in it, all of that copy stays, and the service writes
 `source_copy_left` with its name.
 
+If an older version used such a folder until now, the service does not start after the update and says what to do.
+Nothing in the folder is changed, and the player goes on playing your own music, but no books. To have them again:
+
+1. Stop the player.
+2. Make a new folder: `mkdir -p "$HOME/.cache/cassist-source"`
+3. Start the service with `--cache "$HOME/.cache/cassist-source"`, and then the player with `--source-cache` and the
+   same folder.
+
+Books are copied again when you play them. The old copies are the folders with 32 letters and digits as their name; once
+the books play, you can delete these by hand.
+
 **A user of its own,** for a package that wants to keep the key of the server away from the player. Give `serve` two more
 options, `--socket PATH` and `--engine-user NAME`, the user of the player. The folder of the socket must belong to the
 user of the service, and nobody else may write there. Both users need its group, and the group must be able to read the
