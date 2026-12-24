@@ -4,8 +4,9 @@ This repository-only, offline lab tool measures recorded impulse arrivals for
 [#20](https://github.com/troykelly/cassist/issues/20). It does not start playback,
 access a device, qualify a stereo route, or certify a protocol. It uses Python
 3.10+ standard library only; no dependencies, network calls or install step.
-Only [the test of two speaker programs](#two-speaker-programs-on-one-computer)
-starts playback and uses devices. It needs Python 3.13.
+[The test of two speaker programs](#two-speaker-programs-on-one-computer) starts playback and
+uses devices. It needs Python 3.13. [The test with a microphone](#two-real-speakers-and-one-microphone)
+listens.
 
 ```sh
 python3 -B tools/sync-lab/analyze.py /local/capture.wav /local/run.json
@@ -151,46 +152,58 @@ clipping, discontinuities, drift and recovery. They provide no hardware evidence
 ## Two real speakers and one microphone
 
 `microphone.py` measures how far apart two real speakers play, for example a Cast speaker and one
-of ours. **It was never used with a real microphone or speaker.** Its tests use made-up recordings
-with noise, an echo that is louder than the direct sound, and a recorder that runs fast.
+of ours. **It was never used with a real microphone, speaker or room.** Its tests use made-up
+recordings with noise, echoes and a recorder that runs fast.
 
-It needs Python, `arecord` or a recording, and one microphone. **No sound is stored:** `listen` keeps
-only times, and `read` deletes the recording once the result is safe, unless you say `--keep-sound`.
+You need Python 3.11 or later, `arecord` (from `alsa-utils`), and one microphone. **No sound is
+stored:** `listen` keeps only times, and `read` deletes the recording once the result is safe,
+unless you say `--keep-sound`.
 
-1. Write the track, and play it on both speakers through the real engine:
-   `python3 -B tools/sync-lab/microphone.py track chirps.wav`
-2. Give **one** output a correction of exactly +100 ms. For our speaker program that is `--later 100`.
-   Its chirps then always come second, which tells the speakers apart. The result takes the 100 ms
-   out again. Give both outputs no other correction, or name it in the report.
-3. Measure the distance from the microphone to each speaker, to 3 cm. 34 cm are 1 ms. Do not move
-   anything after that.
-4. When both have played together for a moment, start this in a quiet room. It takes 61 minutes:
+1. **Make the track:** `python3 -B tools/sync-lab/microphone.py track chirps.wav`. It is 75 minutes
+   long. Put it where both speakers can play it.
+2. **Give the second speaker a correction of exactly +100 ms.** For our speaker program that is
+   `--later 100`. Its chirps then lie apart from those of the first one. The result takes the 100 ms
+   out again. Give no other correction, or name it in the report.
+3. **Place the microphone.** Point both speakers at it, with nothing in between. Measure the
+   distance to each one to 3 cm: 34 cm are 1 ms. Then move nothing any more.
+4. **Find the name of the microphone:** `arecord -L` lists them. Take one that begins with
+   `plughw:`.
+5. **Play the track on the first speaker alone,** and start this in a quiet room:
 
 ```sh
 python3 -B tools/sync-lab/microphone.py listen --device plughw:CARD=mic \
   --result new-result.json --distance-cm 150 148
 ```
 
-The first distance is that of the speaker without the correction. For a file from a phone, first
-`ffmpeg -i recording.m4a -ac 1 -ar 48000 recording.wav`, then `read recording.wav` with the same options.
-Delete the file from the phone yourself.
+6. **After 25 seconds, let the second speaker join.** The first one must be alone until then. So it
+   is known which speaker is which, and what the echo of the room is. The second one must be heard
+   within five minutes. Then it takes 62 minutes.
+
+The first distance is that of the first speaker. `--celsius` is the temperature, 20 if left out.
+On a slow computer, record first and use `read` in the place of `listen`:
+`arecord -D plughw:CARD=mic -f S16_LE -r 48000 -c 1 recording.wav`. **A phone is a poor choice:** it
+often removes noise and changes the loudness. If you use one, turn that off, change the file with
+`ffmpeg -i recording.m4a -ac 1 -ar 48000 recording.wav`, and delete the other copies yourself.
 
 **The limits are in `limits.py`. They were fixed on 24 December 2026, before any run, and are never
 loosened after one:**
 
 | | Limit |
 | --- | --- |
-| Floor, needed to publish | At most 5 ms apart for 95 % of the chirps, never above 15 ms, one hour after joining |
-| No slow drift | The middle of the last ten minutes is at most 1 ms from that of the first ten |
+| Floor, needed to publish | At most 5 ms apart for 95 % of the chirps, and never above 15 ms, for one hour after joining |
+| No slow drift | The middle of each ten minutes is at most 1 ms from that of the first ten |
 | Goal | At most 1 ms apart for 95 % |
 
-- A chirp that was not heard from both speakers counts as failed.
-- The uncertainty counts against us: a limit is `kept` only if it is kept with it. It is 0.3 ms for
-  the chirp, which is an estimate, plus the error of both distances: 0.47 ms at 3 cm each.
-- The pauses between the chirps are all different. So a speaker that is late by whole chirps
-  is found and refused, and not taken for one in sync.
+- **`kept`** means kept for certain, also with the uncertainty. **`broken`** means broken for certain.
+  **`undecided`** is everything else, and all before a whole hour. Only if `may_be_published` is
+  `true`, the numbers may be published.
+- **A chirp that was not heard from both counts as failed,** and then `never` cannot be `kept`: nobody
+  knows how late it was. `p50` to `largest` are only from those that were heard from both.
+- **The uncertainty** is 0.3 ms for the chirp, which is an estimate, plus the error of both distances:
+  0.47 ms at 3 cm each.
+- It looks for each speaker 45 ms around its place. What is further off is not heard.
 - It says nothing about how it sounds, about other places in the room, or about the sound between
-  two chirps. A difference in one speaker's own delay is part of the result, and that is intended.
+  two chirps.
 
 ## Two speaker programs on one computer
 

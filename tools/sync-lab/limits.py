@@ -12,7 +12,7 @@ FLOOR_MS = 5  # Without this, nothing is published.
 GOAL_MS = 1
 NEVER_MS = 15
 LEAST_MINUTES = 60  # After the second output joined.
-# No slow drift: the middle of the last ten minutes against that of the first ten.
+# No slow drift: the middle of each ten minutes against that of the first ten.
 DRIFT_MS = 1
 DRIFT_MINUTES = 10
 
@@ -21,36 +21,58 @@ def percentile(values, part):
     return sorted(values)[ceil(part * len(values) / 100) - 1]
 
 
-def judge(found, due, minutes, unsure_ms):
-    """`found` has (minute, difference in ms) of each click that both outputs played.
+def word(surely_kept, maybe_kept):
+    return 'kept' if surely_kept else 'undecided' if maybe_kept else 'broken'
+
+
+def drift(clicks, minutes, unsure_ms):
+    """Largest distance of the middle of any ten minutes from the first, and what it means."""
+    middles = []
+    begin = 0
+    while begin < minutes:
+        # The last part may overlap the one before it, so that it is ten minutes long too.
+        low = max(0, min(begin, minutes - DRIFT_MINUTES))
+        part = [difference for minute, difference in clicks if low <= minute <= low + DRIFT_MINUTES]
+        heard = [difference for difference in part if difference is not None]
+        if not heard or 100 * len(heard) < DUE_PART * len(part):
+            return None, 'undecided'
+        middles.append(median(heard))
+        begin += DRIFT_MINUTES
+    if len(middles) < 2:
+        return None, 'undecided'
+    largest = max((middle - middles[0] for middle in middles), key=abs)
+    return largest, word(abs(largest) + unsure_ms <= DRIFT_MS, abs(largest) - unsure_ms <= DRIFT_MS)
+
+
+def judge(clicks, unsure_ms, unsure_drift_ms):
+    """`clicks` has (minute, difference in ms) of each click that was due, in order. The
+    difference is None if one of the outputs was not heard.
 
     A limit is kept only if it is kept with the uncertainty added, and broken only if it is
-    broken with the uncertainty taken away. Everything else is `undecided`.
+    broken with the uncertainty taken away. Everything else is `undecided`. Before a whole
+    hour, nothing is kept.
     """
-    sizes = [abs(difference) for _, difference in found]
+    heard = [minute for minute, difference in clicks if difference is not None]
+    minutes = heard[-1] - heard[0] if heard else 0
+    sizes = [abs(difference) for _, difference in clicks if difference is not None]
+    is_all_heard = len(sizes) == len(clicks)
 
     def part_within(limit, unsure):
-        return 100 * sum(size + unsure <= limit for size in sizes) >= DUE_PART * due
+        return 100 * sum(size + unsure <= limit for size in sizes) >= DUE_PART * len(clicks)
 
-    def word(surely_kept, maybe_kept):
-        return 'kept' if surely_kept else 'undecided' if maybe_kept else 'broken'
-
-    ends = [[difference for minute, difference in found if low <= minute < high]
-            for low, high in ((0, DRIFT_MINUTES), (minutes - DRIFT_MINUTES, minutes + 1))]
-    is_known = all(ends) and minutes >= 2 * DRIFT_MINUTES
-    drift = median(ends[1]) - median(ends[0]) if is_known else None
-    largest = max(sizes, default=None)
+    largest = max(sizes, default=0)
+    drifted, drift_word = drift(clicks, minutes, unsure_drift_ms)
     result = {
-        'long_enough': minutes >= LEAST_MINUTES,
         'floor': word(part_within(FLOOR_MS, unsure_ms), part_within(FLOOR_MS, -unsure_ms)),
         'goal': word(part_within(GOAL_MS, unsure_ms), part_within(GOAL_MS, -unsure_ms)),
-        'never': 'undecided' if largest is None else
-                 word(largest + unsure_ms <= NEVER_MS, largest - unsure_ms <= NEVER_MS),
-        # A fixed error of the method is the same at both ends.
-        'drift': 'undecided' if drift is None else
-                 word(abs(drift) <= DRIFT_MS, False),
-        'drift_ms': drift,
+        # Nobody knows how late a click was that was not heard.
+        'never': word(is_all_heard and largest + unsure_ms <= NEVER_MS,
+                      largest - unsure_ms <= NEVER_MS),
+        'drift': drift_word,
     }
+    long_enough = minutes >= LEAST_MINUTES
+    if not long_enough:
+        result = {name: 'undecided' if value == 'kept' else value for name, value in result.items()}
     kept = all(result[name] == 'kept' for name in ('floor', 'never', 'drift'))
-    result['may_be_published'] = kept and result['long_enough']
-    return result
+    return {**result, 'drift_ms': drifted, 'minutes_heard': round(minutes, 2),
+            'long_enough': long_enough, 'may_be_published': kept and long_enough}

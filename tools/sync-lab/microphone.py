@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """How far apart two real speakers play, measured with one microphone.
 
-Both play the same track of short chirps. One output has a correction of +100 ms, so its
-chirps always come second, and that tells them apart. The pauses between the chirps differ,
-so a speaker that is late by whole chirps is found too. Only times are stored, no sound.
+Both play the same track of short chirps. The first speaker plays alone at the beginning. So
+it is known which one it is, and what the echo of the room looks like. The second one has a
+correction of +100 ms, so that its chirps lie apart from the others. The pauses between the
+chirps differ, so a speaker that is late by whole chirps is not taken for one in sync. Only
+times are stored, no sound.
 """
 
 import argparse
 import json
 import math
 import os
+import queue
 import subprocess
 import sys
+import tempfile
+import threading
 import wave
 import zlib
 from array import array
@@ -32,7 +37,14 @@ SIZE = 8192
 HOP = SIZE - CHIRP + 1
 # A chirp must be so much louder than the middle of what is around it, after the filter.
 ABOVE_NOISE = 12
-SEARCH = 20 * RATE  # The place in the track is found from so much sound.
+ALONE = 20 * RATE  # So long the first speaker must play alone.
+JOIN_CHIRPS = 300  # The second one must be heard within so many, about five minutes.
+JOINED = 8  # Heard in so many in a row, it has joined.
+# The direct sound can be so much weaker than an echo.
+WEAKEST = 6
+# The second speaker must be so much louder than the echo of the first at the same place.
+ABOVE_ECHO = 3
+WAITING = 120  # Seconds of sound that wait at most, if the computer is slow.
 IN_ROW, AT_LEAST = 12, 9
 # The edge of a chirp in noise and echo.
 UNSURE_CHIRP_MS = 0.3
@@ -100,66 +112,71 @@ class Filtered:
     def __init__(self, stream):
         self.stream = stream
         self.sound = array('h')
-        self.values = []
-        self.base = 0  # Frame of the first of `values`.
-        self.ended = False
+        self.base = 0  # Frame of the first of `sound`.
         shape = [complex(value) for value in chirp()] + [0j] * (SIZE - CHIRP)
         self.shape = [value.conjugate() / SIZE for value in fft(shape)]
 
-    def _more(self):
-        wanted = 2 * HOP + CHIRP - 1
-        while len(self.sound) < wanted and not self.ended:
-            block = self.stream.read(2 * (wanted - len(self.sound)))
-            self.ended = not block
-            self.sound.frombytes(block[:len(block) // 2 * 2])
-        if len(self.sound) < wanted:
-            return False
-        # Two blocks at once: one is the real part, the other the imaginary one.
-        both = [complex(a, b) for a, b in zip(self.sound[:SIZE], self.sound[HOP:HOP + SIZE])]
-        turned = fft([(a * b).conjugate() for a, b in zip(fft(both), self.shape)])[:HOP]
-        self.values.extend(abs(value.real) for value in turned)
-        self.values.extend(abs(value.imag) for value in turned)
-        del self.sound[:2 * HOP]
-        return True
-
     def part(self, first, last):
-        """The values from `first` up to `last`, or None after the end."""
-        while self.base + len(self.values) < last:
-            if not self._more():
-                return None
-        return self.values[max(0, first - self.base):last - self.base]
+        """The values from `first` up to `last`, or None after the end. Only these are worked
+        out. Everything before `first` is forgotten."""
+        if first < self.base:
+            raise ValueError('the speakers moved too far in time')
+        while self.base + len(self.sound) < last + SIZE + HOP:
+            block = self.stream.read(2 * RATE)
+            if not block:
+                break
+            self.sound.frombytes(block[:len(block) // 2 * 2])
+        if self.base + len(self.sound) < last + CHIRP:
+            return None
+        del self.sound[:first - self.base]
+        self.base = first
+        values = []
+        while len(values) < last - first:
+            # Two blocks at once: one is the real part, the other the imaginary one.
+            at = len(values)
+            one, two = (self.sound[begin:begin + SIZE] for begin in (at, at + HOP))
+            for block in (one, two):
+                block.extend([0] * (SIZE - len(block)))
+            both = fft([complex(a, b) for a, b in zip(one, two)])
+            turned = fft([(a * b).conjugate() for a, b in zip(both, self.shape)])[:HOP]
+            values.extend(abs(value.real) for value in turned)
+            values.extend(abs(value.imag) for value in turned)
+        return values[:last - first]
 
-    def forget(self, before):
-        if before - self.base > RATE:
-            del self.values[:before - self.base]
-            self.base = before
+
+def noise_in(values):
+    """The least that is a chirp. A quarter of this piece lies before the sound and its echoes,
+    and so shows the noise alone: a quarter of plain noise lies below 0.32 of its deviation, and
+    this asks for 8 of them."""
+    return max(25 * sorted(values)[len(values) // 4], CHIRP / 8)
 
 
-def first_arrival(values):
-    """The direct sound. An echo can be louder, but not earlier. None if there is no chirp."""
-    peak = max(values, default=0)
-    if peak <= ABOVE_NOISE * median(values or [0]) or peak < CHIRP / 8:
+def first_arrival(values, least, echo=None):
+    """The direct sound: the first clear one, although an echo can be louder. `echo` is what is
+    heard here without this speaker. None if there is no chirp."""
+    if echo:
+        clear = [value if value > ABOVE_ECHO * other else 0 for value, other in zip(values, echo)]
+    else:
+        clear = values
+    peak = max(clear)
+    if peak <= least:
         return None
-    first = next(at for at, value in enumerate(values) if value >= peak / 2)
-    near = values[first:first + 15]
+    least = max(least, peak / WEAKEST)
+    first = next(at for at, value in enumerate(clear) if value >= least)
+    # The peak of a chirp is about 0.4 ms wide at this height.
+    near = clear[first:first + 24]
     return first + near.index(max(near))
 
 
 def events(values):
-    """Every chirp in this piece, whoever played it."""
-    step, found, at = RATE // 100, [], 0
-    noise = median(values)
-    while at < len(values):
+    """Every clear sound of a chirp in this piece, 10 ms apart at least."""
+    step, least = RATE // 100, ABOVE_NOISE * median(values)
+    found = []
+    for at in range(0, len(values), step):
         piece = values[at:at + step]
-        if max(piece) <= ABOVE_NOISE * noise:
-            at += step
-            continue
-        near = values[at:at + 3 * step]
-        place = at + (first_arrival(values[max(0, at - RATE // 4):at + 3 * step]) or 0)
-        place = at + near.index(max(near)) if place >= at + 3 * step or place < at else place
-        if not found or place - found[-1] > step:
-            found.append(place)
-        at += 3 * step
+        loudest = max(piece)
+        if loudest > least:
+            found.append(at + piece.index(loudest))
     return found
 
 
@@ -186,79 +203,149 @@ def trains(found, marks):
     return joined
 
 
+def strength(values, start, marks):
+    """How loud the chirps of the track are, if it began there: the middle one of them."""
+    close = 3 * RATE // 1000
+    places_here = [start + mark for mark in marks if close <= start + mark < len(values) - close]
+    if len(places_here) < IN_ROW:
+        return 0
+    return median(max(values[place - close:place + close]) for place in places_here)
+
+
+def listen_alone(filtered, marks):
+    """Where the track began for the speaker that plays alone, the next chirp, and the echo
+    that it makes where the second one will be."""
+    values = filtered.part(0, ALONE)
+    if values is None:
+        raise ValueError('the recording is too short')
+    # Many echoes also fit the track by chance, here and there. A speaker fits everywhere.
+    found = sorted(((strength(values, start, marks), start) for start in
+                    trains(events(values), marks)), reverse=True)
+    if not found or found[0][0] <= noise_in(values):
+        raise ValueError('no speaker was found that plays the track')
+    alone = ('two speakers from the beginning, or a very strong echo: '
+             f'the first must play alone for {ALONE // RATE} seconds')
+    if any(abs(start - found[0][1]) > NEAR and other * ABOVE_ECHO > found[0][0]
+           for other, start in found[1:]):
+        raise ValueError(alone)
+    offset, late = found[0][1], APART_MS * RATE // 1000
+    echo = [0.0] * (2 * NEAR)
+    for number, mark in enumerate(marks):
+        begin = offset + mark - NEAR
+        if begin < 0:
+            continue
+        if begin + late + 2 * NEAR > ALONE:
+            return offset, number, echo
+        near = values[begin:begin + 2 * NEAR]
+        place = first_arrival(near, noise_in(near))
+        if place is None:
+            raise ValueError('the first speaker is not heard clearly')
+        offset = begin + place - mark
+        direct = values[begin + place]
+        there = values[begin + place + late - NEAR:begin + place + late + NEAR]
+        if max(there) * ABOVE_ECHO > direct:
+            raise ValueError(alone)
+        echo = [max(pair) for pair in zip(echo, there)]
+    raise ValueError('the track is too short')
+
+
 def measure(stream, count, minutes):
     """Yield (chirp, frame of the first speaker, frame of the second); None if not heard."""
     marks = places(count)
     filtered = Filtered(stream)
-    start = filtered.part(0, SEARCH)
-    if start is None:
-        raise ValueError('the recording is too short')
-    found = trains(events(start), marks)
-    if not found:
-        raise ValueError('no speaker was found that plays the track')
-    if len(found) == 1:
-        raise ValueError('only one speaker was found. Is the correction of 100 ms set?')
-    if len(found) > 2:
-        raise ValueError('more than two speakers, or a very strong echo')
-    apart = (found[1] - found[0]) * 1000 / RATE
-    if not APART_MS / 2 < apart < APART_MS * 1.5:
-        raise ValueError(f'the speakers play {apart:.0f} ms apart instead of about {APART_MS}')
-    offset, late = found[0], APART_MS * RATE // 1000
-    first = bisect_left(marks, NEAR - offset)
-    last_difference = found[1] - found[0]
-    for number in range(first, count):
-        if marks[number] - marks[first] > minutes * 60 * RATE:
+    offset, begin, echo = listen_alone(filtered, marks)
+    late, row, first = APART_MS * RATE // 1000, [], None
+    for number in range(begin, count):
+        if first is not None and marks[number] - marks[first] > minutes * 60 * RATE:
             return
-        expected = offset + marks[number]
-        begins = [expected - NEAR, expected + late - NEAR]
-        parts = [filtered.part(begin, begin + 2 * NEAR) for begin in begins]
-        if None in parts:
-            return
-        heard = [None if at is None else begin + at
-                 for begin, at in zip(begins, map(first_arrival, parts))]
-        # Follows the speakers, because the recorder has a clock of its own.
-        if heard[0] is not None:
-            offset = heard[0] - marks[number]
-            if heard[1] is not None:
-                last_difference = heard[1] - heard[0]
-        elif heard[1] is not None:
-            offset = heard[1] - last_difference - marks[number]
-        yield (number, *heard)
-        filtered.forget(begins[0])
+        if first is None and number - begin > JOIN_CHIRPS:
+            raise ValueError('the second speaker was not heard 50 to 150 ms after the first')
+        expected = offset + marks[number] - NEAR
+        values = filtered.part(expected, expected + late + 2 * NEAR)
+        if values is None:
+            break
+        # Before the first speaker, it is quiet. Before the second one, there are echoes.
+        least = noise_in(values[:2 * NEAR])
+        one = first_arrival(values[:2 * NEAR], least)
+        if one is not None:
+            offset += one - NEAR
+        # The echo was seen from where the first speaker is heard, wherever that is now.
+        shift = 0 if one is None else one - NEAR
+        moved = [echo[at - shift] if 0 <= at - shift < len(echo) else 0 for at in range(len(echo))]
+        two = first_arrival(values[late:], least, moved)
+        heard = (number, None if one is None else expected + one,
+                 None if two is None else expected + late + two)
+        if first is not None:
+            yield heard
+            continue
+        row = [*row, heard] if one is not None and two is not None else []
+        if len(row) == JOINED:
+            first = row[0][0]
+            yield from row
+    if first is None:
+        raise ValueError('the second speaker was not heard 50 to 150 ms after the first')
 
 
 def evaluate(heard, distances_cm, unsure_cm, celsius):
     """`distances_cm`: from the microphone to the first speaker and to the second."""
+    if not all(0 < distance <= 2000 for distance in distances_cm):
+        raise ValueError('each distance must be more than 0 and at most 2000 cm')
+    if not 0 <= unsure_cm <= 100 or not -20 <= celsius <= 50:
+        raise ValueError('the error of a distance is 0 to 100 cm, the temperature -20 to 50')
     sound = 331.3 + 0.606 * celsius  # Metres per second.
     way = (distances_cm[1] - distances_cm[0]) / 100 / sound * 1000
     unsure = UNSURE_CHIRP_MS + 2 * unsure_cm / 100 / sound * 1000
     marks = places(heard[-1][0] + 1)
     begin = marks[heard[0][0]]
-
-    def minute(number):
-        return (marks[number] - begin) / RATE / 60
-
-    found = [(minute(number), (second - first) * 1000 / RATE - APART_MS - way)
-             for number, first, second in heard if first is not None and second is not None]
-    sizes = [abs(difference) for _, difference in found]
-    minutes = minute(heard[-1][0])
+    clicks = [((marks[number] - begin) / RATE / 60,
+               None if first is None or second is None
+               else (second - first) * 1000 / RATE - APART_MS - way)
+              for number, first, second in heard]
+    found = [difference for _, difference in clicks if difference is not None]
+    sizes = [abs(difference) for difference in found]
     return {
         'measured': 'two speakers, one microphone, sound in the air',
-        'minutes': round(minutes, 2),
         'due': len(heard),
         'heard_from_both': len(found),
         'not_heard': [sum(row[place] is None for row in heard) for place in (1, 2)],
-        'uncertainty_ms': round(unsure, 2),
+        # Partly an estimate: see UNSURE_CHIRP_MS.
+        'estimated_uncertainty_ms': round(unsure, 2),
         'way_taken_out_ms': round(way, 2),
-        'difference_ms': {
+        'difference_ms_where_both_were_heard': {
             # Positive: the second speaker is later.
-            'middle': round(median(difference for _, difference in found), 3),
+            'middle': round(median(found), 3),
             **{f'p{part}': round(limits.percentile(sizes, part), 3) for part in (50, 95, 99)},
             'largest': round(max(sizes), 3),
         } if found else None,
-        'limits': limits.judge(found, len(heard), minutes, unsure),
+        # The error of a distance does not change, so it is no drift.
+        'limits': limits.judge(clicks, unsure, UNSURE_CHIRP_MS),
         'chirps': [list(row) for row in heard],
     }
+
+
+class Waiting:
+    """Takes the sound from the recorder at once, also while this computer calculates."""
+
+    def __init__(self, stream):
+        self.blocks = queue.Queue(WAITING)
+        self.lost = False
+        self.thread = threading.Thread(target=self._take, args=(stream,), daemon=True)
+        self.thread.start()
+
+    def _take(self, stream):
+        while block := stream.read(2 * RATE):
+            try:
+                self.blocks.put_nowait(block)
+            except queue.Full:
+                self.lost = True
+                break
+        self.blocks.put(b'')
+
+    def read(self, _size):
+        block = self.blocks.get()
+        if self.lost:
+            raise ValueError('this computer is too slow to listen. Record first, then use read')
+        return block
 
 
 def report(stream, args):
@@ -274,6 +361,11 @@ def write_result(path, result):
         json.dump(result, file, indent=1)
         file.flush()
         os.fsync(file.fileno())
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 def mono(path):
@@ -298,7 +390,7 @@ def main():
     tasks = parser.add_subparsers(dest='task', required=True)
     track = tasks.add_parser('track', help='write the track for both speakers')
     track.add_argument('path', type=Path)
-    track.add_argument('--minutes', type=float, default=65)
+    track.add_argument('--minutes', type=float, default=75)
     for name, text in (('listen', 'record and measure at once; no sound is stored'),
                        ('read', 'measure a recording, and delete it after that')):
         task = tasks.add_parser(name, help=text)
@@ -313,7 +405,7 @@ def main():
                           'the second one has the correction of +100 ms')
         task.add_argument('--unsure-cm', type=float, default=3, help='error of each distance')
         task.add_argument('--celsius', type=float, default=20)
-        task.add_argument('--minutes', type=float, default=61)
+        task.add_argument('--minutes', type=float, default=62)
         task.set_defaults(count=MAX_CHIRPS)
     args = parser.parse_args()
     try:
@@ -323,13 +415,19 @@ def main():
         if args.result.exists():
             raise ValueError('the file for the result exists already')
         if args.task == 'listen':
-            command = ['arecord', '-q', '-D', args.device, '-t', 'raw', '-f', 'S16_LE',
+            command = ['arecord', '-D', args.device, '-t', 'raw', '-f', 'S16_LE',
                        '-r', str(RATE), '-c', '1']
-            with subprocess.Popen(command, stdout=subprocess.PIPE) as recorder:
-                try:
-                    result = report(recorder.stdout, args)
-                finally:
-                    recorder.terminate()
+            print(f'Only the first speaker for {ALONE // RATE + 5} seconds. Then start the second.',
+                  file=sys.stderr)
+            with tempfile.TemporaryFile() as words:
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=words) as recorder:
+                    try:
+                        result = report(Waiting(recorder.stdout), args)
+                    finally:
+                        recorder.terminate()
+                words.seek(0)
+                if b'overrun' in words.read():
+                    raise ValueError('the recorder lost sound')
         else:
             stream = mono(args.recording)
             try:
@@ -339,7 +437,8 @@ def main():
         write_result(args.result, result)
         # Only once the result is safe.
         if args.task == 'read' and not args.keep_sound:
-            args.recording.unlink()
+            args.recording.resolve().unlink()
+            args.recording.unlink(missing_ok=True)
     except (OSError, ValueError, wave.Error) as exc:
         parser.exit(2, f'no result: {exc}\n')
     json.dump({key: value for key, value in result.items() if key != 'chirps'}, sys.stdout, indent=1)
