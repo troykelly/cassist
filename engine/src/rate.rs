@@ -377,29 +377,38 @@ mod tests {
 
     #[test]
     fn a_glide_gives_the_delay_whatever_the_speed_of_the_input() {
+        // Only the speed is looked at, and it works by seconds. So a tenth of the usual rate says
+        // the same with a tenth of the frames.
+        const FRAMES: usize = 48;
+        const MORE: f64 = 20.0;
         for fast in [0.000_05, -0.000_15, -0.000_3, 0.000_3] {
-            let mut adapter = Adapter::new(1, 48_000, 4_096);
-            let mut out = [0.0; 480];
+            let mut adapter = Adapter::new(1, 4_800, 1_024);
+            let mut out = [0.0; FRAMES];
             let (mut pushed, mut delay, mut worst) = (0, 0.0, 0.0_f64);
             for block in 0..40_000_u64 {
-                // 200 frames more delay, from the 100th second on.
+                // More delay, from the 100th second on.
                 let glide = match block {
                     ..10_000 => 0.0,
-                    _ => (200.0_f64 - delay).max(0.0) / 480.0,
+                    _ => (MORE - delay).max(0.0) / FRAMES as f64,
                 };
-                let due = block as f64 * 480.0 * (1.0 + fast) - delay;
-                while pushed < due as u64 + 1_920 {
+                let due = (block * FRAMES as u64) as f64 * (1.0 + fast) - delay;
+                while pushed < due as u64 + 192 {
                     assert!(adapter.push(&[0.0; 48]));
                     pushed += 48;
                 }
                 let (frame, part) = adapter.position();
                 let behind = due - frame as f64 - part;
-                delay += adapter.pull(behind, glide, &mut out).unwrap() * 480.0;
+                delay += adapter.pull(behind, glide, &mut out).unwrap() * FRAMES as f64;
+                // Both together never change the speed by more than 0.1 %.
+                let (end, end_part) = adapter.position();
+                let used = (end - frame) as f64 + end_part - part;
+                let change = used / FRAMES as f64 - 1.0;
+                assert!(change.abs() < MAX_CHANGE + 1e-9, "{fast}: {change}");
                 if block > 9_000 {
                     worst = worst.max(behind.abs());
                 }
             }
-            assert!((delay - 200.0).abs() < 1e-6, "{fast}: {delay}");
+            assert!((delay - MORE).abs() < 1e-6, "{fast}: {delay}");
             assert!(
                 (adapter.ppm() - fast * 1e6).abs() < 1.0,
                 "{fast}: {}",
