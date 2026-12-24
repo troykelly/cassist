@@ -39,10 +39,10 @@
       "$ref": "#/defs/id"
      },
      "at": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "setupAt": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "inputs": {
       "type": "array",
@@ -115,7 +115,7 @@
     "type": "object",
     "properties": {
      "at": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "timeoutMs": {
       "type": "integer",
@@ -148,13 +148,13 @@
     "type": "object",
     "properties": {
      "from": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "at": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "setupAt": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "changed": {
       "$ref": "#/defs/lists"
@@ -168,7 +168,18 @@
     },
     "required": [
      "at"
-    ]
+    ],
+    "dependentRequired": {
+     "changed": [
+      "from"
+     ],
+     "removed": [
+      "from"
+     ],
+     "setupAt": [
+      "from"
+     ]
+    }
    },
    "http": {
     "method": "get",
@@ -193,7 +204,7 @@
     "type": "object",
     "properties": {
      "at": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "engineInstance": {
       "$ref": "#/defs/id"
@@ -235,10 +246,10 @@
       "const": 0
      },
      "at": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "setupAt": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "changed": {
       "$ref": "#/defs/lists"
@@ -253,14 +264,19 @@
       "type": "boolean"
      },
      "from": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      }
     },
     "required": [
      "engineInstance",
      "sequence",
      "at"
-    ]
+    ],
+    "dependentRequired": {
+     "resumed": [
+      "from"
+     ]
+    }
    },
    "http": null,
    "event": {
@@ -275,10 +291,10 @@
       "maximum": 4294967295
      },
      "at": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "setupAt": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      },
      "changed": {
       "$ref": "#/defs/lists"
@@ -290,13 +306,14 @@
       "type": "boolean"
      },
      "from": {
-      "$ref": "#/defs/at"
+      "$ref": "#/defs/place"
      }
     },
     "required": [
      "type",
      "sequence",
-     "at"
+     "at",
+     "from"
     ]
    },
    "errors": [
@@ -574,7 +591,7 @@
        "type": "object",
        "properties": {
         "at": {
-         "$ref": "#/defs/at"
+         "$ref": "#/defs/place"
         },
         "time": {
          "type": "integer",
@@ -746,9 +763,6 @@
    "answer": {
     "type": "object",
     "properties": {
-     "at": {
-      "$ref": "#/defs/at"
-     },
      "changed": {
       "type": "boolean"
      },
@@ -815,8 +829,6 @@
      }
     },
     "required": [
-     "at",
-     "changed",
      "results"
     ]
    },
@@ -1061,9 +1073,7 @@
       "type": "boolean"
      }
     },
-    "required": [
-     "changed"
-    ]
+    "required": []
    },
    "http": {
     "method": "post",
@@ -1246,7 +1256,6 @@
      }
     },
     "required": [
-     "changed",
      "id"
     ]
    },
@@ -1306,7 +1315,6 @@
      }
     },
     "required": [
-     "changed",
      "interrupted"
     ]
    },
@@ -1400,9 +1408,7 @@
       "type": "boolean"
      }
     },
-    "required": [
-     "changed"
-    ]
+    "required": []
    },
    "http": {
     "method": "post",
@@ -1458,7 +1464,8 @@
     "timeoutMs": {
      "type": "integer",
      "minimum": 1,
-     "maximum": 60000
+     "maximum": 60000,
+     "description": "Left out: 5000."
     },
     "body": {
      "type": "object"
@@ -1474,7 +1481,6 @@
     "type",
     "id",
     "op",
-    "timeoutMs",
     "body"
    ],
    "additionalProperties": false
@@ -1533,10 +1539,10 @@
      "maximum": 4294967295
     },
     "at": {
-     "$ref": "#/defs/at"
+     "$ref": "#/defs/place"
     },
     "setupAt": {
-     "$ref": "#/defs/at"
+     "$ref": "#/defs/place"
     },
     "changed": {
      "$ref": "#/defs/lists"
@@ -1548,13 +1554,14 @@
      "type": "boolean"
     },
     "from": {
-     "$ref": "#/defs/at"
+     "$ref": "#/defs/place"
     }
    },
    "required": [
     "type",
     "sequence",
-    "at"
+    "at",
+    "from"
    ]
   },
   "watchAck": {
@@ -1944,7 +1951,7 @@
    "minLength": 1,
    "maxLength": 255,
    "pattern": "^[^\\s/@\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+(?![\\s\\S])",
-   "description": "A name or an IP address. Untrusted text, only to show."
+   "description": "A name or an IP address, without a port and a path. Untrusted text, only to show."
   },
   "gain": {
    "type": "integer",
@@ -3987,12 +3994,7 @@
    "required": [
     "code",
     "message",
-    "next",
-    "change",
-    "field",
-    "id",
-    "current",
-    "retryAfterMs"
+    "next"
    ]
   },
   "playerChange": {
@@ -4505,6 +4507,12 @@
     "id"
    ],
    "description": "Only the fields that changed, with their real values. A missing field is as before."
+  },
+  "place": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 12,
+   "description": "Opaque: where a client stands. Go on only from the last one that came without `more`."
   }
  }
 }

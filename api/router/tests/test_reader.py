@@ -27,50 +27,51 @@ def small(kind, entry):
 
 
 class Engine:
-    """Holds the truth, one count, and in each entry the count of its last change. Nothing about its clients."""
+    """Holds the truth, and follows the text. Of a client it knows nothing but the count in its `at`."""
 
-    def __init__(self, seed):
-        self.random, self.count, self.number = random.Random(seed), 0, 0
+    def __init__(self, seed, lists=reader.LISTS):
+        self.random, self.count, self.number, self.lists = random.Random(seed), 0, 0, lists
         self.now, self.changed_at, self.gone = {kind: {} for kind in reader.LISTS}, {}, []
 
-    def add(self, kind):
-        self.number += 1
-        id = f'{kind[0]}{self.number}'
-        entry = {'id': id, 'name': f'Synthetic {id}', **({'state': 'stopped'} if kind in ('inputs', 'routes') else {}), 'health': {'state': 'ok'}}
+    def put(self, kind, id):
+        entry = {'id': id, 'name': f'Synthetic {id}', 'revision': 'r0', **({'state': 'stopped'} if kind != 'groups' else {}), 'health': {'state': 'ok'}}
         if kind == 'inputs':
             entry['player'] = {'modes': {'repeat': 'off'}}
         self.now[kind][id] = reader.whole(kind, entry)
-        return kind, id
 
     def turn(self):
-        """One change by somebody. Returns the entries before it."""
-        before = copy.deepcopy(self.now)
-        kind = self.random.choice(('inputs', 'outputs', 'routes'))
-        known = list(self.now[kind])
-        choice = self.random.random()
+        """One change by somebody."""
+        kind = self.random.choice(reader.LISTS)
+        known, choice = list(self.now[kind]), self.random.random()
         if not known or choice < .15:
-            self.add(kind)
-        elif choice < .25:
-            del self.now[kind][self.random.choice(known)]
+            again = [id for _, where, id in self.gone if where == kind and id not in self.now[kind]]
+            self.number += 1
+            self.put(kind, self.random.choice(again) if again and choice < .1 else f'{kind[0]}{self.number}')
+            return
+        entry = self.now[kind][self.random.choice(known)]
+        if choice < .25:
+            del self.now[kind][entry['id']]
+        elif kind == 'outputs':
+            entry.update(self.random.choice(({'volume': self.random.randrange(101)}, {'volume': None}, {'reason': None}, {'reason': 'other_app'}, {'sync': 'joining', 'syncInSeconds': 9}, {'sync': 'in_sync', 'syncInSeconds': None},
+                                             {'health': {'state': 'gaps', 'forMs': 1, 'message': 'x'}}, {'health': {'state': 'ok', 'forMs': None, 'message': None}})))
+        elif kind == 'routes':
+            entry.update(self.random.choice(({'mute': True}, {'mute': False}, {'gain': self.random.randrange(-900, 121)}, {'fade': None}, {'fade': {'to': None, 'leftMs': 5, 'curve': 'linear'}})), revision=f'r{self.random.random()}')
+        elif kind == 'inputs':
+            part = self.random.choice(({'track': None}, {'track': {'trackInstance': self.number, 'title': 'x', 'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None}}, {'tags': None},
+                                       {'tags': {'title': 'y', 'artist': None, 'album': None}}, {'queue': {'position': 1, 'length': 2, 'truncated': False}}, {'preparing': {'id': 'b', 'title': 'z', 'state': 'copying', 'percent': None, 'error': None}}))
+            entry['player'] = {**entry['player'], **part}
+            state = self.random.choice(('playing', 'paused', 'waiting'))
+            entry.update(state=state, forMs=self.random.choice((None, 7)) if state != entry['state'] else entry['forMs'], can=self.random.choice(([], ['play'])))
         else:
-            entry = self.now[kind][self.random.choice(known)]
-            if kind == 'outputs':
-                entry.update(self.random.choice(({'volume': self.random.randrange(101)}, {'volume': None}, {'reason': None}, {'reason': 'other_app'}, {'health': {'state': 'gaps', 'forMs': 1, 'message': None}})))
-            elif kind == 'routes':
-                entry.update(self.random.choice(({'mute': True}, {'mute': False}, {'gain': self.random.randrange(-900, 121)}, {'gain': 0})))
-            else:
-                part = self.random.choice(({'track': None}, {'track': {'trackInstance': self.number, 'title': 'x', 'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None}}, {'tags': None},
-                                           {'tags': {'title': 'y', 'artist': None, 'album': None}}))
-                entry['player'] = {**entry['player'], **part}
-        return before
+            entry.update(name=f'Synthetic {self.random.randrange(9)}', revision=f'r{self.random.random()}')
 
     def step(self, turns=1):
-        """What happens within 100 ms goes into one event, and nothing for a change that was taken back."""
+        """What happens within 100 ms: one event, in one or two parts, or None if nothing that this client sees has changed."""
         before, start = copy.deepcopy(self.now), self.count
         for _ in range(turns):
             self.turn()
-        event = {'changed': {}, 'removed': {}}
-        for kind in reader.LISTS:
+        changed, removed = {}, {}
+        for kind in self.lists:
             entries = []
             for id, entry in self.now[kind].items():
                 old = before[kind].get(id)
@@ -80,39 +81,50 @@ class Engine:
                     change = {name: value for name, value in entry.items() if old[name] != value}
                     if change.get('player') is not None:
                         change['player'] = {name: value for name, value in entry['player'].items() if old['player'][name] != value}
+                    for age, names in (('forMs', ('state', 'reason')), ('syncInSeconds', ('sync',))):
+                        if age in entry and entry[age] is not None and set(names) & set(change):
+                            change[age] = entry[age]
+                        elif change.get(age, 0) is None and set(names) & set(change):
+                            del change[age]  # Left out: then it is null.
                     entries.append({'id': id, **change})
             gone = [id for id in before[kind] if id not in self.now[kind]]
             if entries:
-                event['changed'][kind] = entries
+                changed[kind] = entries
             if gone:
-                event['removed'][kind] = gone
-        event = {name: value for name, value in event.items() if value}
-        if not event:
-            return None
+                removed[kind] = gone
+        if not changed and not removed:
+            return []
         self.count += 1
-        for kind, entries in event.get('changed', {}).items():
+        for kind, entries in changed.items():
             for entry in entries:
                 self.changed_at[kind, entry['id']] = self.count
-        self.gone += [(self.count, kind, id) for kind, ids in event.get('removed', {}).items() for id in ids]
-        return copy.deepcopy({'from': str(start), 'at': str(self.count), **event})
+        self.gone += [(self.count, kind, id) for kind, ids in removed.items() for id in ids]
+        parts = [{**({'changed': {kind: entries}} if entries else {})} for kind, entries in changed.items()] if self.random.random() < .4 else [{'changed': changed} if changed else {}]
+        parts = parts or [{}]
+        if removed:
+            parts[0]['removed'] = removed
+        return copy.deepcopy([{'from': str(self.count if place else start), 'at': str(self.count), **part, **({'more': True} if place < len(parts) - 1 else {})} for place, part in enumerate(parts)])
 
     def since(self, at, keeps=1000):
-        """For a client that comes back or was slow. Everything, if the list of removed ids does not reach back."""
+        """The answer of `watch`. Everything, if the list of removed ids does not reach back."""
         gone = self.gone[-keeps:]
         reaches = at is not None and (len(gone) == len(self.gone) or gone and gone[0][0] <= int(at))
         body = {'engineInstance': 'engine-1', 'sequence': 0, 'at': str(self.count)}
-        changed = {kind: [small(kind, entry) for id, entry in entries.items() if not reaches or self.changed_at[kind, id] > int(at)] for kind, entries in self.now.items()}
+        changed = {kind: [small(kind, entry) for id, entry in self.now[kind].items() if not reaches or self.changed_at[kind, id] > int(at)] for kind in self.lists}
         if changed := {kind: entries for kind, entries in changed.items() if entries}:
             body['changed'] = changed
         if reaches:
-            body['resumed'] = True
+            body.update({'from': at, 'resumed': True})
             removed = {}
             for count, kind, id in gone:
-                if count > int(at):
+                if count > int(at) and id not in self.now[kind] and id not in removed.get(kind, []):
                     removed.setdefault(kind, []).append(id)
             if removed:
                 body['removed'] = removed
         return copy.deepcopy(body)
+
+    def truth(self):
+        return {kind: self.now[kind] if kind in self.lists else {} for kind in reader.LISTS}
 
 
 class Small(unittest.TestCase):
@@ -130,69 +142,102 @@ class Small(unittest.TestCase):
                         client.begin(step['begin'])
                     else:
                         client.take(step['take'])
-                then = {'at': client.at, **{kind: list(known.values()) for kind, known in client.lists.items() if known}}
+                then = {'at': client.at, 'safe': client.safe, **{kind: list(known.values()) for kind, known in client.lists.items() if known}}
                 self.assertEqual(then, case['then'])
 
     def test_changes_step_by_step_are_the_whole_state(self):
-        """Also with lost messages, slow clients, and clients that go away and come back."""
-        begun = resumed = everything = 0
-        for seed in range(60):
-            engine, clients = Engine(seed), [reader.Reader() for _ in range(3)]
+        """Also with lost messages, a connection that ends between two parts, a message that comes twice or late, and clients that were away."""
+        seen = dict.fromkeys(('begun', 'resumed', 'everything', 'torn', 'late'), 0)
+        for seed in range(80):
+            engine = Engine(seed, reader.LISTS if seed % 3 else ('outputs', 'groups'))
+            dice, clients = engine.random, [reader.Reader() for _ in range(3)]
             for client in clients:
                 client.begin(engine.since(None))
-            away = [0, 0, 0]
+            away, old = [0, 0, 0], None
             for _ in range(120):
-                event = engine.step(engine.random.choice((1, 1, 1, 5)))
+                parts = engine.step(dice.choice((1, 1, 1, 5)))
                 for place, client in enumerate(clients):
-                    if event is None:
+                    if not parts:
                         continue
-                    if not away[place] and engine.random.random() < .1:
-                        away[place] = engine.random.choice((1, 1, 25))  # One message is lost, or the client is away for long.
+                    if not away[place] and dice.random() < .1:
+                        away[place] = dice.choice((1, 1, 25))
                     if away[place]:
                         away[place] -= 1
                         continue
+                    if old and old['from'] != client.at and dice.random() < .1:  # An older message comes once more.
+                        before, at = copy.deepcopy(client.lists), client.at
+                        with self.assertRaises(reader.Again):
+                            client.take(old)
+                        self.assertEqual((client.lists, client.at), (before, at))
+                        seen['late'] += 1
+                    broken = len(parts) > 1 and dice.random() < .3
                     try:
-                        client.take(event)
+                        for part in parts[:1] if broken else parts:
+                            client.take(part)
+                        if broken:
+                            seen['torn'] += 1
+                            raise reader.Again
                     except reader.Again:
-                        begun += 1
-                        answer = engine.since(client.at, engine.random.choice((1000, 1)))
-                        resumed, everything = resumed + ('resumed' in answer), everything + ('resumed' not in answer)
+                        seen['begun'] += 1
+                        answer = engine.since(client.safe, dice.choice((1000, 1)))
+                        seen['resumed' if 'resumed' in answer else 'everything'] += 1
                         client.begin(answer)
-                    self.assertEqual(client.lists, engine.now, seed)
-            for client in clients:
-                client.begin(engine.since(client.at))
-                self.assertEqual(client.lists, engine.now, seed)
-        self.assertGreater(min(begun, resumed, everything), 50)
+                    self.assertEqual((client.lists, client.at, client.safe), (engine.truth(), str(engine.count), str(engine.count)), seed)
+                if parts and len(parts) == 1:
+                    old = parts[0]
+        self.assertGreater(min(seen.values()), 50, seen)
+
+    def test_pages_of_state(self):
+        engine, client = Engine(5), reader.Reader()
+        for _ in range(60):
+            engine.step()
+        entries = [(kind, {name: value for name, value in small(kind, entry).items() if name != 'whole'}) for kind in reader.LISTS for entry in engine.now[kind].values()]
+        for place in range(0, len(entries), 4):
+            page = {'at': str(engine.count), **({'nextCursor': 'p'} if place + 4 < len(entries) else {})}
+            for kind, entry in entries[place:place + 4]:
+                page.setdefault(kind, []).append(entry)
+            self.assertIsNone(client.safe)
+            client.state(page)
+        self.assertEqual((client.lists, client.at, client.safe), (engine.now, str(engine.count), str(engine.count)))
+        client.take(engine.step(9)[0])
+
+    def test_what_is_usual_inside_an_object(self):
+        """What may be left out of an object inside an entry has a usual value, as the description says."""
+        defs = json.loads((ROOT / 'operations.json').read_text())['defs']
+        for name, usual in reader.INSIDE.items():
+            part = defs['fading' if name == 'fade' else name]
+            part = next((one for one in part.get('anyOf', []) if one.get('type') == 'object'), part)
+            self.assertEqual(set(part['properties']) - set(part['required']), set(usual), name)
+            for field, value in usual.items():
+                inner = part['properties'][field]
+                expected = None if 'anyOf' in inner or 'anyOf' in defs.get(inner.get('$ref', '')[7:], {}) else {'boolean': False, 'integer': 0}[inner['type']]
+                self.assertEqual((type(value), value), (type(expected), expected), f'{name}.{field}')
 
     def test_two_clients_drag_the_same_slider(self):
         for seed in range(40):
             engine = Engine(seed)
-            _, id = engine.add('outputs')
-            engine.changed_at['outputs', id] = 0
+            engine.put('outputs', 'o1')
+            engine.changed_at['outputs', 'o1'] = 0
             clients = [reader.Reader(), reader.Reader()]
             for client in clients:
                 client.begin(engine.since(None))
-            waiting = [(who, value) for value in range(20) for who in (0, 1)]
+            waiting = [value + 50 * who for value in range(20) for who in (0, 1)]
             engine.random.shuffle(waiting)  # Late.
-            for who, value in waiting:
-                if engine.random.random() < .2:
-                    continue  # Lost.
-                before = engine.now['outputs'][id]['volume']
-                engine.now['outputs'][id]['volume'] = value + 50 * who
-                if before == value + 50 * who:
-                    continue
+            for value in waiting:
+                if engine.random.random() < .2 or engine.now['outputs']['o1']['volume'] == value:
+                    continue  # Lost, or nothing new.
+                engine.now['outputs']['o1']['volume'] = value
                 engine.count += 1
-                engine.changed_at['outputs', id] = engine.count
-                event = {'from': str(engine.count - 1), 'at': str(engine.count), 'changed': {'outputs': [{'id': id, 'volume': value + 50 * who}]}}
+                engine.changed_at['outputs', 'o1'] = engine.count
                 for client in clients:
                     if engine.random.random() < .9:
                         try:
-                            client.take(event)
+                            client.take({'from': str(engine.count - 1), 'at': str(engine.count), 'changed': {'outputs': [{'id': 'o1', 'volume': value}]}})
                         except reader.Again:
-                            client.begin(engine.since(client.at))
+                            client.begin(engine.since(client.safe))
             for client in clients:
-                client.begin(engine.since(client.at))
-                self.assertEqual(client.lists['outputs'][id]['volume'], engine.now['outputs'][id]['volume'])
+                client.begin(engine.since(client.safe))
+                self.assertEqual(client.lists, engine.now)
 
     def test_the_usual_values_are_those_of_the_description(self):
         """What may be left out has a usual value, and what is always sent has none."""
@@ -211,10 +256,19 @@ class Small(unittest.TestCase):
 
     def test_a_message_that_does_not_fit_changes_nothing(self):
         client = reader.Reader()
-        client.begin({'at': '1', 'changed': {'outputs': [{'id': 'o1', 'whole': True, 'volume': 1}]}})
+        client.begin({'at': '1', 'changed': {'outputs': [{'id': 'o1', 'whole': True, 'volume': 1, 'health': {'state': 'ok'}}]}})
         with self.assertRaises(reader.Again):
             client.take({'from': '1', 'at': '2', 'changed': {'outputs': [{'id': 'o1', 'volume': 9}, {'id': 'o2', 'volume': 9}]}})
         self.assertEqual((client.at, client.lists['outputs']['o1']['volume']), ('1', 1))
+
+    def test_only_a_first_answer_may_have_no_from(self):
+        for body in ({'at': '2', 'changed': {'outputs': [{'id': 'o1', 'whole': True, 'health': {'state': 'ok'}}]}}, {'at': '2', 'removed': {'outputs': ['o1']}}, {'at': '2'}, {'at': '1', 'resync': True}):
+            client = reader.Reader()
+            client.begin({'at': '1'})
+            with self.assertRaises(reader.Again):
+                client.take(body)
+            client.take({'at': '1'})  # An answer of `changes` without news.
+            self.assertEqual((client.at, client.safe), ('1', '1'))
 
     def test_messages_stay_small(self):
         def find(operation, side, note):

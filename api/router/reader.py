@@ -20,6 +20,7 @@ del USUAL['routes']['channels']  # A route has none.
 PLAYER = {'track': None, 'queue': None, 'tags': None, 'preparing': None, 'skipped': None}
 # Objects inside an entry always come whole.
 INSIDE = {
+    'fade': {'to': None},
     'health': {'forMs': None, 'message': None},
     'track': {'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None},
     'queue': {'truncated': False},
@@ -45,6 +46,8 @@ def player(value, old=None):
 
 def whole(kind, entry):
     """An entry with every field."""
+    if kind in ('inputs', 'outputs') and 'state' not in entry.get('health', {}):
+        raise Again  # How healthy it is, is always said: its absence never means that all is well.
     result = {**USUAL[kind], **{name: filled(name, one) for name, one in entry.items() if name != 'whole'}}
     if result.get('player') is not None:
         result['player'] = player(entry['player'])
@@ -72,19 +75,23 @@ class Reader:
 
     def forget(self):
         self.lists = {kind: {} for kind in LISTS}
-        self.at = None  # Where this client stands.
-        self.complete = False  # Whether everything has come. Only then can it go on from `at`.
+        self.at = None  # The last message: the next one must begin there.
+        self.safe = None  # The last one without `more`: from here a client can go on after a break.
 
     def begin(self, body):
-        """The answer of `watch`."""
-        if not body.get('resumed'):
+        """The answer of `watch`. The request had `at: self.safe`, if there is one."""
+        if body.get('resumed'):
+            self.at = self.safe  # Parts of a message that never ended do not count.
+        else:
             self.forget()
-        self.take(body)
+        self.take(body, first=not body.get('resumed'))
 
-    def take(self, body):
+    def take(self, body, first=False):
         """The answer of `watch`, a `watchEvent`, or an answer of `changes`."""
-        if body.get('resync') or 'from' in body and body['from'] != self.at:
+        if body.get('resync'):
             raise Again
+        if not first and body.get('from', body['at'] if len(body) == 1 else None) != self.at:
+            raise Again  # Something is missing.
         new = {kind: dict(known) for kind, known in self.lists.items()}
         for kind, ids in body.get('removed', {}).items():
             for id in ids:
@@ -100,11 +107,14 @@ class Reader:
                     raise Again
         # Only a message that fits completely changes anything.
         self.lists, self.at = new, body['at']
-        self.complete = not body.get('more', False)
+        if not body.get('more'):
+            self.safe = body['at']
 
     def state(self, body):
-        """One page of `state`. The first one has no cursor behind it: call forget() before it."""
+        """One page of `state`. Call forget() before the first one."""
         for kind in LISTS:
             for entry in body.get(kind, []):
                 self.lists[kind][entry['id']] = whole(kind, entry)
-        self.at, self.complete = body['at'], not body.get('nextCursor')
+        self.at = body['at']
+        if not body.get('nextCursor'):
+            self.safe = body['at']
