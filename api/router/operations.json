@@ -3348,7 +3348,9 @@
  },
  "warnings": {
   "live_goes_on": "Live sound cannot be paused, and is still heard there.",
-  "members_unknown": "This speaker group may contain a speaker that already plays this."
+  "members_unknown": "This speaker group may contain a speaker that already plays this.",
+  "may_still_play": "This room is in a speaker group whose members are not known, and may still play.",
+  "whole_group": "All speakers of this Google group are silent now."
  },
  "defs": {
   "id": {

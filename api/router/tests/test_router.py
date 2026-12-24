@@ -280,6 +280,16 @@ class Router(unittest.TestCase):
                         if message and 'nknown fields' not in case['note']:
                             self.assertEqual(message, DOC['health'][state], case['note'])
 
+    def test_each_warning_has_its_fixed_sentence(self):
+        seen = set()
+        for name in ('apply', 'transport'):
+            for case in EXAMPLES[name]['answer']['valid']:
+                for one in [case['body'], *case['body'].get('results', [])]:
+                    if one.get('warning'):
+                        self.assertEqual(one['warning']['message'], DOC['warnings'][one['warning']['code']], case['note'])
+                        seen.add(one['warning']['code'])
+        self.assertEqual(seen, set(DOC['warnings']))
+
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():
             for case in cases['valid']:
