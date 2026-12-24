@@ -241,7 +241,8 @@ outside the player's protection: `status` reports them, and `lan on`, `install`,
 **The key and the paired devices** are in `~/.local/state/cassist-player`, or below
 `XDG_STATE_HOME`. `lan off` and `uninstall` keep them and `uninstall` names the
 folder. `uninstall --delete-pairings` deletes them: every device must then be paired
-again. If you renamed the folder to get a new key, the old one still holds the old key, and
+again. It deletes only the player's own files, names what stays, and refuses if something
+is mounted in the folder. If you renamed the folder to get a new key, the old one still holds the old key, and
 no command deletes it. If the tool cannot remove the install and prints steps to do by hand, that
 folder is yours to keep or delete after the player has stopped.
 

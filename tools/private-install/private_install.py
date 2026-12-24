@@ -55,7 +55,11 @@ LAN_OFFERED = True
 # can use 127.0.0.1. No command or option gets past lan_on().
 UNREACHABLE = {**dict.fromkeys(('127.0.0.0/8', '::1/128'), 'only this machine itself can reach it'),
                '169.254.0.0/16': 'a machine gives itself such an address, and it can change at any time'}
-LAN_FOLDERS = {'identity', 'pairings'}  # What the player makes in its state folder.
+LAN_FILES = {  # What the player makes in its state folder. A test compares this with its source.
+    'identity': ('key.der', 'certificate.der', 'certificate.old', 'web.json', 'web.tmp', 'backup.time', 'backup.tmp',
+                 'volume', 'volume.tmp', 'new.tmp'),
+    'pairings': ('controllers.json', 'controllers.json.tmp', 'restore.mark', 'restore.new')}
+LAN_FOLDERS = set(LAN_FILES)
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 # As release/versions.py reads and writes them: YYYY.MM.DD.N, or a preview of that. This
 # file is alone in a release, so it cannot use that module; a test compares the two.
@@ -1443,9 +1447,9 @@ class Installer:
             raise Refused(f'{what} belongs to the install in {shown(owner)}, not to '
                           f'{shown(str(self.root))}. Run this again with the XDG_DATA_HOME used to install it.')
 
-    def refuse_mounts(self):
+    def refuse_mounts(self, *more):
         for mount in self.mounts():
-            for place in (self.root, Path(self.env.get('XDG_RUNTIME_DIR') or '/run') / RUNTIME):
+            for place in (self.root, Path(self.env.get('XDG_RUNTIME_DIR') or '/run') / RUNTIME, *more):
                 if mount.point == real(place) or real(place) in mount.point.parents:
                     raise Refused(f'Something is mounted at {shown(str(mount.point))}, inside a folder this tool '
                                   'manages. Unmount it first, so that its files cannot be removed.')
@@ -2035,6 +2039,7 @@ class Installer:
         names = os.listdir(self.build_dir)
         if names and (mark.is_symlink() or not mark.is_file()):
             return
+        self.refuse_mounts()
         self.step('clear build')
 
         def stop(_function, path, error):
@@ -2058,6 +2063,8 @@ class Installer:
                 remove()
             except OSError as error:
                 self.say(self.blocked(error))
+            except Refused as error:
+                self.say(str(error))
 
     def blocked(self, error):
         """Name what stopped a change, and suggest chmod only if that would help."""
@@ -3834,8 +3841,12 @@ class Installer:
         return self.lan_failure(entry, needed=False) if self.lan_verdict(entry)[0] else ''
 
     def delete_state_folder(self, folder):
-        """Delete the key and the pairings. The player must have stopped, because it keeps the folder closed."""
+        """Delete the key and the pairings. The player must have stopped, because it keeps the folder closed.
+
+        Only the files that the player makes, by name, and nothing where something is mounted.
+        """
         folder = Path(folder)
+        self.refuse_mounts(folder)
         info = os.lstat(folder)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
             raise Failed(f'{shown(str(folder))} is not a folder of yours, so nothing in it was deleted.')
@@ -3857,16 +3868,35 @@ class Installer:
                                  'yourself if you do not need it. Nothing was deleted.')
             self.step('delete pairings')
             for name in names:
-                shutil.rmtree(f'/proc/self/fd/{fd}/{name}')  # Through the open folder. dir_fd= needs Python 3.11.
+                self.delete_named(fd, name, LAN_FILES[name])
             os.fsync(fd)
             left = os.listdir(fd)
         finally:
             os.close(fd)
         if left:
             self.say(f'Left {shown(str(folder))}: it holds files that are not from the player.')
+            for name in left:
+                self.say(f'    {shown(str(folder / name))}')
         else:
             os.rmdir(folder)
         self.say('Deleted the key and the paired devices of network control.')
+
+    def delete_named(self, above, folder, names):
+        """Delete these files in this folder of an open one, and then the folder, if nothing else is in it."""
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=above)
+        try:
+            for name in names:
+                try:
+                    if stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                        os.unlink(name, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+            os.fsync(fd)
+            left = os.listdir(fd)
+        finally:
+            os.close(fd)
+        if not left:
+            os.rmdir(folder, dir_fd=above)
 
     def advice(self, state):
         if state['pending'] == UNINSTALL:
@@ -4090,6 +4120,8 @@ class Installer:
             self.say('Nothing to remove.')
             return
         kept = self.lan_folders()
+        if delete_pairings:
+            self.refuse_mounts(*kept)  # Before anything stops.
         try:
             with self.locked():
                 self.guard(removing=True)
