@@ -838,3 +838,31 @@ fn our_addresses_stay_together() {
     core.receive(LINK, neighbour(9, 5353), query, 7_000, &mut out);
     assert_eq!(ips(&records(&out)).len(), 2);
 }
+
+#[test]
+fn our_own_services_with_one_name_get_numbers() {
+    let mut lan = Lan::new(&["a", "b"]);
+    // Somebody else has the second number already.
+    lan.cores[1].advertise(service("Same (2)", 7), 0);
+    lan.run(3_000);
+    let ids: Vec<_> = (0..3)
+        .map(|i| lan.cores[0].advertise(service("Same", 10 + i), 3_000))
+        .collect();
+    let mut other = service("Same", 20);
+    other.kind = "_http._tcp".into();
+    let other = lan.cores[0].advertise(other, 3_000);
+    lan.run(20_000);
+    let mut names: Vec<_> = ids
+        .iter()
+        .map(|id| lan.cores[0].advertised(*id).unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Same", "Same (3)", "Same (4)"]);
+    // Another kind of service is another name.
+    assert_eq!(lan.cores[0].advertised(other).as_deref(), Some("Same"));
+    let browse = lan.cores[1].browse("_rtsp._tcp", None, 20_000);
+    lan.run(25_000);
+    let found = lan.cores[1].found(browse);
+    let ports: std::collections::HashSet<_> = found.iter().map(|f| f.port).collect();
+    assert_eq!((found.len(), ports.len()), (4, 4));
+}

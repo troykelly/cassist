@@ -450,7 +450,17 @@ impl Core {
             told: None,
             changed: None,
         });
+        self.number_apart(self.adverts.len() - 1);
         id
+    }
+
+    /// Two services of our own can have the same name. Nobody on the network tells us.
+    fn number_apart(&mut self, index: usize) {
+        while (self.adverts.iter().enumerate())
+            .any(|(at, a)| at != index && a.instance() == self.adverts[index].instance())
+        {
+            self.adverts[index].number += 1;
+        }
     }
 
     pub fn set_txt(&mut self, id: u64, txt: Vec<(String, String)>, now: u64) {
@@ -830,7 +840,8 @@ impl Core {
             }
         }
         let host = self.host_name();
-        for advert in &mut self.adverts {
+        let mut renamed = Vec::new();
+        for (index, advert) in self.adverts.iter_mut().enumerate() {
             let unique = advert.unique(&host);
             let ours = |data: &Data| unique.iter().any(|r| r.data == *data);
             let kinds = [wire::SRV, wire::TXT];
@@ -842,8 +853,12 @@ impl Core {
                 } else {
                     advert.number += 1;
                     advert.claim.retry(now);
+                    renamed.push(index);
                 }
             }
+        }
+        for index in renamed {
+            self.number_apart(index);
         }
     }
 
