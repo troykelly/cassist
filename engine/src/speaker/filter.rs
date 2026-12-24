@@ -1,33 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Calculates the sound between the samples of the music.
-//!
-//! A windowed sinc over 32 samples (Kaiser window, beta 8), from a table of 128 steps
-//! between two samples, with a straight line between two steps. Up to 20 kHz it neither
-//! makes tones quieter nor adds anything above -70 dB of them.
+//! Calculates the sound between the samples of the music, with [`crate::rate`].
 
 use super::BLOCK_FRAMES;
-use std::f64::consts::PI;
+use crate::rate::{sum, Table, BEFORE, TAPS};
 
-const TAPS: usize = 32;
-/// Samples needed before the one at or before the place itself.
-const BEFORE: usize = TAPS / 2 - 1;
-const STEPS: usize = 128;
-const BETA: f64 = 8.0;
 /// Enough for a block that is read at most 0.1 % too fast.
 const SPAN: usize = BLOCK_FRAMES + 2 + TAPS;
 
 pub(super) struct Filter {
-    /// One more than the steps, for the line after the last one.
-    table: Box<[[f32; TAPS]]>,
+    table: &'static Table,
     /// The music around one block, left and right.
     near: Box<[[f32; SPAN]; 2]>,
 }
 
 impl Filter {
     pub(super) fn new() -> Self {
-        let table = (0..=STEPS).map(|step| taps(step as f64 / STEPS as f64));
         Self {
-            table: table.collect(),
+            table: Table::shared(),
             near: Box::new([[0.0; SPAN]; 2]),
         }
     }
@@ -47,57 +36,13 @@ impl Filter {
 
     /// Left and right, so many frames and a part of one after the beginning.
     pub(super) fn at(&self, frames: usize, part: f64) -> [f32; 2] {
-        let place = part * STEPS as f64;
-        let step = (place as usize).min(STEPS - 1);
-        let along = (place - step as f64) as f32;
-        let mut taps = self.table[step];
-        for (tap, next) in taps.iter_mut().zip(&self.table[step + 1]) {
-            *tap += (next - *tap) * along;
-        }
+        let taps = self.table.at(part);
         [0, 1].map(|channel| {
             let near = self.near[channel].get(frames..);
             let near = near.and_then(|near| near.first_chunk());
             near.map_or(0.0, |near| sum(near, &taps))
         })
     }
-}
-
-/// In four lanes, which the compiler can calculate at once.
-fn sum(near: &[f32; TAPS], taps: &[f32; TAPS]) -> f32 {
-    let mut lanes = [0.0_f32; 4];
-    let near = near.as_chunks::<4>().0;
-    for (near, taps) in near.iter().zip(taps.as_chunks::<4>().0) {
-        for ((lane, near), tap) in lanes.iter_mut().zip(near).zip(taps) {
-            *lane += near * tap;
-        }
-    }
-    lanes.iter().sum()
-}
-
-/// The weights of the samples around a place that lies `part` after one of them.
-fn taps(part: f64) -> [f32; TAPS] {
-    let taps: [f64; TAPS] = std::array::from_fn(|index| {
-        let away = index as f64 - BEFORE as f64 - part;
-        let edge = away / (TAPS / 2) as f64;
-        let window = bessel(BETA * (1.0 - edge * edge).max(0.0).sqrt()) / bessel(BETA);
-        let sinc = match away.abs() < 1e-9 {
-            true => 1.0,
-            false => (PI * away).sin() / (PI * away),
-        };
-        sinc * window
-    });
-    // Together exactly one, so that a steady level stays what it is.
-    let sum: f64 = taps.iter().sum();
-    taps.map(|tap| (tap / sum) as f32)
-}
-
-/// Modified Bessel function of the first kind, order 0.
-fn bessel(x: f64) -> f64 {
-    let mut term = 1.0;
-    (1..40).fold(1.0, |sum, index| {
-        term *= (x / 2.0 / f64::from(index)).powi(2);
-        sum + term
-    })
 }
 
 #[cfg(test)]

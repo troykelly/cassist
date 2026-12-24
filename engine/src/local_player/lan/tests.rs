@@ -21,6 +21,9 @@ const QUICK: Timing = Timing {
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
     look_again: Duration::from_millis(20),
+    look_at_certificate: Duration::from_millis(20),
+    steady: Duration::from_millis(100),
+    settled: Duration::from_millis(400),
 };
 const IMPATIENT: Timing = Timing {
     patience: Duration::from_millis(100),
@@ -1544,18 +1547,15 @@ fn names_every_health_problem_once() {
     assert_eq!(health_names(&place, 31, false), none);
 }
 
-/// The clock is right only some time after the player has started.
+/// The clock is right only some time after the player has started. Until then, devices
+/// that are paired can use it, and nobody new is.
 #[test]
-fn starts_once_the_clock_is_right_and_gives_no_code_while_it_is_not() {
+fn runs_before_the_clock_is_right_and_gives_no_code_until_then() {
     static RIGHT: AtomicBool = AtomicBool::new(false);
     let home = Arc::new(Home::new());
-    let now = || {
-        let right = RIGHT.load(Ordering::Relaxed);
-        if right {
-            (SYSTEM.now)()
-        } else {
-            Some(EARLIEST_CLOCK - 1)
-        }
+    let now = || match RIGHT.load(Ordering::Relaxed) {
+        true => (SYSTEM.now)(),
+        false => Some(EARLIEST_CLOCK - 1),
     };
     let system = System { now, ..FREE };
     block_on(async {
@@ -1564,18 +1564,28 @@ fn starts_once_the_clock_is_right_and_gives_no_code_while_it_is_not() {
         let lan = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
         let lan = Arc::new(lan);
         with_running(&lan, async {
-            until_failed(&lan, CLOCK_WRONG).await;
-            assert!(turned_away(&home).await);
-            assert!(!home.path("identity/key.der").exists());
-            RIGHT.store(true, Ordering::Relaxed);
             until_running(&lan).await;
-            assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
-            RIGHT.store(false, Ordering::Relaxed);
+            let running = service(&lan);
+            let first = running.certificate_validity();
+            assert_eq!(first.0, i64::try_from(EARLIEST_CLOCK).unwrap());
             assert_eq!(seen(&lan.pair(false)), json!({"error": "clock_not_set"}));
+            let key = fs::read(home.path("identity/key.der")).unwrap();
+            sleep(Duration::from_millis(300)).await;
+            assert_eq!(running.certificate_validity(), first);
+
+            // Then the certificate is made again, without a new start.
+            RIGHT.store(true, Ordering::Relaxed);
+            until("a normal certificate", || {
+                running.certificate_validity() != first
+            })
+            .await;
+            assert!(Arc::ptr_eq(&running, &service(&lan)));
+            assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
+            assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
         })
         .await;
     });
-    assert_eq!(home.said.lines(), [CLOCK_WRONG, "identity_key_created"]);
+    assert_eq!(home.said.lines(), ["identity_key_created"]);
 }
 
 /// Its number exists while it is saved, but the list does not name it yet.
@@ -1829,6 +1839,290 @@ fn keeps_the_pairings_until_the_clock_fits_them() {
         .await;
     });
     assert!(may_pass(CLOCK_AHEAD));
+}
+
+/// Nothing starts again, no connection ends, and the pin stays.
+#[test]
+fn renews_its_certificate_while_devices_are_connected() {
+    const DAY: u64 = 24 * 60 * 60;
+    static BEHIND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100 * DAY);
+    let system = System {
+        now: || (SYSTEM.now)().map(|now| now - BEHIND.load(Ordering::SeqCst)),
+        ..FREE
+    };
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let first = home.lan(home.passed(), QUICK);
+        with_running(&first, until_running(&first)).await;
+        // One with 150 days left. At the start there seem to be 250, which is enough.
+        let key = fs::read(home.path("identity/key.der")).unwrap();
+        let pair = rcgen::KeyPair::try_from(key.as_slice()).unwrap();
+        let now = i64::try_from((SYSTEM.now)().unwrap()).unwrap();
+        let time = |days: i64| {
+            let at = x509_parser::time::ASN1Time::from_timestamp(now + days * DAY as i64);
+            at.unwrap().to_datetime()
+        };
+        let mut params = rcgen::CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+        params.not_before = time(-200);
+        params.not_after = time(150);
+        let old = params.self_signed(&pair).unwrap().der().to_vec();
+        fs::write(home.path("identity/certificate.der"), &old).unwrap();
+
+        let (state, log) = (home.scratch.0.clone(), Log::start(home.said.clone()));
+        let lan = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
+        let lan = Arc::new(lan);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, false).await;
+            let running = service(&lan);
+            assert!(running.shows_certificate(&old.clone().into()));
+            let own = Arc::clone(&home);
+            let mut open = aside(move || {
+                let mut tls = connect(&own);
+                // The handshake is over, and the request is not complete yet.
+                tls.write_all(b"GET /v1/capabilities HTTP/1.1\r\n").unwrap();
+                tls
+            })
+            .await;
+
+            // A clock that jumps for a moment changes nothing.
+            for _ in 0..5 {
+                BEHIND.store(0, Ordering::SeqCst);
+                sleep(Duration::from_millis(50)).await;
+                BEHIND.store(100 * DAY, Ordering::SeqCst);
+                sleep(Duration::from_millis(50)).await;
+            }
+            assert!(running.shows_certificate(&old.clone().into()));
+            // Time goes on, and that is all.
+            BEHIND.store(0, Ordering::SeqCst);
+            until("the renewal", || {
+                !running.shows_certificate(&old.clone().into())
+            })
+            .await;
+            let new = fs::read(home.path("identity/certificate.der")).unwrap();
+            assert!(running.shows_certificate(&new.into()));
+            assert!(running.certificate_validity().1 > now + 799 * DAY as i64);
+
+            let host = home.address();
+            let own = token.clone();
+            let answer = aside(move || {
+                let rest = format!("Host: {host}\r\nAuthorization: Bearer {own}\r\n\r\n");
+                open.write_all(rest.as_bytes()).unwrap();
+                let mut answer = String::new();
+                open.read_to_string(&mut answer).unwrap();
+                answer
+            })
+            .await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            assert_eq!(asked(&home, &token).await, 200);
+            assert!(Arc::ptr_eq(&running, &service(&lan)));
+            assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
+        })
+        .await;
+    });
+    assert_eq!(home.said.lines(), ["identity_key_created"]);
+}
+
+/// Home Assistant stops for good if a certificate begins in its future.
+#[test]
+fn a_clock_that_is_years_ahead_for_a_moment_costs_no_certificate() {
+    const DAY: u64 = 24 * 60 * 60;
+    static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let system = System {
+        now: || (SYSTEM.now)().map(|now| now + AHEAD.load(Ordering::SeqCst)),
+        ..FREE
+    };
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let (folder, log) = (home.scratch.0.clone(), Log::start(home.said.clone()));
+        let timing = Timing {
+            settled: LONG,
+            steady: LONG,
+            ..QUICK
+        };
+        let lan = Lan::with(home.passed(), folder, home.owner, timing, system, log);
+        let lan = Arc::new(lan);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let path = home.path("identity/certificate.der");
+            let before = fs::read(&path).unwrap();
+            // The service notices that its certificate seems to have ended.
+            AHEAD.store(900 * DAY, Ordering::SeqCst);
+            service(&lan).pretend_certificate_unfit();
+            until("a refused start", || {
+                home.said
+                    .lines()
+                    .iter()
+                    .filter(|line| *line == CLOCK_WRONG)
+                    .count()
+                    >= 1
+            })
+            .await;
+            sleep(Duration::from_millis(300)).await;
+            assert_ne!(state(&lan), "running");
+            assert!(fs::read(&path).unwrap() == before);
+            AHEAD.store(0, Ordering::SeqCst);
+            until_running(&lan).await;
+            assert!(fs::read(&path).unwrap() == before);
+        })
+        .await;
+    });
+}
+
+#[test]
+fn the_clock_is_steady_as_long_as_it_does_not_jump() {
+    let hours = |hours: u64| Duration::from_secs(hours * 3600);
+    let mut clock = Clock::default();
+    let start = EARLIEST_CLOCK + 1000;
+    // Never set yet, and then set: that is no jump.
+    assert_eq!(clock.look(5, hours(0)), hours(0));
+    assert_eq!(clock.look(start, hours(1)), hours(0));
+    assert!(!clock.has_jumped);
+    // The time that the computer slept is in both.
+    assert_eq!(clock.look(start + 9 * 3600, hours(10)), hours(9));
+    // Small corrections do not count.
+    assert_eq!(clock.look(start + 9 * 3600 + 1800, hours(10)), hours(9));
+    for jump in [90 * 24 * 3600, 0] {
+        let now = start + jump + 20 * 3600;
+        assert_eq!(clock.look(now, hours(21)), hours(0));
+        assert_eq!(clock.look(now + 7200, hours(23)), hours(2));
+        assert!(clock.has_jumped);
+    }
+}
+
+/// The clock was 30 days ahead when the certificate was made, and devices refuse it.
+/// The normal look comes far too late for this.
+#[test]
+fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
+    const AHEAD: u64 = 30 * 24 * 60 * 60;
+    static WRONG: AtomicBool = AtomicBool::new(true);
+    let now = || {
+        let ahead = if WRONG.load(Ordering::SeqCst) {
+            AHEAD
+        } else {
+            0
+        };
+        (SYSTEM.now)().map(|now| now + ahead)
+    };
+    let timing = || Timing {
+        look_at_certificate: LONG * 100,
+        steady: LONG * 100,
+        settled: Duration::from_secs(3),
+        ..QUICK
+    };
+    for restarts in [false, true] {
+        WRONG.store(true, Ordering::SeqCst);
+        let home = Arc::new(Home::new());
+        let start = || {
+            let (folder, log) = (home.scratch.0.clone(), Log::start(home.said.clone()));
+            let system = System { now, ..FREE };
+            let lan = Lan::with(home.passed(), folder, home.owner, timing(), system, log);
+            Arc::new(lan)
+        };
+        let has_begun = |lan: &Lan| {
+            let from = service(lan).certificate_validity().0;
+            from <= i64::try_from((SYSTEM.now)().unwrap()).unwrap()
+        };
+        block_on(async {
+            let mut lan = start();
+            let check = |lan: Arc<Lan>| async move {
+                assert!(!has_begun(&lan));
+                let refused = json!({"error": "certificate_renewing"});
+                assert_eq!(seen(&lan.pair(false)), refused);
+                let running = service(&lan);
+                until("a certificate for now", || has_begun(&lan)).await;
+                assert!(Arc::ptr_eq(&running, &service(&lan)));
+                assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
+            };
+            with_running(&lan, async {
+                until_running(&lan).await;
+                assert!(!has_begun(&lan));
+                WRONG.store(false, Ordering::SeqCst);
+                if !restarts {
+                    check(Arc::clone(&lan)).await;
+                }
+            })
+            .await;
+            if restarts {
+                lan = start();
+                with_running(&lan, async {
+                    until_running(&lan).await;
+                    check(Arc::clone(&lan)).await;
+                })
+                .await;
+            }
+        });
+    }
+}
+
+/// The clock was years behind, and jumps forward to the right time. There is no wait,
+/// although a jump otherwise means one.
+#[test]
+fn the_certificate_before_a_wrong_clock_is_used_at_once() {
+    const DAY: i64 = 24 * 60 * 60;
+    let timing = || Timing {
+        settled: LONG * 100,
+        ..QUICK
+    };
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let first = home.lan(home.passed(), timing());
+        with_running(&first, until_running(&first)).await;
+        let path = home.path("identity/certificate.der");
+        let good = fs::read(&path).unwrap();
+        // What was made in between, for a time long ago.
+        let key = fs::read(home.path("identity/key.der")).unwrap();
+        let pair = rcgen::KeyPair::try_from(key.as_slice()).unwrap();
+        let now = i64::try_from((SYSTEM.now)().unwrap()).unwrap();
+        let time = |days: i64| {
+            let at = x509_parser::time::ASN1Time::from_timestamp(now + days * DAY);
+            at.unwrap().to_datetime()
+        };
+        let mut params = rcgen::CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+        params.not_before = time(-900);
+        params.not_after = time(-100);
+        let ended = params.self_signed(&pair).unwrap().der().to_vec();
+        let old = home.path("identity/certificate.old");
+        for has_earlier in [false, true] {
+            fs::write(&path, &ended).unwrap();
+            if has_earlier {
+                fs::write(&old, &good).unwrap();
+                fs::set_permissions(&old, Permissions::from_mode(0o600)).unwrap();
+            }
+            let lan = home.lan(home.passed(), timing());
+            lock(&lan.clock).has_jumped = true;
+            with_running(&lan, async {
+                if has_earlier {
+                    until_running(&lan).await;
+                    assert!(service(&lan).shows_certificate(&good.clone().into()));
+                } else {
+                    until_failed(&lan, CLOCK_WRONG).await;
+                    sleep(QUICK.longest_pause * 2).await;
+                    assert_ne!(state(&lan), "running");
+                }
+            })
+            .await;
+        }
+    });
+}
+
+/// Installed versions of Home Assistant and the app would take the key of another
+/// certificate for a wrong player.
+#[test]
+fn a_code_never_names_the_owners_own_name() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        lan.web.set("cassist.example.com").unwrap();
+        with_running(&lan, async {
+            until_running(&lan).await;
+            assert_eq!(service(&lan).authorities().len(), 2);
+            let answer = seen(&lan.pair(false));
+            assert_eq!(decoded(&answer)["origin"], home.origin());
+            assert!(!answer.to_string().contains("example.com"));
+        })
+        .await;
+    });
 }
 
 /// As when the clock was days ahead at the start, and was corrected later.

@@ -222,7 +222,7 @@ impl Imitation {
                 earlier_ns: 0,
                 cursor: None,
                 error_ns: 0,
-                speed: Speed::default(),
+                speed: Speed::new(SAMPLE_RATE),
                 filter: Filter::new(),
                 fade: Fade::default(),
             },

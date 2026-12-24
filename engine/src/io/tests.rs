@@ -58,7 +58,7 @@ impl Input for Counting {
         let frames = into.len() / 2;
         self.next += frames as u64;
         let at = Moment {
-            ns: 1_000 * first,
+            at: RawTime::from_ns(1_000 * first),
             error_ns: 5,
         };
         Read::Frames {
@@ -194,7 +194,7 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
         format,
         clock,
         first: 0,
-        due_ns: 0,
+        due: RawTime::from_ns(0),
         reference_ns: Some(1),
         bus: Some(Bus { id: 1, first: 0 }),
     };
@@ -209,7 +209,7 @@ fn a_registered_kind_carries_every_bit_and_keeps_the_hole() {
         if let Read::Frames { first, frames, .. } = read {
             let block = Block {
                 first,
-                due_ns: 0,
+                due: RawTime::from_ns(0),
                 samples: Samples::Aes3(&words[..frames * 2]),
             };
             assert!(output.write(block));
@@ -278,4 +278,16 @@ fn two_kinds_never_share_a_word() {
     for _ in 0..2 {
         registry.add_input(Reason::new("test"), Maker(Got::default()));
     }
+}
+
+#[test]
+fn the_address_of_a_sender_gets_into_no_log() {
+    let sender = Sender {
+        address: [192, 0, 2, 77].into(),
+        is_heard: true,
+        is_known: false,
+        last_ms: 5,
+    };
+    let text = format!("{sender:?}");
+    assert!(!text.contains("77") && text.contains("last_ms: 5"));
 }

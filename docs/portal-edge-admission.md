@@ -1,7 +1,28 @@
 # Decision: separate raw and effective-edge portal admission
 
-Status: private offline contract only. No approved hostname, deployment,
-registration or active Cloudflare installer is implied by this decision.
+Status: private offline contract only. The addresses below are decided. No
+deployment, registration, DNS change, live sign-in or active Cloudflare installer
+is implied by this decision.
+
+## Addresses
+
+| Environment | Origin | Exact callback |
+| --- | --- | --- |
+| Production | `https://cassist.app` | `https://cassist.app/_auth/callback` |
+| Staging | `https://staging.cassist.app` | `https://staging.cassist.app/_auth/callback` |
+
+Nothing answers at these addresses yet. Each environment must have its own Identity
+client, secret, session database and Stripe mode, with nothing shared between them.
+The Android client has no address here; it needs a decision of its own.
+
+The production host will also serve the public landing page. A script on any page of
+an origin can act as the customer who is signed in there. So the landing page must be
+static, with a strict content security policy and no script of a third party. The Cast
+receiver page must load Google's script. It gets a host of its own, without cookies.
+
+One Custom Domain for each host is still enough. "Dedicated" below means that exactly
+one Worker answers the whole host: the portal's Worker also carries the landing page's
+static files. No other Worker, route or project may answer on that host.
 
 ## Constraints and decision
 

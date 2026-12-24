@@ -39,7 +39,8 @@ export function createPortalOidc(config, ports) {
         const path = String(url), method = opts.method;
         const type = path===discovery && method==='GET'?'discovery':path===token && method==='POST'?'token':path===jwks && method==='GET'?'jwks':null;
         if (!type || counts[type]++) throw Error('unexpected portal fetch');
-        const response = await network(url,{...opts,redirect:'error'});
+        // A redirect is refused below. Cloudflare rejects 'error' here before sending.
+        const response = await network(url,{...opts,redirect:'manual'});
         if (response.status !== 200 || response.redirected || (response.url && response.url !== path) ||
             !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body)
           throw Error('unusable portal response');
@@ -69,8 +70,11 @@ export function createPortalOidc(config, ports) {
     async begin(browser) {
       try {
         if (!entropy(browser)) return deny();
-        const c=await setup(), now=clock();
+        // Only an address is made here, from the approved configuration. Discovery is
+        // read and checked in full at the callback, before anything is exchanged.
+        const now=clock();
         if (!fresh(now)) return deny();
+        const c=new oidc.Configuration({issuer,authorization_endpoint:authorization},clientId,undefined,oidc.None());
         const state=oidc.randomState(),nonce=oidc.randomNonce(),verifier=oidc.randomPKCECodeVerifier();
         const challenge=await oidc.calculatePKCECodeChallenge(verifier);
         const url=oidc.buildAuthorizationUrl(c,{redirect_uri:redirect,response_type:'code',scope:'openid',

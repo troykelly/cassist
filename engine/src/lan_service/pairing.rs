@@ -2,7 +2,7 @@
 
 use super::{
     http::{PairingRequest, Problem},
-    ws, Identity, LocalService, PlayerLink, State, CONNECTION_DEADLINE,
+    ws, Identity, LocalService, PlayerLink, State, WebName, CONNECTION_DEADLINE,
 };
 use crate::lan::{
     ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,
@@ -189,6 +189,8 @@ pub(super) struct Pairings {
     failed_pairing: Mutex<Option<RedeemError>>,
     /// Told while the certificate is not valid by the clock.
     unfit: Notify,
+    /// The certificate begins later than now, although the clock can be right.
+    early: Notify,
     /// Tests set this, as they cannot change the clock.
     #[cfg(test)]
     pretend_unfit: std::sync::atomic::AtomicBool,
@@ -201,6 +203,14 @@ pub(super) fn check_certificate(state: &State) {
     if let Some(pairings) = &state.pairings {
         if !pairings.certificate_fits(state) {
             pairings.unfit.notify_one();
+        }
+        let from = state.identity.validity().0;
+        let is_early = ClockSample::now().is_ok_and(|now| {
+            now.unix_seconds >= crate::BUILT
+                && i64::try_from(now.unix_seconds).is_ok_and(|now| now < from)
+        });
+        if is_early {
+            pairings.early.notify_one();
         }
     }
 }
@@ -456,9 +466,16 @@ impl LocalService {
         directory: OwnedFd,
         player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
-        Self::start_stored(address, origin, leaf, key, directory, player, |_| {
-            TcpListener::bind(address)
-        })
+        Self::start_stored(
+            address,
+            origin,
+            leaf,
+            key,
+            directory,
+            player,
+            Arc::default(),
+            |_| TcpListener::bind(address),
+        )
     }
 
     /// Like `bind_with_pairings`, on a listener that is already open, such as
@@ -472,15 +489,26 @@ impl LocalService {
         player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
         let address = listener.local_addr()?;
-        Self::start_stored(address, origin, leaf, key, directory, player, |_| {
-            Ok(listener)
-        })
+        Self::start_stored(
+            address,
+            origin,
+            leaf,
+            key,
+            directory,
+            player,
+            Arc::default(),
+            |_| Ok(listener),
+        )
     }
 
     /// Opens the store, and only then asks for the listener on `address`. So
     /// its owner can use it until the disk has answered. `listener` is told
     /// what `PairingStore::moved_with` says. The new origin is saved by then, so
     /// no later start says it again.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each has its own type and meaning"
+    )]
     pub(crate) fn start_stored(
         address: SocketAddr,
         origin: &str,
@@ -488,10 +516,11 @@ impl LocalService {
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
         player: Option<&PlayerLink>,
+        web: Arc<WebName>,
         listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
-        let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
+        let (identity, tls) = Identity::configure_with(address, origin, leaf, &key, web)?;
         let state = open(identity, directory, given(player))?;
         let pairings = state.pairings.as_ref();
         let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());
@@ -509,6 +538,15 @@ impl LocalService {
     pub(crate) async fn certificate_unfit(&self) {
         match &self.state.pairings {
             Some(pairings) => pairings.unfit.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Returns once the certificate begins later than now: it was made while the clock
+    /// was ahead, and devices refuse it. That can take a second to notice.
+    pub(crate) async fn certificate_early(&self) {
+        match &self.state.pairings {
+            Some(pairings) => pairings.early.notified().await,
             None => std::future::pending().await,
         }
     }
@@ -743,6 +781,7 @@ fn open(
         saves: Mutex::default(),
         failed_pairing: Mutex::default(),
         unfit: Notify::new(),
+        early: Notify::new(),
         #[cfg(test)]
         pretend_unfit: false.into(),
     });

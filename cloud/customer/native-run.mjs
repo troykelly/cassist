@@ -102,8 +102,34 @@ try {
 assert.ok(/^# tests 1$/m.test(compositionOutput) && /^# pass 1$/m.test(compositionOutput),
   'offline Node portal composition missing pass');
 console.log('portal Node SQLite composition: 1/1');
-await put('fixture.mjs',`import {exercisePortalOidc} from './${exercise}';
-export default {async fetch(request) {
+// The same session code, and billing, on the SQLite of a real Durable Object.
+const storageExercise='portal-storage.exercise.mjs';
+const fetchExercise='portal-fetch.exercise.mjs', costExercise='portal-cost.exercise.mjs';
+for (const file of ['portal-storage.mjs','billing.mjs',storageExercise,fetchExercise,costExercise]) await put(file,await readFile(new URL(file,import.meta.url)),true);
+embedded.push('login-replay.mjs','portal-session.mjs');
+await mkdir(join(root,'storage'),{mode:0o700}); // workerd has no SQLite for objects in memory
+await put('fixture.mjs',`import {DurableObject} from 'cloudflare:workers';
+import {exercisePortalOidc} from './${exercise}';
+import {exercisePortalStorage} from './${storageExercise}';
+import {portalObject} from './portal-storage.mjs';
+import {exercisePortalFetch} from './${fetchExercise}';
+import {exercisePortalCost} from './${costExercise}';
+export class PortalStorage extends DurableObject {asked=0;
+alarm() {} // The runtime sets no alarm without it.
+count() {return ++this.asked;}
+async fetch(request) {
+  try {return Response.json(await (new URL(request.url).pathname==='/cost'?exercisePortalCost:exercisePortalStorage)(this.ctx.storage,this));} catch {return new Response(null,{status:500});}
+}}
+export default {async fetch(request,env) {
+  if (request.method==='POST' && new URL(request.url).pathname==='/fetch')
+    try {return Response.json(await exercisePortalFetch());} catch {return new Response(null,{status:500});}
+  if (request.method==='POST' && new URL(request.url).pathname==='/storage')
+    return portalObject(env.STORAGE).fetch(request);
+  if (request.method==='POST' && new URL(request.url).pathname==='/cost')
+    return env.STORAGE.get(env.STORAGE.idFromName('cost')).fetch(request);
+  // Every request must reach the same object, or billing's limit in memory is no limit.
+  if (request.method==='POST' && new URL(request.url).pathname==='/one')
+    return Response.json({count:await portalObject(env.STORAGE).count()});
   if (request.method!=='POST' || new URL(request.url).pathname!=='/exercise') return new Response(null,{status:404});
   try {return Response.json(await exercisePortalOidc());} catch {return new Response(null,{status:500});}
 }};`,true);
@@ -112,9 +138,12 @@ await put('fixture.capnp',`using Workerd = import "schema.capnp";
 const config :Workerd.Config = (
   services = [
     (name = "fixture", worker = (compatibilityDate = ${q(compatibilityDate)}, globalOutbound = "deny",
-      modules = [${['fixture.mjs',...embedded.filter(x=>x!=='fixture.mjs')].map(x=>`(name = ${q(x)}, esModule = embed ${q(x)})`).join(',')} ])),
+      modules = [${['fixture.mjs',...embedded.filter(x=>x!=='fixture.mjs')].map(x=>`(name = ${q(x)}, esModule = embed ${q(x)})`).join(',')} ],
+      durableObjectNamespaces = [(className = "PortalStorage", uniqueKey = "synthetic-portal-storage", enableSql = true)],
+      durableObjectStorage = (localDisk = "disk"), bindings = [(name = "STORAGE", durableObjectNamespace = "PortalStorage")])),
+    (name = "disk", disk = (path = "storage", writable = true)),
     (name = "deny", worker = (compatibilityDate = ${q(compatibilityDate)}, globalOutbound = "deny",
-      modules = [(name = "deny.mjs", esModule = "export default {fetch(){return new Response(null,{status:403});}};")]))],
+      modules = [(name = "deny.mjs", esModule = "export default {fetch(r){return new Response(null,{status:302,headers:{location:r.url}});}};")]))],
   sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "fixture")]);`);
 
 const child=spawn(binary,['serve','--experimental','--control-fd','1','fixture.capnp'],{cwd:root,env,stdio:['ignore','pipe','pipe']});
@@ -178,9 +207,37 @@ try {
     assert.ok(size<=1024);
     chunks.push(value);
   }
-  const expected={accepted:1,negativeCases:20,acceptedNetwork:{discovery:2,token:1,jwks:1},sealed:{winners:1,markers:2,claimCalls:5}};
+  const expected={accepted:1,negativeCases:21,acceptedNetwork:{discovery:1,token:1,jwks:1},sealed:{winners:1,markers:2,claimCalls:5}};
   assert.deepEqual(JSON.parse(decoder.decode(Buffer.concat(chunks))),expected);
   console.log(`portal workerd ${process.arch}: ${JSON.stringify(expected)}`);
+  const stored=await fetch(`http://127.0.0.1:${port}/storage`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000)});
+  assert.equal(stored.status,200,'portal storage exercise');
+  const kept={sessions:4,slots:4,markers:9};
+  assert.deepEqual(JSON.parse((await stored.text()).slice(0,1024)),kept);
+  console.log(`portal workerd storage: ${JSON.stringify(kept)}`);
+  const fetched=await fetch(`http://127.0.0.1:${port}/fetch`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000)});
+  assert.equal(fetched.status,200,'portal fetch exercise');
+  const sent={identity:[302],stripe:[302]};
+  assert.deepEqual(JSON.parse((await fetched.text()).slice(0,1024)),sent);
+  console.log(`portal workerd fetch: ${JSON.stringify(sent)}`);
+  for (const count of [1,2,3]) {
+    const one=await fetch(`http://127.0.0.1:${port}/one`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000)});
+    assert.deepEqual(await one.json(),{count},'one object for all requests');
+  }
+  console.log('portal workerd: one object for all requests');
+  // What Cloudflare and Stripe count for each step: rows read, rows written, calls to
+  // Stripe. A change that costs more fails here; one that costs less lowers the number.
+  const cost=await fetch(`http://127.0.0.1:${port}/cost`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000)});
+  assert.equal(cost.status,200,'portal cost exercise');
+  const {steps,stored:held,alarms}=await cost.json();
+  assert.equal(alarms,1,'one alarm for all sign-ins');
+  assert.deepEqual(Object.fromEntries(Object.entries(steps).map(([name,{read,written,stripe}])=>[name,[read,written,stripe]])),{
+    'sign-in':[15,6,0],'sign-in that removes four expired sessions':[29,10,0],'page view: session':[2,0,0],'sign-out':[5,1,0],
+    'buy':[5,5,2],'event that changes something':[4,1,1],'event that changes nothing':[3,0,1],
+    'access, paid':[1,0,0],'page view: billing':[1,0,0],'access, once a day':[5,1,2],'access, unknown account':[0,0,0],
+  });
+  assert.ok(held.rows===605 && held.bytes<=192*1024,'stored bytes');
+  console.log(`portal workerd cost: ${held.rows} rows in ${held.bytes} bytes`);
 } finally {
   child.kill('SIGTERM');
   try {await Promise.race([exit,timeout(2000,'portal native termination timeout')]);}

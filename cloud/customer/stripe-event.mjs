@@ -9,7 +9,7 @@ const lengthOf = Object.getOwnPropertyDescriptor(typedArray,'byteLength').get;
 const tagOf = Object.getOwnPropertyDescriptor(typedArray,Symbol.toStringTag).get;
 const kinds = new Set([
   'customer.subscription.created','customer.subscription.updated','customer.subscription.deleted',
-  'invoice.paid','invoice.payment_failed',
+  'invoice.paid','invoice.payment_failed','charge.refunded','charge.dispute.funds_withdrawn',
 ]);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const seconds = value => Number.isSafeInteger(value) && value > 0 && value <= Math.floor(Number.MAX_SAFE_INTEGER / 1000);
@@ -34,20 +34,31 @@ function signature(header) {
   return timestamp && macs.length ? {timestamp,macs} : null;
 }
 
+// Genuine, but not about a subscription. It must be answered with success, or
+// Stripe sends it again for days.
+const ignored = Object.freeze({ignored:true});
 function hint(event, mode) {
   if (!object(event) || event.object !== 'event' || !id(event.id,'evt_') || !seconds(event.created) ||
       event.api_version !== version || event.livemode !== (mode === 'live') ||
-      Object.hasOwn(event,'account') || Object.hasOwn(event,'context') || !kinds.has(event.type) ||
+      (event.account ?? null) !== null || (event.context ?? null) !== null || typeof event.type !== 'string' ||
       !object(event.data) || !object(event.data.object)) return null;
+  if (!kinds.has(event.type)) return ignored;
   const item = event.data.object;
-  if (item.livemode !== event.livemode || !id(item.customer,'cus_')) return null;
+  if (item.livemode !== event.livemode) return null;
+  if (item.object === 'invoice' && event.type.startsWith('invoice.') && item.parent?.type !== 'subscription_details') return ignored;
+  if (event.type.startsWith('charge.')) {
+    const refund = event.type === 'charge.refunded', chargeId = refund ? item.id : item.charge;
+    if (item.object !== (refund ? 'charge' : 'dispute') || !id(chargeId,'ch_') && !id(chargeId,'py_')) return null;
+    // Part of the money back changes nothing. The full refund sends its own event.
+    return refund && item.refunded !== true ? ignored : Object.freeze({mode,eventId:event.id,kind:event.type,chargeId});
+  }
+  if (!id(item.customer,'cus_')) return null;
   let subscriptionId;
   if (event.type.startsWith('customer.subscription.')) {
     if (item.object !== 'subscription' || !id(item.id,'sub_')) return null;
     subscriptionId = item.id;
   } else {
-    if (item.object !== 'invoice' || !id(item.id,'in_') || !object(item.parent) ||
-        item.parent.type !== 'subscription_details' || !object(item.parent.subscription_details) ||
+    if (item.object !== 'invoice' || !id(item.id,'in_') || !object(item.parent.subscription_details) ||
         !id(item.parent.subscription_details.subscription,'sub_')) return null;
     subscriptionId = item.parent.subscription_details.subscription;
   }

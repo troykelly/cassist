@@ -539,6 +539,15 @@ Network control of this player is still starting.
 Wait a few seconds. Then run this again."
                 .into()
         }
+        "certificate_renewing" => {
+            return "\
+The clock of this computer was changed. The player is making a new certificate for
+devices, which takes about 10 minutes.
+Check that the date and time are right, and leave the player running. Then run this
+again. The pairings stay as they are.
+No code was made."
+                .into()
+        }
         "clock_behind" => {
             return format!(
                 "{}\n{CLOCK_WAS_AHEAD}\nNo code was made.",
@@ -625,6 +634,13 @@ That folder may be full. Delete what you do not need there, but not its folder
     }
 }
 
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 95
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
+}
+
 /// Network control in words, for `status`.
 pub(super) fn lan_status(lan: &LanReport) -> String {
     let address = lan.address.as_deref().filter(|address| is_address(address));
@@ -641,8 +657,23 @@ Wait a few seconds. Then run this again."
             unknown(other)
         ),
     };
+    // It chose this name itself, so show nothing that could control a terminal.
+    if let Some(program) = lan.program.as_deref().filter(|name| is_plain(name)) {
+        let _ = write!(text, "\nThe name of that program is: {program}");
+    }
     if let Some(address) = address {
         let _ = write!(text, "\nIts address is:\n{address}");
+    }
+    if let Some(fingerprint) = lan
+        .fingerprint
+        .as_deref()
+        .filter(|text| is_fingerprint(text))
+    {
+        let _ = write!(
+            text,
+            "\nA browser there warns about its certificate, which this computer made itself.\n\
+             It is the right one if the browser shows this SHA-256 fingerprint:\n{fingerprint}"
+        );
     }
     if lan.state == "running" {
         let last = lan.last_backup.as_ref();
@@ -920,6 +951,14 @@ The music plays. Close that program, or leave the folder in it (in a
 terminal, run: cd). It can be a terminal or a file manager.",
             ),
         ),
+        "state_directory_unclear" => (
+            "Another program of yours is in the way: the player cannot see whether it is\ninside the player's state folder.",
+            Restart(
+                "\
+The music plays. Close that program. If you do not know which one it is, log
+out and in again, or restart the computer.",
+            ),
+        ),
         "state_directory_opened" => (
             "The player's state folder was opened or changed while the player ran.",
             Restart(
@@ -1047,7 +1086,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 52] = [
+    const REASONS: [&str; 53] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -1073,6 +1112,7 @@ mod tests {
         "state_directory_not_closed",
         "state_directory_not_ready",
         "state_directory_entered",
+        "state_directory_unclear",
         "state_directory_opened",
         "identity_unsafe_directory",
         "identity_unsafe_file",

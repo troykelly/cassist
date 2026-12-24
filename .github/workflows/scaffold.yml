@@ -137,6 +137,11 @@ jobs:
         # itself. Replace the step shell so that cancellation reaches the script.
         timeout-minutes: 3
         run: exec bin/check-multicast
+      - name: Test raw Ethernet sockets in a private network namespace
+        # Two made-up interfaces, joined to each other. Most of these tests are ignored in
+        # bin/check, because it has no such namespace.
+        timeout-minutes: 5
+        run: bin/check-raw-ethernet
       - name: Qualify native Durable Objects and offline portal OIDC
         timeout-minutes: 5
         shell: bash
