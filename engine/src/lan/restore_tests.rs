@@ -203,8 +203,13 @@ impl Player {
     fn redeem(&self, grant: &IssuedGrant, nonce: u8) -> Result<PairingReceipt, RedeemError> {
         let nonce = Secret::from_raw(&[nonce; 32]);
         let clock = || Ok(self.now());
-        self.store
-            .redeem(&self.authority, clock, &grant.secret, &nonce)
+        self.store.redeem(
+            &self.authority,
+            clock,
+            &grant.secret,
+            &nonce,
+            &Introduction::default(),
+        )
     }
 
     fn pair(&self, permission: Permission) -> (IssuedGrant, PairingReceipt) {
@@ -361,9 +366,14 @@ fn a_restored_controller_has_exactly_the_player_right() {
     let player = disk.start(START).unwrap();
     let (_, read) = player.pair(Permission::Read);
     let (_, control) = player.pair(Permission::Control);
+    let (_, setup) = player.pair(Permission::Setup);
     let restarted = disk.start(START + 1).unwrap();
     for player in [&player, &restarted] {
-        for (receipt, permission) in [(&read, Permission::Read), (&control, Permission::Control)] {
+        for (receipt, permission) in [
+            (&read, Permission::Read),
+            (&control, Permission::Control),
+            (&setup, Permission::Setup),
+        ] {
             let token = &receipt.access_token;
             let read = player.allows(token, Operation::ReadLocalPlayer).unwrap();
             assert_eq!(read.permission, permission);
@@ -374,7 +384,7 @@ fn a_restored_controller_has_exactly_the_player_right() {
                     .map(|a| a.permission),
                 match permission {
                     Permission::Read => Err(AccessError::Forbidden),
-                    Permission::Control => Ok(permission),
+                    Permission::Control | Permission::Setup => Ok(permission),
                 }
             );
             for operation in [
@@ -409,6 +419,61 @@ fn a_restored_controller_has_exactly_the_player_right() {
             assert!(!user.library_account("local-player"));
         }
     }
+}
+
+#[test]
+fn what_a_pairing_says_and_whether_it_was_used_survive_a_restart() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let maker = ControllerId([9; 16]);
+    let made_for = MadeFor {
+        kind: Kind::Browser {
+            at: "https://192.0.2.1:8443".into(),
+        },
+        code_from: CodeFrom::Client(maker),
+    };
+    let grant = {
+        let mut authority = player.authority.lock().unwrap();
+        let acl = AccessList::for_local_player();
+        let made_for = made_for.clone();
+        authority.issue_for(player.now(), Permission::Setup, acl, made_for)
+    };
+    let nonce = Secret::from_raw(&[1; 32]);
+    let introduction = Introduction::new("Synthetic browser", Some(Claim::Browser));
+    let clock = || Ok(player.now());
+    let grant = grant.unwrap().secret;
+    let redeem = || {
+        let store = &player.store;
+        store.redeem(&player.authority, clock, &grant, &nonce, &introduction)
+    };
+    let receipt = redeem().unwrap();
+    // The answer was lost, and is asked for again. That is no use.
+    redeem().unwrap();
+    let shown = |player: &Player| {
+        let list = player.authority.lock().unwrap().paired_controllers();
+        let [entry] = &list[..] else {
+            panic!("one pairing");
+        };
+        assert_eq!(entry.name, "Synthetic browser");
+        assert!(entry.claims == Some(Claim::Browser) && entry.made_for == made_for);
+        assert_eq!(entry.permission, Permission::Setup);
+        entry.used
+    };
+    assert!(!shown(&player));
+    let player = disk.start(START + 1).unwrap();
+    assert!(!shown(&player));
+    assert!(!player.maintain().unwrap(), "nothing to save");
+    player
+        .allows(&receipt.access_token, Operation::ReadLocalPlayer)
+        .unwrap();
+    assert!(shown(&player));
+    // One save more in its life.
+    assert!(player.maintain().unwrap());
+    player
+        .allows(&receipt.access_token, Operation::ReadLocalPlayer)
+        .unwrap();
+    assert!(!player.maintain().unwrap());
+    assert!(shown(&disk.start(START + 2).unwrap()));
 }
 
 #[test]
@@ -1446,8 +1511,8 @@ fn many_requests_need_one_save_a_day() {
     let disk = Fake::default();
     let player = disk.start(START).unwrap();
     let (_, receipt) = player.pair(Permission::Control);
-    // The first day began with the pairing itself.
-    for expected in [0, 1, 1] {
+    // The first day began with the pairing itself, and has the save of its first use.
+    for expected in [1, 1, 1] {
         let saves = disk.saves();
         for _ in 0..1_440 {
             assert!(player.accepts(&receipt.access_token));
@@ -1580,7 +1645,11 @@ fn devices_used_every_few_days_need_no_more_saves_than_none() {
         let player = disk.start(START).unwrap();
         let mut tokens = Vec::new();
         for _ in 0..devices {
-            tokens.push(player.pair(Permission::Control).1.access_token);
+            let (_, receipt) = player.pair(Permission::Control);
+            // The first use has a save of its own, once in the life of a pairing.
+            assert!(player.accepts(&receipt.access_token));
+            assert!(player.maintain().unwrap());
+            tokens.push(receipt.access_token);
         }
         let before = disk.saves();
         for hour in 0..DAYS * 24 {

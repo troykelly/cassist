@@ -1,5 +1,5 @@
 use super::{keepalive::Connection, library, sessions, ws, State};
-use crate::lan::{AccessError, ClockSample, PairingError, Permission, Secret};
+use crate::lan::{AccessError, Claim, ClockSample, Introduction, PairingError, Permission, Secret};
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -186,27 +186,59 @@ impl Problem {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct PairingRequest {
-    #[serde(deserialize_with = "deserialize_secret")]
     pub(super) grant: Secret,
-    #[serde(deserialize_with = "deserialize_secret")]
     pub(super) retry_nonce: Secret,
+    pub(super) introduction: Introduction,
 }
 
-fn deserialize_secret<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Secret, D::Error> {
-    struct Visitor;
-    impl serde::de::Visitor<'_> for Visitor {
-        type Value = Secret;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a canonical 32-byte base64url secret")
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PairingBody {
+    grant: MaybeSecret,
+    retry_nonce: MaybeSecret,
+    name: Option<String>,
+    claims: Option<String>,
+}
+
+/// A text that may be a secret. Of any other text, nothing is kept.
+struct MaybeSecret(Option<Secret>);
+
+impl<'de> Deserialize<'de> for MaybeSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = MaybeSecret;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a text")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<MaybeSecret, E> {
+                Ok(MaybeSecret(Secret::parse(value).ok()))
+            }
         }
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Secret, E> {
-            Secret::parse(value).map_err(|_| E::custom("invalid pairing secret"))
-        }
+        decoder.deserialize_str(Visitor)
     }
-    decoder.deserialize_str(Visitor)
+}
+
+impl PairingRequest {
+    fn parse(body: &[u8]) -> Result<Self, Problem> {
+        // Require an object (Serde's derive also accepts positional arrays).
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(Problem::Invalid);
+        }
+        let body: PairingBody = serde_json::from_slice(body).map_err(|_| Problem::Invalid)?;
+        Ok(Self {
+            // The program makes this one, so here it is the request that is wrong.
+            retry_nonce: body.retry_nonce.0.ok_or(Problem::Invalid)?,
+            // A person may type this one. Clients tell people to update after a 400,
+            // which would not help against a typing error.
+            grant: body.grant.0.ok_or(Problem::InvalidGrant)?,
+            introduction: Introduction::new(
+                body.name.as_deref().unwrap_or_default(),
+                body.claims.as_deref().map(Claim::said),
+            ),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -248,6 +280,7 @@ fn permission(p: Permission) -> &'static str {
     match p {
         Permission::Control => "control",
         Permission::Read => "read",
+        Permission::Setup => "setup",
     }
 }
 
@@ -553,12 +586,9 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
             body[..buffered_body.len()].copy_from_slice(buffered_body);
             stream.read_exact(&mut body[buffered_body.len()..]).await?;
             drop(bytes);
-            // Require an object (Serde's derive also accepts positional arrays).
-            if !body.trim_ascii_start().starts_with(b"{") {
-                return Problem::Invalid.send(stream).await;
-            }
-            let Ok(payload) = serde_json::from_slice::<PairingRequest>(&body) else {
-                return Problem::Invalid.send(stream).await;
+            let payload = match PairingRequest::parse(&body) {
+                Ok(payload) => payload,
+                Err(problem) => return problem.send(stream).await,
             };
             drop(body);
             return match pairing_reply(state, payload).await {
@@ -628,7 +658,7 @@ pub(super) fn capabilities<'a>(
         session_control: "unsupported",
         queue_editing: if !access.sessions {
             "unsupported"
-        } else if access.permission != Permission::Control || access.targets.is_empty() {
+        } else if access.permission < Permission::Control || access.targets.is_empty() {
             "unavailable"
         } else {
             "available"

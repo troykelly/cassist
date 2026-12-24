@@ -705,3 +705,18 @@ fn authorizes_full_visibility_and_never_lets_shares_or_read_credentials_write() 
         Err(PairingError::InvalidGrant)
     ));
 }
+
+#[test]
+fn a_name_is_cleaned_and_never_refused() {
+    let cleaned = |name: &str| Introduction::new(name, None).name;
+    assert_eq!(&*cleaned("  Synthetic phone \n"), "Synthetic phone");
+    assert_eq!(&*cleaned("a\u{202e}b\u{1b}[2J\u{2028}c\0"), "ab[2Jc");
+    for empty in ["", " \t", "\u{200f}\n"] {
+        assert_eq!(&*cleaned(empty), "");
+    }
+    // Cut at a whole character, and never with a space at the end.
+    assert_eq!(&*cleaned(&"\u{30ab}".repeat(43)), "\u{30ab}".repeat(42));
+    assert_eq!(&*cleaned(&("n".repeat(127) + " x")), "n".repeat(127));
+    // What is taken out does not count.
+    assert_eq!(&*cleaned(&("\n".repeat(500) + "end")), "end");
+}

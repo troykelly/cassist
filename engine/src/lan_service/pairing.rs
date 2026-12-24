@@ -320,6 +320,7 @@ fn start_or_join(
             ClockSample::now,
             &save.request.grant,
             &save.request.retry_nonce,
+            &save.request.introduction,
         );
         let redeemed = redeemed.map(drop);
         pairings.note_pairing(redeemed);

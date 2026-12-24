@@ -755,7 +755,7 @@ async fn execute(
         Request::Volume { percent } => Command::Volume(percent),
         Request::Repeat { mode } => Command::Repeat(mode),
         Request::Shuffle { on } => Command::Shuffle(on),
-        Request::Pair { view_only } => return Ok(network(shared)?.pair(view_only)),
+        Request::Pair { right } => return Ok(network(shared)?.pair(right)),
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
         Request::Backup { file } => return Ok(network(shared)?.backup(file).await),

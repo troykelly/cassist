@@ -1103,11 +1103,11 @@ impl Lan {
         }
     }
 
-    pub(super) fn pair(&self, view_only: bool) -> Response {
-        respond(self.with_service(|running| self.issue(running, view_only)))
+    pub(super) fn pair(&self, right: Permission) -> Response {
+        respond(self.with_service(|running| self.issue(running, right)))
     }
 
-    fn issue(&self, running: &Running, view_only: bool) -> Result<LanAnswer, Refusal> {
+    fn issue(&self, running: &Running, right: Permission) -> Result<LanAnswer, Refusal> {
         let service = &running.service;
         if !service.offers_player() {
             return Err(NOT_OFFERED.into());
@@ -1129,13 +1129,8 @@ impl Lan {
             return Err("pairing_no_place".into());
         }
         let new_key = service.last_pairing_number().map_err(refusal)? == 0;
-        let permission = if view_only {
-            Permission::Read
-        } else {
-            Permission::Control
-        };
         let handoff = service
-            .issue_grant(permission, AccessList::for_local_player())
+            .issue_grant(right, AccessList::for_local_player())
             .map_err(refusal)?;
         let code = Zeroizing::new(URL_SAFE_NO_PAD.encode(&*handoff.envelope));
         let code = PairCode::new(code).ok_or(Refusal::failed(UNAVAILABLE))?;
@@ -1188,7 +1183,10 @@ impl Lan {
                     .iter()
                     .map(|controller| PairingEntry {
                         number: controller.number,
-                        control: controller.permission == Permission::Control,
+                        right: controller.permission,
+                        name: controller.name.clone(),
+                        claims: controller.claims,
+                        used: controller.used,
                         paired_at: controller.paired_at_unix_seconds,
                         expires_at: controller.expires_at_unix_seconds,
                         latest_code: latest == Some(controller.grant_id),

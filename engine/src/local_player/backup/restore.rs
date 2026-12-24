@@ -8,13 +8,13 @@ use super::{
     Archive,
 };
 use crate::{
-    lan::{last_used, PairedController, Permission},
+    lan::{last_used, PairedController},
     local_player::{
         identity::{
             self,
             restore::{pairings_of, Restore, Restored},
         },
-        owner::{date, unix_now},
+        owner::{access, date, unix_now},
         protocol::current_user,
     },
 };
@@ -187,11 +187,6 @@ pairings. Those in the folder can be newer:\n
                 _ => String::from("The key and these pairings are back:\n\n"),
             };
             for entry in listed {
-                let access = if entry.permission == Permission::Control {
-                    "control"
-                } else {
-                    "view only"
-                };
                 let paired = date(entry.paired_at_unix_seconds);
                 let used = date(last_used(
                     entry.paired_at_unix_seconds,
@@ -199,8 +194,9 @@ pairings. Those in the folder can be newer:\n
                 ));
                 let _ = writeln!(
                     text,
-                    "ID {}, {access}, paired {paired} UTC, last used about {used} UTC",
-                    entry.number
+                    "ID {}, {}, paired {paired} UTC, last used about {used} UTC",
+                    entry.number,
+                    access(entry.permission)
                 );
             }
             text.push_str(

@@ -5,6 +5,7 @@ use super::{
     audio::{Percent, Repeat},
     library::Listing,
 };
+use crate::lan::{Claim, Permission};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{DirBuilder, File, OpenOptions, Permissions},
@@ -62,7 +63,7 @@ pub(super) enum Request {
     },
     /// Asks for a one-time code that pairs one device over the network.
     Pair {
-        view_only: bool,
+        right: Permission,
     },
     Paired {},
     /// `pairing` is a number of up to 10 digits, or a whole grant ID.
@@ -138,8 +139,13 @@ pub(super) enum LanAnswer {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct PairingEntry {
     pub(super) number: u32,
-    /// Whether it may control the player, or only view it.
-    pub(super) control: bool,
+    pub(super) right: Permission,
+    /// What the device calls itself. Only to show, and already safe for that.
+    pub(super) name: String,
+    /// What it says it is. Nobody checked that.
+    pub(super) claims: Option<Claim>,
+    /// Whether it was ever used since it was paired.
+    pub(super) used: bool,
     pub(super) paired_at: u64,
     pub(super) expires_at: u64,
     /// Paired with the code that was issued last.

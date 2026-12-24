@@ -8,7 +8,7 @@ use super::{
     client::ask,
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request},
 };
-use crate::lan::{last_used, GrantId};
+use crate::lan::{last_used, GrantId, Permission};
 use std::{
     borrow::Cow,
     ffi::OsString,
@@ -56,13 +56,17 @@ impl Command {
         let args: Option<Vec<_>> = args.take(2).map(|arg| arg.into_string().ok()).collect();
         let args = args.unwrap_or_else(|| vec![String::new()]);
         let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let pair = |right| Request::Pair { right };
         match (self, args.as_slice()) {
-            (Self::Pair, []) => Ok(Request::Pair { view_only: false }),
-            (Self::Pair, ["--view-only"]) => Ok(Request::Pair { view_only: true }),
+            (Self::Pair, []) => Ok(pair(Permission::Control)),
+            (Self::Pair, ["--view-only"]) => Ok(pair(Permission::Read)),
+            (Self::Pair, ["--setup"]) => Ok(pair(Permission::Setup)),
             (Self::Pair, _) => Err("\
-This command takes no other options than --view-only. Run one of these:
+This command takes one of two options, or none. Run one of these:
 cassist-engine player pair
-cassist-engine player pair --view-only"
+cassist-engine player pair --view-only
+cassist-engine player pair --setup
+With --setup, the device can also change the setup and remove other devices."
                 .into()),
             (Self::Paired, []) => Ok(Request::Paired {}),
             (Self::Paired, _) => Err("\
@@ -143,7 +147,7 @@ fn carry_out(
     let now = unix_now();
     let text = match (&request, response.lan) {
         (
-            Request::Pair { view_only },
+            Request::Pair { right },
             Some(LanAnswer::Pair {
                 address,
                 code,
@@ -156,7 +160,7 @@ fn carry_out(
             if clock_warning {
                 return Err(refused(command, "clock_behind"));
             }
-            pair_text(*view_only, &address, &code, expires_in_seconds, new_key)
+            pair_text(*right, &address, &code, expires_in_seconds, new_key)
         }
         (Request::Paired {}, Some(LanAnswer::Paired { pairings, health })) => {
             paired_text(&pairings, &health, now)
@@ -208,16 +212,19 @@ fn unknown(name: &str) -> &str {
 }
 
 fn pair_text(
-    view_only: bool,
+    right: Permission,
     address: &str,
     code: &PairCode,
     expires_in_seconds: u64,
     new_key: bool,
 ) -> String {
-    let control = if view_only {
-        "It cannot control the player.\nA pairing ends 90 days after its last use."
-    } else {
-        "It can also control the player.\nA pairing ends 90 days after its last use."
+    let control = match right {
+        Permission::Read => "It cannot control the player.\n",
+        Permission::Control => "It can also control the player.\n",
+        Permission::Setup => {
+            "It can also control the player, change the whole setup, pair other devices and\n\
+             remove them.\n"
+        }
     };
     // Room for everything, so that growing leaves no copy of the code behind.
     let mut text = String::with_capacity(4 * 1024);
@@ -227,7 +234,7 @@ fn pair_text(
          music server, it also sees the titles there.\n",
     );
     text.push_str(control);
-    text.push_str("\n\n");
+    text.push_str("A pairing ends 90 days after its last use.\n\n");
     if new_key {
         text.push_str(
             "\
@@ -259,28 +266,41 @@ fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String
         text.push_str("Pairings, newest first:\n\n");
         let width = |entry: &PairingEntry| entry.number.to_string().len();
         let width = pairings.iter().map(width).max().unwrap_or(0).max(2);
-        let mut row = |id: &str, access: &str, paired: &str, used: &str, ends: &str| {
-            let _ = writeln!(
-                text,
-                "{id:<width$}  {access:<9}  {paired:<31}  {used:<15}  {ends}"
-            );
+        let named = pairings.iter().any(|entry| !entry.name.is_empty());
+        let mut row = |id: &str, access: &str, paired: &str, used: &str, ends: &str, name: &str| {
+            let line =
+                format!("{id:<width$}  {access:<9}  {paired:<31}  {used:<15}  {ends:<17}  {name}");
+            text.push_str(line.trim_end());
+            text.push('\n');
         };
-        row("ID", "Access", "Paired", "Last used", "Ends");
+        let name = if named { "Name" } else { "" };
+        row("ID", "Access", "Paired", "Last used", "Ends", name);
         for entry in pairings {
             let paired = dated(&age(entry.paired_at, now), entry.paired_at);
-            let used = used(last_used(entry.paired_at, entry.expires_at), now);
+            let used = if entry.used {
+                used(last_used(entry.paired_at, entry.expires_at), now)
+            } else {
+                "never".into()
+            };
             let ends = remaining(entry.expires_at, now);
             row(
                 &entry.number.to_string(),
-                access(entry),
+                access(entry.right),
                 &paired,
                 &used,
                 &ends,
+                // It came from this user's player, but a terminal must be safe in any case.
+                Some(entry.name.as_str())
+                    .filter(|name| is_plain(name))
+                    .unwrap_or_default(),
             );
         }
         text.push_str(
             "\nA pairing ends 90 days after its last use, which is shown to about a day.\n\n",
         );
+        if named {
+            text.push_str("Each device chose its name itself.\n");
+        }
         for entry in pairings.iter().filter(|entry| entry.latest_code) {
             let number = entry.number;
             let _ = writeln!(text, "ID {number} was paired with the newest code.");
@@ -368,17 +388,17 @@ pub(super) fn date(unix_seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn access(entry: &PairingEntry) -> &'static str {
-    if entry.control {
-        "control"
-    } else {
-        "view only"
+pub(super) fn access(right: Permission) -> &'static str {
+    match right {
+        Permission::Read => "view only",
+        Permission::Control => "control",
+        Permission::Setup => "setup",
     }
 }
 
 fn describe(entry: &PairingEntry, now: u64) -> String {
     let (age, date) = (age(entry.paired_at, now), date(entry.paired_at));
-    format!("{}, paired {age}, {date} UTC", access(entry))
+    format!("{}, paired {age}, {date} UTC", access(entry.right))
 }
 
 /// Correcting the clock is not enough if it was far ahead before: the player's
@@ -1208,7 +1228,13 @@ mod tests {
     #[test]
     fn a_code_never_moves_while_its_text_grows() {
         let code = PairCode::new(Zeroizing::new("x".repeat(1_024))).unwrap();
-        let text = pair_text(false, "https://192.168.1.20:8443", &code, 300, true);
+        let text = pair_text(
+            Permission::Setup,
+            "https://192.168.1.20:8443",
+            &code,
+            300,
+            true,
+        );
         assert!(text.capacity() == 4 * 1024, "{}", text.len());
     }
 
@@ -1274,24 +1300,33 @@ mod tests {
     #[test]
     fn lists_pairings_in_columns() {
         const NOW: u64 = 1_797_966_840;
-        let entry = |number, control, paired_at, expires_at, latest_code| PairingEntry {
+        let entry = |number, right, paired_at, expires_at, latest_code| PairingEntry {
             number,
-            control,
+            right,
+            name: String::new(),
+            claims: None,
+            used: true,
             paired_at,
             expires_at,
             latest_code,
         };
-        let list = [
+        let mut list = [
             entry(
                 12,
-                true,
+                Permission::Setup,
                 NOW - 5 * MINUTE,
                 NOW + 90 * DAY - 5 * MINUTE,
                 true,
             ),
-            entry(7, true, NOW - 200 * DAY, NOW + 87 * DAY, false),
+            entry(
+                7,
+                Permission::Control,
+                NOW - 200 * DAY,
+                NOW + 87 * DAY,
+                false,
+            ),
             // From before uses counted, and not used since.
-            entry(3, false, NOW - 21 * DAY, NOW + 9 * DAY, false),
+            entry(3, Permission::Read, NOW - 21 * DAY, NOW + 9 * DAY, false),
         ];
         assert_eq!(
             paired_text(&list, &[], NOW),
@@ -1299,7 +1334,7 @@ mod tests {
 Pairings, newest first:
 
 ID  Access     Paired                           Last used        Ends
-12  control    5 minutes ago (2026-12-22 UTC)   in the last day  in 89 days
+12  setup      5 minutes ago (2026-12-22 UTC)   in the last day  in 89 days
 7   control    200 days ago (2026-06-05 UTC)    3 days ago       in 87 days
 3   view only  21 days ago (2026-12-01 UTC)     21 days ago      in 9 days
 
@@ -1310,5 +1345,20 @@ To remove a pairing, use its ID. For ID 12, run:
 cassist-engine player unpair 12
 "
         );
+        list[0].name = "Synthetic phone".into();
+        list[0].used = false;
+        // The player never sends such a name.
+        list[1].name = "\u{1b}[2J".into();
+        let text = paired_text(&list, &[], NOW);
+        let lines: Vec<_> = text.lines().skip(2).collect();
+        assert_eq!(
+            lines[..3],
+            [
+                "ID  Access     Paired                           Last used        Ends               Name",
+                "12  setup      5 minutes ago (2026-12-22 UTC)   never            in 89 days         Synthetic phone",
+                "7   control    200 days ago (2026-06-05 UTC)    3 days ago       in 87 days",
+            ]
+        );
+        assert!(text.contains("\nEach device chose its name itself.\n"));
     }
 }

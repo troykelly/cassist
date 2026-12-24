@@ -151,10 +151,19 @@ impl fmt::Debug for GrantId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Each one includes those before it. The words are those of the file of pairings and
+/// of the router API. `/v1` says `read` for the first one.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Permission {
+    #[serde(rename = "view")]
     Read,
     Control,
+    /// Also to set up Cassist and to remove other clients. Nobody gets it unless the
+    /// owner asks for it.
+    Setup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -396,6 +405,8 @@ struct Pending {
     deadline: Instant,
     permission: Permission,
     acl: AccessList,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    made_for: MadeFor,
 }
 struct Consumed {
     digest: Hash,
@@ -420,9 +431,103 @@ struct Stored {
     number: u32,
     name: Box<str>,
     paired_at: u64,
+    made_for: MadeFor,
+    claims: Option<Claim>,
+    used: bool,
     /// The end that the disk certainly has. Later uses may not be there yet.
     saved_expiry: u64,
 }
+/// What is decided when a code is made, and not by whoever uses it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MadeFor {
+    pub kind: Kind,
+    pub code_from: CodeFrom,
+}
+
+/// Decides how the token has to come, so a cookie never works as a bearer.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Client,
+    /// The address of this engine at which it was paired. Its cookie is for that one.
+    Browser { at: String },
+}
+
+/// Who made the code that a client was paired with.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum CodeFrom {
+    #[default]
+    Engine,
+    HomeAssistant,
+    /// Another client, which may be gone. Never its number: after an older backup was
+    /// restored, that can name another one.
+    Client(ControllerId),
+}
+
+/// What a client says it is. Only to show: nothing may depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Claim {
+    App,
+    HomeAssistant,
+    Browser,
+    Agent,
+    Script,
+    Other,
+}
+
+impl Claim {
+    /// A newer client may use a word that this engine does not know.
+    pub(crate) fn said(word: &str) -> Self {
+        match word {
+            "app" => Self::App,
+            "home_assistant" => Self::HomeAssistant,
+            "browser" => Self::Browser,
+            "agent" => Self::Agent,
+            "script" => Self::Script,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a client tells about itself when it pairs.
+#[derive(Clone, Default)]
+pub struct Introduction {
+    name: Box<str>,
+    claims: Option<Claim>,
+}
+
+impl Introduction {
+    /// Never refuses a name, because that could use up a code: it takes out what could
+    /// break a line or reorder what the owner sees, and cuts it at a whole character.
+    pub fn new(name: &str, claims: Option<Claim>) -> Self {
+        let mut clean = String::new();
+        for c in name.chars().filter(|c| !is_unsafe_in_name(*c)) {
+            if clean.len() + c.len_utf8() > MAX_NAME {
+                break;
+            }
+            clean.push(c);
+        }
+        Self {
+            name: clean.trim().into(),
+            claims,
+        }
+    }
+}
+
+/// Bytes in the name that a client gives itself, about 42 Japanese characters.
+const MAX_NAME: usize = 128;
+
+fn is_unsafe_in_name(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}' | '\u{200e}' | '\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 /// Everything fallible about a redemption, made before the grant is consumed.
 struct Prepared {
     id: ControllerId,
@@ -793,6 +898,17 @@ impl LanAuthority {
         permission: Permission,
         acl: AccessList,
     ) -> Result<IssuedGrant, PairingError> {
+        self.issue_for(now, permission, acl, MadeFor::default())
+    }
+
+    /// `made_for` is stored with the pairing. Without a store, it has no effect.
+    pub fn issue_for(
+        &mut self,
+        now: ClockSample,
+        permission: Permission,
+        acl: AccessList,
+        made_for: MadeFor,
+    ) -> Result<IssuedGrant, PairingError> {
         self.maintain(now)?;
         if self.pending.len() == MAX_GRANTS {
             return Err(PairingError::Capacity);
@@ -823,6 +939,7 @@ impl LanAuthority {
             deadline,
             permission,
             acl,
+            made_for,
         });
         Ok(IssuedGrant { id, secret })
     }
@@ -1127,6 +1244,11 @@ impl LanAuthority {
     fn renew(&mut self, index: usize) {
         let now = self.last;
         let controller = &mut self.controllers[index];
+        if let Some(stored) = controller.stored.as_mut().filter(|stored| !stored.used) {
+            // Once in its life, so it need not wait for the daily save.
+            stored.used = true;
+            self.unsaved = true;
+        }
         let expiry = now.unix_seconds.saturating_add(CREDENTIAL_SECS);
         if expiry <= controller.expires_at_unix_seconds || expiry > MAX_WIRE_INTEGER {
             return;
@@ -1340,12 +1462,15 @@ mod durable {
         /// again from an earlier point after a reset, if the file was deleted,
         /// in a new or empty directory, and if an older copy was restored.
         pub number: u32,
-        /// Given by the owner. Empty, as nothing can set it yet.
+        /// What the client calls itself, cleaned. Only to show. Can be empty.
         pub name: String,
         pub controller_id: ControllerId,
         /// Revokes this controller, also after a restart.
         pub grant_id: GrantId,
         pub permission: Permission,
+        pub made_for: MadeFor,
+        pub claims: Option<Claim>,
+        pub used: bool,
         /// The wall clock when it was paired, so wrong if that clock was.
         pub paired_at_unix_seconds: u64,
         pub expires_at_unix_seconds: u64,
@@ -1531,6 +1656,7 @@ mod durable {
             clock: impl Fn() -> Result<ClockSample, PairingError>,
             grant: &Secret,
             nonce: &Secret,
+            introduction: &Introduction,
         ) -> Result<PairingReceipt, RedeemError> {
             let digest = grant.digest();
             {
@@ -1575,8 +1701,11 @@ mod durable {
                 let number = authority.next_number;
                 let stored = Stored {
                     number,
-                    name: "".into(),
+                    name: introduction.name.clone(),
                     paired_at: now.unix_seconds,
+                    made_for: authority.pending[index].made_for.clone(),
+                    claims: introduction.claims,
+                    used: false,
                     saved_expiry: prepared.expires_at_unix_seconds,
                 };
                 let record = new_record(&authority.pending[index], &prepared, &stored)?;
@@ -1848,7 +1977,10 @@ mod durable {
             controller_id: controller.id.wire(),
             grant_id: controller.grant.wire(),
             token_digest: controller.digest,
-            control: controller.permission == Permission::Control,
+            right: controller.permission,
+            made_for: stored.made_for.clone(),
+            claims: stored.claims,
+            used: stored.used,
             paired_at: stored.paired_at,
             expires_at: controller.expires_at_unix_seconds,
         })
@@ -1869,7 +2001,10 @@ mod durable {
             controller_id: prepared.id.wire(),
             grant_id: pending.id.wire(),
             token_digest: prepared.verification,
-            control: pending.permission == Permission::Control,
+            right: pending.permission,
+            made_for: stored.made_for.clone(),
+            claims: stored.claims,
+            used: stored.used,
             paired_at: stored.paired_at,
             expires_at: prepared.expires_at_unix_seconds,
         })
@@ -1892,17 +2027,16 @@ mod durable {
             digest: record.token_digest,
             deadline: deadline(now, left.min(CREDENTIAL_SECS))?,
             expires_at_unix_seconds: record.expires_at,
-            permission: if record.control {
-                Permission::Control
-            } else {
-                Permission::Read
-            },
+            permission: record.right,
             acl: AccessList::for_local_player(),
             binding_revision: 0,
             stored: Some(Stored {
                 number: record.number,
                 name: record.name.as_str().into(),
                 paired_at: record.paired_at,
+                made_for: record.made_for.clone(),
+                claims: record.claims,
+                used: record.used,
                 saved_expiry: record.expires_at,
             }),
         })
@@ -1949,11 +2083,10 @@ mod durable {
                 name: record.name.clone(),
                 controller_id: ControllerId::parse(&record.controller_id).map_err(damaged)?,
                 grant_id: GrantId::parse(&record.grant_id).map_err(damaged)?,
-                permission: if record.control {
-                    Permission::Control
-                } else {
-                    Permission::Read
-                },
+                permission: record.right,
+                made_for: record.made_for.clone(),
+                claims: record.claims,
+                used: record.used,
                 paired_at_unix_seconds: record.paired_at,
                 expires_at_unix_seconds: record.expires_at,
             });
@@ -2003,6 +2136,9 @@ mod durable {
                         controller_id: c.id,
                         grant_id: c.grant,
                         permission: c.permission,
+                        made_for: stored.made_for.clone(),
+                        claims: stored.claims,
+                        used: stored.used,
                         paired_at_unix_seconds: stored.paired_at,
                         expires_at_unix_seconds: c.expires_at_unix_seconds,
                     })
@@ -2264,7 +2400,7 @@ impl Authenticated<'_> {
         if !visible {
             return Err(AccessError::NotFound);
         }
-        if write && (!write_allowed || c.permission != Permission::Control) {
+        if write && (!write_allowed || c.permission < Permission::Control) {
             return Err(AccessError::Forbidden);
         }
         Ok(Authorized {

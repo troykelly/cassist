@@ -1746,7 +1746,7 @@ fn gives_no_code_to_someone_who_cannot_change_a_mode() {
     let count = || fs::read_dir(&directory).unwrap().count();
     let before = count();
     for request in [
-        &b"{\"command\":\"pair\",\"viewOnly\":false}\n"[..],
+        &b"{\"command\":\"pair\",\"right\":\"control\"}\n"[..],
         b"{\"command\":\"paired\"}\n",
         b"{\"command\":\"unpair\",\"pairing\":\"1\"}\n",
     ] {

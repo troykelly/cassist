@@ -262,6 +262,7 @@ fn start_save(
     let request = PairingRequest {
         grant: Secret::parse(&secret(grant)).unwrap(),
         retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([nonce; 32])).unwrap(),
+        introduction: crate::lan::Introduction::default(),
     };
     start_or_join(state, &Arc::new(request))
 }

@@ -16,7 +16,10 @@
 //! Every call blocks on the filesystem. Keep them off render and async threads.
 //! The caller creates the directory, and makes its own entry durable.
 
-use super::{ControllerId, GrantId, Hash, MAX_WIRE_INTEGER};
+use super::{
+    is_unsafe_in_name, Claim, CodeFrom, ControllerId, GrantId, Hash, InvalidScope, Kind, MadeFor,
+    Permission, MAX_NAME, MAX_WIRE_INTEGER,
+};
 use nix::{
     errno::Errno,
     fcntl::{openat, renameat, AtFlags, Flock, FlockArg, OFlag},
@@ -41,16 +44,14 @@ mod tests;
 const FILE: &str = "controllers.json";
 /// One fixed name is enough: the directory lock admits a single writer.
 const TEMPORARY: &str = "controllers.json.tmp";
-/// Version 1 had no numbers, names or times of pairing. No player ever used it,
-/// so it is refused like any other version, and not converted.
-const VERSION: u64 = 2;
+/// Versions 1 and 2 were never published. They are refused like any other version, and
+/// not converted: the owner pairs again.
+const VERSION: u64 = 3;
 const MAX_FILE: usize = 64 * 1024;
 pub(super) const MAX_RECORDS: usize = 32;
 const MAX_ORIGIN: usize = 512;
-/// Bytes in the name that the owner gives a controller.
-const MAX_NAME: usize = 64;
 /// Above the largest valid encoding, so buffers holding digests never move.
-const ENCODED_CAPACITY: usize = 16 * 1024;
+const ENCODED_CAPACITY: usize = 48 * 1024;
 
 /// The engine identity that the records belong to.
 #[derive(Clone, PartialEq, Eq)]
@@ -65,16 +66,34 @@ pub(super) struct Record {
     /// Names this controller to the owner. Below `Loaded::next_number`, and
     /// never given to another one.
     pub(super) number: u32,
-    /// Given by the owner. Empty if there is none.
+    /// What the client calls itself. Only to show. Empty if there is none.
     pub(super) name: String,
     pub(super) controller_id: String,
     pub(super) grant_id: String,
+    /// Of the bearer, or of the cookie of a browser.
     pub(super) token_digest: Hash,
-    pub(super) control: bool,
+    pub(super) right: Permission,
+    pub(super) made_for: MadeFor,
+    pub(super) claims: Option<Claim>,
+    /// Whether it was ever used. Without that, a pairing may be the left-over of an
+    /// answer that never arrived.
+    pub(super) used: bool,
     /// Unix seconds, by the wall clock at that moment.
     pub(super) paired_at: u64,
     /// Unix seconds. A use moves it, a load never does.
     pub(super) expires_at: u64,
+}
+
+const ENGINE: &str = "engine";
+const HOME_ASSISTANT: &str = "home_assistant";
+
+/// A controller ID has 22 characters, so it is never one of the words.
+fn code_from(text: &str) -> Result<CodeFrom, InvalidScope> {
+    Ok(match text {
+        ENGINE => CodeFrom::Engine,
+        HOME_ASSISTANT => CodeFrom::HomeAssistant,
+        id => CodeFrom::Client(ControllerId::parse(id)?),
+    })
 }
 
 #[derive(Debug)]
@@ -605,9 +624,23 @@ struct Entry<'a> {
     controller_id: &'a str,
     grant_id: &'a str,
     token_digest: Hex,
-    control: bool,
+    right: Permission,
+    /// Which outputs it may use. Only `all` until there is a choice.
+    outputs: Outputs,
+    /// Only a browser has it. The field is always there.
+    browser_at: Option<&'a str>,
+    claims: Option<Claim>,
+    #[serde(borrow)]
+    code_from: Cow<'a, str>,
+    used: bool,
     paired_at: u64,
     expires_at: u64,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outputs {
+    All,
 }
 
 fn checksum(body: &[u8]) -> Hash {
@@ -627,19 +660,8 @@ fn valid_origin(origin: &str) -> bool {
             .all(|c| c.is_ascii_graphic() && c != b'"' && c != b'\\')
 }
 
-/// No characters that could break a line or reorder what the owner sees. The
-/// player refuses the same ones in the names of files.
 fn valid_name(name: &str) -> bool {
-    name.len() <= MAX_NAME
-        && !name.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{61c}' | '\u{200e}' | '\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        })
+    name.len() <= MAX_NAME && !name.chars().any(is_unsafe_in_name)
 }
 
 fn valid_records(records: &[Record], next_number: u32) -> bool {
@@ -650,6 +672,10 @@ fn valid_records(records: &[Record], next_number: u32) -> bool {
             && (1..record.expires_at).contains(&record.paired_at)
             && (1..next_number).contains(&record.number)
             && valid_name(&record.name)
+            && match &record.made_for.kind {
+                Kind::Client => true,
+                Kind::Browser { at } => valid_origin(at) && at.starts_with("https://"),
+            }
             && records[..index].iter().all(|earlier| {
                 earlier.number != record.number
                     && earlier.controller_id != record.controller_id
@@ -689,7 +715,19 @@ fn encode(
                 controller_id: &record.controller_id,
                 grant_id: &record.grant_id,
                 token_digest: Hex::new(&record.token_digest),
-                control: record.control,
+                right: record.right,
+                outputs: Outputs::All,
+                browser_at: match &record.made_for.kind {
+                    Kind::Client => None,
+                    Kind::Browser { at } => Some(at),
+                },
+                claims: record.claims,
+                code_from: match record.made_for.code_from {
+                    CodeFrom::Engine => ENGINE.into(),
+                    CodeFrom::HomeAssistant => HOME_ASSISTANT.into(),
+                    CodeFrom::Client(id) => id.wire().into(),
+                },
+                used: record.used,
                 paired_at: record.paired_at,
                 expires_at: record.expires_at,
             })
@@ -732,17 +770,28 @@ pub(super) fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error>
         records: body
             .records
             .iter()
-            .map(|entry| Record {
-                number: entry.number,
-                name: entry.name.clone().into_owned(),
-                controller_id: entry.controller_id.to_owned(),
-                grant_id: entry.grant_id.to_owned(),
-                token_digest: *entry.token_digest.0,
-                control: entry.control,
-                paired_at: entry.paired_at,
-                expires_at: entry.expires_at,
+            .map(|entry| {
+                Ok(Record {
+                    number: entry.number,
+                    name: entry.name.clone().into_owned(),
+                    controller_id: entry.controller_id.to_owned(),
+                    grant_id: entry.grant_id.to_owned(),
+                    token_digest: *entry.token_digest.0,
+                    right: entry.right,
+                    made_for: MadeFor {
+                        kind: entry
+                            .browser_at
+                            .map_or(Kind::Client, |at| Kind::Browser { at: at.to_owned() }),
+                        code_from: code_from(&entry.code_from)?,
+                    },
+                    claims: entry.claims,
+                    used: entry.used,
+                    paired_at: entry.paired_at,
+                    expires_at: entry.expires_at,
+                })
             })
-            .collect(),
+            .collect::<Result<_, InvalidScope>>()
+            .map_err(|InvalidScope| Error::Damaged)?,
         wall_high_water: body.wall_high_water,
         next_number: body.next_number,
         moved: found.origin != identity.origin,

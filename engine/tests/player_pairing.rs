@@ -159,9 +159,10 @@ fn pair(new_key: bool, clock_warning: bool) -> Value {
     }}})
 }
 
-fn entry(number: u32, control: bool, paired_at: u64, expires_at: u64, latest: bool) -> Value {
+fn entry(number: u32, right: &str, paired_at: u64, expires_at: u64, latest: bool) -> Value {
     json!({
-        "number": number, "control": control, "pairedAt": paired_at,
+        "number": number, "right": right, "name": "", "claims": null,
+        "used": true, "pairedAt": paired_at,
         "expiresAt": expires_at, "latestCode": latest,
     })
 }
@@ -180,7 +181,7 @@ fn removal(number: Option<u32>, found: bool, saved: &str) -> Value {
 
 /// `unpair` first asks for the list, to say which pairing it was.
 fn unpair(id: &str, answer: &Value) -> (Option<i32>, String, String) {
-    let list = paired(&[entry(3, true, FUTURE, FUTURE, false)], &[]);
+    let list = paired(&[entry(3, "control", FUTURE, FUTURE, false)], &[]);
     run_raw(&["unpair", id], vec![line(&list), line(answer)])
 }
 
@@ -217,6 +218,13 @@ The code works once, within 5 minutes. Do not share it with anyone else.
         accepted(&["pair", "--view-only"], &answer),
         expected("It cannot control the player.")
     );
+    assert_eq!(
+        accepted(&["pair", "--setup"], &answer),
+        expected(
+            "It can also control the player, change the whole setup, pair other devices and
+remove them."
+        )
+    );
 }
 
 #[test]
@@ -249,11 +257,15 @@ fn a_wrong_clock_gives_no_code() {
 
 #[test]
 fn requests_say_what_was_asked() {
-    let cases: [(&[&str], Value); 3] = [
-        (&["pair"], json!({"command": "pair", "viewOnly": false})),
+    let cases: [(&[&str], Value); 4] = [
+        (&["pair"], json!({"command": "pair", "right": "control"})),
+        (
+            &["pair", "--setup"],
+            json!({"command": "pair", "right": "setup"}),
+        ),
         (
             &["pair", "--view-only"],
-            json!({"command": "pair", "viewOnly": true}),
+            json!({"command": "pair", "right": "view"}),
         ),
         (&["paired"], json!({"command": "paired"})),
     ];
@@ -282,9 +294,9 @@ fn requests_say_what_was_asked() {
 #[test]
 fn paired_shows_age_and_time_left() {
     let entries = [
-        entry(12, true, PAST, FUTURE, true),
+        entry(12, "control", PAST, FUTURE, true),
         // A wrong clock can cause both of these.
-        entry(3, false, FUTURE, PAST, false),
+        entry(3, "view", FUTURE, PAST, false),
     ];
     let stdout = accepted(&["paired"], &paired(&entries, &[]));
     let lines: Vec<_> = stdout.lines().collect();
@@ -306,7 +318,7 @@ fn paired_shows_none_and_thirty_two() {
     );
     let highest = u32::MAX;
     let all: Vec<_> = (0..32)
-        .map(|index| entry(highest - index, true, PAST, FUTURE, false))
+        .map(|index| entry(highest - index, "control", PAST, FUTURE, false))
         .collect();
     let stdout = accepted(&["paired"], &paired(&all, &["pairing_no_place"]));
     let rows = |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC) ");
@@ -731,9 +743,11 @@ fn wrong_arguments_show_the_right_ones() {
         (
             &[&["pair", "--view"], &["pair", "--view-only", "x"]],
             "\
-This command takes no other options than --view-only. Run one of these:
+This command takes one of two options, or none. Run one of these:
 cassist-engine player pair
 cassist-engine player pair --view-only
+cassist-engine player pair --setup
+With --setup, the device can also change the setup and remove other devices.
 ",
         ),
         (

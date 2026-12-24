@@ -153,6 +153,20 @@ const FAULTS: [Fault; 6] = [
 /// Splits every file here into several reads and writes.
 const SHORT: usize = 300;
 const GOLDEN: &str = concat!(
+    r#"{"version":3,"checksum":"197fc2aa17c01ddd53349ff5fa44de89"#,
+    r#"823f2599320cf1e8928eb18873ab5e68","#,
+    r#""body":{"origin":"https://engine.example:8443","#,
+    r#""pin":"0707070707070707070707070707070707070707070707070707070707070707","#,
+    r#""wallHighWater":10,"nextNumber":100,"records":["#,
+    r#"{"number":2,"name":"Kitchen","#,
+    r#""controllerId":"AQEBAQEBAQEBAQEBAQEBAQ","grantId":"ZWVlZWVlZWVlZWVlZWVlZQ","#,
+    r#""tokenDigest":"ababababababababababababababababababababababababababababababab01","#,
+    r#""right":"control","outputs":"all","browserAt":null,"claims":"home_assistant","#,
+    r#""codeFrom":"engine","used":true,"pairedAt":501,"expiresAt":1001}]}}"#,
+    "\n"
+);
+/// A complete file of version 2. Only our own trials ever wrote one.
+const VERSION_2: &str = concat!(
     r#"{"version":2,"checksum":"c4c3f93be8336529c0c01eed2019dab9"#,
     r#"288b143f7aa6ffcc7ea483a72ecd1269","#,
     r#""body":{"origin":"https://engine.example:8443","#,
@@ -264,7 +278,23 @@ fn record(number: u8) -> Record {
         controller_id: URL_SAFE_NO_PAD.encode([number; 16]),
         grant_id: URL_SAFE_NO_PAD.encode([number + 100; 16]),
         token_digest,
-        control: number % 2 == 1,
+        right: [Permission::Setup, Permission::Control, Permission::Read][usize::from(number % 3)],
+        made_for: MadeFor {
+            kind: if number % 2 == 1 {
+                Kind::Client
+            } else {
+                let at = "https://192.0.2.1:8443".to_owned();
+                Kind::Browser { at }
+            },
+            code_from: match number % 4 {
+                1 => CodeFrom::Engine,
+                2 => CodeFrom::HomeAssistant,
+                // Nobody has this ID, as after a removal.
+                _ => CodeFrom::Client(ControllerId([200; 16])),
+            },
+        },
+        claims: [Some(Claim::Other), Some(Claim::HomeAssistant), None][usize::from(number % 3)],
+        used: number % 2 == 1,
         paired_at: 500 + u64::from(number),
         expires_at: 1_000 + u64::from(number),
     }
@@ -349,7 +379,15 @@ fn the_largest_content_fits_without_growing_a_buffer() {
             number: u32::MAX - 1 - u32::try_from(number).unwrap(),
             // JSON escapes each of these.
             name: "\"".repeat(MAX_NAME),
-            control: false,
+            right: Permission::Control,
+            made_for: MadeFor {
+                kind: Kind::Browser {
+                    at: format!("https://{}", "o".repeat(MAX_ORIGIN - 8)),
+                },
+                code_from: CodeFrom::Client(ControllerId([255; 16])),
+            },
+            claims: Some(Claim::HomeAssistant),
+            used: false,
             paired_at: MAX_WIRE_INTEGER - 1,
             expires_at: MAX_WIRE_INTEGER,
             ..record(u8::try_from(number).unwrap())
@@ -643,7 +681,8 @@ fn a_reset_empties_any_file_that_is_ours() {
         ("damaged", Some(b"{".to_vec())),
         ("oversized", Some(vec![b' '; MAX_FILE + 1])),
         ("version 1", Some(VERSION_1.as_bytes().to_vec())),
-        ("later version", Some(br#"{"version":3}"#.to_vec())),
+        ("version 2", Some(VERSION_2.as_bytes().to_vec())),
+        ("later version", Some(br#"{"version":4}"#.to_vec())),
         ("other identity", Some(foreign)),
     ] {
         let directory = Directory::new();
@@ -752,7 +791,7 @@ fn any_truncation_or_flipped_bit_is_an_error() {
     for length in 0..good.len() {
         assert_eq!(decoded(&good[..length]), Err(Error::Damaged), "{length}");
     }
-    let version = GOLDEN.find('2').unwrap();
+    let version = GOLDEN.find('3').unwrap();
     for index in 0..good.len() {
         for bit in 0..8 {
             let mut bytes = good.to_vec();
@@ -811,12 +850,12 @@ fn a_refused_file_is_reported_and_left_alone() {
         ),
         (
             "unknown record field",
-            body(r#""control":"#, r#""extra":1,"control":"#),
+            body(r#""right":"#, r#""extra":1,"right":"#),
             Error::Damaged,
         ),
         (
             "duplicate version",
-            text(r#""version":2"#, r#""version":2,"version":2"#),
+            text(r#""version":3"#, r#""version":3,"version":3"#),
             Error::Damaged,
         ),
         (
@@ -829,7 +868,56 @@ fn a_refused_file_is_reported_and_left_alone() {
         ),
         (
             "duplicate record field",
-            body(r#""control":true"#, r#""control":true,"control":true"#),
+            body(r#""used":true"#, r#""used":true,"used":true"#),
+            Error::Damaged,
+        ),
+        // A right that this version does not know is never taken for another one.
+        (
+            "unknown right",
+            body(r#""right":"control""#, r#""right":"owner""#),
+            Error::Damaged,
+        ),
+        (
+            "no right",
+            body(r#""right":"control","#, ""),
+            Error::Damaged,
+        ),
+        (
+            "unknown outputs",
+            body(r#""outputs":"all""#, r#""outputs":[]"#),
+            Error::Damaged,
+        ),
+        (
+            "unknown claim",
+            body(r#""claims":"home_assistant""#, r#""claims":"fridge""#),
+            Error::Damaged,
+        ),
+        (
+            "unknown maker of a code",
+            body(r#""codeFrom":"engine""#, r#""codeFrom":"2""#),
+            Error::Damaged,
+        ),
+        (
+            "nothing about a browser",
+            body(r#""browserAt":null,"#, ""),
+            Error::Damaged,
+        ),
+        (
+            "nothing about claims",
+            body(r#""claims":"home_assistant","#, ""),
+            Error::Damaged,
+        ),
+        (
+            "browser at no address",
+            body(r#""browserAt":null"#, r#""browserAt":"""#),
+            Error::Damaged,
+        ),
+        (
+            "browser without TLS",
+            body(
+                r#""browserAt":null"#,
+                r#""browserAt":"http://192.0.2.1:8443""#,
+            ),
             Error::Damaged,
         ),
         (
@@ -919,8 +1007,13 @@ fn a_refused_file_is_reported_and_left_alone() {
             Error::UnsupportedVersion,
         ),
         (
+            "version 2",
+            VERSION_2.as_bytes().to_vec(),
+            Error::UnsupportedVersion,
+        ),
+        (
             "next version",
-            text(r#""version":2"#, r#""version":3"#),
+            text(r#""version":3"#, r#""version":4"#),
             Error::UnsupportedVersion,
         ),
         (
@@ -1178,7 +1271,8 @@ fn content_that_could_not_be_loaded_is_not_saved() {
     );
 
     type Change = fn(&mut Record);
-    let changes: [Change; 15] = [
+    let changes: [Change; 16] = [
+        |r| r.made_for.kind = Kind::Browser { at: String::new() },
         |r| r.number = 0,
         |r| r.number = NEXT,
         |r| r.number = record(1).number,
