@@ -51,7 +51,7 @@ class Rules(unittest.TestCase):
 
     def test_it_takes_and_refuses_the_shared_requests(self):
         for operation, sides in EXAMPLES.items():
-            if operation in ('errors', 'messages', 'sequences'):
+            if operation not in API['operations']:  # Errors, messages, sequences, and the paths of a browser.
                 continue
             part = API['operations'][operation]['request']
             for case in sides['request']['valid']:
