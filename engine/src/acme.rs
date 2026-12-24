@@ -355,10 +355,12 @@ impl Acme {
     /// This computer has another address now. Its record in the DNS follows.
     pub async fn set_address(&self, address: IpAddr) -> Result<View, Refused> {
         // The same one again must not end an attempt.
-        if std::mem::replace(&mut *lock(&self.address), address) == address {
+        if *lock(&self.address) == address {
             return Ok(self.view());
         }
-        self.ask(|answer| Command::Address(address, answer)).await
+        let answer = self.ask(|answer| Command::Address(address, answer)).await?;
+        *lock(&self.address) = address;
+        Ok(answer)
     }
 
     async fn ask(
@@ -492,6 +494,8 @@ impl Worker {
     async fn work(&mut self) {
         loop {
             let wait = self.look().await;
+            // It holds the token, and all authorities that this computer trusts.
+            *lock(&self.last_provider) = None;
             if self.has_nothing_to_do() {
                 // Not even a timer. The next command ends this.
                 return std::future::pending().await;
@@ -956,10 +960,12 @@ impl Worker {
             value: value.to_owned(),
         };
         // First the note to remove it, so that it is never forgotten.
+        let leftovers = self.stored.leftovers.iter();
+        let was_noted = leftovers.clone().any(|note| note.record == record);
         let id = self.remove_later(settings, record.clone(), None, true)?;
         self.save()?;
         let added = provider.add(&record).await;
-        if matches!(&added, Err(failure) if failure.code.is_refusal()) {
+        if !was_noted && matches!(&added, Err(failure) if failure.code.is_refusal()) {
             self.stored.leftovers.retain(|note| note.id != id);
         }
         let number = self.heard(added)?;

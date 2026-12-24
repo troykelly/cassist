@@ -114,4 +114,12 @@ with [Pebble](https://github.com/letsencrypt/pebble), which shares no code with 
 The service looks at its own certificate once a day. Nothing here touches the sound. Not
 measured: memory, and the size of the program.
 
+## Known gaps
+
+- Removing the name and setting it again forgets a wait that the authority asked for.
+- If the clock is 200 to 800 days ahead when the service starts, the engine's own
+  certificate is renewed at once, with dates that others refuse until the clock is right.
+- From about March 2028: a computer without a battery clock that always starts at the same
+  old date, after 1 January 2026, can be without network control for 10 minutes at each start.
+
 **Not tested:** a real authority, a real Cloudflare account, and a real router.
