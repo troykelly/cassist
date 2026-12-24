@@ -84,6 +84,10 @@
        }
       ]
      },
+     "setupMissing": {
+      "type": "boolean",
+      "description": "True while no paired device has the right setup."
+     },
      "right": {
       "enum": [
        "view",
@@ -114,7 +118,8 @@
     "cancelled",
     "unsupported_operation",
     "cursor_expired"
-   ]
+   ],
+   "agents": true
   },
   "changes": {
    "right": "view",
@@ -173,6 +178,10 @@
      },
      "resync": {
       "type": "boolean"
+     },
+     "setupMissing": {
+      "type": "boolean",
+      "description": "Sent with setupAt. True while no paired device has the right setup."
      }
     },
     "required": [
@@ -203,7 +212,8 @@
     "deadline_exceeded",
     "cancelled",
     "unsupported_operation"
-   ]
+   ],
+   "agents": true
   },
   "watch": {
    "right": "view",
@@ -269,6 +279,10 @@
      "more": {
       "type": "boolean"
      },
+     "setupMissing": {
+      "type": "boolean",
+      "description": "Sent with setupAt. True while no paired device has the right setup."
+     },
      "resumed": {
       "type": "boolean"
      },
@@ -323,6 +337,10 @@
      "more": {
       "type": "boolean"
      },
+     "setupMissing": {
+      "type": "boolean",
+      "description": "Sent with setupAt. True while no paired device has the right setup."
+     },
      "from": {
       "$ref": "#/defs/place"
      }
@@ -343,7 +361,8 @@
     "deadline_exceeded",
     "cancelled",
     "unsupported_operation"
-   ]
+   ],
+   "agents": true
   },
   "browse": {
    "right": "view",
@@ -442,7 +461,8 @@
     "unsupported_operation",
     "not_found",
     "cursor_expired"
-   ]
+   ],
+   "agents": true
   },
   "details": {
    "right": "view",
@@ -584,7 +604,8 @@
     "cancelled",
     "unsupported_operation",
     "not_found"
-   ]
+   ],
+   "agents": true
   },
   "log": {
    "right": "view",
@@ -713,7 +734,8 @@
     "cancelled",
     "unsupported_operation",
     "cursor_expired"
-   ]
+   ],
+   "agents": true
   },
   "apply": {
    "right": "control",
@@ -886,7 +908,8 @@
     "group_member",
     "output_unavailable",
     "not_removable"
-   ]
+   ],
+   "agents": true
   },
   "transport": {
    "right": "control",
@@ -1173,7 +1196,8 @@
     "too_large",
     "output_in_use",
     "output_unavailable"
-   ]
+   ],
+   "agents": true
   },
   "addresses": {
    "right": "setup",
@@ -1291,7 +1315,8 @@
     "deadline_exceeded",
     "cancelled",
     "unsupported_operation"
-   ]
+   ],
+   "agents": false
   },
   "allow_address": {
    "right": "setup",
@@ -1348,7 +1373,8 @@
     "address_not_needed",
     "no_capacity",
     "too_large"
-   ]
+   ],
+   "agents": false
   },
   "remove_address": {
    "right": "setup",
@@ -1404,7 +1430,8 @@
     "unsupported_operation",
     "not_found",
     "too_large"
-   ]
+   ],
+   "agents": false
   },
   "output": {
    "right": "control",
@@ -1501,7 +1528,1184 @@
     "request_id_reused",
     "outcome_unknown",
     "not_received"
-   ]
+   ],
+   "agents": true
+  },
+  "pairings": {
+   "right": "setup",
+   "title": "Show the paired devices",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "pairings": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "$ref": "#/defs/id"
+        },
+        "number": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 9007199254740991
+        },
+        "name": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/name"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "kind": {
+         "$ref": "#/defs/word",
+         "description": "client or browser."
+        },
+        "claims": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/word"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "What the device said it is. Only a claim: nothing depends on it."
+        },
+        "right": {
+         "enum": [
+          "view",
+          "control",
+          "setup"
+         ]
+        },
+        "pairedAt": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "lastUsed": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Right to about a day. Null: never used."
+        },
+        "endsAt": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "connected": {
+         "type": "boolean"
+        },
+        "isYou": {
+         "type": "boolean"
+        },
+        "saved": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/word",
+           "description": "saved; not_saved: it could come back at a restart; still_saving: the disk has not answered in time."
+          },
+          {
+           "type": "null"
+          }
+         ]
+        }
+       },
+       "required": [
+        "id",
+        "number",
+        "kind",
+        "right",
+        "pairedAt",
+        "endsAt"
+       ]
+      }
+     }
+    },
+    "required": [
+     "pairings"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/v1/router/pairings"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation"
+   ],
+   "agents": false
+  },
+  "remove_pairing": {
+   "right": "view",
+   "title": "Remove a paired device",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id",
+      "x-right": "setup for another device than this one"
+     }
+    },
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     },
+     "saved": {
+      "$ref": "#/defs/word",
+      "description": "saved; not_saved: it could come back at a restart; still_saving: the disk has not answered in time."
+     }
+    },
+    "required": [
+     "saved"
+    ]
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/pairings/remove"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "too_large"
+   ],
+   "agents": false
+  },
+  "notices": {
+   "right": "setup",
+   "title": "Show what the owner should know",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "notices": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "$ref": "#/defs/id"
+        },
+        "kind": {
+         "$ref": "#/defs/word"
+        },
+        "time": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991,
+         "description": "When Cassist noticed it."
+        },
+        "cause": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/word"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "backupAt": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          {
+           "type": "null"
+          }
+         ]
+        }
+       },
+       "required": [
+        "id",
+        "kind",
+        "time"
+       ]
+      }
+     }
+    },
+    "required": [
+     "notices"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/v1/router/notices"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation"
+   ],
+   "agents": false
+  },
+  "confirm_notice": {
+   "right": "setup",
+   "title": "Confirm a notice",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     }
+    },
+    "required": []
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/notices/confirm"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "not_found",
+    "too_large"
+   ],
+   "agents": false
+  },
+  "networks": {
+   "right": "setup",
+   "title": "Show the networks that count as home",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "networks": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "$ref": "#/defs/id"
+        },
+        "range": {
+         "type": "string"
+        },
+        "own": {
+         "type": "boolean",
+         "description": "A network of this computer. It counts by itself and cannot be removed."
+        },
+        "interface": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "addedBy": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/name"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "time": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 9007199254740991
+          },
+          {
+           "type": "null"
+          }
+         ]
+        }
+       },
+       "required": [
+        "id",
+        "range"
+       ]
+      }
+     },
+     "refused": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "range": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Null: addresses of the internet, all together."
+        },
+        "count": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 9007199254740991
+        },
+        "last": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        }
+       },
+       "required": [
+        "count",
+        "last"
+       ]
+      },
+      "maxItems": 32
+     }
+    },
+    "required": [
+     "networks",
+     "refused"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/v1/router/networks"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation"
+   ],
+   "agents": false
+  },
+  "add_network": {
+   "right": "setup",
+   "title": "Let another network count as home",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {
+     "range": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "For example 10.20.0.0/24."
+     }
+    },
+    "required": [
+     "range"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     },
+     "id": {
+      "$ref": "#/defs/id"
+     }
+    },
+    "required": [
+     "id"
+    ]
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/networks/add"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "not_a_network",
+    "network_never_allowed",
+    "no_capacity",
+    "too_large"
+   ],
+   "agents": false
+  },
+  "remove_network": {
+   "right": "setup",
+   "title": "Remove a network",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     },
+     "check": {
+      "type": "boolean",
+      "description": "Change nothing, only say who would lose the connection."
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     },
+     "connections": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+     },
+     "isYou": {
+      "type": "boolean",
+      "description": "This client itself loses its connection."
+     }
+    },
+    "required": [
+     "connections"
+    ]
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/networks/remove"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "not_found",
+    "not_removable",
+    "too_large"
+   ],
+   "agents": false
+  },
+  "certificate": {
+   "right": "setup",
+   "title": "Show the certificate for the web page",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "state": {
+      "$ref": "#/defs/word"
+     },
+     "name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "method": {
+      "anyOf": [
+       {
+        "enum": [
+         "dns",
+         "http"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "provider": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "settings": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string",
+       "maxLength": 1024
+      },
+      "propertyNames": {
+       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}(?![\\s\\S])"
+      },
+      "description": "Without the secrets."
+     },
+     "secrets": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "uniqueItems": true,
+      "description": "The keys of the secrets that are set. A secret itself is never in an answer."
+     },
+     "directory": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "root": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "customer": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "writeAddress": {
+      "type": "boolean"
+     },
+     "step": {
+      "anyOf": [
+       {
+        "$ref": "#/defs/word"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "problem": {
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "code": {
+          "$ref": "#/defs/word"
+         },
+         "message": {
+          "type": "string"
+         },
+         "next": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "code",
+         "message",
+         "next"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "address": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "addressProblem": {
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "code": {
+          "$ref": "#/defs/word"
+         },
+         "message": {
+          "type": "string"
+         },
+         "next": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "code",
+         "message",
+         "next"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "conflict": {
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "id": {
+          "$ref": "#/defs/id"
+         },
+         "name": {
+          "type": "string"
+         },
+         "type": {
+          "$ref": "#/defs/word"
+         },
+         "value": {
+          "type": "string"
+         },
+         "provider": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "name",
+         "type",
+         "value",
+         "provider"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "validUntil": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "lastRenewal": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "nextRenewal": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "nextTry": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "cleaningUp": {
+      "type": "boolean"
+     },
+     "leftBehind": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "$ref": "#/defs/id"
+        },
+        "name": {
+         "type": "string"
+        },
+        "type": {
+         "$ref": "#/defs/word"
+        },
+        "value": {
+         "type": "string"
+        },
+        "provider": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "name",
+        "type",
+        "value",
+        "provider"
+       ]
+      }
+     },
+     "url": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "ownUrl": {
+      "type": "string"
+     },
+     "providers": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "warning": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "fields": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "key": {
+            "type": "string"
+           },
+           "label": {
+            "type": "string"
+           },
+           "secret": {
+            "type": "boolean"
+           }
+          },
+          "required": [
+           "key",
+           "label"
+          ]
+         }
+        }
+       },
+       "required": [
+        "id",
+        "name",
+        "fields"
+       ]
+      }
+     },
+     "authorities": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "url": {
+         "type": "string"
+        },
+        "terms": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "test": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "name",
+        "url"
+       ]
+      }
+     }
+    },
+    "required": [
+     "state",
+     "ownUrl",
+     "providers",
+     "authorities"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/v1/router/certificate"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation"
+   ],
+   "agents": false
+  },
+  "set_certificate": {
+   "right": "setup",
+   "title": "Set the certificate for the web page",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {
+     "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+     },
+     "method": {
+      "enum": [
+       "dns",
+       "http"
+      ],
+      "description": "Left out: dns."
+     },
+     "provider": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     },
+     "settings": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string",
+       "maxLength": 1024
+      },
+      "propertyNames": {
+       "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}(?![\\s\\S])"
+      },
+      "writeOnly": true,
+      "description": "The fields that `providers` names. Secrets go only to Cassist and never come back."
+     },
+     "directory": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+     },
+     "root": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "description": "The certificate of an authority at home, in PEM."
+     },
+     "customer": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256
+       },
+       "secret": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024,
+        "writeOnly": true
+       }
+      },
+      "required": [
+       "id",
+       "secret"
+      ],
+      "additionalProperties": false
+     },
+     "writeAddress": {
+      "type": "boolean",
+      "description": "Also write the address of Cassist into the DNS."
+     },
+     "agreeTerms": {
+      "type": "boolean",
+      "description": "The own click of the owner. Never set it by yourself."
+     }
+    },
+    "required": [
+     "name"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     }
+    },
+    "required": []
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/certificate/set"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "terms_not_agreed",
+    "name_invalid",
+    "provider_unknown",
+    "field_missing",
+    "field_invalid",
+    "field_unknown",
+    "directory_invalid",
+    "root_invalid",
+    "customer_invalid",
+    "not_saved",
+    "too_large"
+   ],
+   "agents": false
+  },
+  "try_certificate": {
+   "right": "setup",
+   "title": "Try the certificate again now",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     }
+    },
+    "required": []
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/certificate/try"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "settings_lost",
+    "too_large"
+   ],
+   "agents": false
+  },
+  "remove_certificate": {
+   "right": "setup",
+   "title": "Remove the certificate",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     }
+    },
+    "required": []
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/certificate/remove"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "not_saved",
+    "too_large"
+   ],
+   "agents": false
+  },
+  "dismiss_record": {
+   "right": "setup",
+   "title": "Forget a DNS record that was left behind",
+   "description": "",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     }
+    },
+    "required": []
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/certificate/dismiss"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "not_found",
+    "not_saved",
+    "too_large"
+   ],
+   "agents": false
   }
  },
  "messages": {
@@ -1529,7 +2733,19 @@
       "router.addresses",
       "router.allow_address",
       "router.remove_address",
-      "router.output"
+      "router.output",
+      "router.pairings",
+      "router.remove_pairing",
+      "router.notices",
+      "router.confirm_notice",
+      "router.networks",
+      "router.add_network",
+      "router.remove_network",
+      "router.certificate",
+      "router.set_certificate",
+      "router.try_certificate",
+      "router.remove_certificate",
+      "router.dismiss_record"
      ]
     },
     "timeoutMs": {
@@ -1623,6 +2839,10 @@
     },
     "more": {
      "type": "boolean"
+    },
+    "setupMissing": {
+     "type": "boolean",
+     "description": "Sent with setupAt. True while no paired device has the right setup."
     },
     "from": {
      "$ref": "#/defs/place"
@@ -1856,6 +3076,71 @@
    "status": 503,
    "message": "The engine cannot answer now.",
    "next": "Try again later."
+  },
+  "not_a_network": {
+   "status": 400,
+   "message": "This is no network.",
+   "next": "Enter it like 10.20.0.0/24."
+  },
+  "network_never_allowed": {
+   "status": 409,
+   "message": "This network can never count as home.",
+   "next": "Only private networks can be added."
+  },
+  "terms_not_agreed": {
+   "status": 409,
+   "message": "The terms of the certificate authority were not accepted.",
+   "next": "Read them, and tick the box if you agree."
+  },
+  "name_invalid": {
+   "status": 400,
+   "message": "This is no complete name for the internet.",
+   "next": "Enter a name of a domain that you own, such as cassist.example.com."
+  },
+  "provider_unknown": {
+   "status": 409,
+   "message": "This DNS provider is not known here.",
+   "next": "Choose one from the list."
+  },
+  "field_missing": {
+   "status": 400,
+   "message": "This field is needed.",
+   "next": "Fill it in."
+  },
+  "field_invalid": {
+   "status": 400,
+   "message": "This value cannot be right.",
+   "next": "Copy it again, without spaces or line breaks."
+  },
+  "field_unknown": {
+   "status": 400,
+   "message": "This provider has no such field.",
+   "next": "Send only the fields that `providers` names."
+  },
+  "directory_invalid": {
+   "status": 400,
+   "message": "This is no address of a certificate authority.",
+   "next": "Enter its complete address, beginning with https://."
+  },
+  "root_invalid": {
+   "status": 400,
+   "message": "This is no certificate of an authority.",
+   "next": "Enter one in PEM format, at most 4 KiB."
+  },
+  "customer_invalid": {
+   "status": 400,
+   "message": "The customer number or its secret cannot be right.",
+   "next": "Copy both again from the website of the authority."
+  },
+  "settings_lost": {
+   "status": 409,
+   "message": "The saved settings for the certificate cannot be read.",
+   "next": "Enter them again."
+  },
+  "not_saved": {
+   "status": 503,
+   "message": "The computer that plays could not save this. Nothing was changed.",
+   "next": "Check that its disk is not full."
   }
  },
  "words": {
@@ -1999,6 +3284,62 @@
    "running",
    "suspended",
    "ended"
+  ],
+  "pairing.kind": [
+   "client",
+   "browser"
+  ],
+  "pairing.claims": [
+   "app",
+   "home_assistant",
+   "browser",
+   "agent",
+   "script",
+   "other"
+  ],
+  "saved": [
+   "saved",
+   "not_saved",
+   "still_saving"
+  ],
+  "notice.kind": [
+   "restored"
+  ],
+  "notice.cause": [
+   "backup",
+   "restore_command"
+  ],
+  "certificate.state": [
+   "self_made",
+   "working",
+   "active",
+   "renewal_failed",
+   "failed"
+  ],
+  "certificate.step": [
+   "check_token",
+   "write_record",
+   "wait_for_dns",
+   "get_certificate"
+  ],
+  "certificate.problem": [
+   "clock_wrong",
+   "no_internet",
+   "token_refused",
+   "zone_not_found",
+   "name_in_use",
+   "provider_failed",
+   "dns_slow",
+   "check_failed",
+   "not_reachable",
+   "asked_to_wait",
+   "name_refused",
+   "caa_refused",
+   "authority_refused",
+   "authority_failed",
+   "not_saved",
+   "settings_lost",
+   "no_private_address"
   ]
  },
  "warnings": {

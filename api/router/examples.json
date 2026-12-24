@@ -27,7 +27,8 @@
     {"note": "Its members are known", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_group", "connection": "connected", "members": ["out-bath"], "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
     {"note": "Another app uses the speaker, and the route stays", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "paused", "reason": "no_output", "can": ["resume", "next", "previous", "seek"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "failed", "reason": "other_app", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "waiting", "reason": "other_app"}], "setupAt": "0f3c-s1", "right": "control"}},
     {"note": "Nobody casts to Cassist now", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}, {"id": "in-cast-1", "name": "Synthetic cast input", "kind": "cast", "state": "waiting", "reason": "no_sender", "forMs": 90000, "lead": {"ms": 1000, "setBy": "learned"}, "health": {"state": "ok"}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
-    {"note": "The last page has only routes", "page": true, "body": {"engineInstance": "engine-1", "at": "0f3c-1", "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing"}, {"id": "rt-2", "from": "in-aes67-1", "to": "bus-1", "gain": -60, "state": "playing"}, {"id": "rt-3", "from": "bus-1", "to": "out-bath", "state": "playing"}], "setupAt": "0f3c-s1", "right": "control"}}
+    {"note": "The last page has only routes", "page": true, "body": {"engineInstance": "engine-1", "at": "0f3c-1", "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing"}, {"id": "rt-2", "from": "in-aes67-1", "to": "bus-1", "gain": -60, "state": "playing"}, {"id": "rt-3", "from": "bus-1", "to": "out-bath", "state": "playing"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Nobody can change the setup now", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "setupAt": "0f3c-s2", "right": "control", "setupMissing": true}}
    ],
    "invalid": [
     {"note": "A word with a capital", "rule": "schema", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "Cast", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
@@ -397,6 +398,222 @@
    "invalid": [
     {"note": "What ends is always said", "rule": "schema", "body": {}}
    ]
+  }
+ },
+ "pairings": {
+  "request": {
+   "valid": [
+    {"note": "All of them", "body": {}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"id": "p-1"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "This one, an old one without a name, and one that is not saved yet", "body": {"pairings": [{"id": "p-1", "number": 12, "name": "Synthetic phone", "kind": "client", "claims": "app", "right": "setup", "pairedAt": 1798000000000, "lastUsed": 1798000000000, "endsAt": 1798000000001, "connected": true, "isYou": true}, {"id": "p-2", "number": 3, "kind": "client", "right": "control", "pairedAt": 1798000000000, "endsAt": 1798000000001}, {"id": "p-3", "number": 4, "name": "Synthetic tablet", "kind": "browser", "claims": "browser", "right": "view", "pairedAt": 1798000000000, "endsAt": 1798000000001, "saved": "not_saved"}]}}
+   ],
+   "invalid": [
+    {"note": "What it may do is always said", "rule": "schema", "body": {"pairings": [{"id": "p-1", "number": 1, "kind": "client", "pairedAt": 1798000000000, "endsAt": 1798000000000}]}}
+   ]
+  }
+ },
+ "remove_pairing": {
+  "request": {
+   "valid": [
+    {"note": "Another device", "body": {"id": "p-2"}},
+    {"note": "This one", "body": {}}
+   ],
+   "invalid": [
+    {"note": "By its id, not by its number", "rule": "schema", "body": {"number": 3}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Out now, but not saved", "body": {"saved": "not_saved"}},
+    {"note": "It was gone already", "body": {"changed": false, "saved": "saved"}}
+   ],
+   "invalid": [
+    {"note": "Whether it is saved is always said", "rule": "schema", "body": {}}
+   ]
+  }
+ },
+ "notices": {
+  "request": {
+   "valid": [
+    {"note": "All", "body": {}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"kind": "restored"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Restored from a backup", "body": {"notices": [{"id": "n-1", "kind": "restored", "time": 1798000000000, "cause": "backup", "backupAt": 1797999999999}]}},
+    {"note": "Nothing", "body": {"notices": []}}
+   ],
+   "invalid": [
+    {"note": "When it was noticed is always said", "rule": "schema", "body": {"notices": [{"id": "n-1", "kind": "restored"}]}}
+   ]
+  }
+ },
+ "confirm_notice": {
+  "request": {
+   "valid": [
+    {"note": "I have checked this", "body": {"id": "n-1"}}
+   ],
+   "invalid": [
+    {"note": "Which one?", "rule": "schema", "body": {}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Done", "body": {}},
+    {"note": "I had already", "body": {"changed": false}}
+   ],
+   "invalid": []
+  }
+ },
+ "networks": {
+  "request": {
+   "valid": [
+    {"note": "All", "body": {}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"own": true}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "The own one, an added one, and refused devices", "body": {"networks": [{"id": "net-1", "range": "192.0.2.0/24", "own": true, "interface": "eth0"}, {"id": "net-2", "range": "198.51.100.0/24", "addedBy": "Synthetic browser", "time": 1798000000000}], "refused": [{"range": "203.0.113.0/24", "count": 3, "last": 1798000000000}, {"count": 1, "last": 1798000000000}]}}
+   ],
+   "invalid": [
+    {"note": "What was refused is always said", "rule": "schema", "body": {"networks": []}}
+   ]
+  }
+ },
+ "add_network": {
+  "request": {
+   "valid": [
+    {"note": "Another part of the house", "body": {"range": "198.51.100.0/24"}}
+   ],
+   "invalid": [
+    {"note": "Which network?", "rule": "schema", "body": {}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Joined with one that was there", "body": {"id": "net-2"}}
+   ],
+   "invalid": [
+    {"note": "Which one is it now?", "rule": "schema", "body": {}}
+   ]
+  }
+ },
+ "remove_network": {
+  "request": {
+   "valid": [
+    {"note": "Who would lose the connection?", "body": {"id": "net-2", "check": true}},
+    {"note": "Remove it", "body": {"id": "net-2"}}
+   ],
+   "invalid": [
+    {"note": "By its id, not by its range", "rule": "schema", "body": {"range": "198.51.100.0/24"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Two, and I am one of them", "body": {"changed": false, "connections": 2, "isYou": true}}
+   ],
+   "invalid": [
+    {"note": "How many is always said", "rule": "schema", "body": {}}
+   ]
+  }
+ },
+ "certificate": {
+  "request": {
+   "valid": [
+    {"note": "All", "body": {}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"name": "x"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "It works", "body": {"state": "active", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://192.0.2.10", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}]}},
+    {"note": "It waits for the DNS, and somebody else has a record there", "body": {"state": "working", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://192.0.2.10", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}], "step": "wait_for_dns", "conflict": {"name": "cassist.example.invalid", "type": "a", "value": "192.0.2.99", "provider": "Synthetic DNS"}, "leftBehind": [{"name": "cassist.example.invalid", "type": "a", "value": "192.0.2.99", "provider": "Synthetic DNS", "id": "rec-1"}]}},
+    {"note": "It could not be renewed", "body": {"state": "renewal_failed", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://192.0.2.10", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}], "problem": {"code": "token_refused", "message": "The DNS provider refused the token.", "next": "Make a new token that may edit the DNS of this domain, and enter it."}}}
+   ],
+   "invalid": [
+    {"note": "Its own address is always said", "rule": "schema", "body": {"state": "active", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}]}}
+   ]
+  }
+ },
+ "set_certificate": {
+  "request": {
+   "valid": [
+    {"note": "By DNS", "body": {"name": "cassist.example.invalid", "provider": "synthetic", "settings": {"token": "SYNTHETIC-NOT-A-TOKEN"}, "writeAddress": true, "agreeTerms": true}},
+    {"note": "The token stays as it was", "body": {"name": "music.example.invalid", "provider": "synthetic", "agreeTerms": true}}
+   ],
+   "invalid": [
+    {"note": "For which name?", "rule": "schema", "body": {"agreeTerms": true}},
+    {"note": "A certificate of more than 4 KiB", "rule": "schema", "body": {"name": "cassist.example.invalid", "root": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "It begins", "body": {}}
+   ],
+   "invalid": []
+  }
+ },
+ "try_certificate": {
+  "request": {
+   "valid": [
+    {"note": "Now", "body": {}}
+   ],
+   "invalid": [
+    {"note": "Nothing to say", "rule": "schema", "body": {"now": true}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "It tries", "body": {}},
+    {"note": "Not yet: a server asked to wait", "body": {"changed": false}}
+   ],
+   "invalid": []
+  }
+ },
+ "remove_certificate": {
+  "request": {
+   "valid": [
+    {"note": "Forget it", "body": {}}
+   ],
+   "invalid": [
+    {"note": "Nothing to say", "rule": "schema", "body": {"name": "x"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Done", "body": {}}
+   ],
+   "invalid": []
+  }
+ },
+ "dismiss_record": {
+  "request": {
+   "valid": [
+    {"note": "I deleted it myself", "body": {"id": "rec-1"}}
+   ],
+   "invalid": [
+    {"note": "Which one?", "rule": "schema", "body": {}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Forgotten", "body": {}}
+   ],
+   "invalid": []
   }
  },
  "sequences": [

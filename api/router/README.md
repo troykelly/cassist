@@ -462,7 +462,7 @@ longer *lead*). The design:
   - `control`: created inputs, buses and groups (also those of others), routes, fades, transport,
     volume.
   - `setup`: `rename` of outputs and established inputs, `leadMs` of established inputs,
-    `correctionMs`, and the hosts at home that a URL may name.
+    `correctionMs`, everything in section 12, and the hosts at home that a URL may name.
   - **`right` in the answers of `state` and `watch`** says which of the three this client has, so
     that it shows no button that would only be refused. `setup` includes `control`, and `control`
     includes `view`. If the owner changes it, the engine ends the connection, and `changes` answers
@@ -752,3 +752,61 @@ Where they and this text differ, this text counts.
 *player watch*, read `router.watch`; for `localplayer.command`, read `router.apply`,
 `router.transport` and `router.output`. Only the block after an unknown outcome does not hold:
 `requestId` takes its place.
+
+## 12. Setting up Cassist itself
+
+All of this needs the right `setup`, with the one exception named below, and `agents` is false for
+it in operations.json: **no tool for an AI agent is ever made from it.** A client learns by
+`setupAt` that something changed, and reads it again. Not built yet.
+
+**Secrets** (tokens, the secret of a customer) go only into Cassist. They are never in an answer, an
+error or the `log`; `secrets` names only which are set. `log` has the client and the `id`, never a
+name, an address or a network. These operations have no `requestId`: after a lost answer, a client
+reads what is there now.
+
+**Paired devices:** `pairings`, `remove_pairing`.
+
+- `id` is a random value, stable over a restart and a restore. `number` is the one that
+  `cassist-engine player paired` shows. It is only to show, never to remove by: after a restore it
+  can belong to another device.
+- `claims` is what the device said it is when it paired: `app`, `home_assistant`, `browser`,
+  `agent`, `script`, `other`. A display says "says it is ...".
+- Removing works at once, and open connections end. **A removal that is not on the disk yet stays in
+  the list,** with its `saved`, until it is. Sent again, it saves again.
+- **Without `id`, a client removes itself, with any right.** The connection can end before the
+  answer. A lost connection proves nothing; a refusal afterwards does. `POST /v1/browser/leave` does
+  the same for a browser and answers in the same way.
+- An `id` of another device without `setup` is `forbidden`, whether it exists or not. The last
+  device with `setup` can be removed too; a client sees that from the list and asks first.
+- **`setupMissing` is true while no device has `setup`,** for every client: after a restore, after
+  that removal, or after an update from an older store. A new code from the computer that plays
+  gives it again.
+
+**After a restore from a backup:** `notices`, `confirm_notice`. Devices keep `view` and `control`,
+but nobody has `setup` until somebody uses a new one-time code. The `id` of a notice is new for each
+restore and never comes from the backup; a confirmation counts only for the device that sends it.
+
+**Networks that count as home:** `networks`, `add_network`, `remove_network`.
+
+- Cassist closes a connection from any other network before TLS, without a word. Being at home
+  allows only to connect: every request still needs its pairing.
+- The networks of this computer count by themselves (`own`). Others are added by the owner, only
+  private ones: inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and
+  `fc00::/7`. Everything else is `network_never_allowed`. Networks that overlap are joined, and the
+  answer has the `id` of the joined one; one that is covered already is `changed: false`.
+- **Removing one ends its connections at once.** `check: true` says beforehand how many, and with
+  `isYou` whether this client is one of them. If the network of the computer itself changes,
+  connections end only after 30 seconds without it.
+- `refused` counts by network, never by address, for a day: "Devices from 10.20.0.0/24 were refused.
+  Is that one of your networks?"
+
+**The certificate for the web page:** `certificate`, `set_certificate`, `try_certificate`,
+`remove_certificate`, `dismiss_record`.
+
+- `set_certificate` replaces all settings and begins; whether it works is seen in `certificate`:
+  `state`, `step` and `problem`. `renewal_failed` means that the certificate still works.
+- `agreeTerms` is the own click of the owner and is never set beforehand.
+- `address` is what would be written into the DNS, only a private one. `conflict` is a record of
+  somebody else, which Cassist does not touch. `leftBehind` are own records that only the owner can
+  delete now.
+- The pinned key of the apps is another one and never changes with this.
