@@ -7,6 +7,7 @@
 
 Without CARD, what the browser says about its output is believed. With CARD=PIPE, the sound itself is
 measured, as it leaves for the virtual sound card (see card.py). PPM is how much too fast that card is.
+CHROMIUM is another program than `chromium`. With SANDBOX, it keeps its sandbox.
 """
 import array, http.server, json, math, operator, os, pathlib, secrets, shutil, statistics, subprocess, sys, tempfile, threading, time, urllib.parse
 
@@ -122,8 +123,9 @@ def main():
                 raise SystemExit("the engine did not start")
             time.sleep(0.05)
         url = f"http://127.0.0.1:{server.server_port}/#{urllib.parse.quote(json.dumps(settings))}"
-        browser = subprocess.Popen(["nice", "-n", os.environ.get("NICE", "19"), "chromium", "--headless=new", f"--user-data-dir={profile}", "--no-first-run",
-                                    "--disable-gpu", "--autoplay-policy=no-user-gesture-required", "--no-sandbox", url],
+        browser = subprocess.Popen(["nice", "-n", os.environ.get("NICE", "19"), os.environ.get("CHROMIUM", "chromium"), "--headless=new", f"--user-data-dir={profile}", "--no-first-run",
+                                    "--disable-gpu", "--autoplay-policy=no-user-gesture-required",
+                                    *([] if "SANDBOX" in os.environ else ["--no-sandbox"]), url],
                                    stdout=open(folder / "chromium.log", "w"), stderr=subprocess.STDOUT)
         time.sleep(5)
         before, since = cpu_seconds(browser.pid), time.monotonic()
