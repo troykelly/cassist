@@ -599,6 +599,13 @@ fn the_first_browser_gets_the_setup_and_no_second_one_does() {
         ask("pair", "", &body.to_string())
     };
     assert_eq!(enter(&repeated).0, 403);
+    // The fingerprint of the certificate, which `status` shows too.
+    let shown = fixture.status()["lan"]["fingerprint"].clone();
+    let text = fixture.client(&["pair", "--browser"]).1;
+    assert!(text.contains(shown.as_str().unwrap()), "{text}");
+    assert_eq!(enter(&code).0, 403, "a newer code ends it");
+    let (status, code) = first();
+    assert_eq!(status, Some(0));
     let (status, body) = enter(&code);
     assert_eq!(
         (status, &*body),

@@ -197,13 +197,15 @@ fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<S
                 address,
                 code,
                 expires_in_seconds,
+                fingerprint,
             }),
         ) if is_address(&address) && is_short_code(code.reveal()) => {
+            let warning = browser_warning(&address, fingerprint.as_deref());
             if *first_only {
-                aside = first_text(&address, expires_in_seconds);
+                aside = first_text(&address, expires_in_seconds, &warning);
                 format!("{}\n", code.reveal())
             } else {
-                browser_text(*right, &address, &code, expires_in_seconds)
+                browser_text(*right, &address, &code, expires_in_seconds, &warning)
             }
         }
         (Request::Paired {}, Some(LanAnswer::Paired { pairings, health })) => {
@@ -283,14 +285,38 @@ fn minutes(seconds: u64) -> String {
     }
 }
 
+/// The sentence that every Cassist program shows, word for word, with the certificate
+/// that this computer made. This is a place that nobody in the network can fake.
+fn browser_warning(address: &str, fingerprint: Option<&str>) -> String {
+    let mut text = format!(
+        "\
+Your browser will probably warn you, because it cannot check that this is really
+your Cassist. Continue only if you are at home, trust the people in your network,
+and the address is exactly {address}.
+Then look for “Advanced” or “Show Details”, then “Proceed”,
+“Continue” or “visit this website”.
+"
+    );
+    if let Some(fingerprint) = fingerprint.filter(|text| is_fingerprint(text)) {
+        let _ = write!(
+            text,
+            "To be sure, compare the SHA-256 fingerprint of the certificate:\n{fingerprint}\n"
+        );
+    }
+    text
+}
+
+const OWN_CODE_ONLY: &str = "Type a code only if you have just made one yourself.\n";
+
 /// Beside the code of the first set-up, which stands alone on standard output.
-fn first_text(address: &str, expires_in_seconds: u64) -> String {
+fn first_text(address: &str, expires_in_seconds: u64, warning: &str) -> String {
     format!(
         "\
 This code lets the first browser change everything, also the setup. Do not share it.
 Open {address} in a browser at home, and enter the code there.
 The code works once, within {}.
-",
+{OWN_CODE_ONLY}
+{warning}",
         minutes(expires_in_seconds)
     )
 }
@@ -300,9 +326,10 @@ fn browser_text(
     address: &str,
     code: &PairCode,
     expires_in_seconds: u64,
+    warning: &str,
 ) -> String {
     // Room for everything, so that growing leaves no copy of the code behind.
-    let mut text = String::with_capacity(2 * 1024);
+    let mut text = String::with_capacity(4 * 1024);
     for part in [
         "\
 A browser that you pair sees the names of your music folders and files, and what
@@ -311,11 +338,14 @@ plays.
         may(right),
         "A pairing ends 90 days after its last use.\n\nOpen this address in the browser:\n\n",
         address,
-        "\n\nThen enter this code:\n\n",
+        "\n\n",
+        warning,
+        "\nThen enter this code:\n\n",
         code.reveal(),
         "\n\nThe code works once, within ",
         &minutes(expires_in_seconds),
         ". It ends the browser code before it.\nDo not share it with anyone else.\n",
+        OWN_CODE_ONLY,
     ] {
         text.push_str(part);
     }

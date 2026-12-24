@@ -130,6 +130,9 @@ pub(super) enum LanAnswer {
         address: String,
         code: PairCode,
         expires_in_seconds: u64,
+        /// Of the certificate, as browsers show it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
     },
     Paired {
         /// Newest first.

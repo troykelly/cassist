@@ -243,7 +243,27 @@ state folder. If that folder is lost, pair those devices again.
 fn pair_browser(code: &str) -> Value {
     json!({"lan": {"pairbrowser": {
         "address": ADDRESS, "code": code, "expiresInSeconds": 300,
+        "fingerprint": fingerprint(),
     }}})
+}
+
+fn fingerprint() -> String {
+    ["AB"; 32].join(":")
+}
+
+fn browser_warning() -> String {
+    format!(
+        "\
+Your browser will probably warn you, because it cannot check that this is really
+your Cassist. Continue only if you are at home, trust the people in your network,
+and the address is exactly {ADDRESS}.
+Then look for “Advanced” or “Show Details”, then “Proceed”,
+“Continue” or “visit this website”.
+To be sure, compare the SHA-256 fingerprint of the certificate:
+{}
+",
+        fingerprint()
+    )
 }
 
 /// The installation reads the output, and shows the rest as it is.
@@ -259,7 +279,10 @@ fn the_first_setup_prints_only_the_code() {
 This code lets the first browser change everything, also the setup. Do not share it.
 Open {ADDRESS} in a browser at home, and enter the code there.
 The code works once, within 5 minutes.
-"
+Type a code only if you have just made one yourself.
+
+{}",
+            browser_warning()
         )
     );
     let (status, stdout, stderr) = run(&FIRST, &json!({"error": "not_first_setup"}));
@@ -272,6 +295,11 @@ For a code that may also change the setup, run:
 cassist-engine player pair --browser --setup
 "
     );
+    // Nothing odd reaches the terminal as a fingerprint.
+    let mut odd = pair_browser("AB2C-D3EF");
+    odd["lan"]["pairbrowser"]["fingerprint"] = "\u{1b}[2J".into();
+    let (status, _, stderr) = run(&FIRST, &odd);
+    assert!(status == Some(0) && !stderr.contains("fingerprint"));
     // A store that cannot be read is never a first set-up, and no odd code is printed.
     for answer in [
         json!({"error": "lan_failed", "reason": "pairing_store_damaged"}),
@@ -305,13 +333,16 @@ Open this address in the browser:
 
 {ADDRESS}
 
+{}
 Then enter this code:
 
 AB2C-D3EF
 
 The code works once, within 5 minutes. It ends the browser code before it.
 Do not share it with anyone else.
-"
+Type a code only if you have just made one yourself.
+",
+            browser_warning()
         )
     );
 }

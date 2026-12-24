@@ -1126,6 +1126,7 @@ impl Lan {
                 address: running.origin.clone(),
                 code,
                 expires_in_seconds: GRANT_SECS,
+                fingerprint: running.service.certificate_fingerprint(),
             })
         }))
     }
