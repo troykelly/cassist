@@ -539,11 +539,21 @@ fn a_removal_beside_a_backup_is_never_lost() {
         // A process of its own, and the removal beside it.
         let mut backup = fixture.command();
         backup.arg("backup").arg(&file);
-        backup.stdout(Stdio::null()).stderr(Stdio::null());
-        let mut backup = backup.spawn().unwrap();
-        let is_removed = fixture.client(&["unpair", &id]).0;
-        let made = backup.wait().unwrap().success();
-        assert!(made && is_removed);
+        backup.stdout(Stdio::null()).stderr(Stdio::piped());
+        let began = Instant::now();
+        let backup = backup.spawn().unwrap();
+        let (is_removed, _, unpair_said) = fixture.client(&["unpair", &id]);
+        let removal_took = began.elapsed();
+        let backup = backup.wait_with_output().unwrap();
+        let both_took = began.elapsed();
+        // Neither prints a secret there. Say which one failed, and why.
+        let backup_said = String::from_utf8_lossy(&backup.stderr);
+        assert!(
+            is_removed && backup.status.success(),
+            "round {number}\nunpair {is_removed} after {removal_took:?}: {unpair_said}\n\
+             backup {:?} after {both_took:?}: {backup_said}",
+            backup.status.code()
+        );
         // Whatever this one holds, the next one does not hold the device.
         let next = fixture.path(&format!("{number}.next"));
         assert!(fixture.client(&["backup", next.to_str().unwrap()]).0);
