@@ -30,8 +30,8 @@ pub(super) fn register(registry: &mut Registry) {
      and looks again. A `poll` or a timer gets a relative time too, and no more than 8/9 of it at once.
    - **Other clocks:** convert PTP, RTP and device times before you pass them on, with their possible
      error. ALSA can give the raw clock itself: ask for it (`SNDRV_PCM_TSTAMP_TYPE_MONOTONIC_RAW`).
-   - **JACK gives one or the other:** JACK2 the raw one or HPET, PipeWire's JACK `CLOCK_MONOTONIC`. Read its
-     time between two readings of each, take the one that agrees, and refuse if none does.
+   - **JACK:** convert none of its times, since they come from different clocks in different servers. Count
+     the frames since the beginning of its cycle (`jack_frames_since_cycle_start`), and read `RawTime` beside it.
    - **A time of `CLOCK_MONOTONIC`** becomes a raw one with `RawTime::of_monotonic`, once, right after reading.
      Never one that lies far away: a second can become a tenth of a second wrong.
    - **`broadcast_clock` still counts in `CLOCK_MONOTONIC`:** its numbers are no `RawTime`.

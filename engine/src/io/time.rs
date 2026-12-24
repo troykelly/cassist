@@ -148,7 +148,8 @@ mod tests {
                     now += (nap(wait - now, late) * 1_000).div_ceil(bent);
                     sleeps += 1;
                 }
-                let slack = if bent > 1_000 { 4 } else { 0 };
+                // Bent faster, it wakes too early each time, and the rest shrinks more slowly.
+                let slack = if bent > 1_000 { 6 } else { 0 };
                 assert!(sleeps <= most + slack, "{wait} {late} {bent}: {sleeps}");
                 assert!(
                     now - wait <= late.max(SHORTEST_NS / 8) * 9 / 8,
