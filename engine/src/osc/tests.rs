@@ -175,10 +175,10 @@ fn packets_are_found_in_a_stream() {
     // With all bytes that have a meaning in SLIP.
     let packets: [&[u8]; 3] = [b"/a\0\0", &[0xc0, 0xdb, 0xdc, 0xdd], b"/b\0\0"];
     for framing in [Framing::Size, Framing::Slip] {
-        let stream: Vec<u8> = packets
-            .iter()
-            .flat_map(|packet| framing.wrap(packet))
-            .collect();
+        let mut stream = Vec::new();
+        for packet in packets {
+            framing.wrap(packet, &mut stream);
+        }
         for size in [1, 3, stream.len()] {
             let mut unwrapper = Unwrapper::default();
             let mut found = Vec::new();

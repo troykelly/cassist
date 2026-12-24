@@ -64,6 +64,12 @@ fn message(address: &str, args: Vec<Arg<'_>>) -> Vec<u8> {
     Message { address, args }.write()
 }
 
+fn wrap(framing: Framing, packet: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    framing.wrap(packet, &mut bytes);
+    bytes
+}
+
 /// Whether it is this address with this number.
 fn says(packet: &[u8], address: &str, number: f64) -> bool {
     let bundles = parse(packet).unwrap();
@@ -153,25 +159,29 @@ fn a_forged_address_makes_no_flood() {
     let mut remote = Remote::new(&sender, true, begin);
     assert_eq!(remote.to, "[::ffff:192.168.1.20]:9000".parse().unwrap());
     let ask = message("/cassist/subscribe", vec![]);
+    // It must not come back in full.
+    let long = message(&format!("/{}", "x".repeat(60_000)), vec![]);
     let (mut sent, mut names) = (Vec::new(), 0);
     for ms in 0..12_000_u32 {
         let now = begin + Duration::from_millis(ms.into());
         remote.session.take(&ask, 0, &teller);
+        remote.session.take(&long, 0, &teller);
         while let Some(packet) = remote.next(&teller, now) {
             names += u32::from(
                 parse(&packet).unwrap()[0].messages[0]
                     .address
                     .ends_with("o7/name"),
             );
-            sent.push((ms, cost_of(&packet)));
+            // As it is on the wire with IPv4, without what is counted for safety.
+            sent.push((ms, packet.len() + 28));
         }
     }
     // At the beginning, after five seconds, and after ten.
     assert_eq!(names, 3);
     for (index, (from, _)) in sent.iter().enumerate() {
         let second = sent[index..].iter().take_while(|(at, _)| at - from < 1_000);
-        let bytes: u32 = second.map(|(_, bytes)| bytes).sum();
-        assert!(bytes <= BURST + BYTES_PER_SECOND + 100, "{bytes}");
+        let bytes: usize = second.map(|(_, bytes)| bytes).sum();
+        assert!(bytes as i64 <= BURST + BYTES_PER_SECOND + 100, "{bytes}");
     }
     // When everything changes faster than it may be told, the last values still arrive, and
     // nothing wakes this without need.
@@ -191,8 +201,19 @@ fn a_forged_address_makes_no_flood() {
             last.push(packet);
         }
     }
+    let packets = last.len();
     let volume = message("/cassist/output/o7/volume", vec![Arg::Float(50.0 / 64.0)]);
-    assert!(last.contains(&volume) && wakes < 3_000, "{wakes}");
+    assert!(last.iter().any(|packet| **packet == *volume));
+    // Each time there was something to send.
+    assert!(wakes <= packets + 3, "{wakes} {packets}");
+    // One that is longer than all that may go at once goes once, and is paid for.
+    let mut remote = Remote::new(&sender, true, begin);
+    let huge: Packet = vec![0; 60_000].into();
+    remote.outbox.extend([Arc::clone(&huge), huge]);
+    assert!(remote.next(&teller, begin).is_some() && remote.next(&teller, begin).is_none());
+    let next = remote.wakes_at().unwrap() - begin;
+    assert!(next > Duration::from_millis(900) && next < Duration::from_millis(1_000));
+    assert!(remote.next(&teller, begin + next).is_some());
 }
 
 /// Other systems have only one address of their own.
@@ -210,7 +231,7 @@ async fn whoever_is_not_allowed_gets_nothing() {
         .unwrap();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     // It is closed without a word.
-    let _ = stream.write_all(&Framing::Size.wrap(&louder)).await;
+    let _ = stream.write_all(&wrap(Framing::Size, &louder)).await;
     let mut bytes = Vec::new();
     let _ = soon(stream.read_to_end(&mut bytes)).await;
     assert!(bytes.is_empty());
@@ -228,6 +249,10 @@ async fn whoever_is_not_allowed_gets_nothing() {
     })
     .await;
     assert_eq!(*house.told.lock().unwrap(), [0.5]);
+    let nothing = stranger.try_recv(&mut [0; 9]);
+    assert_eq!(nothing.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    let nothing = feedback.try_recv(&mut [0; 9]);
+    assert_eq!(nothing.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }
 
 #[tokio::test]
@@ -236,9 +261,9 @@ async fn tcp_answers_on_the_same_connection_in_the_same_way() {
     let mut held = Vec::new();
     for framing in [Framing::Size, Framing::Slip] {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let subscribe = framing.wrap(&message("/cassist/subscribe", vec![]));
+        let subscribe = wrap(framing, &message("/cassist/subscribe", vec![]));
         let volume = if framing == Framing::Size { 0.25 } else { 0.75 };
-        let louder = framing.wrap(&message(VOLUME, vec![Arg::Float(volume)]));
+        let louder = wrap(framing, &message(VOLUME, vec![Arg::Float(volume)]));
         stream.write_all(&subscribe).await.unwrap();
         stream.write_all(&louder).await.unwrap();
         let mut unwrapper = Unwrapper::default();
@@ -262,7 +287,7 @@ async fn tcp_answers_on_the_same_connection_in_the_same_way() {
     // There is a limit, and a place is free again after that.
     while held.len() < MAX_CONNECTIONS {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let ask = Framing::Size.wrap(&message("/cassist/state", vec![]));
+        let ask = wrap(Framing::Size, &message("/cassist/state", vec![]));
         let _ = stream.write_all(&ask).await;
         if matches!(soon(stream.read(&mut [0; 4])).await, Ok(1..)) {
             held.push(stream);

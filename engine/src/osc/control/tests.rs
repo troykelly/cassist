@@ -70,17 +70,17 @@ fn house() -> Arc<House> {
     })
 }
 
-fn take(session: &mut Session, packet: &[u8], house: &Arc<House>) -> Vec<Vec<u8>> {
+fn take(session: &mut Session, packet: &[u8], house: &Arc<House>) -> Vec<Packet> {
     session.take(packet, NOW, &teller(house));
     session.answer(&teller(house), true)
 }
 
-fn run_due(session: &mut Session, now: u64, house: &Arc<House>) -> Vec<Vec<u8>> {
+fn run_due(session: &mut Session, now: u64, house: &Arc<House>) -> Vec<Packet> {
     session.run_due(now, &teller(house));
     session.answer(&teller(house), true)
 }
 
-fn news(session: &mut Session, house: &Arc<House>) -> Vec<Vec<u8>> {
+fn news(session: &mut Session, house: &Arc<House>) -> Vec<Packet> {
     session.notice();
     session.answer(&teller(house), true)
 }
@@ -94,8 +94,8 @@ fn session() -> Session {
 }
 
 /// What came back, as `address value value`.
-fn shown(answers: &[Vec<u8>]) -> Vec<String> {
-    let show = |packet: &Vec<u8>| {
+fn shown(answers: &[Packet]) -> Vec<String> {
+    let show = |packet: &Packet| {
         let bundles = parse(packet).unwrap();
         let message = &bundles[0].messages[0];
         let values = message.args.iter().map(|arg| match arg {
@@ -409,12 +409,19 @@ fn one_packet_gets_the_state_once() {
     assert_eq!(ask(&[state, subscribe, state, subscribe]), once);
     let refused = ask(&["/cassist/input/player/play"; 100]);
     assert_eq!(refused.len(), 1);
+    // Nor does it send back all of a long address, but whole characters.
+    let long = format!("/{}", "\u{e4}".repeat(9_000));
+    let refused = ask(&[&long]);
+    assert_eq!(
+        refused[0].len(),
+        "/cassist/error '' 'not_allowed'".len() + 255
+    );
     // With what changed in between, but nothing twice.
     let louder = write("/cassist/output/kitchen/volume", vec![Arg::Float(0.75)]);
     let mut packet = bundle(1, &[state, subscribe]);
     for part in [louder, write(subscribe, vec![]), write(state, vec![])] {
         packet.extend((part.len() as u32).to_be_bytes());
-        packet.extend(part);
+        packet.extend(&*part);
     }
     let mut session = Session::new(Access::Control, false);
     let told = shown(&take(&mut session, &packet, &house));
@@ -474,7 +481,7 @@ fn bundle(time: u64, addresses: &[&str]) -> Vec<u8> {
     for address in addresses {
         let message = write(address, vec![]);
         bytes.extend((message.len() as u32).to_be_bytes());
-        bytes.extend(message);
+        bytes.extend(&*message);
     }
     bytes
 }

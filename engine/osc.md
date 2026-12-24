@@ -10,8 +10,8 @@ SLIP (version 1.1). Cassist answers in the way that the other side uses.
 
 > **Anybody in the same network can listen or pretend to be an allowed sender. Use it only in a network you trust.**
 
-Over UDP, a device in your network can pretend to be your controller: it can then see what Cassist tells and, if that
-controller has `control`, change the volume, the music and the routes. Over TCP it cannot pretend that.
+Over UDP, a device in your network can pretend to be your controller. If that controller has `control`, the device can
+then change the volume, the music and the routes. Over TCP it cannot pretend that.
 
 ## Setting it up
 

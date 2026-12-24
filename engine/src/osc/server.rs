@@ -4,7 +4,7 @@
 //! settings has to say so.
 
 use super::{
-    control::{Access, Router, Session, Teller},
+    control::{Access, Packet, Router, Session, Teller},
     Framing, Unwrapper, MAX_PACKET,
 };
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
@@ -38,10 +38,13 @@ const RECEIVE_BYTES: usize = 4_096;
 /// Then it gets the whole state only so often, and never more bytes in a second than this,
 /// with those of the network, and so many more after a silence.
 const ALL_EVERY: Duration = Duration::from_secs(5);
-const BYTES_PER_SECOND: u32 = 64 * 1_024;
-const BURST: u32 = 16 * 1_024;
-/// Of IPv4 and UDP, for each packet.
-const HEADERS: u32 = 28;
+const BYTES_PER_SECOND: i64 = 64 * 1_024;
+const BURST: i64 = 16 * 1_024;
+/// Of IPv6 and UDP, which is more than with IPv4, for each part of a packet.
+const HEADERS: usize = 48;
+const PART: usize = 1_400;
+/// The allowance is counted so finely that nothing is lost, however often it is asked for.
+const UNITS: i64 = 1_000_000_000;
 
 /// One other computer that may send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,9 +100,10 @@ struct Remote {
     to: SocketAddr,
     session: Session,
     /// Not sent yet. As long as something is here, nothing is added.
-    outbox: VecDeque<Vec<u8>>,
-    /// Bytes that may be sent now, as of this time.
-    allowance: u32,
+    outbox: VecDeque<Packet>,
+    /// What may be sent, as of this time, in bytes times `UNITS`. Below zero after a packet
+    /// that was longer than the burst.
+    allowance: i64,
     counted: Instant,
     answered: Option<Instant>,
     told_all: Option<Instant>,
@@ -117,7 +121,7 @@ impl Remote {
             to: SocketAddr::from((reachable, sender.feedback_port)),
             session: Session::new(sender.access, sender.with_titles),
             outbox: VecDeque::new(),
-            allowance: BURST,
+            allowance: BURST * UNITS,
             counted: now,
             answered: None,
             told_all: None,
@@ -125,7 +129,7 @@ impl Remote {
     }
 
     /// The next packet that may be sent now.
-    fn next(&mut self, teller: &Teller, now: Instant) -> Option<Vec<u8>> {
+    fn next(&mut self, teller: &Teller, now: Instant) -> Option<Packet> {
         if self.outbox.is_empty() && self.answer_at().is_some_and(|at| at <= now) {
             let tells_all = self.session.wants_all() && self.all_at().is_none_or(|at| at <= now);
             self.outbox.extend(self.session.answer(teller, tells_all));
@@ -135,15 +139,15 @@ impl Remote {
             }
         }
         let cost = cost_of(self.outbox.front()?);
+        // After a second it is full, whatever it was.
         let since = now.saturating_duration_since(self.counted);
-        let more = since.as_micros() * u128::from(BYTES_PER_SECOND) / 1_000_000;
-        // What is less than a byte is not lost.
-        if more > 0 {
-            let more = u32::try_from(more).unwrap_or(BURST);
-            self.allowance = self.allowance.saturating_add(more).min(BURST);
-            self.counted = now;
+        let since = since.min(Duration::from_secs(10)).as_nanos() as i64;
+        self.allowance = (self.allowance + since * BYTES_PER_SECOND).min(BURST * UNITS);
+        self.counted = now;
+        if self.allowance < cost.min(BURST * UNITS) {
+            return None;
         }
-        self.allowance = self.allowance.checked_sub(cost)?;
+        self.allowance -= cost;
         self.outbox.pop_front()
     }
 
@@ -168,18 +172,16 @@ impl Remote {
         let Some(packet) = self.outbox.front() else {
             return self.answer_at();
         };
-        let missing = cost_of(packet).saturating_sub(self.allowance);
-        // A little more, so that it is surely enough.
-        let wait = Duration::from_secs(1) * (missing + 1) / BYTES_PER_SECOND;
-        Some(self.counted + wait)
+        let missing = cost_of(packet).min(BURST * UNITS) - self.allowance;
+        let wait = missing.max(0) as u64 / BYTES_PER_SECOND as u64 + 1;
+        Some(self.counted + Duration::from_nanos(wait))
     }
 }
 
-/// A packet that is longer than any that is made here could never be sent, so it costs only
-/// what there can be.
-fn cost_of(packet: &[u8]) -> u32 {
-    let length = u32::try_from(packet.len()).unwrap_or(BURST);
-    length.saturating_add(HEADERS).min(BURST)
+/// In the units of the allowance.
+fn cost_of(packet: &[u8]) -> i64 {
+    let bytes = packet.len() + (packet.len() / PART + 1) * HEADERS;
+    bytes as i64 * UNITS
 }
 
 async fn until(time: Option<Instant>) {
@@ -332,6 +334,7 @@ async fn serve(
     let mut unwrapper = Unwrapper::default();
     let mut bytes = [0; RECEIVE_BYTES];
     let mut next_news = Instant::now();
+    let mut out = Vec::new();
     loop {
         let mut is_lost = false;
         tokio::select! {
@@ -357,8 +360,13 @@ async fn serve(
         let framing = unwrapper.framing().unwrap_or(Framing::Size);
         // Nobody can forge the address of a connection.
         let answers = session.answer(teller, true);
-        let all: Vec<u8> = answers.iter().flat_map(|one| framing.wrap(one)).collect();
-        timeout(WRITE_LIMIT, stream.write_all(&all)).await??;
+        out.clear();
+        for answer in &answers {
+            framing.wrap(answer, &mut out);
+        }
+        if !out.is_empty() {
+            timeout(WRITE_LIMIT, stream.write_all(&out)).await??;
+        }
         if is_lost {
             return Ok(());
         }

@@ -310,8 +310,8 @@ pub enum Framing {
 }
 
 impl Framing {
-    pub fn wrap(self, packet: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(packet.len() + 8);
+    /// Adds a packet to what is sent.
+    pub fn wrap(self, packet: &[u8], bytes: &mut Vec<u8>) {
         match self {
             Self::Size => {
                 bytes.extend((packet.len() as u32).to_be_bytes());
@@ -329,7 +329,6 @@ impl Framing {
                 bytes.push(END);
             }
         }
-        bytes
     }
 }
 

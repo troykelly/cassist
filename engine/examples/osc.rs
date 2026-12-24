@@ -9,18 +9,20 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 struct House {
-    state: Mutex<State>,
+    /// Another one after each change.
+    state: Mutex<Arc<State>>,
     news: watch::Sender<u64>,
 }
 
 impl Router for House {
     fn state(&self) -> Arc<State> {
-        Arc::new(self.state.lock().expect("no panic").clone())
+        Arc::clone(&self.state.lock().expect("no panic"))
     }
 
     fn apply(&self, command: Command) -> Result<(), &'static str> {
         println!("{command:?}");
         let mut state = self.state.lock().expect("no panic");
+        let state = Arc::make_mut(&mut state);
         match command {
             Command::Transport { input, action } => {
                 let mut inputs = state.inputs.iter_mut();
@@ -105,7 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let (news, heard) = watch::channel(0);
     let house = Arc::new(House {
-        state: Mutex::new(state),
+        state: Mutex::new(Arc::new(state)),
         news,
     });
     let server = Server::bind(port.parse()?, vec![sender])?;

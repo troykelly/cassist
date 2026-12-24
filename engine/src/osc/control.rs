@@ -16,6 +16,8 @@ const MAX_MATCHES: usize = 64;
 /// Memory for messages that wait for their time, and for how long at most, in seconds.
 const MAX_LATER_BYTES: usize = 64 * 1024;
 const MAX_AHEAD: u64 = 60;
+/// Bytes of an address that is told back.
+const MAX_TOLD: usize = 256;
 /// In tenths of a decibel.
 const GAIN: std::ops::RangeInclusive<f64> = -900.0..=120.0;
 const MAX_FADE_SECONDS: f64 = 600.0;
@@ -123,6 +125,8 @@ pub enum Command {
 
 /// The one place in the engine that carries out commands.
 pub trait Router: Send + Sync {
+    /// The same one again as long as nothing has changed, so that nobody makes anything of it
+    /// twice.
     fn state(&self) -> Arc<State>;
     /// Takes it, or refuses it with a word such as `output_busy`. Must not wait for a device.
     fn apply(&self, command: Command) -> Result<(), &'static str>;
@@ -136,14 +140,16 @@ pub enum Access {
 }
 
 type Value = Vec<Arg<'static>>;
+/// Shared by all who get it.
+pub type Packet = Arc<[u8]>;
 
 /// Everything that can be told about one state. Made once for all who listen, with each
 /// message as it is sent.
 #[derive(Default)]
 struct Told {
     /// By address. Titles are apart, for those who may not have them.
-    packets: BTreeMap<String, Vec<u8>>,
-    titles: BTreeMap<String, Vec<u8>>,
+    packets: BTreeMap<String, Packet>,
+    titles: BTreeMap<String, Packet>,
 }
 
 /// Keeps what was made for the state that is there now.
@@ -187,9 +193,10 @@ pub struct Session {
     /// What it was told last, whether it subscribed or only asked once.
     told: Option<Arc<Told>>,
     /// The first one since the last answer.
-    refusal: Option<Vec<u8>>,
+    refusal: Option<Packet>,
     /// Bundles that are not due yet, the earliest first, with their size in memory.
     later: VecDeque<Later>,
+    later_bytes: usize,
 }
 
 struct Later {
@@ -200,9 +207,9 @@ struct Later {
 
 /// What has to be told to somebody who knows the first ones.
 fn changes(
-    told: &BTreeMap<String, Vec<u8>>,
-    packets: &BTreeMap<String, Vec<u8>>,
-    out: &mut Vec<Vec<u8>>,
+    told: &BTreeMap<String, Packet>,
+    packets: &BTreeMap<String, Packet>,
+    out: &mut Vec<Packet>,
 ) {
     let gone = told
         .keys()
@@ -225,6 +232,7 @@ impl Session {
             told: None,
             refusal: None,
             later: VecDeque::new(),
+            later_bytes: 0,
         }
     }
 
@@ -272,9 +280,8 @@ impl Session {
     }
 
     fn keep(&mut self, due: u64, messages: &[Message<'_>]) {
-        let bytes = messages.iter().map(bytes_of).sum();
-        let waiting: usize = self.later.iter().map(|later| later.bytes).sum();
-        if waiting + bytes > MAX_LATER_BYTES {
+        let bytes = size_of::<Later>() + messages.iter().map(bytes_of).sum::<usize>();
+        if self.later_bytes + bytes > MAX_LATER_BYTES {
             self.refuse("", "too_many");
             return;
         }
@@ -287,6 +294,7 @@ impl Session {
             bytes,
             messages: messages.collect(),
         };
+        self.later_bytes += bytes;
         let at = self.later.partition_point(|other| other.due <= due);
         self.later.insert(at, later);
     }
@@ -295,6 +303,7 @@ impl Session {
     pub fn run_due(&mut self, now: u64, teller: &Teller) {
         while self.next_due().is_some_and(|due| due <= now) {
             let later = self.later.pop_front().expect("one is due");
+            self.later_bytes -= later.bytes;
             for (address, args) in later.messages {
                 self.run(&address, &args, teller.router());
             }
@@ -302,6 +311,12 @@ impl Session {
     }
 
     fn refuse(&mut self, address: &str, reason: &str) {
+        // No address here is longer. A long one would only make a flood of its own.
+        let mut end = address.len().min(MAX_TOLD);
+        while !address.is_char_boundary(end) {
+            end -= 1;
+        }
+        let address = &address[..end];
         self.refusal.get_or_insert_with(|| {
             let args = vec![text(address), text(reason)];
             write("/cassist/error", args)
@@ -310,7 +325,7 @@ impl Session {
 
     /// All that there is to say now: a refusal, and the whole state if it was asked for and
     /// `may_tell_all`, or else what has changed.
-    pub fn answer(&mut self, teller: &Teller, may_tell_all: bool) -> Vec<Vec<u8>> {
+    pub fn answer(&mut self, teller: &Teller, may_tell_all: bool) -> Vec<Packet> {
         let mut packets = Vec::from_iter(self.refusal.take());
         let tells_all = self.wants_all && may_tell_all;
         if !tells_all && !self.has_changes() {
@@ -390,8 +405,8 @@ fn owned(arg: &Arg<'_>) -> Arg<'static> {
     }
 }
 
-fn write(address: &str, args: Value) -> Vec<u8> {
-    Message { address, args }.write()
+fn write(address: &str, args: Value) -> Packet {
+    Message { address, args }.write().into()
 }
 
 fn text(text: &str) -> Arg<'static> {
