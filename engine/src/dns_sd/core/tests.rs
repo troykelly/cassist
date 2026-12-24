@@ -1642,6 +1642,9 @@ enum Stream {
     LostSound,
     /// The same, and it is asked to play when the network is back, or hears sound again.
     AskedToPlay,
+    /// The same without a person: it keeps the last known address and tries it again, with
+    /// pauses that double from 2 s up to 60 s. The first answer is the sign.
+    TriesKnownAddress,
 }
 
 /// A switch restarts and no card notices. How long after its return a service is found
@@ -1671,8 +1674,16 @@ fn back_after(away: u64, others: bool, person: bool, stream: Stream) -> u64 {
     if person {
         lan.cores[1].search_again(back);
     }
+    let (mut try_at, mut pause) = (11_000, 2 * SECOND);
+    while stream == Stream::TriesKnownAddress && try_at < back {
+        try_at += pause;
+        pause = (pause * 2).min(60 * SECOND);
+    }
     let mut waited = 0;
     while lan.cores[1].found(browse).is_empty() {
+        if stream == Stream::TriesKnownAddress && (try_at..try_at + SECOND).contains(&lan.now) {
+            lan.cores[1].look_for(1, lan.now);
+        }
         waited += 1;
         assert!(waited < 8_000, "away {away} s");
         if others && waited % 60 == 3 {
@@ -1687,7 +1698,7 @@ fn back_after(away: u64, others: bool, person: bool, stream: Stream) -> u64 {
 
 #[test]
 fn services_come_back_after_the_network_was_away() {
-    let mut worst = [(0, 0); 5];
+    let mut worst = [(0, 0); 6];
     let mut away = 60;
     while away < 20_000 {
         let found = [
@@ -1696,8 +1707,9 @@ fn services_come_back_after_the_network_was_away() {
             back_after(away, false, true, Stream::None),
             back_after(away, false, false, Stream::LostSound),
             back_after(away, false, false, Stream::AskedToPlay),
+            back_after(away, false, false, Stream::TriesKnownAddress),
         ];
-        println!("away {away} s: alone, others, person, lost sound, asked to play: {found:?}");
+        println!("away {away} s: alone, others, person, lost sound, asked to play, tries known address: {found:?}");
         for (worst, found) in worst.iter_mut().zip(found) {
             *worst = (*worst).max((found, away));
         }
@@ -1723,9 +1735,14 @@ fn services_come_back_after_the_network_was_away() {
             found[4] <= if waits { 60 } else { 2 },
             "asked to play: {found:?} after {away}"
         );
+        // The pause, and after an outage of about two minutes the limit of one search a minute.
+        assert!(
+            found[5] <= if waits { 120 } else { 62 },
+            "known address: {found:?} after {away}"
+        );
         away += if away < 320 { 7 } else { away / 4 };
     }
-    println!("WORST (seconds, away): alone, others, person, lost sound, asked to play: {worst:?}");
+    println!("WORST (seconds, away): alone, others, person, lost sound, asked to play, tries known address: {worst:?}");
 }
 
 fn times_asked(
