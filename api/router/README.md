@@ -317,7 +317,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - **One place for each book, for the whole home,** also after a restart. `play` begins there;
     after a break of more than a minute, 5 seconds earlier; `resume` goes on exactly. It is the
     place that was heard, not the one that was prepared, and moves only after 3 seconds at a new
-    place. A crash loses at most about 30 seconds. A book heard to its last 30 seconds begins anew.
+    place, or with a `stop` after a jump. A crash loses at most about 30 seconds. A book heard to
+    its last 30 seconds begins anew.
   - If somebody listened on in another app of the library, that place counts. The library is told
     nothing.
   - **A far jump** leads more than 1 minute away from the last place where at least 1 minute was
@@ -409,7 +410,7 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - With an old `engineInstance`: `outcome_unknown`.
   - **`ask: true`** only asks, and nothing is done: the first answer, `still_working`, or
     `not_received`, which means that it never arrived. After `not_received`, a repeat needs a
-    greater `ageMs` than the question; anything else was sent before it: `cancelled`.
+    greater `ageMs` than the question; anything else was sent before it: `cancelled`, also a `stop`.
   - **A client repeats by itself only within 10 seconds of the person's action** (without a person,
     as in an automation: of the first try), with the same id, content and `engineInstance`, as the
     same paired client and on the same way: never first at home and then through the cloud. Music
@@ -423,16 +424,19 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 
     | Command | What counts as newer |
     | --- | --- |
-    | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `cancel_preparing`, `crossfade`, and what begins a route, also with `setGroup` | One of these, or `pause`, `stop` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
+    | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `crossfade`, and what begins a route, also with `setGroup` | One of these, or `pause`, `stop`, `cancel_preparing` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
     | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle` | The same value of the same output, route or player; for a group, of one of its rooms |
-    | **`stop`, `pause`, `unroute`, a `setRoutes` with an empty list, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
+    | **`stop`, `pause`, `cancel_preparing`, `unroute`, `remove`, a `setRoutes` that begins no route, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
 
     - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. **In the
       first row, a wish of another client from up to 5 seconds before counts too,** because it may
       have been on its way: in doubt it is silent.
     - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
       group, and the known members of a Google speaker group and that group itself.
-    - Above 10,000 it only asks, except for the last row.
+    - Greater and smaller: than the present value when it arrives; for a group, than the volume of
+      the group. A list counts by its strictest row.
+    - Above 10,000 it only asks, except for the last row. That is no leave to repeat for longer: 10
+      seconds hold for a client in every row.
     - **What stays, until each command says when it was sent (the next step):** a request that is
       stuck in the network does not know its delay. If it still arrives, it is carried out, also
       after somebody's `stop`.
