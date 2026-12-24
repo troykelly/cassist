@@ -15,6 +15,7 @@ import microphone
 from microphone import CHIRP, RATE
 
 ALONE = 23  # Seconds until the second speaker joins.
+AFTER = 20
 
 
 def room(seconds, second_ms, *, joins=ALONE, stops=None, start=700, levels=(0.3, 0.2),
@@ -23,8 +24,9 @@ def room(seconds, second_ms, *, joins=ALONE, stops=None, start=700, levels=(0.3,
     with its correction and its longer way. `echoes` has for each speaker (delay in ms, part of
     its direct sound, from which second on). `louder`: from which second on the first speaker plays
     how much louder. `ppm`: how much faster the recorder runs. The second one stops 20 s before
-    the end."""
+    `seconds`. Then 20 s more follow, in which the first one plays alone."""
     stops = seconds - 20 if stops is None else stops
+    seconds += AFTER if seconds > ALONE else 0
     generator = random.Random(seed)
     # The same two seconds of noise again and again: that is much faster to make.
     sound = array('h', (round(generator.gauss(0, noise)) for _ in range(2 * RATE)))
@@ -58,7 +60,7 @@ def reverberation(strength, seed=3):
 
 def run(sound, distances=(100, 100)):
     # Until just before the chirps that are kept whole, and then the second one stops.
-    minutes = (len(sound) / RATE - 20 - ALONE - 2 - 13) / 60
+    minutes = (len(sound) / RATE - AFTER - 20 - ALONE - 2 - 13) / 60
     found = microphone.measure(io.BytesIO(sound.tobytes()), 200, minutes)
     return microphone.evaluate(found[0], distances, 3, 20, *found[1:])
 
@@ -170,7 +172,7 @@ class Microphone(unittest.TestCase):
             # The second one is there, but 20 ms late, and an echo takes its place.
             ('hidden behind an echo', room(68, lambda _: 120, levels=(0.3, 0.05),
                                            echoes=(((100, 0.05), (100, 0.4, 25)), ()))),
-            ('does not stop', room(68, lambda _: 100, stops=68)),
+            ('does not stop', room(68, lambda _: 100, stops=88)),
         ):
             with self.subTest(name):
                 self.refuse(sound)
@@ -218,6 +220,21 @@ class Microphone(unittest.TestCase):
             sound[at] += round(generator.gauss(0, 200))
         self.check(run(sound), 0.35, 0.3)
 
+    def test_a_few_wrong_chirps_in_a_minute_are_not_hidden_by_the_others(self):
+        # For six chirps the correction is gone, and an echo of the second speaker takes its place.
+        sound = room(90, lambda number: 0.15 if 34 <= number < 40 else 100,
+                     levels=(0.3, 0.3), echoes=((), ((99.85, 0.9, 34.5, 42.2),)))
+        result = run(sound)
+        self.assertGreater(result['not_heard'][1], 4)
+        self.assertNotEqual(result['limits']['never'], 'kept')
+
+    def test_a_fan_that_starts_costs_no_proof(self):
+        sound = room(90, lambda _: 100.4)
+        generator = random.Random(9)
+        for at in range(40 * RATE, len(sound)):
+            sound[at] += round(generator.gauss(0, 200))
+        self.assertTrue(run(sound)['second_speaker_proved_by_its_stop'])
+
     def test_only_a_real_stop_proves_anything(self):
         # Until second 48 as if the second one were there, and then something else than a stop.
         two = (0.3, 0.3)
@@ -226,10 +243,10 @@ class Microphone(unittest.TestCase):
                 echoes=(((100, 0.5, 24, 48), (100, 0.125, 48)), ()))),
             ('turned down', room(68, lambda _: 100, levels=two, stops=48, echoes=(
                 ((100, 0.25, 48),), ()))),
-            ('the first one turned up', room(68, lambda _: 100, stops=68, louder=(48, 4),
+            ('the first one turned up', room(68, lambda _: 100, stops=88, louder=(48, 4),
                                              levels=(0.1, 0.1))),
             ('jumps', room(68, lambda _: 100, stops=48, echoes=(((105, 1, 48),), ()))),
-            ('the first one stops', room(68, lambda _: 100, stops=68, louder=(48, 0))),
+            ('the first one stops', room(68, lambda _: 100, stops=88, louder=(48, 0))),
         ):
             with self.subTest(name):
                 self.refuse(sound)

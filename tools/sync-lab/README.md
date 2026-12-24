@@ -195,8 +195,9 @@ takes for which speaker: check that. `--celsius` is the temperature, 20 if left 
 `no result`, it says why, and there is no result file: begin again with step 5. After `read`, the
 recording is then still there. It is sound from your room, so delete it once you do not need it.
 
-**On a slow computer,** record first, and look at the clock for steps 6 and 7: 25 seconds alone, then
-both for at least 64 minutes, then the first one alone for a minute. End the recording with Ctrl+C.
+**On a slow computer,** `listen` may not keep up, and says so. It was never tried on a small one.
+Then record first, and look at the clock for steps 6 and 7: 25 seconds alone, then
+both for at least 64 minutes, then the first one alone for three minutes. End the recording with Ctrl+C.
 
 ```sh
 arecord -D plughw:CARD=mic -f S16_LE -r 48000 -c 1 recording.wav
@@ -224,12 +225,15 @@ loosened after one:**
 - **Check yourself that the speakers are not swapped.** If the one with the correction plays first,
   and the other is truly 200 ms late, that sounds exactly like a perfect run.
 - **What is checked during the whole hour:** nothing new may be heard before the second speaker, back to
-  600 ms before the first one; the first one must sound as it does alone; and a chirp of the second
-  one that is twice as loud or half as loud as just before its stop counts as not heard.
+  600 ms before the first one. In each minute, and roughly in each chirp, the first one must sound as it
+  does alone. A chirp of the second one that is twice as loud or half as loud as just before its stop
+  counts as not heard.
 - **Wrong cases that can stay hidden:** something more than 600 ms before the first speaker; and a
-  missing correction, if the second speaker is also so much quieter that the first one hides it, and
-  has an echo after just 100 ms. Listening as in step 2 shows the second one. Set both to about the
-  same volume.
+  missing correction, if the second speaker is also less than a fifth as loud as the first one, and has
+  an echo after just 100 ms. Listening as in step 2 shows the second one. Set both to about the same
+  volume.
+- **A good run can fail too,** and then it must be repeated: walk about as little as possible, switch off
+  fans, and after the stop let the first speaker play on until the result appears.
 - **A chirp that was not heard from both counts as failed,** and then `never` cannot be `kept`: nobody
   knows how late it was. `p50` to `largest` are only from those that were heard from both.
 - **The uncertainty** is 0.5 ms for the chirp, which is an estimate, plus the error of both distances:

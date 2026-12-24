@@ -52,16 +52,18 @@ ECHO_MOVES = RATE // 1000  # An echo can move by 1 ms, for example if somebody w
 BEFORE_STOP = 10  # So many are kept whole just before the second one is to stop.
 BEFORE_MOST = 60  # They must be found among so many.
 STOP_CHIRPS = 300  # It must stop within so many after that.
-STOPPED = 15  # Gone in so many in a row, it has stopped.
+STOPPED = 30  # Gone in so many in a row, it has stopped.
 # What is compared then, around the first speaker. The chirps before and after lie outside.
 WIDE = range(-600 * RATE // 1000, 200 * RATE // 1000)
 # Before that, the chirps of the second speaker before this one can still echo.
 QUIET_AGAIN = 400 * RATE // 1000
-# The power of the first speaker at each of these frequencies may differ by so much from what it is
-# without the second one. Two chirps at nearly the same time always make some of them stronger or
-# weaker, wherever both lie.
-SAME = 1.3
+# The power of the first speaker at each of these frequencies, compared with what it is without
+# the second one. Two chirps at nearly the same time always make some of them stronger or weaker,
+# wherever both lie. By measurement, 1.5 finds a second one down to a fifth of the loudness.
+SAME = 1.5
 TONES = range(3000, 7000, 130)
+# One chirp alone is less exact: it may be further off, and at so many frequencies.
+SAME_ONE, STRANGE_TONES = 3, 3
 MINUTE = 60  # So many chirps are compared at once.
 ALIKE = 2  # The second speaker may be so much louder or quieter than just before it stopped.
 VANISHED = 1.5  # So much louder before the stop than after it.
@@ -117,15 +119,17 @@ TURNS = {}
 
 def fft(values):
     size = len(values)
-    if size == 1:
-        return values
+    if size == 4:
+        a, b, c, d = values
+        p, q, r, s = a + c, a - c, b + d, (b - d) * 1j
+        return [p + r, q - s, p - r, q + s]
     turns = TURNS.get(size)
     if turns is None:
         turns = TURNS[size] = [complex(math.cos(math.tau * at / size), -math.sin(math.tau * at / size))
                                for at in range(size // 2)]
     even = fft(values[::2])
-    odd = [turn * value for turn, value in zip(turns, fft(values[1::2]))]
-    return [a + b for a, b in zip(even, odd)] + [a - b for a, b in zip(even, odd)]
+    odd = list(map(operator.mul, turns, fft(values[1::2])))
+    return [*map(operator.add, even, odd), *map(operator.sub, even, odd)]
 
 
 class Filtered:
@@ -207,14 +211,30 @@ WAVES = [[cmath.exp(-1j * math.tau * tone * at / RATE) for at in range(CHIRP + R
 
 
 def powers(sound):
-    """Of a chirp and what follows it within 5 ms, at each of `TONES`. A shift of the sound by a
-    part of a frame does not change them."""
+    """Of this piece at each of `TONES`. A shift of the sound by a part of a frame does not change
+    them."""
     return [abs(sum(map(operator.mul, wave, sound))) ** 2 for wave in WAVES]
+
+
+def middle(rows):
+    """What the first speaker alone makes: `rows` has the powers of its chirps, and those of the
+    noise before each of them."""
+    return [max(median(chirp) - median(noise), 1e-9) for chirp, noise in
+            zip(zip(*(row for row, _ in rows)), zip(*(row for _, row in rows)))]
 
 
 def is_alone(rows, after):
     """Whether these chirps of the first speaker sound as they do without the second one."""
-    return all(1 / SAME < median(row) / other < SAME for row, other in zip(zip(*rows), after))
+    return all(1 / SAME < value / other < SAME for value, other in zip(middle(rows), after))
+
+
+def is_strange(row, after):
+    """The same for one chirp."""
+    chirp, noise = row
+    # The noise of one moment says little about the next one, so it counts as a doubt.
+    far = sum(not other / SAME_ONE - 6 * hiss < value < other * SAME_ONE + 6 * hiss
+              for value, hiss, other in zip(chirp, noise, after))
+    return far > STRANGE_TONES
 
 
 class Around:
@@ -232,16 +252,17 @@ class Around:
         self.noise = max(4 * median(self.values), CHIRP / 8 / level)
 
 
-def is_second_speaker(alone, both, after, apart, usual):
+def is_second_speaker(alone, most, both, after, apart, usual):
     """Whether what was heard `apart` after the first speaker, and was `usual` times as loud, was
-    the direct sound of another one, which then stopped. Three `Around`."""
+    the direct sound of another one, which then stopped. Three `Around`, and the most that
+    the first one alone made in the beginning."""
     # If something is left, it did not stop. It was only turned down, or moved.
     for new, old in zip(after.values, alone.widest):
         if new > max(ABOVE_ECHO * old, usual * LEFT, after.noise):
             return False
     # The first sound of all that vanished. If it came earlier, only its echo was measured.
-    vanished = next((at for at, old, new in zip(WIDE, both.values, after.widest)
-                     if old > VANISHED * new + max(both.noise, after.noise)), None)
+    vanished = next((at for at, old, new, own in zip(WIDE, both.values, after.widest, most)
+                     if old > VANISHED * max(new, own) + max(both.noise, after.noise)), None)
     return vanished is not None and abs(vanished - apart) <= ECHO_MOVES
 
 
@@ -349,9 +370,11 @@ def measure(stream, count, minutes, say=lambda text: None):
         return values and (values, expected - NEAR)
 
     def own_powers(one):
-        """Of the first speaker, `one` frames after the beginning of what was looked at last."""
-        begin = one - WIDE.start
-        return powers(filtered.sound[begin:begin + len(WAVES[0])])
+        """Of the first speaker, `one` frames after the beginning of what was looked at last, and
+        of the noise just before it."""
+        begin, size = one - WIDE.start, len(WAVES[0])
+        return (powers(filtered.sound[begin:begin + size]),
+                powers(filtered.sound[begin - size - RATE // 100:begin - RATE // 100]))
 
     def listen(number):
         nonlocal offset, direct
@@ -427,10 +450,11 @@ def measure(stream, count, minutes, say=lambda text: None):
         return values[one:one + len(WIDE)]
 
     def is_proved(after):
-        if not is_second_speaker(alone, before, Around(after), apart, usual):
+        nonlocal own
+        if not is_second_speaker(alone, most, before, Around(after), apart, usual):
             return False
         # The first speaker must have sounded like this all the time, or another one was under it.
-        own = [median(row) for row in zip(*(row for _, row in sounds[-STOPPED:]))]
+        own = middle([row for _, row in sounds[-STOPPED:]])
         rows = [row for at, row in sounds[:-STOPPED] if found[0][0] <= at <= last_both]
         parts = [rows[max(0, min(at, len(rows) - MINUTE)):][:MINUTE]
                  for at in range(0, len(rows), MINUTE)]
@@ -439,9 +463,12 @@ def measure(stream, count, minutes, say=lambda text: None):
     def result(proved):
         # What was not as loud as the proved ones was perhaps something else.
         strange = {at for part, at in loud if proved and not usual / ALIKE < part < usual * ALIKE}
+        # Nor was one under which something else lay.
+        strange |= {at for at, row in sounds if proved and is_strange(row, own)}
         kept = [(at, one, None if at in strange else two) for at, one, two in found]
         return kept, found[0][0] - seen, proved
 
+    own = None
     # Only what was there just before the stop can be compared with what comes after it.
     before, last = [], number + BEFORE_MOST
     while number < min(count, last) and len(before) < BEFORE_STOP:
