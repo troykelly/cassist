@@ -288,23 +288,23 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     becomes `held`.
   - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
     `steps` from it (left out: 1). The engine makes only the steps that it has not made yet from
-    that track. So the same tap for two joined rooms skips once, `changed: false` for the second;
-    two quick taps are first `steps: 1`, then `steps: 2`. If the track has changed otherwise, it is
-    `stale_track`. Over the end is the end, unless it repeats. `previous` in the first 3 seconds
-    goes to the track before, later to the beginning of this one; only the first step looks at that.
-    A client waits for the news before it turns round. Without `trackInstance`, each request is one
-    step.
+    that track. So the same tap sent for two joined rooms skips once, `changed: false` for the
+    second; two quick taps are first `steps: 1`, then `steps: 2`. If the track has changed
+    otherwise, it is `stale_track`. Over the end is the end, unless it repeats. `previous` in the
+    first 3 seconds goes to the track before, later to the beginning of this one; only the first
+    step looks at that. A client waits for the news before it turns round. Without `trackInstance`,
+    each request is one step.
   - **`seek` has `trackInstance` and one of these:**
 
     | Field | To |
     | --- | --- |
     | `positionMs` | a place in this file; past its end is its end |
-    | `byMs` | from the wished place, not from what is still heard, so three quick taps of 30 seconds are 90. At most one hour. In a book it goes on into the files before and after, and `trackInstance` may name any file of it that this player has played since the last `play`; otherwise it stays in the file. Before the beginning is the beginning |
+    | `byMs` | from the wished place, not from what is still heard, so three quick taps of 30 seconds are 90. One tap is one request for each player, not for each room. At most one hour. In a book it goes on into the files before and after, and `trackInstance` may name any file of it that this player has played since the last `play`; otherwise it stays in the file. Before the beginning is the beginning |
     | `placeMs` | a place in the whole book; `unsupported` if the lengths of its files are not known |
     | `back: true` | the place before the last far jump, exactly; `not_active` if there is none |
 
-- **Books and episodes from a library that says so,** and folders that the owner marked as books.
-  Never guessed from the length. These fields come in `track`, so always with the item:
+- **Books and episodes** from a library that says so; later also folders that the owner marks. Never
+  guessed from the length. These fields come in `track`, so always with the item:
 
   | Field | Meaning | Left out |
   | --- | --- | --- |
@@ -315,14 +315,14 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   | `placeBefore` | about where that is in the whole book, for "Back to 3:12:40"; null: "Back to where you were" | null |
 
   - **One place for each book, for the whole home,** also after a restart. `play` begins there;
-    after a break of more than a minute, 5 seconds earlier. It is the place that was heard, not the
-    one that was prepared. A crash loses at most about 30 seconds. A book heard to its last 30
-    seconds begins anew.
+    after a break of more than a minute, 5 seconds earlier; `resume` goes on exactly. It is the
+    place that was heard, not the one that was prepared, and moves only after 3 seconds at a new
+    place. A crash loses at most about 30 seconds. A book heard to its last 30 seconds begins anew.
   - If somebody listened on in another app of the library, that place counts. The library is told
     nothing.
   - **A far jump** leads more than 1 minute away from the last place where at least 1 minute was
-    heard; several small ones count together. `canGoBack` ends after 5 minutes at the new place,
-    after going back, and at the end.
+    heard; several small ones count together, and `next` and `previous` too. `canGoBack` ends after
+    5 minutes at the new place, after going back, and at the end.
   - `placeMs` and `placeBefore` are "about", because the lengths come from the library. Places are
     private: with `view`, never in `log`.
 - **`finding` in `preparing`:** the engine looks for a far place, and this player gives no sound
@@ -408,28 +408,35 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     `unavailable` or `deadline_exceeded` without any effect.
   - With an old `engineInstance`: `outcome_unknown`.
   - **`ask: true`** only asks, and nothing is done: the first answer, `still_working`, or
-    `not_received`, which means that it never arrived. If the first try still comes after
-    `not_received`, it is `cancelled`; only a repeat with `ageMs` can carry it out.
+    `not_received`, which means that it never arrived. What comes after `not_received` with an
+    `ageMs` that is not greater was sent before the question: `cancelled`.
   - **A client repeats by itself only within 10 seconds of the person's action** (without a person,
     as in an automation: of the first try), with the same id, content and `engineInstance`, as the
     same paired client and on the same way: never first at home and then through the cloud. Music
     that begins minutes later would surprise people. **No answer after 2 seconds: it asks,** and
-    after `still_working` again, a second later. It never leaves a wish open.
-  - **`ageMs`, the time since the wish, goes with every repeat** and with a wish that did not leave
-    at once, because it waited for a connection or behind another request. The engine looks for the
-    id first. If it does not know it, and **another client** has given a newer command for one of
-    the rooms, or for the player, nothing is done: `newer_command`. A client says so: "Not played:
+    after `still_working` again, a second later.
+  - **`ageMs`, the time since the wish, goes with every repeat and every `ask`,** and with a wish
+    that did not leave at once, because it waited for a connection or behind another request. The
+    engine looks for the id first. If it does not know it, and something newer was wished for the
+    same thing, nothing is done: `newer_command`. A client says so, for example: "Not played:
     somebody has done something else there since."
 
-    | | |
+    | Command | What counts as newer |
     | --- | --- |
-    | Newer | Accepted within the last `ageMs`, and 5 seconds more for the way. For `pause`, `stop` and `unroute` without the 5 seconds: in doubt it is silent |
-    | Commands that count | `play`, `playHere`, `pause`, `resume`, `stop`, `next`, `previous`, `seek`, `crossfade`, and what begins or ends a route; also with `changed: false`. Not volume, `gain`, `mute` or a name, and a request that only sets those is never held up |
-    | Rooms | Those that the request reaches when the engine accepts it, through all buses; for a group, each of its rooms |
-    | Above 10,000 | The engine only asks, as with `ask: true` |
+    | `play`, `playHere`, `pause`, `resume`, `stop`, `next`, `previous`, `seek`, `cancel_preparing`, `crossfade`, and what begins or ends a route, also with `setGroup` | One of these for one of its rooms, or for its player; also one with `changed: false` |
+    | A volume, a `gain` with or without `fade`, `mute` | The same value of the same output or route |
 
-  - **A client's own commands do not count there; it keeps their order itself:** after a later one
-    for the same room or player it only asks for the older one, and drops one that has not left yet.
+    - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. **For
+      what can start sound, a wish of another client from up to 5 seconds before counts too,**
+      because it may have been on its way: in doubt it is silent. Not for `pause`, `stop`,
+      `unroute`, a `setRoutes` with an empty list, and values.
+    - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
+      group, and the known members of a Google speaker group and that group itself.
+    - Above 10,000 it only asks.
+    - **What stays:** a first try that is stuck in the network does not know its delay. If it still
+      arrives, it is carried out, also after somebody's `stop`.
+  - After a later command of its own for the same room or player, a client only asks for the older
+    one, and drops one that has not left yet.
   - **After that it only asks,** and shows the truth. From 9 minutes on, or with `outcome_unknown`,
     it reads the state, says "not sure", and never repeats: close to 10 minutes, `not_received`
     could be untrue.
@@ -828,8 +835,9 @@ repeated commands: `engine` what an engine answers and what then plays, `client`
 and says. Every client and every engine runs its part in its tests. `begins` for `engine`: one
 player in the kitchen with an album of three tracks, `playing` or `paused` in the first, `playing`
 the `third` from its beginning, `stopped`, or `slow`: stopped, and the next change takes 6 seconds.
-That was a minute ago, except for `third`. What begins with `@` is filled in: the ids, `@track` the
-`trackInstance` then, and `@album` the same album again.
+That was a minute ago, except for `third`. A step with `timeoutMs` waits only so long. What begins
+with `@` is filled in: the ids, `@track` the `trackInstance` then, and `@album` the same album
+again.
 
 - **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
   every new one, all in the first messages of a watch, and all after going on. `state` has only
@@ -857,7 +865,10 @@ That was a minute ago, except for `third`. What begins with `@` is filled in: th
   everything, an answer of `changes` without news, and `resync`. An answer with `resumed` has the
   `at` of the request. If a message does not fit, or its `sequence` is not the next one, or a change
   is for an unknown `id`, or a whole input or output has no `health.state`, the client begins again,
-  at most once in 5 seconds. Until then it takes nothing more and shows what it has as old.
+  at most once in 5 seconds. Until the new answer is whole it takes nothing more. For up to 5
+  seconds it may go on showing what it had, if it says after 1 second that it is checking; then it
+  shows it as old. With another `engineInstance` the old goes at once. Commands go on working,
+  because the engine decides.
 - **A split message:** all parts have the new `at`, and all but the last have `more`. So from the
   second part on, `from` is that same `at`.
 - **With `lists`, only these lists count:** `at` moves when something in them or the setup changes,

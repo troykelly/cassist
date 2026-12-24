@@ -806,7 +806,7 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If another client has done something there since, nothing is done: newer_command. Above 10000 it only asks."
+      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If something else was done there since, nothing is done: newer_command. Above 10000 it only asks. With ask too."
      },
      "ask": {
       "const": true,
@@ -818,9 +818,19 @@
     ],
     "additionalProperties": false,
     "not": {
-     "required": [
-      "ask",
-      "check"
+     "anyOf": [
+      {
+       "required": [
+        "ask",
+        "check"
+       ]
+      },
+      {
+       "required": [
+        "ageMs",
+        "check"
+       ]
+      }
      ]
     },
     "dependentRequired": {
@@ -831,6 +841,9 @@
       "engineInstance"
      ],
      "engineInstance": [
+      "requestId"
+     ],
+     "ageMs": [
       "requestId"
      ]
     }
@@ -1034,7 +1047,7 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If another client has done something there since, nothing is done: newer_command. Above 10000 it only asks."
+      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If something else was done there since, nothing is done: newer_command. Above 10000 it only asks. With ask too."
      },
      "ask": {
       "const": true,
@@ -1288,6 +1301,9 @@
       "engineInstance"
      ],
      "engineInstance": [
+      "requestId"
+     ],
+     "ageMs": [
       "requestId"
      ]
     }
@@ -1626,7 +1642,7 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. Above 10000 it only asks."
+      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If something else was done there since, nothing is done: newer_command. Above 10000 it only asks. With ask too."
      },
      "ask": {
       "const": true,
@@ -1657,6 +1673,9 @@
       "engineInstance"
      ],
      "engineInstance": [
+      "requestId"
+     ],
+     "ageMs": [
       "requestId"
      ]
     }
@@ -1693,7 +1712,8 @@
     "request_id_reused",
     "outcome_unknown",
     "not_received",
-    "still_working"
+    "still_working",
+    "newer_command"
    ],
    "agents": true
   },
@@ -4035,7 +4055,7 @@
   },
   "newer_command": {
    "status": 409,
-   "message": "Somebody has done something else there since.",
+   "message": "Something else was done there since.",
    "next": "Nothing was done. Ask the user whether it is still wanted. If so, send it with a new requestId and without ageMs."
   },
   "rate_limited": {
@@ -4517,7 +4537,7 @@
    "description": "Left out: linear for a fade, equal_power for a crossfade."
   },
   "requestId": {
-   "description": "A new value for each new action, together with engineInstance. If you got no answer, ask with ask: true. Send the same request again only within 10 seconds of the wish (without a person: of the first try), unchanged but with ageMs. After 9 minutes, read state.",
+   "description": "A new value for each new action, together with engineInstance. If you got no answer, ask with ask: true and ageMs. Send the same request again only within 10 seconds of the wish (without a person: of the first try), unchanged but with ageMs. After 9 minutes, read state.",
    "type": "string",
    "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
   },
