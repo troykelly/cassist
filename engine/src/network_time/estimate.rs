@@ -13,7 +13,8 @@ use std::collections::VecDeque;
 
 const BILLION: i128 = 1_000_000_000;
 /// Most by which both clocks can differ in speed, in ns per second. Time services bend the
-/// clock of this computer by up to 500 of a million, and its crystal adds to that.
+/// clock of a master by up to 500 of a million if they are gentle, and crystals add to that.
+/// The local clock is one that they do not bend.
 pub(super) const WIDE: i64 = 1_000_000;
 /// By how much a speed can change against what was learned over the last seconds.
 const STEADY: i64 = 50_000;
@@ -26,7 +27,7 @@ const CONFIRMED: u8 = 3;
 /// together are at most so much less exact than before, or after a while.
 const VAGUE: i64 = 2;
 const VAGUE_NS: i64 = 2_000_000;
-const DOUBT_MOST_NS: u64 = 3_000_000_000;
+const DOUBT_MOST_NS: u64 = HOLD_NS;
 /// While in doubt, the old time is still given for so long, but not as a certain one.
 const HOLD_NS: u64 = 10_000_000_000;
 /// So many messages in a row that seem to come this late make a question worth asking: the
@@ -88,20 +89,37 @@ impl Pair {
         Some((self.lower?.moved(now, slow), self.upper?.moved(now, fast)))
     }
 
-    fn contradicts(&self, side: Side, new: Limit, now: u64, (slow, fast): (i64, i64)) -> bool {
+    /// Whether no time at all fits both limits. The later one is compared with the other as it
+    /// is, and not with both as they are now: that would hide small contradictions. So a message
+    /// that contradicts a time that was given always contradicts the limits behind it too.
+    fn contradicts(&self, side: Side, new: Limit, (slow, fast): (i64, i64)) -> bool {
+        let is_apart = |lower: Limit, upper: Limit| match lower.at >= upper.at {
+            true => lower.ns > upper.moved(lower.at, fast),
+            false => lower.moved(upper.at, slow) > upper.ns,
+        };
         match side {
-            Side::Lower => self
-                .upper
-                .is_some_and(|upper| new.moved(now, slow) > upper.moved(now, fast)),
-            Side::Upper => self
-                .lower
-                .is_some_and(|lower| new.moved(now, fast) < lower.moved(now, slow)),
+            Side::Lower => self.upper.is_some_and(|upper| is_apart(new, upper)),
+            Side::Upper => self.lower.is_some_and(|lower| is_apart(lower, new)),
         }
     }
 }
 
-/// Something cannot be true. New limits are collected until both ways are known again.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Cause {
+    /// Several messages in a row came late. Perhaps the time went back.
+    Late,
+    /// Something is only possible if a clock changed its speed.
+    Speed,
+    /// Something is not possible at any speed.
+    Time,
+}
+
+/// Something does not fit. New limits are collected, and in the end only those count: they are
+/// true whatever happened.
 struct Doubt {
+    cause: Cause,
+    /// The message that is not possible at any speed.
+    first: Option<(Side, Limit)>,
     since: u64,
     fresh: Pair,
     /// Messages that agree with each other.
@@ -142,6 +160,15 @@ pub(super) struct Estimator {
     kept: VecDeque<(u64, i64, i64)>,
     doubt: Option<Doubt>,
     late: u8,
+    /// The lower limit from when the first message came late.
+    floor: Option<Limit>,
+    /// The range of speeds that is certain without `kept`.
+    known_rate: (i64, i64),
+    /// Added to the error because this program stood still, until there was a message each
+    /// way after `loose_since`.
+    loose: u64,
+    loose_since: u64,
+    renewed: [bool; 2],
     /// The offset that was given last.
     steady: Option<Limit>,
 }
@@ -155,6 +182,11 @@ impl Default for Estimator {
             kept: VecDeque::new(),
             doubt: None,
             late: 0,
+            floor: None,
+            known_rate: ANY,
+            loose: 0,
+            loose_since: 0,
+            renewed: [true; 2],
             steady: None,
         }
     }
@@ -165,67 +197,116 @@ impl Estimator {
     /// before `at`, nor before any earlier `now`.
     pub(super) fn submit(&mut self, side: Side, at: u64, ns: i64, now: u64) -> Change {
         let new = Limit { at, ns };
-        if let Some(doubt) = self.doubt.take() {
+        let contradiction = self.contradiction(side, new);
+        if let Some(mut doubt) = self.doubt.take() {
+            if let (Cause::Late, Some(cause)) = (doubt.cause, contradiction) {
+                self.begin(cause, Some((side, new)), now);
+                return Change::Doubt;
+            }
+            if doubt.cause == Cause::Late && side == Side::Lower && !self.is_late(new, now) {
+                // The time did not go back. So what was known is still true.
+                self.late = 0;
+                self.floor = None;
+                let known = [
+                    (Side::Lower, doubt.fresh.lower),
+                    (Side::Upper, doubt.fresh.upper),
+                    (side, Some(new)),
+                ];
+                let mut is_steady = true;
+                for (side, limit) in known {
+                    is_steady &= limit.is_none_or(|limit| self.accept(side, limit, now));
+                }
+                return self.after(is_steady, now);
+            }
+            if let Some(cause) = contradiction {
+                doubt.cause = doubt.cause.max(cause);
+                if cause == Cause::Time {
+                    doubt.first = doubt.first.or(Some((side, new)));
+                }
+            }
             return self.resolve(doubt, side, new, now);
         }
-        // After a stall, the learned limits can be wider than the others.
-        if self.limits.contradicts(side, new, now, self.rate)
-            || self.wide.contradicts(side, new, now, ANY)
-        {
-            // This message can itself be from before a change, such as the answer to an old
-            // question. So it only begins the doubt, and does not help to end it.
-            self.doubt = Some(Doubt {
-                since: now,
-                fresh: Pair::default(),
-                count: 0,
-            });
+        if let Some(cause) = contradiction {
+            self.begin(cause, Some((side, new)), now);
             return Change::Doubt;
         }
-        let is_late = side == Side::Lower
-            && self
-                .limits
-                .at(now, self.rate)
-                .is_some_and(|(lower, upper)| {
-                    let width = upper.saturating_sub(lower);
-                    new.ns < lower.saturating_sub(width.max(LATE_NS))
-                });
-        self.accept(side, new, now);
-        if side == Side::Upper {
-            // The way back is known again, unless this answer says little itself.
-            let width = self.limits.at(now, self.rate);
-            let width = width.map_or(0, |(lower, upper)| upper.saturating_sub(lower));
-            let above = new.moved(now, self.rate.1);
-            let lower = self.limits.lower.map(|lower| lower.moved(now, self.rate.0));
-            let vague = lower.is_some_and(|lower| {
-                above.saturating_sub(lower) > width.saturating_mul(VAGUE).max(VAGUE_NS)
-            });
-            if !vague || self.late < LATE {
+        if side == Side::Lower {
+            if !self.is_late(new, now) {
                 self.late = 0;
-                return Change::None;
+                self.floor = None;
+            } else {
+                self.late += 1;
+                self.floor = self.floor.or(self.limits.lower);
+                if self.late == LATE {
+                    self.begin(Cause::Late, None, now);
+                    return Change::Ask;
+                }
             }
-            return Change::Ask;
         }
-        self.late = match is_late {
-            true => self.late.saturating_add(1),
-            // Once it asked, only an answer ends the doubt.
-            false if self.late >= LATE => self.late,
-            false => 0,
-        };
-        match self.late {
-            LATE => Change::Ask,
-            _ => Change::None,
-        }
+        let is_steady = self.accept(side, new, now);
+        self.after(is_steady, now)
     }
 
-    fn accept(&mut self, side: Side, new: Limit, now: u64) {
+    fn after(&mut self, is_steady: bool, now: u64) -> Change {
+        if is_steady {
+            return Change::None;
+        }
+        self.begin(Cause::Speed, None, now);
+        Change::Doubt
+    }
+
+    fn contradiction(&self, side: Side, new: Limit) -> Option<Cause> {
+        if self.wide.contradicts(side, new, ANY) {
+            return Some(Cause::Time);
+        }
+        let is_strange = self.limits.contradicts(side, new, self.rate);
+        is_strange.then_some(Cause::Speed)
+    }
+
+    /// The message that leads to a doubt can itself be from before a change. So it does not
+    /// help to end it.
+    fn begin(&mut self, cause: Cause, first: Option<(Side, Limit)>, now: u64) {
+        self.doubt = Some(Doubt {
+            cause,
+            first: first.filter(|_| cause == Cause::Time),
+            since: now,
+            fresh: Pair::default(),
+            count: 0,
+        });
+    }
+
+    /// Whether this seems to come from an earlier time than the best messages lately. That is
+    /// measured from where it was when the first one came late.
+    fn is_late(&self, new: Limit, now: u64) -> bool {
+        let middle = (self.rate.0 + self.rate.1) / 2;
+        let floor = self.floor.or(self.limits.lower);
+        floor.is_some_and(|floor| {
+            new.moved(now, middle) < floor.moved(now, middle).saturating_sub(LATE_NS)
+        })
+    }
+
+    /// `false` if the speed was not steady.
+    fn accept(&mut self, side: Side, new: Limit, now: u64) -> bool {
         self.limits.take(side, new, now, self.rate);
         self.wide.take(side, new, now, ANY);
-        self.learn(now);
+        if new.at >= self.loose_since {
+            self.renewed[side as usize] = true;
+        }
+        if self.renewed == [true; 2] {
+            self.loose = 0;
+        }
+        self.learn(now)
     }
 
-    /// One more message after one that could not be true.
+    /// One more message after one that does not fit.
     fn resolve(&mut self, mut doubt: Doubt, side: Side, new: Limit, now: u64) -> Change {
-        if doubt.fresh.contradicts(side, new, now, ANY) {
+        // The answer to a question from before a jump forward says nothing about the time now.
+        // After a jump back it does, and that is what late messages may mean.
+        if doubt.cause != Cause::Late && new.at < doubt.since {
+            self.doubt = Some(doubt);
+            return Change::Ask;
+        }
+        if doubt.fresh.contradicts(side, new, ANY) {
             // One of the two is wrong. The later one counts.
             doubt.fresh = Pair::default();
             doubt.count = 0;
@@ -244,30 +325,38 @@ impl Estimator {
         // Either the same as before, or one of the speeds changed.
         let is_possible = agrees(old) || agrees(self.wide.at(now, ANY));
         let before = old.map_or(0, |(lower, upper)| upper.saturating_sub(lower));
-        let is_vague = upper.saturating_sub(lower) > before.saturating_mul(VAGUE).max(VAGUE_NS)
-            && now.saturating_sub(doubt.since) < DOUBT_MOST_NS;
-        if is_vague || !is_possible && doubt.count < CONFIRMED {
+        let is_wide = upper.saturating_sub(lower) > before.saturating_mul(VAGUE).max(VAGUE_NS);
+        // It fits the old time, and also the message that did not.
+        let fits_both = doubt
+            .first
+            .is_some_and(|(side, first)| is_possible && !fresh.contradicts(side, first, ANY));
+        let is_vague = is_wide || fits_both;
+        let is_young = now.saturating_sub(doubt.since) < DOUBT_MOST_NS;
+        if is_vague && is_young || !is_possible && doubt.count < CONFIRMED {
             self.doubt = Some(doubt);
             return Change::Ask;
         }
-        // Only what was heard since then counts, and the speed is learned again.
+        // If it cannot be said whether the time jumped, others must begin anew.
+        let is_jump = !is_possible || is_vague && doubt.cause == Cause::Time;
+        // The speed that was learned stays only if nothing changed, as after one wrong message.
+        // A message that was long on its way can hide a part of a jump before the first one
+        // that shows it. That part would have been taken for speed.
+        let rate = match doubt.cause != Cause::Speed && !is_vague && agrees(old) {
+            true => self.rate,
+            false => ANY,
+        };
         *self = Self {
             limits: fresh,
             wide: fresh,
-            steady: self.steady.filter(|_| is_possible),
+            rate,
+            known_rate: rate,
+            steady: self.steady.filter(|_| !is_jump),
             ..Self::default()
         };
-        match is_possible {
-            true => Change::None,
-            false => Change::Jump,
+        match is_jump {
+            true => Change::Jump,
+            false => Change::None,
         }
-    }
-
-    /// Whether a message contradicts the time at any speed that is possible at all. Then it
-    /// shows a jump, or is wrong itself.
-    #[cfg(test)]
-    pub(super) fn shows_a_jump(&self, side: Side, at: u64, ns: i64, now: u64) -> bool {
-        self.wide.contradicts(side, Limit { at, ns }, now, ANY)
     }
 
     /// No message contradicts what is known.
@@ -277,33 +366,32 @@ impl Estimator {
 
     /// Whether the time that is given is certain. Otherwise something does not fit.
     pub(super) fn is_certain(&self) -> bool {
-        self.doubt.is_none() && self.late < LATE
+        self.doubt.is_none()
     }
 
-    /// Nothing was heard or looked at for `gap`, because this program stood still. What was
-    /// learned about the speed is not trusted for that time.
-    pub(super) fn stalled(&mut self, gap: u64) {
-        let loose = (u128::from(gap) * WIDE as u128).div_ceil(BILLION as u128) as i64;
-        if let Some(lower) = &mut self.limits.lower {
-            lower.ns = lower.ns.saturating_sub(loose);
-        }
-        if let Some(upper) = &mut self.limits.upper {
-            upper.ns = upper.ns.saturating_add(loose);
-        }
+    /// This program stood still for `gap`. What was learned about the speed is not trusted for
+    /// that time. The limits themselves stay, so that a message that waited meanwhile cannot
+    /// hide a jump behind it.
+    pub(super) fn stalled(&mut self, gap: u64, now: u64) {
+        let loose = (u128::from(gap) * 2 * WIDE as u128).div_ceil(BILLION as u128);
+        self.loose = self.loose.saturating_add(loose as u64);
+        self.loose_since = now;
+        self.renewed = [false; 2];
     }
 
-    fn learn(&mut self, now: u64) {
+    /// `false` if the speed was not steady.
+    fn learn(&mut self, now: u64) -> bool {
         let Some((lower, upper)) = self.limits.at(now, self.rate) else {
-            return;
+            return true;
         };
         if self
             .kept
             .back()
             .is_some_and(|last| now.saturating_sub(last.0) < KEEP_NS)
         {
-            return;
+            return true;
         }
-        let (mut slow, mut fast) = ANY;
+        let (mut slow, mut fast) = self.known_rate;
         for &(then, old_lower, old_upper) in &self.kept {
             let passed = i128::from(now - then);
             let rate = |ns: i64| (i128::from(ns) * BILLION).div_euclid(passed) as i64;
@@ -314,11 +402,7 @@ impl Estimator {
             self.kept.pop_front();
         }
         if slow > fast {
-            // The speed was not steady. Learn it again.
-            self.kept.clear();
-            self.limits = self.wide;
-            self.rate = ANY;
-            return;
+            return false;
         }
         self.kept.push_back((now, lower, upper));
         // The limits themselves become points of now, so that a new speed counts from now.
@@ -327,6 +411,7 @@ impl Estimator {
             upper: Some(Limit { at: now, ns: upper }),
         };
         self.rate = (slow, fast);
+        true
     }
 
     /// Like `mapping`, but steady: the middle of the limits moves with each message, although
@@ -349,6 +434,7 @@ impl Estimator {
             mapping.error += steady.abs_diff(mapping.offset);
             mapping.offset = steady;
         }
+        mapping.error = mapping.error.saturating_add(self.loose);
         self.steady = Some(Limit {
             at: now,
             ns: mapping.offset,

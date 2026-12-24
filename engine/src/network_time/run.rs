@@ -27,7 +27,8 @@ const TOS: u32 = 46 << 2;
 const MAX_MESSAGE: usize = 1_500;
 /// While there is a clock, the state is looked at so often, even if nothing arrives.
 const TURN_NS: u64 = 250_000_000;
-/// This much later than planned, the thread stood still.
+/// This much later than planned, the thread stood still. The kernel waits by a clock that time
+/// services bend by up to a tenth, so an eighth of the wait is added.
 pub(super) const STALL_NS: u64 = 20_000_000;
 /// The state is given again after so long, even if nothing was measured.
 const TELL_NS: u64 = 500_000_000;
@@ -163,10 +164,9 @@ fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16,
         planned = begins.saturating_add(until);
         let events = sockets.wait(until);
         let woken = now().unwrap_or(begins);
-        if woken.saturating_sub(planned) > STALL_NS {
+        if woken.saturating_sub(planned) > STALL_NS + until / 8 {
             follower.stalled(woken - planned, woken);
         }
-        planned = woken;
         let turn = match events {
             Ok(events) if events.contains(END) => return,
             Ok(events) => turn(&mut follower, &sockets, &events, port),
@@ -177,6 +177,10 @@ fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16,
             thread::sleep(RETRY);
         }
         let now = now().unwrap_or(woken);
+        if now.saturating_sub(woken) > STALL_NS {
+            follower.stalled(now - woken, now);
+        }
+        planned = now;
         let (state, mapping) = follower.state(now);
         let news = (state, follower.last_measured());
         if news != last || mapping.is_some() && now.saturating_sub(told) >= TELL_NS {

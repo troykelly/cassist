@@ -220,7 +220,7 @@ impl Follower {
 
     /// This program stood still for `gap`.
     pub(super) fn stalled(&mut self, gap: u64, now: u64) {
-        self.estimator.stalled(gap);
+        self.estimator.stalled(gap, now);
         if self.parent.is_some() {
             self.wanted.get_or_insert(now);
         }
@@ -797,7 +797,7 @@ mod tests {
             queue.push((sent + 50_000 + stalls.next(), None, truth(sent), sync));
         }
         let (mut locked, mut before, mut after, mut base) = (0, 0, 0, 0);
-        let (mut now, mut shown) = (SECOND, false);
+        let (mut now, mut shown, mut claim) = (SECOND, false, None);
         while now < 80 * SECOND {
             queue.sort_by_key(|(arrives, ..)| *arrives);
             let next = queue.first().map_or(u64::MAX, |(arrives, ..)| *arrives);
@@ -811,12 +811,21 @@ mod tests {
             if next <= now {
                 let (_, asked, time, bytes) = queue.remove(0);
                 now += stalls.next();
-                let limit = |local: u64| time as i64 - local as i64;
-                let shows = |side, at| follower.estimator.shows_a_jump(side, at, limit(at), now);
+                // Whether it contradicts what was claimed last. This judge knows only the
+                // claims, the messages and the truth, and no rule of the follower.
+                let claimed = |local| {
+                    let claim = claim.as_ref()?;
+                    super::super::network_time(claim, 10 * SECOND, local)
+                };
                 shown |= now > HALF
                     && match asked {
-                        None => bytes[0] == 0 && shows(Side::Lower, now),
-                        Some(asked) => follower.asked == Some(asked) && shows(Side::Upper, asked),
+                        None if bytes[0] == 0 => {
+                            claimed(now).is_some_and(|claim| time > claim.ns + claim.error_ns)
+                        }
+                        Some(asked) => {
+                            claimed(asked).is_some_and(|claim| time < claim.ns - claim.error_ns)
+                        }
+                        None => false,
                     };
                 follower.receive(&bytes, now);
             }
@@ -827,6 +836,7 @@ mod tests {
                 queue.push((back, Some(now), truth(arrives), answer));
             }
             let (state, mapping) = follower.state(now);
+            claim = mapping.filter(|_| matches!(state, State::Locked(_)));
             // Somebody reads it later.
             let read = now + stalls.next();
             if let (State::Locked(source), Some(mapping)) = (state, mapping) {
@@ -846,32 +856,47 @@ mod tests {
 
     #[test]
     fn stalls_of_300_ms_never_make_a_false_claim_or_a_jump() {
+        let mut least = u32::MAX;
         for seed in 1..=400 {
             let (locked, before, after, base) = with_stalls(seed, 0);
             assert_eq!((before, after, base), (0, 0, 1), "{seed}");
-            assert!(locked > 200, "{seed}: locked {locked}");
+            least = least.min(locked);
         }
+        println!("locked at {least} looks at least");
+        assert!(least > 200, "{least}");
     }
 
     #[test]
     fn after_a_jump_nothing_false_is_claimed_once_a_message_shows_it() {
-        for ms in [1, 3, 5, 10, 20, 50, 1_000_i64]
-            .into_iter()
-            .flat_map(|ms| [ms, -ms])
-        {
-            let (mut unnoticed, mut worst) = (0, 0);
-            for seed in 1..=300 {
-                let (_, before, after, base) = with_stalls(seed, ms * MS as i64);
-                assert_eq!(after, 0, "{ms} ms, {seed}");
-                assert!(base <= 2, "{ms} ms, {seed}: {base}");
+        let mut all_wrong = 0;
+        let sizes = [
+            500,
+            700,
+            1_000,
+            1_500,
+            3_000,
+            5_000,
+            20_000,
+            50_000,
+            1_000_000_i64,
+        ];
+        for us in sizes.into_iter().flat_map(|us| [us, -us]) {
+            let (mut unnoticed, mut worst, mut wrong) = (0, 0, Vec::new());
+            for seed in 1..=600 {
+                let (_, before, after, base) = with_stalls(seed, us * 1_000);
+                if after > 0 || base > 2 {
+                    wrong.push((seed, after, base));
+                }
                 unnoticed += u32::from(base == 1);
                 worst = worst.max(before);
             }
-            println!("{ms} ms: no new time base in {unnoticed} of 300, false looks {worst}");
-            // Smaller ones can look like messages that were long on their way. The bound was
-            // 20 ms at first, and one of 300 runs with 20 ms broke it.
-            assert!(ms.abs() < 50 || unnoticed == 0, "{ms} ms");
+            println!("{us} us: no new time base in {unnoticed} of 600, false looks {worst}");
+            println!("   wrong: {wrong:?}");
+            all_wrong += wrong.len();
+            // Smaller ones can look like messages that were long on their way.
+            all_wrong += usize::from(us.abs() >= 20_000 && unnoticed > 0);
         }
+        assert_eq!(all_wrong, 0);
     }
 
     #[test]

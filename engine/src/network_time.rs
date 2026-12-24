@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The time of a network clock (PTP) on this computer, with a limit of its error.
 //!
-//! See `engine/network-time.md`. Local times are nanoseconds of `CLOCK_MONOTONIC`, as in
-//! [`crate::broadcast_clock`]. Network times are nanoseconds since the start of 1970 on the
+//! See `engine/network-time.md`. Local times are nanoseconds of
+//! `CLOCK_MONOTONIC_RAW`, which no time service bends. Network times are nanoseconds since the start of 1970 on the
 //! scale of the grandmaster, normally TAI, which has no leap seconds. This sets no clock.
 
 mod estimate;
@@ -59,7 +59,8 @@ pub enum State {
     Lost,
 }
 
-/// The true time is at most `error_ns` away, if the grandmaster is right.
+/// The true time is at most `error_ns` away while the state is `Locked`, if the grandmaster is
+/// right. While it is `Holding`, that is an expectation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Time {
     pub ns: u64,
@@ -195,10 +196,16 @@ fn time(ns: i128, mapping: &Mapping, away: i128, reach: u64) -> Option<Time> {
     }
     // The state is new about every tenth of a second. If it is old, the follower stood still,
     // and what it learned about the speed is not trusted beyond that.
-    let trusted = away.unsigned_abs().min(FRESH_NS);
+    // A made-up clock has no follower that could stand still.
+    let fresh = if reach == u64::MAX {
+        u128::MAX
+    } else {
+        FRESH_NS
+    };
+    let trusted = away.unsigned_abs().min(fresh);
     let beyond = away.unsigned_abs() - trusted;
     let drift = trusted * u128::from(mapping.rate_error)
-        + beyond * u128::from(mapping.rate_error.max(estimate::WIDE as u64));
+        + beyond * u128::from(mapping.rate_error + 2 * estimate::WIDE as u64);
     let error = u128::from(mapping.error) + drift.div_ceil(BILLION as u128);
     // Both clocks differ by at most 0.1 %, and one ns was rounded away.
     let error = error + error.div_ceil(1_000) + 1;
@@ -208,9 +215,10 @@ fn time(ns: i128, mapping: &Mapping, away: i128, reach: u64) -> Option<Time> {
     })
 }
 
-/// Local time.
+/// Local time. The kernel cannot wait on this clock: wait for the span that is left, and look
+/// again.
 pub fn now() -> io::Result<u64> {
-    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)?;
+    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC_RAW)?;
     u64::try_from(std::time::Duration::from(time).as_nanos()).map_err(io::Error::other)
 }
 
@@ -284,7 +292,7 @@ mod tests {
                 let network = clock.network_at(local).unwrap();
                 let back = clock.local_at(network.ns).unwrap();
                 assert!(back.ns.abs_diff(local) <= 1, "{rate} {local}");
-                assert!((20_000..9_100_000).contains(&network.error_ns));
+                assert!((20_000..18_200_000).contains(&network.error_ns));
             }
             assert_eq!(clock.network_at(61_000_000_000), None);
         }
@@ -299,6 +307,7 @@ mod tests {
             clock.network_at(u64::MAX / 2).unwrap().ns,
             u64::MAX / 2 + 1_000
         );
+        assert!(clock.network_at(3_600_000_000_000).unwrap().error_ns <= 7);
         assert!(clock.tai_now().unwrap().from_network);
         clock.make_up(State::Lost, 0, 0);
         assert_eq!((clock.state(), clock.network_at(1)), (State::Lost, None));
