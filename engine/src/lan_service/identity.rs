@@ -359,6 +359,13 @@ impl Identity {
             .collect()
     }
 
+    /// Our own spelling of this `Host`, if it is one of ours.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn own_authority(&self, host: &[u8]) -> Option<String> {
+        let is = |own: &String| own.as_bytes().eq_ignore_ascii_case(host);
+        self.authorities().into_iter().find(is)
+    }
+
     pub(super) fn accepts_host(&self, authority: &[u8]) -> bool {
         // Names are the same in capitals. Addresses have only one spelling here.
         authority == self.authority.as_bytes()

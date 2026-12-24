@@ -7,7 +7,6 @@ for. It proves nothing about the connection, the quiet minute or the engine.
 import asyncio
 import tempfile
 import unittest
-from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -42,7 +41,6 @@ TRACK_ID = "T" * 21 + "A"
 PLAYER = "media_player.cassist_player"
 STATUS = "sensor.cassist_player_status"
 CANCEL = "button.cassist_player_cancel_copy"
-APPROVAL = "sensor.cassist_player_approval_ends"
 UNIQUE_ID = "p" * 43
 TITLE = "Synthetic title"
 SKIPPED_TITLE = "Synthetic skipped title"
@@ -95,7 +93,6 @@ class SyntheticRuntime:
         self.access = Access.LIVE
         self.snapshot = None
         self.unconfirmed = False
-        self.expires = datetime(2027, 1, 21, 12, tzinfo=UTC)
         self.instance = INSTANCE
         self.listeners = []
         self.commands = []

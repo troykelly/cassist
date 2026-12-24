@@ -19,22 +19,9 @@
         "description": "Pairing worked, but Home Assistant could not open the player. Check that the music computer is on and the player is running. Then select **Try again**.",
         "submit": "Try again"
       },
-      "reauth_expired": {
-        "title": "Approval has ended",
-        "description": "The approval for {name} has ended. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
-        "data": {
-          "address": "Address",
-          "code": "One-time code"
-        },
-        "data_description": {
-          "address": "Copy it from the player, for example `{example_address}`.",
-          "code": "Copy and paste the whole code. It is long because it also proves that this is your player."
-        },
-        "submit": "Pair again"
-      },
       "reauth_removed": {
         "title": "Access no longer works",
-        "description": "Home Assistant can no longer use its pairing with {name}. The pairing may have been removed, reset or lost. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
+        "description": "Home Assistant can no longer use its pairing with {name}. It was removed or lost, or not used for 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
         "data": {
           "address": "Address",
           "code": "One-time code"
@@ -47,7 +34,7 @@
       },
       "reconfigure": {
         "title": "Pair again",
-        "description": "Pair {name} again to renew its approval or change its address. To start, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here. If the player moved, replace the address too.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.",
+        "description": "Pair {name} again to change its address, or to change between view only and control. To start, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here. If the player moved, replace the address too.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.",
         "data": {
           "address": "Address",
           "code": "One-time code"
@@ -77,31 +64,16 @@
       "pairing_uncertain": "The player's answer was lost, so pairing may have worked or not. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If the first one was made just now, remove it with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then add Cassist again.",
       "no_player": "Pairing worked, but it gives no access to a music player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the newest one with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then add Cassist again.",
       "update_needed": "Pairing worked, but Cassist on the music computer and Cassist in Home Assistant do not work together in these versions. Update both, restart Home Assistant, then pair again with a new code.",
-      "reauth_successful": "Paired again. The player's page in Home Assistant shows when the new approval ends.",
-      "reconfigure_successful": "Paired again. The player's page in Home Assistant shows when the new approval ends.",
+      "reauth_successful": "Paired again.",
+      "reconfigure_successful": "Paired again.",
       "pairing_uncertain_again": "The player's answer was lost, so pairing may have worked or not. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. If the first one was made just now, remove it with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**.",
       "no_player_again": "Pairing worked, but it gives no access to a music player. On the music computer:\n\n1. Run this to see the pairings, newest first:\n   `{paired_command}`\n2. Remove the newest one with its ID from the list. For ID 3, run:\n   `{unpair_command} 3`\n3. Run this to get a new code:\n   `{pair_command}`\n   Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**."
     },
     "create_entry": {
-      "default": "Paired. Approval usually lasts 30 days. The player's page in Home Assistant shows when it ends, and you get a reminder 7 days before."
+      "default": "Paired. The pairing stays valid while it is used. It ends 90 days after the last use, or when you remove it on the computer that plays."
     }
   },
   "issues": {
-    "approval_ending": {
-      "title": "Approval for {name} ends soon",
-      "fix_flow": {
-        "step": {
-          "confirm": {
-            "title": "Renew the approval",
-            "description": "The approval for {name} ends in 7 days or less. The player's page in Home Assistant shows the exact day.\n\nAfter that, Home Assistant cannot show or control the player. Music that is playing does not stop.\n\nTo renew the approval, pair again with a new code.",
-            "submit": "Pair again"
-          }
-        },
-        "abort": {
-          "pair_again": "Enter the new code in the next window."
-        }
-      }
-    },
     "not_confirmed": {
       "title": "Cannot confirm that {name} is your player",
       "fix_flow": {
@@ -271,9 +243,6 @@
           "failed_system": "System too old. Update the music computer",
           "failed_unexpected": "Unexpected problem. Choose music again"
         }
-      },
-      "approval_ends": {
-        "name": "Approval ends"
       }
     }
   },

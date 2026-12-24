@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import TYPE_CHECKING
 
 from homeassistant.components.repairs import RepairsFlow
 from homeassistant.config_entries import (
-    SOURCE_REAUTH,
-    SOURCE_RECONFIGURE,
     ConfigEntryState,
-    FlowType,
 )
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 
 from . import issues
@@ -23,7 +18,6 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
-_OPENING = "cassist.opening_pairing"
 
 
 class _Flow(RepairsFlow):
@@ -51,25 +45,6 @@ class _Flow(RepairsFlow):
     def _entry(self) -> ConfigEntry | None:
         entry_id = (self.data or {}).get("entry_id")
         return self.hass.config_entries.async_get_entry(entry_id) if isinstance(entry_id, str) else None
-
-
-class ApprovalEndingFlow(_Flow):
-    """Lead to the pairing window; the new pairing removes the repair."""
-
-    async def _confirmed(self) -> RepairsFlowResult:
-        if (entry := self._entry()) is None:
-            return self.async_create_entry(data={})
-        # Core lists a flow only once its first step is done. So the second of
-        # two repair windows waits, and then finds the pairing window.
-        async with self.hass.data.setdefault(_OPENING, asyncio.Lock()):
-            flow = next(entry.async_get_active_flows(self.hass, {SOURCE_RECONFIGURE, SOURCE_REAUTH}), None)
-            if flow is None:
-                flow = await self.hass.config_entries.flow.async_init(
-                    DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
-                )
-                if flow["type"] is FlowResultType.ABORT:
-                    return self.async_abort(reason="pair_again")
-        return self.async_abort(reason="pair_again", next_flow=(FlowType.CONFIG_FLOW, flow["flow_id"]))
 
 
 class NotConfirmedFlow(_Flow):
@@ -111,7 +86,6 @@ class NotedFlow(_Flow):
 
 
 _FLOWS: dict[object, type[_Flow]] = {
-    issues.APPROVAL_ENDING: ApprovalEndingFlow,
     issues.NOT_CONFIRMED: NotConfirmedFlow,
     "leftover": LeftoverFlow,
     "done": DoneFlow,

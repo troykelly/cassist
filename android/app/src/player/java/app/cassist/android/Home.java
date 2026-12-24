@@ -158,8 +158,7 @@ final class Home {
                 stored = next;
                 var pairing = next.pairing();
                 if (pairing != null) {
-                    runtime = new PlayerRuntime(openers.apply(pairing, () -> binding), around, () -> markLive(pairing),
-                            pairing.expiresAtUnixSeconds() * 1000, pairing.wasLive());
+                    runtime = new PlayerRuntime(openers.apply(pairing, () -> binding), around, () -> markLive(pairing), pairing.wasLive());
                     access = null;
                     goingBack = false;
                     above.clear();
