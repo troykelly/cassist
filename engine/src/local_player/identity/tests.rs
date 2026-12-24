@@ -1040,3 +1040,69 @@ fn a_new_certificate_keeps_the_pairing_store() {
     }
     assert_ne!(leaves[0], leaves[1]);
 }
+
+/// Any program that walks through folders does this. It must not look like a fault of
+/// the state folder, and must not hide somebody who is really inside.
+#[test]
+fn a_program_that_reuses_its_descriptors_is_neither_a_fault_nor_a_cover() {
+    const REUSE: &str = r#"
+import os, sys
+held = os.open(sys.argv[1], os.O_RDONLY) if len(sys.argv) > 1 else None
+folder = os.open("/usr", os.O_RDONLY | os.O_DIRECTORY)
+file = os.open("/proc/self/exe", os.O_RDONLY)
+number = os.dup(folder)
+print("ready", flush=True)
+while True:
+    os.dup2(file, number)
+    os.dup2(folder, number)
+"#;
+    let state = Synthetic::new();
+    let folder = state.path("place");
+    fs::create_dir(&folder).unwrap();
+    let found = fs::metadata(&folder).unwrap();
+    let inside = HashSet::from([(found.dev(), found.ino())]);
+    for (holds, looks) in [(false, 10_000), (true, 1_000)] {
+        let mut program = std::process::Command::new("/usr/bin/python3");
+        program.args(["-ISB", "-c", REUSE]);
+        if holds {
+            program.arg(&folder);
+        }
+        let mut program = program
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        std::io::Read::read_exact(program.stdout.as_mut().unwrap(), &mut ready).unwrap();
+        let process = PathBuf::from(format!("/proc/{}", program.id()));
+        let seen = (0..looks).find_map(|look| {
+            let answer = process_is_in(&process, &inside);
+            (answer != Ok(holds)).then_some((look, answer))
+        });
+        program.kill().unwrap();
+        program.wait().unwrap();
+        assert_eq!(seen, None, "holds: {holds}");
+    }
+}
+
+/// Prints how long one look at all processes takes. Not a test: nothing is asserted
+/// about the time, because that depends on the computer and what it does.
+#[test]
+#[ignore = "measures time"]
+fn time_one_look() {
+    let state = Synthetic::new();
+    let found = fs::metadata(state.path("")).unwrap();
+    let inside = HashSet::from([(found.dev(), found.ino())]);
+    let processes = list("/proc".into()).unwrap().len();
+    let mut times: Vec<_> = (0..10)
+        .map(|_| {
+            let began = std::time::Instant::now();
+            assert_eq!(someone_is_in(&inside), Ok(false));
+            began.elapsed()
+        })
+        .collect();
+    times.sort_unstable();
+    println!(
+        "look: {processes} entries in /proc, shortest {:?}, middle {:?}, longest {:?}",
+        times[0], times[5], times[9]
+    );
+}
