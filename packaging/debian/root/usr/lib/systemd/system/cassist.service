@@ -1,0 +1,65 @@
+[Unit]
+Description=Cassist, the audio router
+PartOf=cassist.target
+# Only wanted: if another program has the port, everything that is set up still plays.
+Wants=cassist-lan.socket
+After=cassist-lan.socket
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=cassist
+Group=cassist
+ExecStart=/usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
+Restart=always
+RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=30
+TimeoutStartSec=30
+TimeoutStopSec=15
+KillMode=control-group
+# A helper that uses too much memory ends alone.
+OOMPolicy=continue
+TasksMax=512
+UMask=0077
+LimitCORE=0
+# So the engine may raise its sound threads, and nothing else (tried on Debian 13).
+LimitRTPRIO=10
+
+# systemd makes these again if they are missing, but never the folder "engine" in the first one:
+# without it, Cassist must not take itself for new. See the script "postinst".
+StateDirectory=cassist/state
+StateDirectoryMode=0700
+CacheDirectory=cassist
+CacheDirectoryMode=0700
+# tmpfiles.d makes it and no unit does, because a unit would remove it when it stops.
+Environment=XDG_RUNTIME_DIR=/run/cassist
+ReadWritePaths=/run/cassist
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+# Music can be in a home folder, if its owner allows it.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+# The last one is for the list of network cards.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Not RestrictSUIDSGID: systemd then blocks openat2(), with which every music file is opened.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service seccomp
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register @keyring @resources
+# Taken away with @resources, and needed for the priority of threads.
+SystemCallFilter=sched_setscheduler sched_setparam sched_setattr sched_setaffinity setpriority prlimit64 setrlimit
+SystemCallErrorNumber=EPERM

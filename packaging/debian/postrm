@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -e
+case "$1" in
+remove)
+    [ ! -d /run/systemd/system ] || systemctl daemon-reload
+    rm -rf /run/cassist /var/cache/cassist
+    ;;
+purge)
+    # Music is never in here. The user stays, so that nobody else ever gets its number.
+    rm -rf /run/cassist /var/cache/cassist /var/lib/cassist
+    deb-systemd-helper purge cassist.target >/dev/null
+    ;;
+esac

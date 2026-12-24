@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -e
+[ "$1" = configure ] || exit 0
+state=/var/lib/cassist/state
+systemd-sysusers cassist.conf
+# "cassist" can write to neither /var/lib/cassist nor what is above it. So it cannot put a link in the way.
+[ -d /var/lib/cassist ] || install -d -m 0755 /var/lib/cassist
+# Only once. If this folder is missing later, for example with its disk, Cassist must say so and
+# not begin anew: every device would have to be paired again.
+if [ -z "$2" ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
+    rm -rf "$state.new"
+    install -d -m 0700 -o cassist -g cassist "$state.new" "$state.new/engine"
+    mv -T "$state.new" "$state"
+fi
+if [ -d /run/systemd/system ]; then
+    systemd-tmpfiles --create cassist.conf
+    systemctl daemon-reload
+fi
+# Whoever has switched it off keeps it off.
+if deb-systemd-helper --quiet was-enabled cassist.target; then
+    deb-systemd-helper enable cassist.target >/dev/null
+else
+    deb-systemd-helper update-state cassist.target >/dev/null
+fi
+if [ -d /run/systemd/system ]; then
+    if [ -z "$2" ]; then
+        deb-systemd-invoke start cassist.target >/dev/null
+    else
+        # Only if it runs. The port stays open meanwhile, and new connections wait. A version that
+        # changes cassist-lan.socket must restart that too, here.
+        deb-systemd-invoke try-restart cassist.service >/dev/null
+    fi
+fi

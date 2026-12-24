@@ -1,0 +1,13 @@
+[Unit]
+Description=Cassist: the port for apps and the web page
+PartOf=cassist.target
+
+# Stays open while the service restarts, so that new connections wait. The service itself
+# refuses whoever is not at home. Only the port, without an address: so systemd also opens it
+# on a computer without IPv6.
+[Socket]
+ListenStream=8443
+BindIPv6Only=both
+Backlog=512
+FileDescriptorName=cassist-lan
+Service=cassist.service
