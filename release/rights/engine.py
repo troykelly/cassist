@@ -696,7 +696,7 @@ def production_targets(root, package):
     seen = set()
     for item in package["targets"]:
         kind = tuple(item["kind"])
-        if kind in (("test",), ("bench",)):
+        if kind in (("test",), ("bench",), ("example",)):  # `cargo build` leaves these out
             continue
         require(len(kind) == 1 and kind[0] in PRODUCTION_TARGETS and kind[0] not in seen,
                 "unsupported engine artifact kind or duplicate production target")
