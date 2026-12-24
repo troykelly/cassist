@@ -85,8 +85,10 @@ node --test-forbid-only - cloud/backend/remote-control/policy.test.mts \
   cloud/backend/artwork-composition/composition.test.mjs \
   cloud/backend/browse-quota/quota.test.mjs \
   cloud/backend/service-budget/budget.test.mjs \
+  cloud/customer/billing-http.test.mjs \
   cloud/customer/billing.test.mjs \
   cloud/customer/login-replay.test.mjs \
+  cloud/customer/pages.test.mjs \
   cloud/customer/portal-http.test.mjs \
   cloud/customer/portal-session.test.mjs \
   cloud/customer/stripe-event.test.mjs \
