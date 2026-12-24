@@ -2,8 +2,9 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { replaySchema } from './login-replay.mjs';
-import { bindLocalPortalSessions,provisionLocalPortalSessions } from './portal-session.mjs';
+import { bindLoginRecoveryReplay,bindLoginReplay,replaySchema } from './login-replay.mjs';
+import { bindLocalPortalSessions,eraseExpired,provisionLocalPortalSessions } from './portal-session.mjs';
+import { sessionEraser } from './portal-storage.mjs';
 
 const baseline=1_800_000_000_000;
 const id=n=>Buffer.alloc(32,n).toString('base64url');
@@ -127,7 +128,7 @@ test('typed expiry distinguishes a skew band from definite expiry and preserves 
   f.move(1002);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'invalid');
   assert.equal(await f.owner.localLogoutOutcome(credentials,f.context()),'invalid');
   f.move(1001);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'unavailable');
-  f.move(1003);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'unavailable');
+  f.move(1003);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'invalid','the clock has caught up');
 });
 
 test('typed logout denies rollback, ambiguous result and lost commit acknowledgement',async t=>{
@@ -209,7 +210,7 @@ test('primary skew, epoch movement and ambiguous commit fail closed without retr
   f.epoch(scope.epoch); assert.equal(await f.owner.localStatus(credentials,f.context()),false);
 });
 
-test('same stable browser does not replace a live session; finite cap and four-row due purge never refill',async t=>{
+test('same stable browser does not replace a live session; the finite cap is never refilled',async t=>{
   const f=fixture(t,{issueSlots:5});
   assert.ok(await f.issue(1));
   assert.equal(await f.issue(2,{...credentials,sessionId:id(102)}),false);
@@ -217,11 +218,8 @@ test('same stable browser does not replace a live session; finite cap and four-r
   for(let i=3;i<=6;i++) assert.ok(await f.issue(i,{browser:id(100+i),sessionId:id(120+i)}));
   assert.equal(await f.issue(7,{browser:id(107),sessionId:id(127)}),false);
   assert.equal(f.remaining(),0);
-  assert.equal(f.owner.prune(f.context()),0);
   f.move(1002);
-  assert.equal(f.owner.prune(f.context()),4);
-  assert.equal(f.owner.prune(f.context()),1);
-  assert.equal(f.owner.prune(f.context()),0);
+  assert.equal(await f.issue(8,{browser:id(108),sessionId:id(128)}),false);
   assert.equal(f.remaining(),0);
   assert.equal(await f.open().localStatus(credentials,f.context()),false);
   assert.ok(f.db.prepare('EXPLAIN QUERY PLAN SELECT digest FROM portal_session WHERE purge_at<=? ORDER BY purge_at,digest LIMIT 4').all(baseline)
@@ -309,7 +307,7 @@ test('recovery witness is mode- and context-bound; atomic issue preserves prior 
   let calls=0;
   const owner=bindLocalPortalSessions(db,f.input,{clock:()=>({epoch:scope.epoch,wall:baseline,elapsed:0}),prepareCompletion,
     prepareRecovery({m,descriptor},context,priorDigest){return {claim(exact,fence){
-      calls++;assert.deepEqual(exact,{...m,mode:'recover'});assert.equal(fence.mode,'recover');assert.equal(fence.low,baseline-2);assert.equal(fence.high,baseline+3);
+      calls++;assert.deepEqual(exact,{...m,mode:'recover'});assert.equal(fence.mode,'recover');assert.equal(fence.low,baseline-2);assert.equal(fence.high,baseline+100);
       assert.deepEqual(fence.session,sd);assert.deepEqual(fence.binding,bd);return true;
     },verify:async ({claim})=>await claim(m,descriptor??{browser,priorDigest})?identity:null};}});
   async function witness(n,descriptor){const ctx=f.context(),priorDigest=await owner.recoveryDigest(sessionId,ctx),m=marker(n);f.burn(m);
@@ -381,31 +379,351 @@ test('recovery issue rolls back known-late slot reservation and never releases a
   }
 });
 
-test('expiry scrubs four active rows without removing later completion witnesses',async t=>{
-  const f=fixture(t);
-  assert.equal(f.owner.scrubExpired(f.context()),0);
-  for(let i=1;i<=5;i++) {
-    // Retention outlives the synthetic short session. Use the actual durable
-    // issuance path with a fresh authenticated marker for each browser.
-    const m={...marker(i),expiresAt:baseline+1500,retireAt:baseline+2000}, creds={browser:id(150+i),sessionId:id(160+i)};
-    f.burn(m);const c=f.complete(m,{binding:creds.browser});
-    assert.ok(await f.owner.issue(await c.run(),{...creds,expiresAt:baseline+1000},c.ctx));
+test('expired sessions go with the next sign-in, four at a time, never one that may still be valid',async t=>{
+  const f=fixture(t,{skewMs:10,issueSlots:30}), count=()=>f.db.prepare('SELECT count(*) AS n FROM portal_session').get().n;
+  const at=n=>({tag:id(n),expiresAt:baseline+3000,retireAt:baseline+3100});
+  const signIn=async(n,expiresAt,again=false)=>{
+    const m=at(n), creds={browser:id(100+n),sessionId:id(150+n+(again?50:0))};if (!again) f.burn(m);
+    const c=f.complete(m,{binding:creds.browser});return f.owner.issue(await c.run(),{...creds,expiresAt},c.ctx);
+  };
+  // Kept until its sign-in can no longer be repeated, even if the session is over before.
+  for (let n=1;n<=9;n++) assert.ok(await signIn(n,baseline+1000));
+  f.move(2500);assert.ok(await signIn(10,baseline+3400));assert.equal(count(),10);
+  assert.equal(await signIn(1,baseline+3400,true),false,'and it is not repeated');
+  f.db.exec(`UPDATE portal_session SET retire_at=${baseline},purge_at=max(expires_at,${baseline})`);
+  for (const [n,left] of [[11,7],[12,4],[13,4]]) {assert.ok(await signIn(n,baseline+3400));assert.equal(count(),left);}
+  const personal=f.db.prepare('SELECT count(*) AS n FROM portal_session WHERE subject IS NOT NULL AND expires_at<=?').get(baseline+2500).n;
+  assert.equal(personal,0,'no expired person is left');
+  // To the moment, and with the clock uncertainty on the safe side.
+  for (const [move,left] of [[3409,4],[3410,1]]) {
+    const g=fixture(t,{skewMs:10}), old=g.db.prepare('INSERT INTO portal_session VALUES (?,?,?,?,?,?,?)');
+    for (let i=1;i<=3;i++) old.run(Buffer.alloc(32,i),Buffer.alloc(32,i+10),'synthetic',baseline,Buffer.alloc(32,i+20),baseline+3400,baseline+3400);
+    g.move(move);const m={tag:id(240),expiresAt:baseline+move+100,retireAt:baseline+move+200};g.burn(m);const c=g.complete(m);
+    assert.ok(await g.owner.issue(await c.run(),{...credentials,expiresAt:baseline+move+1000},c.ctx));
+    assert.equal(g.db.prepare('SELECT count(*) AS n FROM portal_session').get().n,left,`${move}`);
   }
-  assert.equal(f.owner.scrubExpired(f.context()),0);
-  f.move(1002);
-  assert.equal(f.owner.scrubExpired(f.context()),4);
-  assert.equal(f.owner.scrubExpired(f.context()),1);
-  assert.equal(f.owner.scrubExpired(f.context()),0);
-  assert.equal(f.owner.prune(f.context()),0);
-  assert.equal(f.db.prepare('SELECT count(*) AS n FROM portal_session WHERE browser IS NULL AND subject IS NULL').get().n,5);
-  const replay=f.complete({...marker(1),expiresAt:baseline+1500,retireAt:baseline+2000});
-  assert.equal(await f.owner.issue(await replay.run(),{...credentials,expiresAt:baseline+1900},replay.ctx),false);
-  assert.equal(f.remaining(),3);
-  const plan=f.db.prepare(`EXPLAIN QUERY PLAN SELECT digest FROM portal_session INDEXED BY portal_session_expiry
-    WHERE browser IS NOT NULL AND expires_at<=? ORDER BY expires_at,digest LIMIT 4`).all(baseline);
-  assert.ok(plan.some(row=>row.detail.includes('INDEX portal_session_expiry')),JSON.stringify(plan));
-  f.move(2002);
-  assert.equal(f.owner.prune(f.context()),4);
-  assert.equal(f.owner.prune(f.context()),1);
-  assert.equal(f.remaining(),3);
+  // A sign-in that fails on the way removes nothing; one that is only refused may.
+  const h=fixture(t,{skewMs:10});h.db.prepare('INSERT INTO portal_session VALUES (?,?,?,?,?,?,?)').run(Buffer.alloc(32,1),Buffer.alloc(32,2),'synthetic',baseline-9,Buffer.alloc(32,3),baseline-20,baseline-9);
+  h.move(100);h.db.exec("CREATE TRIGGER deny_slot BEFORE UPDATE ON portal_session_profile BEGIN SELECT RAISE(ABORT,'fixture'); END;");
+  const m={tag:id(241),expiresAt:baseline+300,retireAt:baseline+400};h.burn(m);const c=h.complete(m);
+  assert.equal(await h.owner.issue(await c.run(),{...credentials,expiresAt:baseline+900},c.ctx),false);
+  assert.equal(h.db.prepare('SELECT count(*) AS n FROM portal_session').get().n,1);
+  const plan=f.db.prepare('EXPLAIN QUERY PLAN DELETE FROM portal_session WHERE digest IN (SELECT digest FROM portal_session WHERE purge_at<=? ORDER BY purge_at,digest LIMIT 4)').all(baseline);
+  assert.ok(plan.every(row=>!row.detail.includes('SCAN portal_session')),JSON.stringify(plan));
+});
+
+// One storage step (the lock, a write or the commit) takes `effect` time. The
+// request clock and the database clock move together unless the effect says so.
+function slowIssue(t,{step,effect,recover=false,expiresIn=5000,database=false}) {
+  const f=fixture(t,{skewMs:10}), m={tag:id(210),expiresAt:baseline+expiresIn,retireAt:baseline+expiresIn+100};
+  f.burn(m);
+  let ms=0,wall=0,elapsed=0,armed=false;
+  const now={advance(n){ms+=n;f.move(ms);},wall(n){wall+=n;},elapsed(n){elapsed+=n;},primary:f.primary};
+  const read=f.db.prepare("SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER) AS t");
+  const clock=database?()=>{const {t}=read.get();return {epoch:scope.epoch,wall:t,elapsed:t-baseline};}:
+    ()=>({epoch:scope.epoch,wall:baseline+ms+wall,elapsed:ms+elapsed});
+  const steps=[];
+  const hit=name=>{if (armed) {steps.push(name);if (name===step) effect(now);}};
+  const db={get isTransaction(){return f.db.isTransaction;},exec(sql){f.db.exec(sql);hit(sql);},prepare(sql){
+    const stmt=f.db.prepare(sql);
+    return {all(...args){const rows=stmt.all(...args);hit(sql.split(' ')[0]);return rows;}};
+  }};
+  const owner=bindLocalPortalSessions(db,f.input,{clock,prepareCompletion,prepareRecovery(_scope,_ctx,priorDigest){
+    return {claim:()=>true,verify:async({claim})=>await claim(m,{browser,priorDigest})?identity:null};}});
+  const ctx=f.context(), proposal={sessionId:id(211),expiresAt:baseline+1000};
+  return {f,steps,rows:()=>f.db.prepare('SELECT count(*) AS n FROM portal_session').get().n,
+    status:()=>owner.localStatusOutcome({browser,sessionId:id(211)},f.context()),
+    async run(){
+      const run=recover?owner.bindRecoveryCompletion(ctx,{},sessionId):
+        owner.bindCompletion(ctx,{m,accepted:identity,claim:async()=>true});
+      const witness=await run(scope.redirect+'?synthetic',browser);
+      assert.ok(witness);armed=true;
+      const done=recover?await owner.issueRecovery(witness,proposal,ctx):await owner.issue(witness,{browser,...proposal},ctx);
+      armed=false;return done;
+    }};
+}
+const lock='BEGIN IMMEDIATE', modes=[false,true];
+
+test('time that passes while waiting for the lock or a write is not clock skew: sign-in succeeds',async t=>{
+  for (const recover of modes) for (const step of [lock,'DELETE','INSERT','UPDATE','COMMIT']) for (const delay of [0,11,25,250]) {
+    const s=slowIssue(t,{recover,step,effect:now=>now.advance(delay)}), label=JSON.stringify({recover,step,delay});
+    assert.equal(await s.run(),true,label);
+    assert.deepEqual(s.steps,[lock,'DELETE','INSERT','UPDATE','COMMIT'],label);
+    assert.equal(s.f.remaining(),7,label);assert.equal(s.rows(),1,label);
+    assert.equal(await s.status(),'current',label);
+  }
+});
+
+test('a delay past the request deadline or the sign-in expiry leaves no session and spends no slot',async t=>{
+  const late=[
+    {effect:now=>now.advance(1000)}, // request deadline
+    {effect:now=>now.elapsed(1000)}, // monotonic deadline alone
+    {expiresIn:100,effect:now=>now.advance(100)}, // the sign-in expires between two samples
+    {expiresIn:100,effect:now=>now.advance(95)}, // within the clock uncertainty before expiry
+  ];
+  for (const recover of modes) for (const step of [lock,'DELETE','INSERT','UPDATE']) for (const [i,options] of late.entries()) {
+    const s=slowIssue(t,{recover,step,...options}), label=JSON.stringify({recover,step,i});
+    assert.equal(await s.run(),false,label);
+    assert.equal(s.f.remaining(),8,label);assert.equal(s.rows(),0,label);
+    assert.equal(s.steps.at(-1),'ROLLBACK',label);
+  }
+  // Known late only after the commit: the session exists but is never released.
+  for (const recover of modes) {
+    const s=slowIssue(t,{recover,step:'COMMIT',effect:now=>now.advance(1000)});
+    assert.equal(await s.run(),false);assert.equal(s.f.remaining(),7);
+  }
+});
+
+test('a clock that runs backwards between samples rolls back and disables the owner',async t=>{
+  for (const recover of modes) for (const step of [lock,'DELETE','INSERT','UPDATE']) for (const kind of ['wall','elapsed']) {
+    const s=slowIssue(t,{recover,step,effect:now=>{now.advance(25);now[kind](-26);}}), label=JSON.stringify({recover,step,kind});
+    assert.equal(await s.run(),false,label);
+    assert.equal(s.f.remaining(),8,label);assert.equal(s.rows(),0,label);
+    assert.equal(await s.status(),'unavailable',label);
+  }
+});
+
+test('real disagreement with the database clock is still refused beyond skewMs, also when it starts midway',async t=>{
+  for (const recover of modes) for (const step of [lock,'INSERT']) for (const [offset,ok] of [[10,true],[11,false],[-10,true],[-11,false]]) {
+    const s=slowIssue(t,{recover,step,effect:now=>{now.advance(25);now.primary(offset);}}), label=JSON.stringify({recover,step,offset});
+    assert.equal(await s.run(),ok,label);
+    assert.equal(s.f.remaining(),ok?7:8,label);assert.equal(s.rows(),ok?1:0,label);
+  }
+});
+
+// The real replay claim and the real session owner on one database.
+async function slowClaim(t,{recover,where='before',delay=0,offset=0,deadline=1000,expiresIn=1000}) {
+  const f=fixture(t,{skewMs:10}), m={tag:id(220),expiresAt:baseline+expiresIn,retireAt:baseline+expiresIn+120};
+  let ms=0;
+  const clock=()=>({epoch:scope.epoch,wall:baseline+ms,elapsed:ms}), wait=()=>{ms+=delay;f.move(ms);};
+  f.primary(offset);
+  const port={prepare:text=>({bind:(...args)=>({text,args})}),async batch(statements){
+    if (where==='before') wait();
+    f.db.exec('BEGIN IMMEDIATE');
+    const results=statements.map(({text,args},i)=>{
+      const rows=f.db.prepare(text).all(...args.map(a=>a instanceof ArrayBuffer?new Uint8Array(a):a));
+      const changes=f.db.prepare('SELECT changes() AS n').get().n;
+      if (where==='between' && i===0) wait();
+      return {success:true,results:rows,meta:{served_by_primary:true,total_attempts:1,changes,rows_read:0,rows_written:changes,size_after:1}};
+    });
+    f.db.exec('COMMIT');return results;
+  }};
+  const claim=(recover?bindLoginRecoveryReplay:bindLoginReplay)(port,{epoch:scope.epoch,clockSkewMs:10,arrivalMs:100,replyMs:200,
+    minRetentionMs:120,maxRowsRead:64,maxBytes:1_000_000},{clock,reserve:()=>true});
+  const owner=bindLocalPortalSessions(f.db,f.input,{clock,prepareCompletion,prepareRecovery:(_scope,_ctx,priorDigest)=>
+    ({claim,verify:async({claim})=>await claim(m,{browser,priorDigest})?identity:null})});
+  const ctx={signal:new AbortController().signal,deadline:baseline+deadline,elapsedDeadline:deadline};
+  const run=recover?owner.bindRecoveryCompletion(ctx,{},sessionId):owner.bindCompletion(ctx,{m,accepted:identity,claim});
+  const witness=await run(scope.redirect+'?synthetic',browser);
+  return [witness!==null,f.db.prepare('SELECT count(*) AS n FROM login_replay').get().n];
+}
+
+test('waiting for storage does not refuse a sign-in claim, ordinary or recovery; its own limits do',async t=>{
+  for (const recover of modes) {
+    for (const where of ['before','between']) {
+      for (const delay of [0,10,11,50,110]) assert.deepEqual(await slowClaim(t,{recover,where,delay}),[true,1],`${recover} ${where} ${delay}`);
+      for (const late of [{delay:111},{delay:60,expiresIn:60}])
+        assert.deepEqual(await slowClaim(t,{recover,where,...late}),[false,0],JSON.stringify({recover,where,...late}));
+      // Past the request deadline nothing goes on; the recovery fence also leaves no marker.
+      assert.deepEqual(await slowClaim(t,{recover,where,delay:60,deadline:60}),[false,recover?0:1]);
+    }
+    // A database clock ahead is accepted within the arrival window, one behind only within skewMs.
+    for (const [offset,ok] of [[-11,false],[-10,true],[50,true],[110,true],[111,false]])
+      assert.deepEqual(await slowClaim(t,{recover,offset}),[ok,Number(ok)],`${recover} ${offset}`);
+  }
+});
+
+test('discard takes away exactly the one session, needs no clock and never frees its slot',async t=>{
+  const f=fixture(t), other={browser:id(98),sessionId:id(99)};
+  assert.ok(await f.issue(1));assert.ok(await f.issue(2,other));
+  assert.equal(await f.issue(3,{...credentials,sessionId:id(102)}),false);
+  for (const wrong of [id(103),browser,'x',null]) assert.equal(await f.owner.discard(wrong),false);
+  assert.equal(await f.open({...f.input,clientId:'foreign'}).discard(sessionId),false);
+  f.epoch('other');assert.equal(await f.owner.localStatus(credentials,f.context()),false); // the owner's clock is refused from now on
+  assert.equal(await f.owner.discard(sessionId),true);assert.equal(await f.owner.discard(sessionId),false);
+  f.epoch(scope.epoch);
+  const fresh=f.open();
+  assert.equal(await fresh.localStatusOutcome(credentials,f.context()),'invalid');
+  assert.equal(await fresh.localStatusOutcome(other,f.context()),'current');
+  assert.equal(f.remaining(),6);
+  const m=marker(4);f.burn(m);const c=f.complete(m,{authority:fresh});
+  assert.ok(await fresh.issue(await c.run(),{browser,sessionId:id(104),expiresAt:baseline+1000},c.ctx));
+});
+
+test('a request clock that stands still, as on Cloudflare, refuses safely; the database clock for both signs in',async t=>{
+  const work=now=>now.advance(25), frozen=now=>{now.advance(25);now.wall(-25);now.elapsed(-25);};
+  for (const recover of modes) for (const step of [lock,'INSERT']) {
+    const still=slowIssue(t,{recover,step,effect:frozen});
+    assert.equal(await still.run(),false);assert.equal(still.rows(),0);assert.equal(still.f.remaining(),8);
+    const one=slowIssue(t,{recover,step,effect:work,database:true});
+    assert.equal(await one.run(),true);assert.equal(one.rows(),1);
+  }
+});
+
+test('a clock that steps back stops the owner for a limited time only, and no request goes on across it',async t=>{
+  const minute=60_000, start=2*3_600_000;
+  for (const step of [1,10_000,3_600_000]) {
+    const f=fixture(t,{ttlMs:86_400_000,skewMs:10});f.move(start);
+    const m={tag:id(230),expiresAt:baseline+start+minute,retireAt:baseline+start+minute+100};f.burn(m);
+    const c=f.complete(m);assert.ok(await f.owner.issue(await c.run(),{...credentials,expiresAt:baseline+start+7_200_000},c.ctx));
+    const status=()=>f.owner.localStatusOutcome(credentials,f.context()), old=f.context(), bound=f.owner.bindCompletion(old,{m,accepted:identity,claim:async()=>true});
+    assert.equal(await status(),'current');
+    f.move(start-step);assert.equal(await status(),'unavailable',`${step}`);
+    const wait=Math.min(step,30_000);
+    f.move(start-step+wait-1);assert.equal(await status(),'unavailable',`${step} still`);
+    // Another step back begins the wait again.
+    if (step===3_600_000) {f.move(start-step-5);assert.equal(await status(),'unavailable');f.move(start-step+29_994);assert.equal(await status(),'unavailable');f.move(start-step+29_995);}
+    else {f.move(start-step+wait);assert.equal(await status(),'current');f.move(start-step);assert.equal(await status(),'unavailable','a second step');f.move(start-step+wait-1);assert.equal(await status(),'unavailable','waits as long again');f.move(start-step+wait);}
+    assert.equal(await status(),'current',`${step} again`);
+    assert.equal(await f.owner.localLogoutOutcome(credentials,f.context()),'revoked');
+    if (step===3_600_000) assert.equal(await bound(scope.redirect+'?synthetic',browser),null,'a request from before has ended');
+  }
+  // A later step back waits its own time, whatever an earlier one was.
+  const h=fixture(t,{skewMs:10}), state=()=>h.owner.localStatusOutcome(credentials,h.context());
+  for (const [at,expected] of [[start,'invalid'],[start-3_600_000,'unavailable'],[start-3_570_000,'invalid'],[start,'invalid'],[start-60_000,'unavailable'],[start-30_001,'unavailable'],[start-30_000,'invalid']]) {
+    h.move(at);assert.equal(await state(),expected,`${at-start}`);
+  }
+  // One request that is under way when the clock steps an hour back never ends in a session.
+  const f=fixture(t,{skewMs:10,ttlMs:86_400_000});f.move(start);const m={tag:id(231),expiresAt:baseline+start+300_000,retireAt:baseline+start+300_100};f.burn(m);
+  const ctx={signal:new AbortController().signal,deadline:baseline+start+15_000,elapsedDeadline:start+15_000};
+  const witness=await f.owner.bindCompletion(ctx,{m,accepted:identity,claim:async()=>true})(scope.redirect+'?synthetic',browser);assert.ok(witness);
+  f.move(start-3_600_000);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'unavailable');
+  f.move(start-3_570_000);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'invalid','the owner works again');
+  assert.equal(await f.owner.issue(witness,{...credentials,expiresAt:baseline+start-3_500_000},ctx),false);assert.equal(f.remaining(),8);
+  // A wrong set-up is not a moment that passes.
+  const g=fixture(t);g.epoch('other');assert.equal(await g.owner.localStatusOutcome(credentials,g.context()),'unavailable');
+  g.epoch(scope.epoch);g.move(minute);assert.equal(await g.owner.localStatusOutcome(credentials,g.context()),'unavailable');
+});
+
+test('the clean-up needs the database clock to agree, too',async t=>{
+  const f=fixture(t,{skewMs:10});f.db.prepare('INSERT INTO portal_session VALUES (?,?,?,?,?,?,?)').run(Buffer.alloc(32,1),Buffer.alloc(32,2),'synthetic',baseline-500,Buffer.alloc(32,3),baseline-500,baseline-500);
+  const rows=()=>f.db.prepare('SELECT count(*) AS n FROM portal_session').get().n;
+  for (const [offset,left] of [[11,1],[-11,1],[10,1]]) {
+    f.primary(offset);assert.equal(await f.issue(offset+20),offset===10,`${offset}`);assert.equal(rows(),left);
+  }
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM portal_session WHERE purge_at<?').get(baseline).n,0);
+});
+
+test('what was over stays over when the clock steps back, for this owner and for a new one',async t=>{
+  const hour=3_600_000, start=3*hour;
+  for (const fresh of [false,true]) {
+    const f=fixture(t,{ttlMs:86_400_000,skewMs:10}), signIn=async(owner,n,creds,at,ttl)=>{
+      f.move(at);const m={tag:id(n),expiresAt:baseline+at+300_000,retireAt:baseline+at+300_100};f.burn(m);
+      const c=f.complete(m,{binding:creds.browser,authority:owner});return owner.issue(await c.run(),{...creds,expiresAt:baseline+at+ttl},c.ctx);
+    };
+    const short={browser:id(60),sessionId:id(61)}, long={browser:id(62),sessionId:id(63)}, out={browser:id(64),sessionId:id(65)};
+    assert.ok(await signIn(f.owner,1,short,0,hour));assert.ok(await signIn(f.owner,2,out,0,86_400_000));
+    assert.ok(await f.owner.localLogout(out,f.context()));assert.ok(await signIn(f.owner,3,long,start,86_400_000));
+    assert.equal(await f.owner.localStatusOutcome(short,f.context()),'invalid');assert.equal(f.owner.transactionEpoch(f.context()),scope.epoch);
+    // Two and a half hours back: the short one would be valid again.
+    const owner=fresh?f.open():f.owner, at=start-2.5*hour, ask=creds=>owner.localStatusOutcome(creds,f.context());
+    f.move(at);assert.equal(await ask(short),'unavailable');assert.equal(owner.transactionEpoch(f.context()),null);
+    f.move(at+29_999);assert.equal(await ask(long),'unavailable');f.move(at+30_000);
+    assert.equal(await ask(short),'invalid',`${fresh}`);assert.equal(await ask(out),'invalid');
+    // Sign-ins that were under way have another seal; the next owner knows it as well.
+    assert.equal(owner.transactionEpoch(f.context()),scope.epoch+'-1');assert.equal(f.open().transactionEpoch(f.context()),scope.epoch+'-1');
+    assert.ok(await signIn(owner,4,{browser:id(66),sessionId:id(67)},at+40_000,hour));
+  }
+  // The clock had been a year ahead by mistake: nothing made then lasts a year.
+  const f=fixture(t,{ttlMs:86_400_000,skewMs:10}), year=365*86_400_000;f.move(year);
+  const m={tag:id(9),expiresAt:baseline+year+1000,retireAt:baseline+year+1100};f.burn(m);const c=f.complete(m);
+  assert.ok(await f.owner.issue(await c.run(),{...credentials,expiresAt:baseline+year+86_400_000},c.ctx));
+  f.move(1000);await f.owner.localStatusOutcome(credentials,f.context());f.move(31_000);
+  assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'invalid');
+});
+
+test('a request that began before a step back does not end in a session, however small the step',async t=>{
+  for (const step of [1,40_000]) {
+    const f=fixture(t,{ttlMs:86_400_000,skewMs:10});f.move(200_000);
+    const m={tag:id(70),expiresAt:baseline+400_000,retireAt:baseline+400_100};f.burn(m);const c=f.complete(m), witness=await c.run();assert.ok(witness);
+    f.move(200_000-step);assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'unavailable');
+    f.move(200_000-step+Math.min(step,30_000));assert.equal(await f.owner.localStatusOutcome(credentials,f.context()),'invalid');
+    assert.equal(await f.owner.issue(witness,{...credentials,expiresAt:baseline+300_000},c.ctx),false,`${step}`);
+  }
+  // The longest request, with a clock that is ahead by no more than the allowed difference.
+  for (const [ahead,ok] of [[0,true],[10,true],[11,false]]) {
+    const f=fixture(t,{skewMs:10}), end=baseline+15_000+ahead;
+    assert.equal(await f.owner.localStatusOutcome(credentials,{signal:new AbortController().signal,deadline:end,elapsedDeadline:15_000}),ok?'invalid':'unavailable',`${ahead}`);
+  }
+});
+
+test('a session that ended is not revived by a step back, also if nothing was cleaned up in between',async t=>{
+  const f=fixture(t,{ttlMs:86_400_000,skewMs:10}), hour=3_600_000, m={tag:id(75),expiresAt:baseline+1000,retireAt:baseline+1100};f.burn(m);
+  const c=f.complete(m);assert.ok(await f.owner.issue(await c.run(),{...credentials,expiresAt:baseline+hour},c.ctx));
+  const ask=()=>f.owner.localStatusOutcome(credentials,f.context());
+  f.move(hour+11);assert.equal(await ask(),'invalid');f.move(hour-59_989);assert.equal(await ask(),'unavailable');
+  f.move(hour-29_989);assert.equal(await ask(),'invalid');
+});
+
+test('the answer to the restart is lost: the owner and the next one agree on the generation',async t=>{
+  const f=fixture(t,{skewMs:10});f.move(100_000);let lose=false,now=100_000;
+  const db={get isTransaction(){return f.db.isTransaction;},prepare:(...args)=>f.db.prepare(...args),exec(sql){f.db.exec(sql);if (sql==='COMMIT' && lose) {lose=false;throw Error('lost');}}};
+  const owner=bindLocalPortalSessions(db,f.input,{prepareCompletion,clock:()=>({epoch:scope.epoch,wall:baseline+now,elapsed:now})}), epoch=()=>{try {return owner.transactionEpoch({...f.context(),deadline:baseline+now+1000,elapsedDeadline:now+1000});} catch {return 'lost';}};
+  assert.equal(epoch(),scope.epoch);now=10_000;assert.equal(epoch(),null);now=40_000;lose=true;assert.equal(epoch(),'lost');
+  assert.equal(epoch(),scope.epoch+'-2');f.move(40_000);assert.equal(f.open().transactionEpoch(f.context()),scope.epoch+'-2');
+  for (const long of ['x'.repeat(23),7]) assert.equal(provisionLocalPortalSessions(f.db,{...f.input,epoch:long}),false);
+  assert.throws(()=>f.open({...f.input,epoch:'x'.repeat(23)}),TypeError);
+});
+
+// An alarm as Cloudflare keeps it: one, and none while it is firing.
+function alarms(t,options={}) {
+  const day=86_400_000, f=fixture(t,{ttlMs:day,skewMs:10,issueSlots:40}), s={f,day,alarm:null,sets:0,gets:0,now:0,fail:null,hold:null};
+  const storage={async getAlarm(){s.gets++;const at=s.alarm;await s.hold;return at;},setAlarm(at){s.sets++;if (s.fail==='throws') throw Error('storage');if (s.fail) return Promise.reject(Error('storage'));s.alarm=at;return Promise.resolve();}};
+  s.start=()=>{s.eraser=sessionEraser({alarm(){}},storage,()=>baseline+s.now);
+    s.own=bindLocalPortalSessions(f.db,f.input,{clock:()=>({epoch:scope.epoch,wall:baseline+s.now,elapsed:s.now}),prepareCompletion,eraser:s.eraser});};
+  s.move=at=>{s.now=at;f.move(at);};
+  s.context=()=>({signal:new AbortController().signal,deadline:baseline+s.now+1000,elapsedDeadline:s.now+1000});
+  s.signIn=async(n,at=s.now)=>{s.move(at);const m={tag:id(n),expiresAt:baseline+at+1000,retireAt:baseline+at+1100};f.burn(m);
+    const c=f.complete(m,{binding:id(n+50),authority:s.own,ctx:s.context()});return s.own.issue(await c.run(),{browser:id(n+50),sessionId:id(n+80),expiresAt:baseline+at+day},c.ctx);};
+  s.people=()=>f.db.prepare('SELECT count(*) AS n FROM portal_session').get().n;
+  s.fire=async erase=>{const at=s.alarm;s.alarm=null;s.move(at-baseline);await s.eraser.fired(erase??(()=>eraseExpired(f.db)));};
+  s.start();return s;
+}
+
+test('one alarm: set by the first session only, deletes what is over within the day, then rests',async t=>{
+  const s=alarms(t), {day}=s, hour=3_600_000;
+  assert.ok(await s.signIn(1,0));assert.equal(s.alarm,baseline+day+20*hour);
+  for (let n=2;n<=15;n++) assert.ok(await s.signIn(n,n*hour));
+  assert.deepEqual([s.sets,s.gets],[1,1],'later sign-ins write no alarm');
+  s.start();assert.ok(await s.signIn(16,40*hour));assert.deepEqual([s.sets,s.gets],[1,2],'after a start it is looked up once');
+  await s.fire();assert.equal(s.people(),1,'all that were over are gone, not only four');assert.equal(s.alarm,baseline+40*hour+day+20*hour);
+  // It fails: the runtime hears of it, another try comes in an hour, still within the day.
+  await assert.rejects(s.fire(()=>{throw Error('storage');}),/storage/);assert.equal(s.people(),1);assert.equal(s.alarm,baseline+s.now+hour);
+  assert.ok(s.alarm-(baseline+40*hour+day)<day);
+  await s.fire();assert.equal(s.people(),0);assert.equal(s.alarm,null,'nobody left, nothing wakes up');
+  assert.equal(s.f.db.prepare('SELECT count(*) AS n FROM login_replay').get().n,0);
+  assert.equal(s.f.db.prepare('SELECT seen FROM portal_session_profile').get().seen,baseline+s.now,'the time is known without the markers');
+  assert.ok(await s.signIn(17,s.now+1000));assert.equal(s.alarm,baseline+s.now+day+20*hour);
+});
+
+test('an object without an alarm() does not start',()=>{
+  for (const object of [undefined,{},{alarm:true}]) assert.throws(()=>sessionEraser(object,{}),{name:'TypeError',message:'the object needs an alarm()'});
+});
+
+test('an alarm that could not be set is set by the next sign-in, and a failed one is reported',async t=>{
+  for (const fail of ['rejects','throws']) {
+    const s=alarms(t);s.fail=fail;assert.ok(await s.signIn(1,0),fail);assert.equal(s.alarm,null);
+    s.fail=null;assert.ok(await s.signIn(2,1000));assert.notEqual(s.alarm,null,fail);
+    assert.ok(await s.signIn(3,s.day));s.fail=fail;const at=s.alarm;await assert.rejects(s.fire(),/storage/,'the runtime tries again');
+    s.fail=null;s.alarm=at;await s.fire();assert.equal(s.people(),1);assert.notEqual(s.alarm,null);await s.fire();assert.equal(s.people(),0);
+  }
+  // It fires while a sign-in is asking whether one is set.
+  const s=alarms(t), gate=Promise.withResolvers();s.alarm=baseline+500;s.hold=gate.promise;
+  const waiting=s.signIn(1,1000);await new Promise(setImmediate);s.alarm=null;await s.eraser.fired(()=>eraseExpired(s.f.db));
+  gate.resolve();assert.ok(await waiting);assert.notEqual(s.alarm,null);
+});
+
+test('an alarm that was set while the clock was ahead does not stay a year away',async t=>{
+  const year=365*86_400_000;
+  for (const how of ['restart','new owner']) {
+    const s=alarms(t);assert.ok(await s.signIn(1,year));assert.ok(s.alarm>baseline+year);
+    s.move(1000);if (how==='new owner') s.start();
+    await s.own.localStatusOutcome(credentials,s.context());s.move(31_000);await s.own.localStatusOutcome(credentials,s.context());
+    assert.ok(await s.signIn(2,32_000),how);assert.equal(s.alarm,baseline+32_000+s.day+20*3_600_000,how);
+  }
+  // Sessions that go on across the step get a right one at once, without a new sign-in.
+  const s=alarms(t);assert.ok(await s.signIn(1,0));s.alarm=baseline+year;s.start();
+  s.move(100_000);assert.equal(await s.own.localStatusOutcome(credentials,s.context()),'invalid');
+  await s.eraser.ready();s.move(10_000);await s.own.localStatusOutcome(credentials,s.context());s.move(40_000);await s.own.localStatusOutcome(credentials,s.context());
+  assert.equal(s.alarm,baseline+s.day+20*3_600_000);
 });
