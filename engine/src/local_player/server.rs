@@ -46,6 +46,8 @@ const LIBRARY_CALLS: usize = 4;
 /// A command that must not run beside a player has the same lock for a moment: see
 /// `backup::stopped`. That must not keep the music from starting.
 const LOCK_LIMIT: Duration = Duration::from_secs(2);
+/// For the answers that have begun when the player becomes ready.
+const FINISH_LIMIT: Duration = Duration::from_millis(200);
 /// What every command is told before the player is ready.
 const STARTING: &str = "player_starting";
 /// How long a client waits for the player to finish its command. After that the
@@ -360,7 +362,8 @@ async fn serve(
     // told so, and not that there is no player.
     let socket = Arc::new(Socket::bind(path)?);
     let early = Arc::clone(&socket);
-    let early = tokio::spawn(async move { say_starting(&early.listener, user).await });
+    let (ready, is_ready) = oneshot::channel::<()>();
+    let early = tokio::spawn(async move { say_starting(&early.listener, user, is_ready).await });
     let lan = options
         .lan
         .map(|options| Lan::new(options, passed, user, &runtime));
@@ -414,7 +417,8 @@ async fn serve(
         remembered,
     ));
 
-    early.abort();
+    // It still answers those that it has begun with, each within a moment.
+    drop(ready);
     let _ = early.await;
     let result = match Arc::into_inner(socket).ok_or("server_io") {
         Ok(socket) => {
@@ -595,17 +599,28 @@ impl Drop for Socket {
     }
 }
 
-/// Runs until cancelled. Nothing of the request is carried out, or kept for later.
-async fn say_starting(listener: &UnixListener, user: u32) {
+/// Runs until `ready` is dropped, and then finishes what it has begun with. Nothing of a
+/// request is carried out, or kept for later.
+async fn say_starting(listener: &UnixListener, user: u32, mut ready: oneshot::Receiver<()>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
         while connections.try_join_next().is_some() {}
         // As in `accept`: more than these wait, and none is closed without a word.
-        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
-            return;
+        let permit = Arc::clone(&permits).acquire_owned();
+        let next = async {
+            let permit = permit.await.ok()?;
+            Some((listener.accept().await, permit))
         };
-        match listener.accept().await {
+        let (accepted, permit) = tokio::select! {
+            biased;
+            _ = &mut ready => break,
+            next = next => match next {
+                Some(next) => next,
+                None => break,
+            },
+        };
+        match accepted {
             Ok((stream, _)) => {
                 connections.spawn(async move {
                     answer_starting(stream, user).await;
@@ -615,6 +630,9 @@ async fn say_starting(listener: &UnixListener, user: u32) {
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     }
+    // One that says nothing must not hold up the player.
+    let finish = async { while connections.join_next().await.is_some() {} };
+    let _ = timeout(FINISH_LIMIT, finish).await;
 }
 
 async fn answer_starting(mut stream: UnixStream, user: u32) {
@@ -986,7 +1004,9 @@ mod tests {
         runtime.block_on(async {
             let socket = Arc::new(Socket::bind(path.clone()).unwrap());
             let early = Arc::clone(&socket);
-            let early = tokio::spawn(async move { say_starting(&early.listener, user).await });
+            let (ready, is_ready) = oneshot::channel::<()>();
+            let early =
+                tokio::spawn(async move { say_starting(&early.listener, user, is_ready).await });
             // Some that say nothing do not keep the others waiting.
             let mut silent = Vec::new();
             for _ in 0..MAX_CONNECTIONS - 1 {
@@ -1002,8 +1022,13 @@ mod tests {
                 assert_eq!(timeout(IO_LIMIT, told).await.unwrap(), starting);
             }
             // The player takes over the same socket, and nobody finds none in between.
-            early.abort();
-            let _ = early.await;
+            let begun = send(&path, &json!({ "command": "status" })).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(ready);
+            let handover = std::time::Instant::now();
+            early.await.unwrap();
+            assert!(handover.elapsed() < IO_LIMIT, "the silent ones held it up");
+            assert_eq!(answer(begun).await, starting);
             let socket = Arc::into_inner(socket).unwrap();
             assert!(path.exists());
             drop(socket);

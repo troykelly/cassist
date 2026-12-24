@@ -535,7 +535,7 @@ Its --device must begin with plughw:. With --speakers, it needs no --device."
         }
         "player_starting" => {
             return "\
-The player is starting. On a busy computer that can take half a minute.
+The player is starting. On a very busy computer that can take about a minute.
 Wait a few seconds. Then run this again."
                 .into()
         }
