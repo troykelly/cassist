@@ -5,6 +5,7 @@ It is for tests of clients. It says nothing about the real engine: no sound, no 
 """
 import copy
 import json
+import secrets
 import threading
 import time
 import unicodedata
@@ -54,7 +55,7 @@ def world(name):
 class Engine:
     def __init__(self, clock=time.monotonic, home='home'):
         self.clock, self.lock = clock, threading.Condition(threading.RLock())
-        self.instance, self.count, self.number, self.tracks = 'engine-1', 0, 0, 0
+        self.instance, self.count, self.number, self.tracks = secrets.token_urlsafe(16), 0, 0, 0
         self.data = {name: {} for name in LISTS}
         self.made_for, self.changed_at, self.gone_at, self.requests, self.history = {}, {}, {}, {}, []
         self.right, self.pages = 'setup', {}
@@ -403,7 +404,7 @@ class Engine:
                 route['_lost'] = True
             self._settle(new)
             self._commit(new, self.data)
-            self.instance = f'engine-{int(self.instance.partition("-")[2]) + 1}'
+            self.instance = secrets.token_urlsafe(16)  # 128 random bits, as in api/app-wire.
             self.requests.clear()
             self.lock.notify_all()
 

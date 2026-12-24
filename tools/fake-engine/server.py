@@ -322,7 +322,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         if PROTOCOL not in offered or not key:
             return self.error('invalid_request')
-        self.send_response(101)
+        self.send_response_only(101)  # No Server and no Date: the engine sends neither.
         self.send_header('Upgrade', 'websocket')
         self.send_header('Connection', 'Upgrade')
         self.send_header('Sec-WebSocket-Accept', base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode())
@@ -332,7 +332,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         socket, watch, last, open_ones = Socket(self.rfile, self.wfile), None, 0, set()
         socket.connection, socket.client = self.connection, self.client()
-        socket.send({'type': 'hello', 'version': 1, 'engineInstance': self.engine.instance, 'connectionId': 'connection-1', 'binding': 'direct_tls', 'maxInFlight': 4})
+        socket.send({'type': 'hello', 'version': 1, 'engineInstance': self.engine.instance, 'connectionId': secrets.token_urlsafe(16), 'binding': 'direct_tls', 'maxInFlight': 4})
         socket.browser, client = 'Authorization' not in self.headers, socket.client
         self.server.sockets.add(socket)
 

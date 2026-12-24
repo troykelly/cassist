@@ -15,7 +15,6 @@ import server as fake
 from model import API, LISTS, Engine, call
 
 EXAMPLES = json.loads((Path(__file__).parents[2] / 'api/router/examples.json').read_text())
-RID = {'requestId': 'req-1', 'engineInstance': 'engine-1'}
 
 
 def play(output='out-kitchen', source='tide', **more):
@@ -86,7 +85,7 @@ class Rules(unittest.TestCase):
 
     def test_the_same_request_acts_once(self):
         self.apply(play())
-        body = {'input': 'in-1', 'action': 'next', **RID}
+        body = {'input': 'in-1', 'action': 'next', 'requestId': 'req-1', 'engineInstance': self.engine.instance}
         self.assertNotIn('repeated', self.ask('transport', body))
         title = self.state()['inputs']['in-1']['player']['track']['title']
         self.assertTrue(self.ask('transport', body)['repeated'])
@@ -204,8 +203,9 @@ class Client:
         self.socket.sendall(('\r\n'.join(head) + '\r\n\r\n').encode())
         self.file, self.id = self.socket.makefile('rb'), 0
         self.status = int(self.file.readline().split()[1])
-        while self.file.readline() not in (b'\r\n', b''):
-            pass
+        self.headers = set()
+        while (line := self.file.readline()) not in (b'\r\n', b''):
+            self.headers.add(line.decode().partition(':')[0].lower())
         self.hello = self.read() if self.status == 101 else None
 
     def read(self):
@@ -260,7 +260,10 @@ class Wire(unittest.TestCase):
     def test_a_watch_brings_everything_and_then_changes(self):
         self.begin('crowded')
         client = self.connect()
-        self.assertEqual(client.hello['engineInstance'], 'engine-1')
+        self.assertEqual(client.hello['engineInstance'], self.server.engine.instance)
+        for name in ('engineInstance', 'connectionId'):
+            self.assertRegex(client.hello[name], r'^[A-Za-z0-9_-]{22}$')
+        self.assertEqual(client.headers, {'upgrade', 'connection', 'sec-websocket-accept', 'sec-websocket-protocol', 'cassist-router'})
         client.request('watch', {})
         part, seen, parts = client.read()['body'], set(), 1
         while True:
