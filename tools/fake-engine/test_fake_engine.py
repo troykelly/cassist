@@ -326,6 +326,35 @@ class Rules(unittest.TestCase):
         self.now += 13 * 3600
         self.assertIsNone(self.radio_is())
 
+    def test_what_works_now_is_right_after_what_happens_by_itself(self):
+        self.apply(play())
+        player = self.heard('out-kitchen')[0]
+        can = lambda: self.state()['inputs'][player]['can']
+        self.assertIn('pause', can())
+        self.engine.pretend('out-kitchen', available=False)
+        self.now += 11
+        self.assertEqual((self.state()['inputs'][player]['state'], 'pause' in can(), 'resume' in can()), ('paused', False, True))
+        self.engine.restart()
+        self.assertEqual((self.state()['inputs'][player]['state'], 'resume' in can(), 'play' in can()), ('stopped', False, True))
+
+    def test_play_looks_again_also_for_a_radio_that_counts_as_playing(self):
+        self.radio()
+        radio = next(id for id, one in self.state()['inputs'].items() if one['name'] == 'Synthetic radio')
+        self.engine.pretend('out-kitchen', other_app=True)
+        self.engine.pretend('out-kitchen', other_app=False)
+        self.assertEqual((self.radio_is(), self.between(radio)['reason']), ('playing', 'not_taken'))
+        self.ask('transport', {'input': radio, 'action': 'play'})
+        self.assertEqual(self.between(radio)['state'], 'playing')
+
+    def test_a_stream_waits_twelve_hours_through_a_bus_too(self):
+        self.engine.pretend('out-kitchen', available=False)
+        self.apply({'kind': 'createBus', 'name': 'Synthetic mix', 'ref': 'b'}, {'kind': 'route', 'from': 'ref:b', 'to': 'out-kitchen'},
+                   {'kind': 'createInput', 'inputKind': 'url', 'name': 'Synthetic radio', 'source': {'url': 'https://sound.example.invalid/radio'}, 'ref': 'r'},
+                   {'kind': 'route', 'from': 'ref:r', 'to': 'ref:b'}, {'kind': 'transport', 'input': 'ref:r', 'action': 'play'})
+        for hours, state in ((11, 'playing'), (2, 'paused')):
+            self.now += hours * 3600
+            self.assertEqual(self.radio_is(), state)
+
     def test_a_temporary_input_that_failed_can_be_read_for_a_minute(self):
         id = self.ask('allow_address', {'host': '192.168.1.9'})['id']
         self.radio(temporary=True, source={'url': 'http://192.168.1.9/radio'})

@@ -264,6 +264,11 @@ class Engine:
             elif route['to'] not in seen:
                 yield from self._reaches(data, route['to'], (*seen, id))
 
+    def _misses(self, data, id):
+        """Whether a speaker that is merely missing stands behind this input or bus."""
+        return any(route['reason'] == 'unreachable' or route['to'] in data['buses'] and self._misses(data, route['to'])
+                   for route in data['routes'].values() if route['from'] == id)
+
     # Fades
 
     def _begin_fade(self, route, to, ms, curve, start=None, mute=False, end=False):
@@ -327,7 +332,7 @@ class Engine:
         for one in list(data['inputs'].values()):
             if one['kind'] == 'url' and one['state'] == 'playing' and not any(True for _ in self._reaches(data, one['id'])):
                 # Its speaker is missing. It waits, from the tap or from the loss on, and nothing is fetched meanwhile.
-                if any(route['from'] == one['id'] and route['reason'] == 'unreachable' for route in data['routes'].values()):
+                if self._misses(data, one['id']):
                     if self.clock() - one.setdefault('_waits', self.clock()) < WAIT_SECONDS:
                         continue
                     del one['_waits']
@@ -362,6 +367,17 @@ class Engine:
             group['together'] = all(one == sets[0] for one in sets)
             volumes = [data['outputs'][id]['volume'] for id in group['outputs']]
             group['volume'] = max((one for one in volumes if one is not None), default=None)
+        for one in data['inputs'].values():
+            if one['player']:
+                self._able(one)
+
+    @staticmethod
+    def _able(one):
+        """What works now, also after something that happened by itself."""
+        if one['kind'] == 'announcement':
+            one['can'] = ['stop'] if one['state'] == 'playing' else ['play']
+            return
+        one['can'] = (['play'] if one['_source'] else []) + {'playing': ['pause', 'stop', 'next', 'previous', 'seek'], 'paused': ['resume', 'stop', 'next', 'previous', 'seek']}.get(one['state'], []) + ['repeat', 'shuffle']
 
     @staticmethod
     def _sounds(data, route):
@@ -782,7 +798,6 @@ class Batch:
         one['_source'] = change.get('source')
         if 'duck' in change:
             one['duck'] = {'downMs': 300, 'upMs': 1000, **change['duck']}
-        self.able(one)
         return one['id']
 
     def createBus(self, change):
@@ -965,25 +980,22 @@ class Batch:
         one['state'], one['reason'] = 'playing', None
         self.take(one)
         self.engine._begin(one, 0)
-        self.able(one)
 
     def take(self, one):
         """Somebody wants to hear it now: look again whether its speakers are free."""
-        routes = [route for route in self.data['routes'].values() if route['from'] == one['id']]
+        routes = self.onward(one['id'])
         for route in routes:
             route['_lost'] = False
-        ends = [self.data['outputs'].get(route['to']) for route in routes]
+        ends = [self.data['outputs'][route['to']] for route in routes if route['to'] in self.data['outputs']]
         one.pop('_waits', None)
-        if ends and one['kind'] == 'url' and all(end and not end['available'] and not end.get('_other') for end in ends):
+        if ends and one['kind'] == 'url' and all(not end['available'] and not end.get('_other') for end in ends):
             return  # Only this kind may wait for a speaker that is merely missing.
-        if ends and all(end and (end.get('_other') or not end['available']) for end in ends):
+        if ends and all(end.get('_other') or not end['available'] for end in ends):
             raise Refused('output_in_use' if any(end.get('_other') for end in ends) else 'output_unavailable', 'input', ends[0]['id'])
 
-    def able(self, one):
-        if one['kind'] == 'announcement':
-            one['can'] = ['stop'] if one['state'] == 'playing' else ['play']
-            return
-        one['can'] = (['play'] if one['_source'] else []) + {'playing': ['pause', 'stop', 'next', 'previous', 'seek'], 'paused': ['resume', 'stop', 'next', 'previous', 'seek']}.get(one['state'], []) + ['repeat', 'shuffle']
+    def onward(self, id):
+        """All routes behind this input or bus, also through buses."""
+        return [one for route in self.data['routes'].values() if route['from'] == id for one in (route, *self.onward(route['to']))]
 
     def fade(self, change):
         routes = self.named(change)
@@ -1088,7 +1100,7 @@ class Batch:
                 raise Refused('not_active', 'action', one['id'])
             if one['state'] == 'paused':
                 one['state'], one['reason'], one['_since'] = 'playing', None, self.engine.clock()
-                self.take(one)
+            self.take(one)  # Also if it counts as playing: a person asks, so look again whether the speakers are free.
         elif action == 'pause':
             if one['state'] == 'playing':
                 player['track']['positionMs'] = self.engine._position(one)
@@ -1111,7 +1123,6 @@ class Batch:
             player['track']['positionMs'], one['_since'] = min(change['positionMs'], LENGTH_MS), self.engine.clock()
         else:
             self.engine._step(one, 1 if action == 'next' else -1)
-        self.able(one)
         return one['id']
 
     def setVolume(self, change):
