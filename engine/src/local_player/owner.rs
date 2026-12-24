@@ -533,6 +533,12 @@ Otherwise start the player with the options --state FOLDER and
 Its --device must begin with plughw:. With --speakers, it needs no --device."
                 .into()
         }
+        "player_starting" => {
+            return "\
+The player is starting. On a busy computer that can take half a minute.
+Wait a few seconds. Then run this again."
+                .into()
+        }
         "lan_starting" => {
             return "\
 Network control of this player is still starting.

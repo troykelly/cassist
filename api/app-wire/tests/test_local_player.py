@@ -51,7 +51,7 @@ OUTCOMES = {
     'output_limits': ('never', 'never', '`output_unavailable`'),
     **dict.fromkeys((
         'malformed_request', 'request_too_large', 'request_timed_out', 'invalid_arguments',
-        'invalid_response', 'client_io', 'busy', 'not_running', 'wrong_user', 'already_running',
+        'invalid_response', 'client_io', 'busy', 'player_starting', 'not_running', 'wrong_user', 'already_running',
         'source_unavailable', 'source_no_space',
         'library_unavailable', 'source_cache_unavailable', 'unsupported_device', 'shutdown_incomplete',
         'runtime_directory_missing', 'runtime_directory_refused', 'socket_refused',

@@ -321,7 +321,8 @@ At its start, the player also looks whether another program of yours, such as a 
 inside the folder. If so, network control stays off until the next start. The look can take
 up to 10 seconds if the computer is very busy, and only then does the music wait for it. If
 that is not enough, network control stays off too, and `status` says so: start the player
-again when the computer is calm.
+again when the computer is calm. Meanwhile, every command answers that the player is
+starting.
 
 A version of the player from before this change refuses a closed folder with
 `identity_unsafe_directory`: run `chmod 700` before you go back to it. That version runs

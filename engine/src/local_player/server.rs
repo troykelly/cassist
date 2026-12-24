@@ -46,6 +46,8 @@ const LIBRARY_CALLS: usize = 4;
 /// A command that must not run beside a player has the same lock for a moment: see
 /// `backup::stopped`. That must not keep the music from starting.
 const LOCK_LIMIT: Duration = Duration::from_secs(2);
+/// What every command is told before the player is ready.
+const STARTING: &str = "player_starting";
 /// How long a client waits for the player to finish its command. After that the
 /// command may still take effect.
 const ANSWER_LIMIT: Duration = Duration::from_secs(4);
@@ -354,6 +356,11 @@ async fn serve(
 
     // Without network control, a passed listener is closed right here.
     let runtime = path.parent().ok_or("server_io")?.to_owned();
+    // The start can take many seconds on a busy computer. Until it is done, a command is
+    // told so, and not that there is no player.
+    let socket = Arc::new(Socket::bind(path)?);
+    let early = Arc::clone(&socket);
+    let early = tokio::spawn(async move { say_starting(&early.listener, user).await });
     let lan = options
         .lan
         .map(|options| Lan::new(options, passed, user, &runtime));
@@ -407,7 +414,9 @@ async fn serve(
         remembered,
     ));
 
-    let result = match Socket::bind(path) {
+    early.abort();
+    let _ = early.await;
+    let result = match Arc::into_inner(socket).ok_or("server_io") {
         Ok(socket) => {
             // On a task of its own, so that even a panic there ends nothing else.
             let network = lan.as_ref().map(|lan| {
@@ -583,6 +592,44 @@ impl Drop for Socket {
         if ours {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Runs until cancelled. Nothing of the request is carried out, or kept for later.
+async fn say_starting(listener: &UnixListener, user: u32) {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        while connections.try_join_next().is_some() {}
+        // As in `accept`: more than these wait, and none is closed without a word.
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            return;
+        };
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                connections.spawn(async move {
+                    answer_starting(stream, user).await;
+                    drop(permit);
+                });
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+async fn answer_starting(mut stream: UnixStream, user: u32) {
+    if !stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
+        return;
+    }
+    // Read all the same, or the answer could be lost with the connection.
+    let _ = timeout(IO_LIMIT, read_request(&mut stream)).await;
+    let response = Response {
+        error: Some(STARTING.to_owned()),
+        ..Response::default()
+    };
+    if let Ok(mut line) = serde_json::to_vec(&response) {
+        line.push(b'\n');
+        let _ = timeout(IO_LIMIT, stream.write_all(&line)).await;
     }
 }
 
@@ -924,6 +971,44 @@ mod tests {
                     done = timeout(Duration::from_secs(20), body) => done.unwrap(),
                 }
             });
+    }
+
+    #[test]
+    fn every_command_is_told_that_the_player_is_starting() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(SOCKET);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let starting = json!({ "error": STARTING });
+        let user = current_user().unwrap();
+        runtime.block_on(async {
+            let socket = Arc::new(Socket::bind(path.clone()).unwrap());
+            let early = Arc::clone(&socket);
+            let early = tokio::spawn(async move { say_starting(&early.listener, user).await });
+            // Some that say nothing do not keep the others waiting.
+            let mut silent = Vec::new();
+            for _ in 0..MAX_CONNECTIONS - 1 {
+                silent.push(UnixStream::connect(&path).await.unwrap());
+            }
+            for request in [
+                json!({ "command": "status" }),
+                json!({ "command": "play", "path": "a.flac" }),
+                json!({ "command": "pair", "viewOnly": false }),
+                json!("nonsense"),
+            ] {
+                let told = answer(send(&path, &request).await);
+                assert_eq!(timeout(IO_LIMIT, told).await.unwrap(), starting);
+            }
+            // The player takes over the same socket, and nobody finds none in between.
+            early.abort();
+            let _ = early.await;
+            let socket = Arc::into_inner(socket).unwrap();
+            assert!(path.exists());
+            drop(socket);
+            assert!(!path.exists());
+        });
     }
 
     #[test]

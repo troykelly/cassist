@@ -547,7 +547,7 @@ client, the private socket or startup, and must not reach the wire.
 | `internal` | **unknown** | `unavailable` | same name |
 | `list_truncated` | never | no error; sets `truncated` | never |
 | `malformed_request`, `request_too_large`, `request_timed_out` | never | never | never |
-| `invalid_arguments`, `invalid_response`, `client_io`, `busy`, `not_running`, `wrong_user` | never | never | never |
+| `invalid_arguments`, `invalid_response`, `client_io`, `busy`, `player_starting`, `not_running`, `wrong_user` | never | never | never |
 | `already_running`, `library_unavailable`, `source_cache_unavailable`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
 | `runtime_directory_missing`, `runtime_directory_refused`, `socket_refused`, `socket_unavailable`, `user_unavailable` | never | never | never |
 | `lan_address_invalid`, `lan_address_not_private`, `lan_port_refused` | never | never | never |
