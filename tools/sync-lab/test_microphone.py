@@ -185,12 +185,38 @@ class Microphone(unittest.TestCase):
             ('160 ms early', -60, 0.3, 0.3, 160),
             ('500 ms early', -400, 0.3, 0.3, 500),
             ('quieter', 40, 0.06, 0.6, 60),
+            ('under the first one', 7 / 48, 0.3, 0.3, 100),
+            ('partly under it', 0.3, 0.1, 0.9, 100),
             # The correction was forgotten: both sound together.
             ('without its correction', 0, 0.3, 0.3, 100),
         ):
             with self.subTest(name):
                 echoes = ((), ((after_ms, part),))
                 self.refuse(room(68, lambda _: way, levels=(0.3, second), echoes=echoes))
+
+    def test_what_was_wrong_before_the_stop_is_not_proved_by_it(self):
+        # Right only in the last seconds, and before that only its echo was in place. Each time
+        # another rule must see it.
+        for name, way, part in (('something earlier', 40, 1), ('under the first one', 0.15, 1),
+                                ('another loudness', -650, 0.1)):
+            with self.subTest(name):
+                sound = room(90, lambda number: way if number < 50 else 100, stops=70,
+                             echoes=((), ((100 - way, part, 0, 53), (100 - way, 0, 53))))
+                try:
+                    result = run(sound)
+                except ValueError as exc:
+                    self.assertIn('was not heard', str(exc))
+                    continue
+                self.assertFalse(result['limits']['may_be_published'])
+                if result['second_speaker_proved_by_its_stop']:
+                    self.assertGreater(result['not_heard'][1], 5)
+
+    def test_a_clock_between_the_frames_and_less_noise_after_the_stop_are_no_trouble(self):
+        sound = room(68, lambda number: 100.3 + number / 500, noise=40, ppm=-137)
+        generator = random.Random(8)
+        for at in range(48 * RATE):
+            sound[at] += round(generator.gauss(0, 200))
+        self.check(run(sound), 0.35, 0.3)
 
     def test_only_a_real_stop_proves_anything(self):
         # Until second 48 as if the second one were there, and then something else than a stop.

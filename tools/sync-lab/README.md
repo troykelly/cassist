@@ -223,9 +223,13 @@ loosened after one:**
   is `true`, the numbers may be published.
 - **Check yourself that the speakers are not swapped.** If the one with the correction plays first,
   and the other is truly 200 ms late, that sounds exactly like a perfect run.
-- **One wrong case can stay hidden:** the correction is missing, the second speaker is so much quieter
-  that the first one changes by less than a quarter when it stops, and there is an echo of it after
-  just 100 ms. Listening as in step 2 shows it. Set both to about the same volume.
+- **What is checked during the whole hour:** nothing new may be heard before the second speaker, back to
+  600 ms before the first one; the first one must sound as it does alone; and a chirp of the second
+  one that is twice as loud or half as loud as just before its stop counts as not heard.
+- **Wrong cases that can stay hidden:** something more than 600 ms before the first speaker; and a
+  missing correction, if the second speaker is also so much quieter that the first one hides it, and
+  has an echo after just 100 ms. Listening as in step 2 shows the second one. Set both to about the
+  same volume.
 - **A chirp that was not heard from both counts as failed,** and then `never` cannot be `kept`: nobody
   knows how late it was. `p50` to `largest` are only from those that were heard from both.
 - **The uncertainty** is 0.5 ms for the chirp, which is an estimate, plus the error of both distances:

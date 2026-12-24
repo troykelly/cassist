@@ -11,8 +11,10 @@ times are stored, no sound.
 """
 
 import argparse
+import cmath
 import json
 import math
+import operator
 import os
 import queue
 import subprocess
@@ -48,11 +50,20 @@ WEAKEST = 6
 ABOVE_ECHO = 3
 ECHO_MOVES = RATE // 1000  # An echo can move by 1 ms, for example if somebody walks by.
 BEFORE_STOP = 10  # So many are kept whole just before the second one is to stop.
+BEFORE_MOST = 60  # They must be found among so many.
 STOP_CHIRPS = 300  # It must stop within so many after that.
 STOPPED = 15  # Gone in so many in a row, it has stopped.
 # What is compared then, around the first speaker. The chirps before and after lie outside.
 WIDE = range(-600 * RATE // 1000, 200 * RATE // 1000)
-SAME = 1.25  # The first speaker may be so much louder or quieter after the stop.
+# Before that, the chirps of the second speaker before this one can still echo.
+QUIET_AGAIN = 400 * RATE // 1000
+# The power of the first speaker at each of these frequencies may differ by so much from what it is
+# without the second one. Two chirps at nearly the same time always make some of them stronger or
+# weaker, wherever both lie.
+SAME = 1.3
+TONES = range(3000, 7000, 130)
+MINUTE = 60  # So many chirps are compared at once.
+ALIKE = 2  # The second speaker may be so much louder or quieter than just before it stopped.
 VANISHED = 1.5  # So much louder before the stop than after it.
 LEFT = 1 / 20  # Of the second speaker, after it stopped.
 WAITING = 120  # Seconds of sound that wait at most, if the computer is slow.
@@ -191,11 +202,26 @@ def widest(values, step=ECHO_MOVES):
     return [max(blocks[max(0, at // step - 1):at // step + 2]) for at in range(len(values))]
 
 
+WAVES = [[cmath.exp(-1j * math.tau * tone * at / RATE) for at in range(CHIRP + RATE // 200)]
+         for tone in TONES]
+
+
+def powers(sound):
+    """Of a chirp and what follows it within 5 ms, at each of `TONES`. A shift of the sound by a
+    part of a frame does not change them."""
+    return [abs(sum(map(operator.mul, wave, sound))) ** 2 for wave in WAVES]
+
+
+def is_alone(rows, after):
+    """Whether these chirps of the first speaker sound as they do without the second one."""
+    return all(1 / SAME < median(row) / other < SAME for row, other in zip(zip(*rows), after))
+
+
 class Around:
     """What is heard around the first speaker, in proportion to it: the middle of some chirps."""
 
     def __init__(self, pieces):
-        self.level = median(piece[-WIDE.start] for piece in pieces)
+        level = median(piece[-WIDE.start] for piece in pieces)
         shares = [array('f', (value / piece[-WIDE.start] for value in piece)) for piece in pieces]
         self.values = [median(row) for row in zip(*shares)]
         # Just beside the first speaker itself, nothing moves. There, only the width of its own
@@ -203,19 +229,12 @@ class Around:
         self.widest = widest(self.values)
         begin, end = (at * RATE // 1000 - WIDE.start for at in (-3, 3))
         self.widest[begin:end] = widest(self.values[begin:end], 12)
-        self.noise = max(2 * median(self.values), CHIRP / 8 / self.level)
-
-
-def is_like(one, two, times):
-    return max(one, two) <= times * min(one, two)
+        self.noise = max(4 * median(self.values), CHIRP / 8 / level)
 
 
 def is_second_speaker(alone, both, after, apart, usual):
     """Whether what was heard `apart` after the first speaker, and was `usual` times as loud, was
     the direct sound of another one, which then stopped. Three `Around`."""
-    # Otherwise another one lies exactly under the first, or somebody changed the volume.
-    if not is_like(both.level, after.level, SAME):
-        return False
     # If something is left, it did not stop. It was only turned down, or moved.
     for new, old in zip(after.values, alone.widest):
         if new > max(ABOVE_ECHO * old, usual * LEFT, after.noise):
@@ -272,7 +291,7 @@ def strength(values, start, marks):
 
 def listen_alone(filtered, marks):
     """Where the track began for the speaker that plays alone, the next chirp, the echo that it
-    makes where the second one will be, and everything around it."""
+    makes where the second one will be, the middle of everything around it, and the most."""
     values = filtered.part(0, ALONE)
     if values is None:
         raise ValueError('the recording is too short')
@@ -293,7 +312,8 @@ def listen_alone(filtered, marks):
         if begin < 0:
             continue
         if begin + late + 2 * NEAR > ALONE:
-            return offset, number, widest(echo), Around(pieces)
+            most = [max(row) for row in zip(*pieces)]
+            return offset, number, widest(echo), Around(pieces), widest(most)
         near = values[begin:begin + 2 * NEAR]
         place = first_arrival(near, noise_in(near))
         if place is None:
@@ -306,7 +326,8 @@ def listen_alone(filtered, marks):
         # In proportion to the direct sound, because somebody can change the volume.
         echo = [max(old, new / direct) for old, new in zip(echo, there)]
         if begin + place + WIDE.start >= 0:
-            pieces.append(values[begin + place + WIDE.start:begin + place + WIDE.stop])
+            piece = values[begin + place + WIDE.start:begin + place + WIDE.stop]
+            pieces.append(array('f', (value / direct for value in piece)))
     raise ValueError('the track is too short')
 
 
@@ -316,32 +337,54 @@ def measure(stream, count, minutes, say=lambda text: None):
     the stop proved that they were its own."""
     marks = places(count)
     filtered = Filtered(stream)
-    offset, begin, echo, alone = listen_alone(filtered, marks)
+    offset, begin, echo, alone, most = listen_alone(filtered, marks)
     late, direct = APART_MS * RATE // 1000, None
     say('Let the second speaker join now.')
 
+    def whole(number):
+        """Everything around the first speaker, and where it was expected in it. None at the end."""
+        expected = offset + marks[number]
+        # A little more, because the first speaker can be anywhere in `NEAR`.
+        values = filtered.part(expected - NEAR + WIDE.start, expected + NEAR + WIDE.stop)
+        return values and (values, expected - NEAR)
+
+    def own_powers(one):
+        """Of the first speaker, `one` frames after the beginning of what was looked at last."""
+        begin = one - WIDE.start
+        return powers(filtered.sound[begin:begin + len(WAVES[0])])
+
     def listen(number):
         nonlocal offset, direct
-        expected = offset + marks[number] - NEAR
-        values = filtered.part(expected, expected + late + 2 * NEAR)
-        if values is None:
+        looked = whole(number)
+        if looked is None:
             return None
+        everything, begin = looked
+        values = everything[-WIDE.start:-WIDE.start + late + 2 * NEAR]
         # Before the first speaker, it is quiet. Before the second one, there are echoes.
         least = noise_in(values[:2 * NEAR])
         one = first_arrival(values[:2 * NEAR], least)
         if one is not None:
             offset += one - NEAR
             direct = values[one]
+            sounds.append((number, own_powers(one)))
         # The echo was seen from where the first speaker is heard, wherever that is now.
         shift = 0 if one is None else one - NEAR
         here = [direct * echo[min(max(at - shift, 0), len(echo) - 1)] if direct else 0.0
                 for at in range(len(echo))]
         two = first_arrival(values[late:], least, here)
-        heard = (number, None if one is None else expected + one,
-                 None if two is None else expected + late + two)
-        return heard, one, two, values
+        if one is not None and two is not None:
+            # If anything new comes before it, this may be only an echo of that.
+            quiet = max(0, QUIET_AGAIN - pause(number - 1) - WIDE.start)
+            end = late + two - one - WIDE.start - ECHO_MOVES
+            before = zip(everything[one + quiet:one + end], most[quiet:end])
+            if any(value > max(least, ABOVE_ECHO * direct * other) for value, other in before):
+                two = None
+        heard = (number, None if one is None else begin + one,
+                 None if two is None else begin + late + two)
+        piece = [] if one is None else everything[one:one + len(WIDE)]
+        return heard, one, two, values, piece
 
-    found, row, seen, loud = [], [], None, []
+    found, row, seen, loud, sounds = [], [], None, [], []
     number = begin
     while number < count:
         if found and marks[number] - marks[found[0][0]] > minutes * 60 * RATE:
@@ -351,13 +394,13 @@ def measure(stream, count, minutes, say=lambda text: None):
         listened = listen(number)
         if listened is None:
             break
-        heard, one, two, values = listened
+        heard, one, two, values, _ = listened
         number += 1
         is_both = one is not None and two is not None
         if two is not None and seen is None:
             seen = heard[0]
         if is_both:
-            loud.append((late + two - one, values[late + two] / values[one]))
+            loud.append((values[late + two] / values[one], heard[0]))
         if found:
             found.append(heard)
             continue
@@ -367,34 +410,54 @@ def measure(stream, count, minutes, say=lambda text: None):
     if not found:
         raise ValueError('the second speaker was not heard 50 to 150 ms after the first')
 
-    apart = round(median(distance for distance, _ in loud))
-    usual = median(part for _, part in loud)
-
     def listen_wide():
-        """Everything around the first speaker, or [] if it was not heard. None at the end."""
+        """The same from where the first speaker is heard, or [] if it is not heard."""
         nonlocal offset, number
-        expected = offset + marks[number]
-        # A little more, because the first speaker can be anywhere in `NEAR`.
-        values = filtered.part(expected - NEAR + WIDE.start, expected + NEAR + WIDE.stop)
-        if values is None:
+        looked = whole(number)
+        if looked is None:
             return None
+        values, _ = looked
         number += 1
         near = values[-WIDE.start:2 * NEAR - WIDE.start]
         one = first_arrival(near, noise_in(near))
         if one is None:
             return []
         offset += one - NEAR
+        sounds.append((number - 1, own_powers(one)))
         return values[one:one + len(WIDE)]
 
-    before = []
-    while number < count and len(before) < BEFORE_STOP:
-        piece = listen_wide()
-        if piece is None:
+    def is_proved(after):
+        if not is_second_speaker(alone, before, Around(after), apart, usual):
+            return False
+        # The first speaker must have sounded like this all the time, or another one was under it.
+        own = [median(row) for row in zip(*(row for _, row in sounds[-STOPPED:]))]
+        rows = [row for at, row in sounds[:-STOPPED] if found[0][0] <= at <= last_both]
+        parts = [rows[max(0, min(at, len(rows) - MINUTE)):][:MINUTE]
+                 for at in range(0, len(rows), MINUTE)]
+        return all(is_alone(part, own) for part in [rows[-BEFORE_STOP:], *parts])
+
+    def result(proved):
+        # What was not as loud as the proved ones was perhaps something else.
+        strange = {at for part, at in loud if proved and not usual / ALIKE < part < usual * ALIKE}
+        kept = [(at, one, None if at in strange else two) for at, one, two in found]
+        return kept, found[0][0] - seen, proved
+
+    # Only what was there just before the stop can be compared with what comes after it.
+    before, last = [], number + BEFORE_MOST
+    while number < min(count, last) and len(before) < BEFORE_STOP:
+        listened = listen(number)
+        if listened is None:
             break
-        before += [piece] if piece else []
+        _, one, two, values, piece = listened
+        number += 1
+        if one is not None and two is not None:
+            before.append((late + two - one, values[late + two] / values[one], piece))
     if len(before) < BEFORE_STOP:
-        return found, found[0][0] - seen, False
-    before = Around(before)
+        return result(False)
+    apart = round(median(distance for distance, _, _ in before))
+    usual = median(part for _, part, _ in before)
+    last_both = number - 1
+    before = Around([piece for _, _, piece in before])
     say('Stop the second speaker now, and let the first one play on.')
     last, place, after = number + STOP_CHIRPS, apart - WIDE.start, []
     while number < min(count, last):
@@ -407,11 +470,11 @@ def measure(stream, count, minutes, say=lambda text: None):
             continue
         after.append(piece)
         if len(after) == STOPPED:
-            if is_second_speaker(alone, before, Around(after), apart, usual):
-                return found, found[0][0] - seen, True
+            if is_proved(after):
+                return result(True)
             # Perhaps it became quiet slowly.
             after = []
-    return found, found[0][0] - seen, False
+    return result(False)
 
 
 def ways(distances_cm, unsure_cm, celsius):
