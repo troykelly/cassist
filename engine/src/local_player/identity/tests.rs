@@ -1059,10 +1059,23 @@ fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
     fault::start(None);
     folder.load(ADDRESS, now.try_into().unwrap()).unwrap();
     let steps = fault::finish();
-    let write = steps.iter().position(|&s| s == Step::WriteTemporary);
-    fs::write(state.path("identity/certificate.der"), &old).unwrap();
+    let mut writes = steps.iter().enumerate();
+    let is_write = |step: &(usize, &Step)| *step.1 == Step::WriteTemporary;
+    let help = writes.by_ref().find(is_write).unwrap().0;
+    let write = writes.find(is_write).unwrap().0;
+    let again = || fs::write(state.path("identity/certificate.der"), &old).unwrap();
 
-    let full = Some((write.unwrap(), Fault::Fail(Errno::ENOSPC)));
+    // The copy of the old one is only a help. Without it, there is a new one all the same.
+    again();
+    fault::start(Some((help, Fault::Fail(Errno::ENOSPC))));
+    let identity = folder.load(ADDRESS, now.try_into().unwrap());
+    fault::finish();
+    let identity = identity.unwrap();
+    assert_ne!(identity.leaf.to_vec(), old);
+    assert_eq!(identity.not_renewed, None);
+    again();
+
+    let full = Some((write, Fault::Fail(Errno::ENOSPC)));
     fault::start(full);
     let identity = folder.load(ADDRESS, now.try_into().unwrap());
     fault::finish();
@@ -1070,8 +1083,8 @@ fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
     assert_eq!(identity.leaf.to_vec(), old);
     assert_eq!(identity.not_renewed, Some(Error::NoSpace));
 
-    // It cannot stand in for one with another address.
-    fault::start(full);
+    // It cannot stand in for one with another address, and is not kept beside that.
+    fault::start(Some((help, Fault::Fail(Errno::ENOSPC))));
     let other = folder.load("192.168.1.20".parse().unwrap(), now.try_into().unwrap());
     fault::finish();
     assert_eq!(other.unwrap_err(), Error::NoSpace);
