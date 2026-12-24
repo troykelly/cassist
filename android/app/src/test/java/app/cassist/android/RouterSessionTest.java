@@ -315,6 +315,62 @@ public final class RouterSessionTest {
         advance(2000);
         connect("engine-1").lose(true);
         assertEquals(Access.UPDATE_NEEDED, session.access());
+        assertNull(session.seen().at());
+    }
+
+    /** "Malformed messages" in api/app-wire/local-player.md. */
+    @Test public void aSecondBrokenMessageWaitsForAnUpdate() {
+        live();
+        link.lose(true);
+        advance(2000);
+        connect("engine-1").live();
+        advance(59_000);
+        link.lose(true);
+        assertEquals("also while it was live", Access.UPDATE_NEEDED, session.access());
+        int before = openings.size();
+        advance(300_000);
+        session.stop();
+        assertTrue(timers.isEmpty());
+        session.start(); // Looking again does not shorten it.
+        advance(599_999);
+        assertEquals(before, openings.size());
+        advance(2);
+        assertEquals(before + 1, openings.size());
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertEquals("no engine there: the usual pauses", Access.WAITING, session.access());
+        advance(4000);
+        assertEquals(before + 2, openings.size());
+    }
+
+    @Test public void aMinuteOfPeaceForgetsABrokenMessage() {
+        live();
+        link.lose(true);
+        advance(2000);
+        connect("engine-1").live();
+        advance(60_000);
+        link.lose(true);
+        assertEquals(Access.WAITING, session.access());
+    }
+
+    @Test public void aPersonNeedNotWaitForTheUpdate() {
+        live();
+        link.lose(false);
+        advance(2000);
+        connect("engine-1").watches.get(0).complete(new Reply(Outcome.REFUSED, null, new RouterWire.Refusal("invalid_request", -1, null, null, 0)));
+        assertEquals(Access.UPDATE_NEEDED, session.access());
+        session.retry();
+        assertEquals(3, openings.size());
+        connect("engine-1").live();
+        advance(3_600_000);
+        assertEquals("the planned attempt is gone", 3, openings.size());
+        assertEquals(Access.LIVE, session.access());
+    }
+
+    @Test public void onlyAPairingThatHasWorkedWaitsForAnUpdate() {
+        session(false);
+        connect("engine-1").lose(true);
+        assertEquals(Access.UPDATE_NEEDED, session.access());
+        assertTrue(timers.isEmpty());
     }
 
     @Test public void aSliderSendsOnlyTheNewest() {

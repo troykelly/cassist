@@ -48,7 +48,7 @@ final class RouterReader {
             "preparing", map("percent", null, "error", null));
 
     private Map<Kind, Map<String, Map<String, Object>>> lists = empty();
-    private String at, safe;
+    private String at, safe, instance;
     /** Of the last message of a watch, or -1. */
     private long sequence = -1;
 
@@ -59,10 +59,14 @@ final class RouterReader {
     /** From here the watch can go on after a break, or null. */
     String safe() { return safe; }
 
+    /** What <code>watch</code> is asked with: from there, in that start of the engine, or everything. */
+    Map<String, Object> from() { return safe == null || instance == null ? Map.of() : Map.of("at", safe, "engineInstance", instance); }
+
     void forget() {
         lists = empty();
         at = null;
         safe = null;
+        instance = null;
         sequence = -1;
     }
 
@@ -71,6 +75,7 @@ final class RouterReader {
         boolean resumed = yes(body, "resumed");
         if (resumed) at = safe; // Parts of a message that never ended do not count.
         else forget();
+        if (body.get("engineInstance") instanceof String text) instance = text;
         take(body, !resumed);
     }
 

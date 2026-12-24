@@ -194,7 +194,7 @@ final class RouterLink implements RouterConnection {
     @Override public CompletableFuture<Reply> watch() {
         if (requests.values().stream().anyMatch(one -> one.watch)) throw new IllegalStateException("A watch is being asked for");
         watching = Watching.IGNORED;
-        return start("watch", reader.safe() == null ? Map.of() : Map.of("at", reader.safe()), new Request(true));
+        return start("watch", reader.from(), new Request(true));
     }
 
     /**
@@ -356,6 +356,7 @@ final class RouterLink implements RouterConnection {
         if (received - request.due >= 0) { expire(id); return; }
         if (request.watch && body != null) {
             if (!instance.equals(body.get("engineInstance"))) throw WatchJson.bad();
+            WatchJson.number(body.get("sequence"), 0, 0);
             try { reader.begin(body); } catch (RouterReader.Again unfit) {
                 take(id);
                 unfit();

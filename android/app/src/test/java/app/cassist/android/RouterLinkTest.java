@@ -205,7 +205,7 @@ public final class RouterLinkTest {
         assertEquals("2", pair.shown().token());
         var begun = pair.watch();
         var request = pair.asked("router.watch");
-        assertEquals(Map.of("at", "2"), request.get("body"));
+        assertEquals(Map.of("at", "2", "engineInstance", INSTANCE), request.get("body"));
         pair.event(5, ""); // Still of the old watch.
         pair.send("{'type':'watchEnd','code':'resync_required'}");
         pair.answer(request, "{'engineInstance':'" + INSTANCE + "','sequence':0,'from':'2','at':'9','resumed':true,'right':'view','changed':{'outputs':[{'id':'o1','volume':9}]}}");

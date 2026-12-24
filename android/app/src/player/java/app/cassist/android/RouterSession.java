@@ -43,7 +43,7 @@ final class RouterSession {
     }
 
     private static final long[] PAUSES_MS = {2_000, 4_000, 8_000, 16_000, 32_000, 60_000};
-    private static final long STEADY_MS = 60_000, AGAIN_MS = 5_000, LONGEST_AGAIN_MS = 30_000, EARLY_MS = 2_000, LONGEST_MS = TimeUnit.DAYS.toMillis(365);
+    private static final long STEADY_MS = 60_000, AGAIN_MS = 5_000, LONGEST_AGAIN_MS = 30_000, EARLY_MS = 2_000, UPDATE_MS = 15 * 60_000, LONGEST_MS = TimeUnit.DAYS.toMillis(365);
 
     private final RouterConnection.Connector connector;
     private final PlayerRuntime.Around around;
@@ -59,6 +59,10 @@ final class RouterSession {
     private CompletableFuture<Void> closing;
     private int failures, ends;
     private Long engineNotBefore, lastEarly, lastBegun;
+    /** UPDATE_NEEDED, but it tries again then: the engine may be updated by that time. */
+    private Long updateAt;
+    /** The engine broke the contract, and no watch has been live for a minute since. */
+    private boolean misread;
     private Runnable pause = () -> { }, steady = () -> { };
 
     RouterSession(RouterConnection.Connector connector, PlayerRuntime.Around around, Observer observer, boolean wasLive) {
@@ -78,7 +82,8 @@ final class RouterSession {
     void start() {
         if (started) return;
         started = true;
-        if (access == Access.CONNECTING || access == Access.WAITING) attemptWhenAllowed();
+        if (updateAt != null) pause = later(Math.max(0, TimeUnit.NANOSECONDS.toMillis(updateAt - now()) + 1), this::attempt);
+        else if (access == Access.CONNECTING || access == Access.WAITING) attemptWhenAllowed();
     }
 
     /** Nobody looks any more. Leaves no timer, and soon no connection. */
@@ -164,6 +169,7 @@ final class RouterSession {
 
     private void attemptWhenAllowed() {
         pause.run();
+        updateAt = null;
         long left = engineNotBefore == null ? 0 : engineNotBefore - now();
         if (left > 0) {
             access = Access.WAITING;
@@ -174,6 +180,7 @@ final class RouterSession {
     private void attempt() {
         if (link != null) { begin(); return; }
         if (opening != null || closing != null) return; // The end of the old one goes on: a phone has one connection.
+        updateAt = null;
         var mine = events = new Now();
         RouterLink.Opening attempt;
         try { attempt = connector.open(reader, mine); }
@@ -201,7 +208,7 @@ final class RouterSession {
             if (reply.outcome() == Outcome.REFUSED && !reply.refusal().uncertain() && !reply.refusal().code().equals("rate_limited")) {
                 // `forbidden` and `not_found`: the right was taken away. Anything else does not follow the contract.
                 boolean known = reply.refusal().code().equals("forbidden") || reply.refusal().code().equals("not_found");
-                end(known ? Access.UNKNOWN_PHONE : Access.UPDATE_NEEDED);
+                if (known) end(Access.UNKNOWN_PHONE); else cannotRead(false);
                 return;
             }
             if (reply.refusal() != null) askedToWait(reply.refusal().retryAfterMs());
@@ -214,7 +221,7 @@ final class RouterSession {
         right = answer.get("right") instanceof String text ? text : null;
         engineNotBefore = null;
         steady.run();
-        steady = later(STEADY_MS, () -> failures = ends = 0);
+        steady = later(STEADY_MS, () -> { failures = ends = 0; misread = false; });
         if (!watched) {
             watched = true;
             observer.wasLive();
@@ -253,6 +260,22 @@ final class RouterSession {
         if (millis <= 0) return;
         long until = now() + nanos(Math.min(millis, LONGEST_MS));
         if (engineNotBefore == null || until - engineNotBefore > 0) engineNotBefore = until;
+    }
+
+    /**
+     * The engine broke the contract. Once, that can be a mishap. If it comes again, or before the watch was live, trying
+     * again soon does not help.
+     */
+    private void cannotRead(boolean wasLive) {
+        boolean again = misread || !wasLive;
+        misread = true;
+        reader.forget(); // Use nothing of what it said.
+        if (!again) { waitAndComeBack(); return; }
+        end(Access.UPDATE_NEEDED);
+        if (!watched) return; // It has never worked, so only the person tries again.
+        long wait = (long) (UPDATE_MS * (1 + around.chance().getAsDouble() * 0.5));
+        updateAt = now() + nanos(wait);
+        pause = later(wait, this::attempt);
     }
 
     /** Until the person acts. Nothing of this engine is shown any more. */
@@ -308,8 +331,7 @@ final class RouterSession {
             boolean wasLive = access == Access.LIVE;
             link = null;
             events = null;
-            if (malformed) reader.forget(); // Use nothing of what it said.
-            if (malformed && !wasLive) end(Access.UPDATE_NEEDED); else waitAndComeBack();
+            if (malformed) cannotRead(wasLive); else waitAndComeBack();
         }
     }
 
