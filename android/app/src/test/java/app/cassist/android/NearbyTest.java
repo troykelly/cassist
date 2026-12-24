@@ -45,7 +45,7 @@ public final class NearbyTest {
     private static byte[] bytes(String text) { return text.getBytes(StandardCharsets.UTF_8); }
 
     @Test public void everySharedExample() throws Exception {
-        var examples = WatchJson.list(WatchJson.parse(Files.readString(Paths.get("../../api/discovery/announcements.json"))).get("examples"), 100);
+        var examples = WatchJson.list(WatchJson.parse(new String(Files.readAllBytes(Paths.get("../../api/discovery/announcements.json")), StandardCharsets.UTF_8)).get("examples"), 100);
         assertEquals(25, examples.size());
         for (Object one : examples) {
             var example = WatchJson.obj(one);
@@ -83,10 +83,10 @@ public final class NearbyTest {
 
     /** <code>lists</code> of api/app-wire/found-address.examples.json. */
     @Test public void theSharedLists() throws Exception {
-        var shared = WatchJson.parse(Files.readString(Paths.get("../../api/app-wire/found-address.examples.json")));
+        var shared = WatchJson.parse(new String(Files.readAllBytes(Paths.get("../../api/app-wire/found-address.examples.json")), StandardCharsets.UTF_8));
         var keys = WatchJson.obj(shared.get("keys"));
         var lists = WatchJson.list(shared.get("lists"), 100);
-        assertTrue(lists.size() >= 2);
+        assertTrue(lists.size() >= 4);
         for (Object one : lists) {
             var example = WatchJson.obj(one);
             nearby.start();
@@ -95,10 +95,10 @@ public final class NearbyTest {
                 var announcement = WatchJson.obj(said);
                 var addresses = new ArrayList<InetAddress>();
                 for (Object address : WatchJson.list(announcement.get("addresses"), 50)) addresses.add(InetAddress.getByName((String) address));
-                String name = (String) announcement.get("name");
-                // In a network, a second one gets a number behind its name.
-                ears.heard.says(name + " (" + ++number + ")", new Offer((String) keys.get(announcement.get("id")), name, offer(name, addresses.stream()
-                        .map(InetAddress::getHostAddress).toArray(String[]::new)).at()));
+                String id = String.valueOf(keys.getOrDefault(announcement.get("id"), announcement.get("id")));
+                // In a network, a second one gets a number behind its name, but here each stands for itself.
+                ears.heard.says("" + ++number, Offer.of((String) announcement.get("name"), addresses, 8443,
+                        Map.of("txtvers", bytes("1"), "id", bytes(id), "protovers", bytes("1"))));
             }
             var expected = WatchJson.list(example.get("expected"), 10);
             assertEquals(expected.size(), nearby.offers().size());

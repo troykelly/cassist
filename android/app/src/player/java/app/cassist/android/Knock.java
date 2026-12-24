@@ -18,7 +18,13 @@ import java.util.function.Consumer;
  * Use it on its lane; the end comes there too.
  */
 final class Knock {
-    enum Answer { PASSED, DATES, NONE }
+    enum Answer {
+        PASSED,
+        /** The right key at the right address, but the dates of the certificate do not fit. */
+        DATES, NONE,
+        /** There is no address that this phone may try. */
+        NOWHERE
+    }
 
     /** Blocks for at most five seconds, and ends soon once the binding is invalid. */
     interface Handshake { Answer at(LocalOrigin place, String id, DirectLocalSession.Binding way); }
@@ -49,6 +55,7 @@ final class Knock {
         this.listener = listener;
         dates = false;
         var each = new ArrayList<>(ways.to(places).entrySet());
+        if (each.isEmpty()) { end(new Ended(Answer.NOWHERE, null)); return; }
         Collections.shuffle(each, random); // Nobody who floods the network decides which ones are tried.
         waiting.addAll(each.subList(0, Math.min(MOST, each.size())));
         next(id);

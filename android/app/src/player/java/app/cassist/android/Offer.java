@@ -31,11 +31,11 @@ record Offer(String id, String name, Set<LocalOrigin> at) {
         return at.isEmpty() ? null : new Offer(id, shown(service), at);
     }
 
-    /** The same Cassist, announced twice: on another card, or by a repeater. */
+    /** The same Cassist, announced twice: on another card, or by a repeater. The later one gives the name. */
     Offer and(Offer other) {
         var both = new LinkedHashSet<>(at);
         both.addAll(other.at);
-        return new Offer(id, name, both);
+        return new Offer(id, other.name, both);
     }
 
     /** Two Cassists cannot have one name in one network, so the second one gets a number: "Cassist (2)". */

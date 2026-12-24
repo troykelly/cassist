@@ -1,5 +1,5 @@
 {
-  "about": "What a client shows when a person chooses an engine that mDNS found and that is not paired (api/v1/README.md, An address found before pairing). Synthetic. Keys A and B stand for the values in 'keys'. An address that is not in 'network' does not answer. 1.1.1.1 only stands for a public address: a test never connects to it. 'applicationBytesSent' is before the handoff. 'lists' says what is listed before a person chooses.",
+  "about": "What a client shows when a person chooses an engine that mDNS found and that is not paired (api/v1/README.md, An address found before pairing). Synthetic. Keys A and B stand for the values in 'keys'. An address that is not in 'network' does not answer. 1.1.1.1 only stands for a public address: a test never connects to it. 'applicationBytesSent' is before the handoff. 'lists' says what is listed before a person chooses. 'warning': the client says that anybody in the network can have announced this address, and to open it only if it is exactly the one that Cassist showed after the installation. Announcements stand in the order in which they were heard.",
   "keys": {
     "A": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
     "B": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBI"
@@ -31,7 +31,8 @@
       "expected": {
         "shown": "192.168.77.20:8443",
         "applicationBytesSent": 0,
-        "stored": false
+        "stored": false,
+        "warning": true
       }
     },
     {
@@ -64,7 +65,9 @@
       ],
       "expected": {
         "shown": "192.168.77.21:8443",
-        "applicationBytesSent": 0
+        "applicationBytesSent": 0,
+        "warning": true,
+        "stored": false
       }
     },
     {
@@ -105,7 +108,8 @@
       "expected": {
         "shown": "192.168.77.21:8443",
         "applicationBytesSent": 0,
-        "entries": 1
+        "warning": true,
+        "stored": false
       }
     },
     {
@@ -134,7 +138,8 @@
       "expected": {
         "shown": null,
         "says": "this Cassist did not answer",
-        "applicationBytesSent": 0
+        "applicationBytesSent": 0,
+        "stored": false
       }
     },
     {
@@ -169,7 +174,9 @@
       ],
       "expected": {
         "shown": "192.168.77.21:8443",
-        "applicationBytesSent": 0
+        "applicationBytesSent": 0,
+        "warning": true,
+        "stored": false
       }
     },
     {
@@ -198,7 +205,8 @@
       "expected": {
         "shown": null,
         "says": "this Cassist did not answer",
-        "applicationBytesSent": 0
+        "applicationBytesSent": 0,
+        "stored": false
       }
     },
     {
@@ -222,9 +230,10 @@
       "network": [],
       "expected": {
         "shown": null,
-        "says": "this Cassist did not answer",
+        "says": "Cassist could not be reached at an address that this device may try",
         "applicationBytesSent": 0,
-        "connections": 0
+        "connections": 0,
+        "stored": false
       }
     },
     {
@@ -286,8 +295,9 @@
         "shown": null,
         "says": "this Cassist did not answer",
         "applicationBytesSent": 0,
-        "connectionsAtMost": 8,
-        "atTheSameTimeAtMost": 4
+        "atTheSameTimeAtMost": 4,
+        "connections": 8,
+        "stored": false
       }
     },
     {
@@ -320,7 +330,9 @@
       "expected": {
         "shown": "192.168.77.20:8443",
         "applicationBytesSent": 0,
-        "grantSentTo": "192.168.77.20:8443"
+        "grantSentTo": "192.168.77.20:8443",
+        "warning": true,
+        "stored": false
       }
     },
     {
@@ -354,7 +366,9 @@
         "shown": "192.168.77.20:8443",
         "applicationBytesSent": 0,
         "grantSentTo": null,
-        "says": "this code belongs to another Cassist"
+        "says": "this code belongs to another Cassist",
+        "warning": true,
+        "stored": false
       }
     },
     {
@@ -393,7 +407,9 @@
       "expected": {
         "shown": "192.168.77.20:8443",
         "applicationBytesSent": 0,
-        "grantSentTo": "192.168.77.21:8443"
+        "grantSentTo": "192.168.77.21:8443",
+        "warning": true,
+        "stored": false
       }
     },
     {
@@ -423,7 +439,8 @@
       "expected": {
         "shown": null,
         "says": "the date and time of this device or of the computer with Cassist may be wrong",
-        "applicationBytesSent": 0
+        "applicationBytesSent": 0,
+        "stored": false
       }
     },
     {
@@ -453,7 +470,417 @@
       "expected": {
         "shown": null,
         "says": "this Cassist did not answer",
-        "applicationBytesSent": 0
+        "applicationBytesSent": 0,
+        "stored": false
+      }
+    },
+    {
+      "name": "a false engine that announces its own key passes, so the warning is needed",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "B",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.66"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.66:8443",
+          "answers": "handshake",
+          "key": "B",
+          "certificateFor": "192.168.77.66"
+        }
+      ],
+      "expected": {
+        "applicationBytesSent": 0,
+        "stored": false,
+        "shown": "192.168.77.66:8443",
+        "warning": true
+      }
+    },
+    {
+      "name": "the code of the real engine after a false one was chosen",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "B",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.66"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.66:8443",
+          "answers": "handshake",
+          "key": "B",
+          "certificateFor": "192.168.77.66"
+        },
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.20"
+        }
+      ],
+      "handoff": {
+        "origin": "https://192.168.77.20:8443",
+        "key": "A"
+      },
+      "expected": {
+        "applicationBytesSent": 0,
+        "stored": false,
+        "shown": "192.168.77.66:8443",
+        "warning": true,
+        "grantSentTo": null,
+        "says": "this code belongs to another Cassist"
+      }
+    },
+    {
+      "name": "one address with very many ports is not a port scan",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1000,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1001,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1002,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1003,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1004,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1005,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1006,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1007,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1008,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1009,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1010,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1011,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1012,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1013,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1014,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1015,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1016,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1017,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1018,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1019,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1020,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1021,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1022,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1023,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1024,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1025,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1026,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1027,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1028,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1029,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1030,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1031,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1032,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1033,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1034,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1035,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1036,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1037,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1038,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 1039,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [],
+      "expected": {
+        "applicationBytesSent": 0,
+        "stored": false,
+        "shown": null,
+        "says": "this Cassist did not answer",
+        "connections": 8,
+        "atTheSameTimeAtMost": 4
       }
     }
   ],
@@ -535,6 +962,49 @@
           "address": null
         }
       ]
+    },
+    {
+      "name": "one engine with two names shows the one heard last",
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Kitchen",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "name": "Kitchen",
+          "sameName": false,
+          "address": null,
+          "id": "A"
+        }
+      ]
+    },
+    {
+      "name": "an id that is no fingerprint is ignored",
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "not-a-fingerprint",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "expected": []
     }
   ]
 }

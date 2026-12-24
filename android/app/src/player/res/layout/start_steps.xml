@@ -86,6 +86,14 @@
                     android:textIsSelectable="true" />
 
                 <TextView
+                    android:id="@+id/steps_announced"
+                    style="@style/Body.Strong"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/steps_announced"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/steps_if"
                     style="@style/Body"
                     android:layout_marginTop="10dp"
                     android:text="@string/browser_if" />

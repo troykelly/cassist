@@ -2,13 +2,14 @@ package app.cassist.android;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 import app.cassist.android.Knock.Answer;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayDeque;
@@ -18,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -60,7 +62,7 @@ public final class KnockTest {
     }
 
     @Test public void theSharedExamples() throws Exception {
-        var shared = WatchJson.parse(Files.readString(Paths.get("../../api/app-wire/found-address.examples.json")));
+        var shared = WatchJson.parse(new String(Files.readAllBytes(Paths.get("../../api/app-wire/found-address.examples.json")), StandardCharsets.UTF_8));
         var examples = WatchJson.list(shared.get("examples"), 100);
         assertTrue(examples.size() >= 13);
         for (Object one : examples) {
@@ -70,10 +72,11 @@ public final class KnockTest {
             network.clear();
             used.clear();
             ended.clear();
+            Object announced = WatchJson.obj(WatchJson.list(example.get("announcements"), 1000).get(0)).get("id");
             for (Object there : WatchJson.list(example.get("network"), 100)) {
                 var host = WatchJson.obj(there);
                 String address = (String) host.get("address");
-                boolean right = "handshake".equals(host.get("answers")) && "A".equals(host.get("key")) && address.startsWith(host.get("certificateFor") + ":");
+                boolean right = "handshake".equals(host.get("answers")) && announced.equals(host.get("key")) && address.startsWith(host.get("certificateFor") + ":");
                 network.put(address, !right ? Answer.NONE : Boolean.FALSE.equals(host.get("datesFit")) ? Answer.DATES : Answer.PASSED);
             }
             var subnets = new ArrayList<Subnet>();
@@ -82,12 +85,12 @@ public final class KnockTest {
                 subnets.add(new Subnet(InetAddress.getByName(parts[0].replaceAll("\\.0$", ".250")), Integer.parseInt(parts[1])));
             }
             var places = new LinkedHashSet<LocalOrigin>();
-            for (Object said : WatchJson.list(example.get("announcements"), 10)) {
+            for (Object said : WatchJson.list(example.get("announcements"), 1000)) {
                 var announcement = WatchJson.obj(said);
                 var addresses = new ArrayList<InetAddress>();
                 for (Object address : WatchJson.list(announcement.get("addresses"), 100)) addresses.add(InetAddress.getByName((String) address));
                 var offer = Offer.of("a", addresses, Integer.parseInt(((WatchJson.Num) announcement.get("port")).token()), Map.of("txtvers", new byte[]{'1'}, "protovers", new byte[]{'1'},
-                        "id", ("A".repeat(42) + "E").getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                        "id", ("A".repeat(42) + "E").getBytes(StandardCharsets.UTF_8)));
                 if (offer != null) places.addAll(offer.at());
             }
             knock.start("id", places, ways(subnets), ended::add);
@@ -99,10 +102,10 @@ public final class KnockTest {
             assertEquals(what, 1, ended.size());
             Object shown = expected.get("shown");
             assertEquals(what, shown, ended.get(0).place() == null ? null : ended.get(0).place().authority());
-            if (shown == null) assertEquals(what, String.valueOf(expected.get("says")).contains("date") ? Answer.DATES : Answer.NONE, ended.get(0).answer());
+            String says = String.valueOf(expected.get("says"));
+            if (shown == null) assertEquals(what, says.contains("date") ? Answer.DATES : says.contains("may try") ? Answer.NOWHERE : Answer.NONE, ended.get(0).answer());
             assertTrue(what, used.size() <= Knock.MOST && most <= Knock.AT_ONCE);
-            if (what.contains("flood")) assertEquals(what, Knock.MOST, used.size());
-            if (expected.containsKey("connections")) assertEquals(what, 0, used.size());
+            if (expected.containsKey("connections")) assertEquals(what, expected.get("connections"), new WatchJson.Num("" + used.size()));
         }
     }
 
@@ -140,7 +143,7 @@ public final class KnockTest {
         knock.start("other", List.of(), ways, ended::add);
         late.run();
         assertEquals("of the second choice only", 1, ended.size());
-        assertEquals(Answer.NONE, ended.get(0).answer());
+        assertEquals(Answer.NOWHERE, ended.get(0).answer());
     }
 
     @Test public void onlyItsOwnNetworksCount() throws Exception {
@@ -192,7 +195,7 @@ public final class KnockTest {
         try (var server = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
             var heard = serve(server, old);
             assertEquals(Answer.DATES, at(server, old.pin));
-            assertNull(heard.get(PairingPlayer.PATIENCE_MS, TimeUnit.MILLISECONDS));
+            assertNotEquals("nothing after the handshake", Boolean.TRUE, Optional.ofNullable(heard.get(PairingPlayer.PATIENCE_MS, TimeUnit.MILLISECONDS)).map(bytes -> bytes > 0).orElse(false));
             serve(server, old);
             assertEquals(Answer.NONE, at(server, identity.pin));
         }

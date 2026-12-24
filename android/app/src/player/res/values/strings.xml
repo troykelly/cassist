@@ -151,6 +151,8 @@
     <string name="steps_open">On a computer or tablet that already uses Cassist, open Cassist’s web page:</string>
     <string name="steps_checking">Looking for its address…</string>
     <string name="steps_silent">This Cassist did not answer. You can scan its code all the same, or type its address.</string>
+    <string name="steps_announced">Anybody in your network can announce this. Open it only if it is exactly the address that Cassist showed after the installation.</string>
+    <string name="steps_nowhere">Cassist could not be reached at an address that this phone may try. You can scan its code all the same, or type its address.</string>
     <string name="steps_dates">The date and time of this phone or of the computer with Cassist may be wrong. Check both, then try again.</string>
     <string name="steps_add">Choose <b>Add a phone</b> there.</string>
     <string name="steps_scan">Scan the code with this phone.</string>

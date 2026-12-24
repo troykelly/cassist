@@ -131,8 +131,10 @@ final class Start {
         to(next);
     }
 
-    void choose(Offer offer) {
-        this.offer = offer;
+    /** By the announcements of this moment, not by those that a row was made from. */
+    void choose(String id) {
+        offer = nearby.offers().stream().filter(one -> one.id().equals(id)).findFirst().orElse(null);
+        if (offer == null) return;
         ways = nearby.ways(); // Before the search ends with its page.
         chosen = new Chosen(offer.name(), offer.id(), null, null);
         to(Page.STEPS);

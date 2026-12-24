@@ -99,11 +99,13 @@ final class WatchSocket implements AutoCloseable {
 
     static final class Pin implements X509TrustManager {
         private final byte[] bytes;
-        private final String host;
-        Pin(String pin) { this(pin, null); }
-        /** @param host only to tell wrong dates from a wrong engine. The caller checks it itself. */
-        Pin(String pin, String host) {
-            this.host = host;
+        private final boolean datesLater;
+        /** With <code>datesLater</code>: the dates do not fit. The caller must refuse the connection. */
+        private volatile boolean wrongDates;
+        Pin(String pin) { this(pin, false); }
+        /** @param datesLater the handshake goes on, so that it is known first whether the peer holds the key */
+        private Pin(String pin, boolean datesLater) {
+            this.datesLater = datesLater;
             if (!pin.matches("[A-Za-z0-9_-]{43}")) throw new IllegalArgumentException("Invalid pin");
             bytes = Base64.getUrlDecoder().decode(pin);
             if (!Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).equals(pin))
@@ -123,9 +125,8 @@ final class WatchSocket implements AutoCloseable {
             } catch (GeneralSecurityException ex) { throw new CertificateException("Engine identity not verified", ex); }
             try { leaf.checkValidity(); }
             catch (CertificateException dates) {
-                boolean here = false;
-                try { here = host != null && names(leaf, host); } catch (IOException noAddress) { /* Then it is not this one. */ }
-                throw here ? new WrongDates() : dates;
+                if (!datesLater) throw dates;
+                wrongDates = true;
             }
         }
     }
@@ -354,8 +355,20 @@ final class WatchSocket implements AutoCloseable {
 
     static SSLSocket verifiedTls(Socket bound, String host, int port, String pin)
             throws IOException, GeneralSecurityException {
+        return verifiedTls(bound, host, port, new Pin(pin));
+    }
+
+    /** The same check, but the dates come last, as {@link WrongDates}: only for a search, which sends nothing and ends here. */
+    static void check(Socket bound, String host, int port, String pin) throws IOException, GeneralSecurityException {
+        var peer = new Pin(pin, true);
+        verifiedTls(bound, host, port, peer).close();
+        if (peer.wrongDates) throw new WrongDates();
+    }
+
+    private static SSLSocket verifiedTls(Socket bound, String host, int port, Pin peer)
+            throws IOException, GeneralSecurityException {
         SSLContext context = SSLContext.getInstance("TLS");
-        context.init(null, new X509TrustManager[]{new Pin(pin, host)}, RANDOM);
+        context.init(null, new X509TrustManager[]{peer}, RANDOM);
         SSLSocket tls = (SSLSocket) context.getSocketFactory().createSocket(bound, host, port, true);
         try {
             SSLParameters params = tls.getSSLParameters();

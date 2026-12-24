@@ -21,7 +21,7 @@ final class KnockTls implements Knock.Handshake {
         try (var transport = way.acquire()) {
             place.requireAddress(way.address());
             transport.socket().connect(new InetSocketAddress(way.address(), place.port()), LONGEST_MS);
-            WatchSocket.verifiedTls(transport.socket(), place.host(), place.port(), id).close();
+            WatchSocket.check(transport.socket(), place.host(), place.port(), id);
             return Knock.Answer.PASSED;
         } catch (IOException | GeneralSecurityException | RuntimeException failed) {
             for (Throwable cause = failed; cause != null; cause = cause.getCause())

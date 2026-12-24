@@ -3,10 +3,11 @@ package app.cassist.android;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 /**
  * Looks for Cassists in the home network, only between {@link #start} and {@link #stop}, which is while its screen is
@@ -43,7 +44,8 @@ final class Nearby {
     private final Ears ears;
     private final PlayerRuntime.Later later;
     private final Runnable changed;
-    private final Map<String, Offer> offers = new TreeMap<>();
+    /** In the order in which they were heard last. */
+    private final Map<String, Offer> offers = new LinkedHashMap<>();
     private Object search;
     private Runnable patience = () -> { };
     private boolean network = true, waited;
@@ -70,8 +72,10 @@ final class Nearby {
             }
             @Override public void says(String service, Offer offer) {
                 if (offer == null) { gone(service); return; }
-                if (old() || offers.size() >= MOST && !offers.containsKey(service) || Objects.equals(offers.put(service, offer), offer)) return;
-                changed.run();
+                if (old() || offers.size() >= MOST && !offers.containsKey(service)) return;
+                var before = offers.remove(service);
+                offers.put(service, offer);
+                if (!Objects.equals(before, offer)) changed.run();
             }
             @Override public void gone(String service) { if (!old() && offers.remove(service) != null) changed.run(); }
         });
@@ -100,7 +104,7 @@ final class Nearby {
     List<Offer> offers() {
         var each = new HashMap<String, Offer>();
         for (var one : offers.values()) each.merge(one.id(), one, Offer::and);
-        return each.values().stream().sorted(Comparator.comparing(Offer::name, String.CASE_INSENSITIVE_ORDER).thenComparing(Offer::id)).toList();
+        return each.values().stream().sorted(Comparator.comparing(Offer::name, String.CASE_INSENSITIVE_ORDER).thenComparing(Offer::id)).collect(Collectors.toList());
     }
 
     boolean nameTwice(Offer offer) { return offers().stream().filter(offer::sameName).count() > 1; }

@@ -197,7 +197,7 @@ final class StartScreen {
             row.findViewById(R.id.offer_twice).setVisibility(nearby.nameTwice(offer) ? View.VISIBLE : View.GONE);
             var pair = row.<Button>findViewById(R.id.offer_pair);
             pair.setContentDescription(activity.getString(R.string.start_pair_with, offer.name()));
-            pair.setOnClickListener(v -> start.choose(offer));
+            pair.setOnClickListener(v -> start.choose(offer.id()));
             if (big) { // The button below the words, over the whole width.
                 row.setOrientation(LinearLayout.VERTICAL);
                 full(row.findViewById(R.id.offer_words), 0);
@@ -220,10 +220,15 @@ final class StartScreen {
         visible(R.id.steps_known, known);
         visible(R.id.steps_checking, !known && chosen.answer() == null);
         visible(R.id.steps_silent, !known && chosen.answer() != null);
-        if (known) activity.<TextView>findViewById(R.id.page_address).setText(chosen.origin().uri().toString());
+        if (known) {
+            activity.<TextView>findViewById(R.id.page_address).setText(chosen.origin().uri().toString());
+            // Anybody at home can announce an address, also one that leads to a false page.
+            visible(R.id.steps_announced, chosen.id() != null);
+            activity.<TextView>findViewById(R.id.steps_if).setText(chosen.id() != null ? R.string.browser_if_new : R.string.browser_if);
+        }
         if (!known && chosen.answer() != null) {
             TextView words = activity.findViewById(R.id.steps_silent_text);
-            int text = chosen.answer() == Knock.Answer.DATES ? R.string.steps_dates : R.string.steps_silent;
+            int text = chosen.answer() == Knock.Answer.DATES ? R.string.steps_dates : chosen.answer() == Knock.Answer.NOWHERE ? R.string.steps_nowhere : R.string.steps_silent;
             if (!activity.getString(text).contentEquals(words.getText())) words.setText(text);
             click(R.id.steps_again, start::askAgain);
             click(R.id.steps_type, () -> start.open(Start.Page.ADDRESS));
@@ -262,17 +267,15 @@ final class StartScreen {
 
     private Sheet why() {
         var chosen = start.chosen();
-        return new Sheet(activity, tapped, words(R.string.browser_title), chosen == null || chosen.origin() == null ? words(R.string.browser_text_new)
+        return new Sheet(activity, tapped, words(R.string.browser_title), chosen == null || chosen.id() != null ? words(R.string.browser_text_new)
                 : words(R.string.browser_text, chosen.origin().uri()), () -> start.why(false)).out(words(R.string.close));
     }
 
     private Sheet another() {
         var chosen = start.chosen();
-        String mine = chosen.origin() == null || chosen.name().equals(chosen.origin().host()) ? chosen.name()
-                : activity.getString(R.string.another_named, chosen.name(), chosen.origin().host());
         String host = start.read().origin.host();
         String its = start.name().equals(host) ? host : activity.getString(R.string.another_named, start.name(), host);
-        return new Sheet(activity, tapped, words(R.string.another_title), words(R.string.another_text, mine, its), start::understood)
+        return new Sheet(activity, tapped, words(R.string.another_title), words(R.string.another_text, chosen.name(), its), start::understood)
                 .primary(words(R.string.another_scan), start::understood)
                 .other(words(R.string.another_pair, start.name()), start::takeAnother).out(words(R.string.cancel));
     }

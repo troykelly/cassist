@@ -20,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Android's own search for services, over Wi-Fi and Ethernet only. <b>Not tested by the unit tests:</b> they feed in
@@ -58,7 +59,7 @@ final class NearbyNetwork implements Nearby.Ears {
         var own = new LinkedHashMap<Network, List<Subnet>>();
         if (search != null) for (var network : search.networks) {
             var link = connectivity.getLinkProperties(network);
-            if (link != null) own.put(network, link.getLinkAddresses().stream().map(one -> new Subnet(one.getAddress(), one.getPrefixLength())).toList());
+            if (link != null) own.put(network, link.getLinkAddresses().stream().map(one -> new Subnet(one.getAddress(), one.getPrefixLength())).collect(Collectors.toList()));
         }
         return places -> {
             var ways = new LinkedHashMap<LocalOrigin, DirectLocalSession.Binding>();

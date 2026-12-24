@@ -60,7 +60,7 @@ public final class StartTest {
         start.visible(true);
         heard.says("Synthetic house", offer("Synthetic house", HOUSE, 'h'));
         heard.says("Synthetic studio", offer("Synthetic studio", STUDIO, 's'));
-        start.choose(start.nearby().offers().get(0));
+        start.choose(secret('h'));
     }
 
     @Test public void fromTheFoundOneToTheTapThatPairs() throws Exception {
@@ -107,6 +107,19 @@ public final class StartTest {
         assertEquals("closed is closed", Page.STEPS, start.page());
         start.code(code("192.168.1.99", 'h')); // The same Cassist, at another of its addresses.
         assertEquals(Page.CONFIRM, start.page());
+    }
+
+    @Test public void whatIsAnnouncedAtTheTapCounts() throws Exception {
+        start.visible(true);
+        heard.says("Synthetic house", offer("Synthetic house", HOUSE, 'h'));
+        heard.says("Synthetic house", offer("Synthetic house", STUDIO, 'h'));
+        start.choose(secret('h'));
+        knocks.remove(0).run();
+        assertEquals(STUDIO, start.chosen().origin().host());
+        start.back();
+        heard.gone("Synthetic house");
+        start.choose(secret('h'));
+        assertEquals("gone meanwhile", Page.SEARCH, start.page());
     }
 
     @Test public void theAddressIsLookedForOnlyWhileItsPageIsSeen() throws Exception {
