@@ -307,6 +307,44 @@ fn this_computer_gets_in_by_what_the_kernel_says() {
     });
 }
 
+#[test]
+fn added_networks_are_saved_before_they_count() {
+    let home = home();
+    block_on(async {
+        for round in 0..2 {
+            let (lan, _tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
+            let add = async |range: &'static str| {
+                let add = |list: &mut Networks| list.add(range, "A phone", 7, false);
+                lan.change_networks(add).await
+            };
+            assert_eq!(add("10.8.0.0/24").await, Err(NetworkError::Unavailable));
+            with_running(&lan, async {
+                until_running(&lan).await;
+                let changed = add("10.8.0.0/24").await.unwrap().has_changed;
+                assert_eq!(changed, round == 0, "it is known after a restart");
+                let public = add("203.0.113.0/24").await;
+                let refused = NetworkError::Refused(networks::Error::NeverAllowed);
+                assert_eq!(public, Err(refused));
+                if round == 0 {
+                    return;
+                }
+                // A folder in the way, as if the disk refused.
+                fs::create_dir(home.path("identity/new.tmp")).unwrap();
+                assert_eq!(add("10.9.0.0/24").await, Err(NetworkError::NotSaved));
+                fs::remove_dir(home.path("identity/new.tmp")).unwrap();
+                assert!(add("10.9.0.0/24").await.unwrap().has_changed);
+            })
+            .await;
+        }
+        // A damaged list lets nobody in, and keeps nothing from starting.
+        fs::write(home.path("identity/networks.json"), "{}").unwrap();
+        let (lan, _tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
+        with_running(&lan, until_running(&lan)).await;
+        assert!(lock(&lan.networks).as_ref().unwrap().all().is_empty());
+    });
+    assert!(home.said.lines().contains(&NETWORKS_LOST.to_owned()));
+}
+
 fn shell(script: &str) -> String {
     let output = std::process::Command::new("sh")
         .args(["-ec", script])
@@ -403,6 +441,18 @@ fn another_computer_gets_in_only_from_home() {
                 ("203.0.113.1", "203.0.113.2", "000"),
             ])
             .await;
+            // The owner adds the network behind the router.
+            let add = |list: &mut Networks| list.add("10.9.9.0/24", "", 7, false);
+            let id = lan.change_networks(add).await.unwrap().id.unwrap();
+            expect(&[("192.168.7.1", "10.9.9.9", "401")]).await;
+            lan.change_networks(|list| list.remove(id)).await.unwrap();
+            expect(&[("192.168.7.1", "10.9.9.9", "000")]).await;
+            let refused = service(&lan).refused_senders();
+            let refused = refused
+                .iter()
+                .map(|from| from.range.map(|range| range.to_string()));
+            let expected = [Some("10.9.9.0/24".to_owned()), None];
+            assert_eq!(refused.collect::<Vec<_>>(), expected);
             // It is the same computer with a public address: a rented server.
             tell.send_replace(with(&public));
             expect(&[

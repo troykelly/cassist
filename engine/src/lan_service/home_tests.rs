@@ -46,3 +46,56 @@ fn a_short_loss_of_the_network_ends_nothing_and_a_long_one_does() {
         assert!(begun.elapsed() < Duration::from_millis(500));
     });
 }
+
+/// What a person removes ends at once, and only that.
+#[test]
+fn a_removed_network_loses_its_connections_at_once() {
+    let fixture = Fixture::new();
+    let mut state = fixture.state();
+    let own = address("192.168.1.20:8443");
+    let (vpn, neighbour) = (address("10.8.0.7:5000"), address("192.168.1.7:5000"));
+    let (_tell, cards) = watch::channel(home::tests::cards(&[("eth0", "192.168.1.20/24")]));
+    state.cards = Some(cards);
+    assert!(!state.admits(vpn, own));
+    state.note_refused(vpn, own);
+    let now = ClockSample::now().unwrap().unix_seconds;
+    let refused = state.refused.lock().unwrap().list(now);
+    assert_eq!(refused[0].range.unwrap().to_string(), "10.8.0.0/24");
+
+    let mut list = networks::Networks::default();
+    for range in ["10.8.0.0/24", "192.168.1.0/24"] {
+        list.add(range, "A phone", 7, false).unwrap();
+    }
+    state.added.send_replace(list.ranges());
+    assert!(state.admits(vpn, own));
+    let id = places::Id::default();
+    let listed = Listed::new(&state, id, (vpn, own));
+    assert_eq!(state.open().get(&id), Some(&(vpn, own)));
+    // Only whom nothing else lets in would lose the connection.
+    assert_eq!(state.would_lose(&[]), [vpn]);
+    assert!(state.would_lose(&list.ranges()).is_empty());
+    drop(listed);
+    let listed = Listed::new(&state, id, (neighbour, own));
+    assert!(state.would_lose(&[]).is_empty());
+    drop(listed);
+    assert!(state.open().is_empty());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let hour = Duration::from_secs(3600);
+        let mut of_vpn = std::pin::pin!(state.stays_away(vpn, own, hour));
+        let mut of_neighbour = std::pin::pin!(state.stays_away(neighbour, own, hour));
+        let short = Duration::from_millis(100);
+        assert!(time::timeout(short, of_vpn.as_mut()).await.is_err());
+        assert!(time::timeout(short, of_neighbour.as_mut()).await.is_err());
+        for id in [1, 2] {
+            list.remove(id).unwrap();
+        }
+        state.added.send_replace(list.ranges());
+        assert!(time::timeout(short, of_vpn.as_mut()).await.is_ok());
+        // Its network is one of this computer too.
+        assert!(time::timeout(short, of_neighbour.as_mut()).await.is_err());
+    });
+}

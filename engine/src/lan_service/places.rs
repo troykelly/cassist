@@ -73,7 +73,7 @@ pub(super) enum Stage {
     Asking,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Id(u64);
 
 struct Place {

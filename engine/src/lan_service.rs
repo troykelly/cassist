@@ -14,6 +14,9 @@ mod identity;
 mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "the operations of the owner's page use the rest")]
+pub(crate) mod networks;
+#[cfg(target_os = "linux")]
 mod pairing;
 mod places;
 #[cfg(all(test, target_os = "linux"))]
@@ -203,6 +206,14 @@ struct State {
     /// whoever reaches that is served.
     #[cfg(target_os = "linux")]
     cards: Option<watch::Receiver<crate::cards::Cards>>,
+    /// The networks that the owner lets in too.
+    #[cfg(target_os = "linux")]
+    added: watch::Sender<Vec<home::Network>>,
+    #[cfg(target_os = "linux")]
+    refused: Mutex<networks::RefusedSenders>,
+    /// Every connection that was let in, with the sender and the address that it came to.
+    #[cfg(target_os = "linux")]
+    open: Mutex<std::collections::HashMap<places::Id, (SocketAddr, SocketAddr)>>,
     /// `USE_INTERVAL`, or less in a test.
     use_interval: Duration,
     /// Tests set this to end the worker with an error.
@@ -258,6 +269,12 @@ impl State {
             pairings: None,
             #[cfg(target_os = "linux")]
             cards: None,
+            #[cfg(target_os = "linux")]
+            added: watch::Sender::default(),
+            #[cfg(target_os = "linux")]
+            refused: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            open: Mutex::default(),
             use_interval: USE_INTERVAL,
             #[cfg(test)]
             fails: false.into(),
@@ -286,8 +303,65 @@ impl State {
     /// Whether the sender may begin a handshake.
     #[cfg(target_os = "linux")]
     fn admits(&self, peer: SocketAddr, own: SocketAddr) -> bool {
-        let admit = |cards: &watch::Receiver<_>| home::admit(&cards.borrow(), &[], peer, own);
-        self.cards.as_ref().is_none_or(|cards| admit(cards).is_ok())
+        self.judge(peer, own).is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn judge(&self, peer: SocketAddr, own: SocketAddr) -> Result<(), home::Refused> {
+        let Some(cards) = &self.cards else {
+            return Ok(());
+        };
+        home::admit(&cards.borrow(), &self.added.borrow(), peer, own)
+    }
+
+    /// For the owner, who may miss a network.
+    #[cfg(target_os = "linux")]
+    fn note_refused(&self, peer: SocketAddr, own: SocketAddr) {
+        // Not while nobody knows who is at home.
+        if self.judge(peer, own) == Err(home::Refused::Unknown) {
+            return;
+        }
+        let Ok(now) = ClockSample::now() else { return };
+        let mut refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refused.note(peer.ip(), now.unix_seconds);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn note_refused(&self, _: SocketAddr, _: SocketAddr) {}
+
+    #[cfg(target_os = "linux")]
+    fn open(
+        &self,
+    ) -> MutexGuard<'_, std::collections::HashMap<places::Id, (SocketAddr, SocketAddr)>> {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The senders whose connections would end if the owner had added only these networks.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "for the operations of the owner's page")]
+    fn would_lose(&self, added: &[home::Network]) -> Vec<SocketAddr> {
+        let Some(cards) = &self.cards else {
+            return Vec::new();
+        };
+        let cards = cards.borrow().clone();
+        let open = self.open();
+        let lost = open.values().filter(|(peer, own)| {
+            home::admit(&cards, added, *peer, *own).is_err() && self.admits(*peer, *own)
+        });
+        lost.map(|(peer, _)| *peer).collect()
+    }
+
+    /// Whether the sender is in a network that the owner added.
+    #[cfg(target_os = "linux")]
+    fn is_added(&self, peer: SocketAddr) -> bool {
+        let sender = peer.ip().to_canonical();
+        let added = self.added.borrow();
+        added.iter().any(|network| network.contains(sender))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -295,30 +369,35 @@ impl State {
         true
     }
 
-    /// Returns once the sender has not been at home for as long as `limit`. Until then it may be a
-    /// short loss of the network.
+    /// Returns once the sender has not been at home for as long as `limit`: until then it may
+    /// be a short loss of the network. At once if the owner removed its network.
     #[cfg(target_os = "linux")]
     async fn stays_away(&self, peer: SocketAddr, own: SocketAddr, limit: Duration) {
         let Some(mut cards) = self.cards.clone() else {
             return std::future::pending().await;
         };
-        // The reader ends only with the engine.
-        let mut change = async || {
-            if cards.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        };
+        let mut added = self.added.subscribe();
+        let mut was_added = self.is_added(peer);
+        let mut ends = None;
         loop {
-            while self.admits(peer, own) {
-                change().await;
-            }
-            let back = async {
-                while !self.admits(peer, own) {
-                    change().await;
-                }
-            };
-            if time::timeout(limit, back).await.is_err() {
+            if self.admits(peer, own) {
+                ends = None;
+            } else if was_added && !self.is_added(peer) {
                 return;
+            } else if ends.is_none() {
+                ends = Some(Instant::now() + limit);
+            }
+            was_added = self.is_added(peer);
+            tokio::select! {
+                changed = cards.changed() => {
+                    if changed.is_err() {
+                        // The reader ends only with the engine.
+                        return std::future::pending().await;
+                    }
+                }
+                // This state has the sender, so there is no error.
+                _ = added.changed() => {}
+                () = time::sleep_until(ends.unwrap_or_else(Instant::now)), if ends.is_some() => return,
             }
         }
     }
@@ -937,6 +1016,37 @@ async fn in_time<T>(
     time::timeout(ANSWER_TIME, work).await.ok()
 }
 
+/// One open connection in `State::open`, until this is dropped.
+struct Listed<'a> {
+    #[cfg(target_os = "linux")]
+    state: &'a State,
+    #[cfg(target_os = "linux")]
+    id: places::Id,
+    #[cfg(not(target_os = "linux"))]
+    state: std::marker::PhantomData<&'a State>,
+}
+
+impl<'a> Listed<'a> {
+    #[cfg(target_os = "linux")]
+    fn new(state: &'a State, id: places::Id, ends: (SocketAddr, SocketAddr)) -> Self {
+        state.open().insert(id, ends);
+        Self { state, id }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new(_: &'a State, _: places::Id, _: (SocketAddr, SocketAddr)) -> Self {
+        let state = std::marker::PhantomData;
+        Self { state }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.state.open().remove(&self.id);
+    }
+}
+
 /// The place of one connection until it ends or proves itself.
 struct Place<'a> {
     state: &'a State,
@@ -1102,6 +1212,7 @@ async fn run(
                     continue;
                 };
                 if !state.admits(peer, own) {
+                    state.note_refused(peer, own);
                     // Without a word, and without a trace in the kernel.
                     let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
                     continue;
@@ -1120,6 +1231,7 @@ async fn run(
                 let tls = state.identity.tls_at(own.ip(), &tls);
                 let state = Arc::clone(&state);
                 let task = tasks.spawn(async move {
+                    let _listed = Listed::new(&state, id, (peer, own));
                     let away = state.stays_away(peer, own, AWAY);
                     let served = connection(&state, tls, socket, peer.ip(), id, accepted);
                     tokio::select! {

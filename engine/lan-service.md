@@ -81,12 +81,17 @@ still needs its pairing.
 | Link-local | On the card that it came in by |
 | Public IPv6 | Within a directly connected prefix of 64 bits or longer, at an address of that same card, if the card has a private address and no public IPv4 address |
 | Public IPv4 | Never |
-| Behind a router, tunnel, mobile card or container bridge | Never |
+| Behind a router, tunnel, mobile card or container bridge | Only in a network that the owner added |
 
 - Everybody else is disconnected without an answer. If the cards cannot be read, only this
   computer gets in.
 - New connections are judged by the present network. An open one ends once its sender has
   not been at home for 30 seconds, so a short loss of the network ends nothing.
+- The owner can add only private networks: inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or
+  fc00::/7, or a part of 100.64.0.0/10 from /16 on. If one is removed, connections from there
+  end at once, unless something else lets them in. **No command or page can add one yet.**
+- Refused senders are counted by network (/24 or /64) for a day, at most 32 networks. All
+  public ones are one number. No address is kept.
 - Each address has a certificate of its own, all with the same key, so the pin stays right.
   None names another address. At an address without one, such as a link-local one, only the
   owner's own name works.

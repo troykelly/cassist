@@ -20,10 +20,13 @@
 //! handshake.
 
 use crate::cards::{Card, Cards};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Network {
+pub(crate) struct Network {
     address: IpAddr,
     length: u8,
 }
@@ -34,7 +37,30 @@ impl Network {
         (length <= bits(address)).then_some(Self { address, length })
     }
 
-    fn contains(&self, other: IpAddr) -> bool {
+    pub(super) fn length(self) -> u8 {
+        self.length
+    }
+
+    /// Without the bits that belong to a single computer.
+    pub(super) fn cleared(self) -> Self {
+        let host = u32::from(bits(self.address) - self.length);
+        let address = match self.address {
+            IpAddr::V4(own) => {
+                IpAddr::V4((u32::from(own) & u32::MAX.checked_shl(host).unwrap_or(0)).into())
+            }
+            IpAddr::V6(own) => {
+                IpAddr::V6((u128::from(own) & u128::MAX.checked_shl(host).unwrap_or(0)).into())
+            }
+        };
+        Self { address, ..self }
+    }
+
+    /// Whether all of `other` lies in it.
+    pub(super) fn covers(&self, other: Self) -> bool {
+        self.length <= other.length && self.contains(other.address)
+    }
+
+    pub(super) fn contains(&self, other: IpAddr) -> bool {
         // The bits that belong to a single computer.
         let host = u32::from(bits(self.address) - self.length);
         let same = |own: u128, other: u128| own.checked_shr(host) == other.checked_shr(host);
@@ -45,6 +71,12 @@ impl Network {
             (IpAddr::V6(own), IpAddr::V6(other)) => same(own.into(), other.into()),
             _ => false,
         }
+    }
+}
+
+impl fmt::Display for Network {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.address, self.length)
     }
 }
 

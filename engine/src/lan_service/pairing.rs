@@ -3,6 +3,7 @@
 use super::{
     home,
     http::{PairingRequest, Problem},
+    networks::{Networks, RefusedFrom},
     ws, Identity, LocalService, PlayerLink, State, WebName, ANSWER_TIME,
 };
 use crate::cards::Cards;
@@ -549,6 +550,7 @@ impl LocalService {
         identity.show(everywhere.leaves, everywhere.own)?;
         let mut state = open_at(identity, &everywhere.origin, directory, given(player))?;
         state.cards = Some(everywhere.cards);
+        state.added.send_replace(everywhere.added.ranges());
         let pairings = state.pairings.as_ref();
         let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());
         Self::listen_with_pairings(listener(moved_with)?, Arc::new(state), tls)
@@ -572,6 +574,30 @@ impl LocalService {
     /// Where a new device finds this engine now. `None` without a private address.
     pub(crate) fn handoff_origin(&self) -> Option<String> {
         self.state.identity.handoff_origin()
+    }
+
+    /// The networks that count as home besides the own ones, from now on. Connections from
+    /// one that is gone end at once.
+    pub(crate) fn let_in(&self, added: &Networks) {
+        self.state.added.send_replace(added.ranges());
+    }
+
+    /// Whose connections would end with these networks: the senders.
+    #[allow(dead_code, reason = "for the operations of the owner's page")]
+    pub(crate) fn would_lose(&self, added: &Networks) -> Vec<SocketAddr> {
+        self.state.would_lose(&added.ranges())
+    }
+
+    /// From where senders were refused in the last day, the latest first.
+    #[allow(dead_code, reason = "for the operations of the owner's page")]
+    pub(crate) fn refused_senders(&self) -> Vec<RefusedFrom> {
+        let now = ClockSample::now().map_or(0, |now| now.unix_seconds);
+        let mut refused = self
+            .state
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        refused.list(now)
     }
 
     pub(crate) fn handoff_address(&self) -> Option<IpAddr> {
@@ -822,6 +848,7 @@ pub(crate) struct Everywhere {
     pub(crate) leaves: Vec<(IpAddr, CertificateDer<'static>)>,
     pub(crate) own: Option<IpAddr>,
     pub(crate) origin: String,
+    pub(crate) added: Networks,
 }
 
 fn given(player: Option<&PlayerLink>) -> ws::LocalPlayer {

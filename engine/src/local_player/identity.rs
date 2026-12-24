@@ -13,6 +13,7 @@
 #![allow(dead_code, reason = "only Debug reads the errno in an error")]
 
 use super::{addresses::Wanted, backup::stopped::Stopped, server::thread_builder};
+use crate::lan_service::networks::{self, Networks};
 use nix::{
     errno::Errno,
     fcntl::{fcntl, open, openat, renameat, AtFlags, FcntlArg, FdFlag, Flock, FlockArg, OFlag},
@@ -80,6 +81,8 @@ const NEW_VOLUME: &str = "volume.tmp";
 const TEMPORARY: &str = "new.tmp";
 /// What the LAN service accepts, and far more than either file needs.
 const MAX_FILE: usize = 8 * 1024;
+/// The networks that the owner added.
+const NETWORKS: &str = "networks.json";
 /// Each certificate has about 500 bytes.
 const MAX_ADDRESSES: usize = 64 * 1024;
 /// Some providers give a home other addresses every day.
@@ -608,6 +611,20 @@ impl Folder {
         let stored = restore::read_pairings(&self.pairings, self.owner).ok()??;
         let origin = crate::lan::stored_origin(&stored)?;
         origin.strip_prefix("https://")?.parse().ok()
+    }
+
+    /// Empty if the owner never added one.
+    pub(super) fn networks(&self) -> Result<Networks, Error> {
+        let stored = read_private(&self.identity, NETWORKS, self.owner, networks::MOST_BYTES)?;
+        let stored = stored.map(|bytes| Networks::decode(&bytes));
+        stored
+            .unwrap_or_else(|| Ok(Networks::default()))
+            .map_err(|_| Error::Failed)
+    }
+
+    pub(super) fn save_networks(&self, networks: &Networks) -> Result<(), Error> {
+        let bytes = networks.encode().map_err(|_| Error::Failed)?;
+        self.replace(NETWORKS, &bytes)
     }
 
     /// One certificate for each of these addresses. `load` must have made the key. `shown`

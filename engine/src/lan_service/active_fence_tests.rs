@@ -134,6 +134,12 @@ fn stopped_run_closes_its_queued_listener_connection() {
         pairings: None,
         #[cfg(target_os = "linux")]
         cards: None,
+        #[cfg(target_os = "linux")]
+        added: Default::default(),
+        #[cfg(target_os = "linux")]
+        refused: Default::default(),
+        #[cfg(target_os = "linux")]
+        open: Default::default(),
         use_interval: USE_INTERVAL,
         fails: false.into(),
     });
