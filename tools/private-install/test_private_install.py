@@ -2713,6 +2713,16 @@ os.{0} = broken
         said, *truth = words()
         self.assertEqual(truth, [False, True])
         self.assertIn(f'    {folder}/identity/key.der\n    {folder}/identity/old', said)
+        # A list for information never stops the uninstall.
+        shut = folder / 'identity/shut'
+        shut.mkdir(mode=0)
+        try:
+            tool = self.installer()
+            tool.uninstall(delete_pairings=True)
+        finally:
+            shut.chmod(0o700)
+        self.assertIn(f'    {shut}', '\n'.join(tool.output))
+        self.assertIn('The player was removed.', tool.output[-1])
 
     def test_every_file_of_the_player_is_known(self):
         engine = Path(private_install.__file__).resolve().parents[2] / 'engine/src'

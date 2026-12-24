@@ -3877,10 +3877,7 @@ class Installer:
             os.rmdir(folder)
             self.say('Deleted the key and the paired devices of network control.')
             return
-        # Links are not followed, and nothing is mounted here.
-        found = [Path(above, name) for above, folders, files in os.walk(folder)
-                 for name in (*files, *(one for one in folders if os.path.islink(Path(above, one))
-                                        or not os.listdir(Path(above, one))))]
+        found = self.lowest(folder)
         if any(os.path.lexists(folder / name / file) for name, files in LAN_FILES.items() for file in files):
             self.say(f'Not all is deleted in {shown(str(folder))}: the key or the paired devices of network control '
                      'may still be there. What is left is not as the player makes it:')
@@ -3891,6 +3888,18 @@ class Installer:
             self.say(f'    {shown(str(path))}')
         if len(found) > 20:
             self.say(f'    and {len(found) - 20} more')
+
+    def lowest(self, folder):
+        """The files in it, and the folders that are empty or cannot be read. Follows no link, and never fails."""
+        try:
+            entries = [entry.name for entry in os.scandir(folder)]
+        except OSError:
+            entries = []
+        found = []
+        for path in (folder / name for name in entries):
+            inner = self.lowest(path) if path.is_dir() and not path.is_symlink() else []
+            found += inner or [path]
+        return found
 
     def delete_named(self, above, folder, names):
         """Delete these files in this folder of an open one, and then the folder, if nothing else is in it."""
