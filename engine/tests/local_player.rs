@@ -1747,6 +1747,7 @@ fn gives_no_code_to_someone_who_cannot_change_a_mode() {
     let before = count();
     for request in [
         &b"{\"command\":\"pair\",\"right\":\"control\"}\n"[..],
+        b"{\"command\":\"pairbrowser\",\"right\":\"setup\",\"firstOnly\":true}\n",
         b"{\"command\":\"paired\"}\n",
         b"{\"command\":\"unpair\",\"pairing\":\"1\"}\n",
     ] {

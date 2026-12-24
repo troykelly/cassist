@@ -6,6 +6,7 @@
 
 use super::{
     client::ask,
+    lan::NOT_FIRST,
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request},
 };
 use crate::lan::{last_used, GrantId, Permission};
@@ -33,6 +34,14 @@ const REMOVAL_UNKNOWN: &str = "\
 It is not known whether the pairing was removed.
 To check, run: cassist-engine player paired";
 const RESTART: &str = "Then restart the player.";
+/// For the installation, which shows the code of the first browser.
+const FIRST_SETUP: &str = "--first-setup";
+const NOT_FIRST_SETUP: &str = "\
+Devices were paired here before, so this is not the first set-up. No code was made.
+For a code that may also change the setup, run:
+cassist-engine player pair --browser --setup";
+/// The installation tells this from every other failure, which is 1.
+const NOT_FIRST_EXIT: i32 = 3;
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -53,20 +62,28 @@ impl Command {
 
     fn request(self, args: impl Iterator<Item = OsString>) -> Result<Request, String> {
         // One more than any command takes is enough to refuse it.
-        let args: Option<Vec<_>> = args.take(2).map(|arg| arg.into_string().ok()).collect();
+        let args: Option<Vec<_>> = args.take(3).map(|arg| arg.into_string().ok()).collect();
         let args = args.unwrap_or_else(|| vec![String::new()]);
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         let pair = |right| Request::Pair { right };
+        let browser = |right, first_only| Request::PairBrowser { right, first_only };
         match (self, args.as_slice()) {
             (Self::Pair, []) => Ok(pair(Permission::Control)),
             (Self::Pair, ["--view-only"]) => Ok(pair(Permission::Read)),
             (Self::Pair, ["--setup"]) => Ok(pair(Permission::Setup)),
+            (Self::Pair, ["--browser"]) => Ok(browser(Permission::Control, false)),
+            (Self::Pair, ["--browser", "--view-only"]) => Ok(browser(Permission::Read, false)),
+            (Self::Pair, ["--browser", "--setup"]) => Ok(browser(Permission::Setup, false)),
+            (Self::Pair, ["--browser", FIRST_SETUP]) => Ok(browser(Permission::Setup, true)),
             (Self::Pair, _) => Err("\
-This command takes one of two options, or none. Run one of these:
+This command does not take these options. Run one of these:
 cassist-engine player pair
 cassist-engine player pair --view-only
 cassist-engine player pair --setup
-With --setup, the device can also change the setup and remove other devices."
+With --setup, the device can also change the setup and remove other devices.
+For a web browser, put --browser before the other option:
+cassist-engine player pair --browser
+cassist-engine player pair --browser --setup"
                 .into()),
             (Self::Paired, []) => Ok(Request::Paired {}),
             (Self::Paired, _) => Err("\
@@ -97,7 +114,8 @@ pub(super) fn run(command: Command, args: impl Iterator<Item = OsString>) -> io:
     let failure = match carry_out(command, args) {
         // In one write and with its last newline, so that the buffer of standard
         // output keeps no copy of a code.
-        Ok(text) => {
+        Ok(Said { text, aside }) => {
+            let _ = io::stderr().write_all(aside.as_bytes());
             let mut stdout = io::stdout().lock();
             match stdout
                 .write_all(text.as_bytes())
@@ -111,18 +129,28 @@ pub(super) fn run(command: Command, args: impl Iterator<Item = OsString>) -> io:
     };
     // Nobody may be listening. The exit status still tells.
     let _ = io::stderr().write_all(format!("{failure}\n").as_bytes());
+    if failure == NOT_FIRST_SETUP {
+        // The installation goes on after this one, as after a success.
+        std::process::exit(NOT_FIRST_EXIT);
+    }
     Err(io::ErrorKind::Other.into())
 }
 
-/// What to print on standard output, or else on standard error.
-fn carry_out(
-    command: Command,
-    args: impl Iterator<Item = OsString>,
-) -> Result<Zeroizing<String>, String> {
+/// What a command that succeeded prints.
+struct Said {
+    /// On standard output. It can hold a code.
+    text: Zeroizing<String>,
+    /// On standard error, without the code. For a program that reads the output.
+    aside: String,
+}
+
+/// What to print, or the reason for standard error.
+fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<Said, String> {
     let request = command.request(args)?;
     // This process will hold the code, and a helper of the player could read the
     // memory of another program of this user.
-    if matches!(request, Request::Pair { .. }) && nix::sys::prctl::set_dumpable(false).is_err() {
+    let gives_code = matches!(request, Request::Pair { .. } | Request::PairBrowser { .. });
+    if gives_code && nix::sys::prctl::set_dumpable(false).is_err() {
         return Err(refused(command, "internal"));
     }
     // The answer to `unpair` has only the ID. This tells which one it was. If it
@@ -145,6 +173,7 @@ fn carry_out(
         });
     }
     let now = unix_now();
+    let mut aside = String::new();
     let text = match (&request, response.lan) {
         (
             Request::Pair { right },
@@ -161,6 +190,21 @@ fn carry_out(
                 return Err(refused(command, "clock_behind"));
             }
             pair_text(*right, &address, &code, expires_in_seconds, new_key)
+        }
+        (
+            Request::PairBrowser { right, first_only },
+            Some(LanAnswer::PairBrowser {
+                address,
+                code,
+                expires_in_seconds,
+            }),
+        ) if is_address(&address) && is_short_code(code.reveal()) => {
+            if *first_only {
+                aside = first_text(&address, expires_in_seconds);
+                format!("{}\n", code.reveal())
+            } else {
+                browser_text(*right, &address, &code, expires_in_seconds)
+            }
         }
         (Request::Paired {}, Some(LanAnswer::Paired { pairings, health })) => {
             paired_text(&pairings, &health, now)
@@ -179,7 +223,8 @@ fn carry_out(
         }
         _ => return Err(refused(command, "invalid_response")),
     };
-    Ok(Zeroizing::new(text))
+    let text = Zeroizing::new(text);
+    Ok(Said { text, aside })
 }
 
 pub(super) fn unix_now() -> u64 {
@@ -211,6 +256,72 @@ fn unknown(name: &str) -> &str {
     }
 }
 
+/// As `XXXX-XXXX`, so that a program can rely on it.
+fn is_short_code(code: &str) -> bool {
+    let plain = |byte: &u8| byte.is_ascii_uppercase() || byte.is_ascii_digit();
+    let (first, second) = code.split_once('-').unwrap_or_default();
+    [first, second]
+        .iter()
+        .all(|half| half.len() == 4 && half.bytes().all(|byte| plain(&byte)))
+}
+
+fn may(right: Permission) -> &'static str {
+    match right {
+        Permission::Read => "It cannot control the player.\n",
+        Permission::Control => "It can also control the player.\n",
+        Permission::Setup => {
+            "It can also control the player, change the whole setup, pair other devices and\n\
+             remove them.\n"
+        }
+    }
+}
+
+fn minutes(seconds: u64) -> String {
+    match seconds {
+        0..=119 => format!("{seconds} seconds"),
+        _ => format!("{} minutes", seconds / 60),
+    }
+}
+
+/// Beside the code of the first set-up, which stands alone on standard output.
+fn first_text(address: &str, expires_in_seconds: u64) -> String {
+    format!(
+        "\
+This code lets the first browser change everything, also the setup. Do not share it.
+Open {address} in a browser at home, and enter the code there.
+The code works once, within {}.
+",
+        minutes(expires_in_seconds)
+    )
+}
+
+fn browser_text(
+    right: Permission,
+    address: &str,
+    code: &PairCode,
+    expires_in_seconds: u64,
+) -> String {
+    // Room for everything, so that growing leaves no copy of the code behind.
+    let mut text = String::with_capacity(2 * 1024);
+    for part in [
+        "\
+A browser that you pair sees the names of your music folders and files, and what
+plays.
+",
+        may(right),
+        "A pairing ends 90 days after its last use.\n\nOpen this address in the browser:\n\n",
+        address,
+        "\n\nThen enter this code:\n\n",
+        code.reveal(),
+        "\n\nThe code works once, within ",
+        &minutes(expires_in_seconds),
+        ". It ends the browser code before it.\nDo not share it with anyone else.\n",
+    ] {
+        text.push_str(part);
+    }
+    text
+}
+
 fn pair_text(
     right: Permission,
     address: &str,
@@ -218,14 +329,6 @@ fn pair_text(
     expires_in_seconds: u64,
     new_key: bool,
 ) -> String {
-    let control = match right {
-        Permission::Read => "It cannot control the player.\n",
-        Permission::Control => "It can also control the player.\n",
-        Permission::Setup => {
-            "It can also control the player, change the whole setup, pair other devices and\n\
-             remove them.\n"
-        }
-    };
     // Room for everything, so that growing leaves no copy of the code behind.
     let mut text = String::with_capacity(4 * 1024);
     text.push_str(
@@ -233,7 +336,7 @@ fn pair_text(
          title, artist and album in each file that plays. If you connected a\n\
          music server, it also sees the titles there.\n",
     );
-    text.push_str(control);
+    text.push_str(may(right));
     text.push_str("A pairing ends 90 days after its last use.\n\n");
     if new_key {
         text.push_str(
@@ -250,10 +353,7 @@ state folder. If that folder is lost, pair those devices again.
     text.push_str("\n\nThen enter this code. It is one code, even if it fills several lines:\n\n");
     text.push_str(code.reveal());
     text.push_str("\n\nThe code works once, within ");
-    text.push_str(&match expires_in_seconds {
-        seconds @ 0..=119 => format!("{seconds} seconds"),
-        seconds => format!("{} minutes", seconds / 60),
-    });
+    text.push_str(&minutes(expires_in_seconds));
     text.push_str(". Do not share it with anyone else.\n");
     text
 }
@@ -563,6 +663,7 @@ fn refused(command: Command, error: &str) -> String {
     let text: String = match error {
         // The last one: something else answers there, and not this user's player.
         "not_running" | "wrong_user" => return NO_PLAYER.into(),
+        NOT_FIRST => return NOT_FIRST_SETUP.into(),
         "runtime_directory_missing" | "runtime_directory_refused" => return NO_RUNTIME.into(),
         "lan_off" => {
             return "\

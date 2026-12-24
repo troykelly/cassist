@@ -209,6 +209,7 @@ impl Player {
             &grant.secret,
             &nonce,
             &Introduction::default(),
+            None,
         )
     }
 
@@ -427,28 +428,13 @@ fn what_a_pairing_says_and_whether_it_was_used_survive_a_restart() {
     let player = disk.start(START).unwrap();
     let maker = ControllerId([9; 16]);
     let made_for = MadeFor {
-        kind: Kind::Browser {
-            at: "https://192.0.2.1:8443".into(),
-        },
+        kind: at(PLACE),
         code_from: CodeFrom::Client(maker),
     };
-    let grant = {
-        let mut authority = player.authority.lock().unwrap();
-        let acl = AccessList::for_local_player();
-        let made_for = made_for.clone();
-        authority.issue_for(player.now(), Permission::Setup, acl, made_for)
-    };
-    let nonce = Secret::from_raw(&[1; 32]);
-    let introduction = Introduction::new("Synthetic browser", Some(Claim::Browser));
-    let clock = || Ok(player.now());
-    let grant = grant.unwrap().secret;
-    let redeem = || {
-        let store = &player.store;
-        store.redeem(&player.authority, clock, &grant, &nonce, &introduction)
-    };
-    let receipt = redeem().unwrap();
+    let code = player.code_from(Permission::Setup, made_for.code_from);
+    let receipt = player.enter(&code, 1, None).unwrap();
     // The answer was lost, and is asked for again. That is no use.
-    redeem().unwrap();
+    player.enter(&code, 1, None).unwrap();
     let shown = |player: &Player| {
         let list = player.authority.lock().unwrap().paired_controllers();
         let [entry] = &list[..] else {
@@ -463,15 +449,11 @@ fn what_a_pairing_says_and_whether_it_was_used_survive_a_restart() {
     let player = disk.start(START + 1).unwrap();
     assert!(!shown(&player));
     assert!(!player.maintain().unwrap(), "nothing to save");
-    player
-        .allows(&receipt.access_token, Operation::ReadLocalPlayer)
-        .unwrap();
+    assert!(player.knows(&receipt.access_token, &at(PLACE)));
     assert!(shown(&player));
     // One save more in its life.
     assert!(player.maintain().unwrap());
-    player
-        .allows(&receipt.access_token, Operation::ReadLocalPlayer)
-        .unwrap();
+    assert!(player.knows(&receipt.access_token, &at(PLACE)));
     assert!(!player.maintain().unwrap());
     assert!(shown(&disk.start(START + 2).unwrap()));
 }
@@ -1689,4 +1671,245 @@ fn a_player_that_loses_its_power_every_evening_keeps_its_pairings() {
             player.maintain().unwrap();
         }
     }
+}
+
+const PLACE: &str = "https://192.0.2.1:8443";
+
+impl Player {
+    fn code(&self, right: Permission) -> Zeroizing<String> {
+        self.code_from(right, CodeFrom::Engine)
+    }
+
+    fn code_from(&self, right: Permission, from: CodeFrom) -> Zeroizing<String> {
+        let mut authority = self.authority.lock().unwrap();
+        let code = authority.issue_browser_code(self.now(), right, from, false);
+        code.unwrap_or_else(|error| panic!("{error:?}")).code
+    }
+
+    fn enter(
+        &self,
+        code: &str,
+        nonce: u8,
+        replaces: Option<ControllerId>,
+    ) -> Result<PairingReceipt, RedeemError> {
+        let grant = {
+            let mut authority = self.authority.lock().unwrap();
+            authority.try_browser_code(self.now(), code)?
+        };
+        let nonce = Secret::from_raw(&[nonce; 32]);
+        let browser = BrowserAt {
+            at: PLACE.into(),
+            replaces,
+        };
+        let clock = || Ok(self.now());
+        let introduction = Introduction::new("Synthetic browser", Some(Claim::Browser));
+        let store = &self.store;
+        store.redeem(
+            &self.authority,
+            clock,
+            &grant,
+            &nonce,
+            &introduction,
+            Some(&browser),
+        )
+    }
+
+    fn knows(&self, token: &Secret, kind: &Kind) -> bool {
+        let mut authority = self.authority.lock().unwrap();
+        authority.authenticate_as(self.now(), token, kind).is_ok()
+    }
+}
+
+fn at(place: &str) -> Kind {
+    Kind::Browser { at: place.into() }
+}
+
+const NOT_VALID: RedeemError = RedeemError::Pairing(PairingError::InvalidGrant);
+
+#[test]
+fn a_browser_code_works_once_however_it_is_typed_and_wrong_ones_do_not_end_it() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = player.code(Permission::Control);
+    let (first, second) = code.split_once('-').unwrap();
+    let letters = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    for half in [first, second] {
+        assert_eq!(half.len(), 4);
+        assert!(half.bytes().all(|byte| letters.contains(&byte)));
+    }
+    let other = if &code[..1] == "2" { "3" } else { "2" };
+    let wrong = [
+        String::new(),
+        first.to_owned(),
+        format!("{}2", *code),
+        format!("0{}", &code[1..]),
+        format!("\u{e9}{}", &code[1..]),
+        format!("{other}{}", &code[1..]),
+        "2".repeat(4_000),
+    ];
+    for wrong in &wrong {
+        assert_eq!(player.enter(wrong, 1, None).unwrap_err(), NOT_VALID);
+    }
+    let typed = format!(" {} {} ", first.to_lowercase(), second);
+    let receipt = player.enter(&typed, 1, None).unwrap();
+    // The answer was lost: the same nonce gets it again, and no other.
+    let again = player.enter(&code, 1, None).unwrap();
+    assert_eq!(again.access_token.expose(), receipt.access_token.expose());
+    assert_eq!(player.enter(&code, 2, None).unwrap_err(), NOT_VALID);
+    player.advance(RECOVERY_SECS);
+    assert_eq!(player.enter(&code, 1, None).unwrap_err(), NOT_VALID);
+    assert_eq!(player.numbers(), [1]);
+}
+
+#[test]
+fn a_browser_code_ends_with_its_time_a_newer_one_and_a_restart() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let old = player.code(Permission::Setup);
+    let new = player.code(Permission::Read);
+    assert_ne!(*old, *new);
+    // The codes of apps are apart from this one.
+    let grant = player.issue(Permission::Read);
+    assert_eq!(player.enter(&old, 1, None).unwrap_err(), NOT_VALID);
+    player.advance(GRANT_SECS - 1);
+    assert_eq!(
+        player.enter(&new, 1, None).unwrap().permission,
+        Permission::Read
+    );
+    player.redeem(&grant, 1).unwrap();
+    let late = player.code(Permission::Read);
+    player.advance(GRANT_SECS);
+    assert_eq!(player.enter(&late, 1, None).unwrap_err(), NOT_VALID);
+    let lost = player.code(Permission::Read);
+    let restarted = disk.start(START + 1_000).unwrap();
+    assert_eq!(restarted.enter(&lost, 1, None).unwrap_err(), NOT_VALID);
+}
+
+#[test]
+fn tries_at_browser_codes_are_limited_each_second() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = player.code(Permission::Control);
+    for _ in 0..3 {
+        for _ in 0..CODE_TRIES_PER_SECOND {
+            assert_eq!(player.enter("2222-2222", 1, None).unwrap_err(), NOT_VALID);
+        }
+        // Not even the right one, and it is not used up by that.
+        assert_eq!(
+            player.enter(&code, 1, None).unwrap_err(),
+            PairingError::Capacity.into()
+        );
+        player.advance(1);
+    }
+    player.enter(&code, 1, None).unwrap();
+}
+
+#[test]
+fn a_token_counts_only_the_way_it_was_made_for_also_after_a_restart() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = player.code(Permission::Setup);
+    let cookie = player.enter(&code, 1, None).unwrap().access_token;
+    let (_, client) = player.pair(Permission::Setup);
+    let bearer = client.access_token;
+    let restarted = disk.start(START + 1).unwrap();
+    for player in [&player, &restarted] {
+        for wrong in [
+            Kind::Client,
+            at("https://192.0.2.1"),
+            at("https://192.0.2.2:8443"),
+        ] {
+            assert!(!player.knows(&cookie, &wrong));
+        }
+        assert!(player.allows(&cookie, Operation::ReadLocalPlayer).is_err());
+        let used = || {
+            let list = player.authority.lock().unwrap().paired_controllers();
+            list.iter().filter(|entry| entry.used).count()
+        };
+        // A refused use is none.
+        assert_eq!(used(), 0);
+        assert!(!player.knows(&bearer, &at(PLACE)));
+        assert!(player.knows(&cookie, &at(PLACE)));
+        assert!(player.knows(&bearer, &Kind::Client));
+        assert_eq!(used(), 2);
+    }
+}
+
+#[test]
+fn a_browser_that_pairs_again_has_one_pairing_and_never_loses_a_right() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let first = player
+        .enter(&player.code(Permission::Control), 1, None)
+        .unwrap();
+    let id = Some(first.controller_id);
+    let less = player.code(Permission::Read);
+    assert_eq!(
+        player.enter(&less, 1, id).unwrap_err(),
+        RedeemError::WouldShrink
+    );
+    assert!(player.knows(&first.access_token, &at(PLACE)));
+    // The code is still good, for another browser.
+    player.enter(&less, 1, None).unwrap();
+    assert_eq!(player.numbers(), [2, 1]);
+
+    // With every place taken, it takes its own one.
+    for _ in 2..MAX_PAIRINGS {
+        player.pair(Permission::Read);
+    }
+    let more = player.code(Permission::Setup);
+    assert_eq!(
+        player.enter(&more, 1, None).unwrap_err(),
+        RedeemError::NoPlace
+    );
+    disk.0
+        .lock()
+        .unwrap()
+        .plan
+        .push_back(Outcome::Old(Cause::NoSpace));
+    assert!(matches!(
+        player.enter(&more, 1, id),
+        Err(RedeemError::NotSaved(_))
+    ));
+    assert!(player.knows(&first.access_token, &at(PLACE)));
+    let saves = disk.saves();
+    let second = player.enter(&more, 1, id).unwrap();
+    assert_eq!(disk.saves() - saves, 1, "one save for both");
+    let restarted = disk.start(START + 1).unwrap();
+    for player in [&player, &restarted] {
+        assert!(!player.knows(&first.access_token, &at(PLACE)));
+        assert!(player.knows(&second.access_token, &at(PLACE)));
+        assert_eq!(player.numbers().len(), MAX_PAIRINGS);
+    }
+    let health = player.authority.lock().unwrap();
+    assert!(!health.removal_unsaved());
+}
+
+#[test]
+fn the_first_setup_is_only_before_any_pairing() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let first = |player: &Player| {
+        let mut authority = player.authority.lock().unwrap();
+        authority
+            .issue_browser_code(player.now(), Permission::Setup, CodeFrom::Engine, true)
+            .map(|made| made.code)
+    };
+    let repeated = first(&player).unwrap();
+    let code = first(&player).unwrap();
+    assert_eq!(player.enter(&repeated, 1, None).unwrap_err(), NOT_VALID);
+    let receipt = player.enter(&code, 1, None).unwrap();
+    assert_eq!(receipt.permission, Permission::Setup);
+    assert_eq!(first(&player).unwrap_err(), CodeRefused::NotFirst);
+    // Not again once the list is empty, now or after a restart.
+    let id = player.authority.lock().unwrap().paired_controllers()[0].grant_id;
+    player.revoke(id).saved.unwrap();
+    assert!(player.numbers().is_empty());
+    assert_eq!(first(&player).unwrap_err(), CodeRefused::NotFirst);
+    let restarted = disk.start(START + 1).unwrap();
+    assert_eq!(first(&restarted).unwrap_err(), CodeRefused::NotFirst);
+    // An app that was paired first counts too.
+    let other = Fake::default().start(START).unwrap();
+    other.pair(Permission::Read);
+    assert_eq!(first(&other).unwrap_err(), CodeRefused::NotFirst);
 }

@@ -240,6 +240,82 @@ state folder. If that folder is lost, pair those devices again.
     assert!(key.is_some() && key < stdout.find(&code()), "{stdout}");
 }
 
+fn pair_browser(code: &str) -> Value {
+    json!({"lan": {"pairbrowser": {
+        "address": ADDRESS, "code": code, "expiresInSeconds": 300,
+    }}})
+}
+
+/// The installation reads the output, and shows the rest as it is.
+#[test]
+fn the_first_setup_prints_only_the_code() {
+    const FIRST: [&str; 3] = ["pair", "--browser", "--first-setup"];
+    let (status, stdout, stderr) = run(&FIRST, &pair_browser("AB2C-D3EF"));
+    assert_eq!((status, stdout.as_str()), (Some(0), "AB2C-D3EF\n"));
+    assert_eq!(
+        stderr,
+        format!(
+            "\
+This code lets the first browser change everything, also the setup. Do not share it.
+Open {ADDRESS} in a browser at home, and enter the code there.
+The code works once, within 5 minutes.
+"
+        )
+    );
+    let (status, stdout, stderr) = run(&FIRST, &json!({"error": "not_first_setup"}));
+    assert_eq!((status, stdout.as_str()), (Some(3), ""));
+    assert_eq!(
+        stderr,
+        "\
+Devices were paired here before, so this is not the first set-up. No code was made.
+For a code that may also change the setup, run:
+cassist-engine player pair --browser --setup
+"
+    );
+    // A store that cannot be read is never a first set-up, and no odd code is printed.
+    for answer in [
+        json!({"error": "lan_failed", "reason": "pairing_store_damaged"}),
+        json!({"error": "lan_failed", "reason": "pairing_store_unsupported_version"}),
+        json!({"error": "lan_starting"}),
+        json!({"error": "clock_not_set"}),
+        pair_browser("AB2CD3EF"),
+        pair_browser("AB2C-D3E"),
+        pair_browser("ab2c-d3ef"),
+        pair_browser(""),
+        pair(false, false),
+    ] {
+        let (status, stdout, _) = run(&FIRST, &answer);
+        assert_eq!((status, stdout.as_str()), (Some(1), ""), "{answer}");
+    }
+}
+
+#[test]
+fn a_browser_code_comes_with_its_address_and_right() {
+    let shown = accepted(&["pair", "--browser"], &pair_browser("AB2C-D3EF"));
+    assert_eq!(
+        shown,
+        format!(
+            "\
+A browser that you pair sees the names of your music folders and files, and what
+plays.
+It can also control the player.
+A pairing ends 90 days after its last use.
+
+Open this address in the browser:
+
+{ADDRESS}
+
+Then enter this code:
+
+AB2C-D3EF
+
+The code works once, within 5 minutes. It ends the browser code before it.
+Do not share it with anyone else.
+"
+        )
+    );
+}
+
 #[test]
 fn a_wrong_clock_gives_no_code() {
     for answer in [json!({"error": "clock_behind"}), pair(false, true)] {
@@ -257,7 +333,7 @@ fn a_wrong_clock_gives_no_code() {
 
 #[test]
 fn requests_say_what_was_asked() {
-    let cases: [(&[&str], Value); 4] = [
+    let cases: [(&[&str], Value); 6] = [
         (&["pair"], json!({"command": "pair", "right": "control"})),
         (
             &["pair", "--setup"],
@@ -266,6 +342,14 @@ fn requests_say_what_was_asked() {
         (
             &["pair", "--view-only"],
             json!({"command": "pair", "right": "view"}),
+        ),
+        (
+            &["pair", "--browser"],
+            json!({"command": "pairbrowser", "right": "control", "firstOnly": false}),
+        ),
+        (
+            &["pair", "--browser", "--first-setup"],
+            json!({"command": "pairbrowser", "right": "setup", "firstOnly": true}),
         ),
         (&["paired"], json!({"command": "paired"})),
     ];
@@ -741,13 +825,21 @@ fn wrong_arguments_show_the_right_ones() {
     let home = Home::new();
     let table: [(&[&[&str]], &str); 3] = [
         (
-            &[&["pair", "--view"], &["pair", "--view-only", "x"]],
+            &[
+                &["pair", "--view"],
+                &["pair", "--view-only", "x"],
+                &["pair", "--first-setup"],
+                &["pair", "--browser", "--first-setup", "x"],
+            ],
             "\
-This command takes one of two options, or none. Run one of these:
+This command does not take these options. Run one of these:
 cassist-engine player pair
 cassist-engine player pair --view-only
 cassist-engine player pair --setup
 With --setup, the device can also change the setup and remove other devices.
+For a web browser, put --browser before the other option:
+cassist-engine player pair --browser
+cassist-engine player pair --browser --setup
 ",
         ),
         (

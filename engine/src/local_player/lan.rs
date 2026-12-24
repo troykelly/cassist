@@ -16,8 +16,8 @@ use super::{
 };
 use crate::{
     lan::{
-        AccessList, ClockSample, GrantId, PairedController, PairingError, Permission, RedeemError,
-        GRANT_SECS, MAX_PAIRINGS,
+        AccessList, ClockSample, CodeRefused, GrantId, PairedController, PairingError, Permission,
+        RedeemError, GRANT_SECS, MAX_PAIRINGS,
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
@@ -87,6 +87,7 @@ const QUIET_PAUSE: Duration = Duration::from_millis(100);
 /// A device could not use the player, so nobody is paired. The player always lends
 /// itself to the service, so this protects only against a fault here.
 const NOT_OFFERED: &str = "lan_player_not_offered";
+pub(super) const NOT_FIRST: &str = "not_first_setup";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
 
@@ -1107,7 +1108,30 @@ impl Lan {
         respond(self.with_service(|running| self.issue(running, right)))
     }
 
-    fn issue(&self, running: &Running, right: Permission) -> Result<LanAnswer, Refusal> {
+    pub(super) fn pair_browser(&self, right: Permission, first_only: bool) -> Response {
+        respond(self.with_service(|running| {
+            // Before all other reasons, so that a repeated installation is told this one.
+            if first_only && running.service.last_pairing_number().map_err(refusal)? != 0 {
+                return Err(NOT_FIRST.into());
+            }
+            self.may_pair(running)?;
+            let made = running.service.issue_browser_code(right, first_only);
+            let made = made.map_err(|refused| match refused {
+                CodeRefused::NotFirst => NOT_FIRST.into(),
+                CodeRefused::Pairing(error) => refusal(error),
+            })?;
+            let code = PairCode::new(made.code).ok_or(Refusal::failed(UNAVAILABLE))?;
+            *self.latest_code() = Some(made.id);
+            Ok(LanAnswer::PairBrowser {
+                address: running.origin.clone(),
+                code,
+                expires_in_seconds: GRANT_SECS,
+            })
+        }))
+    }
+
+    /// Whether a code could be used now.
+    fn may_pair(&self, running: &Running) -> Result<(), Refusal> {
         let service = &running.service;
         if !service.offers_player() {
             return Err(NOT_OFFERED.into());
@@ -1128,6 +1152,12 @@ impl Lan {
         if service.paired_controllers().map_err(refusal)?.len() >= MAX_PAIRINGS {
             return Err("pairing_no_place".into());
         }
+        Ok(())
+    }
+
+    fn issue(&self, running: &Running, right: Permission) -> Result<LanAnswer, Refusal> {
+        self.may_pair(running)?;
+        let service = &running.service;
         let new_key = service.last_pairing_number().map_err(refusal)? == 0;
         let handoff = service
             .issue_grant(right, AccessList::for_local_player())

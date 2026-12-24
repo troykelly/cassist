@@ -5,8 +5,8 @@ use super::{
     ws, Identity, LocalService, PlayerLink, State, WebName, CONNECTION_DEADLINE,
 };
 use crate::lan::{
-    ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,
-    RedeemError, Revocation, StoreError,
+    BrowserCode, ClockSample, CodeFrom, CodeRefused, ControllerId, GrantId, LanAuthority,
+    PairedController, PairingError, PairingStore, Permission, RedeemError, Revocation, StoreError,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -30,7 +30,7 @@ use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Redemptions that may wait for the disk at once. A disk that hangs keeps this
 /// many threads, and the connections stay free for everything else.
@@ -229,7 +229,10 @@ impl Pairings {
 
     fn note_pairing(&self, result: Result<(), RedeemError>) {
         // This one is about the request, not about the player.
-        if result == Err(PairingError::InvalidGrant.into()) {
+        if matches!(
+            result,
+            Err(RedeemError::Pairing(PairingError::InvalidGrant) | RedeemError::WouldShrink)
+        ) {
             return;
         }
         *self
@@ -321,7 +324,14 @@ fn start_or_join(
             &save.request.grant,
             &save.request.retry_nonce,
             &save.request.introduction,
+            save.request.browser.as_ref(),
         );
+        let browser = save.request.browser.as_ref();
+        if redeemed.is_ok() && browser.is_some_and(|browser| browser.replaces.is_some()) {
+            if let Ok(authority) = state.authority() {
+                close_sockets(state, &authority);
+            }
+        }
         let redeemed = redeemed.map(drop);
         pairings.note_pairing(redeemed);
         save.result.send_replace(Some(redeemed));
@@ -334,6 +344,7 @@ impl From<RedeemError> for Problem {
     fn from(error: RedeemError) -> Self {
         match error {
             RedeemError::Pairing(error) => error.into(),
+            RedeemError::WouldShrink => Self::WouldShrink,
             RedeemError::NoPlace => Self::RateLimited,
             // Never 401 or 403: the grant is still good.
             RedeemError::NotSaved(_) | RedeemError::ClockBehind => Self::Unavailable,
@@ -563,6 +574,25 @@ impl LocalService {
     /// code: the device would be paired, and could do nothing.
     pub(crate) fn offers_player(&self) -> bool {
         self.state.local_player.has_player()
+    }
+
+    /// Trusted process owner only. Makes the short code for one browser, and ends the
+    /// browser code before it. With `only_first`, only if there never was a pairing.
+    pub(crate) fn issue_browser_code(
+        &self,
+        permission: Permission,
+        only_first: bool,
+    ) -> Result<BrowserCode, CodeRefused> {
+        let mut authority = self.state.authority()?;
+        let now = self.may_issue()?;
+        let from = CodeFrom::Engine;
+        let code = authority.issue_browser_code(now, permission, from, only_first)?;
+        let id = code.id;
+        let given = self.with_owner_release(|| code);
+        if given.is_none() {
+            authority.revoke_grant_immediately(id);
+        }
+        given.ok_or(PairingError::Unavailable.into())
     }
 
     /// The highest number that a pairing was ever given, or 0. Lower ones that

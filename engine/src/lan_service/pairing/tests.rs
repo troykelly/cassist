@@ -19,7 +19,7 @@ use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
 /// One synthetic player: its identity, address and pairing directory. They stay
 /// the same when the service restarts.
-struct Fixture {
+pub(in crate::lan_service) struct Fixture {
     path: PathBuf,
     listener: TcpListener,
     leaf: CertificateDer<'static>,
@@ -27,7 +27,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(in crate::lan_service) fn new() -> Self {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();
         let path = std::env::temp_dir().join(format!(
@@ -59,7 +59,7 @@ impl Fixture {
 
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
-    fn start(&self) -> Result<LocalService, PairingStartError> {
+    pub(in crate::lan_service) fn start(&self) -> Result<LocalService, PairingStartError> {
         let address = self.address();
         let origin = format!("https://{address}");
         let (identity, tls) =
@@ -155,13 +155,13 @@ fn only_a_service_with_a_store_uses_its_instance() {
 }
 
 /// One request through the real handler, over memory instead of TLS.
-fn exchange(service: &LocalService, request: &str) -> String {
+pub(in crate::lan_service) fn exchange(service: &LocalService, request: &str) -> String {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (mut client, mut server) = duplex(16 * 1024);
+        let (mut client, mut server) = duplex(32 * 1024);
         client.write_all(request.as_bytes()).await.unwrap();
         http::serve(&mut server, &service.state).await.unwrap();
         drop(server);
@@ -263,6 +263,7 @@ fn start_save(
         grant: Secret::parse(&secret(grant)).unwrap(),
         retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([nonce; 32])).unwrap(),
         introduction: crate::lan::Introduction::default(),
+        browser: None,
     };
     start_or_join(state, &Arc::new(request))
 }
@@ -683,7 +684,7 @@ fn a_revocation_between_the_save_and_the_reply_withholds_the_token() {
         .build()
         .unwrap();
     let response = runtime.block_on(async {
-        let (mut client, mut server) = duplex(16 * 1024);
+        let (mut client, mut server) = duplex(32 * 1024);
         client.write_all(request.as_bytes()).await.unwrap();
         {
             let mut serve = std::pin::pin!(http::serve(&mut server, &service.state));
@@ -899,7 +900,7 @@ struct RealPlayer {
 }
 
 impl RealPlayer {
-    fn new() -> Self {
+    pub(in crate::lan_service) fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

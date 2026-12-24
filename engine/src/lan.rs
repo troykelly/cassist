@@ -405,8 +405,11 @@ struct Pending {
     deadline: Instant,
     permission: Permission,
     acl: AccessList,
+    /// Whether a browser may use it, or anything else.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    made_for: MadeFor,
+    for_browser: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    code_from: CodeFrom,
 }
 struct Consumed {
     digest: Hash,
@@ -425,6 +428,13 @@ struct Controller {
     /// `local_player` right.
     stored: Option<Stored>,
 }
+impl Controller {
+    /// Only a stored one can be a browser.
+    fn kind(&self) -> &Kind {
+        let stored = self.stored.as_ref();
+        stored.map_or(&Kind::Client, |stored| &stored.made_for.kind)
+    }
+}
 /// What only a stored controller has.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Stored {
@@ -437,7 +447,7 @@ struct Stored {
     /// The end that the disk certainly has. Later uses may not be there yet.
     saved_expiry: u64,
 }
-/// What is decided when a code is made, and not by whoever uses it.
+/// What the engine knows about a pairing by itself, and not from the client.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct MadeFor {
     pub kind: Kind,
@@ -570,6 +580,13 @@ pub struct LanAuthority {
     consumed: Vec<Consumed>,
     receipts: Vec<Recovery>,
     controllers: Vec<Controller>,
+    /// Makes the grant that a browser's short code stands for. So neither the code nor
+    /// that grant is kept, and the code alone says nothing about the grant.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    code_key: Zeroizing<Hash>,
+    /// The present second of tries at such codes, and how many it had.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    code_tries: Option<(Instant, u32)>,
     outputs: RefCell<OutputIndex>,
     /// The store that this authority belongs to, if any.
     store: Option<[u8; 16]>,
@@ -704,6 +721,8 @@ impl LanAuthority {
             consumed: Vec::with_capacity(MAX_CONSUMED),
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
+            code_key: random()?,
+            code_tries: None,
             outputs: RefCell::default(),
             store: None,
             unsaved: false,
@@ -898,23 +917,23 @@ impl LanAuthority {
         permission: Permission,
         acl: AccessList,
     ) -> Result<IssuedGrant, PairingError> {
-        self.issue_for(now, permission, acl, MadeFor::default())
+        self.maintain(now)?;
+        let secret = Secret::from_raw(&*random()?);
+        self.add_pending(secret, permission, acl, false, CodeFrom::Engine)
     }
 
-    /// `made_for` is stored with the pairing. Without a store, it has no effect.
-    pub fn issue_for(
+    /// The caller has just called `maintain`.
+    fn add_pending(
         &mut self,
-        now: ClockSample,
+        secret: Secret,
         permission: Permission,
         acl: AccessList,
-        made_for: MadeFor,
+        for_browser: bool,
+        code_from: CodeFrom,
     ) -> Result<IssuedGrant, PairingError> {
-        self.maintain(now)?;
         if self.pending.len() == MAX_GRANTS {
             return Err(PairingError::Capacity);
         }
-        let entropy = random()?;
-        let secret = Secret::from_raw(&entropy);
         let digest = secret.digest();
         let id = GrantId(*random()?);
         if find_digest(
@@ -939,7 +958,8 @@ impl LanAuthority {
             deadline,
             permission,
             acl,
-            made_for,
+            for_browser,
+            code_from,
         });
         Ok(IssuedGrant { id, secret })
     }
@@ -958,7 +978,7 @@ impl LanAuthority {
         if let Some(receipt) = self.replay(&digest, grant, nonce)? {
             return Ok(receipt);
         }
-        let index = self.pending_index(&digest)?;
+        let index = self.pending_index(&digest, false)?;
         if self.clock_behind(now) {
             return Err(PairingError::Unavailable);
         }
@@ -970,8 +990,11 @@ impl LanAuthority {
         self.commit(now, index, prepared, None)
     }
 
-    fn pending_index(&self, digest: &Hash) -> Result<usize, PairingError> {
+    /// Nobody outside knows the grant of a browser's code. The kind is checked all the
+    /// same, as it decides how the token has to come later.
+    fn pending_index(&self, digest: &Hash, for_browser: bool) -> Result<usize, PairingError> {
         find_digest(self.pending.iter().map(|g| &g.digest), digest)
+            .filter(|index| self.pending[*index].for_browser == for_browser)
             .ok_or(PairingError::InvalidGrant)
     }
 
@@ -1217,13 +1240,26 @@ impl LanAuthority {
         self.authenticate(now, bearer)?.authorize(operation)
     }
 
+    /// Never accepts the cookie of a browser.
     pub(crate) fn authenticate(
         &mut self,
         now: ClockSample,
         bearer: &Secret,
     ) -> Result<Authenticated<'_>, AccessError> {
+        self.authenticate_as(now, bearer, &Kind::Client)
+    }
+
+    /// `kind` says how the token came. One that was made for another way, or for
+    /// another address, is as good as unknown, and its use does not count.
+    pub(crate) fn authenticate_as(
+        &mut self,
+        now: ClockSample,
+        token: &Secret,
+        kind: &Kind,
+    ) -> Result<Authenticated<'_>, AccessError> {
         self.maintain(now).map_err(|_| AccessError::Unavailable)?;
-        let index = find_digest(self.controllers.iter().map(|c| &c.digest), &bearer.digest())
+        let index = find_digest(self.controllers.iter().map(|c| &c.digest), &token.digest())
+            .filter(|index| self.controllers[*index].kind() == kind)
             .ok_or(AccessError::Unauthenticated)?;
         self.renew(index);
         Ok(Authenticated(&self.controllers[index], &self.outputs))
@@ -1409,6 +1445,9 @@ mod durable {
         Pairing(PairingError),
         /// Unavailable, because the new controller could not be saved.
         NotSaved(StoreError),
+        /// The browser has a greater right than this code gives. The code is still
+        /// good.
+        WouldShrink,
         /// All 32 stored places are taken. Only an expiry or a revocation
         /// helps. Answer it like `Capacity`.
         NoPlace,
@@ -1427,6 +1466,7 @@ mod durable {
                 Self::Pairing(PairingError::Capacity) => "pairing_capacity",
                 Self::Pairing(PairingError::Unavailable) => "pairing_authority_unavailable",
                 Self::NotSaved(error) => error.category(),
+                Self::WouldShrink => "pairing_would_shrink",
                 Self::NoPlace => "pairing_no_place",
                 Self::ClockBehind => "pairing_clock_behind",
             }
@@ -1488,6 +1528,173 @@ mod durable {
                 .field("paired_at_unix_seconds", &self.paired_at_unix_seconds)
                 .field("expires_at_unix_seconds", &self.expires_at_unix_seconds)
                 .finish()
+        }
+    }
+
+    /// The code that a person types into a browser. A secret until it is used or ends.
+    pub struct BrowserCode {
+        /// Revokes it, and the pairing from it.
+        pub id: GrantId,
+        /// As `XXXX-XXXX`.
+        pub code: Zeroizing<String>,
+    }
+
+    /// Why no browser code was made. Nothing has changed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CodeRefused {
+        /// It was wanted only for the first pairing ever, and there was one.
+        NotFirst,
+        Pairing(PairingError),
+    }
+    impl From<PairingError> for CodeRefused {
+        fn from(error: PairingError) -> Self {
+            Self::Pairing(error)
+        }
+    }
+
+    /// What a browser code is used for, besides the code itself.
+    #[derive(Clone)]
+    pub struct BrowserAt {
+        /// The address at which the browser is, as `https://HOST:PORT`.
+        pub at: String,
+        /// The pairing that it has there already, and that ends with this one.
+        pub replaces: Option<ControllerId>,
+    }
+
+    /// 32 characters that are hard to confuse: no 0, 1, I and O.
+    const CODE_LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const CODE_LENGTH: usize = 8;
+    /// Over all connections. With 40 random bits and five minutes, somebody who tries
+    /// all the time finds a code once in about 114 million of them. So wrong tries do
+    /// not end a code, or any device at home could stop every pairing.
+    pub const CODE_TRIES_PER_SECOND: u32 = 32;
+
+    impl LanAuthority {
+        /// Makes a code for one browser, and ends the browser code before it. With
+        /// `only_first`, only if this store never had a pairing, checked in the same
+        /// step.
+        pub fn issue_browser_code(
+            &mut self,
+            now: ClockSample,
+            permission: Permission,
+            code_from: CodeFrom,
+            only_first: bool,
+        ) -> Result<BrowserCode, CodeRefused> {
+            self.maintain(now)?;
+            if self.store.is_none() {
+                return Err(PairingError::Unavailable.into());
+            }
+            if only_first && (self.next_number != 1 || !self.controllers.is_empty()) {
+                return Err(CodeRefused::NotFirst);
+            }
+            // Refused before the earlier code ends.
+            if self.pending.iter().filter(|p| !p.for_browser).count() == MAX_GRANTS {
+                return Err(PairingError::Capacity.into());
+            }
+            let raw = random::<CODE_LENGTH>()?;
+            // 32 divides 256, so each character is equally likely.
+            let letters = raw.map(|byte| CODE_LETTERS[usize::from(byte % 32)]);
+            let letters = Zeroizing::new(letters);
+            let grant = self.code_grant(&letters);
+            self.pending.retain(|pending| !pending.for_browser);
+            let acl = AccessList::for_local_player();
+            let issued = self.add_pending(grant, permission, acl, true, code_from)?;
+            let mut code = Zeroizing::new(String::with_capacity(CODE_LENGTH + 1));
+            for (index, letter) in letters.iter().enumerate() {
+                if index == CODE_LENGTH / 2 {
+                    code.push('-');
+                }
+                code.push(char::from(*letter));
+            }
+            Ok(BrowserCode {
+                id: issued.id,
+                code,
+            })
+        }
+
+        fn code_grant(&self, letters: &[u8; CODE_LENGTH]) -> Secret {
+            let mut mac = Hmac::<Sha256>::new_from_slice(self.code_key.as_ref())
+                .expect("valid HMAC key length");
+            mac.update(b"cassist/local-pairing/v1/browser-code\0");
+            mac.update(letters);
+            let mut raw = Zeroizing::new(Hash::default());
+            raw.copy_from_slice(&mac.finalize().into_bytes());
+            Secret::from_raw(&raw)
+        }
+
+        /// Counts one try, and gives the grant that the typed code stands for. Whether
+        /// there is such a grant shows only when it is redeemed, so everything that is
+        /// wrong with a code ends in the same place.
+        pub fn try_browser_code(
+            &mut self,
+            now: ClockSample,
+            typed: &str,
+        ) -> Result<Secret, PairingError> {
+            self.maintain(now)?;
+            let second = Duration::from_secs(1);
+            let tries = match &mut self.code_tries {
+                Some((began, tries)) if now.monotonic.duration_since(*began) < second => tries,
+                tries => &mut tries.insert((now.monotonic, 0)).1,
+            };
+            if *tries == CODE_TRIES_PER_SECOND {
+                return Err(PairingError::Capacity);
+            }
+            *tries += 1;
+            let mut letters = Zeroizing::new([0; CODE_LENGTH]);
+            let mut length = 0;
+            for byte in typed.bytes().filter(|byte| !matches!(byte, b' ' | b'-')) {
+                let letter = byte.to_ascii_uppercase();
+                let place = letters.get_mut(length).ok_or(PairingError::InvalidGrant)?;
+                if !CODE_LETTERS.contains(&letter) {
+                    return Err(PairingError::InvalidGrant);
+                }
+                *place = letter;
+                length += 1;
+            }
+            if length != CODE_LENGTH {
+                return Err(PairingError::InvalidGrant);
+            }
+            Ok(self.code_grant(&letters))
+        }
+
+        /// The pairing again that this grant and nonce made within the last minute, for
+        /// a browser whose answer was lost. `None` if the grant can still be used.
+        pub(crate) fn repeated(
+            &self,
+            grant: &Secret,
+            nonce: &Secret,
+            kind: &Kind,
+        ) -> Result<Option<PairingReceipt>, PairingError> {
+            let digest = grant.digest();
+            let Some(receipt) = self.replay(&digest, grant, nonce)? else {
+                return self.pending_index(&digest, true).map(|_| None);
+            };
+            let mut controllers = self.controllers.iter();
+            let made = controllers.find(|controller| controller.id == receipt.controller_id);
+            if made.is_none_or(|made| made.kind() != kind) {
+                return Err(PairingError::InvalidGrant);
+            }
+            Ok(Some(receipt))
+        }
+
+        /// The pairing that this browser has now, if it is still there. The code must
+        /// not take a right away from it.
+        fn replaced(
+            &self,
+            index: usize,
+            browser: Option<&BrowserAt>,
+        ) -> Result<Option<ControllerId>, RedeemError> {
+            let Some(id) = browser.and_then(|browser| browser.replaces) else {
+                return Ok(None);
+            };
+            let mut controllers = self.controllers.iter();
+            let Some(present) = controllers.find(|controller| controller.id == id) else {
+                return Ok(None);
+            };
+            if present.permission > self.pending[index].permission {
+                return Err(RedeemError::WouldShrink);
+            }
+            Ok(Some(id))
         }
     }
 
@@ -1648,6 +1855,10 @@ mod durable {
         /// saved before it exists in memory and before its token is returned.
         /// Replaying a receipt, and redeeming any other grant, needs no disk.
         ///
+        /// `browser` only for the grant that a browser's code stands for. A pairing
+        /// that it replaces ends in the same save, so no restart finds both or
+        /// neither.
+        ///
         /// `clock` is sampled with the authority locked. Bound the number of
         /// concurrent calls: with a disk that hangs, each one waits.
         pub fn redeem(
@@ -1657,7 +1868,9 @@ mod durable {
             grant: &Secret,
             nonce: &Secret,
             introduction: &Introduction,
+            browser: Option<&BrowserAt>,
         ) -> Result<PairingReceipt, RedeemError> {
+            let for_browser = browser.is_some();
             let digest = grant.digest();
             {
                 let mut authority = self.lock_own(authority)?;
@@ -1666,17 +1879,18 @@ mod durable {
                 if let Some(receipt) = authority.replay(&digest, grant, nonce)? {
                     return Ok(receipt);
                 }
-                let index = authority.pending_index(&digest)?;
+                let index = authority.pending_index(&digest, for_browser)?;
                 if authority.clock_behind(now) {
                     return Err(RedeemError::ClockBehind);
                 }
+                authority.replaced(index, browser)?;
                 if !authority.pending[index].acl.local_player {
                     return Ok(authority.redeem(now, grant, nonce)?);
                 }
             }
 
             let mut disk = self.disk()?;
-            let (snapshot, prepared, stored) = {
+            let (snapshot, prepared, stored, replaced) = {
                 let mut authority = self.lock_own(authority)?;
                 let now = clock()?;
                 authority.maintain(now)?;
@@ -1684,14 +1898,15 @@ mod durable {
                 if let Some(receipt) = authority.replay(&digest, grant, nonce)? {
                     return Ok(receipt);
                 }
-                let index = authority.pending_index(&digest)?;
+                let index = authority.pending_index(&digest, for_browser)?;
                 if authority.clock_behind(now) {
                     return Err(RedeemError::ClockBehind);
                 }
+                let replaced = authority.replaced(index, browser)?;
                 if authority
                     .controllers
                     .iter()
-                    .filter(|c| c.stored.is_some())
+                    .filter(|c| c.stored.is_some() && Some(c.id) != replaced)
                     .count()
                     >= MAX_RECORDS
                 {
@@ -1703,7 +1918,12 @@ mod durable {
                     number,
                     name: introduction.name.clone(),
                     paired_at: now.unix_seconds,
-                    made_for: authority.pending[index].made_for.clone(),
+                    made_for: MadeFor {
+                        kind: browser.map_or(Kind::Client, |browser| Kind::Browser {
+                            at: browser.at.clone(),
+                        }),
+                        code_from: authority.pending[index].code_from,
+                    },
                     claims: introduction.claims,
                     used: false,
                     saved_expiry: prepared.expires_at_unix_seconds,
@@ -1713,8 +1933,11 @@ mod durable {
                 // was ever listed is never given out again.
                 authority.next_number = number.checked_add(1).ok_or(PairingError::Unavailable)?;
                 let mut snapshot = Snapshot::take(&mut authority)?;
+                if let Some(replaced) = replaced.map(ControllerId::wire) {
+                    snapshot.records.retain(|r| r.controller_id != replaced);
+                }
                 snapshot.records.push(record);
-                (snapshot, prepared, stored)
+                (snapshot, prepared, stored, replaced)
             };
             let result = snapshot.save(disk.as_mut());
 
@@ -1727,9 +1950,16 @@ mod durable {
                 Ok(()) => clock()
                     .and_then(|now| {
                         locked.maintain(now)?;
-                        let index = locked.pending_index(&digest)?;
+                        let index = locked.pending_index(&digest, for_browser)?;
                         let now = locked.last;
-                        locked.commit(now, index, prepared, Some(stored))
+                        let receipt = locked.commit(now, index, prepared, Some(stored))?;
+                        if let Some(replaced) = replaced {
+                            // This removal is on the disk already.
+                            let due = (locked.unsaved, locked.unsaved_removal);
+                            locked.revoke_controller_immediately(replaced);
+                            (locked.unsaved, locked.unsaved_removal) = due;
+                        }
+                        Ok(receipt)
                     })
                     .map_err(RedeemError::from),
             };
@@ -2215,7 +2445,8 @@ mod durable {
 pub(crate) use durable::{check_stored, stored_grants};
 #[cfg(target_os = "linux")]
 pub use durable::{
-    PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,
+    BrowserAt, BrowserCode, CodeRefused, PairedController, PairingStore, RedeemError, Revocation,
+    StoreError, CODE_TRIES_PER_SECOND, MAX_PAIRINGS,
 };
 
 /// When a pairing was last used. After a power cut the real time can be about a week
@@ -2272,6 +2503,16 @@ fn local_wave_requires_exact_read_and_dies_with_redeemed_grant() {
 }
 
 impl Authenticated<'_> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn controller_id(&self) -> ControllerId {
+        self.0.id
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn permission(&self) -> Permission {
+        self.0.permission
+    }
+
     /// No stream can publish before this exact precommit reservation has
     /// transferred to resource ownership. Credential expiry applies only
     /// to the pending phase; the immutable resource deadline applies to both.

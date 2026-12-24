@@ -65,6 +65,14 @@ pub(super) enum Request {
     Pair {
         right: Permission,
     },
+    /// The same for one browser. Its code is short, as a person types it.
+    #[serde(rename = "pairbrowser")]
+    PairBrowser {
+        right: Permission,
+        /// Only if no device was ever paired here. The player checks that in the step
+        /// that makes the code.
+        first_only: bool,
+    },
     Paired {},
     /// `pairing` is a number of up to 10 digits, or a whole grant ID.
     Unpair {
@@ -115,6 +123,13 @@ pub(super) enum LanAnswer {
         /// The player made a new key, so every device must be paired again.
         new_key: bool,
         clock_warning: bool,
+    },
+    #[serde(rename = "pairbrowser")]
+    PairBrowser {
+        /// Where the browser has to go, as `https://ADDRESS:PORT`.
+        address: String,
+        code: PairCode,
+        expires_in_seconds: u64,
     },
     Paired {
         /// Newest first.

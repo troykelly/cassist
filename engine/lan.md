@@ -64,13 +64,25 @@ What remains:
 
 ### The list of paired controllers
 
-`paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, time of pairing and expiry, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
+`paired_controllers` lists the stored controllers from memory, newest first: number, name, controller ID, grant ID, permission, time of pairing and expiry, whether it is a browser and at which address, what it says it is, who made its code, and whether it was ever used, never a token or digest. The time of pairing is wrong if the clock was wrong at that moment.
 
 The number is the short ID for the owner. A controller keeps it for life, and no other one gets it: the next number is stored with the controllers and only rises. A pairing whose save failed uses one up, so numbers can have gaps. Numbers start again from an earlier point, so that an old number can then mean another device, after a reset, if `controllers.json` was deleted, in a new or empty directory, and if an older copy of the store was restored.
 
-The name is for a label that the owner gives. It is always empty, as nothing can set it yet. It holds at most 64 bytes, without control or text-direction characters. Before anything can set a name, rules for blank, invisible and duplicate names must be decided: the store accepts them today.
+The name is what the client calls itself when it pairs. It comes from outside, so it is only text to show, and never decides anything. It can be empty, and two clients can have the same one. It never makes a pairing fail: control and text-direction characters are taken out, and it is cut to 128 bytes at a whole character. The same holds for `claims`, what the client says it is.
 
-This is version 2 of the store. Version 1 had no numbers, names or times of pairing. A file of version 1 is refused as `pairing_store_unsupported_version` and is not converted, because no player ever used that version.
+This is version 3 of the store. For each controller it also holds the right (`view`, `control` or `setup`), `outputs` (always `all`), the address of a browser, `claims`, who made the code, and whether the token was ever used. The first use costs one more save, once in the life of a pairing. A file of version 1 or 2 is refused as `pairing_store_unsupported_version`, left as it is, and not converted, because neither was ever published. A word in the file that this version does not know is damage: no right is ever guessed.
+
+### Browsers
+
+A person types a short code into a browser: 8 of 32 characters that are hard to confuse, so 40 random bits. It lives five minutes and works once; a newer one ends it, and so does a restart. The engine derives an ordinary grant from it with HMAC-SHA-256 under a key that it makes at each start, and keeps only the digest of that grant. So the receipt, the 60 seconds for a lost answer and the save are those of every other pairing. Nobody can redeem such a grant at `/v1/pairing`.
+
+Wrong tries do not end a code, or any device at home could prevent every pairing. Instead the authority takes at most 32 tries a second over all connections. Somebody who tries all the time finds a living code in one of about 114 million cases. The same device can use up those tries, so that nobody can pair a browser while it does that.
+
+The token of a browser is accepted only as a cookie, only under `/v1/browser/`, and only at the address at which it was paired; the token of any other client only in `Authorization`. Both hold after a restart too, and a refused token does not count as used.
+
+A browser that is paired already and enters a new code gets a new pairing, and its old one ends in the same save. If the code would take a right away from it, it is refused, and the code stays good.
+
+`issue_browser_code` with `only_first` gives a code only if the store never had a controller, so that its next number is still 1. That is checked with the authority locked, in the step that makes the code. A failed save uses a number up, so after one the first set-up is over too.
 
 ### Locks and slow disks
 

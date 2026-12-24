@@ -140,6 +140,8 @@ Run these as the user who started the player:
 ```sh
 cassist-engine player pair                  # a code for a device that may control
 cassist-engine player pair --view-only      # a code for a device that may only view
+cassist-engine player pair --setup          # a code for a device that may change everything
+cassist-engine player pair --browser        # a short code for a web browser
 cassist-engine player paired                # the list of pairings
 cassist-engine player unpair 3              # remove the pairing with ID 3
 ```
@@ -168,7 +170,12 @@ EXAMPLE-ONLY-a-real-code-has-about-220-characters
 The code works once, within 5 minutes. Do not share it with anyone else.
 ```
 
-With `--view-only`, the second line is `It cannot control the player.` The code is
+With `--view-only`, it says `It cannot control the player.` With `--setup`, the device can
+also change the setup, pair other devices and remove them, so give that code only to your
+own. A browser gets a short code such as `AB2C-D3EF`; `--view-only` or `--setup` can follow
+`--browser`. A new browser code ends the one before it.
+
+The code is
 shown once and cannot be shown again. Run `pair` again for another one. It is kept out
 of errors and of the player's messages, but your terminal may keep what it showed.
 

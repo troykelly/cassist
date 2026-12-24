@@ -5,6 +5,8 @@
 //! handle. Authenticate the operator and out-of-band handoff before calling it.
 
 mod accept;
+#[cfg(target_os = "linux")]
+mod browser;
 mod http;
 mod identity;
 mod keepalive;
@@ -596,6 +598,18 @@ impl LocalService {
         self.state.identity.is_shown(leaf)
     }
 
+    /// The present time, if a code can be used now. Call it with the authority locked.
+    fn may_issue(&self) -> Result<ClockSample, PairingError> {
+        let now = ClockSample::now()?;
+        if self.is_terminated()
+            || self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+            || !self.state.identity.valid_at(now.unix_seconds)
+        {
+            return Err(PairingError::Unavailable);
+        }
+        Ok(now)
+    }
+
     /// Trusted process owner only. The caller must authenticate the envelope as
     /// a unit with a handoff independent of this TCP listener and discovery.
     pub fn issue_grant(
@@ -604,13 +618,7 @@ impl LocalService {
         acl: AccessList,
     ) -> Result<PairingHandoff, PairingError> {
         let mut authority = self.state.authority()?;
-        let now = ClockSample::now()?;
-        if self.is_terminated()
-            || self.worker.as_ref().is_none_or(JoinHandle::is_finished)
-            || !self.state.identity.valid_at(now.unix_seconds)
-        {
-            return Err(PairingError::Unavailable);
-        }
+        let now = self.may_issue()?;
         let grant = authority.issue(now, permission, acl)?;
         let envelope = Envelope {
             version: 1,

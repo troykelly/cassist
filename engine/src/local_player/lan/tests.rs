@@ -639,7 +639,8 @@ fn a_device_says_its_name_and_a_wrong_code_is_never_a_wrong_request() {
             .await;
             assert_eq!(status, 201, "{body}");
             let body: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(body["permission"], "setup");
+            // Clients of this version know no other word.
+            assert_eq!(body["permission"], "control");
             let entry = || seen(&lan.list(false))["lan"]["paired"]["pairings"][0].clone();
             let shown = entry();
             assert_eq!(shown["name"], format!("Synthetic{}", "\"".repeat(119)));

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use super::browser;
 use super::{keepalive::Connection, library, sessions, ws, State};
 use crate::lan::{AccessError, Claim, ClockSample, Introduction, PairingError, Permission, Secret};
 use serde::{Deserialize, Serialize};
@@ -6,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const MAX_HEADER: usize = 8192;
-const MAX_BODY: usize = 4096;
+pub(super) const MAX_BODY: usize = 4096;
 const MAX_GRAPH_BODY: usize = 24 * 1024;
 const MAX_FIELDS: usize = 32;
 const MAX_TARGET: usize = 1024;
@@ -17,6 +19,8 @@ pub(super) enum Problem {
     Unauthenticated,
     NotFound,
     InvalidGrant,
+    /// Only for browsers, which have their own form of errors.
+    WouldShrink,
     TooLarge,
     UnsupportedMedia,
     RateLimited,
@@ -146,6 +150,12 @@ impl Problem {
                 "Invalid pairing grant",
                 "",
             ),
+            Self::WouldShrink => (
+                "409 Conflict",
+                "right_would_shrink",
+                "Right would shrink",
+                "",
+            ),
             Self::TooLarge => (
                 "413 Content Too Large",
                 "body_too_large",
@@ -190,6 +200,9 @@ pub(super) struct PairingRequest {
     pub(super) grant: Secret,
     pub(super) retry_nonce: Secret,
     pub(super) introduction: Introduction,
+    /// Never set from the body of `/v1/pairing`.
+    #[cfg(target_os = "linux")]
+    pub(super) browser: Option<crate::lan::BrowserAt>,
 }
 
 #[derive(Deserialize)]
@@ -237,6 +250,8 @@ impl PairingRequest {
                 body.name.as_deref().unwrap_or_default(),
                 body.claims.as_deref().map(Claim::said),
             ),
+            #[cfg(target_os = "linux")]
+            browser: None,
         })
     }
 }
@@ -276,11 +291,13 @@ struct Features {
     provider_library: Option<&'static str>,
 }
 
+/// The words of `/v1`. Its clients refuse any other one, after their code was used up.
+/// So whoever may set up is told there only that it may control; `right` in the router
+/// API says all of it.
 fn permission(p: Permission) -> &'static str {
     match p {
-        Permission::Control => "control",
+        Permission::Control | Permission::Setup => "control",
         Permission::Read => "read",
-        Permission::Setup => "setup",
     }
 }
 
@@ -513,6 +530,12 @@ pub(super) async fn serve<'a, S: Connection>(
             return Ok(None);
         }
         filled += read;
+        #[cfg(target_os = "linux")]
+        if state.pairings.is_some() && browser::is_for_browser(&bytes[..filled]) == Some(true) {
+            return serve_browser(stream, state, bytes, filled)
+                .await
+                .map(|()| None);
+        }
         if bytes[start..filled].windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
@@ -570,6 +593,48 @@ pub(super) async fn serve<'a, S: Connection>(
     serve_http(stream, state, head, bytes, filled)
         .await
         .map(|()| None)
+}
+
+/// One request, and then the connection closes, as for everybody else.
+#[cfg(target_os = "linux")]
+async fn serve_browser<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &Arc<State>,
+    first: Zeroizing<Vec<u8>>,
+    mut filled: usize,
+) -> io::Result<()> {
+    let mut bytes = Zeroizing::new(vec![0; browser::MAX_HEADER + MAX_BODY]);
+    bytes[..filled].copy_from_slice(&first[..filled]);
+    drop(first);
+    let answer = loop {
+        let head = match browser::Head::parse(&bytes[..filled], &state.identity) {
+            Ok(Some(head)) => head,
+            Err(refusal) => break refusal.into(),
+            Ok(None) => {
+                let read = stream.read(&mut bytes[filled..browser::MAX_HEADER]).await?;
+                if read == 0 {
+                    return Ok(());
+                }
+                filled += read;
+                continue;
+            }
+        };
+        let (start, end) = (head.header_length, head.header_length + head.body_length);
+        if filled > end {
+            // No second request behind this one.
+            break browser::Refusal::Invalid.into();
+        }
+        stream.read_exact(&mut bytes[filled..end]).await?;
+        break head.answer(state, &bytes[start..end]).await;
+    };
+    send(
+        stream,
+        answer.status,
+        answer.media,
+        &answer.headers,
+        &answer.body,
+    )
+    .await
 }
 
 async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
@@ -735,7 +800,7 @@ async fn send<S: AsyncWrite + Unpin>(
     headers: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: {media}\r\nContent-Length: {}\r\n{headers}\r\n", body.len());
+    let head = Zeroizing::new(format!("HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: {media}\r\nContent-Length: {}\r\n{headers}\r\n", body.len()));
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
     stream.flush().await?;
