@@ -1585,7 +1585,7 @@ fn devices_used_every_few_days_need_no_more_saves_than_none() {
         let before = disk.saves();
         for hour in 0..DAYS * 24 {
             for (device, token) in tokens.iter().enumerate() {
-                if (hour + device as u64) % (every * 24) == 0 {
+                if (hour + device as u64).is_multiple_of(every * 24) {
                     assert!(player.accepts(token));
                 }
             }
