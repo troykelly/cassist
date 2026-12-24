@@ -20,7 +20,7 @@ use crate::lan_service::PlayerLink;
 use nix::fcntl::{Flock, FlockArg};
 use std::{
     fs::{File, Permissions},
-    io,
+    io::{self, Write as _},
     net::TcpListener,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -300,7 +300,11 @@ pub(super) fn run(
 ) -> Result<(), &'static str> {
     let mut library = Library::open(&options.library)?;
     if let Some(copies) = &options.copies {
-        library = library.with_copies(&options.library, copies)?;
+        library = library.with_copies(&options.library, copies);
+        if library.copies_are_missing() {
+            // Music does not depend on it.
+            let _ = writeln!(io::stderr(), "source_cache_unavailable");
+        }
     }
     let user = current_user()?;
     let directory = socket_directory(true)?;
@@ -730,6 +734,10 @@ async fn execute(
             return Ok(Response {
                 status: Some(StatusReport {
                     lan,
+                    source_cache: shared
+                        .library
+                        .copies_are_missing()
+                        .then(|| "unavailable".to_owned()),
                     ..report(player.as_ref().ok_or("shutting_down")?)
                 }),
                 ..Response::default()
@@ -888,6 +896,7 @@ fn report(player: &Player) -> StatusReport {
             error: error.to_owned(),
         }),
         lan: None,
+        source_cache: None,
     }
 }
 

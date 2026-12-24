@@ -63,15 +63,16 @@ non-zero and prints one short error category, such as `not_found`,
 | `presentation` | Always `unknown` |
 | `trackInstance` | Number of this playback, never used twice while the server runs |
 | `durationMs` | [Length](#length) the file states, or null if unknown or not yet read |
-| `title`, `artist`, `album` | What the file itself says, each at most 255 bytes long. Left out if it says nothing, and until it is read, a moment after the start. A raw AAC file can have them too |
+| `title`, `artist`, `album` | What the file itself says, or for a copy from [Audiobookshelf](#audiobookshelf) the title of the book or episode as well, each at most 255 bytes long. Left out if it says nothing, and until it is read, a moment after the start. A raw AAC file can have them too |
 | `queuePosition` | Place of `track` in the folder being played, from 1 |
 | `queueLength` | Number of files in that folder's queue |
 | `queueTruncated` | `true` if the folder holds more than the queue |
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
+| `sourceCache` | `unavailable`, only if the folder after [`--source-cache`](#source-service) could not be used when it was last needed. Music plays all the same |
 | `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known |
 
-The last eight are absent when they do not apply. The queue fields are absent for a
+All fields from `queuePosition` on are absent when they do not apply. The queue fields are absent for a
 single file. `trackInstance` changes whenever a file starts, even the same one again.
 Pause, resume and seek keep it. After a folder ends, the two skip fields stay until the next `play` or
 `stop`.
@@ -778,7 +779,11 @@ cassist-engine player source serve --account "$HOME/books.account" \
   --cache "$HOME/.cache/cassist-source" --limit 20
 ```
 
-Then start the player with one more option, `--source-cache` and the same folder. Without
+Then start the player with one more option, `--source-cache` and the same folder. If that folder is
+missing, or lies in your music folder or around it, the player says `source_cache_unavailable` and plays
+music, but no books. It looks again each time that somebody wants a copy, so a folder that
+you make later is found. (A player that runs as a service with a hidden home, as the installer sets it up,
+may see it only after a restart.) Without
 `--account`, the commands now go to the service:
 
 ```sh
@@ -787,6 +792,27 @@ cassist-engine player source play ITEM
 cassist-engine player source play PODCAST EPISODE
 cassist-engine player source play --from-start ITEM
 ```
+
+To see whether the service runs, reaches the server and is accepted there:
+
+```sh
+cassist-engine player source check
+```
+
+It names no title. For programs, `check` and `add` have these exit codes. The sentences can change
+from version to version, and the codes stay:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | `check`: the server answers and accepts the key. `add`: the account is saved |
+| 10 | The server refused the API key |
+| 11 | The server could not be reached, was not ready, or did not answer in time |
+| 12 | No source service is running for this user |
+| 13 | `add`: there is something with the name of the account file already, whatever it is. The server was not asked |
+| 1 | Anything else, also a service that does not answer `check` within 10 seconds |
+
+A service of systemd can have `Type=notify`: `serve` says that it is ready once it has read the key. From
+then on a player can be started.
 
 A book or an episode begins where the user of the API key stopped on the server, or at the
 start if it is finished there. **The player does not tell the server how far you listen.** So
@@ -818,6 +844,9 @@ are already copied can be played meanwhile. **Everybody who uses a paired device
 of your books and podcasts there, and the device can keep what was played,** as the history of
 Home Assistant does. If the source service does not run, the folder is still there but cannot be
 opened.
+
+While a book plays, devices that ask for it get the title of the book together with that of the file,
+such as `A Book: Chapter 3`. A copy from an older version shows only what the file says.
 
 What is copied is also in the folder `Already copied` there. It can be played while the server is
 away, but begins at the start if the server does not answer in time. A copy from an older version is not in that folder.

@@ -125,12 +125,16 @@ impl Shelf {
     }
 
     fn add(&self, fixture: &Fixture, account: &str, key: &str) -> (bool, String, String) {
+        self.add_with(fixture, account, key, &["--ca", &self.ca(fixture)])
+    }
+
+    /// Its certificate, in a file.
+    fn ca(&self, fixture: &Fixture) -> String {
         let ca = fixture.path("ca");
         let text = STANDARD.encode(&self.certificate);
         let pem = format!("-----BEGIN CERTIFICATE-----\n{text}\n-----END CERTIFICATE-----\n");
         fs::write(&ca, pem).unwrap();
-        let ca = ca.to_str().unwrap();
-        self.add_with(fixture, account, key, &["--ca", ca])
+        ca.to_str().unwrap().to_owned()
     }
 
     fn add_with(
@@ -902,6 +906,125 @@ fn a_server_without_encryption_needs_a_word_of_the_owner() {
     assert!(shelf.asked.lock().unwrap().is_empty());
 }
 
+/// Music does not depend on books, and a cache is made to be emptied.
+#[test]
+fn music_plays_without_the_folder_of_the_copies() {
+    let shelf = Shelf::open();
+    let mut fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    shelf.book(&[("11", "one.flac", "audio/flac")]);
+    shelf.file("11", answer("200 OK", format!("fLaC {LONG}")));
+    let cache = fixture.path("cache");
+    let option = ["--source-cache", cache.to_str().unwrap()].map(String::from);
+    fixture.options.extend(option);
+    fixture.track("own.flac", LONG);
+    fixture.start();
+    let missing = |fixture: &Fixture| fixture.status().get("sourceCache").cloned();
+    let playing = |fixture: &Fixture, name: &str| {
+        fixture.wait(name, |fixture| {
+            let status = fixture.status();
+            let track = status["track"].as_str().unwrap_or_default().to_owned();
+            status["state"] == "playing"
+                && track.ends_with(name)
+                && status["renderedPositionMs"].as_u64() > Some(0)
+        });
+    };
+    assert_eq!(missing(&fixture), Some(json!("unavailable")));
+    fixture.accept(&["play", "own.flac"]);
+    playing(&fixture, "own.flac");
+    let (_, said) = fixture.signal_server(Signal::SIGTERM);
+    assert!(said.contains("source_cache_unavailable"), "{said}");
+
+    // With it, books play. Without it again, the player and its music go on.
+    let service = Service::start(&fixture, &[]);
+    fixture.start();
+    assert_eq!(missing(&fixture), None);
+    let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(played, "{stderr}");
+    playing(&fixture, "one.flac");
+    service.stop();
+    fs::remove_dir_all(&cache).unwrap();
+    fixture.accept(&["play", "own.flac"]);
+    playing(&fixture, "own.flac");
+    let name = "0".repeat(32);
+    let book = ["play", &format!("/source/{name}")];
+    fixture.refuse(&book, "not_found");
+    assert_eq!(missing(&fixture), Some(json!("unavailable")));
+    playing(&fixture, "own.flac");
+}
+
+/// For programs that start and watch the service.
+#[test]
+fn tells_when_it_is_ready_and_how_the_server_is() {
+    let shelf = Shelf::open();
+    let fixture = Fixture::idle();
+    let code = |mut command: Command| {
+        let output = command.output().unwrap();
+        for text in [output.stdout, output.stderr] {
+            let text = String::from_utf8(text).unwrap();
+            assert!(!text.contains(KEY) && !text.contains("ories"), "{text}");
+        }
+        output.status.code().unwrap()
+    };
+    let add = |key: &str, port: u16| {
+        fs::write(fixture.path("key"), format!("{key}\n")).unwrap();
+        let mut command = fixture.command();
+        command.args(["source", "add", "--address", "127.0.0.1", "--ca"]);
+        command.arg(shelf.ca(&fixture)).arg("--account");
+        command.arg(fixture.path("account")).arg("--url");
+        command.arg(format!("https://books.invalid:{port}/shelf"));
+        command.stdin(fs::File::open(fixture.path("key")).unwrap());
+        code(command)
+    };
+    let check = || {
+        let mut command = fixture.command();
+        command.args(["source", "check"]);
+        code(command)
+    };
+    assert_eq!(add("wrong", shelf.port), 10);
+    // Nobody listens there.
+    let nobody = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = nobody.local_addr().unwrap().port();
+    drop(nobody);
+    assert_eq!(add(KEY, port), 11);
+    assert_eq!(add(KEY, shelf.port), 0);
+    let asked = shelf.asked.lock().unwrap().len();
+    assert_eq!(add(KEY, shelf.port), 13);
+    assert_eq!(shelf.asked.lock().unwrap().len(), asked);
+
+    assert_eq!(check(), 12);
+    let ready = std::os::unix::net::UnixDatagram::bind(fixture.path("notify")).unwrap();
+    ready.set_read_timeout(Some(LIMIT)).unwrap();
+    fs::create_dir(fixture.path("cache")).unwrap();
+    let serve = |notify: &str| {
+        let mut command = fixture.command();
+        command.args(["source", "serve", "--account"]);
+        command.arg(fixture.path("account")).arg("--cache");
+        command.arg(fixture.path("cache")).stdout(Stdio::null());
+        command.env("NOTIFY_SOCKET", fixture.path(notify));
+        Service(command.stderr(Stdio::null()).spawn().unwrap())
+    };
+    // Whoever cannot be told is no reason not to serve.
+    let service = serve("nobody");
+    fixture.wait("the service", |_| check() == 0);
+    service.stop();
+    let _service = serve("notify");
+    let mut said = [0; 64];
+    let length = ready.recv(&mut said).unwrap();
+    assert_eq!(&said[..length], b"READY=1");
+    // At once: from then on, it answers, and does not need the file any more.
+    assert_eq!(check(), 0);
+    let libraries = "/shelf/api/libraries";
+    shelf.answer(libraries, answer("401 Unauthorized", ""));
+    assert_eq!(check(), 10);
+    shelf.answer(libraries, answer("503 Service Unavailable", ""));
+    assert_eq!(check(), 11);
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n{HOLD}\r\n");
+    let body = b"{".to_vec();
+    shelf.answer(libraries, Answer { head, body });
+    assert_eq!(check(), 11);
+}
+
 /// The first press is enough, unless somebody wishes otherwise meanwhile.
 #[test]
 fn a_book_starts_by_itself_when_its_copy_is_ready() {
@@ -1001,9 +1124,15 @@ fn a_book_starts_by_itself_when_its_copy_is_ready() {
 }
 
 /// Nobody may take the moment before the music for the end of it. The device keeps every
-/// snapshot that it gets. On a fast computer the moment is mostly too short to be seen: run
-/// this with `taskset -c 0` to see it fail without what `preparing::Starting` does.
+/// snapshot that it gets.
+///
+/// Not in the gate: it takes 22 seconds, and mostly passes without what
+/// `preparing::Starting` does, because the moment is so short. The guard is the library
+/// test `no_moment_between_the_waiting_and_the_track_looks_idle`, which holds the player
+/// still in that moment. After a change there, run this several times on one processor:
+/// `taskset -c 0 cargo test --test local_player a_book_that_starts -- --ignored`
 #[test]
+#[ignore = "slow, and only a chance to see a short moment: see its comment"]
 fn a_book_that_starts_never_looks_stopped_in_between() {
     let shelf = Shelf::open();
     let (mut fixture, address) = networked();
@@ -1076,6 +1205,84 @@ fn a_book_that_starts_never_looks_stopped_in_between() {
             shown["state"] == "stopped" && shown["preparing"].is_null()
         });
     }
+}
+
+/// Many clients show only a title, and a file is often called just by its number.
+#[test]
+fn a_device_sees_which_book_plays() {
+    let shelf = Shelf::open();
+    let (mut fixture, address) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    added(&shelf, &fixture);
+    let _service = Service::start(&fixture, &[]);
+    let cache = fixture.path("cache").to_str().unwrap().to_owned();
+    fixture.options.extend(["--source-cache".into(), cache]);
+    fixture.track("own.flac", LONG);
+    fixture.start();
+    shelf.set(
+        BOOK,
+        json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+               "media": {"metadata": {"title": "Either/Or"}, "tracks": [
+                   {"ino": "11", "title": "01.flac", "mimeType": "audio/flac"},
+                   {"ino": "12", "title": "02.flac", "mimeType": "audio/flac"}]}}),
+    );
+    for ino in ["11", "12"] {
+        shelf.file(ino, answer("200 OK", format!("fLaC {LONG}")));
+    }
+    let offer = "Cassist-Player-Tags: 1\r\n";
+    let mut device = network::paired_with(&fixture, &address, offer);
+    let (played, _, stderr) = ask(&fixture, &["play", "book-1"]);
+    assert!(played, "{stderr}");
+    let named = |title: &str| json!({"title": title, "artist": null, "album": "Either-Or"});
+    device.until("the first file", |shown| {
+        shown["tags"] == named("Either-Or: 01")
+    });
+    assert_eq!(device.shown["track"]["title"], "01");
+    fixture.accept(&["next"]);
+    device.until("the second file", |shown| {
+        shown["tags"] == named("Either-Or: 02")
+    });
+    assert_eq!(fixture.status()["title"], "Either-Or: 02");
+    // A file of it that repeats is opened only once, and still has its name each time.
+    shelf.set(
+        BOOK,
+        json!({"id": "book-1", "libraryId": "lib-1", "mediaType": "book",
+               "media": {"metadata": {"title": "Short"}, "tracks": [
+                   {"ino": "21", "title": "a.flac", "mimeType": "audio/flac"},
+                   {"ino": "22", "title": "b.flac", "mimeType": "audio/flac"}]}}),
+    );
+    shelf.file("21", answer("200 OK", "fLaC 48000"));
+    shelf.file("22", answer("200 OK", "fLaC 48000"));
+    let mut items = |id: Option<&Value>| {
+        let body = id.map_or(json!({}), |id| json!({ "id": id }));
+        device.ask("localplayer.browse", &body)["items"].take()
+    };
+    let server = items(None)[0]["id"].clone();
+    let library = items(Some(&server))[1]["id"].clone();
+    let book = items(Some(&library))[0]["id"].clone();
+    let file = items(Some(&book))[1]["id"].clone();
+    fixture.accept(&["repeat", "one"]);
+    let play = json!({"kind": "play", "id": file});
+    let limit = Instant::now() + LIMIT;
+    while device.ask("localplayer.command", &play) != json!({"outcome": "accepted"}) {
+        assert!(Instant::now() < limit, "still busy");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let short = json!({"title": "Short: b", "artist": null, "album": "Short"});
+    let mut rounds = Vec::new();
+    while rounds.len() < 3 {
+        device.until("another round", |shown| {
+            shown["tags"] == short && !rounds.contains(&shown["track"]["trackInstance"])
+        });
+        rounds.push(device.shown["track"]["trackInstance"].clone());
+    }
+    fixture.accept(&["repeat", "off"]);
+    // Nothing of it stays for other music.
+    fixture.accept(&["play", "own.flac"]);
+    device.until("other music", |shown| shown["track"]["title"] == "own");
+    assert_eq!(device.shown["tags"], Value::Null);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(fixture.status().get("title"), None);
 }
 
 /// The server is there first, and then away.

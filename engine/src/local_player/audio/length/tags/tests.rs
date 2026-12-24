@@ -223,3 +223,61 @@ fn a_value_can_do_no_harm_in_a_terminal_or_a_message() {
     names.put(Name::Artist, &"\u{fc}".repeat(200));
     assert_eq!(names.artist.unwrap().len(), 254);
 }
+
+#[test]
+fn a_book_is_named_in_the_title() {
+    let shown = |book: &str, part: Option<&str>, title: Option<&str>| {
+        let origin = Origin {
+            title: book.into(),
+            is_episode: false,
+            part: part.map(str::to_owned),
+        };
+        let tags = origin.complete(Tags {
+            title: title.map(str::to_owned),
+            artist: Some("Someone".into()),
+            album: Some("Disc 1".into()),
+        });
+        assert_eq!(tags.artist.as_deref(), Some("Someone"));
+        (tags.title.unwrap(), tags.album.unwrap())
+    };
+    let both = |title: &str| (title.to_owned(), "A Book".to_owned());
+    assert_eq!(shown("A Book", Some("01"), None), both("A Book: 01"));
+    let named = shown("A Book", Some("01"), Some("Chapter 1"));
+    assert_eq!(named, both("A Book: Chapter 1"));
+    let named = shown("A Book", Some("01"), Some("A Book - Chapter 1"));
+    assert_eq!(named, both("A Book - Chapter 1"));
+    // Each file has only the title of the book, or a word that begins like it.
+    assert_eq!(
+        shown("A Book", Some("01"), Some("A Book")),
+        both("A Book: 01")
+    );
+    let (title, _) = shown("It", Some("01"), Some("Itinerary"));
+    assert_eq!(title, "It: Itinerary");
+    // It has only this file.
+    assert_eq!(shown("A Book", None, Some("Track 1")), both("A Book"));
+
+    // The end stays readable, and the album whole.
+    let long = "\u{e4}".repeat(127);
+    let (title, album) = shown(&long, Some("Chapter 1"), None);
+    assert!(title.len() <= MAX_VALUE && title.len() > MAX_VALUE - 4);
+    assert!(title.ends_with("\u{e4}\u{2026}: Chapter 1"), "{title}");
+    assert_eq!(album, long);
+    let (title, _) = shown("A Book", Some(&long), None);
+    assert_eq!(title, long);
+    // Nothing that could mislead, also if the label was changed.
+    let (title, _) = shown("A\u{202e} Book\n", Some("1"), None);
+    assert_eq!(title, "A Book: 1");
+
+    let episode = Origin {
+        title: "A Talk".into(),
+        is_episode: true,
+        part: None,
+    };
+    let tags = episode.complete(Tags {
+        title: Some("x".into()),
+        artist: None,
+        album: Some("A Show".into()),
+    });
+    let shown = (tags.title.as_deref(), tags.album.as_deref());
+    assert_eq!(shown, (Some("A Talk"), Some("A Show")));
+}

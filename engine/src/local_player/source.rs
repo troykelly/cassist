@@ -20,7 +20,7 @@ use std::{
 use tokio::signal::unix::{signal, SignalKind};
 
 mod account;
-mod cache;
+pub(super) mod cache;
 mod fetch;
 pub(super) mod service;
 pub(super) mod shelf;
@@ -41,7 +41,8 @@ cassist-engine player source fetch --account FILE --into FOLDER ITEM [EPISODE]
 and --allow-plain-http for a server in your own network that has only http://.
 Or keep one running, and then leave out --account:
 cassist-engine player source serve --account FILE --cache FOLDER [--limit GIB]
-cassist-engine player source play [--from-start] ITEM [EPISODE]";
+cassist-engine player source play [--from-start] ITEM [EPISODE]
+cassist-engine player source check";
 const NOT_SHARED: Problem = "\
 The player does not find the copy. Start it with --source-cache and the same folder
 that the source service has after --cache. If it has that, run this again: the copy
@@ -62,6 +63,15 @@ const IN_THE_CLEAR: &str = "\
 Without encryption, anybody in your network can read the API key and what you play,
 and can use the key as you. Best give it to a user who may only read.
 ";
+const KEY_REFUSED: Problem = "The server refused the API key. It may be wrong or expired.";
+const TOO_SLOW: Problem = "The server did not answer in time.";
+const NOT_REACHED: Problem = "\
+The server could not be reached, the connection broke, or its certificate is not
+trusted. If the server has a certificate of your own, add the account with --ca.
+One that the server signed itself must say CA:FALSE: see the player's guide.";
+const NOT_READY: Problem = "\
+Something answers at this address, but says that the server is not ready. The server
+may be off, or still starting.";
 const STOPPED: Problem = "Stopped. Nothing was kept.";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -74,7 +84,23 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     };
     // Nobody may be listening. The exit status still tells.
     let _ = writeln!(io::stderr(), "{problem}");
-    Err(io::ErrorKind::Other.into())
+    match exit_code(&problem) {
+        1 => Err(io::ErrorKind::Other.into()),
+        // Nothing is left to be done here.
+        code => std::process::exit(code),
+    }
+}
+
+/// So that a program can tell these apart without reading the sentences, which may change.
+/// The guide lists them. The text of a service is that of the same version.
+fn exit_code(problem: &str) -> i32 {
+    match problem {
+        KEY_REFUSED => 10,
+        NOT_REACHED | TOO_SLOW | NOT_READY => 11,
+        service::NOT_RUNNING => 12,
+        account::EXISTS => 13,
+        _ => 1,
+    }
 }
 
 struct Args {
@@ -144,6 +170,7 @@ fn carry_out(mut args: impl Iterator<Item = OsString>) -> Result<String, Cow<'st
         "fetch" => &["--account", "--into"],
         "serve" => &["--account", "--cache", "--limit"],
         "play" => &[FROM_START],
+        "check" => &[],
         _ => return Err(USAGE.into()),
     };
     let args = Args::read(args, known).ok_or(USAGE)?;
@@ -161,6 +188,8 @@ fn with_account(command: &str, args: &Args, file: &Path) -> Result<String, Probl
     // wait for input, a name or a lock. An early signal then simply ends it.
     let mut service = None;
     let account = match (command, args.names.len()) {
+        // Before anything is asked or sent.
+        ("add", 0) if file.symlink_metadata().is_ok() => return Err(account::EXISTS),
         ("add", 0) => new_account(args)?,
         ("list", _) | ("episodes", 1) | ("fetch", 1 | 2) => Account::open(file)?,
         ("serve", 0) => {
@@ -219,6 +248,7 @@ fn with_service(command: &str, args: &Args) -> Result<String, Cow<'static, str>>
     use service::Request;
     let first = || args.library().map(|id| id.as_str().to_owned());
     match (command, args.names.len()) {
+        ("check", 0) => service::ask(&Request::Check {}),
         ("list", 0) => service::ask(&Request::Libraries {}),
         ("list", _) => service::ask(&Request::Items {
             library: first()?,
@@ -351,7 +381,7 @@ fn plain(text: &str) -> String {
 
 fn explain(error: Error) -> Problem {
     match error {
-        Error::Unauthorized => "The server refused the API key. It may be wrong or expired.",
+        Error::Unauthorized => KEY_REFUSED,
         Error::Forbidden => "The server does not allow this for the user of this API key.",
         Error::NotFound => "The server does not have this, or not for this user.",
         Error::Unplayable => "The server has no audio files for this.",
@@ -367,13 +397,10 @@ Add the account again with the final address."
         }
         Error::Busy => "The server is still answering another request. Run this again.",
         Error::RateLimited => "The server asks to wait. Run this again in a few minutes.",
-        Error::Transport(crate::url_source::Error::Timeout) => "The server did not answer in time.",
-        Error::Transport(crate::url_source::Error::Transport) => {
-            "\
-The server could not be reached, the connection broke, or its certificate is not
-trusted. If the server has a certificate of your own, add the account with --ca.
-One that the server signed itself must say CA:FALSE: see the player's guide."
-        }
+        Error::Transport(crate::url_source::Error::Timeout) => TOO_SLOW,
+        // From a proxy in front of it, for example.
+        Error::Response(502..=504) => NOT_READY,
+        Error::Transport(crate::url_source::Error::Transport) => NOT_REACHED,
         _ => "The server gave an answer that this command cannot use.",
     }
 }
