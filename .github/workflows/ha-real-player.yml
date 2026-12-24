@@ -80,7 +80,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: '1.100.0' # As in scaffold.yml.
         run: |
-          timeout --kill-after=10s 10m cargo build --offline --locked --release --package cassist-engine --bin cassist-engine
+          timeout --kill-after=10s 9m cargo build --offline --locked --release --package cassist-engine --bin cassist-engine
           sum=$(sha256sum target/release/cassist-engine)
           printf 'commit=%s\nsha256=%s\n' "$(git rev-parse HEAD)" "${sum%% *}" >> "$GITHUB_OUTPUT"
       # Not named cassist-*: in a called run, the release would take it for one of its files.

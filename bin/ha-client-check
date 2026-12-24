@@ -27,6 +27,8 @@ scratch=$(mktemp -d "$pool/cassist-ha-client.XXXXXXXX")
 [[ $scratch = "$pool"/cassist-ha-client.???????? && -d $scratch && ! -L $scratch ]]
 # Whoever reads a failed run must see at once whether a test of ours failed or never ran.
 stage='the preparation'
+# All downloads together: the hosted run ends after 9 minutes, and needs about 3 of them itself.
+until=$((SECONDS + 300))
 finish() {
   local result=$?
   rm -rf -- "${scratch:?}"
@@ -36,13 +38,20 @@ finish() {
   fi
 }
 trap finish EXIT
+# --foreground: otherwise the limit of the whole run would not reach the command, bash would
+# wait for it, and nobody would read that no test was run.
+in_time() {
+  local left=$((until - SECONDS))
+  [[ $left -gt 0 ]] || { printf 'The time for all downloads is over.\n' >&2; return 1; }
+  /usr/bin/timeout --foreground --kill-after=5s "${left}s" "$@"
+}
 # For what only downloads and installs, never for a test. pip gives up after about 18
 # seconds of quick errors, and docker at once.
 again() {
   local pause
   for pause in 10 30 ''; do
-    "$@" && return
-    [[ -n $pause ]] || return 1
+    in_time "$@" && return
+    [[ -n $pause && $((SECONDS + pause)) -lt $until ]] || return 1
     printf 'That failed. The next try is in %s seconds.\n' "$pause" >&2
     sleep "$pause"
   done
@@ -51,8 +60,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -- "$scratch/home" "$scratch/tmp"
 clean=(env -i PATH=/usr/bin:/bin HOME="$scratch/home" TMPDIR="$scratch/tmp" LANG=C.UTF-8)
+stage='a test of this script itself'
 "${clean[@]}" "$python" -B "$repo/tools/ha-client/test_normalize_selection.py"
 "${clean[@]}" "$python" -B "$repo/tools/ha-client/test_downloads.py"
+stage='the preparation'
 # Validate the exact reviewed direct dependency input before pip can interpret
 # it as a URL, include, index directive, editable install, or local path.
 "${clean[@]}" "$python" -I -B - "$repo/custom_components/cassist/requirements-client.txt" "$scratch/client.txt" <<'PY'
@@ -83,7 +94,7 @@ stage='a download: the constraints of Home Assistant, from raw.githubusercontent
 # Home Assistant installs with the constraints that its release ships. Resolve
 # with the same file, from the tagged commit, so that the tests meet the same
 # versions. After installation it must equal the copy inside the Core wheel.
-"${clean[@]}" /usr/bin/curl -q --fail --silent --show-error --proto =https --max-filesize 65536 --max-time 40 \
+in_time "${clean[@]}" /usr/bin/curl -q --fail --silent --show-error --proto =https --max-filesize 65536 --max-time 40 \
   --retry 5 --retry-all-errors --retry-max-time 90 \
   --output "$scratch/core.txt" \
   "https://raw.githubusercontent.com/home-assistant/core/$core_commit/homeassistant/package_constraints.txt"
@@ -91,13 +102,13 @@ printf '%s  %s\n' "$constraints" "$scratch/core.txt" | sha256sum --check --stric
 local_wheel=
 local_hash=
 stage='a download: the wheel PyRIC, from wheels.home-assistant.io'
-pyric_uri=$("${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_pyric.py" "$scratch")
+pyric_uri=$(in_time "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_pyric.py" "$scratch")
 pyric_wheel=$scratch/PyRIC-0.1.6.3-py2.py3-none-any.whl
 requirements+=("pyric @ $pyric_uri")
 if [[ $1 = plugin ]]; then
   stage='the wheel mock-open: a download from files.pythonhosted.org or its build'
   local_wheel=$scratch/mock_open-1.4.0-py3-none-any.whl
-  "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/mock_open_wheel.py" "$scratch"
+  in_time "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/mock_open_wheel.py" "$scratch"
   IFS=' ' read -r local_hash _ < <(sha256sum -- "$local_wheel")
   local_uri=$("${clean[@]}" "$python" -I -B -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$local_wheel")
   requirements+=("mock-open @ $local_uri")
@@ -107,15 +118,15 @@ stage='a download: the resolver uv, from github.com'
 # checksum-pinned stock uv release as scaffold for metadata-only resolution.
 # pip still independently checks the selected binary closure and reports its
 # actual selected artifact URLs and digests before installation.
-"${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_uv.py" "$repo/.devcontainer/tool-versions.sh" "$scratch"
+in_time "${clean[@]}" "$python" -I -B "$repo/tools/ha-client/prepare_uv.py" "$repo/.devcontainer/tool-versions.sh" "$scratch"
 uv=$scratch/uv
 [[ $("${clean[@]}" "$uv" --version) = 'uv 0.13.17'* ]]
 printf '%s\n' "${requirements[@]}" >> "$scratch/client.txt"
 stage='a download from pypi.org or files.pythonhosted.org, or no set of packages fits together'
 # uv tries again with growing pauses: five times bear an outage of about 40 seconds with
 # quick errors, and of over two minutes if every try has to time out.
-"${clean[@]}" UV_HTTP_TIMEOUT=20 UV_HTTP_RETRIES=5 UV_CONCURRENT_DOWNLOADS=4 \
-  timeout --kill-after=5s 200s "$uv" --no-config --no-cache --no-managed-python --no-python-downloads --no-progress \
+in_time "${clean[@]}" UV_HTTP_TIMEOUT=20 UV_HTTP_RETRIES=5 UV_CONCURRENT_DOWNLOADS=4 \
+  "$uv" --no-config --no-cache --no-managed-python --no-python-downloads --no-progress \
   pip compile --python "$py" --only-binary :all: --default-index https://pypi.org/simple \
   --no-header --no-annotate --generate-hashes --no-emit-index-url --no-emit-find-links \
   -c "$scratch/aws.txt" -c "$scratch/core.txt" -o "$scratch/uv.txt" "$scratch/client.txt"
@@ -207,10 +218,10 @@ stage='the check of the installed packages'
 hassfest=ghcr.io/home-assistant/hassfest@sha256:64b49931106a5012aff1e03d71538719be496eec2805356a1153b876634b273c
 if [[ $1 = core && -z $engine ]]; then
   stage="a download: Home Assistant's validator, from ghcr.io"
-  again "${clean[@]}" timeout --kill-after=5s 60s docker pull --quiet "$hassfest"
+  again "${clean[@]}" docker pull --quiet "$hassfest"
 fi
-# Everything is here. From now on, a failure is one of ours.
-stage=
+# Everything is here. From now on, nothing is downloaded.
+stage='the import of Home Assistant'
 # Exercise the standalone client and real Core lifecycle on the installed
 # interpreter. All integration metadata in these tests is private and synthetic.
 cd -- "$repo"
@@ -225,6 +236,8 @@ shipped = Path(homeassistant.__file__).with_name("package_constraints.txt")
 if shipped.read_bytes() != Path(sys.argv[1]).read_bytes():
     raise SystemExit("constraints differ from the installed Core")
 PY
+# From now on, a failure is one of our tests.
+stage=
 if [[ -n $engine ]]; then
   # The program fails if a test cannot start, is skipped or is missing.
   "${clean[@]}" CASSIST_SYNTHETIC_PLAYER="$engine" CASSIST_REAL_PLAYER_RESULT="$3" \

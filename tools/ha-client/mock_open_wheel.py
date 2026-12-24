@@ -69,6 +69,8 @@ def fetch(url, size, expected):
         try:
             with build_opener(NoRedirect()).open(url, timeout=20) as response:
                 data = response.read(size + 1)
+            if len(data) < size:  # the server hung up half way; Python does not say so
+                raise ConnectionError
             break
         except OSError as error:  # also a refusal by HTTP and a timeout
             # What the server says for good does not get better by asking again.
