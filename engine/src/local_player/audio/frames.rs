@@ -27,7 +27,7 @@ const MAX_DELAY: u64 = 0xfff + DECODER_DELAY;
 /// Tags before the sound. More than one is rare.
 const MAX_TAGS: usize = 16;
 /// `ffmpeg` begins only at a frame that agrees with the next one in these bits. All but the
-/// bit rate, padding, the check sum and what joint stereo does in one frame.
+/// bit rate, padding, the check sum, a private bit and what joint stereo does in one frame.
 const SAME: u32 = 0xfffe_0ccf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

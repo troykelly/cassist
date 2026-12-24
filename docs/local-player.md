@@ -848,7 +848,7 @@ card clicks then has not been tried. Once the last audio of a track has been ren
 no longer holds it and the track ends.
 
 A seek past the end counts as a normal end of track: the state becomes `stopped`,
-not `failed`. So does a seek in an MP3 to a place after which nothing can be decoded. A seek beyond 7 days is refused with `invalid_position`. Seeking in
+not `failed`. So does a seek in an MP3, more than one second in, to a place after which nothing can be decoded. A seek beyond 7 days is refused with `invalid_position`. Seeking in
 raw ADTS files is approximate. Seeking in MP3 reads the file from its start to find
 the right audio, without decoding it, so far seeks in very long files start after a
 silence on slow storage.
@@ -858,8 +858,9 @@ sound after such a seek, or begin at most one sample apart, in synthetic files w
 frame headers, joined parts and changing bit rates. Where the sample rate changes within a file,
 the place was right to within a tenth of a millisecond with 7.1. A synthetic MP3 without a stated
 bit rate ("free format") from its start on hardly played at all, with or without a seek.
-With 5.1, a seek landed at the same places as with 7.1, but behind such a change within a file it is
-not always the same sound as a full decode, which was silent at some places there.
+With 5.1, a seek landed at the same places as with 7.1, at 20 places in two synthetic files, of which
+one changes its sample rate and one turns to free format in the middle. Behind such a change, a full
+decode with 5.1 was silent at some places where the seek gave sound.
 
 Raw `hw:` devices are refused with `unsupported_device`: they do not convert, and
 may play at the wrong speed. Use `default` or `plughw:`. Other names that bypass

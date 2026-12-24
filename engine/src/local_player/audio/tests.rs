@@ -2853,10 +2853,9 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
                     .output()
                     .unwrap();
                 let (status, bytes) = (output.status, output.stdout.len());
-                println!("{name} +{} at {position_ms}: {status}, {bytes}", rest.len());
-                if format == Format::Mp3 {
-                    assert!(status.success() && bytes < 48_000, "{name} {position_ms}");
-                }
+                let rest = rest.len();
+                assert!(status.success(), "{name} +{rest} {position_ms}: {status}");
+                assert_eq!(bytes, 0, "{name} +{rest} {position_ms}");
             }
         }
         names.push(name.to_owned());

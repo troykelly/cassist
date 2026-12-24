@@ -72,9 +72,13 @@ impl Cache {
         go_on: impl Fn() -> bool,
     ) -> Option<Index> {
         let (name, _) = identity(music)?;
+        // Before reading: from here on, every change gives it another time.
+        if !has_settled(music, self.1) {
+            return None;
+        }
         let index = Index::read(music, go_on)?;
-        // Written to while it was read, or just before.
-        if identity(music)?.0 != name || !has_settled(music, self.1) {
+        // Written to while it was read.
+        if identity(music)?.0 != name {
             return None;
         }
         let _ = self.keep(&name, &index);
@@ -141,7 +145,8 @@ fn has_settled(music: &File, long: Duration) -> bool {
 /// A name for this state of a file, without its path or title, and its size. The number of
 /// the device is not part of it: that of a network or USB drive can be another one after each
 /// start, and the whole book would be read again. The time of the last change of any kind is.
-/// On most file systems, no program can set that back.
+/// On most file systems, no program can set that back. FAT has coarse times and no lasting
+/// numbers of its files, so two parts of a book with the same size could be mistaken there.
 fn identity(music: &File) -> Option<(String, u64)> {
     let data = music.metadata().ok()?;
     let mut sum = Sha256::new();
@@ -306,7 +311,8 @@ mod tests {
         let rig = Rig::new();
         let music = rig.music("a.mp3", 1_000);
         let cache = Cache(rig.cache().0, SETTLED);
-        assert_eq!(cache.make(&music, || true), None);
+        let made = cache.make(&music, || panic!("it was read"));
+        assert_eq!(made, None);
         assert!(rig.kept().is_empty());
     }
 
