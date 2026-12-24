@@ -12,6 +12,8 @@ const VOLUME: &str = "/cassist/output/kitchen/volume";
 /// Does what it is told, and says so.
 struct House {
     volume: Mutex<f32>,
+    /// All that it was told.
+    told: Mutex<Vec<f32>>,
     news: watch::Sender<u64>,
 }
 
@@ -32,6 +34,7 @@ impl Router for House {
             return Err("unexpected");
         };
         *self.volume.lock().unwrap() = volume;
+        self.told.lock().unwrap().push(volume);
         self.news.send_modify(|number| *number += 1);
         Ok(())
     }
@@ -50,6 +53,7 @@ async fn serve_house(access: Access, address: &str, feedback_port: u16) -> (Arc<
     let (news, heard) = watch::channel(0);
     let house = Arc::new(House {
         volume: Mutex::new(0.0),
+        told: Mutex::default(),
         news,
     });
     tokio::spawn(server.run(Arc::clone(&house) as Arc<dyn Router>, heard));
@@ -109,12 +113,14 @@ async fn answers_and_news_go_to_the_feedback_port() {
     until(&feedback, VOLUME, 100.0 / 128.0).await;
 }
 
+/// Other systems have only one address of their own.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn whoever_is_not_allowed_gets_nothing() {
     let feedback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let its_port = feedback.local_addr().unwrap().port();
     let (house, port) = serve_house(Access::Control, "127.0.0.2", its_port).await;
-    let louder = message(VOLUME, vec![Arg::Float(0.5)]);
+    let louder = message(VOLUME, vec![Arg::Float(1.0)]);
     let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     stranger
         .send_to(&louder, ("127.0.0.1", port))
@@ -126,19 +132,20 @@ async fn whoever_is_not_allowed_gets_nothing() {
     let mut bytes = Vec::new();
     let _ = soon(stream.read_to_end(&mut bytes)).await;
     assert!(bytes.is_empty());
-    assert_eq!(*house.volume.lock().unwrap(), 0.0);
     // The one that is allowed is heard after both.
     let allowed = UdpSocket::bind("127.0.0.2:0").await.unwrap();
     let ask = message("/cassist/state", vec![]);
     allowed.send_to(&ask, ("127.0.0.1", port)).await.unwrap();
     // To the feedback port of its own address, where nobody is. So only the volume counts.
-    allowed.send_to(&louder, ("127.0.0.1", port)).await.unwrap();
+    let quiet = message(VOLUME, vec![Arg::Float(0.5)]);
+    allowed.send_to(&quiet, ("127.0.0.1", port)).await.unwrap();
     soon(async {
-        while *house.volume.lock().unwrap() != 0.5 {
+        while house.told.lock().unwrap().is_empty() {
             sleep(Duration::from_millis(1)).await;
         }
     })
     .await;
+    assert_eq!(*house.told.lock().unwrap(), [0.5]);
 }
 
 #[tokio::test]

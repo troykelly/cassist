@@ -197,6 +197,15 @@ fn every_address_does_what_it_says() {
             fade,
         ),
         (
+            "/{cassist}/rout?/play*/kitchen/m*",
+            vec![Arg::Int(0)],
+            Command::Mute {
+                from: "player".into(),
+                to: "kitchen".into(),
+                is_muted: false,
+            },
+        ),
+        (
             "/cassist/route/line/kitchen/on",
             vec![one],
             Command::Connect {
@@ -352,6 +361,21 @@ fn a_subscriber_gets_all_and_then_changes() {
     assert!(session.news(&house).is_empty() && !session.wants_news());
 }
 
+/// The address of a sender can be forged, so a small packet must not make a flood.
+#[test]
+fn one_packet_gets_the_state_once() {
+    let house = house();
+    let ask = |addresses: &[&str]| {
+        let mut session = Session::new(Access::View, false);
+        shown(&session.take(&bundle(1, addresses), NOW, &house))
+    };
+    let once = ask(&["/cassist/state"]);
+    let (state, subscribe) = ("/cassist/state", "/cassist/subscribe");
+    assert_eq!(ask(&[state, subscribe, state, subscribe]), once);
+    let refused = ask(&["/cassist/input/player/play"; 100]);
+    assert_eq!(refused.len(), 1);
+}
+
 fn bundle(time: u64, addresses: &[&str]) -> Vec<u8> {
     let mut bytes = b"#bundle\0".to_vec();
     bytes.extend(time.to_be_bytes());
@@ -389,6 +413,18 @@ fn a_bundle_waits_for_its_time() {
     assert_eq!(far, ["/cassist/error '' 'too_far_ahead'"]);
     let answers = (0..MAX_LATER + 1).map(|_| take(&mut session, NOW + 1, &[play]).len());
     assert_eq!(answers.sum::<usize>(), 1);
+    // A blob keeps its place, now and later, so it is refused both times.
+    let gain = Message {
+        address: "/cassist/route/player/kitchen/gain",
+        args: vec![Arg::Blob(b"1"), Arg::Int(0)],
+    };
+    let mut packet = bundle(NOW + second, &[]);
+    packet.extend((gain.write().len() as u32).to_be_bytes());
+    packet.extend(gain.write());
+    let mut later = Session::new(Access::Control, false);
+    assert!(later.take(&packet, NOW, &house).is_empty());
+    let answers = later.run_due(NOW + second, &house);
+    assert!(shown(&answers)[0].ends_with("'value_invalid'"));
     let answers = session.take(b"rubbish", NOW, &house);
     assert_eq!(shown(&answers), ["/cassist/error '' 'packet_invalid'"]);
 }

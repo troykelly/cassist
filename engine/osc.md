@@ -37,8 +37,8 @@ Cassist tells each value at the same address at which you set it, so a fader or 
 | `/cassist/output/ID/volume`, `/cassist/group/ID/volume` | 0.0 to 1.0 | yes | yes |
 | `/cassist/output/ID/source`, `/cassist/group/ID/source` | Ids of inputs, or one empty text for silence | Exactly these play there | Only for outputs |
 | `/cassist/output/ID/available` | 0 or 1 | | yes |
-| `/cassist/input/ID/play`, `pause`, `stop`, `next`, `previous` | none, or 1; 0 does nothing | yes | |
-| `/cassist/input/ID/seek` | Seconds from the beginning | yes | |
+| Only for a player: `/cassist/input/ID/play`, `pause`, `stop`, `next`, `previous` | none, or 1; 0 does nothing | yes | |
+| Only for a player: `/cassist/input/ID/seek` | Seconds from the beginning | yes | |
 | `/cassist/input/ID/state` | `playing`, `paused`, `stopped`, `waiting`, `failed`, or `removed` | | yes |
 | `/cassist/input/ID/playing` | 0 or 1, for a lamp | | yes |
 | `/cassist/input/ID/title` | Text | | If you allowed titles |
@@ -51,8 +51,10 @@ Cassist tells each value at the same address at which you set it, so a fader or 
 
 - Numbers can be `int32`, `float32`, `int64`, `double`, or true and false.
 - **A value outside its range is refused, not cut:** a volume of 40 is a mistake and not the loudest one.
-- Address patterns work: `/cassist/output/*/volume` sets the volume of all outputs. More than 64 matches are refused.
-- A bundle with a time up to 60 seconds ahead waits for it.
+- Address patterns work: `/cassist/output/*/volume` sets the volume of all outputs. More than 64 matches are
+  refused. Only `subscribe`, `unsubscribe` and `state` must be written out.
+- A bundle with a time up to 60 seconds ahead waits for it. A bundle can have up to 128 messages, and is answered
+  with the whole state at most once and with one `/cassist/error`, the first.
 - After a restart of Cassist or of the controller, subscribe again. That may be repeated at any time.
 - Changes are told at most 20 times a second.
 - Words after `/cassist/error`: `address_unknown`, `value_invalid`, `not_allowed`, `too_many`, `too_far_ahead`,

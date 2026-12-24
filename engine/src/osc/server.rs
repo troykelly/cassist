@@ -23,9 +23,12 @@ use tokio::{
     time::{sleep, sleep_until, timeout, Instant},
 };
 
+/// Where Cassist listens, and where a controller does, unless the owner says otherwise.
+pub const PORT: u16 = 8_000;
+pub const FEEDBACK_PORT: u16 = 9_000;
 /// TCP connections at a time, for each sender.
 const MAX_CONNECTIONS: usize = 4;
-/// A receiver that takes nothing for so long is gone.
+/// A receiver that has not taken an answer after so long is gone.
 const WRITE_LIMIT: Duration = Duration::from_secs(5);
 /// Changes are collected for so long, so that a fade is not a flood.
 const NEWS_EVERY: Duration = Duration::from_millis(50);
@@ -89,13 +92,22 @@ impl Server {
             let tcp = TcpListener::bind((address, udp.local_addr()?.port())).await?;
             io::Result::Ok((udp, tcp))
         };
-        let (udp, tcp) = match both(Ipv6Addr::UNSPECIFIED.into()).await {
-            Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
-                both(Ipv4Addr::UNSPECIFIED.into()).await?
+        // A port that the system chose for UDP can be taken for TCP.
+        let mut tries = if port == 0 { 20 } else { 1 };
+        loop {
+            tries -= 1;
+            let bound = match both(Ipv6Addr::UNSPECIFIED.into()).await {
+                Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
+                    both(Ipv4Addr::UNSPECIFIED.into()).await
+                }
+                bound => bound,
+            };
+            match bound {
+                Ok((udp, tcp)) => return Ok(Self { udp, tcp, senders }),
+                Err(error) if tries == 0 => return Err(error),
+                Err(_) => {}
             }
-            bound => bound?,
-        };
-        Ok(Self { udp, tcp, senders })
+        }
     }
 
     pub fn port(&self) -> io::Result<u16> {
@@ -111,8 +123,9 @@ impl Server {
     /// Never ends by itself. Dropping it ends all connections.
     pub async fn run(self, router: Arc<dyn Router>, mut news: News) {
         let mut sessions: BTreeMap<IpAddr, (SocketAddr, Session)> = BTreeMap::new();
-        let mut connections: JoinSet<IpAddr> = JoinSet::new();
-        let mut open: BTreeMap<IpAddr, usize> = BTreeMap::new();
+        let mut connections = JoinSet::new();
+        // Each connection has one of them, whatever ends it.
+        let mut open: BTreeMap<IpAddr, Arc<()>> = BTreeMap::new();
         let mut packet = vec![0; MAX_PACKET + 1];
         let mut last_news = Instant::now() - NEWS_EVERY;
         loop {
@@ -142,24 +155,19 @@ impl Server {
                         continue;
                     };
                     let Some(sender) = self.sender(from.ip()) else { continue };
-                    let count = open.entry(sender.address).or_default();
-                    if *count >= MAX_CONNECTIONS {
+                    let place = open.entry(sender.address).or_default();
+                    if Arc::strong_count(place) > MAX_CONNECTIONS {
                         continue;
                     }
-                    *count += 1;
+                    let place = Arc::clone(place);
                     let session = Session::new(sender.access, sender.with_titles);
                     let (router, news) = (Arc::clone(&router), news.clone());
-                    let address = sender.address;
                     connections.spawn(async move {
+                        let _place = place;
                         let _ = serve(stream, session, &*router, news).await;
-                        address
                     });
                 }
-                Some(ended) = connections.join_next() => {
-                    if let Some(count) = ended.ok().and_then(|address| open.get_mut(&address)) {
-                        *count -= 1;
-                    }
-                }
+                Some(_) = connections.join_next() => {}
                 () = until_due(due) => {
                     for (to, session) in sessions.values_mut() {
                         let answers = session.run_due(ntp_now(), &*router);
@@ -235,9 +243,8 @@ async fn serve(
             }
         }
         let framing = unwrapper.framing().unwrap_or(Framing::Size);
-        for answer in answers {
-            timeout(WRITE_LIMIT, stream.write_all(&framing.wrap(&answer))).await??;
-        }
+        let all: Vec<u8> = answers.iter().flat_map(|one| framing.wrap(one)).collect();
+        timeout(WRITE_LIMIT, stream.write_all(&all)).await??;
         if is_lost {
             return Ok(());
         }

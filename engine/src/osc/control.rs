@@ -146,8 +146,23 @@ pub struct Session {
     later: VecDeque<(u64, Vec<(String, Value)>)>,
 }
 
-/// Messages for the sender.
-type Answers = Vec<Vec<u8>>;
+/// Messages for the sender. For each packet at most the whole state once and one refusal:
+/// a small packet with a forged address must not make a flood.
+#[derive(Default)]
+struct Answers {
+    packets: Vec<Vec<u8>>,
+    has_state: bool,
+    has_refusal: bool,
+}
+
+impl Answers {
+    fn refuse(&mut self, address: &str, reason: &str) {
+        if !std::mem::replace(&mut self.has_refusal, true) {
+            let args = vec![text(address), text(reason)];
+            self.packets.push(write("/cassist/error", args));
+        }
+    }
+}
 
 impl Session {
     pub fn new(access: Access, with_titles: bool) -> Self {
@@ -169,11 +184,11 @@ impl Session {
     }
 
     /// Takes a packet. `now` is the time as in NTP.
-    pub fn take(&mut self, packet: &[u8], now: u64, router: &dyn Router) -> Answers {
-        let mut answers = Vec::new();
+    pub fn take(&mut self, packet: &[u8], now: u64, router: &dyn Router) -> Vec<Vec<u8>> {
+        let mut answers = Answers::default();
         let Some(bundles) = parse(packet) else {
-            refuse(&mut answers, "", "packet_invalid");
-            return answers;
+            answers.refuse("", "packet_invalid");
+            return answers.packets;
         };
         for bundle in bundles {
             match bundle.time.filter(|time| *time > now) {
@@ -183,14 +198,14 @@ impl Session {
                     }
                 }
                 Some(time) if time - now > MAX_AHEAD << 32 => {
-                    refuse(&mut answers, "", "too_far_ahead");
+                    answers.refuse("", "too_far_ahead");
                 }
                 Some(_) if self.later.len() >= MAX_LATER => {
-                    refuse(&mut answers, "", "too_many");
+                    answers.refuse("", "too_many");
                 }
                 Some(time) => {
                     let messages = bundle.messages.iter().map(|message| {
-                        let args = message.args.iter().filter_map(owned).collect();
+                        let args = message.args.iter().map(owned).collect();
                         (message.address.to_owned(), args)
                     });
                     let at = self.later.partition_point(|(other, _)| *other <= time);
@@ -198,23 +213,23 @@ impl Session {
                 }
             }
         }
-        answers
+        answers.packets
     }
 
     /// Carries out what is due by now.
-    pub fn run_due(&mut self, now: u64, router: &dyn Router) -> Answers {
-        let mut answers = Vec::new();
+    pub fn run_due(&mut self, now: u64, router: &dyn Router) -> Vec<Vec<u8>> {
+        let mut answers = Answers::default();
         while self.next_due().is_some_and(|time| time <= now) {
             let (_, messages) = self.later.pop_front().expect("one is due");
             for (address, args) in messages {
                 self.run(&address, &args, router, &mut answers);
             }
         }
-        answers
+        answers.packets
     }
 
     /// What has changed since the last time, if the sender wants to know.
-    pub fn news(&mut self, router: &dyn Router) -> Answers {
+    pub fn news(&mut self, router: &dyn Router) -> Vec<Vec<u8>> {
         let Some(told) = &mut self.told else {
             return Vec::new();
         };
@@ -237,7 +252,10 @@ impl Session {
         match address {
             "/cassist/subscribe" if is_wanted => {
                 self.told = Some(BTreeMap::new());
-                out.extend(self.news(router));
+                let all = self.news(router);
+                if !std::mem::replace(&mut out.has_state, true) {
+                    out.packets.extend(all);
+                }
                 return;
             }
             "/cassist/unsubscribe" if is_wanted => {
@@ -245,23 +263,26 @@ impl Session {
                 return;
             }
             "/cassist/state" if is_wanted => {
-                let values = values(&router.state(), self.with_titles);
-                out.extend(values.into_iter().map(|(at, value)| write(&at, value)));
+                if !std::mem::replace(&mut out.has_state, true) {
+                    let values = values(&router.state(), self.with_titles).into_iter();
+                    let packets = values.map(|(at, value)| write(&at, value));
+                    out.packets.extend(packets);
+                }
                 return;
             }
             "/cassist/subscribe" | "/cassist/unsubscribe" | "/cassist/state" => return,
             _ => {}
         }
         if self.access != Access::Control {
-            refuse(out, address, "not_allowed");
+            out.refuse(address, "not_allowed");
             return;
         }
         match commands(address, args, &router.state()) {
-            Err(reason) => refuse(out, address, reason),
+            Err(reason) => out.refuse(address, reason),
             Ok(commands) => {
                 for command in commands {
                     if let Err(reason) = router.apply(command) {
-                        refuse(out, address, reason);
+                        out.refuse(address, reason);
                     }
                 }
             }
@@ -269,19 +290,18 @@ impl Session {
     }
 }
 
-fn owned(arg: &Arg<'_>) -> Option<Arg<'static>> {
-    Some(match arg {
+fn owned(arg: &Arg<'_>) -> Arg<'static> {
+    match arg {
         Arg::Int(number) => Arg::Int(*number),
         Arg::Long(number) => Arg::Long(*number),
         Arg::Float(number) => Arg::Float(*number),
         Arg::Double(number) => Arg::Double(*number),
         Arg::Text(text) => Arg::Text(text.clone().into_owned().into()),
         Arg::Bool(is_true) => Arg::Bool(*is_true),
-        Arg::Nil => Arg::Nil,
         Arg::Bang => Arg::Bang,
-        // No address takes one.
-        Arg::Blob(_) => return None,
-    })
+        // No address takes a blob, but the others keep their places.
+        Arg::Nil | Arg::Blob(_) => Arg::Nil,
+    }
 }
 
 fn write(address: &str, args: Value) -> Vec<u8> {
@@ -290,10 +310,6 @@ fn write(address: &str, args: Value) -> Vec<u8> {
 
 fn text(text: &str) -> Arg<'static> {
     Arg::Text(text.to_owned().into())
-}
-
-fn refuse(answers: &mut Answers, address: &str, reason: &str) {
-    answers.push(write("/cassist/error", vec![text(address), text(reason)]));
 }
 
 fn flag(is_on: bool) -> Value {
@@ -440,7 +456,9 @@ fn commands(pattern: &str, args: &[Arg<'_>], state: &State) -> Result<Vec<Comman
                 }
             }
         }
-        [root, "route", from, to, "on"] if matches(root, "cassist") => {
+        [root, kind, from, to, method]
+            if matches(root, "cassist") && matches(kind, "route") && matches(method, "on") =>
+        {
             let is_on = on_or_off(args)?;
             let ends = state.outputs.iter().map(|output| &output.id);
             let ends = ends.chain(state.groups.iter().map(|group| &group.id));
@@ -459,26 +477,11 @@ fn commands(pattern: &str, args: &[Arg<'_>], state: &State) -> Result<Vec<Comman
                 if !matches(from, &route.from) || !matches(to, &route.to) {
                     continue;
                 }
-                let (from, to) = (route.from.clone(), route.to.clone());
-                add(Ok(Some(match method {
-                    "gain" => Command::Gain {
-                        from,
-                        to,
-                        gain: gain(args)?,
-                    },
-                    "mute" => Command::Mute {
-                        from,
-                        to,
-                        is_muted: on_or_off(args)?,
-                    },
-                    "fade" => {
-                        let gain = gain(args)?;
-                        let seconds = number(&args[1..], 0.0..=MAX_FADE_SECONDS)?;
-                        let ms = (seconds * 1_000.0).round() as u32;
-                        Command::Fade { from, to, gain, ms }
+                for name in ["gain", "mute", "fade"] {
+                    if matches(method, name) {
+                        add(on_route(route, name, args).map(Some))?;
                     }
-                    _ => return Err(UNKNOWN),
-                })))?;
+                }
             }
         }
         _ => {}
@@ -487,6 +490,28 @@ fn commands(pattern: &str, args: &[Arg<'_>], state: &State) -> Result<Vec<Comman
         true => Ok(commands),
         false => Err(UNKNOWN),
     }
+}
+
+fn on_route(route: &Route, name: &str, args: &[Arg<'_>]) -> Result<Command, &'static str> {
+    let (from, to) = (route.from.clone(), route.to.clone());
+    Ok(match name {
+        "gain" => Command::Gain {
+            from,
+            to,
+            gain: gain(args)?,
+        },
+        "mute" => Command::Mute {
+            from,
+            to,
+            is_muted: on_or_off(args)?,
+        },
+        _ => {
+            let gain = gain(args)?;
+            let seconds = number(&args[1..], 0.0..=MAX_FADE_SECONDS)?;
+            let ms = (seconds * 1_000.0).round() as u32;
+            Command::Fade { from, to, gain, ms }
+        }
+    })
 }
 
 fn on_player(id: &str, name: &str, args: &[Arg<'_>]) -> Result<Option<Command>, &'static str> {

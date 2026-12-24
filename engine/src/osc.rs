@@ -16,6 +16,10 @@ use std::borrow::Cow;
 pub const MAX_PACKET: usize = 65_504;
 /// Bundles within bundles.
 const MAX_DEPTH: usize = 8;
+/// In one packet, over all its bundles. Each can cost a look at everything that there is.
+const MAX_MESSAGES: usize = 128;
+/// In one message. Some kinds take no room in the packet, but do in memory.
+const MAX_ARGS: usize = 64;
 /// "Immediately", as a time tag.
 const NOW: u64 = 1;
 
@@ -70,8 +74,8 @@ fn take_text<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 impl<'a> Message<'a> {
-    /// `None` if it is broken, or has arguments of a kind that is not known here. Then the
-    /// whole message has to be ignored.
+    /// `None` if it is broken, has too many arguments, or some of a kind that is not known
+    /// here. Then the whole message has to be ignored.
     fn parse(mut bytes: &'a [u8]) -> Option<Self> {
         let address = std::str::from_utf8(take_text(&mut bytes)?).ok()?;
         if !address.starts_with('/') {
@@ -83,6 +87,9 @@ impl<'a> Message<'a> {
             let (b',', tags) = take_text(&mut bytes)?.split_first()? else {
                 return None;
             };
+            if tags.len() > MAX_ARGS {
+                return None;
+            }
             for tag in tags {
                 args.push(match tag {
                     b'i' => Arg::Int(i32::from_be_bytes(take_array(&mut bytes)?)),
@@ -158,8 +165,9 @@ pub struct Bundle<'a> {
     pub messages: Vec<Message<'a>>,
 }
 
-/// All bundles of a packet in their order. A single message is a bundle of one. Broken
-/// messages are left out; `None` if the packet itself is broken.
+/// All messages of a packet in their order, together as long as they are due together. A
+/// single message is a bundle of one. Broken messages are left out; `None` if the packet
+/// itself is broken, or has too many messages.
 pub fn parse(packet: &[u8]) -> Option<Vec<Bundle<'_>>> {
     let mut bundles = Vec::new();
     if packet.first() == Some(&b'/') {
@@ -169,44 +177,57 @@ pub fn parse(packet: &[u8]) -> Option<Vec<Bundle<'_>>> {
             messages,
         });
     } else {
-        parse_bundle(packet, 0, &mut bundles)?;
+        parse_bundle(packet, 0, None, &mut bundles)?;
     }
     Some(bundles)
 }
 
+/// Nothing is due before the bundle around it.
 fn parse_bundle<'a>(
     mut bytes: &'a [u8],
     depth: usize,
+    around: Option<u64>,
     bundles: &mut Vec<Bundle<'a>>,
 ) -> Option<()> {
     if take(&mut bytes, 8)? != b"#bundle\0" || depth == MAX_DEPTH {
         return None;
     }
     let time = u64::from_be_bytes(take_array(&mut bytes)?);
-    let index = bundles.len();
-    bundles.push(Bundle {
-        time: (time != NOW).then_some(time),
-        messages: Vec::new(),
-    });
+    let time = (time != NOW).then_some(time).max(around);
     while !bytes.is_empty() {
         let size = u32::from_be_bytes(take_array(&mut bytes)?);
         let element = take(&mut bytes, usize::try_from(size).ok()?)?;
-        match element.first() {
-            Some(b'/') => bundles[index].messages.extend(Message::parse(element)),
-            _ => parse_bundle(element, depth + 1, bundles)?,
+        if element.first() != Some(&b'/') {
+            parse_bundle(element, depth + 1, time, bundles)?;
+            continue;
+        }
+        let count: usize = bundles.iter().map(|bundle| bundle.messages.len()).sum();
+        if count == MAX_MESSAGES {
+            return None;
+        }
+        let Some(message) = Message::parse(element) else {
+            continue;
+        };
+        match bundles.last_mut().filter(|last| last.time == time) {
+            Some(last) => last.messages.push(message),
+            None => bundles.push(Bundle {
+                time,
+                messages: vec![message],
+            }),
         }
     }
     Some(())
 }
 
-/// Longest part of an address that can match.
+/// Longest part of an address that can match, and longest pattern for one.
 pub const MAX_NAME: usize = 64;
+const MAX_PATTERN: usize = 256;
 
 /// Whether one part of an address pattern, without slashes, matches one part of an address.
 /// Its time grows only with the product of both lengths.
 pub fn matches(pattern: &str, name: &str) -> bool {
     let (pattern, name) = (pattern.as_bytes(), name.as_bytes());
-    if name.len() > MAX_NAME {
+    if name.len() > MAX_NAME || pattern.len() > MAX_PATTERN {
         return false;
     }
     // Bit n: the pattern so far can match the first n bytes.

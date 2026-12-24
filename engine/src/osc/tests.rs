@@ -60,6 +60,18 @@ fn every_kind_of_argument_comes_back() {
     // Without types, as old programs do it.
     assert_eq!(one(b"/a\0\0").args, []);
     assert_eq!(parse(b"/a\0\0\0\0\0\x05"), None);
+    let args = |count: usize| {
+        let args = vec![Arg::Nil; count];
+        parse(
+            &Message {
+                address: "/a",
+                args,
+            }
+            .write(),
+        )
+        .is_some()
+    };
+    assert!(args(MAX_ARGS) && !args(MAX_ARGS + 1));
     // A kind that nobody knows, and a blob that says it is huge.
     assert_eq!(parse(b"/a\0\0,q\0\0"), None);
     assert_eq!(parse(b"/a\0\0,b\0\0\xff\xff\xff\xff"), None);
@@ -90,15 +102,29 @@ fn bundles_keep_their_order() {
     let expected = [
         Bundle {
             time: None,
-            messages: vec![message("/a"), message("/b")],
+            messages: vec![message("/a")],
         },
         Bundle {
             time: Some(7 << 32),
             messages: vec![message("/c")],
         },
+        Bundle {
+            time: None,
+            messages: vec![message("/b")],
+        },
     ];
     assert_eq!(parse(&packet).unwrap(), expected);
     assert_eq!(parse(&packet[..packet.len() - 1]), None);
+    // Nothing is due before the bundle around it, and the order stays.
+    let inner = bundle(1, &[message("/c").write()]);
+    let packet = bundle(9, &[message("/a").write(), inner, message("/b").write()]);
+    let expected = [Bundle {
+        time: Some(9),
+        messages: vec![message("/a"), message("/c"), message("/b")],
+    }];
+    assert_eq!(parse(&packet).unwrap(), expected);
+    let many = |count| parse(&bundle(1, &vec![message("/a").write(); count])).is_some();
+    assert!(many(MAX_MESSAGES) && !many(MAX_MESSAGES + 1));
     let deep = (0..100).fold(bundle(1, &[]), |inner, _| bundle(1, &[inner]));
     assert_eq!(parse(&deep), None);
     assert_eq!(parse(b""), None);
@@ -138,8 +164,9 @@ fn patterns_match_as_the_specification_says() {
     }
     // Would take for ever if it tried one way after the other.
     let name = "a".repeat(MAX_NAME);
-    assert!(!matches(&format!("{}b", "*a".repeat(20_000)), &name));
+    assert!(!matches(&format!("{}b", "*a".repeat(60)), &name));
     assert!(matches(&"*a".repeat(MAX_NAME), &name));
+    assert!(!matches(&"*".repeat(MAX_PATTERN + 1), &name));
     assert!(!matches("*", &"a".repeat(MAX_NAME + 1)));
 }
 
