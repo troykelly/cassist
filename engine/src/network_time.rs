@@ -6,6 +6,7 @@
 //! scale of the grandmaster, normally TAI, which has no leap seconds. This sets no clock.
 
 mod estimate;
+mod filter;
 mod follower;
 mod message;
 mod run;
@@ -23,6 +24,7 @@ const BILLION: i128 = 1_000_000_000;
 const TAI_AHEAD_NS: u64 = 37_000_000_000;
 /// How far from the last turn of the follower a time may lie.
 const REACH_NS: u64 = 10_000_000_000;
+const FRESH_NS: u128 = 1_000_000_000;
 
 /// The network clock that is followed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,8 +51,9 @@ pub enum State {
     /// One was found, but it is not known well enough.
     Settling(Source),
     Locked(Source),
-    /// It was locked, and is not heard or not exact enough now. Its time goes on at the last
-    /// speed, and the error grows until the time is of no more use. This is no lock.
+    /// It was locked. Now it is not heard, or not exact enough, or a message contradicts it.
+    /// Its time goes on at the last speed for a while. The error is an expectation then and
+    /// no limit. This is no lock.
     Holding(Source),
     /// There was one, and it is gone.
     Lost,
@@ -140,14 +143,14 @@ impl Clock {
 
     /// Local time at a network time, for example when to send or play.
     pub fn local_at(&self, network_ns: u64) -> Option<Time> {
-        let (mapping, reach) = self.mapping()?;
-        let passed = i128::from(network_ns) - i128::from(mapping.offset) - i128::from(mapping.at);
-        let away = (passed * BILLION).div_euclid(BILLION + i128::from(mapping.rate));
-        time(i128::from(mapping.at) + away, &mapping, away, reach)
+        self.find(network_ns).1
     }
 
-    fn mapping(&self) -> Option<(Mapping, u64)> {
-        Some((self.shared.read().1?, self.reach))
+    /// The same with the state that belongs to it.
+    pub fn find(&self, network_ns: u64) -> (State, Option<Time>) {
+        let (state, mapping) = self.shared.read();
+        let time = mapping.and_then(|mapping| local_time(&mapping, self.reach, network_ns));
+        (state, time)
     }
 
     /// Always gives a time of day, for example for a version number or a planned change.
@@ -180,11 +183,22 @@ fn network_time(mapping: &Mapping, reach: u64, local_ns: u64) -> Option<Time> {
     time(ns, mapping, away, reach)
 }
 
+fn local_time(mapping: &Mapping, reach: u64, network_ns: u64) -> Option<Time> {
+    let passed = i128::from(network_ns) - i128::from(mapping.offset) - i128::from(mapping.at);
+    let away = (passed * BILLION).div_euclid(BILLION + i128::from(mapping.rate));
+    time(i128::from(mapping.at) + away, mapping, away, reach)
+}
+
 fn time(ns: i128, mapping: &Mapping, away: i128, reach: u64) -> Option<Time> {
     if away.unsigned_abs() > u128::from(reach) {
         return None;
     }
-    let drift = away.unsigned_abs() * u128::from(mapping.rate_error);
+    // The state is new about every tenth of a second. If it is old, the follower stood still,
+    // and what it learned about the speed is not trusted beyond that.
+    let trusted = away.unsigned_abs().min(FRESH_NS);
+    let beyond = away.unsigned_abs() - trusted;
+    let drift = trusted * u128::from(mapping.rate_error)
+        + beyond * u128::from(mapping.rate_error.max(estimate::WIDE as u64));
     let error = u128::from(mapping.error) + drift.div_ceil(BILLION as u128);
     // Both clocks differ by at most 0.1 %, and one ns was rounded away.
     let error = error + error.div_ceil(1_000) + 1;
@@ -270,7 +284,7 @@ mod tests {
                 let network = clock.network_at(local).unwrap();
                 let back = clock.local_at(network.ns).unwrap();
                 assert!(back.ns.abs_diff(local) <= 1, "{rate} {local}");
-                assert!((20_000..70_100).contains(&network.error_ns));
+                assert!((20_000..9_100_000).contains(&network.error_ns));
             }
             assert_eq!(clock.network_at(61_000_000_000), None);
         }

@@ -14,15 +14,21 @@ use std::collections::VecDeque;
 const BILLION: i128 = 1_000_000_000;
 /// Most by which both clocks can differ in speed, in ns per second. Time services bend the
 /// clock of this computer by up to 500 of a million, and its crystal adds to that.
-const WIDE: i64 = 1_000_000;
+pub(super) const WIDE: i64 = 1_000_000;
 /// By how much a speed can change against what was learned over the last seconds.
 const STEADY: i64 = 50_000;
 /// How often the limits are kept to learn the speed, and how many of them.
 const KEEP_NS: u64 = 2_000_000_000;
 const KEPT: usize = 16;
-/// After a message that cannot be true at all, the old time is used for so long. An answer
-/// normally comes much sooner, and one wrong message does no harm.
-const HOLD_NS: u64 = 100_000_000;
+/// A jump counts only if so many messages agree, from both directions.
+const CONFIRMED: u8 = 3;
+/// Messages that were long on their way say little. They end a doubt only if both directions
+/// together are at most so much less exact than before, or after a while.
+const VAGUE: i64 = 2;
+const VAGUE_NS: i64 = 2_000_000;
+const DOUBT_MOST_NS: u64 = 3_000_000_000;
+/// While in doubt, the old time is still given for so long, but not as a certain one.
+const HOLD_NS: u64 = 10_000_000_000;
 /// So many messages in a row that seem to come this late make a question worth asking: the
 /// time may have gone back, which they cannot prove.
 const LATE: u8 = 3;
@@ -98,6 +104,8 @@ impl Pair {
 struct Doubt {
     since: u64,
     fresh: Pair,
+    /// Messages that agree with each other.
+    count: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,7 +113,7 @@ pub(super) enum Change {
     None,
     /// The time may have changed. Ask at once, and forget a question from before this.
     Doubt,
-    /// Still in doubt. An answer is needed.
+    /// Still in doubt, or perhaps late. An answer is needed, also to an open question.
     Ask,
     /// The network time jumped. What was known is dropped.
     Jump,
@@ -160,10 +168,17 @@ impl Estimator {
         if let Some(doubt) = self.doubt.take() {
             return self.resolve(doubt, side, new, now);
         }
-        if self.limits.contradicts(side, new, now, self.rate) {
-            let mut fresh = Pair::default();
-            fresh.take(side, new, now, ANY);
-            self.doubt = Some(Doubt { since: now, fresh });
+        // After a stall, the learned limits can be wider than the others.
+        if self.limits.contradicts(side, new, now, self.rate)
+            || self.wide.contradicts(side, new, now, ANY)
+        {
+            // This message can itself be from before a change, such as the answer to an old
+            // question. So it only begins the doubt, and does not help to end it.
+            self.doubt = Some(Doubt {
+                since: now,
+                fresh: Pair::default(),
+                count: 0,
+            });
             return Change::Doubt;
         }
         let is_late = side == Side::Lower
@@ -176,15 +191,28 @@ impl Estimator {
                 });
         self.accept(side, new, now);
         if side == Side::Upper {
-            return Change::None;
+            // The way back is known again, unless this answer says little itself.
+            let width = self.limits.at(now, self.rate);
+            let width = width.map_or(0, |(lower, upper)| upper.saturating_sub(lower));
+            let above = new.moved(now, self.rate.1);
+            let lower = self.limits.lower.map(|lower| lower.moved(now, self.rate.0));
+            let vague = lower.is_some_and(|lower| {
+                above.saturating_sub(lower) > width.saturating_mul(VAGUE).max(VAGUE_NS)
+            });
+            if !vague || self.late < LATE {
+                self.late = 0;
+                return Change::None;
+            }
+            return Change::Ask;
         }
-        self.late = if is_late {
-            self.late.saturating_add(1)
-        } else {
-            0
+        self.late = match is_late {
+            true => self.late.saturating_add(1),
+            // Once it asked, only an answer ends the doubt.
+            false if self.late >= LATE => self.late,
+            false => 0,
         };
         match self.late {
-            LATE => Change::Doubt,
+            LATE => Change::Ask,
             _ => Change::None,
         }
     }
@@ -200,28 +228,67 @@ impl Estimator {
         if doubt.fresh.contradicts(side, new, now, ANY) {
             // One of the two is wrong. The later one counts.
             doubt.fresh = Pair::default();
+            doubt.count = 0;
         }
+        doubt.count = doubt.count.saturating_add(1);
         doubt.fresh.take(side, new, now, ANY);
         let fresh = doubt.fresh;
         let Some((lower, upper)) = fresh.at(now, ANY) else {
             self.doubt = Some(doubt);
             return Change::Ask;
         };
+        let old = self.limits.at(now, self.rate);
         let agrees = |old: Option<(i64, i64)>| {
             old.is_none_or(|(old_lower, old_upper)| lower <= old_upper && old_lower <= upper)
         };
-        let is_as_before = agrees(self.limits.at(now, self.rate));
-        let is_possible = agrees(self.wide.at(now, ANY));
-        if !is_as_before {
-            *self = Self {
-                limits: fresh,
-                wide: fresh,
-                ..Self::default()
-            };
+        // Either the same as before, or one of the speeds changed.
+        let is_possible = agrees(old) || agrees(self.wide.at(now, ANY));
+        let before = old.map_or(0, |(lower, upper)| upper.saturating_sub(lower));
+        let is_vague = upper.saturating_sub(lower) > before.saturating_mul(VAGUE).max(VAGUE_NS)
+            && now.saturating_sub(doubt.since) < DOUBT_MOST_NS;
+        if is_vague || !is_possible && doubt.count < CONFIRMED {
+            self.doubt = Some(doubt);
+            return Change::Ask;
         }
-        match is_as_before || is_possible {
+        // Only what was heard since then counts, and the speed is learned again.
+        *self = Self {
+            limits: fresh,
+            wide: fresh,
+            steady: self.steady.filter(|_| is_possible),
+            ..Self::default()
+        };
+        match is_possible {
             true => Change::None,
             false => Change::Jump,
+        }
+    }
+
+    /// Whether a message contradicts the time at any speed that is possible at all. Then it
+    /// shows a jump, or is wrong itself.
+    #[cfg(test)]
+    pub(super) fn shows_a_jump(&self, side: Side, at: u64, ns: i64, now: u64) -> bool {
+        self.wide.contradicts(side, Limit { at, ns }, now, ANY)
+    }
+
+    /// No message contradicts what is known.
+    pub(super) fn is_known(&self) -> bool {
+        self.doubt.is_none()
+    }
+
+    /// Whether the time that is given is certain. Otherwise something does not fit.
+    pub(super) fn is_certain(&self) -> bool {
+        self.doubt.is_none() && self.late < LATE
+    }
+
+    /// Nothing was heard or looked at for `gap`, because this program stood still. What was
+    /// learned about the speed is not trusted for that time.
+    pub(super) fn stalled(&mut self, gap: u64) {
+        let loose = (u128::from(gap) * WIDE as u128).div_ceil(BILLION as u128) as i64;
+        if let Some(lower) = &mut self.limits.lower {
+            lower.ns = lower.ns.saturating_sub(loose);
+        }
+        if let Some(upper) = &mut self.limits.upper {
+            upper.ns = upper.ns.saturating_add(loose);
         }
     }
 
@@ -291,25 +358,12 @@ impl Estimator {
 
     /// `None` until there was a message each way, and while the time is unknown.
     fn mapping(&self, now: u64) -> Option<Mapping> {
-        let Some(doubt) = &self.doubt else {
-            return mapping(now, self.limits.at(now, self.rate)?, self.rate);
-        };
-        // If only a speed changed, this is still true.
-        let (mut lower, mut upper) = self.wide.at(now, ANY)?;
-        let width = upper.saturating_sub(lower);
-        let fresh = doubt.fresh;
-        let above = fresh.lower.map(|limit| limit.moved(now, -WIDE));
-        let below = fresh.upper.map(|limit| limit.moved(now, WIDE));
-        if above.is_some_and(|above| above > upper) || below.is_some_and(|below| below < lower) {
-            // It jumped, or one message is wrong.
-            let is_held = now.saturating_sub(doubt.since) < HOLD_NS;
-            let old = self.limits.at(now, self.rate).filter(|_| is_held)?;
-            return mapping(now, old, self.rate);
+        // In doubt, the old time goes on. It is not certain any more.
+        let is_over = |doubt: &Doubt| now.saturating_sub(doubt.since) > HOLD_NS;
+        if self.doubt.as_ref().is_some_and(is_over) {
+            return None;
         }
-        // Room for a small jump too.
-        upper = upper.max(above.map_or(i64::MIN, |above| above.saturating_add(width)));
-        lower = lower.min(below.map_or(i64::MAX, |below| below.saturating_sub(width)));
-        mapping(now, (lower, upper), ANY)
+        mapping(now, self.limits.at(now, self.rate)?, self.rate)
     }
 }
 
@@ -435,7 +489,9 @@ mod tests {
                 wanted |= matches!(change, Change::Doubt | Change::Ask);
             }
             let now = now + 4 * MS;
-            if let Some(mapping) = world.estimator.steady(now) {
+            let is_certain = world.estimator.is_certain();
+            let mapping = world.estimator.steady(now).filter(|_| is_certain);
+            if let Some(mapping) = mapping {
                 let wrong = mapping.offset.abs_diff(world.truth(now));
                 if wrong > mapping.error {
                     false_for += TURN;

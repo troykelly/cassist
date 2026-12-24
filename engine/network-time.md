@@ -18,8 +18,8 @@ and the address of the network interface.
    counts from its second announcement. One is gone after three missing ones.
 2. Each message is timed when the program reads it.
 3. A message cannot arrive before it was sent. So each one from the master proves a lower
-   limit for the difference of both clocks, and each question an upper limit. The result is the
-   middle, and `error_ns` is half the distance.
+   limit for the difference of both clocks, and each question an upper limit. The time lies
+   between them, and `error_ns` is the distance to the farther one.
 4. Limits loosen with age. How fast both clocks drift apart is learned from limits that lie up
    to about half a minute apart. At first 0.1 % is assumed.
 
@@ -33,7 +33,7 @@ bends the local clock by 0.05 %, that is 15 ms after 30 s.
 
 The time that is given is not simply the middle of both limits, because that moves with each
 message. It follows the middle within some seconds, and always stays within the limits.
-`Clock::read` gives the state and the time together.
+`Clock::read` and `Clock::find` give the state and the time together.
 
 `Domain::time_base` is new with another grandmaster and after a jump of the time. Then work out
 again everything that came from the old one. Another way to the same grandmaster is no change.
@@ -46,25 +46,36 @@ Reading the clock never waits and takes no lock.
   version 2 has no protection that this follower could use.
 - Clocks of this network that correct the time on the way (transparent clocks) are believed too.
 - The difference in speed must be below 0.1 %.
-- **After a sudden change, `error_ns` is too small until the change is noticed.** A message that
-  cannot be true makes it ask the master at once. The table is from 40 to 60 simulated runs for each
-  line, with 8 messages and one question a second and random delays up to 0.2 ms. A real network
-  can be worse.
+- **`error_ns` of a `Locked` clock is never too small as long as the time of the master does not
+  jump. After a jump, it can be too small only until the first message that shows it.** Nobody can
+  know of a jump before that. The speed of both clocks must be steady to 0.005 %, see the table.
+- **A message that contradicts the time** ends the lock at once. The state is `Holding`: the time
+  goes on, but it is no lock, and the master is asked at once. For people: "Network clock changed.
+  Finding it again." The sound must not jump because of it.
+- **A jump counts** only when at least three messages from both directions agree with each other
+  and not with the old time. Then the time and `time_base` are new. One wrong message is no jump.
+- **If this program stood still** for more than 20 ms, the error grows at once by 0.1 % of that
+  time, and the master is asked. A reader does the same if the last state is over a second old.
 
-| Change | `error_ns` too small for at most | New `time_base` |
+This is from simulated runs with 8 messages and one question a second, 40 to 60 for each line,
+with random delays up to 0.2 ms and no lost messages. A real network can be worse:
+
+| Change | `Locked` with a wrong error for at most | New `time_base` |
 | --- | --- | --- |
-| Jump forward by 3 ms or more | 0.13 s | always |
-| Jump back by 3 ms or more | 0.5 s | always |
-| Jump by 1.5 ms | the same | nearly always; with delays up to 1 ms, seldom |
-| Jump back by 1 ms | until the next question that the master allows | sometimes |
+| Jump forward by 1.5 ms or more | 0.12 s, until the next message | always |
+| Jump back by 1.5 ms or more | 0.4 s, until three late messages | always |
+| Jump back by 1 ms | until the next question that the master allows | seldom |
 | Jump by 0.3 ms | 5 s, by up to 0.3 ms | no |
 | Speed of either clock changes by 0.04 to 0.05 % | 1 s, by up to 0.4 ms; with delays up to 1 ms, 4.5 s and 1.3 ms | no |
-| Speed changes by 0.01 % | 6.5 s; with delays up to 1 ms, 10 s or more | no |
-| One wrong message | 3 s, by up to 0.2 ms; with delays up to 1 ms, 10 s and 0.3 ms | no |
+| Speed changes by 0.01 % | 8 s, by up to 0.3 ms; with delays up to 1 ms, 10 s or more | no |
+| One wrong message | not seen with 0.2 ms; with delays up to 1 ms, 10 s and 0.6 ms | no |
 
-- So a small jump can look like a change of speed. The time is right again soon, but `time_base`
-  stays the same. While a large contradiction is open, the old time stays in use for 0.1 s. After
-  that there is no time until an answer is here.
+A second simulation lets the program, the master, each message and the reader stand still at any
+step, for up to 300 ms. In 400 runs of 80 s without a jump there was no wrong claim and no new
+`time_base`. In 300 runs for each of 14 jumps from 1 ms to 1 s, no wrong claim came after a message that
+showed the jump. With such stalls small jumps were often not recognised as jumps: nearly none of 1 ms,
+about half of 3 ms, 299 of 300 with 20 ms, and all with 50 ms. The time itself was found again.
+
 - A network that is always slower one way than the other makes an error that nobody can see.
   It is within `error_ns`, but it does not go away with time.
 - Time stamps are made by software. How exact that is depends on the computer and its load.
@@ -87,7 +98,7 @@ in a second. Time and memory of the processor were not measured.
 | | |
 | --- | --- |
 | Wake-ups without a clock | one each 10 s |
-| Wake-ups with a clock | one for each message and one for each question, about 11 a second |
+| Wake-ups with a clock | one for each message and one for each question, about 11 a second. The kernel drops the questions and answers of all other devices before that |
 | Calls to the kernel for each message | 2: wait and read |
 | Memory that is taken while it runs | none, except at most 16 entries to learn the speed |
 | Reading the clock | copies 72 bytes, without a call to the kernel or a lock |

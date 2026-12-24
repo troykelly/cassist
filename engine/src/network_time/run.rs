@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The sockets and the thread of a follower on UDP and IPv4 multicast.
 
-use super::{follower::Follower, now, shared::Shared, Clock, State};
+use super::{filter, follower::Follower, now, shared::Shared, Clock, State};
 use crate::broadcast_clock::Profile;
 use nix::{
     errno::Errno,
@@ -27,6 +27,10 @@ const TOS: u32 = 46 << 2;
 const MAX_MESSAGE: usize = 1_500;
 /// While there is a clock, the state is looked at so often, even if nothing arrives.
 const TURN_NS: u64 = 250_000_000;
+/// This much later than planned, the thread stood still.
+pub(super) const STALL_NS: u64 = 20_000_000;
+/// The state is given again after so long, even if nothing was measured.
+const TELL_NS: u64 = 500_000_000;
 const RETRY: Duration = Duration::from_secs(2);
 /// While no time arrives, the group is joined again so often. If the interface was gone in
 /// between, the sockets hear nothing any more and give no error.
@@ -58,6 +62,13 @@ fn follow_on(settings: Settings, ports: [u16; 2]) -> io::Result<Clock> {
     getrandom::fill(&mut identity).map_err(|_| io::Error::other("local entropy unavailable"))?;
     let follower = Follower::new(settings, identity);
     let sockets = Sockets::open(settings.interface, ports)?;
+    let (own, domain) = follower.identity();
+    for (socket, keep) in [
+        (&sockets.event, filter::times(domain)),
+        (&sockets.general, filter::others(domain, own)),
+    ] {
+        SockRef::from(socket).attach_filter(&keep)?;
+    }
     let end = Arc::new(EventFd::from_flags(EfdFlags::EFD_CLOEXEC)?);
     sockets.epoll.add(&*end, readable(END))?;
     let mut clock = Clock::new(super::REACH_NS);
@@ -139,9 +150,24 @@ fn join(socket: &UdpSocket, interface: Ipv4Addr) -> io::Result<()> {
 fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16, shared: &Shared) {
     let mut joined = now().unwrap_or(0);
     let mut last = (State::Searching, None);
+    let mut told = joined;
+    let mut planned = joined;
     loop {
-        let until = next_turn(&follower, now().unwrap_or(joined), joined);
-        let turn = match sockets.wait(until) {
+        let begins = now().unwrap_or(planned);
+        let until = next_turn(&follower, begins, joined);
+        // Working for longer than planned is standing still too.
+        let gap = begins.saturating_sub(planned);
+        if gap > STALL_NS {
+            follower.stalled(gap, begins);
+        }
+        planned = begins.saturating_add(until);
+        let events = sockets.wait(until);
+        let woken = now().unwrap_or(begins);
+        if woken.saturating_sub(planned) > STALL_NS {
+            follower.stalled(woken - planned, woken);
+        }
+        planned = woken;
+        let turn = match events {
             Ok(events) if events.contains(END) => return,
             Ok(events) => turn(&mut follower, &sockets, &events, port),
             Err(error) => Err(error),
@@ -150,11 +176,13 @@ fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16,
             // The network can be gone for a while.
             thread::sleep(RETRY);
         }
-        let now = now().unwrap_or(joined);
-        let state = follower.state(now);
-        if state != last {
-            last = state;
-            shared.publish(state.0, state.1);
+        let now = now().unwrap_or(woken);
+        let (state, mapping) = follower.state(now);
+        let news = (state, follower.last_measured());
+        if news != last || mapping.is_some() && now.saturating_sub(told) >= TELL_NS {
+            last = news;
+            told = now;
+            shared.publish(state, mapping);
         }
         let is_deaf = !follower.is_hearing(now) && now.saturating_sub(joined) >= REJOIN_NS;
         if turn.is_err() || is_deaf {
@@ -276,15 +304,21 @@ mod tests {
             let time = made_up::time(now().unwrap() + AHEAD);
             let sync = made_up::message(0, [0, 0], from, turn, -6, &time);
             send(&master.event, &sync, PORTS[0]);
-            let mut bytes = [0; MAX_MESSAGE];
-            while let Ok(length) = master.event.recv(&mut bytes) {
-                if length == 44 && bytes[0] == 1 {
-                    let time = now().unwrap() + AHEAD;
-                    let response = made_up::response(from, &bytes[..length], time);
-                    send(&master.general, &response, PORTS[1]);
+            // Answers at once: the time in an answer is that of its arrival, so each moment
+            // that a question waits makes the time less exact.
+            let next = Instant::now() + Duration::from_millis(15);
+            while Instant::now() < next {
+                let mut bytes = [0; MAX_MESSAGE];
+                match master.event.recv(&mut bytes) {
+                    Ok(length) if length == 44 && bytes[0] == 1 => {
+                        let time = now().unwrap() + AHEAD;
+                        let response = made_up::response(from, &bytes[..length], time);
+                        send(&master.general, &response, PORTS[1]);
+                    }
+                    Ok(_) => {}
+                    Err(_) => thread::sleep(Duration::from_micros(100)),
                 }
             }
-            thread::sleep(Duration::from_millis(15));
             if let State::Locked(source) = clock.state() {
                 let local = now().unwrap();
                 let time = clock.network_at(local).unwrap();
