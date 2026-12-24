@@ -82,7 +82,6 @@ input[type=range]::-moz-range-thumb { inline-size: 1.2rem; block-size: 1.2rem; b
 .wave.flat, .wave.gap { -webkit-mask: none; mask: none; block-size: 2px; margin-block: 5px; background: var(--line); }
 .wave.gap { background: repeating-linear-gradient(to right, var(--warn) 0 10px, transparent 10px 18px); block-size: 3px; }
 @keyframes drift { to { -webkit-mask-position: 32px 0; mask-position: 32px 0; } }
-@media (forced-colors: active) { .switch, .btn, .chip, .round, .tabs button[aria-current], .place, .node, .note, input { border: 1.5px solid ButtonText; } [aria-checked=true] .switch, .tabs button[aria-current], .place.sel { border: 3px solid Highlight; } .switch::before { background: ButtonText; } [aria-checked=true] .switch::before { background: Highlight; } input:checked { background: Highlight; border-color: Highlight; } input[type=range] { forced-color-adjust: none; --acc: Highlight; --edge: GrayText; --panel: Canvas; } .wave { display: none; } }
 @media (prefers-reduced-motion: reduce) { *, ::before { animation: none !important; transition: none !important; } }
 .art { inline-size: 100%; aspect-ratio: 1; border-radius: .6rem; display: block; }
 .state { display: inline-flex; align-items: flex-start; gap: .35rem; } .state > svg { margin-block-start: .15em; }
@@ -234,3 +233,11 @@ dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem 1.25r
 .fake { border: 1.5px solid var(--edge); border-radius: .9rem; overflow: hidden; background: #fff; color: #202124; } .fake .bar { background: #e8eaed; padding: .5rem .8rem; font-size: .9375rem; } .fake .in { padding: 1.1rem; display: grid; gap: .6rem; } .fake .hit { outline: 3px solid #b56a1c; outline-offset: 3px; justify-self: start; border-radius: .3rem; font-weight: 700; }
 .page { max-inline-size: 38rem; margin: clamp(1rem, 6vh, 4rem) auto; padding-inline: 1.1rem; }
 #proto { position: fixed; z-index: 30; inset: 0 0 auto auto; background: #000; color: #fff; font-size: .8125rem; padding: .2rem .5rem; display: flex; gap: .5rem; border-end-start-radius: .5rem; } #proto a { color: #ddf78a; } #proto:empty { display: none; }
+.pane :is(.vol, .seek) { max-inline-size: 26rem; }
+/* high contrast: the system's own colours; a state never only by surface */
+@media (forced-colors: active) {
+  .btn, .chip, .round, .note, .node, .place.live, .place.sel.live, .box { border: 1.5px solid ButtonText; } .tabs button[aria-current], .place.sel, .place.sel.live { border: 3px solid Highlight; box-shadow: none; }
+  .switch { border: 2px solid ButtonText; } .switch::before { background: ButtonText; forced-color-adjust: none; } [aria-checked=true] .switch { border-color: Highlight; background: Highlight; forced-color-adjust: none; } [aria-checked=true] .switch::before, [aria-checked=true] .switch svg { background: HighlightText; } [aria-checked=true] .switch svg { background: none; color: HighlightText; }
+  input:is([type=checkbox], [type=radio]):checked { background: Highlight; border-color: Highlight; forced-color-adjust: none; } input[type=checkbox]:checked::before { border-color: HighlightText; } input[type=radio]:checked::before { background: HighlightText; }
+  input[type=range] { forced-color-adjust: none; border: 0; --acc: Highlight; --edge: ButtonText; --panel: Canvas; } .wave { display: none; } :focus-visible { outline-color: Highlight; }
+}
