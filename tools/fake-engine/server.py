@@ -139,7 +139,7 @@ class Watch:
             self.waiting = list(self.parts(news, head, self.sequence < 0))
         self.sequence += 1
         body = {'sequence': self.sequence, **self.waiting.pop(0)}
-        return {'type': 'result', 'id': self.request, 'body': {'engineInstance': engine.instance, **body}} if not self.sequence else {'type': 'watchEvent', **body}
+        return {'type': 'result', 'id': self.request, 'body': {'engineInstance': engine.instance, 'right': engine.right, **body}} if not self.sequence else {'type': 'watchEvent', **body}
 
     def run(self):
         engine = self.engine
@@ -333,7 +333,10 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/fake/fail':
                 self.engine.fail = body['code'] if body['code'] in API['errors'] else None
             elif self.path == '/fake/right':
-                self.engine.right = body['right'] if body['right'] in RIGHTS else self.engine.right
+                if body['right'] not in RIGHTS:
+                    return self.error('invalid_request')
+                self.engine.right = body['right']
+                self.server.cut(lambda socket: True)  # The clients learn it when they begin again.
             elif self.path == '/fake/code':
                 return self.reply(200, {'code': self.server.new_code()})
             elif self.path == '/fake/disconnect':

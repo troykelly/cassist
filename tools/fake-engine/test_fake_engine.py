@@ -470,6 +470,19 @@ class Wire(unittest.TestCase):
             again.request('watch', {'at': view.at, 'engineInstance': self.server.engine.instance, **other})
             self.assertNotIn('resumed', again.until(lambda one: one['type'] == 'result')['body'])
 
+    def test_a_client_learns_what_it_may_do(self):
+        self.begin()
+        client = self.connect()
+        client.request('watch', {})
+        self.assertEqual(client.read()['body']['right'], 'setup')
+        self.http('POST', '/fake/right', {'right': 'view'})
+        with self.assertRaises((EOFError, ConnectionError)):
+            client.read()
+        client = self.connect()
+        client.request('watch', {})
+        self.assertEqual(client.read()['body']['right'], 'view')
+        self.assertEqual(self.http('GET', '/v1/router/state')[1]['right'], 'view')
+
     def test_only_the_lists_that_were_asked_for(self):
         self.begin()
         client, view = self.connect(), reader.Reader()

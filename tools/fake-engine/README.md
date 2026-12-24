@@ -33,7 +33,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/fail` | `{"code": "no_capacity"}` | The next request gets this error and changes nothing. |
 | `/fake/disconnect` | `{}` | Every WebSocket is cut. |
 | `/fake/resync` | `{}` | Every watch ends with `resync_required`. |
-| `/fake/right` | `{"right": "view"}` | From now on, clients may only look. |
+| `/fake/right` | `{"right": "view"}` | From now on, clients may only look. Every connection is cut, and a client learns its `right` when it begins again. |
 | `/fake/code` | `{}` | Gives a new code for a browser. |
 | `/fake/remove-sessions` | `{}` | Every paired browser is removed and cut. |
 | `/fake/restart` | `{}` | The engine starts again: players are stopped, live lines go on. |

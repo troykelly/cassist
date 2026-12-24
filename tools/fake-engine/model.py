@@ -365,7 +365,7 @@ class Engine:
                             size = len(json.dumps(entry)) + 2
                         pages[-1].setdefault(name, []).append(entry)
                 cursor = f'{secrets.token_hex(4)}.0'
-                self.pages[cursor.split('.')[0]] = now + PAGE_SECONDS, {'engineInstance': self.instance, 'at': self.at(lists), 'setupAt': self.setup_at()}, pages
+                self.pages[cursor.split('.')[0]] = now + PAGE_SECONDS, {'engineInstance': self.instance, 'at': self.at(lists), 'setupAt': self.setup_at(), 'right': self.right}, pages
             key, _, place = cursor.partition('.')
             if key not in self.pages or not place.isdigit() or int(place) >= len(self.pages[key][2]):
                 raise Refused('cursor_expired', 'cursor')
