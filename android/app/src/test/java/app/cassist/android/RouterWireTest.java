@@ -102,7 +102,7 @@ public final class RouterWireTest {
         assertTrue(seen.now());
         assertEquals(4, seen.take());
         assertEquals(-1, seen.take());
-        seen.end();
-        assertFalse(seen.waits());
+        seen.begin();
+        assertEquals(0, seen.take());
     }
 }

@@ -143,7 +143,6 @@ final class RouterWire {
 
         /** A new watch began. Its answer has the number 0. */
         void begin() { last = 0; confirmed = -1; }
-        void end() { last = -1; confirmed = -1; }
         void read(long sequence) { last = sequence; }
 
         /** Something is not confirmed yet. */
