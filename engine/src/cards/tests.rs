@@ -290,6 +290,8 @@ fn only_a_real_card_or_something_on_one_is_local() {
 
 #[test]
 fn a_card_that_leads_elsewhere_is_not_at_home() {
+    // Older kernels say so of the ports of a built-in switch.
+    assert!(!is_special("DEVTYPE=dsa\nINTERFACE=lan1\n"));
     for kind in ["wwan", "l2tpeth", "bluetooth", "something new"] {
         let text = format!("DEVTYPE={kind}\nINTERFACE=net0\nIFINDEX=3\n");
         assert!(is_special(&text), "{text}");
@@ -456,9 +458,12 @@ fn a_network_has_only_its_own_addresses() {
 fn a_route_that_takes_the_place_of_another_is_news() {
     let mut world = home();
     world.list();
-    let mut over_a_router = a_route(3, "192.0.2.0", 24);
+    // The default route goes last of all, so it takes nothing away.
+    world.change(NEW_ROUTE, &a_route(3, "0.0.0.0", 0));
+    assert!(!world.reader.is_old);
+    let mut over_a_router = a_route(3, "0.0.0.0", 0);
     over_a_router.extend(part(5, &[192, 0, 2, 1]));
-    // By itself it is nothing to us.
+    // Nor does one over a router. But it can have taken the place of another.
     world.change(NEW_ROUTE, &over_a_router);
     assert!(!world.reader.is_old);
     world.say(NEW_ROUTE, 0x100, &over_a_router).unwrap();
@@ -469,6 +474,120 @@ fn a_route_that_takes_the_place_of_another_is_news() {
         world.change(kind, &a_route(3, "198.51.100.0", 24));
         assert!(world.reader.is_old);
     }
+}
+
+#[test]
+fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
+    let over_a_router = |address, length| {
+        let mut out = a_route(3, address, length);
+        out.extend(part(5, &[192, 0, 2, 1]));
+        out
+    };
+    let with_metric = |index, address, length, metric: u32| {
+        let mut out = a_route(index, address, length);
+        out.extend(part(6, &metric.to_ne_bytes()));
+        out
+    };
+    let mut blackhole = a_route(1, "10.9.0.0", 24);
+    blackhole[7] = 6;
+    let mut world = home();
+    let cards = [(4, "veth"), (5, "")].map(|(index, kind)| {
+        let is = Is {
+            index,
+            kind,
+            ..REAL
+        };
+        a_link(&is, true)
+    });
+    world.links.extend(cards);
+    world.routes = vec![
+        a_route(3, "10.0.0.0", 8),
+        // To containers, over a router, nowhere. And to another card at home.
+        a_route(4, "10.7.0.0", 24),
+        over_a_router("10.8.0.0", 16),
+        blackhole,
+        a_route(5, "10.6.0.0", 24),
+        // The same network twice: the lower number wins.
+        with_metric(3, "192.0.2.0", 24, 100),
+        with_metric(4, "192.0.2.0", 24, 50),
+        with_metric(3, "198.51.100.0", 24, 100),
+        with_metric(4, "198.51.100.0", 24, 200),
+        // A wider one takes nothing away.
+        over_a_router("172.16.0.0", 12),
+        a_route(3, "172.20.1.0", 24),
+        a_route(3, "0.0.0.0", 0),
+    ];
+    let cards = world.list();
+    let is_in = |address: &str| cards[0].network_of(address.parse().unwrap()).is_some();
+    for address in [
+        "10.1.2.3",
+        "10.6.0.9",
+        "10.7.1.1",
+        "198.51.100.9",
+        "172.20.1.4",
+    ] {
+        assert!(is_in(address), "{address}");
+    }
+    for address in [
+        "10.7.0.9",
+        "10.8.200.1",
+        "10.9.0.1",
+        "192.0.2.77",
+        "172.20.2.1",
+    ] {
+        assert!(!is_in(address), "{address}");
+    }
+
+    // More than can be kept: then the whole network counts no longer.
+    let some = (0..=MOST_NETWORKS).map(over_a_router_at);
+    world.routes.extend(some);
+    let cards = world.list();
+    assert!(cards[0].elsewhere.len() <= MOST_NETWORKS);
+    assert!(cards[0].network_of([10, 1, 2, 3].into()).is_none());
+    assert!(cards[0].network_of([198, 51, 100, 9].into()).is_some());
+
+    // A router of the Internet is no home.
+    world.routes = vec![a_route(3, "10.0.0.0", 24); MOST_ROUTES + 1];
+    assert!(world.answer().is_err());
+}
+
+fn over_a_router_at(third: usize) -> Vec<u8> {
+    let mut out = a_route(3, &format!("10.200.{third}.0"), 24);
+    out.extend(part(5, &[192, 0, 2, 1]));
+    out
+}
+
+#[tokio::test]
+async fn an_old_list_does_not_stay_for_ever() {
+    let (tell, cards) = watch::channel(None);
+    say(&tell, home().list());
+    // It is told as old, but still counts for a moment.
+    let mut old_since = None;
+    take_back(&tell, &mut old_since);
+    assert!(old_since.is_some() && cards.borrow().is_some());
+    // Reading fails from now on.
+    let fails = || Err(io::ErrorKind::PermissionDenied.into());
+    let begin = Instant::now();
+    let work = follow(&tell, fails(), fails);
+    let gone = async {
+        let mut cards = cards.clone();
+        cards.wait_for(Option::is_none).await.unwrap();
+    };
+    tokio::select! {
+        () = work => unreachable!(),
+        gone = timeout(TRUST * 5, gone) => gone.unwrap(),
+    }
+    assert!(begin.elapsed() > TRUST);
+
+    // The same if reading never fails, but no list is ever whole.
+    say(&tell, home().list());
+    let mut news = News::open().unwrap();
+    news.old_since = Instant::now().checked_sub(TRUST * 2);
+    news.reader.is_old = true;
+    // So it waits before it asks, and no new list comes.
+    news.is_lost = true;
+    let _ = timeout(Duration::ZERO, news.follow(&tell)).await;
+    assert!(cards.borrow().is_none());
 }
 
 #[test]
@@ -726,6 +845,27 @@ async fn the_kernel_tells_every_change() {
     }
     let rest = news.socket.get_ref().0.receive(&mut news.buffer);
     assert_eq!(rest.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+    // After a loss, all that is there is taken before asking: until then the kernel drops more
+    // without a word.
+    let many = (0..3000).map(|n| {
+        let address = format!("10.79.{}.{}/32", n / 250, n % 250);
+        format!("addr add {address} dev lo\naddr del {address} dev lo\n")
+    });
+    ip_tool(&many.collect::<String>());
+    while !news.is_lost {
+        news.ready().await.unwrap();
+        news.take().unwrap();
+    }
+    news.has_more = true;
+    news.ask_anew().await.unwrap();
+    assert!(!news.is_lost);
+    ip_tool("link set cards-b down\n");
+    while timeout(Duration::from_secs(1), news.ready()).await.is_ok() {
+        news.take().unwrap();
+    }
+    assert!(news.reader.is_old, "a change was missed");
+    ip_tool("link set cards-b up\n");
     drop(news);
 
     // More than the socket can hold. What is lost is read again.

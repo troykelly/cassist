@@ -8,7 +8,7 @@
 use cassist_raw_ethernet::netlink::{messages, Message, Netlink, Received};
 use nix::time::ClockId;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -38,8 +38,21 @@ pub struct Card {
     /// lost, or it was switched off. Only "the same or not" means something.
     pub up: u64,
     pub addresses: Vec<Address>,
-    /// Those that are reached without a router. Without fe80::/10, which every card has.
+    /// Those that are reached without a router. Without fe80::/10, which every card has. To find
+    /// out whether an address is in one of them, ask `network_of`.
     pub networks: Vec<Network>,
+    /// Parts of `networks` that lead elsewhere: to a card that is not local, over a router, or
+    /// nowhere.
+    pub elsewhere: Vec<Network>,
+}
+
+impl Card {
+    /// The network of this card that has this address, unless the way there is another one.
+    pub fn network_of(&self, address: IpAddr) -> Option<&Network> {
+        let leads_elsewhere = self.elsewhere.iter().any(|part| part.has(address));
+        let mut networks = self.networks.iter().filter(|_| !leads_elsewhere);
+        networks.find(|network| network.has(address))
+    }
 }
 
 /// An address of this computer that can be used. One that the kernel still checks, or found
@@ -93,6 +106,8 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// After an error, longer each time.
 const RETRY: Duration = Duration::from_secs(1);
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
+/// So long an old list still counts.
+const TRUST: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 
 /// So many receives, before others have their turn.
 const AT_ONCE: usize = 64;
@@ -104,6 +119,8 @@ const SLEPT: Duration = Duration::from_millis(100);
 const MOST_CARDS: usize = 64;
 const MOST_ADDRESSES: usize = 32;
 const MOST_NETWORKS: usize = 64;
+/// All routes of the computer. More have only the routers of the Internet.
+const MOST_ROUTES: usize = 10_000;
 /// Nobody has a shorter one at home. Half of all addresses is a trick to replace the default
 /// route.
 const SHORTEST_IPV4: u8 = 8;
@@ -117,7 +134,6 @@ pub fn watch(runtime: &tokio::runtime::Handle) -> watch::Receiver<Cards> {
     let first = News::open().and_then(|mut news| {
         news.ask()?;
         if let Some(list) = news.take()? {
-            news.has_read = true;
             say(&tell, list);
         }
         Ok(news)
@@ -125,7 +141,7 @@ pub fn watch(runtime: &tokio::runtime::Handle) -> watch::Receiver<Cards> {
     runtime.spawn(async move {
         tokio::select! {
             () = tell.closed() => {}
-            () = follow(&tell, first) => {}
+            () = follow(&tell, first, News::open) => {}
         }
     });
     cards
@@ -141,40 +157,47 @@ fn say(tell: &watch::Sender<Cards>, list: Vec<Card>) {
     });
 }
 
-async fn follow(tell: &watch::Sender<Cards>, mut news: io::Result<News>) {
+async fn follow(
+    tell: &watch::Sender<Cards>,
+    mut news: io::Result<News>,
+    mut open: impl FnMut() -> io::Result<News>,
+) {
     let mut wait = RETRY;
     // Kept over an error, so that no number is used twice.
     let mut stamp = 0;
     let mut is_told = false;
-    // When a list was still right.
-    let mut good = Instant::now();
+    // Since when the list that was told is known to be old.
+    let mut old_since = None;
     loop {
-        let error = match &mut news {
-            Ok(news) => {
+        let error = match news {
+            Ok(mut news) => {
                 news.reader.stamp = news.reader.stamp.max(stamp);
+                news.old_since = old_since;
                 let begin = Instant::now();
                 let Err(error) = news.follow(tell).await;
-                stamp = news.reader.stamp;
-                if news.has_read {
-                    good = Instant::now();
-                }
+                (stamp, old_since) = (news.reader.stamp, news.old_since);
                 if begin.elapsed() > LONGEST_RETRY {
                     (wait, is_told) = (RETRY, false);
                 }
                 error
             }
-            Err(error) => io::Error::from(error.kind()),
+            Err(error) => error,
         };
         if !is_told {
             log(&format!("cannot be read, trying again: {error}"));
             is_told = true;
         }
-        if good.elapsed() > LONGEST_RETRY {
-            tell.send_if_modified(|cards| cards.take().is_some());
-        }
+        take_back(tell, &mut old_since);
         sleep(wait).await;
         wait = (wait * 2).min(LONGEST_RETRY);
-        news = News::open();
+        news = open();
+    }
+}
+
+/// Called whenever the list is old. After a minute, nobody knows any more who is at home.
+fn take_back(tell: &watch::Sender<Cards>, old_since: &mut Option<Instant>) {
+    if old_since.get_or_insert_with(Instant::now).elapsed() > TRUST {
+        tell.send_if_modified(|cards| cards.take().is_some());
     }
 }
 
@@ -208,9 +231,12 @@ struct News {
     socket: AsyncFd<Socket>,
     buffer: Vec<u8>,
     reader: Reader,
-    has_read: bool,
     /// The last `take` left something there.
     has_more: bool,
+    /// Some messages were lost, and not all that was there before has been taken yet. Until then
+    /// the kernel drops further ones without a word.
+    is_lost: bool,
+    old_since: Option<Instant>,
 }
 
 impl News {
@@ -228,8 +254,9 @@ impl News {
                 is_old: true,
                 ..Reader::default()
             },
-            has_read: false,
             has_more: false,
+            is_lost: false,
+            old_since: None,
         })
     }
 
@@ -238,11 +265,12 @@ impl News {
         loop {
             let begin = Instant::now();
             if !self.reader.is_asking() && self.reader.is_old {
-                self.ask()?;
+                take_back(tell, &mut self.old_since);
+                self.ask_anew().await?;
             }
             while self.reader.is_asking() {
                 if let Some(list) = self.take()? {
-                    self.has_read = true;
+                    self.old_since = None;
                     say(tell, list);
                 } else if self.reader.is_asking() {
                     match timeout(ANSWER, self.ready()).await {
@@ -283,6 +311,14 @@ impl News {
         Ok(())
     }
 
+    async fn ask_anew(&mut self) -> io::Result<()> {
+        while self.is_lost {
+            self.ready().await?;
+            self.take()?;
+        }
+        self.ask()
+    }
+
     fn ask(&mut self) -> io::Result<()> {
         let question = self.reader.ask();
         self.socket.get_ref().0.ask(&question)
@@ -307,11 +343,15 @@ impl News {
             let length = match self.socket.get_ref().0.receive(&mut self.buffer) {
                 Ok(Received::Messages(length)) => length,
                 Ok(Received::Lost) => {
+                    self.is_lost = true;
                     self.reader.lose();
                     continue;
                 }
                 Ok(Received::TooLong) => return Err(io::ErrorKind::InvalidData.into()),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(list),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.is_lost = false;
+                    return Ok(list);
+                }
                 Err(error) => return Err(error),
             };
             for message in messages(&self.buffer[..length]) {
@@ -368,7 +408,7 @@ struct Reader {
     is_torn: bool,
     links: Vec<Link>,
     addresses: Vec<Own>,
-    routes: Vec<(u32, Network)>,
+    routes: Vec<Route>,
     /// Counts all that was away. So no two things ever have the same number, also a card or
     /// an address that comes back after it was forgotten here.
     stamp: u64,
@@ -485,7 +525,12 @@ impl Reader {
         match (message.kind, self.asked) {
             (NEW_LINK, Some(GET_LINK)) => self.links.extend(link(body)),
             (NEW_ADDRESS, Some(GET_ADDRESS)) => self.addresses.extend(own(body)),
-            (NEW_ROUTE, Some(GET_ROUTE)) => self.routes.extend(route(body)),
+            (NEW_ROUTE, Some(GET_ROUTE)) => {
+                self.routes.extend(route(body));
+                if self.routes.len() > MOST_ROUTES {
+                    return Err(io::Error::other("too many routes for a home"));
+                }
+            }
             (DONE, Some(GET_LINK)) => return Ok(Next::Ask(self.question(GET_ADDRESS))),
             (DONE, Some(GET_ADDRESS)) => return Ok(Next::Ask(self.question(GET_ROUTE))),
             (DONE, _) => {
@@ -599,6 +644,7 @@ impl Reader {
                     up: *up,
                     addresses: Vec::new(),
                     networks: Vec::new(),
+                    elsewhere: Vec::new(),
                 })
             })
             .collect();
@@ -616,11 +662,14 @@ impl Reader {
                 });
             }
         }
-        for (index, network) in std::mem::take(&mut self.routes) {
-            if let Some(card) = cards.iter_mut().find(|card| card.index == index) {
-                card.networks.push(network);
+        let routes = std::mem::take(&mut self.routes);
+        for route in routes.iter().filter(|route| route.is_home_sized()) {
+            let is = |card: &&mut Card| Some(card.index) == route.card;
+            if let Some(card) = cards.iter_mut().find(is) {
+                card.networks.push(route.network);
             }
         }
+        let local: HashSet<u32> = cards.iter().filter(|c| c.local).map(|c| c.index).collect();
         for card in &mut cards {
             // The lasting ones first, and the networks that we have an address in.
             card.addresses
@@ -635,12 +684,37 @@ impl Reader {
                 .sort_by_key(|network| !own.iter().any(|own| network.has(own.address)));
             card.networks.truncate(MOST_NETWORKS);
             card.networks.sort_unstable();
+            if card.local {
+                find_elsewhere(card, &routes, &local);
+            }
         }
         // A computer with many containers has many cards, but few of its own.
         cards.sort_by_key(|card| (!card.local, card.index));
         cards.truncate(MOST_CARDS);
         cards.sort_unstable_by_key(|card| card.index);
         cards
+    }
+}
+
+/// What lies in a network of this card, and leads neither there nor to another local card. That
+/// one has it in its own list.
+fn find_elsewhere(card: &mut Card, routes: &[Route], local: &HashSet<u32>) {
+    let index = Some(card.index);
+    let own: Vec<_> = routes.iter().filter(|route| route.card == index).collect();
+    let is_local = |route: &&Route| route.card.is_some_and(|card| local.contains(&card));
+    for other in routes.iter().filter(|route| !is_local(route)) {
+        // If there is a still more exact one of ours in it, that part is given up. So nobody gets
+        // in who should not.
+        if own.iter().any(|own| other.goes_before(own)) {
+            card.elsewhere.push(other.network);
+        }
+    }
+    card.elsewhere.sort_unstable();
+    card.elsewhere.dedup();
+    // What does not fit cannot be left out. The network that it lies in goes instead.
+    let rest = card.elsewhere.len().min(MOST_NETWORKS);
+    for over in card.elsewhere.split_off(rest) {
+        card.networks.retain(|network| !network.has(over.address));
     }
 }
 
@@ -663,13 +737,13 @@ fn leads_elsewhere(name: &str) -> bool {
     }
 }
 
-/// An ordinary card says nothing, and Wi-Fi says so. Others are modems (`wwan`), tunnels
-/// (`l2tpeth`), Bluetooth and whatever comes.
+/// An ordinary card says nothing. Wi-Fi says so, and in some kernels a port of a built-in switch.
+/// Others are modems (`wwan`), tunnels (`l2tpeth`), Bluetooth and whatever comes.
 fn is_special(uevent: &str) -> bool {
     let mut kinds = uevent
         .lines()
         .filter_map(|line| line.strip_prefix("DEVTYPE="));
-    kinds.any(|kind| kind != "wlan")
+    kinds.any(|kind| !matches!(kind, "wlan" | "dsa"))
 }
 
 /// By the kernel's kind: tunnels can call themselves Ethernet too. What is not known is not
@@ -745,7 +819,6 @@ fn link(body: &[u8]) -> Option<Link> {
         leads_elsewhere: false,
     };
     let mut is_elsewhere = false;
-    let mut is_whole = false;
     for (kind, value) in parts(body.get(16..)?) {
         match kind {
             3 => link.name = text(value)?,
@@ -760,16 +833,17 @@ fn link(body: &[u8]) -> Option<Link> {
             }
             // The card below is in another network namespace, and its number means nothing.
             37 => is_elsewhere = true,
-            47 => (link.ups, is_whole) = (word(value)?, true),
+            // After each search for Wi-Fi networks, some kernels send a message with little more
+            // than the name and this. It must not look as if the link had been away.
+            11 => return None,
+            47 => link.ups = word(value)?,
             _ => {}
         }
     }
     if is_elsewhere {
         link.below = None;
     }
-    // After each search for Wi-Fi networks, some kernels send a message with little more than the
-    // name. It must not look as if the link had been away.
-    is_whole.then_some(link)
+    Some(link)
 }
 
 fn own(body: &[u8]) -> Option<Own> {
@@ -797,36 +871,66 @@ fn own(body: &[u8]) -> Option<Own> {
     })
 }
 
-/// A network that is reached without a router, and its card.
-fn route(body: &[u8]) -> Option<(u32, Network)> {
+/// Which way packets take to a network. Not the default route: every other one goes before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Route {
+    network: Network,
+    /// `None` over a router, into a tunnel, or nowhere.
+    card: Option<u32>,
+    /// Of two that are the same otherwise, the kernel takes the lower one.
+    metric: u32,
+}
+
+fn route(body: &[u8]) -> Option<Route> {
     let (family, length) = (*body.first()?, *body.get(1)?);
-    let is_unicast = *body.get(7)? == 1;
+    let mut is_direct = *body.get(7)? == 1;
     // Only remembered for one far end. Not a route that somebody made.
     let is_cached = u32::from_ne_bytes(number(body, 8)?) & 0x200 != 0;
     let mut table = u32::from(*body.get(4)?);
-    let (mut address, mut index) = (None, None);
+    let (mut address, mut index, mut metric) = (None, None, 0);
     for (kind, value) in parts(body.get(12..)?) {
         match kind {
             1 => address = ip(family, value),
             4 => index = word(value),
             // A router, in one of the ways to say so, or several of them. Or it goes into a tunnel.
-            5 | 9 | 18 | 21 | 22 | 30 => return None,
+            5 | 9 | 18 | 21 | 22 | 30 => is_direct = false,
+            6 => metric = word(value)?,
             15 => table = word(value)?,
             _ => {}
         }
     }
     let address = address?;
     let is_no_home = match address {
-        IpAddr::V4(address) => length < SHORTEST_IPV4 || address.is_multicast(),
-        IpAddr::V6(address) => {
-            length < SHORTEST_IPV6 || address.is_multicast() || address.is_unicast_link_local()
-        }
+        IpAddr::V4(address) => address.is_multicast(),
+        IpAddr::V6(address) => address.is_multicast() || address.is_unicast_link_local(),
     };
     // 254 is the table for what is not otherwise ruled.
-    if !is_unicast || is_cached || table != 254 || is_no_home {
+    if is_cached || table != 254 || length == 0 || is_no_home {
         return None;
     }
-    Some((index?, Network { address, length }))
+    Some(Route {
+        network: Network { address, length },
+        card: index.filter(|_| is_direct),
+        metric,
+    })
+}
+
+impl Route {
+    fn is_home_sized(&self) -> bool {
+        self.network.length
+            >= match self.network.address {
+                IpAddr::V4(_) => SHORTEST_IPV4,
+                IpAddr::V6(_) => SHORTEST_IPV6,
+            }
+    }
+
+    /// Whether packets to some addresses of `other` go this way instead.
+    fn goes_before(&self, other: &Self) -> bool {
+        let (ours, theirs) = (&self.network, &other.network);
+        theirs.has(ours.address)
+            && (ours.length > theirs.length
+                || ours.length == theirs.length && self.metric <= other.metric)
+    }
 }
 
 #[cfg(test)]
