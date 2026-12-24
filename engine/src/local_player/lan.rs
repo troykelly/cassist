@@ -122,6 +122,37 @@ struct Timing {
     /// For how long the clock must have gone on without a jump before that. Otherwise,
     /// one that is years ahead for a moment would lock devices out.
     steady: Duration,
+    /// The same before a start replaces a certificate that seems to have ended.
+    settled: Duration,
+}
+
+/// Notices if the clock jumps, by the time since the computer started, which goes on
+/// while it sleeps.
+#[derive(Default)]
+struct Clock {
+    /// The clock and that time when both were first seen, or since the last jump.
+    since: Option<(u64, Duration)>,
+    has_jumped: bool,
+}
+
+impl Clock {
+    /// Looks at both now. Returns for how long they have gone on together.
+    fn look(&mut self, now: u64, up: Duration) -> Duration {
+        const JUMP: u64 = 60 * 60;
+        // Before this it was never set, so its first jump is none.
+        if now < EARLIEST_CLOCK {
+            return Duration::ZERO;
+        }
+        if let Some((then, start)) = self.since {
+            let passed = up.saturating_sub(start);
+            if now.abs_diff(then + passed.as_secs()) <= JUMP {
+                return passed;
+            }
+            self.has_jumped = true;
+        }
+        self.since = Some((now, up));
+        Duration::ZERO
+    }
 }
 
 const TIMING: Timing = Timing {
@@ -130,8 +161,9 @@ const TIMING: Timing = Timing {
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
     look_again: Duration::from_secs(60),
-    look_at_certificate: Duration::from_secs(60 * 60),
-    steady: Duration::from_secs(24 * 60 * 60),
+    look_at_certificate: Duration::from_secs(24 * 60 * 60),
+    steady: Duration::from_secs(20 * 60 * 60),
+    settled: Duration::from_secs(10 * 60),
 };
 
 /// Failures that can end without the owner. All others wait for a restart.
@@ -165,6 +197,8 @@ struct System {
     try_again: fn(&Path, &dyn Fn() -> bool) -> Trial,
     /// The clock, in Unix seconds. `None` if it is before 1970.
     now: fn() -> Option<u64>,
+    /// Since the computer started, with the time that it slept.
+    up: fn() -> Duration,
 }
 
 const SYSTEM: System = System {
@@ -172,6 +206,10 @@ const SYSTEM: System = System {
     try_limits: |ffmpeg| try_limits(ffmpeg, CHECK_LIMIT),
     try_again: |ffmpeg, give_up| try_limits_again(ffmpeg, LATER_CHECK_LIMIT, give_up),
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
+    up: || {
+        let clock = nix::time::ClockId::CLOCK_BOOTTIME;
+        clock.now().map_or(Duration::ZERO, Duration::from)
+    },
 };
 
 enum Source {
@@ -262,6 +300,7 @@ pub(super) struct Lan {
     /// The owner's own name for this engine, with its certificate, for every start of the
     /// service.
     web: Arc<WebName>,
+    clock: Arc<Mutex<Clock>>,
 }
 
 type Claimed = Result<Arc<Folder>, &'static str>;
@@ -463,6 +502,7 @@ impl Lan {
             ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
             web: Arc::default(),
+            clock: Arc::default(),
         }
     }
 
@@ -778,6 +818,7 @@ impl Lan {
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
         let web = Arc::clone(&self.web);
+        let (clock, settled) = (Arc::clone(&self.clock), self.timing.settled);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // Before the store saves the address. It may be mistyped, or systemd
@@ -800,6 +841,16 @@ impl Lan {
                 listener()
             };
             let folder = claimed.unwrap_or_else(|| unclaimed(&state, owner))?;
+            // A clock that jumped for a moment must not cost devices the certificate that
+            // is still right for them. It is tried again soon.
+            let now = (system.now)().unwrap_or(0);
+            let is_unsettled = {
+                let mut clock = lock(&clock);
+                clock.look(now, (system.up)()) < settled && clock.has_jumped
+            };
+            if is_unsettled && folder.has_ended(address.ip(), now) {
+                return Err(CLOCK_WRONG);
+            }
             open(folder, address, system.now, &player, web, listener, &log)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
@@ -851,19 +902,12 @@ impl Lan {
     /// Renews the certificate for paired devices long before it ends, from the same key
     /// and without ending a connection. Never returns: a failure is tried again.
     async fn keep_certificate(&self, service: &LocalService, folder: Arc<Folder>) -> &'static str {
-        const JUMP: u64 = 60 * 60;
         let mut said = None;
-        let mut steady_since = ((self.system.now)().unwrap_or(0), Instant::now());
         loop {
             sleep(self.timing.look_at_certificate).await;
             let now = (self.system.now)().unwrap_or(0);
-            let (then, passed) = (steady_since.0, steady_since.1.elapsed());
-            // Also after the computer slept, which only costs this wait again.
-            if now.abs_diff(then + passed.as_secs()) > JUMP {
-                steady_since = (now, Instant::now());
-                continue;
-            }
-            if passed < self.timing.steady || !Folder::is_due(service.certificate_until(), now) {
+            let steady = lock(&self.clock).look(now, (self.system.up)());
+            if steady < self.timing.steady || !Folder::is_due(service.certificate_until(), now) {
                 continue;
             }
             let (folder, address) = (Arc::clone(&folder), service.local_addr().ip());

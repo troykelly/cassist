@@ -17,9 +17,11 @@ installer. Nothing calls `Acme::start` outside of tests.
 - The own certificate is valid for 800 days, begins 7 days in the past, and is made again
   from the same key with 200 days left, also while the service runs. Home Assistant and
   the app check the dates by their own clocks. Macs refuse more than 825 days. While it
-  runs, the clock must have gone on for a day without a jump before that. **Not solved:** a
-  computer that starts with a clock that is wrong by years makes a certificate that others
-  refuse, until its clock is right.
+  runs, the clock must have gone on for 20 hours without a jump before that. If the clock
+  jumps so far that the certificate seems to have ended, the service stops, and makes
+  another one only after 10 minutes without a jump. **Not solved:** a computer that starts
+  with a clock that is wrong by years makes a certificate that others refuse, until its
+  clock is right.
 - A new certificate counts from the next handshake on. No connection ends for it.
 - A certificate for the name stays in use when it has expired. The browser says so. The
   clock of the engine may be the one that is wrong.
@@ -27,7 +29,8 @@ installer. Nothing calls `Acme::start` outside of tests.
 
 `PlainHttp` answers on the port without encryption. It sends `GET` and `HEAD` on to HTTPS,
 without what follows a question mark, and refuses everything else before its body is
-read. There is no `Strict-Transport-Security`: it would take away the way past a warning
+read. It has a thread of its own, so that a flood there does not slow the listener for
+paired devices. One device at home can block this port, but not HTTPS. There is no `Strict-Transport-Security`: it would take away the way past a warning
 in a home whose certificate has expired.
 
 ## What happens without internet
@@ -68,14 +71,18 @@ its address changes. Only private addresses: 10/8, 172.16/12, 192.168/16 and fd0
 - It remembers the number and the value of what it wrote, and removes only that. A record
   of somebody else is never changed. It is shown as `conflict`.
 - Removing the name, another name, or turning this off removes the record too. The token is
-  kept so long. If the provider refuses the token, or refuses six times, the record is
-  listed in `leftBehind`, for the owner to delete. An outage does not count as a refusal.
+  kept so long. If the provider refuses six times, or refuses the token and nobody can
+  enter a new one, the record is listed in `leftBehind`, for the owner to delete. An outage
+  does not count as a refusal.
+- If the computer has no private address any more, the record is removed: the old address
+  may belong to another device soon.
 
 ## Secrets
 
 `web.json` holds the token and all keys, with the mode 0600, in the folder that `Parts`
 names. It is not in a backup of the player. Answers, errors and `Debug` never hold a
-secret or any text that a server sent. After `remove`, the token stays until the last
+secret or any text that a server sent, except the value of a `conflict`, which can only
+be an address or a name. After `remove`, the token stays until the last
 record is gone or left behind. A key that is pasted with a root certificate is not kept.
 
 **A token of Cloudflare cannot be limited to one record,**
@@ -98,11 +105,13 @@ with [Pebble](https://github.com/letsencrypt/pebble), which shares no code with 
 
 | | Without a name | With a certificate |
 | --- | --- | --- |
+| Threads | one that sleeps | the same |
 | Wake-ups | none, not even a timer | one an hour, because the clock can jump |
 | Requests | none | at most 8 a day (counted by a test) |
-| Writes to disk | none | at most 4 a day (counted by a test) |
-| A handshake | one lock and one comparison more | the same |
+| Writes to disk | none | none on a day without news (counted by a test) |
+| A handshake at the IP address | one lock and one comparison more | the same |
 
-Nothing here touches the sound. Not measured: memory, and the size of the program.
+The service looks at its own certificate once a day. Nothing here touches the sound. Not
+measured: memory, and the size of the program.
 
 **Not tested:** a real authority, a real Cloudflare account, and a real router.

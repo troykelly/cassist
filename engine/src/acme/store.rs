@@ -116,7 +116,8 @@ pub(super) struct Order {
 pub(super) struct RenewalInfo {
     pub(super) start: u64,
     pub(super) end: u64,
-    /// When to ask again.
+    /// When to ask again. Not stored, so a start asks once.
+    #[serde(skip)]
     pub(super) check: u64,
 }
 

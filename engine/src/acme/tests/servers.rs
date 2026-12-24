@@ -101,6 +101,8 @@ pub(super) struct Inner {
     pub(super) dns_lags: usize,
     /// Says over UDP only that the answer is too long for that.
     pub(super) dns_cuts: bool,
+    /// The token may write only proofs.
+    pub(super) refuses_addresses: bool,
     /// Every question reaches the router's resolver, whomever it is for.
     pub(super) dns_is_in_the_way: bool,
     /// Every name without a record of its own leads there.
@@ -177,6 +179,7 @@ impl Servers {
                 now: NOW,
                 dns_lags: 0,
                 dns_cuts: false,
+                refuses_addresses: false,
                 dns_is_in_the_way: false,
                 wildcard: None,
                 http: None,
@@ -595,6 +598,9 @@ impl Servers {
                 let body: Value = serde_json::from_slice(body).unwrap();
                 let text = |name: &str| body[name].as_str().unwrap().to_owned();
                 assert!(text("name").ends_with(zone));
+                if inner.refuses_addresses && text("type") != "TXT" {
+                    return answer(403, &json!({"success": false}));
+                }
                 inner.counter += 1;
                 let entry = Entry {
                     id: format!("record{}", inner.counter),

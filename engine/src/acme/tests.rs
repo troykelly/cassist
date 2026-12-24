@@ -958,11 +958,19 @@ fn says_which_records_it_had_to_leave_behind() {
             worker.look().await;
         }
         assert!(worker.describe().cleaning_up);
+        // Neither is an outage at the provider.
+        home.servers.is_dead.store(false, Ordering::SeqCst);
+        for _ in 0..8 {
+            home.servers.say("DELETE", plain(503, ""));
+            home.wait(2 * DAY);
+            worker.look().await;
+        }
+        assert!(worker.describe().cleaning_up);
         // The pauses count also without a name.
         assert!(worker.next(home.clock.load(Ordering::SeqCst)).is_some());
         home.servers.is_dead.store(false, Ordering::SeqCst);
         for _ in 0..6 {
-            home.servers.say("DELETE", plain(500, ""));
+            home.servers.say("DELETE", plain(409, "{}"));
             home.wait(2 * DAY);
             worker.look().await;
         }
@@ -1123,6 +1131,132 @@ fn a_file_that_nobody_can_read_is_kept_and_told() {
     assert_eq!(state(&worker), "working");
 }
 
+/// What a look leaves to do must lie ahead, or the thread would wake every second.
+fn assert_sleeps(home: &Home, worker: &Worker, what: &str) {
+    let now = home.clock.load(Ordering::SeqCst);
+    let next = worker.next(now).unwrap_or(u64::MAX);
+    assert!(next > now + 30, "{what}: {next} at {now}");
+}
+
+#[test]
+fn never_wakes_up_for_something_that_may_not_be_done() {
+    block_on(async {
+        // The removal of the proof is told to wait, longer than the next try.
+        let home = Home::new();
+        let mut worker = home.worker();
+        worker.set(home.request()).unwrap();
+        home.servers.lock().dns_lags = usize::MAX;
+        home.servers
+            .say("DELETE", problem(429, "", "Retry-After: 7200\r\n"));
+        worker.look().await;
+        assert_eq!(code(&worker), Some("dns_slow"));
+        for _ in 0..12 {
+            assert_sleeps(&home, &worker, "blocked");
+            let next = worker.describe().next_try.unwrap() / 1000;
+            assert!(next > home.clock.load(Ordering::SeqCst));
+            home.wait(5 * MINUTE);
+            worker.look().await;
+        }
+        assert_eq!(home.servers.count("DELETE"), 1);
+
+        // Also for a renewal that is due just then.
+        let home = Home::new();
+        let mut worker = home.ready().await;
+        home.wait(70 * DAY);
+        worker.stored.provider_blocked = home.clock.load(Ordering::SeqCst) + HOUR;
+        worker.look().await;
+        assert_sleeps(&home, &worker, "renewal");
+        home.wait(HOUR);
+        worker.look().await;
+        assert_eq!(home.servers.lock().orders.len(), 2);
+
+        // And for an address that may not be written any more.
+        let home = Home::new();
+        let mut worker = with_address(&home).await;
+        worker.address = "192.168.1.33".parse().unwrap();
+        home.servers.say("GET /cf/zones", plain(500, ""));
+        worker.look().await;
+        assert!(worker.describe().address_problem.is_some());
+        worker.address = "169.254.7.7".parse().unwrap();
+        for _ in 0..3 {
+            home.wait(DAY);
+            worker.look().await;
+            assert_sleeps(&home, &worker, "address");
+        }
+        // The old one may belong to another device by now.
+        assert!(addresses(&home).is_empty());
+    });
+}
+
+#[test]
+fn knows_its_own_records_and_only_those() {
+    block_on(async {
+        // One that had to stay, and then the name is set up again.
+        for moved in [false, true] {
+            let home = Home::new();
+            let mut worker = with_address(&home).await;
+            worker.remove().unwrap();
+            home.servers.say("GET /cf/zones", problem(403, "", ""));
+            worker.look().await;
+            assert_eq!(worker.describe().left_behind.len(), 1);
+            if moved {
+                worker.address = "192.168.1.33".parse().unwrap();
+            }
+            worker.set(with_record(&home)).unwrap();
+            worker.look().await;
+            worker.look().await;
+            let view = worker.describe();
+            assert_eq!(view.address_problem, None);
+            assert!(view.left_behind.is_empty() && view.conflict.is_none());
+            assert_eq!(addresses(&home), [("A".into(), view.address.unwrap())]);
+            worker.remove().unwrap();
+            worker.look().await;
+            assert!(addresses(&home).is_empty());
+        }
+
+        // The provider refused ours, and the owner makes it himself.
+        let home = Home::new();
+        let mut worker = home.worker();
+        worker.set(with_record(&home)).unwrap();
+        home.servers.lock().refuses_addresses = true;
+        worker.look().await;
+        let problem = worker.describe().address_problem.unwrap();
+        assert_eq!(problem.code, "token_refused");
+        home.servers.lock().refuses_addresses = false;
+        home.servers.lock().records.push(servers::Entry {
+            id: "theirs".into(),
+            name: NAME.into(),
+            kind: "A".into(),
+            content: "192.168.1.20".into(),
+        });
+        for _ in 0..3 {
+            home.wait(2 * DAY);
+            worker.look().await;
+        }
+        assert_eq!(worker.describe().address_problem, None);
+        worker.remove().unwrap();
+        worker.look().await;
+        assert_eq!(addresses(&home).len(), 1, "it is his");
+    });
+}
+
+#[test]
+fn trying_again_repairs_a_record_that_somebody_deleted() {
+    block_on(async {
+        let home = Home::new();
+        let mut worker = with_address(&home).await;
+        home.servers.lock().records.clear();
+        worker.look().await;
+        assert!(addresses(&home).is_empty(), "nobody looks all the time");
+        worker.retry().unwrap();
+        worker.look().await;
+        assert_eq!(addresses(&home).len(), 1);
+        worker.remove().unwrap();
+        worker.look().await;
+        assert!(addresses(&home).is_empty());
+    });
+}
+
 /// By counting, because time says little on a busy computer.
 #[test]
 fn does_nothing_when_there_is_nothing_to_do() {
@@ -1145,7 +1279,7 @@ fn does_nothing_when_there_is_nothing_to_do() {
             worker.look().await;
             writes += usize::from(std::mem::replace(&mut last, written(&home)) != last);
         }
-        assert!(writes <= 4, "{writes} writes a day");
+        assert_eq!(writes, 0, "writes a day");
         // The directory, and the question itself.
         let asked = home.servers.count("") - asked;
         assert!(asked <= 8, "{asked} requests a day");

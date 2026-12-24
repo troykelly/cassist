@@ -13,6 +13,7 @@ use crate::acme::{
 use hyper::{Method, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
+use std::sync::{Mutex, PoisonError};
 use url::Url;
 
 pub(super) const KIND: Kind = Kind {
@@ -34,6 +35,7 @@ pub(super) const KIND: Kind = Kind {
             https,
             base: base.unwrap_or(API).to_owned(),
             token: values.get("token").cloned().unwrap_or_default(),
+            known: Mutex::default(),
         })
     },
 };
@@ -46,6 +48,8 @@ struct Cloudflare {
     https: Https,
     base: String,
     token: Hidden,
+    /// The last name, and the path of its records.
+    known: Mutex<Option<(String, String)>>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +129,10 @@ impl Cloudflare {
 
     /// The path of the records of the zone that `name` is in.
     async fn records(&self, name: &str) -> Result<String, Failure> {
+        let known = || self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, path)) = known().as_ref().filter(|(known, _)| known == name) {
+            return Ok(path.clone());
+        }
         for candidate in parents(name).filter(|name| !name.starts_with('_')) {
             let found: Option<Vec<Zone>> = self
                 .call(Method::GET, "/zones", &[("name", candidate)], None)
@@ -137,7 +145,9 @@ impl Cloudflare {
             // Two accounts can have the same one, but only one is in use.
             zones.sort_by_key(|zone| zone.status != "active");
             if let Some(zone) = zones.first() {
-                return Ok(format!("/zones/{}/dns_records", zone.id));
+                let path = format!("/zones/{}/dns_records", zone.id);
+                *known() = Some((name.to_owned(), path.clone()));
+                return Ok(path);
             }
         }
         Err(Code::ZoneNotFound.into())
@@ -174,6 +184,7 @@ fn check(reply: &Reply, is_first: bool) -> Result<(), Failure> {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Code::TokenRefused,
         // Its answer to a token that does not even look like one.
         StatusCode::BAD_REQUEST if is_first => Code::TokenRefused,
+        status if status.is_client_error() => Code::ProviderRefused,
         _ => Code::ProviderFailed,
     };
     Err(code.into())

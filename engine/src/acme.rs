@@ -23,8 +23,8 @@ use self::{
     jose::{encode, AccountKey},
     problem::{Code, Failure},
     store::{
-        Address, Authority, Certificate, Failures, Key, Left, Leftover, Record, Settings, Store,
-        Stored,
+        Address, Authority, Certificate, Failures, Key, Left, Leftover, Record, RenewalInfo,
+        Settings, Store, Stored,
     },
 };
 pub use self::{
@@ -278,6 +278,7 @@ enum Command {
 pub struct Acme {
     commands: Option<mpsc::Sender<Command>>,
     view: Arc<Mutex<View>>,
+    address: Mutex<IpAddr>,
     ended: blocking::Receiver<()>,
 }
 
@@ -307,6 +308,7 @@ impl Acme {
             .build()?;
         let (commands, waiting) = mpsc::channel(4);
         let (end, ended) = blocking::channel();
+        let address = Mutex::new(parts.address);
         let worker = Worker::open(parts, world);
         let view = Arc::clone(&worker.view);
         std::thread::Builder::new()
@@ -319,6 +321,7 @@ impl Acme {
         Ok(Self {
             commands: Some(commands),
             view,
+            address,
             ended,
         })
     }
@@ -351,6 +354,10 @@ impl Acme {
 
     /// This computer has another address now. Its record in the DNS follows.
     pub async fn set_address(&self, address: IpAddr) -> Result<View, Refused> {
+        // The same one again must not end an attempt.
+        if std::mem::replace(&mut *lock(&self.address), address) == address {
+            return Ok(self.view());
+        }
         self.ask(|answer| Command::Address(address, answer)).await
     }
 
@@ -419,7 +426,10 @@ struct Worker {
     address: IpAddr,
     view: Arc<Mutex<View>>,
     world: World,
+    last_provider: Mutex<Option<LastProvider>>,
 }
+
+type LastProvider = (&'static str, store::Values, Arc<dyn provider::Provider>);
 
 impl Worker {
     fn open(parts: Parts, world: World) -> Self {
@@ -435,6 +445,7 @@ impl Worker {
             address: parts.address,
             view: Arc::default(),
             world,
+            last_provider: Mutex::default(),
         };
         match &worker.stored.settings {
             Some(settings) => {
@@ -468,6 +479,7 @@ impl Worker {
                 Command::Dismiss(id, answer) => (self.dismiss(&id), answer),
                 Command::Address(address, answer) => {
                     self.address = address;
+                    self.stored.address_failures = Failures::default();
                     (Ok(()), answer)
                 }
             };
@@ -500,6 +512,7 @@ impl Worker {
 
     /// Does everything that is due. Returns in how many seconds to look again.
     async fn look(&mut self) -> u64 {
+        *lock(&self.last_provider) = None;
         if self.now().is_none() {
             self.publish();
             return times::MINUTE;
@@ -507,9 +520,9 @@ impl Worker {
         self.look_at_certificate().await;
         self.step = None;
         self.publish();
-        // After it, because an attempt that goes on may still need its record.
-        self.clean_up().await;
         self.look_at_address().await;
+        // Last, because the others may still need a record, or leave one to remove.
+        self.clean_up().await;
         self.publish();
         let Some(now) = self.now() else {
             return times::MINUTE;
@@ -532,8 +545,12 @@ impl Worker {
             let check = current.renewal.map_or(now, |info| info.check);
             times::renewal(current).min(check.max(now + times::MINUTE))
         });
-        let certificate = waiting(&stored.failures).or(renewal);
-        let address = waiting(&stored.address_failures).map(|next| next.max(blocked));
+        let is_dns = stored.settings.as_ref().map(|now| now.method) == Some(Method::Dns);
+        // Nothing is tried before the provider may be asked again.
+        let after = |at: u64| if is_dns { at.max(blocked) } else { at };
+        let certificate = waiting(&stored.failures).or(renewal).map(after);
+        let address = waiting(&stored.address_failures).filter(|_| self.wants_address());
+        let address = address.map(|next| next.max(blocked));
         let blocked = Some(blocked).filter(|at| !times::is_reached(*at, now));
         let all = certificate.into_iter().chain(address).chain(blocked);
         all.chain(removals).min()
@@ -632,10 +649,14 @@ impl Worker {
             current.renewal.unwrap_or_default()
         });
         info.check = info.check.clamp(now + 6 * times::HOUR, now + times::DAY);
+        let window = |info: RenewalInfo| (info.start, info.end);
+        let is_new = current.renewal.map(window) != Some(window(info));
         if let Some(certificate) = &mut self.stored.certificate {
             certificate.renewal = Some(info);
         }
-        let _ = self.store.save(&mut self.stored);
+        if is_new {
+            let _ = self.store.save(&mut self.stored);
+        }
     }
 
     fn enter(&mut self, step: &'static str) {
@@ -643,17 +664,27 @@ impl Worker {
         self.publish();
     }
 
+    /// The same one for everything in one look, so that it finds the zone only once.
     fn provider(
         &self,
         id: Option<&str>,
         values: &store::Values,
-    ) -> Result<Box<dyn provider::Provider>, Failure> {
+    ) -> Result<Arc<dyn provider::Provider>, Failure> {
         let kind = id.and_then(provider::find).ok_or(Code::ProviderFailed)?;
+        let mut last = lock(&self.last_provider);
+        if let Some((id, own, provider)) = last.as_ref() {
+            if *id == kind.id && own == values {
+                return Ok(Arc::clone(provider));
+            }
+        }
         let (base, root) = match &self.world.provider {
             Some((base, root)) => (Some(base.as_str()), Some(root.as_str())),
             None => (None, None),
         };
-        Ok((kind.make)(values, Https::new(root)?, base))
+        let provider: Arc<dyn provider::Provider> =
+            (kind.make)(values, Https::new(root)?, base).into();
+        *last = Some((kind.id, values.clone(), Arc::clone(&provider)));
+        Ok(provider)
     }
 
     /// Whether the proof could be written, and where. Before anything is ordered, so
@@ -928,6 +959,9 @@ impl Worker {
         let id = self.remove_later(settings, record.clone(), None, true)?;
         self.save()?;
         let added = provider.add(&record).await;
+        if matches!(&added, Err(failure) if failure.code.is_refusal()) {
+            self.stored.leftovers.retain(|note| note.id != id);
+        }
         let number = self.heard(added)?;
         let leftovers = &mut self.stored.leftovers;
         if let Some(note) = leftovers.iter_mut().find(|note| note.id == id) {
@@ -1069,15 +1103,16 @@ impl Worker {
                 }
                 Err(failure) => {
                     one.failures += 1;
-                    let is_answer = !matches!(
-                        failure.code,
-                        Code::NoInternet | Code::ClockWrong | Code::RateLimited
-                    );
-                    one.refusals += u32::from(is_answer);
+                    // An outage is no refusal, however long it lasts.
+                    one.refusals += u32::from(failure.code.is_refusal());
                     one.next = now + times::pause(one.failures, random(), None);
-                    // With such a token, no later try could work.
-                    matches!(failure.code, Code::TokenRefused | Code::ZoneNotFound)
-                        || one.refusals >= MAX_REMOVALS
+                    let settings = self.stored.settings.as_ref();
+                    let may_get_token = settings
+                        .is_some_and(|now| now.provider.as_ref() == Some(&leftover.provider));
+                    // Without a new token, no later try could work.
+                    let is_hopeless =
+                        matches!(failure.code, Code::TokenRefused | Code::ZoneNotFound);
+                    (is_hopeless && !may_get_token) || one.refusals >= MAX_REMOVALS
                 }
             };
             if is_over {
@@ -1114,6 +1149,11 @@ impl Worker {
         }
     }
 
+    fn wants_address(&self) -> bool {
+        let settings = self.stored.settings.as_ref();
+        settings.is_some_and(|now| now.write_address) && self.private_address().is_some()
+    }
+
     /// Never a public one: everybody can look it up, and it may be reached from outside.
     fn private_address(&self) -> Option<IpAddr> {
         Some(self.address).filter(|address| match address {
@@ -1126,7 +1166,17 @@ impl Worker {
         let (Some(settings), Some(now)) = (self.stored.settings.clone(), self.now()) else {
             return;
         };
-        let Some(address) = self.private_address().filter(|_| settings.write_address) else {
+        if !settings.write_address {
+            return;
+        }
+        let Some(address) = self.private_address() else {
+            // The old one may soon belong to another device.
+            if self.stored.address.is_some() || self.stored.address_failures.count > 0 {
+                self.forget_address(&settings);
+                self.stored.conflict = None;
+                self.stored.address_failures = Failures::default();
+                let _ = self.store.save(&mut self.stored);
+            }
             return;
         };
         let wanted = Record {
@@ -1156,7 +1206,12 @@ impl Worker {
         let written = self.write_address(&settings, wanted).await;
         match self.heard(written) {
             Ok(()) => self.stored.address_failures = Failures::default(),
-            Err(failure) => note(&mut self.stored.address_failures, failure, now, None),
+            Err(failure) => {
+                // Without a connection, nobody was asked anything: an hour at most.
+                let is_offline = failure.code == Code::NoInternet;
+                let life = is_offline.then_some(20 * times::HOUR);
+                note(&mut self.stored.address_failures, failure, now, life);
+            }
         }
         let _ = self.store.save(&mut self.stored);
     }
@@ -1173,6 +1228,15 @@ impl Worker {
         let leftovers = self.stored.leftovers.iter();
         let leftovers = leftovers.filter(|one| Some(&one.provider) == settings.provider.as_ref());
         ours.extend(leftovers.map(|one| (one.record.clone(), one.number.clone())));
+        let left = self.stored.left_behind.iter();
+        let left: Vec<_> = left
+            .filter(|one| Some(&one.provider) == settings.provider.as_ref())
+            .cloned()
+            .collect();
+        ours.extend(
+            left.iter()
+                .map(|one| (one.record.clone(), one.number.clone())),
+        );
         let is_ours = |record: &Record, number: &str| {
             ours.iter().any(|(own, known)| {
                 own == record && known.as_deref().is_none_or(|known| known == number)
@@ -1190,14 +1254,34 @@ impl Worker {
                     let is_owners = !is_ours(&record, &found.number);
                     there = Some((found.number, is_owners));
                 } else if !is_ours(&record, &found.number) {
-                    self.stored.conflict = Some(record);
+                    // It is shown, so only what an address or a name can be.
+                    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b".:-_*".contains(&byte);
+                    let is_plain = record.value.len() <= 253 && record.value.bytes().all(plain);
+                    let value = if is_plain {
+                        record.value
+                    } else {
+                        String::new()
+                    };
+                    self.stored.conflict = Some(Record { value, ..record });
                     return Err(Code::NameInUse.into());
                 }
             }
         }
         let before = self.stored.address.take();
         if let Some(before) = before.filter(|one| !one.is_owners && one.record != wanted) {
-            self.remove_later(settings, before.record, before.number, !before.is_written)?;
+            let is_unsure = before.number.is_none();
+            self.remove_later(settings, before.record, before.number, is_unsure)?;
+        }
+        // The token works again, so what had to stay for this name can go now.
+        for one in left
+            .into_iter()
+            .filter(|one| one.record.name == wanted.name)
+        {
+            self.stored.left_behind.retain(|left| left.id != one.id);
+            if one.record != wanted {
+                let is_unsure = one.number.is_none();
+                self.remove_later(settings, one.record, one.number, is_unsure)?;
+            }
         }
         self.stored.leftovers.retain(|one| {
             one.record != wanted || Some(&one.provider) != settings.provider.as_ref()
@@ -1215,7 +1299,13 @@ impl Worker {
         });
         self.save()?;
         if !is_written {
-            let number = provider.add(&wanted).await?;
+            let added = provider.add(&wanted).await;
+            if matches!(&added, Err(failure) if failure.code.is_refusal()) {
+                // Whoever makes this record now, it was not us.
+                self.stored.address = None;
+                self.save()?;
+            }
+            let number = added?;
             if let Some(address) = &mut self.stored.address {
                 address.number = number;
                 address.is_written = true;
@@ -1280,6 +1370,7 @@ impl Worker {
             stored.conflict = None;
             stored.is_new = true;
             stored.settings = Some(settings);
+            worker.look_for_address_again();
         })?;
         if let Some(settings) = &self.stored.settings {
             let _ = self.web.set(&settings.name);
@@ -1290,8 +1381,15 @@ impl Worker {
     fn forget_address(&mut self, settings: &Settings) {
         let address = self.stored.address.take();
         if let Some(address) = address.filter(|address| !address.is_owners) {
-            let is_unsure = !address.is_written;
+            let is_unsure = address.number.is_none();
             let _ = self.remove_later(settings, address.record, address.number, is_unsure);
+        }
+    }
+
+    /// Somebody may have deleted it at the provider.
+    fn look_for_address_again(&mut self) {
+        if let Some(address) = &mut self.stored.address {
+            address.is_written = false;
         }
     }
 
@@ -1306,6 +1404,7 @@ impl Worker {
         self.change(|worker| {
             worker.stored.failures.next = 0;
             worker.stored.address_failures.next = 0;
+            worker.look_for_address_again();
         })
     }
 
@@ -1418,8 +1517,13 @@ impl Worker {
             valid_until: shown.map(|shown| milliseconds(shown.until)),
             last_renewal: shown.map(|shown| milliseconds(shown.issued)),
             next_renewal: self.current().map(times::renewal).map(milliseconds),
-            next_try: (stored.failures.count > 0)
-                .then(|| milliseconds(stored.failures.next.max(stored.failures.blocked))),
+            next_try: (stored.failures.count > 0).then(|| {
+                let next = stored.failures.next.max(stored.failures.blocked);
+                milliseconds(match settings.method {
+                    Method::Dns => next.max(stored.provider_blocked),
+                    Method::Http => next,
+                })
+            }),
             ..base
         }
     }

@@ -11,6 +11,7 @@ pub(super) enum Code {
     ZoneNotFound,
     NameInUse,
     NoPrivateAddress,
+    ProviderRefused,
     ProviderFailed,
     DnsSlow,
     CheckFailed,
@@ -32,13 +33,14 @@ pub struct Problem {
     pub next: &'static str,
 }
 
-const ALL: [Code; 17] = [
+const ALL: [Code; 18] = [
     Code::ClockWrong,
     Code::NoInternet,
     Code::TokenRefused,
     Code::ZoneNotFound,
     Code::NameInUse,
     Code::NoPrivateAddress,
+    Code::ProviderRefused,
     Code::ProviderFailed,
     Code::DnsSlow,
     Code::CheckFailed,
@@ -53,6 +55,14 @@ const ALL: [Code; 17] = [
 ];
 
 impl Code {
+    /// Whether the provider said clearly that nothing was done.
+    pub(super) fn is_refusal(self) -> bool {
+        matches!(
+            self,
+            Self::TokenRefused | Self::ZoneNotFound | Self::ProviderRefused
+        )
+    }
+
     pub(super) fn named(word: &str) -> Option<Self> {
         ALL.into_iter().find(|code| code.problem().code == word)
     }
@@ -88,6 +98,11 @@ impl Code {
                 "no_private_address",
                 "This computer has no private address, so none was written into the DNS.",
                 "Enter the address for this name yourself, in your router or at the DNS provider.",
+            ),
+            Self::ProviderRefused => (
+                "provider_refused",
+                "The DNS provider refused this entry.",
+                "Look at the provider's website whether something else uses this name.",
             ),
             Self::ProviderFailed => (
                 "provider_failed",

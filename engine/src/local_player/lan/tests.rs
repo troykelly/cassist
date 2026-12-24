@@ -23,6 +23,7 @@ const QUICK: Timing = Timing {
     look_again: Duration::from_millis(20),
     look_at_certificate: Duration::from_millis(20),
     steady: Duration::from_millis(100),
+    settled: Duration::from_millis(400),
 };
 const IMPATIENT: Timing = Timing {
     patience: Duration::from_millis(100),
@@ -1913,6 +1914,73 @@ fn renews_its_certificate_while_devices_are_connected() {
         .await;
     });
     assert_eq!(home.said.lines(), ["identity_key_created"]);
+}
+
+/// Home Assistant stops for good if a certificate begins in its future.
+#[test]
+fn a_clock_that_is_years_ahead_for_a_moment_costs_no_certificate() {
+    const DAY: u64 = 24 * 60 * 60;
+    static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let system = System {
+        now: || (SYSTEM.now)().map(|now| now + AHEAD.load(Ordering::SeqCst)),
+        ..FREE
+    };
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let (folder, log) = (home.scratch.0.clone(), Log::start(home.said.clone()));
+        let timing = Timing {
+            settled: LONG,
+            steady: LONG,
+            ..QUICK
+        };
+        let lan = Lan::with(home.passed(), folder, home.owner, timing, system, log);
+        let lan = Arc::new(lan);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let path = home.path("identity/certificate.der");
+            let before = fs::read(&path).unwrap();
+            // The service notices that its certificate seems to have ended.
+            AHEAD.store(900 * DAY, Ordering::SeqCst);
+            service(&lan).pretend_certificate_unfit();
+            until("a refused start", || {
+                home.said
+                    .lines()
+                    .iter()
+                    .filter(|line| *line == CLOCK_WRONG)
+                    .count()
+                    >= 1
+            })
+            .await;
+            sleep(Duration::from_millis(300)).await;
+            assert_ne!(state(&lan), "running");
+            assert!(fs::read(&path).unwrap() == before);
+            AHEAD.store(0, Ordering::SeqCst);
+            until_running(&lan).await;
+            assert!(fs::read(&path).unwrap() == before);
+        })
+        .await;
+    });
+}
+
+#[test]
+fn the_clock_is_steady_as_long_as_it_does_not_jump() {
+    let hours = |hours: u64| Duration::from_secs(hours * 3600);
+    let mut clock = Clock::default();
+    let start = EARLIEST_CLOCK + 1000;
+    // Never set yet, and then set: that is no jump.
+    assert_eq!(clock.look(5, hours(0)), hours(0));
+    assert_eq!(clock.look(start, hours(1)), hours(0));
+    assert!(!clock.has_jumped);
+    // The time that the computer slept is in both.
+    assert_eq!(clock.look(start + 9 * 3600, hours(10)), hours(9));
+    // Small corrections do not count.
+    assert_eq!(clock.look(start + 9 * 3600 + 1800, hours(10)), hours(9));
+    for jump in [90 * 24 * 3600, 0] {
+        let now = start + jump + 20 * 3600;
+        assert_eq!(clock.look(now, hours(21)), hours(0));
+        assert_eq!(clock.look(now + 7200, hours(23)), hours(2));
+        assert!(clock.has_jumped);
+    }
 }
 
 /// Installed versions of Home Assistant and the app would take the key of another

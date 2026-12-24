@@ -514,6 +514,25 @@ impl Folder {
         i64::try_from(now).is_ok_and(|now| now >= EARLIEST_CLOCK && until - now < RENEW_BEFORE)
     }
 
+    /// Whether `load` would replace a certificate for this address, because by this time
+    /// it is not valid.
+    pub(super) fn has_ended(&self, address: IpAddr, now: u64) -> bool {
+        let (Ok(Some(key)), Ok(Some(der)), Ok(now)) =
+            (self.read(KEY), self.read(CERTIFICATE), i64::try_from(now))
+        else {
+            return false;
+        };
+        let Ok((_, certificate)) = parse_x509_certificate(&der) else {
+            return false;
+        };
+        let from = certificate.validity().not_before.timestamp();
+        // One that fits at its own time, but not now.
+        Key::parse(key).is_ok_and(|key| {
+            usable_until(&der, &key, address, from).is_some()
+                && usable_until(&der, &key, address, now).is_none()
+        })
+    }
+
     /// The directory for the pairing store. Call `load` first: once there are
     /// pairings, a missing key is never made again.
     pub(super) fn pairings(&self) -> Result<OwnedFd, Error> {
