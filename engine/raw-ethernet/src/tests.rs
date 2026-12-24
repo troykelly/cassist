@@ -229,6 +229,9 @@ fn a_socket_gets_only_its_stream_or_only_control() {
         let next = || socket.receive(&mut into).unwrap().map(|_| into[0]);
         std::iter::from_fn(next).collect::<Vec<_>>()
     };
+    // Both have the last one, so none is on its way any more, and `three` cannot hear it.
+    assert_eq!(hear(&one), [2, 0xfc]);
+    assert_eq!(hear(&two), [0xfa, 0xfc]);
     let both = Frames {
         destination: Some(GROUP),
         ..control
@@ -240,8 +243,8 @@ fn a_socket_gets_only_its_stream_or_only_control() {
         sender.send(&whole).unwrap();
     }
     assert_eq!(hear(&three), [0xfb]);
-    assert_eq!(hear(&one), [2, 0xfc, 2, 0xfb]);
-    assert_eq!(hear(&two), [0xfa, 0xfc, 0xfa, 0xfb]);
+    assert_eq!(hear(&one), [2, 0xfb]);
+    assert_eq!(hear(&two), [0xfa, 0xfb]);
     // The check tells them apart too.
     let interface = one.interface();
     let copy = || one.as_fd().try_clone_to_owned().unwrap();
