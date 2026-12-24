@@ -55,7 +55,9 @@ Reading the clock never waits and takes no lock.
   goes on, but it is no lock, and the master is asked at once. For people: "Network clock changed.
   Finding it again." The sound must not jump because of it.
 - **A jump counts** only when at least three messages from both directions agree with each other
-  and not with the old time. Then the time and `time_base` are new. One wrong message is no jump.
+  and not with the old time. Then the time and `time_base` are new. If a change
+  of speed could explain it too, two messages are enough. So a single message that is wrong by a small
+  amount can lead to a new `time_base` without need. That does no harm: others only begin anew.
 - **If this program stood still** for more than 20 ms, the error grows at once by 0.2 % of that
   time, and the master is asked. A reader does the same if the last state is over a second old.
 
@@ -66,8 +68,8 @@ with random delays up to 0.2 ms and no lost messages. A real network can be wors
 | --- | --- | --- |
 | Jump forward by 1.5 ms or more | 0.12 s, until the next message | always |
 | Jump back by 1.5 ms or more | 0.5 s, until messages came late for 0.3 s | always |
-| Jump back by 1 ms | until the next question that the master allows | seldom |
-| Jump by 0.3 ms | 5 s, by up to 0.3 ms | no |
+| Jump back by 1 ms | until the next question that is answered. With one in 4 s and 5 % of messages lost, a reviewer saw 11 s | nearly always |
+| Jump by 0.3 ms | 5 s, by up to 0.3 ms | not measured again |
 | Speed of either clock changes by 0.04 to 0.05 % | 1 s, by up to 0.4 ms; with delays up to 1 ms, 4.5 s and 1.3 ms | often: it looks like a jump |
 | Speed changes by 0.01 % | 8 s, by up to 0.3 ms; with delays up to 1 ms, 10 s or more | sometimes |
 | One wrong message | normally not. One that fits what is known cannot be noticed: see below | no |
