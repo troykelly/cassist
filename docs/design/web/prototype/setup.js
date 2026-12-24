@@ -53,10 +53,11 @@ export function secure(st = 'form') {
     <label class="row tick"><input type="checkbox" name="terms" required><span class="t">I accept the <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener" style="color:var(--acc)">terms of Let’s Encrypt</a>, who issue the certificate.</span></label><button class="btn pri">${icon('lock')}Get the certificate</button></form>`;
 }
 export const first = () => `<p class="brand gap">${mark}Cassist</p><h1>Your browser will show a warning. That is expected.</h1>
-  <ol class="num block"><li><p>Tap <b>Continue</b>. The warning appears.</p></li><li><p>Tap <b>Advanced</b>.</p></li><li><p>Check that the address is <b class="mono">192.0.2.10</b>. Then tap <b>Proceed</b>.</p></li></ol>
+  <p class="block">Your browser warns, because Cassist made its certificate itself. This can happen again. Continue only if you are at home and the address is the one shown here.</p>
+  <p class="note block">${icon('lock')}<b class="mono">https://192.0.2.10:8443</b></p>
+  <ol class="num block"><li><p>Tap <b>Continue</b>. The warning appears.</p></li><li><p>Check the address. Then tap <b>Advanced</b>.</p></li><li><p>Tap <b>Proceed</b>.</p></li></ol>
   <button class="btn pri wide-btn" onclick="location.search='?open=pair'"><span>Continue</span></button>
-  <p class="block mut">Do this only for Cassist at home. On other websites, such a warning is a reason to leave. Your browser may show it again, for example after a week. With an address of your own, the warning goes away.</p>
-  <details class="block"><summary>More</summary><p>Safari says <b>Show details</b> and <b>Visit this website</b>. Firefox says <b>Advanced</b> and <b>Accept the risk</b>.</p><p>Why? Cassist made its own certificate, and your browser does not know it yet. The connection is encrypted all the same.</p><p>To be quite sure, compare the fingerprint of the certificate with the one that the computer that plays shows.</p></details>`;
+  <details class="block"><summary>More</summary><p>Safari says <b>Show details</b> and <b>Visit this website</b>. Firefox says <b>Advanced</b> and <b>Accept the risk</b>.</p><p>On other websites, such a warning is a reason to leave. With an address of your own, it goes away.</p><p>To be quite sure, compare the fingerprint of the certificate with the one that the computer that plays shows.</p></details>`;
 export const pair = () => {
   const bad = new URLSearchParams(location.search).has('badcode');
   return `<p class="brand gap">${mark}Cassist</p><h1>Connect this browser</h1><p class="gap">Cassist shows a code at the end of its installation, on the computer that plays.</p>
