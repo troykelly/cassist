@@ -1373,6 +1373,14 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertFalse((self.state / 'socket-active').exists())
             self.assertTrue((self.state / 'active').exists())
 
+    def test_the_wait_for_network_control_covers_one_slow_trial(self):
+        source = (Path(private_install.__file__).resolve().parents[2] / 'engine/src/local_player/lan.rs').read_text()
+        limits = [re.findall(rf'(?m)^{words} Duration::from_secs\((\d+)\)[;,]$', source) for words in (
+            '    first_pause:', 'const LATER_CHECK_LIMIT: Duration =', '    patience:')]
+        self.assertEqual([len(found) for found in limits], [1, 1, 1])
+        needed = sum(int(found[0]) for found in limits) - Installer.stable_seconds
+        self.assertGreaterEqual(Installer.lan_seconds, needed)
+
     def test_a_busy_computer_gets_time_for_network_control(self):
         self.install()
         self.allow_lan()
