@@ -183,9 +183,10 @@ measured, or "not measured". A change of texts only says "none".
 - **Once:** decode, mix, resample, encode, encrypt and serialise once for all who need
   the same and may share it. Convert nothing that fits already.
 - **Nothing when nothing happens:** no polling, and no timer that only looks. An idle
-  engine wakes only for a protocol that the user has switched on, or for work that is
-  due at a known time, for example renewing a certificate or a new try with growing
-  pauses. An input that nobody hears decodes nothing, unless it must keep its time.
+  engine wakes by itself only for [discovery](broadcast-mvp.md#discovery), for a
+  protocol that the user has switched on, or for work that is due at a known time, for
+  example renewing a certificate or a new try with growing pauses. An input that nobody
+  hears decodes nothing, unless it must keep its time.
 - **In the path of the sound:** no allocation, no lock, and no copy that can be avoided.
 - **Send only what changed,** once, and nothing to a client that does not show it.
 - **Write to disk rarely and together:** memory cards wear out.
