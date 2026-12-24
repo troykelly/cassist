@@ -439,6 +439,13 @@ impl Controller {
         stored.map_or(&Kind::Client, |stored| &stored.made_for.kind)
     }
 }
+/// A stored controller that has no access any more.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Removed {
+    controller: Controller,
+    /// Whether a complete save is without it. Where that save is, is another question.
+    is_saved: bool,
+}
 /// What only a stored controller has.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Stored {
@@ -624,10 +631,7 @@ pub struct LanAuthority {
     /// Stored ones that were removed here, until a save without them is where the next
     /// start looks. They have no access. A restart before that brings them back.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    removed: Vec<Controller>,
-    /// How many of these are in no complete save any more, from the first on.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    removed_on_disk: usize,
+    removed: Vec<Removed>,
     /// Makes the grant that a browser's short code stands for. So neither the code nor
     /// that grant is kept, and the code alone says nothing about the grant.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -782,7 +786,6 @@ impl LanAuthority {
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
             removed: Vec::new(),
-            removed_on_disk: 0,
             code_key: random()?,
             code_tries: [None; 2],
             address_tries: Vec::new(),
@@ -1274,7 +1277,10 @@ impl LanAuthority {
         if controller.stored.is_some() {
             self.unsaved = true;
             self.unsaved_removal = true;
-            self.removed.push(controller);
+            self.removed.push(Removed {
+                controller,
+                is_saved: false,
+            });
         }
         true
     }
@@ -1836,8 +1842,12 @@ mod durable {
 
         /// The device behind this token, also if it was removed but not on the disk.
         pub(crate) fn removed_with(&self, token: &Secret, kind: &Kind) -> Option<ControllerId> {
-            let index = find_digest(self.removed.iter().map(|c| &c.digest), &token.digest())?;
-            Some(&self.removed[index])
+            let digests = self
+                .removed
+                .iter()
+                .map(|removed| &removed.controller.digest);
+            let index = find_digest(digests, &token.digest())?;
+            Some(&self.removed[index].controller)
                 .filter(|controller| controller.kind().takes(kind))
                 .map(|controller| controller.id)
         }
@@ -2005,8 +2015,8 @@ mod durable {
         wall: u64,
         next_number: u32,
         ever_paired: bool,
-        /// How many of `LanAuthority::removed` are not in it any more.
-        removed: usize,
+        /// Those of `LanAuthority::removed` that it is without.
+        removed: Vec<ControllerId>,
         /// `LanAuthority::unsaved` before this snapshot.
         unsaved: bool,
         /// `LanAuthority::unsaved_removal` before this snapshot.
@@ -2027,7 +2037,7 @@ mod durable {
                 wall: authority.last.unix_seconds,
                 next_number: authority.next_number,
                 ever_paired: authority.ever_paired,
-                removed: authority.removed.len(),
+                removed: authority.removed.iter().map(|r| r.controller.id).collect(),
                 unsaved,
                 unsaved_removal,
             })
@@ -2044,8 +2054,10 @@ mod durable {
             match result {
                 Ok(()) => {
                     authority.saved_wall = self.wall;
-                    // Later ones were added behind these.
-                    authority.removed_on_disk = self.removed;
+                    // Not those that were removed meanwhile.
+                    for removed in &mut authority.removed {
+                        removed.is_saved |= self.removed.contains(&removed.controller.id);
+                    }
                     for record in &self.records {
                         let mut stored = authority.controllers.iter_mut();
                         let stored = stored
@@ -2159,6 +2171,22 @@ mod durable {
         /// revocation as saved: a replaced directory never gets the save.
         pub fn is_directory(&self, dir: &OwnedFd) -> Result<bool, StoreError> {
             Ok(self.disk()?.is_directory(dir)?)
+        }
+
+        /// Whether the last save is in `dir`, which the next start will open. If so, the
+        /// removals in that save are done. Both in one step, so that no other save lies
+        /// between them.
+        pub fn confirm_removals(
+            &self,
+            authority: &Mutex<LanAuthority>,
+            dir: &OwnedFd,
+        ) -> Result<bool, StoreError> {
+            let disk = self.disk()?;
+            if !disk.is_directory(dir)? {
+                return Ok(false);
+            }
+            self.lock_own(authority)?.forget_saved_removals();
+            Ok(true)
         }
 
         /// Redeems any grant of this authority. A `local_player` controller is
@@ -2678,27 +2706,24 @@ mod durable {
 
         /// Whether removals are saved, and only the place of that save has to be checked.
         pub(crate) fn has_saved_removals(&self) -> bool {
-            self.removed_on_disk > 0
+            self.removed.iter().any(|removed| removed.is_saved)
         }
 
-        /// Call this once the last save is certainly where the next start looks.
-        pub(crate) fn forget_saved_removals(&mut self) {
-            let saved = std::mem::take(&mut self.removed_on_disk);
-            self.removed.drain(..saved);
+        fn forget_saved_removals(&mut self) {
+            self.removed.retain(|removed| !removed.is_saved);
         }
 
         /// Removed ones without any access, which a restart may bring back. Newest first.
         pub fn removed_controllers(&self) -> Vec<PairedController> {
-            Self::listed(&self.removed)
+            Self::listed(self.removed.iter().map(|removed| &removed.controller))
         }
 
         /// The stored controllers, newest first. From memory, not the disk.
         pub fn paired_controllers(&self) -> Vec<PairedController> {
-            Self::listed(&self.controllers)
+            Self::listed(self.controllers.iter())
         }
 
-        fn listed(controllers: &[Controller]) -> Vec<PairedController> {
-            let controllers = controllers.iter();
+        fn listed<'a>(controllers: impl Iterator<Item = &'a Controller>) -> Vec<PairedController> {
             let mut list: Vec<_> = controllers
                 .filter_map(|c| {
                     let stored = c.stored.as_ref()?;

@@ -99,6 +99,8 @@ A device with the right to set up can make a code too (`issue_device_code`), for
 
 A removed controller has no access from that moment. If its removal is not on the disk, or the save is not where the next start looks, a restart would bring it back. So `removed_controllers` lists it until a save without it is complete and the directory was found again by its path. That list is kept only in memory.
 
+If a thread fails while it changes the pairings, nobody gets in any more. The service then ends by itself within about a second, and its owner starts it again from the disk. The one exception: a removal may not be on the disk. A new start would let that device in again, so everything stays closed until somebody restarts the player and looks at the list.
+
 A browser leaves with `POST /v1/browser/leave`. Its access and its connections end at once in every case. Only the answer `saved` deletes the cookie. With `not_on_disk` and `still_saving` it stays in the browser: it opens nothing, but only it tells the engine who asks again, and `/v1/browser/session` says `leaving` meanwhile. Without that, a browser could be told that it has left for good, and a stolen copy of its cookie would work again after a restart.
 
 ### Waiting for the disk

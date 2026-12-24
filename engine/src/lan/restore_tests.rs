@@ -2369,7 +2369,13 @@ fn a_removed_device_is_listed_until_its_removal_is_saved() {
     });
     player.maintain().unwrap();
     // Both stay until somebody has looked whether that save is where a restart looks.
-    let confirm = || player.authority.lock().unwrap().forget_saved_removals();
+    let anywhere = Directory::new();
+    let confirm = || {
+        let confirmed = player
+            .store
+            .confirm_removals(&player.authority, &anywhere.descriptor());
+        assert_eq!(confirmed, Ok(true));
+    };
     assert_eq!(removed(&player), [2, 1]);
     confirm();
     assert_eq!(removed(&player), [2]);
@@ -2424,4 +2430,51 @@ fn one_address_has_few_tries_of_its_own() {
     assert_eq!(player.enter_as(from(8), &code, 1, None).unwrap_err(), full);
     player.advance(1);
     player.enter_as(from(66), &code, 1, None).unwrap();
+}
+
+/// A save has counted the removals, and still runs. Meanwhile somebody else wants to confirm
+/// an earlier save. That has to wait, or the count would be wrong.
+#[test]
+fn removals_are_never_confirmed_while_a_save_runs() {
+    for second_is_a_removal in [true, false] {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let (first, _) = player.pair(Permission::Read);
+        let (second, _) = player.pair(Permission::Read);
+        let anywhere = Arc::new(Directory::new());
+        let removed = || {
+            let authority = player.authority.lock().unwrap();
+            let list = authority.removed_controllers();
+            list.iter().map(|entry| entry.number).collect::<Vec<_>>()
+        };
+        player.revoke(first.id).saved.unwrap();
+        assert_eq!(removed(), [1]);
+
+        let (sender, begun) = std::sync::mpsc::channel();
+        let (other, place) = (player.clone(), Arc::clone(&anywhere));
+        disk.during(move || {
+            let confirm = std::thread::spawn(move || {
+                let directory = place.descriptor();
+                other.store.confirm_removals(&other.authority, &directory)
+            });
+            // Long enough for it to get through, if anything let it.
+            std::thread::sleep(Duration::from_millis(50));
+            sender.send(confirm).unwrap();
+        });
+        if second_is_a_removal {
+            player.revoke(second.id).saved.unwrap();
+        } else {
+            player.pair(Permission::Read);
+        }
+        assert_eq!(begun.recv().unwrap().join().unwrap(), Ok(true));
+        assert!(removed().is_empty(), "both were in the last save");
+        // Another one is not, and is never taken for one that is.
+        let (third, _) = player.pair(Permission::Read);
+        disk.plan(&[Outcome::Old(Cause::NoSpace)]);
+        assert!(player.revoke(third.id).saved.is_err());
+        let store = &player.store;
+        let confirmed = store.confirm_removals(&player.authority, &anywhere.descriptor());
+        assert_eq!(confirmed, Ok(true));
+        assert_eq!(removed().len(), 1);
+    }
 }

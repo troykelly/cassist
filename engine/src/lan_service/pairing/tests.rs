@@ -2000,3 +2000,31 @@ fn a_code_that_was_used_while_it_waited_gets_no_429() {
     assert!(matches!(still, Err(Problem::RateLimited)));
     assert_eq!(service.paired_controllers().unwrap().len(), 1);
 }
+
+/// A thread fails while it changes the pairings. That must not lock everybody out for good,
+/// and must not let anybody in who was removed.
+#[test]
+fn a_service_whose_pairings_broke_ends_unless_a_removal_would_come_back() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let token = pair(&service, &grant);
+    settled(&service);
+    panic_holding(|| service.state.authority.lock().unwrap());
+    assert_eq!(upgrade(&service, &token), 503);
+    // Its owner starts it again: see `Lan::run`.
+    wait_for("the end of the service", || service.is_terminated());
+    assert!(service.shutdown().is_err());
+    let service = fixture.start().unwrap();
+    assert_eq!(upgrade(&service, &token), 101);
+
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let (found, save) = revoke(&service, &fixture, grant.id);
+    assert!(found && matches!(save, RevocationSave::NotSaved(Some(_))));
+    settled(&service);
+    panic_holding(|| service.state.authority.lock().unwrap());
+    thread::sleep(super::super::MAINTENANCE_INTERVAL * 5 / 2);
+    assert!(!service.is_terminated());
+    assert_eq!(upgrade(&service, &token), 503, "closed, and not open again");
+}

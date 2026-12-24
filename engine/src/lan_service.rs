@@ -824,6 +824,10 @@ async fn run(
                 if state.maintain_authority(false) {
                     expiry = state.output_deadline();
                 }
+                #[cfg(target_os = "linux")]
+                if pairing::needs_a_new_start(&state) {
+                    return Err(io::Error::other("local authority failed"));
+                }
                 // No timer of its own: this one wakes anyway.
                 if now >= next_use {
                     next_use = now + state.use_interval;

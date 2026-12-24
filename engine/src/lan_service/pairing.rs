@@ -207,6 +207,22 @@ pub(super) struct Pairings {
     stays: Mutex<Duration>,
 }
 
+/// Whether a thread has failed while it changed the pairings. Nobody gets in then, and only
+/// a new start helps, which reads them from the disk again. The owner of the service starts
+/// it again if it ends.
+///
+/// Not if a removal may not be on the disk: a new start would let that device in again. Then
+/// everything stays closed until somebody restarts the player and looks at the list.
+pub(super) fn needs_a_new_start(state: &State) -> bool {
+    let Err(failed) = state.authority.lock() else {
+        return false;
+    };
+    let authority = failed.into_inner();
+    state.pairings.is_some()
+        && !authority.removal_unsaved()
+        && authority.removed_controllers().is_empty()
+}
+
 /// Called with the regular maintenance. Requests are refused while the
 /// certificate is not valid, for example if it was made while the clock was
 /// ahead. Only a new start can replace it.
@@ -230,14 +246,11 @@ impl Pairings {
     /// Whether what was just saved is where a restart will look. If so, the removals in it
     /// are done.
     fn place_of(&self, state: &State, directory: io::Result<OwnedFd>) -> RevocationSave {
-        let directory = directory.map(|directory| self.store.is_directory(&directory));
-        if !matches!(directory, Ok(Ok(true))) {
-            return RevocationSave::DirectoryReplaced;
+        let confirm = |directory| self.store.confirm_removals(&state.authority, &directory);
+        match directory.map(confirm) {
+            Ok(Ok(true)) => RevocationSave::Saved,
+            _ => RevocationSave::DirectoryReplaced,
         }
-        if let Ok(mut authority) = state.authority() {
-            authority.forget_saved_removals();
-        }
-        RevocationSave::Saved
     }
 
     /// Another save, such as that of a new pairing, can have taken a removal along. Opens
