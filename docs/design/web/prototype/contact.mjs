@@ -2,21 +2,21 @@
 import { pathToFileURL } from 'node:url'; import { readFile, mkdir, copyFile } from 'node:fs/promises'; import path from 'node:path';
 const main = process.argv[1]?.endsWith('contact.mjs'), [, , pp, dir] = process.argv;
 export const SHEETS = {
-  '01-rooms-phone': ['01-rooms-phone-light-full', '01-rooms-phone-dark', '01-two-sounds-phone-light', '01-rooms-names-phone-light', '04-no-room-phone-light'],
-  '02-rooms-wide': ['01-rooms-desktop-light', '01-rooms-desktop-dark', '01-rooms-tablet-light', '06-group-desktop-light'],
+  '01-rooms-phone': ['01-rooms-phone-light-full', '01-rooms-phone-dark', '01-two-sounds-phone-light', '01-rooms-names-phone-light'],
+  '02-rooms-wide': ['01-rooms-desktop-light', '01-rooms-desktop-dark', '01-rooms-tablet-light'],
   '03-start-and-choose': ['20-first-visit-phone-light', '21-pair-phone-light', '21-pair-wrong-code-phone-light', '03-choose-phone-light'],
   '04-playing': ['04-playing-phone-light-full', '04-two-sounds-inside-phone-light', '05-joining-phone-light', '05-still-silent-phone-light'],
   '05-questions': ['08-one-of-two-rooms-phone-light', '08-move-phone-light', '08-move-into-playing-phone-light', '08-stop-phone-light', '08-both-together-home-phone-light', '08-undo-in-sheet-phone-light'],
-  '06-speakers-and-groups': ['07-speaker-in-use-phone-light', '07-gone-while-others-play-phone-light', '07-only-speaker-gone-phone-light', '07-live-waiting-phone-light', '06-group-change-phone-light'],
+  '06-speakers-and-groups': ['07-speaker-in-use-phone-light', '07-gone-while-others-play-phone-light', '07-only-speaker-gone-phone-light', '06-group-change-phone-light'],
   '07-connection-and-limits': ['09-no-connection-phone-light', '09-lost-while-adding-phone-light', '09-restart-phone-light', '09-full-phone-light'],
-  '08-connections-wide': ['10-board-desktop-light', '10-chosen-desktop-light', '10-chosen-desktop-dark', '10-undo-in-bar-desktop-light'],
+  '08-connections-wide': ['10-board-desktop-light', '10-chosen-desktop-light', '10-undo-in-bar-desktop-light'],
   '09-connections-phone': ['10-board-phone-light', '10-chosen-phone-light-full', '10-chosen-mix-phone-light', '10-undo-phone-light'],
   '10-many': ['11-many-desktop-light-full', '11-many-chosen-desktop-light-full', '11-many-chosen-grey-desktop-full'],
   '11-find-and-tablet': ['11-many-problems-desktop-light', '10-chosen-tablet-light', '10-silent-place-phone-light', '11-many-find-phone-light'],
   '12-studio-levels-music': ['12-rooms-studio-desktop-dark', '13-levels-desktop-light', '16-music-desktop-light', '12-rooms-studio-phone-light', '13-fading-phone-light'],
   '13-add-and-remove': ['08-both-together-connections-desktop-light', '14-remove-mix-desktop-light', '15-add-phone-light', '10-mix-into-mix-phone-light'],
   '14-small-and-large-text': ['30-320px-rooms', '30-320px-chosen', '31-200pct-rooms', '31-200pct-playing-dark', '31-200pct-joined-rooms'],
-  '15-direction-and-focus': ['32-rtl-board-desktop', '33-focus-board-desktop-light', '32-rtl-playing-phone', '33-focus-undo-phone-dark'],
+  '15-direction-and-focus': ['33-focus-board-desktop-light', '32-rtl-playing-phone', '33-focus-undo-phone-dark'],
 };
 // a single picture is named after its sheet and its place on it
 export const singles = Object.entries(SHEETS).flatMap(([s, l]) => l.map((n, k) => [n, `${s.slice(0, 2)}-${k + 1}-${n}`]));
