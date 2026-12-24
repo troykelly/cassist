@@ -30,6 +30,9 @@ pub fn receive_descriptor(from: impl AsFd) -> io::Result<OwnedFd> {
 fn send(to: BorrowedFd<'_>, descriptors: &[BorrowedFd<'_>], mark: u8) -> io::Result<()> {
     // Words, so that it is aligned for the header.
     let mut control = [0u64; ROOM];
+    if descriptors.len() > ROOM * 2 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let size = size_of_val(descriptors) as u32;
     // SAFETY: no access, only computed lengths.
     let (length, space) = unsafe { (libc::CMSG_LEN(size), libc::CMSG_SPACE(size)) };
@@ -186,6 +189,32 @@ mod tests {
         assert_eq!(sent, 2);
         let kind = receive_descriptor(&far).unwrap_err().kind();
         assert_eq!(kind, io::ErrorKind::InvalidData);
+    }
+
+    /// Descriptors that belong to a later byte must stay with it, also if the other side has
+    /// gone already.
+    #[test]
+    fn a_descriptor_behind_another_byte_is_neither_taken_nor_lost() {
+        for closed in [false, true] {
+            for before in 1..4 {
+                let (near, far) = UnixStream::pair().unwrap();
+                let (mut reader, writer) = std::io::pipe().unwrap();
+                for _ in 0..before {
+                    send(near.as_fd(), &[], MARK).unwrap();
+                }
+                send_descriptor(&near, writer.as_fd()).unwrap();
+                drop(writer);
+                let near = (!closed).then_some(near);
+                for _ in 0..before {
+                    let kind = receive_descriptor(&far).unwrap_err().kind();
+                    assert_eq!(kind, io::ErrorKind::InvalidData);
+                }
+                drop(receive_descriptor(&far).unwrap());
+                // Comes to its end only if no copy is left open anywhere.
+                assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+                drop(near);
+            }
+        }
     }
 
     #[test]

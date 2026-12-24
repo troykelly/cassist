@@ -78,30 +78,66 @@ fn set<T: Plain>(fd: &OwnedFd, level: c_int, name: c_int, value: &T) -> io::Resu
     .map(|_| ())
 }
 
-/// Keeps the frames of one protocol. The tag is out of the frame by the time it runs, so the
-/// protocol is always at byte 12.
-fn filter(protocol: u16) -> [libc::sock_filter; 4] {
-    let step = |code: u32, jf, k| libc::sock_filter {
-        code: code as u16,
-        jt: 0,
-        jf,
-        k,
-    };
-    [
-        step(libc::BPF_LD | libc::BPF_H | libc::BPF_ABS, 0, 12),
-        step(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            1,
-            protocol.into(),
-        ),
-        step(libc::BPF_RET | libc::BPF_K, 0, u32::MAX),
-        step(libc::BPF_RET | libc::BPF_K, 0, 0),
-    ]
+/// Which frames a socket gets. The kernel drops all others before it copies them, so that many
+/// streams on one interface do not disturb each other, or the control beside them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frames {
+    pub protocol: u16,
+    /// Only to this address, for example that of one stream.
+    pub destination: Option<Mac>,
+    /// Only if these bits of the first byte of the payload have this value.
+    pub first: Option<(u8, u8)>,
 }
 
-/// The kernel drops frames of other protocols before it copies them.
-fn only(fd: &OwnedFd, protocol: u16) -> io::Result<()> {
-    let mut steps = filter(protocol);
+/// All frames of one protocol.
+impl From<u16> for Frames {
+    fn from(protocol: u16) -> Self {
+        Self {
+            protocol,
+            destination: None,
+            first: None,
+        }
+    }
+}
+
+impl Frames {
+    /// The tag is out of the frame by the time it runs, so the protocol is always at byte 12.
+    fn filter(&self) -> Vec<libc::sock_filter> {
+        const LOAD_16: u32 = libc::BPF_LD | libc::BPF_H | libc::BPF_ABS;
+        const LOAD_32: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+        const LOAD_8: u32 = libc::BPF_LD | libc::BPF_B | libc::BPF_ABS;
+        const AND: u32 = libc::BPF_ALU | libc::BPF_AND | libc::BPF_K;
+        const EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+        const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
+        let mut steps = vec![(LOAD_16, 12), (EQUAL, self.protocol.into())];
+        if let Some([a, b, c, d, e, f]) = self.destination {
+            steps.extend([(LOAD_32, 2), (EQUAL, u32::from_be_bytes([c, d, e, f]))]);
+            steps.extend([(LOAD_16, 0), (EQUAL, u16::from_be_bytes([a, b]).into())]);
+        }
+        if let Some((bits, value)) = self.first {
+            steps.extend([(LOAD_8, HEADER as u32), (AND, bits.into())]);
+            steps.push((EQUAL, value.into()));
+        }
+        // All of it, or nothing.
+        steps.extend([(RETURN, u32::MAX), (RETURN, 0)]);
+        let last = steps.len() - 1;
+        let step = |(at, (code, k)): (usize, (u32, u32))| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            // If it is not equal, go to the last step.
+            jf: if code == EQUAL {
+                (last - at - 1) as u8
+            } else {
+                0
+            },
+            k,
+        };
+        steps.into_iter().enumerate().map(step).collect()
+    }
+}
+
+fn only(fd: &OwnedFd, frames: &Frames) -> io::Result<()> {
+    let mut steps = frames.filter();
     let program = libc::sock_fprog {
         len: steps.len() as u16,
         filter: steps.as_mut_ptr(),
@@ -132,7 +168,7 @@ fn get<T: Plain>(fd: &OwnedFd, name: c_int, into: &mut [T]) -> io::Result<usize>
 }
 
 /// Whether it is as `open` leaves it.
-fn is_ours(fd: &OwnedFd, protocol: u16) -> io::Result<bool> {
+fn is_ours(fd: &OwnedFd, frames: &Frames) -> io::Result<bool> {
     let number = |name| {
         let mut value = [0 as c_int];
         get(fd, name, &mut value).map(|_| value[0])
@@ -143,8 +179,15 @@ fn is_ours(fd: &OwnedFd, protocol: u16) -> io::Result<bool> {
     {
         return Ok(false);
     }
-    let wanted = filter(protocol);
-    let mut found = filter(!protocol);
+    let wanted = frames.filter();
+    let nothing = libc::sock_filter {
+        code: 0,
+        jt: 0,
+        jf: 0,
+        k: 0,
+    };
+    // The kernel refuses this if its program is longer.
+    let mut found = vec![nothing; wanted.len()];
     let steps = get(fd, libc::SO_GET_FILTER, &mut found)?;
     let same = |(a, b): (&libc::sock_filter, &libc::sock_filter)| {
         (a.code, a.jt, a.jf, a.k) == (b.code, b.jt, b.jf, b.k)
@@ -153,8 +196,9 @@ fn is_ours(fd: &OwnedFd, protocol: u16) -> io::Result<bool> {
 }
 
 impl Socket {
-    /// Gets only frames of this protocol, and only from this interface.
-    pub fn open(interface: &str, protocol: u16) -> io::Result<Self> {
+    /// Gets only these frames, and only from this interface.
+    pub fn open(interface: &str, frames: impl Into<Frames>) -> io::Result<Self> {
+        let frames = frames.into();
         let name = CString::new(interface)?;
         // SAFETY: `name` is a C string that lives through the call.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
@@ -169,7 +213,7 @@ impl Socket {
         })?;
         // SAFETY: `fd` is open, new, and owned by nobody else.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        only(&fd, protocol)?;
+        only(&fd, &frames)?;
         // Nobody can change the filter any more, also not whoever gets the socket later.
         set(&fd, libc::SOL_SOCKET, libc::SO_LOCK_FILTER, &1)?;
         set(&fd, libc::SOL_PACKET, IGNORE_OUTGOING, &1)?;
@@ -185,19 +229,19 @@ impl Socket {
         let size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
         // SAFETY: the pointer and the size describe `address`, which outlives the call.
         check(unsafe { libc::bind(fd.as_raw_fd(), (&raw const address).cast(), size) })?;
-        Self::from_open(fd, index as u32, protocol)
+        Self::from_open(fd, index as u32, frames)
     }
 
     /// Goes on with a socket that `open` made, perhaps in another process. That needs no
     /// right. Refuses everything that is not a raw packet socket on this interface, with
-    /// the locked filter for this protocol. The time limit, the groups and the priority
+    /// the locked filter for these frames. The time limit, the groups and the priority
     /// belong to the socket and are as they were.
     ///
     /// **The check holds for this moment only.** Linux lets whoever holds the socket bind it
     /// to another interface, send there, and send any protocol, without any right. A process
     /// that must not be able to do that needs a limit on its system calls.
-    pub fn from_open(fd: OwnedFd, interface: u32, protocol: u16) -> io::Result<Self> {
-        if !is_ours(&fd, protocol)? {
+    pub fn from_open(fd: OwnedFd, interface: u32, frames: impl Into<Frames>) -> io::Result<Self> {
+        if !is_ours(&fd, &frames.into())? {
             return Err(io::ErrorKind::Unsupported.into());
         }
         // SAFETY: a plain C struct of integers, for which all zeroes is a value.

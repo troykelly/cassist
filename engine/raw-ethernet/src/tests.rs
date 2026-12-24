@@ -198,6 +198,55 @@ fn a_short_buffer_for_a_sent_frame_is_an_error_and_not_silence() {
     assert!(found);
 }
 
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn a_socket_gets_only_its_stream_or_only_control() {
+    const OTHER: Mac = [0x91, 0xe0, 0xf0, 0, 0x12, 0x35];
+    let stream = Frames {
+        protocol: 0x88ba,
+        destination: Some(GROUP),
+        first: None,
+    };
+    let control = Frames {
+        protocol: 0x88ba,
+        destination: None,
+        first: Some((0x80, 0x80)),
+    };
+    let sender = Socket::open("raw-a", 0x88ba).unwrap();
+    let [one, two] = [stream, control].map(|frames| {
+        let socket = Socket::open("raw-b", frames).unwrap();
+        socket.set_timeout(Duration::from_millis(100)).unwrap();
+        socket.join(GROUP).unwrap();
+        socket.join(OTHER).unwrap();
+        socket
+    });
+    for (to, first) in [(GROUP, 2), (OTHER, 2), (OTHER, 0xfa), (GROUP, 0xfc)] {
+        let whole = frame(to, sender.mac(), &[0x88, 0xba], &[first; 50]);
+        sender.send(&whole).unwrap();
+    }
+    let hear = |socket: &Socket| {
+        let mut into = [0; 100];
+        let next = || socket.receive(&mut into).unwrap().map(|_| into[0]);
+        std::iter::from_fn(next).collect::<Vec<_>>()
+    };
+    assert_eq!(hear(&one), [2, 0xfc]);
+    assert_eq!(hear(&two), [0xfa, 0xfc]);
+    // The check tells them apart too.
+    let interface = one.interface();
+    let copy = || one.as_fd().try_clone_to_owned().unwrap();
+    assert!(Socket::from_open(copy(), interface, stream).is_ok());
+    for wrong in [
+        control,
+        0x88ba.into(),
+        Frames {
+            destination: Some(OTHER),
+            ..stream
+        },
+    ] {
+        assert!(Socket::from_open(copy(), interface, wrong).is_err());
+    }
+}
+
 /// Opens a socket with its right, hands it over standard input, and ends.
 #[test]
 #[ignore = "started by another test"]
