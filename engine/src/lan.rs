@@ -35,7 +35,13 @@ const MAX_ID_LEN: usize = 64;
 /// How long a grant can be redeemed.
 pub const GRANT_SECS: u64 = 300;
 const RECOVERY_SECS: u64 = 60;
-const CREDENTIAL_SECS: u64 = 30 * 24 * 60 * 60;
+/// How long a credential lasts after its last use. Pairing counts as one.
+const CREDENTIAL_SECS: u64 = 90 * 24 * 60 * 60;
+/// The daily save takes all uses along. Only if the stored end of a pairing is this
+/// far behind, a use makes a save due by itself: a player that loses its power every
+/// evening never gets to the daily one. With less, each use of a device that is used
+/// every few days would be a save of its own.
+pub(crate) const USE_UNSAVED_SECS: u64 = 7 * 24 * 60 * 60;
 /// A stored authority refuses a new pairing that would live for less than this.
 /// Its time never goes back, so a clock behind it shortens new pairings.
 const MIN_CREDENTIAL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -414,6 +420,8 @@ struct Stored {
     number: u32,
     name: Box<str>,
     paired_at: u64,
+    /// The end that the disk certainly has. Later uses may not be there yet.
+    saved_expiry: u64,
 }
 /// Everything fallible about a redemption, made before the grant is consumed.
 struct Prepared {
@@ -1100,7 +1108,38 @@ impl LanAuthority {
         self.maintain(now).map_err(|_| AccessError::Unavailable)?;
         let index = find_digest(self.controllers.iter().map(|c| &c.digest), &bearer.digest())
             .ok_or(AccessError::Unauthenticated)?;
+        self.renew(index);
         Ok(Authenticated(&self.controllers[index], &self.outputs))
+    }
+
+    /// Counts an open connection as a use, also one on which nothing happens. The
+    /// caller has just called `maintain`, so a controller that has ended is gone.
+    pub(crate) fn use_binding(&mut self, id: ControllerId, revision: u64) {
+        let found = |c: &Controller| c.id == id && c.binding_revision == revision;
+        if let Some(index) = self.controllers.iter().position(found) {
+            self.renew(index);
+        }
+    }
+
+    /// Counts by our own time, which never goes back. So a clock that is behind
+    /// does not end a pairing in use. This never makes a life shorter. The expiry
+    /// hints may now be too early, which they are allowed to be.
+    fn renew(&mut self, index: usize) {
+        let now = self.last;
+        let controller = &mut self.controllers[index];
+        let expiry = now.unix_seconds.saturating_add(CREDENTIAL_SECS);
+        if expiry <= controller.expires_at_unix_seconds || expiry > MAX_WIRE_INTEGER {
+            return;
+        }
+        let Ok(deadline) = deadline(now, CREDENTIAL_SECS) else {
+            return;
+        };
+        controller.expires_at_unix_seconds = expiry;
+        controller.deadline = deadline;
+        #[cfg(target_os = "linux")]
+        if let Some(stored) = &controller.stored {
+            self.unsaved |= expiry.saturating_sub(stored.saved_expiry) >= USE_UNSAVED_SECS;
+        }
     }
 
     pub(crate) fn has_binding(&self, id: ControllerId, revision: u64) -> bool {
@@ -1251,7 +1290,7 @@ mod durable {
         /// All 32 stored places are taken. Only an expiry or a revocation
         /// helps. Answer it like `Capacity`.
         NoPlace,
-        /// The clock is over 23 days behind our time, so that a new pairing
+        /// The clock is over 83 days behind our time, so that a new pairing
         /// would last less than 7 days. Correct the clock. If it is right,
         /// reset. In 1970, after a start without a clock battery, a reset does
         /// not help: some clients, such as Home Assistant, refuse an expiry
@@ -1364,7 +1403,17 @@ mod durable {
             authority.saving_since = None;
             authority.save_error = result.err().map(StoreError::from);
             match result {
-                Ok(()) => authority.saved_wall = self.wall,
+                Ok(()) => {
+                    authority.saved_wall = self.wall;
+                    for record in &self.records {
+                        let mut stored = authority.controllers.iter_mut();
+                        let stored = stored
+                            .find_map(|c| c.stored.as_mut().filter(|s| s.number == record.number));
+                        if let Some(stored) = stored {
+                            stored.saved_expiry = record.expires_at;
+                        }
+                    }
+                }
                 Err(error) => {
                     authority.unsaved |= self.unsaved || !is_old(error);
                     authority.unsaved_removal |= self.unsaved_removal;
@@ -1528,6 +1577,7 @@ mod durable {
                     number,
                     name: "".into(),
                     paired_at: now.unix_seconds,
+                    saved_expiry: prepared.expires_at_unix_seconds,
                 };
                 let record = new_record(&authority.pending[index], &prepared, &stored)?;
                 // Used up now, whatever becomes of the save. So a number that
@@ -1853,6 +1903,7 @@ mod durable {
                 number: record.number,
                 name: record.name.as_str().into(),
                 paired_at: record.paired_at,
+                saved_expiry: record.expires_at,
             }),
         })
     }
@@ -2030,6 +2081,13 @@ pub(crate) use durable::{check_stored, stored_grants};
 pub use durable::{
     PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,
 };
+
+/// When a pairing was last used. After a power cut the real time can be about a week
+/// later. A pairing from before uses counted has a shorter life, and gives the time
+/// of pairing until it is used.
+pub(crate) fn last_used(paired_at: u64, expires_at: u64) -> u64 {
+    paired_at.max(expires_at.saturating_sub(CREDENTIAL_SECS))
+}
 
 /// Valid only under the same authority lock and clock sample as authentication.
 pub(crate) struct Authenticated<'a>(&'a Controller, &'a RefCell<OutputIndex>);

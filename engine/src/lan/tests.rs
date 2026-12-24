@@ -342,7 +342,8 @@ fn redemption_recovers_same_receipt_after_grant_expiry_without_a_second_controll
         .is_ok());
     assert!(matches!(
         lan.authorize(
-            at(299 + CREDENTIAL_SECS),
+            // Its last use was the check just above.
+            at(359 + CREDENTIAL_SECS),
             &first.access_token,
             Operation::ReadEngine
         ),

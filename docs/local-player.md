@@ -155,7 +155,7 @@ A device that you pair sees the names of your music folders and files, and the
 title, artist and album in each file that plays. If you connected a
 music server, it also sees the titles there.
 It can also control the player.
-A pairing usually lasts 30 days.
+A pairing ends 90 days after its last use.
 
 Enter this address on the device:
 
@@ -181,14 +181,25 @@ Later, it can mean that the state folder is missing or empty.
 ```text
 Pairings, newest first:
 
-ID  Access     Paired                           Ends
-12  control    5 minutes ago (2026-12-22 UTC)   in 29 days (2027-01-21 UTC)
-3   view only  21 days ago (2026-12-01 UTC)     in 9 days (2026-12-31 UTC)
+ID  Access     Paired                           Last used        Ends
+12  control    5 minutes ago (2026-12-22 UTC)   in the last day  in 89 days
+3   view only  21 days ago (2026-12-01 UTC)     18 days ago      in 71 days
+
+A pairing ends 90 days after its last use, which is shown to about a day.
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:
 cassist-engine player unpair 12
 ```
+
+**A pairing stays valid while the device uses it.** It ends 90 days after the last use, or at
+once when you remove it. A device that stays connected uses it all the time. After a power cut,
+`Last used` can be up to about a week too early. If the music
+computer is off for more than 90 days, every pairing has ended: run
+`cassist-engine player pair` and pair each device again.
+
+Look at `Last used` now and then. A device that you no longer use, or do not know, keeps its
+access for as long as something uses its pairing. Remove it.
 
 Below the list it names problems, such as a full disk, a wrong clock or a removal that
 is not saved. The dates are in UTC, so near midnight they can differ from yours by one
@@ -199,8 +210,8 @@ then, or is behind now. A pairing that has ended leaves the list.
 If the player says that the clock is wrong although it is right, the clock was far ahead
 before, and the saved pairings hold that time. This does not end by itself while the
 player runs, and a short stop does not help. Begin a new list of pairings, as described
-below. Pairings made after such a clock was corrected can also end earlier than the list
-says, by up to 23 days.
+below. Until then a pairing can end earlier than the list says, by as much as the clock was
+ahead.
 
 A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
 IDs start again after the state folder is emptied or an older copy of it is restored.
@@ -376,8 +387,8 @@ You then choose one of two ways. The state folder must have no key: an existing 
 replaced.
 
 - `--with-pairings`: the devices of the backup may connect again. **That includes a device that
-  you removed after the backup,** so remove it again. Pairings keep their old end, at most 30
-  days after the backup.
+  you removed after the backup,** so remove it again. A pairing that nobody uses ends at most
+  90 days after the backup; one that is used stays valid.
 - `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
   player on each device, and pair it again.
 

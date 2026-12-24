@@ -227,6 +227,7 @@ struct Log(mpsc::SyncSender<Line>);
 
 enum Line {
     Category(&'static str),
+    Text(String),
     /// Answered once everything before it is written.
     Flush(oneshot::Sender<()>),
 }
@@ -244,6 +245,9 @@ impl Log {
                         Line::Category(category) => {
                             let _ = writeln!(output, "{category}");
                         }
+                        Line::Text(text) => {
+                            let _ = writeln!(output, "{text}");
+                        }
                         Line::Flush(done) => {
                             let _ = done.send(());
                         }
@@ -255,6 +259,13 @@ impl Log {
 
     fn say(&self, category: &'static str) {
         let _ = self.0.try_send(Line::Category(category));
+    }
+
+    /// Which program is in the way. It chose its name, of which only plain characters
+    /// are left. No path.
+    fn unseen(&self, program: identity::Program, error: nix::errno::Errno) {
+        let text = format!("state_directory_unclear: {program} ({error:?})");
+        let _ = self.0.try_send(Line::Text(text));
     }
 
     async fn flush(&self) {
@@ -291,6 +302,8 @@ pub(super) struct Lan {
     barrier: Option<File>,
     /// The state folder, or why there is none. Set by `claim`, and after that only given up.
     claimed: Mutex<Option<Claimed>>,
+    /// The program that could not be looked at, for `status`.
+    unseen: Arc<Mutex<Option<identity::Program>>>,
     /// How `ffmpeg` runs since `claim`.
     limits: OnceLock<Arc<Limits>>,
     /// For another trial.
@@ -443,6 +456,7 @@ impl Off {
         };
         Some(LanReport {
             state: "off".to_owned(),
+            program: None,
             reason: Some(reason.to_owned()),
             address: None,
             fingerprint: None,
@@ -498,6 +512,7 @@ impl Lan {
             looks: Arc::new(Semaphore::new(1)),
             barrier: None,
             claimed: Mutex::default(),
+            unseen: Arc::default(),
             limits: OnceLock::new(),
             ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
@@ -551,6 +566,7 @@ impl Lan {
             }
         };
         let keep_barrier = keep.clone();
+        let (unseen, log) = (Arc::clone(&self.unseen), self.log.clone());
         let claim = move || {
             let trial = (system.try_limits)(&ffmpeg);
             tried.work.store(trial == Trial::Work, Ordering::SeqCst);
@@ -581,8 +597,13 @@ impl Lan {
                         Ok(folder) => {
                             own.store(SHUT, Ordering::SeqCst);
                             keep(folder.lifeline().map_err(|_| STATE_NOT_READY)?);
-                            let settled = folder.settle().map(Arc::new);
-                            return settled.map_err(identity::Error::category);
+                            return folder.settle().map(Arc::new).map_err(|error| {
+                                if let identity::Error::Unseen(program, number) = error {
+                                    *lock(&unseen) = Some(program);
+                                    log.unseen(program, number);
+                                }
+                                error.category()
+                            });
                         }
                         Err(error) => return Err(error.category()),
                     }
@@ -955,11 +976,13 @@ impl Lan {
             return std::future::pending().await;
         };
         let mut search = None;
+        let mut said = false;
         while folder.is_untouched() {
             sleep(self.timing.look_again).await;
-            // Somebody may have come in who could not be seen before. If that
-            // cannot be told now, it was told at the start. One search at a time,
-            // as it can hang, and the look above must not wait for it.
+            // Somebody may have come in who could not be seen before. If that cannot
+            // be told now, the service goes on, as it could be told at the start, and
+            // the log says so once. One search at a time, as it can hang, and the look
+            // above must not wait for it.
             let running = search.get_or_insert_with(|| {
                 let folder = Arc::clone(&folder);
                 Box::pin(on_a_thread(move || folder.is_entered()))
@@ -967,8 +990,14 @@ impl Lan {
             let answer = timeout(SETTLE_WAIT, running.as_mut()).await;
             if let Ok(entered) = answer {
                 search = None;
-                if matches!(entered, Ok(Ok(true))) {
-                    return;
+                match entered {
+                    Ok(Ok(true)) => return,
+                    Ok(Ok(false)) => said = false,
+                    Ok(Err(identity::Error::Unseen(program, number))) if !said => {
+                        said = true;
+                        self.log.unseen(program, number);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1048,6 +1077,9 @@ impl Lan {
         };
         Some(LanReport {
             state: state.to_owned(),
+            program: lock(&self.unseen)
+                .filter(|_| reason.as_deref() == Some("state_directory_unclear"))
+                .map(|program| program.to_string()),
             reason,
             address: known.map(|address| format!("https://{address}")),
             fingerprint,

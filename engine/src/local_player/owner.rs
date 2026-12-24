@@ -8,7 +8,7 @@ use super::{
     client::ask,
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request},
 };
-use crate::lan::GrantId;
+use crate::lan::{last_used, GrantId};
 use std::{
     borrow::Cow,
     ffi::OsString,
@@ -215,9 +215,9 @@ fn pair_text(
     new_key: bool,
 ) -> String {
     let control = if view_only {
-        "It cannot control the player.\nA pairing usually lasts 30 days."
+        "It cannot control the player.\nA pairing ends 90 days after its last use."
     } else {
-        "It can also control the player.\nA pairing usually lasts 30 days."
+        "It can also control the player.\nA pairing ends 90 days after its last use."
     };
     // Room for everything, so that growing leaves no copy of the code behind.
     let mut text = String::with_capacity(4 * 1024);
@@ -259,16 +259,28 @@ fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String
         text.push_str("Pairings, newest first:\n\n");
         let width = |entry: &PairingEntry| entry.number.to_string().len();
         let width = pairings.iter().map(width).max().unwrap_or(0).max(2);
-        let mut row = |id: &str, access: &str, paired: &str, ends: &str| {
-            let _ = writeln!(text, "{id:<width$}  {access:<9}  {paired:<31}  {ends}");
+        let mut row = |id: &str, access: &str, paired: &str, used: &str, ends: &str| {
+            let _ = writeln!(
+                text,
+                "{id:<width$}  {access:<9}  {paired:<31}  {used:<15}  {ends}"
+            );
         };
-        row("ID", "Access", "Paired", "Ends");
+        row("ID", "Access", "Paired", "Last used", "Ends");
         for entry in pairings {
             let paired = dated(&age(entry.paired_at, now), entry.paired_at);
-            let ends = dated(&remaining(entry.expires_at, now), entry.expires_at);
-            row(&entry.number.to_string(), access(entry), &paired, &ends);
+            let used = used(last_used(entry.paired_at, entry.expires_at), now);
+            let ends = remaining(entry.expires_at, now);
+            row(
+                &entry.number.to_string(),
+                access(entry),
+                &paired,
+                &used,
+                &ends,
+            );
         }
-        text.push('\n');
+        text.push_str(
+            "\nA pairing ends 90 days after its last use, which is shown to about a day.\n\n",
+        );
         for entry in pairings.iter().filter(|entry| entry.latest_code) {
             let number = entry.number;
             let _ = writeln!(text, "ID {number} was paired with the newest code.");
@@ -314,6 +326,14 @@ fn age(time: u64, now: u64) -> String {
         Some(None) => "just now".into(),
         // The clock was ahead then, or is behind now.
         None => "in the future".into(),
+    }
+}
+
+/// Whole days only, because the time of the last use is no more exact.
+pub(super) fn used(time: u64, now: u64) -> String {
+    match now.checked_sub(time) {
+        Some(0..DAY) => "in the last day".into(),
+        _ => age(time, now),
     }
 }
 
@@ -657,6 +677,10 @@ Wait a few seconds. Then run this again."
             unknown(other)
         ),
     };
+    // It chose this name itself, so show nothing that could control a terminal.
+    if let Some(program) = lan.program.as_deref().filter(|name| is_plain(name)) {
+        let _ = write!(text, "\nThe name of that program is: {program}");
+    }
     if let Some(address) = address {
         let _ = write!(text, "\nIts address is:\n{address}");
     }
@@ -947,6 +971,14 @@ The music plays. Close that program, or leave the folder in it (in a
 terminal, run: cd). It can be a terminal or a file manager.",
             ),
         ),
+        "state_directory_unclear" => (
+            "Another program of yours is in the way: the player cannot see whether it is\ninside the player's state folder.",
+            Restart(
+                "\
+The music plays. Close that program. If you do not know which one it is, log
+out and in again, or restart the computer.",
+            ),
+        ),
         "state_directory_opened" => (
             "The player's state folder was opened or changed while the player ran.",
             Restart(
@@ -1074,7 +1106,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 52] = [
+    const REASONS: [&str; 53] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -1100,6 +1132,7 @@ mod tests {
         "state_directory_not_closed",
         "state_directory_not_ready",
         "state_directory_entered",
+        "state_directory_unclear",
         "state_directory_opened",
         "identity_unsafe_directory",
         "identity_unsafe_file",
@@ -1253,16 +1286,11 @@ mod tests {
                 12,
                 true,
                 NOW - 5 * MINUTE,
-                NOW + 30 * DAY - 5 * MINUTE,
+                NOW + 90 * DAY - 5 * MINUTE,
                 true,
             ),
-            entry(
-                7,
-                true,
-                NOW - 59 * MINUTE,
-                NOW + 30 * DAY - 59 * MINUTE,
-                false,
-            ),
+            entry(7, true, NOW - 200 * DAY, NOW + 87 * DAY, false),
+            // From before uses counted, and not used since.
             entry(3, false, NOW - 21 * DAY, NOW + 9 * DAY, false),
         ];
         assert_eq!(
@@ -1270,10 +1298,12 @@ mod tests {
             "\
 Pairings, newest first:
 
-ID  Access     Paired                           Ends
-12  control    5 minutes ago (2026-12-22 UTC)   in 29 days (2027-01-21 UTC)
-7   control    59 minutes ago (2026-12-22 UTC)  in 29 days (2027-01-21 UTC)
-3   view only  21 days ago (2026-12-01 UTC)     in 9 days (2026-12-31 UTC)
+ID  Access     Paired                           Last used        Ends
+12  control    5 minutes ago (2026-12-22 UTC)   in the last day  in 89 days
+7   control    200 days ago (2026-06-05 UTC)    3 days ago       in 87 days
+3   view only  21 days ago (2026-12-01 UTC)     21 days ago      in 9 days
+
+A pairing ends 90 days after its last use, which is shown to about a day.
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:

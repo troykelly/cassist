@@ -8,7 +8,7 @@ use super::{
     Archive,
 };
 use crate::{
-    lan::{PairedController, Permission},
+    lan::{last_used, PairedController, Permission},
     local_player::{
         identity::{
             self,
@@ -193,7 +193,15 @@ pairings. Those in the folder can be newer:\n
                     "view only"
                 };
                 let paired = date(entry.paired_at_unix_seconds);
-                let _ = writeln!(text, "ID {}, {access}, paired {paired} UTC", entry.number);
+                let used = date(last_used(
+                    entry.paired_at_unix_seconds,
+                    entry.expires_at_unix_seconds,
+                ));
+                let _ = writeln!(
+                    text,
+                    "ID {}, {access}, paired {paired} UTC, last used about {used} UTC",
+                    entry.number
+                );
             }
             text.push_str(
                 "\

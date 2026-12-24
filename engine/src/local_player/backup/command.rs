@@ -319,6 +319,11 @@ Free some space in the folder that XDG_RUNTIME_DIR names, such as
 Another program of yours is inside the state folder. Close that program, or
 leave the folder in it (in a terminal, run: cd). Then run this again."
             .into(),
+        "state_directory_unclear" => "\
+It cannot be seen whether another program of yours is inside the state folder.
+Log out and in again, or restart the computer. If the player starts by itself
+then, stop it again. Then run this again."
+            .into(),
         "state_directory_not_ready" | "identity_in_use" => "\
 A program of an earlier player still runs. Restart this computer, which ends it.
 If the player starts by itself then, stop it again. Then run this again."
@@ -355,6 +360,7 @@ mod tests {
             "restore_unfinished",
             "state_directory_missing",
             "state_directory_entered",
+            "state_directory_unclear",
             "state_directory_not_ready",
             "state_directory_not_closed",
             "runtime_directory_missing",

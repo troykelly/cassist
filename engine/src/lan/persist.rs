@@ -9,8 +9,8 @@
 //! The checksum detects damage, not tampering: whoever can write the file can
 //! also write a matching checksum. Nor can the store tell that an older copy
 //! was restored. Such a copy can bring back a revoked controller until its
-//! original expiry. Stop the player before restoring one. If the directory is
-//! replaced while the store is open, saves go to the old directory, not to the
+//! stored expiry, and for as long as it is used. Stop the player before restoring
+//! one. If the directory is replaced while the store is open, saves go to the old directory, not to the
 //! one that the path names now. `Store::is_directory` lets the caller check.
 //!
 //! Every call blocks on the filesystem. Keep them off render and async threads.
@@ -73,7 +73,7 @@ pub(super) struct Record {
     pub(super) control: bool,
     /// Unix seconds, by the wall clock at that moment.
     pub(super) paired_at: u64,
-    /// Unix seconds. Always the original expiry, never one extended by a load.
+    /// Unix seconds. A use moves it, a load never does.
     pub(super) expires_at: u64,
 }
 
