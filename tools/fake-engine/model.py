@@ -1237,10 +1237,10 @@ class Batch:
             if seen not in (None, now):
                 raise Refused('stale_track', 'trackInstance', one['id'])
             made = 0
-        for _ in range(made, wanted):
+        for step in range(made, wanted):
             if one['state'] == 'stopped':
                 break
-            again = way < 0 and self.engine._position(one) > 3000
+            again = way < 0 and not step and self.engine._position(one) > 3000
             self.engine._step(one, 0 if again else way)
         track = one['player']['track']
         one['_skipped'] = seen and (seen, way, max(made, wanted), track and track['trackInstance'])
