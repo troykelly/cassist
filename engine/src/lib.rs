@@ -35,6 +35,7 @@ pub mod speaker;
 pub mod speaker_stream;
 pub mod telemetry;
 pub mod url_source;
+pub mod visibility;
 
 use std::{
     collections::VecDeque,

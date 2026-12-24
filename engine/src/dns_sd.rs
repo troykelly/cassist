@@ -136,7 +136,7 @@ fn invalid(text: &'static str) -> io::Error {
 
 /// The one form that the network knows for equal text, such as `ü` in place of `u` and two
 /// dots (RFC 6762, section 16).
-fn composed(text: &str) -> String {
+pub(crate) fn composed(text: &str) -> String {
     ComposingNormalizerBorrowed::new_nfc()
         .normalize(text)
         .into_owned()
