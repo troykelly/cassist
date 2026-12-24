@@ -1,0 +1,400 @@
+{
+  "about": "What a client shows when a person chooses an engine that mDNS found and that is not paired (api/v1/README.md, An address found before pairing). Synthetic. Keys A and B stand for the values in 'keys'. An address that is not in 'network' does not answer. 1.1.1.1 only stands for a public address: a test never connects to it. 'applicationBytesSent' is before the handoff.",
+  "keys": {
+    "A": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+    "B": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBI"
+  },
+  "examples": [
+    {
+      "name": "one address that works",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.20"
+        }
+      ],
+      "expected": {
+        "shown": "192.168.77.20:8443",
+        "applicationBytesSent": 0,
+        "stored": false
+      }
+    },
+    {
+      "name": "cable and Wi-Fi, and one of them does not answer",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20",
+            "192.168.77.21"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "nothing"
+        },
+        {
+          "address": "192.168.77.21:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.21"
+        }
+      ],
+      "expected": {
+        "shown": "192.168.77.21:8443",
+        "applicationBytesSent": 0
+      }
+    },
+    {
+      "name": "cable and Wi-Fi announced one by one are one entry",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.21"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "nothing"
+        },
+        {
+          "address": "192.168.77.21:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.21"
+        }
+      ],
+      "expected": {
+        "shown": "192.168.77.21:8443",
+        "applicationBytesSent": 0,
+        "entries": 1
+      }
+    },
+    {
+      "name": "another key at the address",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "B",
+          "certificateFor": "192.168.77.20"
+        }
+      ],
+      "expected": {
+        "shown": null,
+        "says": "this Cassist does not answer",
+        "applicationBytesSent": 0
+      }
+    },
+    {
+      "name": "another key at one address, the announced one at the other",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20",
+            "192.168.77.21"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "B",
+          "certificateFor": "192.168.77.20"
+        },
+        {
+          "address": "192.168.77.21:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.21"
+        }
+      ],
+      "expected": {
+        "shown": "192.168.77.21:8443",
+        "applicationBytesSent": 0
+      }
+    },
+    {
+      "name": "the certificate names another address",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.99"
+        }
+      ],
+      "expected": {
+        "shown": null,
+        "says": "this Cassist does not answer",
+        "applicationBytesSent": 0
+      }
+    },
+    {
+      "name": "addresses outside the home network are never tried",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "1.1.1.1",
+            "169.254.1.1",
+            "127.0.0.1",
+            "192.168.99.20"
+          ]
+        }
+      ],
+      "network": [],
+      "expected": {
+        "shown": null,
+        "says": "this Cassist does not answer",
+        "applicationBytesSent": 0,
+        "connections": 0
+      }
+    },
+    {
+      "name": "a false flood of addresses",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.100",
+            "192.168.77.101",
+            "192.168.77.102",
+            "192.168.77.103",
+            "192.168.77.104",
+            "192.168.77.105",
+            "192.168.77.106",
+            "192.168.77.107",
+            "192.168.77.108",
+            "192.168.77.109",
+            "192.168.77.110",
+            "192.168.77.111",
+            "192.168.77.112",
+            "192.168.77.113",
+            "192.168.77.114",
+            "192.168.77.115",
+            "192.168.77.116",
+            "192.168.77.117",
+            "192.168.77.118",
+            "192.168.77.119",
+            "192.168.77.120",
+            "192.168.77.121",
+            "192.168.77.122",
+            "192.168.77.123",
+            "192.168.77.124",
+            "192.168.77.125",
+            "192.168.77.126",
+            "192.168.77.127",
+            "192.168.77.128",
+            "192.168.77.129",
+            "192.168.77.130",
+            "192.168.77.131",
+            "192.168.77.132",
+            "192.168.77.133",
+            "192.168.77.134",
+            "192.168.77.135",
+            "192.168.77.136",
+            "192.168.77.137",
+            "192.168.77.138",
+            "192.168.77.139"
+          ]
+        }
+      ],
+      "network": [],
+      "expected": {
+        "shown": null,
+        "says": "this Cassist does not answer",
+        "applicationBytesSent": 0,
+        "connectionsAtMost": 8,
+        "atTheSameTimeAtMost": 4
+      }
+    },
+    {
+      "name": "the code belongs to the found engine",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.20"
+        }
+      ],
+      "handoff": {
+        "origin": "https://192.168.77.20:8443",
+        "key": "A"
+      },
+      "expected": {
+        "shown": "192.168.77.20:8443",
+        "applicationBytesSent": 0,
+        "grantSentTo": "192.168.77.20:8443"
+      }
+    },
+    {
+      "name": "the code belongs to another engine",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.20"
+        }
+      ],
+      "handoff": {
+        "origin": "https://192.168.77.30:8443",
+        "key": "B"
+      },
+      "expected": {
+        "shown": "192.168.77.20:8443",
+        "applicationBytesSent": 0,
+        "grantSentTo": null,
+        "says": "this code belongs to another Cassist"
+      }
+    },
+    {
+      "name": "a grant never goes to the found address in place of the one in the handoff",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.20"
+        },
+        {
+          "address": "192.168.77.21:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.21"
+        }
+      ],
+      "handoff": {
+        "origin": "https://192.168.77.21:8443",
+        "key": "A"
+      },
+      "expected": {
+        "shown": "192.168.77.20:8443",
+        "applicationBytesSent": 0,
+        "grantSentTo": "192.168.77.21:8443"
+      }
+    }
+  ]
+}
