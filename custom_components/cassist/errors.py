@@ -99,6 +99,33 @@ def command_error(reply: Reply, *, copies_first: bool = False) -> HomeAssistantE
     return error(_UNCONFIRMED)
 
 
+_REFUSED = {
+    "output_in_use": "speaker_in_use",
+    "output_unavailable": "speaker_gone",
+    "no_capacity": "too_much_at_once",
+    "format_unsupported": "not_for_this_speaker",
+    "not_playable": "not_playable",
+    "not_found": "item_gone",
+    "not_active": "nothing_playing",
+    "stale_track": "track_changed",
+    "forbidden": "view_only",
+    "output_busy": "changed_meanwhile",
+    "stale": "changed_meanwhile",
+    "rate_limited": "command_busy",
+    "cancelled": "stopped_first",
+    "deadline_exceeded": "not_sure",
+    "lost": "not_sure",
+    "outcome_unknown": "not_sure",
+    "not_sent": "player_closed",
+    "unavailable": "player_closed",
+}
+
+
+def refusal_error(code: str) -> HomeAssistantError:
+    """Return the error for what the router did not do. An unknown word had no effect either."""
+    return error(_REFUSED.get(code, "refused_unknown"))
+
+
 def refused(refusal: Refused) -> HomeAssistantError:
     """Return the error for a command that our own rules held back."""
     return error(refusal.key)

@@ -198,6 +198,7 @@ class FakeEngine:
         self.tags: dict | None = None
         self.preparing_known = False
         self.modes: dict | None = None
+        self.is_router = False  # see fake_router.py
         self.preparing: dict | None = None
         self.retry_after = 1
         self.acknowledge_seconds = 10
@@ -440,6 +441,7 @@ class FakeEngine:
             value for name, value in fields if name == b"cassist-player-preparing"] == [b"1"]
         modes = offered and self.modes is not None and [
             value for name, value in fields if name == b"cassist-player-modes"] == [b"1"]
+        router = self.is_router and [value for name, value in fields if name == b"cassist-router"] == [b"1"]
         self.upgrades += 1
         self._changed.set()
         if self.upgrade == "hang":
@@ -468,6 +470,7 @@ class FakeEngine:
             *[(b"Cassist-Player-Tags", b"1")] * tags,
             *[(b"Cassist-Player-Preparing", b"1")] * preparing,
             *[(b"Cassist-Player-Modes", b"1")] * modes,
+            *[(b"Cassist-Router", b"1")] * (router and {"no_echo": 0, "double_echo": 2}.get(self.upgrade, 1)),
         ])))
         self._open.append(connection)
         self._changed.set()

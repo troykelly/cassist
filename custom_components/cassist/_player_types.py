@@ -87,8 +87,9 @@ class Snapshot:
 @dataclass(frozen=True, slots=True)
 class Item:
     id: str = field(repr=False)
-    kind: Literal["folder", "track"]
+    kind: str  # folder or track; a newer player can have others
     title: str = field(repr=False)
+    lasting: bool = False  # its id may be stored
 
 
 @dataclass(frozen=True, slots=True)

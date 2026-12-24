@@ -109,6 +109,7 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(
             self.hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)))
         self.reauth = self.enterContext(patch.object(ConfigEntry, "async_start_reauth"))
+        self.enterContext(patch.object(runtime, "_make", self.make_runtime))
         self.time = FakeTime()
         self.links = 0
         self.around = runtime.Surroundings(
@@ -116,6 +117,10 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         )
         self.enterContext(patch.object(runtime, "Surroundings", lambda *_: self.around))
         self.pairings = PairingFile.get(self.hass)
+
+    @staticmethod
+    def make_runtime(*arguments):
+        return runtime.PlayerRuntime(*arguments)
 
     def count_stop_listeners(self):
         return self.hass.bus.async_listeners().get(EVENT_HOMEASSISTANT_STOP, 0)

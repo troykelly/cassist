@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime
@@ -37,8 +36,10 @@ from homeassistant.helpers.selector import (
 
 from . import client, issues
 from ._local_transport import IdentityMismatch
-from ._player_link import open_link
-from ._player_types import NotNegotiated, RequestFailed, Snapshot
+from ._player_types import NotNegotiated, RequestFailed
+from ._router_link import open_router
+from ._router_reader import Reader
+from ._router_wire import Part, Refusal
 from .const import (
     COMMANDS,
     CONF_PAIRING,
@@ -48,7 +49,7 @@ from .const import (
     WATCH_RETRY_CODES,
 )
 from .handoff import Handoff, InvalidAddress, read_address, read_code
-from .runtime import PlayerRuntime
+from .runtime import Connection
 from .storage import CodeUsed, PairingFile, StorageFailed
 
 _LOGGER = logging.getLogger(__name__)
@@ -72,7 +73,7 @@ _ABANDONED_SECONDS = 1800
 class _NoEvents:
     """The check needs one snapshot and nothing after it."""
 
-    def snapshot(self, snapshot: Snapshot) -> None:
+    def part(self, part: Part) -> None:
         pass
 
     def watch_ended(self, code: str) -> None:
@@ -109,13 +110,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         return await self._async_fields("reconfigure", user_input)
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
-        """Core starts here. The wire cannot tell an ended approval from a removed one."""
-        pairing = await self._async_saved()
-        ended = pairing is not None and pairing.expires <= time.time()
-        return await self._async_fields("reauth_expired" if ended else "reauth_removed", None)
-
-    async def async_step_reauth_expired(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return await self._async_fields("reauth_expired", user_input)
+        """Core starts here. The engine does not say why a pairing no longer works."""
+        return await self._async_fields("reauth_removed", None)
 
     async def async_step_reauth_removed(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return await self._async_fields("reauth_removed", user_input)
@@ -262,11 +258,15 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         try:
             if (credentials := await self.load(self._handle)) is None:
                 return self._fail("pairing_uncertain")
-            link = await open_link(credentials, _NoEvents())
+            link = await open_router(credentials, _NoEvents())
             try:
-                await link.watch()
+                found = await link.watch(Reader())
+                if link.malformed:
+                    raise client.ProtocolFailure
             finally:
                 await link.close()
+            if isinstance(found, Refusal):
+                raise RequestFailed("not_found" if found.code == "forbidden" else found.code)
             await PairingFile.get(self.hass).set_flags(self._handle, watched=True)
         except client.Unavailable:
             return "connect"
@@ -400,7 +400,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if self.source != SOURCE_RECONFIGURE or entry is None or self._in_use() or self.hass.is_stopping:
             return
         if entry.state is ConfigEntryState.LOADED and isinstance(
-            runtime := getattr(entry, "runtime_data", None), PlayerRuntime
+            runtime := getattr(entry, "runtime_data", None), Connection
         ):
             runtime.ask_for_code(self.flow_id)
 

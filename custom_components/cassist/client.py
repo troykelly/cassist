@@ -12,7 +12,6 @@ import ipaddress
 import json
 import re
 import secrets
-import time
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -56,7 +55,7 @@ class PairingUncertain(ClientError):
 
 
 class ReauthenticationRequired(ClientError):
-    """The credential was expired, missing or rejected."""
+    """The credential is missing, or the engine rejected it."""
 
 
 class OperationUnavailable(ClientError):
@@ -108,11 +107,12 @@ _VOLUME_HEADER = b"cassist-player-volume"
 _TAGS_HEADER = b"cassist-player-tags"
 _PREPARING_HEADER = b"cassist-player-preparing"
 _MODES_HEADER = b"cassist-player-modes"
+_ROUTER_HEADER = b"cassist-router"  # an engine with this one has all of the above in it
 # Offered together. Each echo stands on its own, but none means anything without the first.
 # release/flow/record.py reads the first one, and `echo == ...` below, from this text.
 _PLAYER_OFFERS = (
     (_PLAYER_HEADER, b"1"), (_VOLUME_HEADER, b"1"), (_TAGS_HEADER, b"1"), (_PREPARING_HEADER, b"1"),
-    (_MODES_HEADER, b"1"),
+    (_MODES_HEADER, b"1"), (_ROUTER_HEADER, b"1"),
 )
 _IO_TIMEOUT = 5
 _UPGRADE_LIMIT = 8192
@@ -171,7 +171,7 @@ def _origin(text: object) -> Origin:
     return Origin(authority, host, port, addr4)
 
 
-def _json(raw: bytes) -> dict:
+def _json(raw: bytes, *, signed: bool = False) -> dict:
     def pairs(values):
         result = {}
         for key, value in values:
@@ -184,7 +184,7 @@ def _json(raw: bytes) -> dict:
         raise ValueError
 
     def integer(text):
-        if len(text) > 16 or text.startswith("-"):
+        if len(text) > 16 or (text.startswith("-") and (not signed or text == "-0")):
             raise ValueError
         return int(text)
 
@@ -272,7 +272,8 @@ def _receipt(raw: bytes, origin: Origin, pin: bytes) -> Credentials:
         body.get("tokenType") != "Bearer" or body.get("permission") not in ("read", "control")
         or not isinstance(body.get("controllerId"), str) or not _ID.fullmatch(body["controllerId"])
         or type(body.get("expiresAtUnixSeconds")) is not int
-        or not time.time() < body["expiresAtUnixSeconds"] <= 9007199254740991
+        # Only kept, never compared with a clock: a pairing stays valid while it is used.
+        or not 0 < body["expiresAtUnixSeconds"] <= 9007199254740991
     ):
         raise ValueError
     _b64(body.get("engineInstance"), 16)
@@ -641,8 +642,6 @@ async def verify_capabilities(handle: str, store: CredentialStore) -> Capability
                 # A local custody fault: no peer was contacted, and an unusable
                 # record is not evidence that the engine rejected its bearer.
                 raise Unavailable
-            if credentials._expires <= time.time():
-                raise ReauthenticationRequired
             reader, writer = await open_pinned(credentials._origin, credentials._pin)
             wire, pending = await _upgrade(reader, writer, credentials)
             _hello(await _ws_text(reader, writer, wire, pending, 1024), credentials)

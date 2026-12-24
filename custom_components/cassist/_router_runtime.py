@@ -1,0 +1,341 @@
+"""All rooms of one paired engine: what they show, and what is done there.
+
+The way to the engine is that of ``runtime.Connection``. Nothing here polls. An
+action goes out once; if its answer is lost, ``RouterLink.settle`` finds out what
+became of it, and only then somebody hears that nobody knows.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from . import client
+from ._player_types import Item, Page, RequestFailed
+from ._router import Change, Router
+from ._router_link import REPEAT_SECONDS, Action, RouterLink
+from ._router_reader import Reader
+from ._router_wire import Done, Part, Refusal
+from .const import REQUEST_SECONDS
+from .runtime import Access, Connection, _Events
+
+PART_SECONDS = 10  # at most between two parts of the lists
+RESYNC_SECONDS = 60  # one new watch in this time costs nobody the state of the rooms
+AGAIN_SECONDS = 5  # the contract: not more often
+UNSURE_SECONDS = 30  # between two questions about a lost answer
+SETTLE_SECONDS = 1
+BROWSE_SECONDS = 20
+BROWSE_PAGES = 64
+BROWSERS = 5  # one that reads and four that wait
+# A slider can ask for a new volume many times a second. The last value always counts.
+VOLUME_SECONDS = 0.25
+# Until the lists show it, a step up or down counts from the value that was asked for.
+VOLUME_SHOWN_SECONDS = 2
+_LOST = "lost"
+
+
+@dataclass(slots=True)
+class _Level:
+    """The volume that was asked for last in one room."""
+
+    percent: int
+    task: asyncio.Task[Done | Refusal] | None = None
+    waits: bool = True  # not sent yet, so a newer value can take its place
+    over: float = float("-inf")  # when the answer came
+
+
+class RouterRuntime(Connection):
+    """The rooms of one engine, for their entities and repairs."""
+
+    def __init__(self, *arguments: Any) -> None:
+        super().__init__(*arguments)
+        self.router = Router()
+        self.reader = Reader()  # it outlives a connection, so that only what is new comes again
+        self._unsure: list[Action] = []
+        self._levels: dict[str, _Level] = {}
+        self._resynced = float("-inf")
+        self._browsing = asyncio.Lock()
+        self._browsers = 0
+        self._rooms: dict[str, list[Callable[[], None]]] = {}
+        self._told: tuple[object, ...] = ()
+        self._last: tuple[object, asyncio.Task[Done | Refusal]] | None = None
+        self._turn = asyncio.Event()  # the state of the connection has changed
+
+    @property
+    def view_only(self) -> bool:
+        """This pairing may look and not touch."""
+        return self.reader.right == "view"
+
+    @property
+    def unsure(self) -> bool:
+        """Nobody knows yet whether the last action was done."""
+        return bool(self._unsure)
+
+    def subscribe_room(self, id: str, changed: Callable[[], None]) -> Callable[[], None]:
+        """Call ``changed`` when this room or group may look different."""
+        here = self._rooms.setdefault(id, [])
+        here.append(changed)
+        return lambda: here.remove(changed)
+
+    def _notify(self) -> None:
+        touched, way = self.router.taken(), (self.access, self.instance, self.reader.right)
+        if way != self._told:  # the connection concerns all of them
+            self._told, touched = way, set(self._rooms)
+        if not self._stopped:
+            for id in touched & self._rooms.keys():
+                self._tell(self._rooms[id])
+        super()._notify()
+
+    # What is done
+
+    async def do(self, changes: Iterable[Change]) -> Done | Refusal:
+        """Do all of this or none. A cancelled script does not lose the outcome."""
+        changes = list(changes)
+        if not changes:
+            return Done(False)
+        link = self._live_link()
+        if link is None:
+            return Refusal("not_sent")
+        return await self._outcome(Action.of(changes, link), link)
+
+    async def do_once(self, key: object, changes: Iterable[Change]) -> Done | Refusal:
+        """Do it once for a call that reaches several rooms with the same player.
+
+        "Next" for a whole area would otherwise skip as many tracks as rooms are joined.
+        """
+        if self._last is None or self._last[0] != key:
+            self._last = key, self._spawn(self.do(changes), "action for joined rooms")
+        return await self._shielded(self._last[1])
+
+    async def set_volume(self, id: str, percent: int) -> Done | Refusal:
+        """Set the volume of a room or a group, or a newer one that comes while this one waits."""
+        if self._live_link() is None:
+            return Refusal("not_sent")
+        level = self._levels.get(id)
+        if level is not None and level.waits:
+            level.percent = percent
+        else:
+            before, level = level, _Level(percent)
+            self._levels[id] = level
+            level.task = self._spawn(self._send_level(id, level, before), "volume")
+        return await self._shielded(level.task)
+
+    def volume(self, id: str) -> int | None:
+        """The volume that a step up or down starts from."""
+        level = self._levels.get(id)
+        if level is not None and (
+            level.waits or not level.task.done() or self._around.now() < level.over + VOLUME_SHOWN_SECONDS
+        ):
+            return level.percent
+        shown = self.router.lists.outputs.get(id) or self.router.lists.groups.get(id)
+        return None if shown is None else shown.volume
+
+    async def browse_folder(self, id: str | None) -> tuple[Page, tuple[Item, ...]]:
+        """Fetch all pages of a folder, or raise ``RequestFailed``.
+
+        One folder at a time, so that buttons always find a place. A caller who
+        leaves ends the reading with the page that is on its way.
+        """
+        if self._browsers >= BROWSERS:
+            raise RequestFailed("rate_limited")
+        self._browsers += 1
+        begin = self._around.now()
+        try:
+            async with self._browsing:
+                return await self._read_folder(id, begin)
+        finally:
+            self._browsers -= 1
+
+    async def _read_folder(self, id: str | None, begin: float) -> tuple[Page, tuple[Item, ...]]:
+        link = self._live_link()
+        first: Page | None = None
+        items: list[Item] = []
+        cursor: str | None = None
+        for _ in range(BROWSE_PAGES):
+            page = await self._read_page(link, id if first is None else first.id, cursor, begin)
+            first = first or page
+            items.extend(page.items)
+            if (cursor := page.next_cursor) is None:
+                break
+        # Beyond the last page that was fetched, the list is cut. An entry can move while pages are read.
+        found = {item.id: item for item in items}
+        return Page(first.id, first.title, (), None, first.truncated or cursor is not None), tuple(found.values())
+
+    async def _read_page(self, link: RouterLink | None, id: str | None, cursor: str | None, begin: float) -> Page:
+        """Ask once, and once more if the engine only asks for a pause."""
+        for again in (False, True):
+            if link is None or link is not self._live_link():
+                raise RequestFailed(_LOST)
+            left = begin + BROWSE_SECONDS - REQUEST_SECONDS - self._around.now()
+            if left < 0:
+                raise RequestFailed("deadline_exceeded")
+            page = await link.browse(id, cursor)
+            if not isinstance(page, Refusal):
+                return page
+            if again or page.code != "rate_limited" or page.retry_after is None or page.retry_after > left:
+                break
+            pause = asyncio.Event()
+            self._set_timer("browse", page.retry_after, pause.set)
+            await pause.wait()
+        raise RequestFailed(page.code, page.retry_after)
+
+    # Outcomes
+
+    def _live_link(self) -> RouterLink | None:
+        return self._link if self.access is Access.LIVE and not self._stopped else None
+
+    async def _outcome(self, action: Action, link: RouterLink) -> Done | Refusal:
+        return await self._shielded(self._spawn(self._settled_action(action, link), "action"))
+
+    @staticmethod
+    async def _shielded(task: asyncio.Task[Done | Refusal]) -> Done | Refusal:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():  # unloaded meanwhile
+                return Refusal("outcome_unknown")
+            raise
+
+    async def _settled_action(self, action: Action, link: RouterLink) -> Done | Refusal:
+        """Send it; if the answer is lost, find out for as long as a person waits."""
+        found = await link.send(action)
+        try:
+            async with asyncio.timeout(REPEAT_SECONDS):
+                while isinstance(found, Refusal) and found.code == _LOST:
+                    while (now := self._live_link()) is None:
+                        self._turn.clear()
+                        await self._turn.wait()
+                    found = await now.settle(action)
+                    if isinstance(found, Refusal) and found.code == _LOST and now is self._live_link():
+                        await asyncio.sleep(SETTLE_SECONDS)
+        except TimeoutError:
+            # Say so now. Later this only asks, and the lists show the truth anyway.
+            self._unsure.append(action)
+            self._ask_later()
+            self._notify()
+            return Refusal("outcome_unknown")
+        return found
+
+    def _ask_later(self) -> None:
+        self._set_timer("unsure", UNSURE_SECONDS, self._ask_now)
+
+    def _ask_now(self) -> None:
+        if self._unsure and self._live_link() is not None:
+            self._spawn(self._ask(), "ask")
+
+    async def _ask(self) -> None:
+        for action in tuple(self._unsure):
+            if (link := self._live_link()) is None:
+                return  # the next live watch asks again
+            found = await link.settle(action)
+            if (not isinstance(found, Refusal) or found.code != _LOST) and action in self._unsure:
+                self._unsure.remove(action)
+        if self._unsure:
+            self._ask_later()
+        self._notify()
+
+    async def _send_level(self, id: str, level: _Level, before: _Level | None) -> Done | Refusal:
+        """One at a time for each room, and not more often than somebody can hear."""
+        try:
+            if before is not None:
+                if not before.task.done():
+                    await asyncio.wait([before.task])
+                if (left := before.over + VOLUME_SECONDS - self._around.now()) > 0:
+                    pause = asyncio.Event()
+                    self._set_timer(f"volume {id}", left, pause.set)
+                    await pause.wait()
+            link = self._live_link()
+            level.waits = False
+            if link is None:
+                return Refusal("not_sent")
+            found = await self._settled_action(
+                Action("output", {"id": id, "percent": level.percent}, link.instance, link.way), link)
+            if isinstance(found, Refusal) and self._levels.get(id) is level:
+                del self._levels[id]  # so that a step counts from what is shown
+            return found
+        finally:
+            level.waits = False
+            level.over = self._around.now()
+
+    # The watch
+
+    async def _follow(self, link: RouterLink, events: _Events) -> None:
+        """Begin a watch, and wait until all lists are complete."""
+        events.early, events.more = [], False
+        part = await link.watch(self.reader)
+        if link.malformed:
+            raise client.ProtocolFailure  # only an update helps then
+        if isinstance(part, Refusal):
+            # Without the right to look, this pairing is of no use.
+            raise RequestFailed("not_found" if part.code == "forbidden" else part.code, part.retry_after)
+        early, events.early = events.early, None
+        for one in (part, *early):
+            self._take(one)
+            events.more = one.more
+        while True:
+            # Look here each time: the end can come right behind the last part.
+            if events.dead:
+                raise client.ProtocolFailure if link.malformed else RequestFailed(_LOST)
+            if events.ended is not None:
+                raise RequestFailed(events.ended)
+            if not events.more:
+                return
+            self._turn.clear()
+            try:
+                async with asyncio.timeout(PART_SECONDS):
+                    await self._turn.wait()
+            except TimeoutError:
+                self._drop_link()
+                raise RequestFailed(_LOST) from None
+
+    def _take(self, part: Part | None) -> None:
+        if part is not None:
+            if part.anew:
+                self.router.begin()
+            self.router.take(part.changed, part.removed, more=part.more)
+
+    def _on_part(self, events: _Events, part: Part) -> None:
+        if events is not self._events or self._stopped:
+            return
+        if events.early is not None:
+            events.early.append(part)
+            return
+        self._take(part)
+        events.more = part.more
+        self._turn.set()
+        if not self._trying and self.access is Access.LIVE:
+            self._notify()
+
+    def _on_watch_ended(self, events: _Events, code: str) -> None:
+        now = self._around.now()
+        if (
+            code == "resync_required" and events is self._events and not self._stopped and not self._trying
+            and self.access is Access.LIVE and now - self._resynced >= RESYNC_SECONDS
+        ):
+            # The engine could not keep up. The rooms stay as they were until the new lists are complete.
+            self._resynced = now
+            self._start_attempt()
+            return
+        if code == "resync_required" and events is self._events and not self._stopped and not self._trying:
+            if self.access is Access.LIVE:
+                self._failed(RequestFailed(code, AGAIN_SECONDS), False)
+        else:
+            super()._on_watch_ended(events, code)
+        self._turn.set()
+
+    def _on_lost(self, events: _Events) -> None:
+        super()._on_lost(events)
+        self._turn.set()
+
+    def _went_live(self) -> None:
+        self._turn.set()
+        self._ask_now()
+
+    def _forget_state(self) -> None:
+        super()._forget_state()
+        self._levels = {id: level for id, level in self._levels.items() if level.waits}
+
+    def _state(self) -> tuple[object, ...]:
+        return self.router.version, self.unsure, self.reader.right

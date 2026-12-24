@@ -93,7 +93,6 @@ class PairingAgainTest(WholeCase):
         result = await self.submit(slow["flow_id"])
         self.assertEqual(result["step_id"], "connect")
         self.engine.upgrade = "accept"
-        await self.block()
         result = await self.submit(quick["flow_id"])
         self.assertEqual(result["reason"], "reconfigure_successful")
 
@@ -104,14 +103,8 @@ class PairingAgainTest(WholeCase):
             await flows.async_configure(slow["flow_id"], {})
         self.assertEqual(self.issues().keys(), {"pairing_uncertain_again"})
         self.assertEqual((self.engine.pairings, len(self.engine._tokens)), (3, 3))
-        # The new token takes over the quiet minute of the old one.
-        await self.shows("unconfirmed")
-        await self.refused("automation_refused", "media_stop", person=False)
-        self.assertEqual(self.sent(), ["next"])
-
+        await self.shows("working")
         await self.fix("pairing_uncertain_again")
-        await self.engine.publish(self.engine.example("watchResult", "Nothing playing")["body"]["snapshot"])
-        await self.engine.settled()
         await self.core_saves()
         self.time.advance(60)
         await self.one_working_entry()

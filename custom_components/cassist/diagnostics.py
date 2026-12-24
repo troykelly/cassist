@@ -1,56 +1,37 @@
-"""Diagnostics built only from named values that are safe to share.
+"""Diagnostics: only a fixed list of facts, never everything minus some fields.
 
-Never add a title, an identifier, an address, a token or a whole object here.
+Core adds its own data, including an unsalted SHA-256 of the unique ID, the
+player's lasting public key.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.util import dt as dt_util
 
-from ._player_types import Snapshot
-from .entity import PlayerEntry
-from .errors import failure, skip_reason
-from .sensor import status
+from ._room_entity import RoomEntry
 
 
-async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: PlayerEntry
-) -> dict[str, Any]:
-    """Return the state of the connection and the player."""
+async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: RoomEntry) -> dict[str, Any]:
+    """Return what helps with a report: counts and words, without names, IDs, addresses or keys."""
     runtime = getattr(entry, "runtime_data", None)
-    if not entry.data or runtime is None:
+    if runtime is None:  # an entry that never loaded
         return {"loaded": False}
+    lists = runtime.router.lists
+
+    def count(things: Any, *names: str) -> dict[str, int]:
+        return dict(Counter(" ".join(str(getattr(thing, name)) for name in names) for thing in things.values()))
+
     return {
         "loaded": True,
-        "access": str(runtime.access),
-        "status": status(runtime),
-        "unconfirmed": runtime.unconfirmed,
-        "approval_days_left": (runtime.expires - dt_util.utcnow()).days,
-        "player": _player(runtime.snapshot),
-    }
-
-
-def _player(snapshot: Snapshot | None) -> dict[str, Any] | None:
-    if snapshot is None:
-        return None
-    track, queue, skipped = snapshot.track, snapshot.queue, snapshot.skipped
-    return {
-        "state": str(snapshot.state),
-        "control_allowed": snapshot.control_allowed,
-        "volume": snapshot.volume,
-        "repeat": snapshot.modes.repeat if snapshot.modes else None,
-        "shuffle": snapshot.modes.shuffle if snapshot.modes else None,
-        "failure": None if snapshot.error is None else failure(snapshot.error),
-        "has_track": track is not None,
-        "length_known": track is not None and track.duration_ms is not None,
-        "sample_age_ms": track.sample_age_ms if track else None,
-        "queue_position": queue.position if queue else None,
-        "queue_length": queue.length if queue else None,
-        "queue_cut": queue.truncated if queue else None,
-        "copy": snapshot.preparing.state if snapshot.preparing else None,
-        "skipped_count": skipped.count if skipped else 0,
-        "last_skipped_reason": skip_reason(skipped.last_error) if skipped else None,
+        "access": runtime.access.value,
+        "view_only": runtime.view_only,
+        "unsure": runtime.unsure,
+        "inputs": count(lists.inputs, "kind", "state", "reason", "health"),
+        "mixes": count(lists.buses, "state", "reason"),
+        "rooms": count(lists.outputs, "kind", "available", "connection", "reason", "sync", "health"),
+        "groups": len(lists.groups),
+        "routes": count(lists.routes, "state", "reason"),
     }

@@ -42,7 +42,7 @@ from custom_components.cassist.const import (
     WATCH_RETRY_CODES,
 )
 from custom_components.cassist.storage import PairingFile, StorageFailed
-from custom_components.cassist.tests.fake_engine import FakeEngine
+from custom_components.cassist.tests.fake_router import FakeRouter
 
 FORM, ABORT, CREATED = FlowResultType.FORM, FlowResultType.ABORT, FlowResultType.CREATE_ENTRY
 WRITE = "homeassistant.helpers.storage.write_utf8_file_atomic"
@@ -140,7 +140,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.setups = []
         self.mock_entry()
         self.file = PairingFile.get(hass)
-        self.engine = await self.enterAsyncContext(FakeEngine())
+        self.engine = await self.enterAsyncContext(FakeRouter())
         self.flows = hass.config_entries.flow
 
     def mock_entry(self):
@@ -400,7 +400,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         ):
             expected = self.assertLogs if type(error) is RuntimeError else self.assertNoLogs
             with (
-                self.subTest(error=error), patch.object(config_flow, "open_link", side_effect=error),
+                self.subTest(error=error), patch.object(config_flow, "open_router", side_effect=error),
                 expected(config_flow._LOGGER, "ERROR"),
             ):
                 self.assert_abort(await self.pair(), reason)
@@ -408,8 +408,8 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.issues.leftover.call_count, 4)
 
     async def test_a_newer_player_needs_an_update_of_both(self):
-        seen = self.engine._seen
-        with patch.object(self.engine, "_seen", lambda: seen() | {"fromTheFuture": 1}):
+        part = self.engine._next_part
+        with patch.object(self.engine, "_next_part", lambda: part() | {"changed": "from the future"}):
             self.assert_abort(await self.pair(), "update_needed")
         self.assertEqual((self.disk()["pairings"], self.engine.connections), ({}, 0))
         self.assert_leftover()
@@ -431,7 +431,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             )),
         ):
             link = Mock(watch=AsyncMock(side_effect=RequestFailed(code)), close=AsyncMock())
-            with self.subTest(code), patch.object(config_flow, "open_link", AsyncMock(return_value=link)):
+            with self.subTest(code), patch.object(config_flow, "open_router", AsyncMock(return_value=link)):
                 flow = await self.start()
                 result = await self.submit(flow)
                 if step == "connect":
@@ -935,21 +935,18 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_reauth(self):
         entry = await self.added()
-        expires = (await self.file.pairing(entry.data[CONF_PAIRING])).expires
-        for now, step in ((expires, "reauth_expired"), (expires - 1, "reauth_removed")):
-            with self.subTest(step):
-                with patch.object(config_flow, "time", Mock(time=lambda now=now: now)):
-                    entry.async_start_reauth(self.hass)
-                    await self.hass.async_block_till_done()
-                (flow,) = self.flows.async_progress()
-                self.assertEqual(flow["step_id"], step)
-                shown = await self.flows.async_configure(flow["flow_id"])
-                self.assert_form(shown, step, {})
-                bad = await self.submit(flow, "x")
-                self.assert_form(bad, step, {"code": "invalid_code"})
-                self.assert_abort(await self.submit(flow), "reauth_successful")
-                self.assertEqual(self.flows.async_progress(), [])
-        self.assertEqual(len(self.setups), 3)
+        step = "reauth_removed"
+        entry.async_start_reauth(self.hass)
+        await self.hass.async_block_till_done()
+        (flow,) = self.flows.async_progress()
+        self.assertEqual(flow["step_id"], step)
+        shown = await self.flows.async_configure(flow["flow_id"])
+        self.assert_form(shown, step, {})
+        bad = await self.submit(flow, "x")
+        self.assert_form(bad, step, {"code": "invalid_code"})
+        self.assert_abort(await self.submit(flow), "reauth_successful")
+        self.assertEqual(self.flows.async_progress(), [])
+        self.assertEqual(len(self.setups), 2)
         self.issues.leftover.assert_not_called()
 
     async def test_reauth_without_a_saved_pairing(self):

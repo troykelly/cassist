@@ -1,4 +1,4 @@
-"""Status and the end of the approval. Both stay available without the player."""
+"""Status. It stays available without the player."""
 
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.util import dt as dt_util
 
 from ._player_types import PlayerState
+from ._room_entity import RoomEntry, add_rooms
+from ._room_status import RoomStatus
+from ._router import Output
 from .entity import CassistEntity, PlayerEntry
 from .errors import copy_failure, failure
 from .runtime import Access
@@ -20,6 +22,7 @@ if TYPE_CHECKING:
     from .runtime import PlayerRuntime
 
 PARALLEL_UPDATES = 0
+ENGINE_STATUSES = ["working", "view_only", "reconnecting", "pair_again", "not_confirmed", "update_needed", "no_answer"]
 
 STATUSES = [
     "working",
@@ -50,7 +53,6 @@ STATUSES = [
     "failed_unexpected",
 ]
 _ENDED = {
-    Access.EXPIRED: "pair_again",
     Access.REMOVED: "pair_again",
     Access.NOT_CONFIRMED: "not_confirmed",
     Access.UPDATE_NEEDED: "update_needed",
@@ -88,12 +90,38 @@ def status(runtime: PlayerRuntime) -> str:
 
 
 async def async_setup_entry(
+    hass: HomeAssistant, entry: RoomEntry, async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Add one for the engine and one for each room."""
+    async_add_entities([EngineStatus(entry)])
+    add_rooms(entry, async_add_entities, lambda place: [RoomStatus(entry, place)] if isinstance(place, Output) else [])
+
+
+async def async_setup_old(
     hass: HomeAssistant,
     entry: PlayerEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Add both sensors."""
-    async_add_entities([StatusSensor(entry), ApprovalSensor(entry)])
+    """Add the sensor."""
+    async_add_entities([StatusSensor(entry)])
+
+
+class EngineStatus(CassistEntity, SensorEntity):
+    """How Home Assistant stands with this engine. It stays available without a connection."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_options = ENGINE_STATUSES
+
+    def __init__(self, entry: RoomEntry) -> None:
+        super().__init__(entry, "engine_status")
+
+    def _read(self) -> Hashable:
+        access = self._runtime.access
+        self._attr_native_value = _ENDED.get(access, "reconnecting")
+        if access is Access.LIVE:
+            self._attr_native_value = "view_only" if self._runtime.view_only else "working"
+        return self._attr_native_value
 
 
 class StatusSensor(CassistEntity, SensorEntity):
@@ -108,18 +136,4 @@ class StatusSensor(CassistEntity, SensorEntity):
 
     def _read(self) -> Hashable:
         self._attr_native_value = status(self._runtime)
-        return self._attr_native_value
-
-
-class ApprovalSensor(CassistEntity, SensorEntity):
-    """The day the approval ends. For a time, Home Assistant shows only "Next month"."""
-
-    _attr_device_class = SensorDeviceClass.DATE
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-    def __init__(self, entry: PlayerEntry) -> None:
-        super().__init__(entry, "approval_ends")
-
-    def _read(self) -> Hashable:
-        self._attr_native_value = dt_util.as_local(self._runtime.expires).date()
         return self._attr_native_value

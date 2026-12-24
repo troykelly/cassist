@@ -1,0 +1,140 @@
+"""Status, Problem and Cancel copy of a room on a real Core, over a synthetic runtime."""
+
+import json
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from homeassistant.components import binary_sensor, button, sensor
+from homeassistant.exceptions import HomeAssistantError
+
+from custom_components.cassist import _room_status
+from custom_components.cassist import button as our_button
+from custom_components.cassist import sensor as our_sensor
+from custom_components.cassist._player_types import Preparing
+from custom_components.cassist._room_entity import add_rooms
+from custom_components.cassist._router import Output
+from custom_components.cassist._router_wire import Refusal
+from custom_components.cassist.diagnostics import async_get_config_entry_diagnostics
+from custom_components.cassist.runtime import Access
+from custom_components.cassist.tests.player_fixture import UNIQUE_ID, PlayerCase
+from custom_components.cassist.tests.test_room_player import (
+    DOWN,
+    FILES,
+    KITCHEN,
+    LIVING,
+    MIX,
+    STUDIO,
+    Rooms,
+)
+from custom_components.cassist.tests.test_texts import STRINGS
+
+STATUS, CANCEL = (
+    "sensor.synthetic_kitchen_status", "button.synthetic_kitchen_cancel_copy")
+
+
+def adds(*kinds):
+    async def setup(hass, entry, add):
+        add_rooms(entry, add, lambda place: [kind(entry, place) for kind in kinds if isinstance(place, Output)])
+    return setup
+
+
+def book(stage, state="stopped", error=None):
+    return replace(FILES, state=state, player=replace(FILES.player, preparing=Preparing("b", "Synthetic book", stage, None, error)))
+
+
+class RoomStatusTest(PlayerCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.runtime = self.entry.runtime_data = Rooms()
+
+    async def rooms(self, *platforms, source=FILES, **more):
+        self.runtime.show((source, "out-kitchen"), sources=(source,), **more)
+        await self.add(*platforms)
+
+    async def test_each_status(self):
+        with patch.object(our_sensor, "async_setup_entry", adds(_room_status.RoomStatus)):
+            await self.rooms(sensor, groups=(DOWN,))
+        self.assertIsNone(self.state("sensor.synthetic_downstairs_status"))
+        waits = replace(STUDIO, state="waiting")
+        seen = set()
+        for source, room, status in (
+            (FILES, {}, "working"), (MIX, {}, "working"), (None, {}, "nothing_chosen"),
+            (FILES, {"available": False, "reason": "unreachable"}, "speaker_gone"),
+            (FILES, {"connection": "failed", "reason": "other_app"}, "other_app"),
+            (FILES, {"connection": "failed", "reason": "a_new_word"}, "speaker_silent"),
+            (FILES, {"connection": "failed"}, "speaker_silent"),
+            (FILES, {"reason": "no_capacity"}, "too_much"),
+            (FILES, {"sync": "joining"}, "joining"), (FILES, {"sync": "joining", "sync_in_seconds": 59}, "joining_1"),
+            (FILES, {"sync": "joining", "sync_in_seconds": 60}, "joining_5"),
+            (FILES, {"sync": "joining", "sync_in_seconds": 720}, "joining_12"),
+            (FILES, {"sync": "joining", "sync_in_seconds": 721}, "joining"),
+            (FILES, {"sync": "out_of_sync"}, "not_in_sync"), (FILES, {"sync": "unknown"}, "working"),
+            (FILES, {"sync": "adjusting"}, "working"), (waits, {}, "waiting_for_source"),
+            (FILES, {"health": "gaps"}, "loses_sound"), (FILES, {"health": "a_new_word"}, "working"),
+            (book("copying"), {}, "copying"), (book("held"), {}, "copy_held"), (book("ready"), {}, "copy_ready"),
+            (book("finding"), {}, "finding"), (book("a_new_word"), {}, "working"),
+            (book("failed", error="source_unavailable"), {}, "copy_failed_server"),
+            (book("failed", error="source_no_space"), {}, "copy_failed_space"),
+            (book("failed", error="library_io"), {}, "copy_failed_disk"),
+            (book("failed", error="a_new_word"), {}, "copy_failed_item"),
+            (replace(FILES, state="failed", reason="no_capacity"), {}, "too_much"),
+            (replace(FILES, state="failed", reason="a_new_word"), {}, "unexpected"),
+        ):
+            with self.subTest(status=status, room=room, source=source and source.state):
+                routes = [(source, "out-kitchen")] if source else []
+                self.runtime.show(*routes, sources=(source,) if source else (), outputs=(replace(KITCHEN, **room), LIVING))
+                self.assertEqual(self.state(STATUS).state, status)
+                seen.add(status)
+        self.assertEqual(seen, set(_room_status.ROOM_STATUSES))
+        self.runtime.access = Access.WAITING
+        self.runtime.show()
+        self.assertEqual(self.state(STATUS).state, "unavailable")
+
+    async def test_every_status_has_a_text_that_fits(self):
+        texts = STRINGS["entity"]["sensor"]["room_status"]["state"]
+        self.assertEqual(list(texts), _room_status.ROOM_STATUSES)
+        self.assertEqual([text for text in texts.values() if len(text) > 45], [])
+        self.assertNotIn("in sync.", " ".join(t for k, t in texts.items() if not k.startswith(("joining", "not_in"))).lower())
+
+    async def test_a_problem_nobody_knows_of_is_not_called_none(self):
+        await self.rooms(binary_sensor, groups=(DOWN,))
+        self.assertIsNone(self.state("binary_sensor.synthetic_downstairs_problem"))
+        entity = "binary_sensor.synthetic_kitchen_problem"
+        for room, state in (
+            ({}, "unknown"), ({"health": "ok"}, "off"), ({"health": "gaps"}, "on"), ({"health": "a_new_word"}, "on"),
+            ({"connection": "failed", "health": "ok"}, "on"), ({"available": False}, "on"),
+        ):
+            with self.subTest(room=room):
+                self.runtime.show(outputs=(replace(KITCHEN, **room), LIVING))
+                self.assertEqual(self.state(entity).state, state)
+
+    async def test_diagnostics_hold_counts_and_words_only(self):
+        self.runtime.show((FILES, "out-kitchen"), (STUDIO, "out-living"), groups=(DOWN,))
+        data = await async_get_config_entry_diagnostics(self.hass, self.entry)
+        self.assertEqual(data["rooms"], {"cast_device True connected None None unknown": 2})
+        self.assertEqual((data["loaded"], data["access"], data["groups"], data["view_only"]), (True, "live", 1, False))
+        text = json.dumps(data)
+        for secret in ("ynthetic", "Studio", "out-", "in-1", "start-1", UNIQUE_ID, "synthetic-handle"):
+            self.assertNotIn(secret, text)
+        del self.entry.runtime_data
+        self.assertEqual(await async_get_config_entry_diagnostics(self.hass, self.entry), {"loaded": False})
+
+    async def test_cancel_copy(self):
+        with patch.object(our_button, "async_setup_entry", adds(_room_status.CancelCopy)):
+            await self.rooms(button)
+        self.assertEqual(self.state(CANCEL).state, "unavailable")
+        self.runtime.show((book("copying"), "out-kitchen"), sources=(book("copying"),))
+        self.assertEqual(self.state(CANCEL).state, "unknown")
+        press = lambda: self.hass.services.async_call("button", "press", {"entity_id": CANCEL}, blocking=True)
+        await press()
+        self.assertEqual(self.runtime.done, [("transport", {"input": "in-1", "action": "cancel_preparing"})])
+        self.runtime.reply = Refusal("not_active")
+        await press()  # somebody else was quicker
+        self.runtime.reply = Refusal("forbidden")
+        with self.assertRaises(HomeAssistantError):
+            await press()
+
+
+if __name__ == "__main__":
+    unittest.main()

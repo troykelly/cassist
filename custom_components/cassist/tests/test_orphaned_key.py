@@ -18,7 +18,7 @@ from homeassistant.helpers.translation import async_get_translations
 
 from custom_components.cassist.storage import PairingFile
 from custom_components.cassist.tests import test_end_to_end
-from custom_components.cassist.tests.fake_engine import FakeEngine
+from custom_components.cassist.tests.fake_router import FakeRouter
 from custom_components.cassist.tests.test_interruptions import InterruptedCase
 
 ORPHANED = "pairing_orphaned"
@@ -129,7 +129,7 @@ class OrphanedKeyTest(InterruptedCase):
     async def test_two_players_give_one_repair(self):
         await self.settled_pair()
         first = self.engine
-        self.engine = await self.enterAsyncContext(FakeEngine())
+        self.engine = await self.enterAsyncContext(FakeRouter())
         await self.settled_pair()
         self.assertEqual(len(self.tokens()), 2)
         await first.until(lambda: first.watching)

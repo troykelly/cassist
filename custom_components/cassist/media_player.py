@@ -26,6 +26,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from ._player_types import Command, PlayerState, Refused, Reply, Snapshot
+from ._room_player import async_add_players
 from .browse import NOTE_ID, async_browse, parse
 from .entity import CassistEntity, PlayerEntry, is_person
 from .errors import command_error, error, refused, skip_reason
@@ -33,6 +34,7 @@ from .runtime import Access
 
 # Core must never let Stop wait behind a slow Play.
 PARALLEL_UPDATES = 0
+async_setup_entry = async_add_players
 
 Feature = MediaPlayerEntityFeature
 _STATES = {
@@ -55,7 +57,7 @@ _MAX_POSITION_MS = 604_800_000
 _STOPPED_FIRST = Reply("error", "cancelled")
 
 
-async def async_setup_entry(
+async def async_setup_old(
     hass: HomeAssistant,
     entry: PlayerEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,

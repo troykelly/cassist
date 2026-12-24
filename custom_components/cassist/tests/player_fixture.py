@@ -7,10 +7,9 @@ for. It proves nothing about the connection, the quiet minute or the engine.
 import asyncio
 import tempfile
 import unittest
-from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from homeassistant import loader
 from homeassistant.auth.models import User
@@ -22,6 +21,9 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import translation
 
 from custom_components import cassist
+from custom_components.cassist import button as our_button
+from custom_components.cassist import media_player as our_media_player
+from custom_components.cassist import sensor as our_sensor
 from custom_components.cassist._player_types import (
     Item,
     Page,
@@ -42,7 +44,6 @@ TRACK_ID = "T" * 21 + "A"
 PLAYER = "media_player.cassist_player"
 STATUS = "sensor.cassist_player_status"
 CANCEL = "button.cassist_player_cancel_copy"
-APPROVAL = "sensor.cassist_player_approval_ends"
 UNIQUE_ID = "p" * 43
 TITLE = "Synthetic title"
 SKIPPED_TITLE = "Synthetic skipped title"
@@ -95,7 +96,6 @@ class SyntheticRuntime:
         self.access = Access.LIVE
         self.snapshot = None
         self.unconfirmed = False
-        self.expires = datetime(2027, 1, 21, 12, tzinfo=UTC)
         self.instance = INSTANCE
         self.listeners = []
         self.commands = []
@@ -192,14 +192,17 @@ class PlayerCase(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
 
     async def add_player(self):
-        await self.add(media_player)
+        with patch.object(our_media_player, "async_setup_entry", our_media_player.async_setup_old):
+            await self.add(media_player)
         return self.hass.states.get(PLAYER)
 
     async def add_button(self):
-        await self.add(button)
+        with patch.object(our_button, "async_setup_entry", our_button.async_setup_old):
+            await self.add(button)
 
     async def add_sensors(self):
-        await self.add(sensor)
+        with patch.object(our_sensor, "async_setup_entry", our_sensor.async_setup_old):
+            await self.add(sensor)
 
     def state(self, entity_id=PLAYER):
         return self.hass.states.get(entity_id)

@@ -21,7 +21,6 @@ RECONNECT_SECONDS = (2, 4, 8, 16, 32, 60)
 UPDATE_RETRY_SECONDS = 900
 LIVE_SECONDS = 60
 QUIET_SECONDS = 60
-REMINDER_SECONDS = 7 * 86400
 PERSON_SECONDS = 5
 # How long an open window may keep Home Assistant from asking for a new code. A
 # code works for as long, so whoever is using the window has had the time.

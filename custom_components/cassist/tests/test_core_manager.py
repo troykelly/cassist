@@ -280,8 +280,8 @@ class CoreManagerTest(unittest.TestCase):
         await self.assert_inert(hass, entry)
         dial.assert_awaited_once()
 
-        # Expiry is deterministic, with no clock change, delay or reconnect.
-        store.record = replace(store.record, _expires=1)
+        # A pairing that is gone needs no reconnect. The date of one that is there decides nothing.
+        kept, store.record = store.record, None
         with lifecycle.explicit_entry_verification(hass, entry, HANDLE, store):
             self.assertFalse(await manager.async_reload(entry.entry_id))
         self.assertEqual(store.loads, [HANDLE, HANDLE])
@@ -289,7 +289,7 @@ class CoreManagerTest(unittest.TestCase):
         await self.assert_inert(hass, entry, AUTH_REQUIRED)
         dial.assert_called_once()
         self.assertEqual(len(peers), 1)
-        store.record = replace(store.record, _expires=int(time.time()) + 3600)
+        store.record = replace(kept, _expires=1)
         await self.exercise_denial_and_cancellation(hass, lifecycle, entry, store, peers, dial, response, denial)
         store.record = None
         return entry.entry_id

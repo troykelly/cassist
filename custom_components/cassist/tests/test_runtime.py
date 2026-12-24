@@ -72,7 +72,7 @@ class ConnectionTest(RuntimeCase):
         self.time.advance(20 * 86400)
         await self.idle()
         self.assertEqual((self.links, self.engine.commands), (1, []))
-        self.assertEqual(self.waits(), [86400])  # only the reminder
+        self.assertEqual(self.waits(), [])
 
     async def test_delays_grow_to_a_cap_with_a_random_part(self):
         await self.live()
@@ -180,9 +180,19 @@ class ConnectionTest(RuntimeCase):
         self.assertEqual(calls, [True])
         self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
 
-    async def test_an_end_beyond_all_dates_is_shown_as_the_last_one(self):
-        player = await self.live(days=10**9)
-        self.assertEqual(player.expires.year, 9999)
+    async def test_only_the_engine_ends_a_pairing_never_the_saved_date(self):
+        """It stays valid while it is used, and the engine moves its end without a word."""
+        player = await self.live(days=-400)
+        self.time.advance(400 * 86400)
+        await self.idle()
+        self.assertEqual((player.access, self.issues(), self.links), (Access.LIVE, set(), 1))
+        self.reauth.assert_not_called()
+        self.engine.upgrade = "401"
+        await self.engine.drop()
+        await self.until(lambda: player.access is Access.WAITING)
+        self.time.advance(3)
+        await self.until(lambda: player.access is Access.REMOVED)
+        self.reauth.assert_called_once()
 
     async def test_the_delay_starts_over_only_after_a_live_minute(self):
         player = await self.live()
@@ -260,9 +270,6 @@ class ConnectionTest(RuntimeCase):
 
         cases = (
             ("401", None, 30, Access.REMOVED, set(), True),
-            ("401", None, -1, Access.EXPIRED, set(), True),
-            ("no_echo", None, 30, Access.UPDATE_NEEDED, {"update_needed"}, False),
-            ("double_echo", None, 30, Access.UPDATE_NEEDED, {"update_needed"}, False),
             ("accept", mismatch, 30, Access.NOT_CONFIRMED, {"not_confirmed"}, False),
         )
         for upgrade, failing, days, access, repairs, reauth in cases:
@@ -281,6 +288,25 @@ class ConnectionTest(RuntimeCase):
                 self.assertEqual(self.reauth.called, reauth)
                 await self.unload(self.entry)
                 self.assertEqual(self.issues(), set())
+
+    async def test_an_engine_that_is_too_old_is_tried_rarely_and_found_after_its_update(self):
+        for upgrade in ("no_echo", "double_echo"):
+            with self.subTest(upgrade=upgrade):
+                self.engine.upgrade = upgrade
+                self.entry = await self.add_entry()
+                player = await self.set_up(self.entry)
+                await self.until(lambda player=player: player.access is Access.UPDATE_NEEDED)
+                attempts = self.links
+                self.time.advance(899)
+                await self.idle()
+                self.assertEqual((self.links, self.issues()), (attempts, {"update_needed"}))
+                self.engine.upgrade = "accept"
+                self.time.advance(1)
+                await self.until(lambda player=player: player.access is Access.LIVE)
+                self.time.advance(60)
+                self.assertEqual((self.links, self.issues()), (attempts + 1, set()))
+                await self.unload(self.entry)
+                await self.engine.until(lambda: not self.engine.connections)
 
     def newer_player(self):
         """It adds a field to every snapshot, without having negotiated it."""
@@ -839,8 +865,8 @@ class ConnectionTest(RuntimeCase):
         return player
 
     async def test_removal_after_a_failed_unload_still_ends_everything(self):
-        player = await self.failed_unload(days=6)
-        self.assertEqual(self.issues(), {"approval_ending"})
+        player = await self.failed_unload()
+        player._set_issue("no_connection", True)
         await self.remove()
         self.assertEqual(self.issues(), set())
         self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
@@ -1452,7 +1478,8 @@ class PauseAfterPlayTest(RuntimeCase):
         await self.idle()
         self.time.advance(1)
         self.assertEqual(await asyncio.gather(play, volume, pause), [Reply("accepted")] * 3)
-        self.assertEqual(sorted(self.sent()), ["pause", "play", "volume"])
+        # The volume was asked for first, but the pause is more urgent.
+        self.assertEqual(self.sent(), ["play", "pause", "volume"])
 
     async def test_it_is_sent_also_after_a_refused_play(self):
         """Then it still pauses what plays already."""
@@ -1467,6 +1494,7 @@ class PauseAfterPlayTest(RuntimeCase):
         self.assertEqual(await play, Reply("error", "cancelled"))
         self.assertEqual(await pause, Reply("error", "cancelled"))
         self.assertEqual(self.sent(), ["play", "stop"])
+        self.assertEqual(player._pauses, 0)
 
     async def test_a_refused_stop_does_not_take_the_pause_away(self):
         player, play, pause = await self.held()
@@ -1498,6 +1526,51 @@ class PauseAfterPlayTest(RuntimeCase):
                 self.assertEqual(await asyncio.gather(button, pause), [Reply("accepted")] * 2)
                 self.assertEqual(self.sent()[-2:], [first.kind, "pause"])
 
+    async def test_nothing_but_a_stop_goes_before_a_waiting_pause(self):
+        """A caller that sends the next command as soon as it has its answer."""
+        player = await self.live()
+        self.engine.answer(HOLD)
+        replies = []
+
+        async def impatient():
+            while len(replies) < 5:
+                replies.append(await player.command(NEXT, person=False))
+
+        caller = asyncio.create_task(impatient())
+        await self.until(lambda: self.engine.commands)
+        pause = asyncio.create_task(player.command(PAUSE, person=False))
+        await self.idle()
+        await self.engine.release()
+        self.assertEqual(await pause, Reply("accepted"))
+        await caller
+        self.assertEqual(self.sent()[:2], ["next", "pause"])
+        self.assertEqual(replies[:2], [Reply("accepted"), Reply("error", "rate_limited")])
+        self.assertEqual(player._pauses, 0)
+
+    async def test_a_pause_goes_before_a_button_that_waits_for_the_same_volume(self):
+        self.engine.volume = 40
+        player = await self.live()
+        self.engine.answer(HOLD)
+        volume = asyncio.create_task(player.set_volume(20, person=True))
+        await self.until(lambda: self.engine.commands)
+        button = asyncio.create_task(player.command(NEXT, person=True))
+        await self.idle()
+        pause = asyncio.create_task(player.command(PAUSE, person=False))
+        await self.idle()
+        await self.engine.release()
+        self.assertEqual(await asyncio.gather(volume, button, pause), [
+            Reply("accepted"), Reply("error", "rate_limited"), Reply("accepted")])
+        self.assertEqual(self.sent(), ["volume", "pause"])
+
+    async def test_a_pause_that_gave_up_holds_nobody_back(self):
+        player, play, pause = await self.held()
+        pause.cancel()
+        await asyncio.wait([pause])
+        await self.engine.release()
+        self.assertEqual(await play, Reply("accepted"))
+        self.assertEqual(await player.command(NEXT, person=True), Reply("accepted"))
+        self.assertEqual(self.sent(), ["play", "next"])
+
     async def test_two_pauses_are_one(self):
         """Two automations, or a doorbell and a person."""
         player, play, pause = await self.held()
@@ -1516,19 +1589,21 @@ class PauseAfterPlayTest(RuntimeCase):
         self.assertEqual(self.sent(), ["play", "pause", "pause"])
 
     async def test_it_does_not_outlive_an_unknown_outcome(self):
-        _, play, pause = await self.held()
+        player, play, pause = await self.held()
         self.expire()
         self.assertEqual(await play, Reply("unknown"))
         with self.assertRaises(Refused) as refusal:
             await pause
         self.assertEqual(refusal.exception.key, "automation_refused")
         self.assertEqual(self.sent(), ["play"])
+        self.assertEqual(player._pauses, 0)
 
     async def test_it_does_not_outlive_the_connection(self):
-        _, play, pause = await self.held()
+        player, play, pause = await self.held()
         await self.engine.drop()
         self.assertEqual(await asyncio.gather(play, pause), [Reply("unknown"), Reply("not_sent")])
         self.assertEqual(self.sent(), ["play"])
+        self.assertEqual(player._pauses, 0)
 
 
 class CopyTest(RuntimeCase):

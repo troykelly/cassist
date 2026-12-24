@@ -1,0 +1,911 @@
+"""The way to an engine on a real Core: attempts, delays, repairs, tokens and every end."""
+
+import asyncio
+import shutil
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from homeassistant.config_entries import (
+    ConfigEntries,
+    ConfigEntry,
+    ConfigEntryDisabler,
+    ConfigEntryState,
+)
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import CoreState, HomeAssistant
+
+from custom_components import cassist
+from custom_components.cassist import _router_wire as router_wire, client
+from custom_components.cassist import issues, runtime
+from custom_components.cassist._local_transport import IdentityMismatch
+from custom_components.cassist._player_types import (
+    RequestFailed,
+)
+from custom_components.cassist._router_wire import Done
+from custom_components.cassist.const import DOMAIN
+from custom_components.cassist.runtime import Access
+from custom_components.cassist.storage import PairingFile, StorageFailed
+from custom_components.cassist.tests.fake_engine import HOLD
+from custom_components.cassist.tests.fake_router import LISTS
+from custom_components.cassist.tests.router_fixture import KITCHEN, PAUSE, RouterCase
+
+REAUTH = ConfigEntry.async_start_reauth  # before the fixture replaces it
+
+
+class ConnectionTest(RouterCase):
+    async def retry_delay(self):
+        """Wait until the next attempt is planned; return its delay."""
+        await self.until(lambda: "retry" in self.player._timers and not self.player._trying)
+        return round(self.player._timers["retry"].when - self.time.now, 3)
+
+    async def test_setup_loads_the_platforms_and_goes_live(self):
+        player = await self.live()
+        self.assertIs(self.entry.state, ConfigEntryState.LOADED)
+        self.forward.assert_awaited_once_with(self.entry, runtime.PLATFORMS)
+        self.assertEqual(player.instance, self.engine.instance)
+        self.assertIsNotNone(player.router.room(KITCHEN))
+        self.assertFalse(player.unsure)
+        self.assertEqual(self.issues(), set())
+
+    async def test_events_reach_the_subscribers_until_they_leave(self):
+        player = await self.live()
+        calls = []
+        leave = player.subscribe(lambda: calls.append(player.router.lists.outputs[KITCHEN].volume))
+        await self.news()
+        await self.engine.settled()
+        self.assertEqual(calls, [7])
+        leave()
+        await self.engine.drop()
+        await self.until(lambda: player.access is Access.WAITING)
+        self.assertEqual(len(calls), 1)
+
+    async def test_nothing_is_sent_while_nothing_happens(self):
+        await self.live()
+        self.time.advance(20 * 86400)
+        await self.idle()
+        self.assertEqual((self.links, self.engine.commands), (1, []))
+        self.assertEqual(self.waits(), [])
+
+    async def test_delays_grow_to_a_cap_with_a_random_part(self):
+        await self.live()
+        self.engine.upgrade = "503"
+        await self.engine.drop()
+        delays = [await self.retry_delay()]
+        for _ in range(6):
+            self.time.advance(delays[-1])
+            delays.append(await self.retry_delay())
+        self.assertEqual(delays, [2, 4, 8, 16, 32, 60, 60])
+        self.player._around = replace(self.around, chance=lambda: 1.0)
+        self.time.advance(60)
+        self.assertEqual(await self.retry_delay(), 90)
+
+    async def test_retry_after_is_the_least_delay(self):
+        await self.live()
+        self.engine.upgrade, self.engine.retry_after = "429", 300
+        await self.engine.drop()
+        self.time.advance(await self.retry_delay())
+        self.assertEqual(await self.retry_delay(), 300)
+        # The random part comes on top, or all clients would return at once.
+        self.player._around = replace(self.around, chance=lambda: 1.0)
+        self.time.advance(300)
+        self.assertEqual(await self.retry_delay(), 450)
+
+    async def test_a_watch_can_ask_for_a_longer_delay(self):
+        await self.live()
+
+        wait = self.engine._error("rate_limited")
+        wait["error"]["retryAfterMs"] = 45000
+
+        async def refuse(connection, value):
+            if value.get("op") == "router.watch":
+                await self.engine._respond(connection, value["id"], wait)
+
+        await self.engine.end_watch("unavailable")
+        with patch.object(self.engine, "_message", refuse):
+            self.time.advance(await self.retry_delay())
+            self.assertEqual(await self.retry_delay(), 45)
+        self.assertEqual(self.engine.connections, 1)
+
+    async def test_the_old_connection_ends_before_a_new_one_starts(self):
+        player = await self.live()
+        gate = asyncio.Event()
+        close = player._link.close
+
+        async def slow():
+            await gate.wait()
+            await close()
+
+        with patch.object(player._link, "close", slow):
+            await self.engine.end_watch("a_code_that_ends_it")
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED)
+            player._failed(RequestFailed("lost"), False)
+            self.time.advance(await self.retry_delay())
+            await self.idle()
+            self.assertEqual(self.links, 1)
+            gate.set()
+            await self.until(lambda: player.access is Access.LIVE)
+        self.assertEqual((self.links, self.engine.connections), (2, 1))
+
+    async def test_what_happens_before_the_watch_returns_counts(self):
+        player = await self.live()
+        volume = self.engine.lists["outputs"][KITCHEN] | {"volume": 7}
+        newer = router_wire.lists({name: {} for name in LISTS} | {"outputs": {KITCHEN: volume}}, lambda _id: 1.0)
+        nothing = dict.fromkeys(LISTS, ())
+        cases = (
+            (lambda events: events.part(router_wire.Part(newer, nothing, False)), Access.LIVE),
+            (lambda events: events.watch_ended("unavailable"), Access.WAITING),
+            (lambda events: events.watch_ended("not_found"), Access.REMOVED),
+        )
+        for happen, access in cases:
+            with self.subTest(access=access):
+                await self.engine.end_watch("unavailable")
+                delay = await self.retry_delay()
+                watch = player._link.watch
+
+                async def busy(reader, watch=watch, happen=happen):
+                    snapshot = await watch(reader)
+                    happen(player._events)
+                    return snapshot
+
+                with patch.object(player._link, "watch", busy):
+                    self.time.advance(delay)
+                    await self.until(lambda: not player._trying)
+                self.assertIs(player.access, access)
+                if access is Access.LIVE:
+                    self.assertEqual(player.router.lists.outputs[KITCHEN].volume, 7)
+                if access is Access.WAITING:
+                    self.time.advance(await self.retry_delay())
+                    await self.until(lambda: player.access is Access.LIVE)
+                await self.idle()
+
+    async def test_only_changes_are_told_and_one_bad_listener_harms_nobody(self):
+        player = await self.live()
+        calls = []
+
+        def bad():
+            raise ValueError("synthetic-sensitive-detail")
+
+        player.subscribe(bad)
+        player.subscribe(lambda: calls.append(player.router.lists.outputs[KITCHEN].volume))
+        self.assertEqual(await player.do(PAUSE), Done(True))
+        await self.engine.show(outputs=[self.engine.lists["outputs"][KITCHEN]])
+        await self.engine.settled()
+        self.assertEqual(calls, [])  # nothing on screen is different
+        with self.assertLogs("custom_components.cassist", "ERROR") as logs:
+            await self.news()
+            await self.engine.settled()
+        self.assertEqual(calls, [7])
+        self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+
+    async def test_only_the_engine_ends_a_pairing_never_the_saved_date(self):
+        """It stays valid while it is used, and the engine moves its end without a word."""
+        player = await self.live(days=-400)
+        self.time.advance(400 * 86400)
+        await self.idle()
+        self.assertEqual((player.access, self.issues(), self.links), (Access.LIVE, set(), 1))
+        self.reauth.assert_not_called()
+        self.engine.upgrade = "401"
+        await self.engine.drop()
+        await self.until(lambda: player.access is Access.WAITING)
+        self.time.advance(3)
+        await self.until(lambda: player.access is Access.REMOVED)
+        self.reauth.assert_called_once()
+
+    async def test_the_delay_starts_over_only_after_a_live_minute(self):
+        player = await self.live()
+        for live_for, expected in ((0, 2), (59, 4), (60, 2)):
+            self.time.advance(live_for)
+            await self.engine.drop()
+            self.assertEqual(await self.retry_delay(), expected)
+            self.time.advance(expected)
+            await self.until(lambda: player.access is Access.LIVE)
+
+    async def test_an_ended_watch_uses_the_same_connection_after_the_delay(self):
+        player = await self.live()
+        for code, delay in (("unavailable", 2), ("deadline_exceeded", 4)):
+            with self.subTest(code=code):
+                await self.engine.end_watch(code)
+                self.assertEqual(await self.retry_delay(), delay)
+                self.assertIs(player.access, Access.WAITING)
+                self.time.advance(delay)
+                await self.until(lambda: player.access is Access.LIVE)
+                self.assertEqual(self.links, 1)
+
+    async def test_an_idle_close_neither_counts_nor_shortens_the_delay(self):
+        player = await self.live()
+        await self.engine.end_watch("unavailable")
+        self.assertEqual(await self.retry_delay(), 2)
+        await self.engine.drop()
+        await self.until(lambda: player._link is None)
+        self.assertEqual((await self.retry_delay(), player._failures), (2, 1))
+
+    async def test_a_long_delay_closes_the_connection_first(self):
+        player = await self.live()
+        await self.engine.end_watch("unavailable")
+        await self.retry_delay()
+        await self.idle()
+        self.assertEqual(self.engine.connections, 1)
+        self.time.advance(2)
+        await self.until(lambda: player.access is Access.LIVE)
+        player._failures = 5
+        await self.engine.end_watch("unavailable")
+        self.assertEqual(await self.retry_delay(), 60)
+        await self.until(lambda: self.engine.connections == 0)
+
+    async def test_a_new_instance_is_the_same_player(self):
+        player = await self.live()
+        await self.engine.restart()
+        self.time.advance(await self.retry_delay())
+        await self.until(lambda: player.access is Access.LIVE)
+        self.assertEqual(player.instance, self.engine.instance)
+
+    async def test_a_player_that_was_never_live_is_not_tried_again(self):
+        self.engine.upgrade = "503"
+        self.entry = await self.add_entry(watched=False)
+        player = await self.set_up(self.entry)
+        await self.until(lambda: player.access is Access.NO_ANSWER)
+        self.time.advance(3600)
+        await self.idle()
+        self.assertEqual((self.links, self.engine.connections), (1, 0))
+        self.assertIs(self.entry.state, ConfigEntryState.LOADED)
+        self.engine.upgrade = "accept"  # and a reload is the way out
+        await self.unload(self.entry)
+        player = await self.set_up(self.entry)
+        await self.until(lambda: player.access is Access.LIVE)
+
+    async def test_the_first_live_watch_permits_reconnecting(self):
+        await self.live(watched=False)
+        await self.idle()
+        self.assertEqual(await self.flags(), (True, False))
+        await self.engine.drop()
+        self.assertEqual(await self.retry_delay(), 2)
+
+    async def test_final_answers_stop_for_good(self):
+        def mismatch(*_):
+            raise IdentityMismatch
+
+        cases = (
+            ("401", None, 30, Access.REMOVED, set(), True),
+            ("accept", mismatch, 30, Access.NOT_CONFIRMED, {"not_confirmed"}, False),
+        )
+        for upgrade, failing, days, access, repairs, reauth in cases:
+            with self.subTest(upgrade=upgrade, access=access):
+                self.reauth.reset_mock()
+                self.engine.upgrade = upgrade
+                self.entry = await self.add_entry(days=days)
+                with patch.object(self, "around", replace(self.around, open_link=failing or self.open_link)):
+                    player = await self.set_up(self.entry)
+                    await self.until(lambda player=player, access=access: player.access is access)
+                attempts = self.links
+                self.time.advance(3600)
+                await self.idle()
+                self.assertEqual(self.links, attempts)
+                self.assertEqual(self.issues(), repairs)
+                self.assertEqual(self.reauth.called, reauth)
+                await self.unload(self.entry)
+                self.assertEqual(self.issues(), set())
+
+    async def test_an_engine_that_is_too_old_is_tried_rarely_and_found_after_its_update(self):
+        for upgrade in ("no_echo", "double_echo"):
+            with self.subTest(upgrade=upgrade):
+                self.engine.upgrade = upgrade
+                self.entry = await self.add_entry()
+                player = await self.set_up(self.entry)
+                await self.until(lambda player=player: player.access is Access.UPDATE_NEEDED)
+                attempts = self.links
+                self.time.advance(899)
+                await self.idle()
+                self.assertEqual((self.links, self.issues()), (attempts, {"update_needed"}))
+                self.engine.upgrade = "accept"
+                self.time.advance(1)
+                await self.until(lambda player=player: player.access is Access.LIVE)
+                self.time.advance(60)
+                self.assertEqual((self.links, self.issues()), (attempts + 1, set()))
+                await self.unload(self.entry)
+                await self.engine.until(lambda: not self.engine.connections)
+
+    def newer_player(self):
+        """Its messages cannot be read here."""
+        part = self.engine._next_part
+        return patch.object(self.engine, "_next_part", lambda: part() | {"changed": "from the future"})
+
+    async def test_a_newer_player_is_tried_only_rarely(self):
+        player = await self.live()
+        with self.newer_player():
+            await self.news()
+            self.assertEqual(await self.retry_delay(), 2)
+            self.assertIs(player.access, Access.WAITING)
+            self.assertEqual(self.issues(), {"update_needed"})
+            self.time.advance(2)
+            for _ in range(3):
+                await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+                self.assertEqual(await self.retry_delay(), 900)
+                await self.until(lambda: not self.engine.connections)
+                self.assertEqual(self.issues(), {"update_needed"})
+                links = self.links
+                self.time.advance(899)
+                await self.idle()
+                self.assertEqual(self.links, links)
+                self.time.advance(1)
+                await self.until(lambda links=links: self.links == links + 1)
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+        # One side was updated. Nobody has to do anything here.
+        self.time.advance(await self.retry_delay())
+        await self.until(lambda: player.access is Access.LIVE)
+        self.assertEqual(self.issues(), {"update_needed"})
+        self.time.advance(60)
+        await self.idle()
+        self.assertEqual(self.issues(), set())
+        await self.engine.drop()
+        self.assertEqual(await self.retry_delay(), 2)
+
+    async def test_a_second_unreadable_message_within_a_live_minute_counts(self):
+        player = await self.live()
+        for live_for, access, delay in ((0, Access.WAITING, 2), (60, Access.WAITING, 2), (59, Access.UPDATE_NEEDED, 900)):
+            with self.subTest(live_for=live_for, access=access):
+                self.time.advance(live_for)
+                await self.idle()
+                with self.newer_player():
+                    await self.engine.publish(self.engine.snapshot)
+                    await self.until(lambda access=access: player.access is access)
+                self.assertEqual((await self.retry_delay(), self.issues()), (delay, {"update_needed"}))
+                self.time.advance(delay)
+                await self.until(lambda: player.access is Access.LIVE)
+
+    async def test_an_attempt_that_finds_nobody_goes_back_to_the_usual_delays(self):
+        player = await self.live()
+        with self.newer_player():
+            await self.news()
+            self.time.advance(await self.retry_delay())
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+        self.engine.upgrade = "503"  # it is being updated
+        self.time.advance(await self.retry_delay())
+        await self.until(lambda: player.access is Access.WAITING)
+        self.assertLess(await self.retry_delay(), 60)
+
+    async def test_a_newer_player_that_was_never_live_is_not_tried_again(self):
+        with self.newer_player():
+            self.entry = await self.add_entry(watched=False)
+            player = await self.set_up(self.entry)
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+        self.assertNotIn("retry", player._timers)
+        self.assertEqual(self.issues(), {"update_needed"})
+
+    async def test_an_unreadable_message_while_the_watch_begins(self):
+        player = await self.live()
+        await self.engine.end_watch("unavailable")
+        delay = await self.retry_delay()
+        watch = player._link.watch
+
+        async def then_unreadable(reader):
+            snapshot = await watch(reader)
+            with self.newer_player():
+                await self.news()
+                await self.until(lambda: player._events.dead)
+            return snapshot
+
+        with patch.object(player._link, "watch", then_unreadable):
+            self.time.advance(delay)
+            await self.until(lambda: player.access is Access.UPDATE_NEEDED and not player._trying)
+        self.assertEqual(await self.retry_delay(), 900)
+
+    async def test_one_unreadable_folder_does_not_end_access(self):
+        player = await self.live()
+
+        self.engine.pages[None, None] = {"fromTheFuture": 1}
+        with self.assertRaises(RequestFailed):
+            await player.browse_folder(None)
+        self.assertEqual(self.issues(), {"update_needed"})
+        self.time.advance(await self.retry_delay())
+        await self.until(lambda: player.access is Access.LIVE)
+        self.time.advance(60)
+        await self.idle()
+        self.assertEqual((player.access, self.issues()), (Access.LIVE, set()))
+
+    async def test_a_reload_that_works_withdraws_the_request_for_a_code(self):
+        self.reauth.side_effect = lambda *a: REAUTH(self.entry, *a)
+        self.engine.upgrade = "401"
+        self.entry = await self.add_entry()
+        self.player = await self.set_up(self.entry)
+        await self.until(lambda: self.player.access is Access.REMOVED)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.issues(), {"config_entry_reauth"})
+        await self.unload(self.entry)
+        self.engine.upgrade = "accept"
+        self.player = await self.set_up(self.entry)
+        await self.until(lambda: self.player.access is Access.LIVE)
+        await self.hass.async_block_till_done()
+        self.assertEqual((self.issues(), self.hass.config_entries.flow.async_progress()), (set(), []))
+
+    async def test_a_right_that_ends_drops_everything(self):
+        player = await self.live()
+        await self.engine.end_watch("not_found")
+        await self.until(lambda: player.access is Access.REMOVED)
+        self.reauth.assert_called_once()
+        await self.until(lambda: self.engine.connections == 0)
+        self.assertNotIn("retry", player._timers)
+
+    async def test_unload_leaves_nothing_behind(self):
+        for state in ("live", "waiting", "connecting"):
+            with self.subTest(state=state):
+                player = await self.live()
+                if state != "live":
+                    self.engine.upgrade = "hang" if state == "connecting" else "accept"
+                    await self.engine.drop()
+                    delay = await self.retry_delay()
+                    if state == "connecting":
+                        self.time.advance(delay)
+                        await self.idle()
+                        self.assertTrue(player._trying)
+                self.assertTrue(await self.unload(self.entry))
+                self.assertEqual((self.time.timers, player._tasks, player._link), ([], set(), None))
+                await self.until(lambda: self.engine.connections == 0)
+                self.assertEqual(self.count_stop_listeners(), self.stop_listeners)
+                self.assertIs(self.entry.state, ConfigEntryState.NOT_LOADED)
+                self.engine.upgrade = "accept"
+
+    async def test_a_missing_or_unreadable_record(self):
+        entry = await self.add_entry()
+        with patch.object(PairingFile, "pairing", side_effect=StorageFailed), self.assertLogs(level="ERROR"):
+            await self.set_up(entry)
+        self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.assertEqual(entry.error_reason_translation_key, "pairing_unreadable")
+        self.reauth.assert_not_called()
+        await self.pairings.delete(entry.data["pairing"])
+        with self.assertLogs(level="WARNING"):
+            await self.set_up(entry)
+        self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.assertEqual(entry.error_reason_translation_key, "pairing_missing")
+        self.reauth.assert_called_once()
+        self.assertEqual(self.links, 0)
+
+    async def test_unused_tokens_go_after_a_live_minute_and_not_before(self):
+        old = (await self.add_entry()).data["pairing"]
+        self.hass.config_entries._entries.clear()
+        await self.live()
+        self.time.advance(59)
+        await self.hass.async_block_till_done()
+        self.assertIsNotNone(await self.pairings.pairing(old))
+        self.time.advance(1)
+        await self.until(lambda: not self.player._tasks)
+        self.assertIsNone(await self.pairings.pairing(old))
+        self.assertIsNotNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_removal_deletes_the_token(self):
+        await self.live()
+        await self.unload(self.entry)
+        await self.remove()
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_removal_soon_after_pairing_again_leaves_no_token(self):
+        for reloaded in (True, False):
+            with self.subTest(reloaded=reloaded):
+                await self.live()
+                kept = await self.add_entry()
+                object.__setattr__(kept, "disabled_by", ConfigEntryDisabler.USER)
+                # The third belongs to no entry, as after an unfinished flow.
+                handles = [
+                    self.entry.data["pairing"], await self.pair_again(),
+                    await self.pairings.save(self.engine.credentials()),
+                ]
+                if reloaded:
+                    await self.unload(self.entry)
+                    self.player = await self.set_up(self.entry)
+                    await self.until(lambda: self.player.access is Access.LIVE)
+                await self.remove()
+                self.assertEqual([await self.pairings.pairing(handle) for handle in handles], [None] * 3)
+                self.assertIsNotNone(await self.pairings.pairing(kept.data["pairing"]))
+                del self.hass.config_entries._entries[kept.entry_id]
+
+    async def test_two_ends_wait_for_the_same_work(self):
+        player = await self.live()
+        gate = asyncio.Event()
+        close = player._link.close
+
+        async def slow():
+            await gate.wait()
+            await close()
+
+        with patch.object(player._link, "close", slow):
+            unload = asyncio.create_task(self.unload(self.entry))
+            await self.idle()
+            stop = asyncio.create_task(player.stop())
+            await self.idle()
+            self.assertFalse(unload.done() or stop.done())
+            stop.cancel()  # one that gives up does not end the work
+            await self.idle()
+            gate.set()
+            self.assertTrue(await unload)
+        self.assertEqual((player._tasks, self.time.timers), (set(), []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def test_an_end_that_gives_up_does_not_free_the_next_one(self):
+        player = await self.live()
+        gate = asyncio.Event()
+        close = player._link.close
+
+        async def slow():
+            await gate.wait()
+            await close()
+
+        with patch.object(player._link, "close", slow):
+            first = asyncio.create_task(player.stop())
+            await self.idle()
+            first.cancel()
+            await asyncio.wait([first])
+            second = asyncio.create_task(player.stop())
+            await self.idle()
+            self.assertFalse(second.done())
+            gate.set()
+            await second
+        self.assertEqual((player._tasks, self.time.timers), (set(), []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def test_core_really_stops(self):
+        """Core cancels background tasks first, and only then tells anybody."""
+        for command_open in (False, True):
+            with self.subTest(command_open=command_open):
+                if command_open:
+                    await self.asyncSetUp()  # another Core and engine
+                player = await self.live()
+                task = None
+                if command_open:
+                    self.engine.answer(HOLD)
+                    task = asyncio.create_task(player.do(PAUSE))
+                    await self.until(lambda: self.engine.requests)
+                await self.hass.async_stop(force=True)
+                if task is not None:
+                    self.assertEqual((await task).code, "outcome_unknown")
+                self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+                # Read what is on disk, not what this run remembers.
+                stored = await PairingFile(self.hass).pairing(self.entry.data["pairing"])
+                self.assertTrue(stored.watched)
+
+    async def slow_setup(self):
+        """Start a setup whose platforms are not loaded yet."""
+        gate = asyncio.Event()
+
+        async def load(*_):
+            await gate.wait()
+
+        self.forward.side_effect = load
+        self.entry = await self.add_entry()
+        setup = asyncio.create_task(self.set_up(self.entry))
+        await self.until(lambda: self.forward.called)
+        return gate, setup
+
+    async def test_an_unload_waits_for_a_slow_setup(self):
+        gate, setup = await self.slow_setup()
+        unload = asyncio.create_task(self.unload(self.entry))
+        await self.idle()
+        self.assertFalse(unload.done())
+        self.assertEqual(self.links, 0)  # no connection before the entities
+        gate.set()
+        player = await setup
+        self.assertTrue(await unload)
+        self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+        await self.until(lambda: self.engine.connections == 0)
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def test_no_connection_starts_while_home_assistant_stops(self):
+        gate, setup = await self.slow_setup()
+        self.hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await self.idle()
+        gate.set()
+        player = await setup
+        await self.idle()
+        self.assertEqual((self.links, player._tasks, self.time.timers), (0, set(), []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def test_a_setup_that_meets_the_end_of_home_assistant_changes_nothing(self):
+        async def stopping(_hass):
+            self.hass.set_state(CoreState.stopping)
+
+        for settled in (True, False):
+            with self.subTest(settled=settled):
+                self.hass.set_state(CoreState.running)
+                self.entry = await self.add_entry(settled=settled)
+                with patch.object(issues, "raise_leftovers", stopping):
+                    await self.set_up(self.entry)
+                await self.idle()
+                self.assertEqual((self.links, self.time.timers), (0, []))
+                self.assertEqual(await self.flags(), (True, settled))
+
+    async def test_platforms_that_fail_to_load_leave_nothing_behind(self):
+        self.forward.side_effect = ValueError("synthetic")
+        self.entry = await self.add_entry()
+        with self.assertLogs(level="ERROR"):
+            await self.set_up(self.entry)
+        self.assertIs(self.entry.state, ConfigEntryState.SETUP_ERROR)
+        self.hass.config_entries.async_unload_platforms.assert_awaited_once_with(self.entry, runtime.PLATFORMS)
+        self.assertEqual((self.links, self.time.timers), (0, []))
+        self.assertEqual(self.count_stop_listeners(), self.stop_listeners)
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def entries_on_disk(self):
+        """What Core would load if it started now."""
+        with tempfile.TemporaryDirectory() as copy:
+            shutil.copytree(self.hass.config.path(".storage"), Path(copy, ".storage"))
+            other = HomeAssistant(copy)
+            try:
+                other.config_entries = ConfigEntries(other, {})
+                await other.config_entries.async_initialize()
+                return {entry.entry_id: dict(entry.data) for entry in other.config_entries.async_entries()}
+            finally:
+                await other.async_stop(force=True)
+
+    async def test_an_entry_whose_first_setup_was_cancelled_survives_a_restart(self):
+        # For the first player of all, Core loads Cassist itself on the way.
+        for crash, first in ((True, False), (False, False), (True, True)):
+            with self.subTest(crash=crash, first=first):
+                if not crash or first:
+                    await self.asyncSetUp()  # another Core and engine
+                if not first:
+                    self.hass.config.components.add(DOMAIN)
+                self.entry = await self.add_entry()
+                manager = self.hass.config_entries
+                manager._entries.clear()  # Core adds it, as after the flow
+                gate, loaded = asyncio.Event(), []
+
+                async def load(*_, gate=gate, loaded=loaded):
+                    await gate.wait()
+                    loaded.append(True)
+
+                self.forward.side_effect = load
+                with (
+                    patch("homeassistant.config_entries.SAVE_DELAY", 0 if crash else 1),
+                    self.assertLogs(level="ERROR"),
+                ):
+                    adding = asyncio.create_task(manager.async_add(self.entry))
+                    await self.until(lambda: self.forward.called)
+                    adding.cancel()  # the browser has gone
+                    await self.idle()
+                    self.assertFalse(adding.done())  # loading is not cut off
+                    gate.set()
+                    await asyncio.wait([adding])
+                    self.assertEqual((loaded, adding.cancelled()), ([True], True))
+                    self.hass.config_entries.async_unload_platforms.assert_awaited()
+                    self.forward.side_effect = None
+                    self.assertTrue(await manager.async_reload(self.entry.entry_id))
+                    self.player = self.entry.runtime_data
+                    await self.until(lambda: self.player.access is Access.LIVE)
+                    self.time.advance(60)
+                    await self.until(lambda: not self.player._tasks)
+                    if crash:
+                        await self.hass.async_block_till_done()
+                    else:
+                        await self.hass.async_stop(force=True)
+                self.assertEqual(await self.entries_on_disk(), {self.entry.entry_id: dict(self.entry.data)})
+
+    async def test_core_is_asked_to_save_an_entry_only_once(self):
+        await self.live()
+        with patch.object(self.hass.config_entries, "_async_schedule_save") as save:
+            for _ in range(2):
+                await self.unload(self.entry)
+                self.player = await self.set_up(self.entry)
+        save.assert_not_called()
+
+    async def test_a_second_cancel_does_not_cut_off_the_way_back(self):
+        gate, setup = await self.slow_setup()
+        with self.assertLogs(level="ERROR"):
+            for _ in range(3):
+                setup.cancel()
+                await self.idle()
+                self.assertFalse(setup.done())
+            gate.set()
+            await asyncio.wait([setup])
+        self.assertTrue(setup.cancelled())
+        self.hass.config_entries.async_unload_platforms.assert_awaited_once()
+        self.assertEqual((self.links, self.time.timers), (0, []))
+
+    async def test_a_cancel_during_the_way_back_of_a_failed_setup_is_passed_on(self):
+        gate, begun = asyncio.Event(), asyncio.Event()
+
+        async def unload(*_):
+            begun.set()
+            await gate.wait()
+            return True
+
+        self.forward.side_effect = ValueError("synthetic")
+        self.entry = await self.add_entry()
+        with patch.object(self.hass.config_entries, "async_unload_platforms", unload):
+            setup = asyncio.create_task(runtime.async_setup_player(self.hass, self.entry))
+            await begun.wait()
+            setup.cancel()
+            await self.idle()
+            self.assertFalse(setup.done())
+            gate.set()
+            await asyncio.wait([setup])
+        self.assertTrue(setup.cancelled())  # and not the ValueError
+
+    async def cancelled_removal(self, delete):
+        """The browser goes away twice while the token is being deleted."""
+        await self.live()
+        await self.unload(self.entry)
+        gate = asyncio.Event()
+        begun = asyncio.Event()
+
+        async def slow(*arguments):
+            begun.set()
+            await gate.wait()
+            await delete(*arguments)
+
+        manager = self.hass.config_entries
+        with patch.object(self.pairings, "remove", slow), patch.object(manager, "_async_schedule_save") as save:
+            removing = asyncio.create_task(manager.async_remove(self.entry.entry_id))
+            await begun.wait()
+            for _ in range(2):
+                removing.cancel()
+                await self.idle()
+                self.assertFalse(removing.done())
+            gate.set()
+            await asyncio.wait([removing])
+        self.assertTrue(removing.cancelled())
+        save.assert_called()  # or the entry would be back after a restart
+
+    async def test_a_cancelled_removal_is_still_complete(self):
+        await self.cancelled_removal(self.pairings.remove)
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+        self.assertEqual(self.issues(), set())
+
+    async def test_a_removal_that_fails_and_is_cancelled_is_still_saved(self):
+        await self.live()
+        await self.unload(self.entry)
+        gate, begun = asyncio.Event(), asyncio.Event()
+
+        async def fail(*_):
+            begun.set()
+            await gate.wait()
+            raise ValueError("synthetic-sensitive-detail")
+
+        manager = self.hass.config_entries
+        with (
+            patch.object(runtime, "async_remove_player", fail),
+            patch.object(manager, "_async_schedule_save") as save,
+            self.assertLogs("custom_components.cassist", "ERROR") as logs,
+        ):
+            removing = asyncio.create_task(manager.async_remove(self.entry.entry_id))
+            await begun.wait()
+            removing.cancel()
+            await self.idle()
+            gate.set()
+            await asyncio.wait([removing])
+        save.assert_called()  # or the entry would be back after a restart
+        self.assertTrue(removing.cancelled())
+        self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+
+    async def test_a_time_limit_around_a_removal_still_ends_it(self):
+        await self.live()
+        await self.unload(self.entry)
+        gate, real = asyncio.Event(), self.pairings.remove
+
+        async def slow(*arguments):
+            await gate.wait()
+            await real(*arguments)
+
+        async def limited():
+            async with asyncio.timeout(0.01):
+                await cassist.async_remove_entry(self.hass, self.entry)
+                await asyncio.sleep(0)  # Core's next real wait
+
+        del self.hass.config_entries._entries[self.entry.entry_id]
+        with patch.object(self.pairings, "remove", slow):
+            removing = asyncio.create_task(limited())
+            await asyncio.wait([removing], timeout=0.05)
+            self.assertFalse(removing.done())
+            gate.set()
+            await asyncio.wait([removing])
+        self.assertIsInstance(removing.exception(), TimeoutError)
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_a_cancel_counts_more_than_a_failure(self):
+        gate = asyncio.Event()
+
+        async def fail():
+            await gate.wait()
+            raise ValueError("synthetic-sensitive-detail")
+
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                gate.clear()
+                waiting = asyncio.create_task(cassist.finish(self.hass, fail(), "synthetic work"))
+                await self.idle()
+                if cancel:
+                    waiting.cancel()
+                    await self.idle()
+                    with self.assertLogs("custom_components.cassist", "ERROR") as logs:
+                        gate.set()
+                        await asyncio.wait([waiting])
+                    self.assertTrue(waiting.cancelled())
+                    self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+                else:
+                    gate.set()
+                    with self.assertRaises(ValueError):
+                        await waiting
+
+    async def test_a_cancelled_removal_still_says_what_is_left(self):
+        with self.assertLogs("custom_components.cassist", "WARNING"):
+            await self.cancelled_removal(AsyncMock(side_effect=StorageFailed))
+        self.assertEqual(self.issues(), {"pairing_not_deleted"})
+
+    async def test_loading_that_never_ends_is_cut_off_after_a_while(self):
+        cut_off = []
+
+        async def load(*_):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cut_off.append(True)
+                raise
+
+        self.forward.side_effect = load
+        self.entry = await self.add_entry()
+        with patch.object(runtime, "STOP_SECONDS", 0.01), self.assertLogs(level="ERROR"):
+            setup = asyncio.create_task(self.set_up(self.entry))
+            await self.until(lambda: self.forward.called)
+            setup.cancel()
+            done, _ = await asyncio.wait([setup], timeout=5)
+        self.assertEqual((len(done), cut_off), (1, [True]))
+        self.assertTrue(setup.cancelled())
+        self.assertEqual((self.links, self.time.timers), (0, []))
+        self.assertEqual(await self.flags(), (True, True))
+
+    async def failed_unload(self, **options):
+        player = await self.live(**options)
+        with patch.object(self.hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)):
+            self.assertFalse(await self.unload(self.entry))
+        self.assertIs(player.access, Access.LIVE)
+        return player
+
+    async def test_removal_after_a_failed_unload_still_ends_everything(self):
+        player = await self.failed_unload()
+        player._set_issue("no_connection", True)
+        await self.remove()
+        self.assertEqual(self.issues(), set())
+        self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+        await self.until(lambda: self.engine.connections == 0)
+        self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+
+    async def test_a_connection_that_does_not_end_cannot_keep_the_token(self):
+        for problem in ("hangs", "fails"):
+            with self.subTest(problem=problem):
+                player = await self.failed_unload()
+                forever = asyncio.Event()
+                # Also if this test fails: Core waits minutes for an open task.
+                self.addCleanup(forever.set)
+
+                async def broken(problem=problem, forever=forever):
+                    if problem == "fails":
+                        raise ValueError("synthetic-sensitive-detail")
+                    await forever.wait()
+
+                with (
+                    patch.object(player, "_stop", broken), patch.object(runtime, "STOP_SECONDS", 0),
+                    self.assertLogs("custom_components.cassist", "WARNING") as logs,
+                ):
+                    await self.remove()
+                self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+                self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
+                forever.set()
+                await player._stop()
+
+    async def test_a_token_that_cannot_be_deleted_does_not_keep_the_connection(self):
+        player = await self.failed_unload()
+        with (
+            patch.object(PairingFile, "remove", side_effect=StorageFailed),
+            self.assertLogs("custom_components.cassist", "WARNING"),
+        ):
+            await self.remove()
+        self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+
+    async def test_an_entry_without_data_keeps_the_older_path(self):
+        self.assertIs(client.ClientError, client.Unavailable.__mro__[1])
+        entry = await self.add_entry()
+        object.__setattr__(entry, "data", {})
+        with patch.object(runtime, "async_setup_player") as new, self.assertLogs(level="ERROR"):
+            await self.set_up(entry)
+        new.assert_not_called()
+        self.assertIs(entry.state, ConfigEntryState.SETUP_ERROR)
+        self.assertEqual(entry.domain, DOMAIN)

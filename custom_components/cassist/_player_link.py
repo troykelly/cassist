@@ -575,6 +575,16 @@ async def open_link(credentials: client.Credentials, events: LinkEvents) -> Play
     """Connect once, and offer and require the local-player extension.
 
     The extras are offered too, but an engine without them is just as good.
+    """
+    messages, instance, echoed = await open_stream(credentials, client._PLAYER_HEADER)
+    return PlayerLink(
+        messages, instance, events,
+        frozenset(name for name, header in _EXTRAS.items() if header in echoed),
+    )
+
+
+async def open_stream(credentials: client.Credentials, needed: bytes) -> tuple[_Messages, str, set[bytes]]:
+    """Connect once; ``needed`` is the offer without which this is no use.
 
     The saved instance is not compared: the pin and the accepted bearer prove
     the engine, and a restarted engine has a new instance.
@@ -590,18 +600,14 @@ async def open_link(credentials: client.Credentials, events: LinkEvents) -> Play
             if not _watch_for_silence(writer):
                 raise NotNegotiated  # Without it we may not even offer.
             connection, pending, echoed, trailing = await client._negotiate(reader, writer, credentials, player=True)
-            if client._PLAYER_HEADER not in echoed:
+            if needed not in echoed:
                 raise NotNegotiated
             messages = _Messages(reader, writer, connection, pending, trailing)
             instance, in_flight = client._read_hello(await messages.receive(wire.HELLO_LIMIT))
             if in_flight != wire.MAX_IN_FLIGHT:
                 raise client.ProtocolFailure
-        link = PlayerLink(
-            messages, instance, events,
-            frozenset(name for name, header in _EXTRAS.items() if header in echoed),
-        )
         opened = True
-        return link
+        return messages, instance, echoed
     except (OSError, TimeoutError):
         raise client.Unavailable() from None
     except (ValueError, TypeError, RecursionError, ProtocolError, h11.ProtocolError):

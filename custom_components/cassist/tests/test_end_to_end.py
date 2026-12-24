@@ -8,13 +8,14 @@ nothing about the real engine, a browser or the frontend.
 
 import asyncio
 import base64
+import copy
 import json
 import logging
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from homeassistant import bootstrap, loader
 from homeassistant.auth import auth_manager_from_config
@@ -27,19 +28,28 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceNotSupported
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
-from custom_components.cassist import client, config_flow, runtime
+from custom_components.cassist import client, runtime
 from custom_components.cassist.const import DOMAIN
-from custom_components.cassist.tests.fake_engine import HOLD, FakeEngine
+from custom_components.cassist.tests.fake_engine import HOLD
+from custom_components.cassist.tests.fake_router import (
+    EXAMPLES,
+    LISTS,
+    LOSE,
+    FakeRouter,
+    example,
+)
 from custom_components.cassist.tests.runtime_fixture import DAY, FakeTime
 
-PLAYER = "media_player.cassist_player"
+PLAYER = "media_player.synthetic_kitchen"
 STATUS = "sensor.cassist_player_status"
-APPROVAL = "sensor.cassist_player_approval_ends"
+ROOM_STATUS = "sensor.synthetic_kitchen_status"
+INPUT = "in-player-1"
 
 
 class WholeCase(unittest.IsolatedAsyncioTestCase):
@@ -48,11 +58,6 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
     test_real_engine.py runs the same tests against the real player. Whatever
     only the fake one can do is a method here, so that it can be replaced.
     """
-
-    after_stop = "skipped"  # the fake engine keeps showing what a test published
-    # What an automation may do again after the block. Not Stop, if that is
-    # possible: a fault could let Stop through and still refuse all the rest.
-    allowed_again = "pause"
 
     async def asyncSetUp(self):
         self.config = self.enterContext(tempfile.TemporaryDirectory())
@@ -77,7 +82,15 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
     # The engine
 
     def make_engine(self):
-        return FakeEngine()
+        engine, lists = FakeRouter(), copy.deepcopy(example("A player, a studio line, a bus, a group"))
+        for source in lists["inputs"]:
+            if source["id"] == INPUT:
+                source["state"] = "stopped"
+                source["player"].pop("track", None)
+        engine.set(**{name: lists[name] for name in LISTS})
+        page = next(case["body"] for case in EXAMPLES["browse"]["answer"]["valid"])
+        engine.pages[None, None] = page | {"nextCursor": None}
+        return engine
 
     async def engine_leaves(self):
         """From now on nobody gets through."""
@@ -217,20 +230,22 @@ class WholeCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.exception.translation_key, key)
 
     def sent(self):
-        return [command["kind"] for command in self.engine.commands]
+        """What the engine was asked to do: the words of each button, or the kind of the change."""
+        found = []
+        for operation, body in self.engine.requests:
+            changes = body["changes"] if operation == "apply" else [{"kind": operation, **body}]
+            found.extend(change.get("action", change["kind"]) for change in changes)
+        return found
 
-    async def block(self):
-        """One command without a confirmed outcome."""
-        self.engine.answer({"outcome": "unknown"})
-        await self.refused("command_unconfirmed", "media_next_track")
-        await self.engine.release()  # the player has done it; nobody was told
-        await self.engine.settled()
-        await self.shows("unconfirmed")
+    async def player(self, **changes):
+        """The input of the kitchen changes."""
+        now = self.engine.lists["inputs"][INPUT]
+        inside = now["player"] | changes.pop("player", {})
+        await self.engine.show(inputs=[now | changes | {"player": inside}])
 
     async def play(self):
-        await self.engine.publish(
-            self.engine.example("watchEvent", "A bad file was skipped")["snapshot"])
-        await self.engine.settled()
+        await self.player(state="playing", player={"track": {
+            "trackInstance": 1, "title": "Synthetic song", "positionMs": 1000, "sampleAgeMs": 0, "durationMs": 90_000}})
         await self.until(lambda: self.state() == "playing")
 
 
@@ -240,17 +255,17 @@ class EndToEndTest(WholeCase):
         self.assertEqual(entry.unique_id, self.engine.pin)
         self.assertEqual(self.state(), "idle")
         root = (await self.call("browse_media", response=True))[PLAYER].as_dict()
-        self.assertEqual(root["title"], "Music on this player")
-        track = root["children"][-1]
-        self.assertEqual(track["title"], "02 Synthetic tone")
+        self.assertEqual(root["title"], "Synthetic album")
+        track = next(child for child in root["children"] if child["can_play"])
         choice = {"media_content_id": track["media_content_id"], "media_content_type": "music"}
         await self.refused("automation_cannot_choose", "play_media", person=False, **choice)
         self.assertEqual(self.sent(), [])
         await self.call("play_media", **choice)
         id = track["media_content_id"].rpartition(":")[2]
-        self.assertEqual(self.engine.commands, [{"kind": "play", "id": id}])
+        (operation, body), = self.engine.requests
+        change = body["changes"][0] if operation == "apply" else body
+        self.assertEqual((change["source"], change["output"]), ({"id": id}, "out-kitchen"))
         await self.play()
-        await self.shows("skipped")
 
         # Only the pairing file holds the token, and nothing holds the code.
         await self.stop()
@@ -262,60 +277,55 @@ class EndToEndTest(WholeCase):
                 self.assertFalse(grant in text or self.codes[0] in text, path.name)
                 self.assertEqual(token in text, path.name == "cassist.pairings", path.name)
         for secret in (grant, token, self.codes[0], self.engine.pin, self.engine.origin,
-                       "Synthetic tone", id):
+                       track["title"], id):
             self.assertNotIn(secret, "\n".join(self.logged))
 
-    async def test_unknown_outcome_until_a_person_stops(self):
+    async def test_a_lost_answer_is_found_after_the_break(self):
+        """The connection ends while the engine works. Nothing is done twice, and nobody must ask."""
         await self.pair()
         await self.play()
-        await self.block()
-        self.assertEqual(self.state(), "playing")
-        for service in ("media_pause", "media_stop"):
-            await self.refused("automation_refused", service, person=False)
-        await self.call("media_stop")
-        await self.shows(self.after_stop)
-        await self.call(f"media_{self.allowed_again}", person=False)
-        self.assertEqual(self.sent(), ["next", "stop", self.allowed_again])
+        self.engine.answer(LOSE)
+        press = self.hass.async_create_task(self.call("media_next_track"))
+        await self.until(lambda: self.sent() == ["next"])
+        await self.engine.drop()
+        await self.shows("reconnecting")
+        self.time.advance(2)
+        await press
+        await self.shows("working")
+        self.assertEqual(len(self.engine.done), 1)
 
-    async def test_the_quiet_minute_ends_by_itself(self):
-        await self.pair()
-        await self.play()
-        await self.block()
-        self.time.advance(59)
-        await self.refused("automation_refused", "media_stop", person=False)
-        self.time.advance(1)
-        await self.shows("skipped")
-        await self.call("media_stop", person=False)
-        self.assertEqual(self.sent(), ["next", "stop"])
-
-    async def test_home_assistant_restarts_in_the_quiet_minute(self):
+    async def test_devices(self):
         entry = await self.pair()
-        kept = er.async_get(self.hass).async_get(PLAYER).id
-        await self.play()
-        await self.block()
-        await self.restart()
-        await self.shows("unconfirmed")
-        self.assertEqual(er.async_get(self.hass).async_get(PLAYER).id, kept)
-        await self.refused("automation_refused", "media_stop", person=False)
-        await self.call("media_stop")
-        await self.shows(self.after_stop)
-        # The block is over, so a clean restart must not bring it back.
-        await self.restart()
-        await self.shows(self.after_stop)
-        self.assertEqual(self.sent(), ["next", "stop"])
-        self.assertIsNotNone(self.hass.config_entries.async_get_entry(entry.entry_id))
+        devices = {device.name: device for device in dr.async_entries_for_config_entry(dr.async_get(self.hass), entry.entry_id)}
+        self.assertEqual(devices.keys(), {entry.title, "Synthetic kitchen", "Synthetic bath", "Synthetic downstairs"})
+        engine = devices.pop(entry.title)
+        self.assertEqual({device.via_device_id for device in devices.values()}, {engine.id})
+        self.assertEqual(engine.configuration_url, self.engine.origin)
+        kinds = {name: sorted(e.domain for e in er.async_entries_for_device(er.async_get(self.hass), device.id))
+                 for name, device in devices.items()}
+        room = ["binary_sensor", "button", "media_player", "sensor"]
+        self.assertEqual(kinds, {"Synthetic kitchen": room, "Synthetic bath": room, "Synthetic downstairs": ["media_player"]})
+
+    async def test_view_only(self):
+        self.engine.right = "read"
+        form = await self.start_flow()
+        await self.submit(form["flow_id"])
+        await self.shows("view_only")
+        with self.assertRaises(ServiceNotSupported):
+            await self.call("media_stop")
+        self.assertEqual(self.sent(), [])
 
     async def test_the_engine_restarts(self):
         await self.pair()
-        root = (await self.call("browse_media", response=True))[PLAYER]
+        root = (await self.call("browse_media", response=True))[PLAYER].as_dict()
+        passing = [c["media_content_id"] for c in root["children"] if self.engine.instance in c["media_content_id"]]
         await self.engine.restart()
         await self.shows("reconnecting")
         self.assertEqual(self.state(), "unavailable")
-        self.assertNotEqual(self.state(APPROVAL), "unavailable")
         self.time.advance(2)
         await self.shows("working")
         self.assertEqual(self.state(), "idle")
-        await self.refused("item_gone", "play_media", media_content_id=root.media_content_id,
+        await self.refused("item_gone", "play_media", media_content_id=passing[0],
                            media_content_type="music")
         self.assertEqual(self.sent(), [])
         self.assert_upgrades(3)
@@ -524,33 +534,12 @@ class EndToEndTest(WholeCase):
         self.assertEqual(self.issues(), {})
         self.assertEqual(self.engine.pairings, 1)  # the code was sent once
 
-    async def test_the_reminder_leads_to_a_new_pairing(self):
-        entry = await self.pair()
-        first = entry.data["pairing"]
-        self.time.advance(23 * DAY - 60)
-        self.assertEqual(self.issues(), {})
-        self.time.advance(120)
-        self.assertEqual(self.issues().keys(), {"approval_ending"})
-        result = await self.fix("approval_ending")
-        self.assertEqual(result["reason"], "pair_again")
-        window, = self.hass.config_entries.flow.async_progress()
-        self.assertEqual((result["next_flow"][1], window["step_id"]), (window["flow_id"], "reconfigure"))
-        # The new approval starts now, so the runtime's date is today's again.
-        self.time.wall -= 23 * DAY
-        result = await self.submit(window["flow_id"])
-        self.assertEqual(result["reason"], "reconfigure_successful")
-        await self.shows("working")
-        self.assertNotEqual(entry.data["pairing"], first)
-        self.assertEqual(self.issues(), {})
-
-    async def test_a_renewal_that_was_begun_and_left_is_asked_for_again(self):
+    async def test_a_window_to_pair_again_that_was_left_makes_way(self):
         entry = await self.pair()
         flows = self.hass.config_entries.flow
-        self.time.advance(23 * DAY + 60)
-        await self.fix("approval_ending")
+        await flows.async_init(DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id})
         left, = flows.async_progress()
         self.assertEqual(left["step_id"], "reconfigure")  # and now nobody touches it
-        self.time.advance(7 * DAY)
         await self.pairings_are_removed()  # what the end looks like from here
         await self.shows("reconnecting")
         self.time.advance(2)
@@ -559,13 +548,11 @@ class EndToEndTest(WholeCase):
         self.time.advance(299)
         await self.hass.async_block_till_done()
         self.assertEqual([flow["flow_id"] for flow in flows.async_progress()], [left["flow_id"]])
-        # The window compares with the real clock; let it use the test's.
-        with patch.object(config_flow, "time", Mock(time=lambda: self.time.wall)):
-            self.time.advance(1)
-            await self.hass.async_block_till_done()
+        self.time.advance(1)
+        await self.hass.async_block_till_done()
         window, = flows.async_progress()
-        self.assertEqual(window["step_id"], "reauth_expired")
-        self.assertEqual(entry.runtime_data.access, runtime.Access.EXPIRED)
+        self.assertEqual(window["step_id"], "reauth_removed")
+        self.assertEqual(entry.runtime_data.access, runtime.Access.REMOVED)
 
     async def test_removing_the_player_deletes_its_token(self):
         entry = await self.pair()
@@ -580,112 +567,84 @@ class EndToEndTest(WholeCase):
 
 
 class VolumeTest(WholeCase):
-    """test_real_engine.py has a test of its own for the volume."""
-
-    def make_engine(self):
-        engine = FakeEngine()
-        engine.volume = 100
-        return engine
-
     def level(self):
         return self.hass.states.get(PLAYER).attributes.get("volume_level")
 
     async def test_the_slider_and_the_steps(self):
         await self.pair()
-        self.assertEqual((self.state(), self.level()), ("idle", 1.0))
+        self.assertEqual((self.state(), self.level()), ("idle", 0.4))
         await self.call("volume_set", volume_level=0.3)
         self.time.advance(runtime.VOLUME_SECONDS)
         # Two quick steps, before the player has told of anything.
         for _ in range(2):
             await self.call("volume_down", person=False)
             self.time.advance(runtime.VOLUME_SECONDS)
-        self.assertEqual([command["percent"] for command in self.engine.commands], [30, 20, 10])
-        self.engine.volume = 10
-        await self.engine.publish(self.engine.snapshot)
+        self.assertEqual([body["percent"] for _, body in self.engine.requests], [30, 20, 10])
+        await self.engine.show(outputs=[self.engine.lists["outputs"]["out-kitchen"] | {"volume": 10}])
         await self.until(lambda: self.level() == 0.1)
-
-    async def test_an_older_player_comes_back(self):
-        """The slider goes, everything else stays, and it returns with an update."""
-        await self.pair()
-        for volume, level in ((None, None), (55, 0.55)):
-            await self.engine_leaves()
-            await self.until(lambda: self.state() == "unavailable")
-            self.engine.volume = volume
-            await self.engine_returns()
-            self.time.advance(60)
-            await self.shows("working")
-            self.assertEqual(self.level(), level)
-            await self.call("media_stop")
 
 
 class PreparingTest(WholeCase):
-    """A book that must be copied first. Not against the real player: that needs a music server."""
+    """A book that must be copied first."""
 
-    def make_engine(self):
-        engine = FakeEngine()
-        engine.preparing_known = True
-        return engine
+    async def copy(self, stage, percent=None, state="stopped"):
+        await self.player(state=state, player={"preparing": stage and {
+            "id": "b-1", "title": "Synthetic book", "state": stage, "percent": percent, "error": None}})
 
-    async def copy(self, state, percent=None, error=None):
-        self.engine.preparing = state and {
-            "id": "T" * 21 + "A", "title": "Synthetic book", "state": state, "percent": percent, "error": error}
-        await self.engine.publish(self.engine.snapshot)
-        await self.engine.settled()
+    async def says(self, status):
+        await self.until(lambda: self.state(ROOM_STATUS) == status)
 
     async def test_a_book_starts_by_itself_or_waits_for_a_person(self):
         await self.pair()
         await self.copy("copying", 0)
-        await self.shows("copying")
+        await self.says("copying")
         self.assertEqual(self.state(), "buffering")
         self.assertEqual(self.hass.states.get(PLAYER).attributes["media_title"], "Synthetic book")
         # A doorbell automation pauses. Core must pass it on, although nothing plays.
-        self.engine.answer({"outcome": "rejected", "reason": "not_active"})
         await self.call("media_pause", person=False)
         self.assertEqual(self.sent(), ["pause"])
-        self.engine.commands.clear()
         await self.copy("held", 60)
-        await self.shows("copy_held")
+        await self.says("copy_held")
         self.assertEqual(self.state(), "idle")
         await self.copy("ready")
-        await self.shows("copy_ready")
+        await self.says("copy_ready")
         await self.refused("automation_cannot_choose", "media_play", person=False)
         await self.call("media_play")
-        self.assertEqual(self.engine.commands, [{"kind": "play", "id": "T" * 21 + "A"}])
-        self.engine.preparing = None
+        sent = self.engine.requests[-1][1]
+        self.assertEqual((sent["input"], sent["action"], sent["source"]), (INPUT, "play", {"id": "b-1"}))
+        await self.copy(None)
         await self.play()
-        await self.shows("skipped")
-        self.assertEqual(self.state(), "playing")
-        for secret in ("Synthetic book", "T" * 21 + "A"):
+        await self.says("working")
+        for secret in ("Synthetic book", "b-1"):
             self.assertNotIn(secret, "\n".join(self.logged))
 
     async def test_the_doorbell_rings_while_the_player_looks_for_the_book(self):
         """A slow music server: the choice itself has no answer yet."""
         await self.pair()
         root = (await self.call("browse_media", response=True))[PLAYER].as_dict()
-        choice = {"media_content_id": root["children"][-1]["media_content_id"], "media_content_type": "music"}
-        self.engine.answer(HOLD, {"outcome": "rejected", "reason": "not_active"})
+        choice = {"media_content_id": next(c for c in root["children"] if c["can_play"])["media_content_id"], "media_content_type": "music"}
+        self.engine.answer(HOLD)
         play = self.hass.async_create_task(self.call("play_media", **choice))
-        await self.until(lambda: self.sent() == ["play"])
-        pause = self.hass.async_create_task(self.call("media_pause", person=False))
-        for _ in range(50):
-            await asyncio.sleep(0)
-        self.assertFalse(pause.done())
+        await self.until(lambda: self.sent() == ["playHere"])
+        # It is sent at once and names the room; the engine carries out one after the other.
+        await self.call("media_pause", person=False)
+        self.assertFalse(play.done())
+        self.assertEqual((self.sent(), self.engine.requests[-1][1]["output"]), (["playHere", "pause"], "out-kitchen"))
         await self.engine.release()
-        await asyncio.gather(play, pause)
-        self.assertEqual(self.sent(), ["play", "pause"])
+        await play
 
     async def test_a_person_changes_their_mind(self):
         await self.pair()
-        button = "button.cassist_player_cancel_copy"
+        button = "button.synthetic_kitchen_cancel_copy"
         self.assertEqual(self.state(button), "unavailable")
         await self.copy("copying", 5)
         await self.until(lambda: self.state(button) != "unavailable")
         await self.hass.services.async_call(
             "button", "press", {"entity_id": button}, blocking=True, context=Context(user_id=self.person.id))
         await self.copy(None)
-        await self.shows("working")
+        await self.until(lambda: self.state(button) == "unavailable")
         self.assertEqual((self.state(), self.state(button)), ("idle", "unavailable"))
-        self.assertEqual(self.sent(), ["cancelPreparing"])
+        self.assertEqual(self.sent(), ["cancel_preparing"])
 
 
 if __name__ == "__main__":

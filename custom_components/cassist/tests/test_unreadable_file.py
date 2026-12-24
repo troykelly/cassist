@@ -40,7 +40,7 @@ class UnreadableFileTest(WholeCase):
         await self.hass.config_entries.async_remove(entry.entry_id)
         await self.hass.async_block_till_done()
         await self.core_saves()  # Core's file must no longer name the entry
-        self.engine.commands.clear()
+        self.engine.requests.clear()
         await self.pair()
         self.assertEqual(self.engine.pairings, 2)
         await self.call("media_stop")

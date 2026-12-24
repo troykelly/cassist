@@ -93,30 +93,26 @@ class InterruptedCase(WholeCase):
 
 
 class CrashTest(InterruptedCase):
-    async def blocked_after(self):
-        """Automations stay refused until a person acts, and nothing is repeated."""
-        await self.shows("unconfirmed")
-        for service in ("media_stop", "media_play", "media_next_track"):
-            await self.refused("automation_refused", service, person=False)
+
+    async def not_blocked(self):
+        """Nothing is sent again by itself, and an automation may go on at once."""
+        await self.shows("working")
         self.assertEqual(self.sent(), ["next"])
-        await self.call("media_stop")
-        await self.shows(self.after_stop)
-        self.assertEqual(self.sent(), ["next", "stop"])
-        await self.call(f"media_{self.allowed_again}", person=False)
-        self.assertEqual(self.sent(), ["next", "stop", self.allowed_again])
-        self.assertEqual((self.engine.pairings, self.tokens()), (1, self.engine._tokens))
+        await self.call("media_pause", person=False)
+        self.assertEqual(self.sent(), ["next", "pause"])
+        self.assertLessEqual(self.tokens(), set(self.engine._tokens))
 
     async def test_while_a_command_is_open(self):
         await self.paired()
         await self.play()
         self.engine.answer(HOLD)
-        call = asyncio.ensure_future(self.refused("command_unconfirmed", "media_next_track"))
-        await self.engine.until(lambda: self.engine.commands)
+        call = asyncio.ensure_future(self.refused("not_sure", "media_next_track"))
+        await self.engine.until(lambda: self.engine.requests)
         self.assertFalse(call.done())
         await self.crash()
         await call
         await self.engine.release()
-        await self.blocked_after()
+        await self.not_blocked()
 
     async def test_while_a_command_is_open_just_after_pairing_again(self):
         """Core saves the entry a second later, so its file names the old token."""
@@ -125,26 +121,17 @@ class CrashTest(InterruptedCase):
         await self.play()
         result = await self.submit((await self.start_flow(entry))["flow_id"])
         self.assertEqual(result["reason"], "reconfigure_successful")
-        await self.shows("skipped")
+        await self.shows("working")
         self.engine.answer(HOLD)
-        call = asyncio.ensure_future(self.refused("command_unconfirmed", "media_next_track"))
-        await self.engine.until(lambda: self.engine.commands)
+        call = asyncio.ensure_future(self.refused("not_sure", "media_next_track"))
+        await self.engine.until(lambda: self.engine.requests)
         left = self.copy()
         entries = Path(left, ".storage", "core.config_entries").read_text(encoding="utf-8")
         self.assertIn(old, entries)  # or this test would prove nothing
         self.assertNotIn(entry.data["pairing"], entries)
         await self.crash(left)
         await call
-        await self.shows("unconfirmed")
-        await self.refused("automation_refused", "media_pause", person=False)
-        self.assertEqual(self.sent(), ["next"])
-
-    async def test_in_the_quiet_minute(self):
-        await self.paired()
-        await self.play()
-        await self.block()
-        await self.crash()
-        await self.blocked_after()
+        await self.not_blocked()
 
     async def test_after_the_mark_and_before_the_code_is_sent(self):
         left = []
@@ -208,9 +195,6 @@ class CrashTest(InterruptedCase):
         self.assert_grants(sent=2, accepted=2)
         await self.crash(*left)
         # The old token still works, and the repair is there without a window.
-        # After a crash, a command may have been open: the quiet minute runs.
-        await self.shows("unconfirmed")
-        self.time.advance(60)
         await self.shows("working")
         self.assertEqual(self.tokens(), old)
         self.assertEqual(self.issues().keys(), {"pairing_uncertain_again"})
@@ -242,10 +226,6 @@ class CrashTest(InterruptedCase):
         self.assertEqual(window["step_id"], "reauth_removed")
         result = await self.submit(window["flow_id"])
         self.assertEqual(result["reason"], "reauth_successful")
-        # Nothing is left that could rule out an open command.
-        await self.shows("unconfirmed")
-        await self.refused("automation_refused", "media_stop", person=False)
-        self.time.advance(60)
         await self.shows("working")
         self.assert_grants(sent=2, accepted=2)
 

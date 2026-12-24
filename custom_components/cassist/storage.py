@@ -33,10 +33,10 @@ _VERSION = 1
 # The engine forgets an unused code after 5 minutes. A day also covers a clock
 # that was corrected in between.
 _SENT_SECONDS = 86400
-# A file from a newer version may be wanted again. After 30 days its tokens
-# have expired. Only time that this process has seen pass counts, because a
+# A file from a newer version may be wanted again. After 90 days without
+# use its tokens have ended. Only time that this process has seen pass counts, because a
 # date is worth nothing if a clock was wrong.
-_KEEP_SECONDS = 30 * 86400
+_KEEP_SECONDS = 90 * 86400
 _COUNT_SECONDS = 6 * 3600  # at most this much is lost at a restart
 _NEWER = f"{_KEY}.newer."
 _UNUSABLE = f"{_KEY}.unusable."
@@ -58,7 +58,7 @@ class CodeUsed(Exception):
 @dataclass(frozen=True, repr=False)
 class StoredPairing:
     credentials: client.Credentials
-    expires: int  # Unix seconds; also "Approval ends"
+    expires: int  # Unix seconds, as the engine said when pairing; nothing is decided by it
     watched: bool  # had a live watch: reconnecting is allowed
     settled: bool  # last run ended without an open command
     silent_since: int | None = None  # Unix seconds; an outage worth remembering
