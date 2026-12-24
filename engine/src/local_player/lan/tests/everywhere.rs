@@ -3,10 +3,7 @@
 //! connects here, so who is refused is tested elsewhere.
 use super::*;
 use crate::cards::{Address, Card, Network};
-use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::CertificateDer,
-};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 
 fn cards(addresses: &[(&str, bool)]) -> Cards {
     let addresses = addresses.iter().map(|(address, temporary)| Address {
@@ -304,6 +301,44 @@ fn this_computer_gets_in_by_what_the_kernel_says() {
             assert_eq!(visited.unwrap().1, UNKNOWN_TOKEN);
         })
         .await;
+    });
+}
+
+/// Whenever an address is in the list, the service answers there.
+#[test]
+fn an_address_is_announced_only_while_it_answers() {
+    let home = home();
+    block_on(async {
+        let (lan, tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
+        let mut told = lan.reachable();
+        assert!(told.borrow().is_empty());
+        with_running(&lan, async {
+            for own in [
+                &[("192.168.1.20", false)][..],
+                &[("192.168.1.20", false), ("10.0.0.7", false)],
+                &[("10.0.0.7", false), ("2001:db8::9", true)],
+                &[],
+                &[("192.168.1.20", false)],
+            ] {
+                tell.send_replace(cards(own));
+                loop {
+                    let list = told.borrow_and_update().clone();
+                    if !list.is_empty() {
+                        let shown = service(&lan).shown();
+                        let is_shown =
+                            |one: &Reachable| shown.iter().any(|(at, _)| *at == one.address);
+                        assert!(list.iter().all(is_shown), "{list:?}");
+                    }
+                    let list: Vec<_> = list.iter().map(|one| one.address.to_string()).collect();
+                    if own.iter().map(|(address, _)| *address).eq(list) {
+                        break;
+                    }
+                    timeout(LONG, told.changed()).await.unwrap().unwrap();
+                }
+            }
+        })
+        .await;
+        assert!(told.borrow().is_empty(), "nothing runs any more");
     });
 }
 

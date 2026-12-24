@@ -7,7 +7,7 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
-    addresses,
+    addresses::{self, Reachable},
     audio::{self, try_limits, try_limits_again, Helpers, Limits, Trial},
     backup::{spool, Archive},
     identity::{self, Access, Folder, When},
@@ -28,6 +28,7 @@ use crate::{
     },
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use rustls::pki_types::CertificateDer;
 use socket2::{Domain, Socket, Type};
 use std::{
     convert::Infallible,
@@ -326,6 +327,8 @@ pub(super) struct Lan {
     web: Arc<WebName>,
     clock: Arc<Mutex<Clock>>,
     certifying: tokio::sync::Mutex<()>,
+    /// For announcements. See `reachable`.
+    reachable: watch::Sender<Vec<Reachable>>,
     /// The networks that the owner added, once they are read.
     networks: Arc<Mutex<Option<Networks>>>,
     /// One change at a time, until it is on the disk.
@@ -413,6 +416,15 @@ pub(super) enum NetworkError {
     NotSaved,
     /// Network control does not run, or not on all addresses.
     Unavailable,
+}
+
+/// Announces nothing any more once it is dropped.
+struct Quiet<'a>(&'a watch::Sender<Vec<Reachable>>);
+
+impl Drop for Quiet<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(Vec::new());
+    }
 }
 
 /// Why a command was not carried out.
@@ -548,6 +560,7 @@ impl Lan {
             web: Arc::default(),
             clock: Arc::default(),
             certifying: tokio::sync::Mutex::default(),
+            reachable: watch::Sender::default(),
             networks: Arc::default(),
             changing: tokio::sync::Mutex::default(),
             last_own: Arc::default(),
@@ -1069,6 +1082,8 @@ impl Lan {
         if !service.local_addr().ip().is_unspecified() {
             std::future::pending::<()>().await;
         }
+        // Also if this is aborted.
+        let _quiet = Quiet(&self.reachable);
         let mut cards = self.cards().clone();
         let (mut said, mut is_told) = (None, false);
         loop {
@@ -1094,6 +1109,24 @@ impl Lan {
                 None => changed.await,
             }
         }
+    }
+
+    /// The addresses to announce, as they come and go. One is in it only while the service
+    /// listens there, takes it as `Host` and shows its certificate: it comes last, and goes
+    /// first. Empty while the service does not run, or runs on one address only.
+    #[allow(dead_code, reason = "for the announcements")]
+    pub(super) fn reachable(&self) -> watch::Receiver<Vec<Reachable>> {
+        self.reachable.subscribe()
+    }
+
+    fn announce(&self, cards: &Cards, shown: &[(IpAddr, CertificateDer<'static>)]) {
+        let shown: Vec<_> = shown.iter().map(|(address, _)| *address).collect();
+        let new = addresses::reachable(cards, &shown);
+        self.reachable.send_if_modified(|now| {
+            let is_new = *now != new;
+            *now = new;
+            is_new
+        });
     }
 
     /// Changes the networks that the owner added. They are saved first: after an error,
@@ -1152,6 +1185,7 @@ impl Lan {
         let mut still = shown.clone();
         still.retain(|(address, _)| wanted.iter().any(|wanted| wanted.address == *address));
         let is_same = still.len() == wanted.len() && shown.len() == wanted.len();
+        self.announce(&cards, &still);
         if is_same && when == When::Change && own == service.handoff_address() {
             return Ok(());
         }
@@ -1164,7 +1198,8 @@ impl Lan {
         let (leaves, failed) = made
             .map_err(NoAnswer::category)?
             .map_err(identity::Error::category)?;
-        service.show(leaves, own).map_err(|_| UNAVAILABLE)?;
+        service.show(leaves.clone(), own).map_err(|_| UNAVAILABLE)?;
+        self.announce(&cards, &leaves);
         if own.is_some() {
             *lock(&self.last_own) = own;
             // Paired devices look for the earlier one.

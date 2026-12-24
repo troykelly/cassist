@@ -46,6 +46,40 @@ pub(super) fn wanted(cards: &Cards) -> Vec<Wanted> {
     all
 }
 
+/// An address to announce, on the card that has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reachable {
+    /// The present number of the card. Never store it.
+    pub(crate) card: u32,
+    pub(crate) address: IpAddr,
+    /// Whether a browser or an app can open it. A link-local IPv6 address only carries the
+    /// announcement.
+    pub(crate) is_usable: bool,
+}
+
+/// What the service answers at now, where `shown` are the addresses with a certificate.
+pub(super) fn reachable(cards: &Cards, shown: &[IpAddr]) -> Vec<Reachable> {
+    let of_card = |card: &'_ Card| {
+        let index = card.index;
+        let own = card.addresses.iter().map(|own| own.address);
+        let own = own.filter_map(move |address| {
+            let is_link = matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local());
+            let is_usable = shown.contains(&address);
+            (is_link || is_usable).then_some(Reachable {
+                card: index,
+                address,
+                is_usable,
+            })
+        });
+        own.collect::<Vec<_>>()
+    };
+    // A card without any usable address has nothing to announce.
+    let all = local(cards).map(of_card);
+    all.filter(|of| of.iter().any(|one| one.is_usable))
+        .flatten()
+        .collect()
+}
+
 /// The address for new devices: the one from before if it is still there, else private
 /// IPv4, else unique local IPv6.
 pub(super) fn own(cards: &Cards, before: Option<IpAddr>) -> Option<IpAddr> {
@@ -135,6 +169,42 @@ mod tests {
         let many = wanted(&cards(&[card(true, &many)]));
         assert_eq!(many.len(), MOST);
         assert_eq!(many.iter().filter(|wanted| wanted.is_stable).count(), 11);
+    }
+
+    #[test]
+    fn announces_only_what_answers() {
+        let one = |index, addresses: &[(&str, bool, bool)]| Card {
+            index,
+            ..card(true, addresses)
+        };
+        let home = cards(&[
+            one(
+                2,
+                &[
+                    ("192.168.1.20", false, false),
+                    ("fe80::1", false, false),
+                    ("2001:db8::9", true, false),
+                    ("203.0.113.9", false, false),
+                ],
+            ),
+            one(3, &[("fe80::1", false, false)]),
+            card(false, &[("172.17.0.1", false, false)]),
+        ]);
+        let found = |shown: &[&str]| -> Vec<_> {
+            let shown: Vec<IpAddr> = shown.iter().map(|own| own.parse().unwrap()).collect();
+            let found = reachable(&home, &shown).into_iter();
+            found
+                .map(|one| (one.card, one.address.to_string(), one.is_usable))
+                .collect()
+        };
+        assert_eq!(found(&[]), []);
+        assert_eq!(found(&["127.0.0.1", "172.17.0.1"]), []);
+        let expected = [
+            (2, "192.168.1.20".to_owned(), true),
+            (2, "fe80::1".to_owned(), false),
+        ];
+        assert_eq!(found(&["127.0.0.1", "192.168.1.20"]), expected);
+        assert_eq!(found(&["192.168.1.20", "2001:db8::9"]).len(), 3);
     }
 
     #[test]
