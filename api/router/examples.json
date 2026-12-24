@@ -456,7 +456,8 @@
   "answer": {
    "valid": [
     {"note": "Restored from a backup", "body": {"notices": [{"id": "n-1", "kind": "restored", "time": 1798000000000, "cause": "backup", "backupAt": 1797999999999}, {"id": "n-2", "kind": "setup_code_made", "time": 1798000000000}]}},
-    {"note": "Nothing", "body": {"notices": []}}
+    {"note": "Nothing", "body": {"notices": []}},
+    {"note": "Somebody opens too many connections", "body": {"notices": [{"id": "n-3", "kind": "flooded", "time": 1798000000000, "address": "192.0.2.66"}, {"id": "n-4", "kind": "flooded", "time": 1798000000000}]}}
    ],
    "invalid": [
     {"note": "When it was noticed is always said", "rule": "schema", "body": {"notices": [{"id": "n-1", "kind": "restored"}]}}
@@ -550,7 +551,7 @@
   },
   "answer": {
    "valid": [
-    {"note": "It works", "body": {"state": "active", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://10.10.0.9:8443", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}]}},
+    {"note": "It works", "body": {"state": "active", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://10.10.0.9:8443", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}], "ownFingerprint": "A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2:A1:B2"}},
     {"note": "It waits for the DNS, and somebody else has a record there", "body": {"state": "working", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://10.10.0.9:8443", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}], "step": "wait_for_dns", "conflict": {"name": "cassist.example.invalid", "type": "a", "value": "192.0.2.99", "provider": "Synthetic DNS"}, "leftBehind": [{"name": "cassist.example.invalid", "type": "a", "value": "192.0.2.99", "provider": "Synthetic DNS", "id": "rec-1"}]}},
     {"note": "It could not be renewed", "body": {"state": "renewal_failed", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://10.10.0.9:8443", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}], "problem": {"code": "token_refused", "message": "The DNS provider refused the token.", "next": "Make a new token that may edit the DNS of this domain, and enter it."}}}
    ],
@@ -689,6 +690,151 @@
     {"note": "Nothing waits any more: perhaps somebody used it", "body": {"changed": false}}
    ],
    "invalid": []
+  }
+ },
+ "browser": {
+  "pair": {
+   "request": {
+    "valid": [
+     {"note": "With a code", "body": {"code": "SYNT-HETC", "name": "Synthetic browser", "retryNonce": "SYNTHETICnonce12345678"}}
+    ],
+    "invalid": [
+     {"note": "Without a nonce, a lost answer could not be repeated", "rule": "schema", "body": {"code": "SYNT-HETC", "name": "Synthetic browser"}}
+    ]
+   },
+   "answer": {
+    "valid": [
+     {"note": "Paired", "body": {"paired": true, "right": "setup"}}
+    ],
+    "invalid": [
+     {"note": "With which right?", "rule": "schema", "body": {"paired": true}}
+    ]
+   }
+  },
+  "session": {
+   "request": {
+    "valid": [
+     {"note": "Who am I?", "body": {}}
+    ],
+    "invalid": [
+     {"note": "Nothing to say", "rule": "schema", "body": {"right": "setup"}}
+    ]
+   },
+   "answer": {
+    "valid": [
+     {"note": "Paired", "body": {"paired": true, "right": "control"}},
+     {"note": "Not paired", "body": {"paired": false}},
+     {"note": "A move that is not on the disk yet", "body": {"paired": true, "right": "setup", "saved": "still_saving"}}
+    ],
+    "invalid": [
+     {"note": "With which right?", "rule": "schema", "body": {"paired": true}}
+    ]
+   }
+  },
+  "leave": {
+   "request": {
+    "valid": [
+     {"note": "This browser", "body": {}}
+    ],
+    "invalid": [
+     {"note": "Never another one", "rule": "schema", "body": {"id": "p-2"}}
+    ]
+   },
+   "answer": {
+    "valid": [
+     {"note": "Out, for good", "body": {"saved": "saved"}}
+    ],
+    "invalid": [
+     {"note": "Whether it is saved is always said", "rule": "schema", "body": {}}
+    ]
+   }
+  },
+  "move": {
+   "request": {
+    "valid": [
+     {"note": "To the name of the owner", "body": {"to": "name"}}
+    ],
+    "invalid": [
+     {"note": "The page never chooses the address", "rule": "schema", "body": {"to": "https://other.example.invalid/"}}
+    ]
+   },
+   "answer": {
+    "valid": [
+     {"note": "Open this with the ticket after the #", "body": {"url": "https://cassist.example.invalid/", "ticket": "SYNTHETIC-TICKET", "leftMs": 300000}}
+    ],
+    "invalid": [
+     {"note": "Never without https", "rule": "schema", "body": {"url": "http://cassist.example.invalid/", "ticket": "SYNTHETIC-TICKET", "leftMs": 300000}}
+    ]
+   }
+  },
+  "arrive": {
+   "request": {
+    "valid": [
+     {"note": "After the tap on Go on here", "body": {"ticket": "SYNTHETIC-TICKET"}}
+    ],
+    "invalid": [
+     {"note": "With what?", "rule": "schema", "body": {}}
+    ]
+   },
+   "answer": {
+    "valid": [
+     {"note": "Now call session", "body": {"moved": true}},
+     {"note": "A pairing here has the same right, and stays", "body": {"moved": false}}
+    ],
+    "invalid": [
+     {"note": "Whether it moved is always said", "rule": "schema", "body": {}}
+    ]
+   }
+  },
+  "watch": {
+   "request": {
+    "valid": [
+     {"note": "A new page", "body": {"tab": "SYNTHETIC-TAB-1"}},
+     {"note": "Go on where I was, in place of another tab", "body": {"tab": "SYNTHETIC-TAB-1", "at": "a1", "engineInstance": "engine-1", "takeOver": true}}
+    ],
+    "invalid": [
+     {"note": "Which tab?", "rule": "schema", "body": {}},
+     {"note": "Since then, but in which engine?", "rule": "schema", "body": {"tab": "SYNTHETIC-TAB-1", "at": "a1"}}
+    ]
+   },
+   "answer": {
+    "valid": [
+     {"note": "The first line", "body": {"type": "watch", "engineInstance": "engine-1", "at": "a1", "right": "setup", "change": 7, "aliveSeconds": 15, "changed": {"outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "idle", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}}}
+    ],
+    "invalid": [
+     {"note": "What does it contain?", "rule": "schema", "body": {"type": "watch", "engineInstance": "engine-1", "at": "a1", "right": "setup", "aliveSeconds": 15}}
+    ]
+   },
+   "line": {
+    "valid": [
+     {"note": "Somebody turned a volume", "body": {"type": "watchEvent", "from": "a1", "at": "a2", "change": 8, "changed": {"outputs": [{"id": "o1", "volume": 41}]}}},
+     {"note": "Nothing happened", "body": {"type": "alive"}},
+     {"note": "Another tab took the place", "body": {"type": "watchEnd", "code": "taken_over"}}
+    ],
+    "invalid": [
+     {"note": "Up to which change?", "rule": "schema", "body": {"type": "watchEvent", "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o1", "volume": 41}]}}},
+     {"note": "An end without a reason", "rule": "schema", "body": {"type": "watchEnd"}}
+    ]
+   }
+  },
+  "request": {
+   "request": {
+    "valid": [
+     {"note": "A step of a slider", "body": {"op": "router.output", "body": {"id": "o1", "percent": 41}}}
+    ],
+    "invalid": [
+     {"note": "Only operations of the router", "rule": "schema", "body": {"op": "localplayer.command", "body": {}}}
+    ]
+   },
+   "answer": {
+    "valid": [
+     {"note": "It changed something: wait for number 8", "body": {"body": {}, "change": 8}},
+     {"note": "It was so already", "body": {"body": {"changed": false}}}
+    ],
+    "invalid": [
+     {"note": "The answer of the operation is always there", "rule": "schema", "body": {"change": 8}}
+    ]
+   }
   }
  },
  "sequences": [

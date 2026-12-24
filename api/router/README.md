@@ -275,13 +275,13 @@ state before the list.
 
     A muted route counts too, so a pause never depends on a volume. **`pause` is `unsupported` only
     if a live input reaches the room, directly or through buses, and no player does,** also no
-    paused one: nobody shall believe that the room is silent. An input or a bus as `output`, by `id`
-    or `ref`, is `not_found`. If the members of a Google speaker group are known, what goes to the
-    group counts for each member, and the other way round; for live sound, a bus and an
-    announcement, `stop` in one member then ends the route to the group, so all its rooms are
-    silent, with the warning `whole_group`, and a client says so. If they are not known, and such a
-    group plays now, but is not itself the `output`: the warning `may_still_play`. An answer has one
-    warning; `may_still_play` goes before the others.
+    paused one; a stopped player does not count. Nobody shall believe that the room is silent. An
+    input or a bus as `output`, by `id` or `ref`, is `not_found`. If the members of a Google speaker
+    group are known, what goes to the group counts for each member, and the other way round; for
+    live sound, a bus and an announcement, `stop` in one member then ends the route to the group, so
+    all its rooms are silent, with the warning `whole_group`, and a client says so. If they are not
+    known, and such a group plays now, but is not itself the `output`: the warning `may_still_play`.
+    An answer has one warning; `may_still_play` goes before the others.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
 - `output`: `percent` (volume of an output or a group), or `correctionMs`. Outside
@@ -554,38 +554,41 @@ the others:
    gives 8 characters, as `XXXX-XXXX`, from 32 that are hard to confuse. Case, spaces and the dash
    do not matter. It lives 5 minutes and works once. Section 12 says when it ends before that.
    **Wrong tries do not end it,** or any device at home could block pairing; guessing is bounded: at
-   most 32 tries a second, counted over all connections and senders, and a test holds that. The
-   rights belong to the code: `control`, or `view` with `--view-only`, or `setup` only if the owner
-   asks for it with `--setup`. The very first set-up uses `--first-setup`: also `setup`, but only if
-   the engine has never had a pairing, otherwise `not_first_setup` and no code. After a restore,
-   `--after-restore` does the same, only while nobody has `setup`. Wrong, used and ended get the
-   same answer. It is never in an address, a log or an error.
+   most 32 tries a second, counted over all connections and senders, and a test holds that. One more
+   gets `rate_limited`, also with the right code; nothing is done to the code, and the page tries
+   again by itself. **Every 429 means that the code was not used;** after a 503 it may have been,
+   and the same code and nonce find out. The rights belong to the code: `control`, or `view` with
+   `--view-only`, or `setup` only if the owner asks for it with `--setup`. The very first set-up
+   uses `--first-setup`: also `setup`, but only if the engine has never had a pairing, otherwise
+   `not_first_setup` and no code. After a restore, `--after-restore` does the same, only while
+   nobody has `setup`. Wrong, used and ended get the same answer. It is never in an address, a log
+   or an error.
 3. **`POST /v1/browser/pair` with `{code, name, retryNonce}`** (a name of at most 128 bytes) makes a
    session. The same code and nonce give the same session for 60 seconds, so a lost answer costs
    nothing; for that time the engine keeps the value in memory, and never gives it out again once
    that pairing was removed. The cookie: `__Host-cassist` with 256 random bits, `Secure`,
    `HttpOnly`, `SameSite=Strict`, `Path=/`, `Max-Age=7776000`, without `Domain`. Its value never
-   comes from the browser and never changes during a session. The engine keeps only its hash. It is
-   **a paired client like any other:** the same list, the same rights, the same life, and removing
-   it ends open connections at once. (Today a pairing ends after a fixed 30 days; that it stays for
-   90 days after its last use is a change of its own, on its way.) A browser with a valid session
-   that pairs again ends the old pairing in the same step. **If the new right is smaller, it is
-   refused** with 409 `right_would_shrink`, and the code stays usable: otherwise a code for the
-   tablet, typed into the wrong window, could take `setup` away from the only browser that has it.
-   Whoever wants that sends `leave` first.
-   - **`POST /v1/browser/session`** says whether this browser is paired and with which right, and
-     sets the cookie again. The page calls it before each connection, so a page that stays open for
+   comes from the browser and never changes during a session, except by a move (point 6). The engine
+   keeps only its hash. It is **a paired client like any other:** the same list, the same rights,
+   the same life, and removing it ends open connections at once. **A pairing ends 90 days after its
+   last use, and only the engine decides that:** no client has a date of its own for it, and the
+   present end stands only in `pairings`. A browser with a valid session that pairs again ends the
+   old pairing in the same step. **If the new right is smaller, it is refused** with 409
+   `right_would_shrink`, and the code stays usable: otherwise a code for the tablet, typed into the
+   wrong window, could take `setup` away from the only browser that has it. Whoever wants that sends
+   `leave` first, and uses a code that this browser did not make itself: such a code ends with it.
+   No place for another device: `no_place`. If the disk is slow, 503 comes after about 3 seconds.
+   The answer: `{paired: true, right}`.
+   - **`POST /v1/browser/session`,** with `{}` or an empty body, says whether this browser is paired
+     and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
+     never `paired: false`. The page calls it before each stream, so a page that stays open for
      months does not lose the cookie.
    - **`POST /v1/browser/leave`** ends the own pairing, then answers as `leave` does, and always
      deletes the cookie.
-4. **The cookie is accepted only under `/v1/browser/`,** which has a WebSocket of its own,
-   `/v1/browser/app`, with the same messages. Never at `/v1/app` or under `/v1/router/`. A request
-   with both `Cookie` and `Authorization` is refused. **That WebSocket has the sub-protocol
-   `cassist.router.v1` in place of the header `Cassist-Router`,** because a page cannot set headers,
-   and a parser of its own: extensions that a browser offers are ignored there. The way in for apps
-   stays as strict as it is, and a test holds that. **Still to be decided, so nobody builds on it
-   yet:** this WebSocket, or in its place an answer to a `POST` that never ends, for the news, and
-   ordinary requests for everything else.
+4. **The cookie is accepted only under `/v1/browser/`.** Never at `/v1/app` or under `/v1/router/`.
+   A request with both `Cookie` and `Authorization` is refused. **There is no WebSocket for
+   browsers:** news comes as an answer that does not end, and everything else goes as ordinary
+   requests (section 9). The way in for apps stays as strict as it is, and a test holds that.
 5. **Where a request comes from** is checked in this order: `Host` is exactly one of our addresses
    that are valid now, with its port (the owner's name stays one also when its certificate has run
    out); `Origin` is exactly `https://` and that `Host`; then the cookie or the code. **Everything
@@ -593,7 +596,37 @@ the others:
    is done, also not to the code. The name of the cookie is compared exactly, and twice in one
    request is refused; cookies of others are ignored, with up to 16 KiB of headers. `OPTIONS` gets
    403. No CORS headers. The page and its files are the same for everybody and need nothing.
-6. **The page** is sent with `Content-Security-Policy: default-src 'none'; script-src 'self';
+6. **A paired browser moves to another address of the same Cassist** without a new code, from the
+   number to the owner's name, or back. Otherwise the owner would lose `setup` on the page as soon
+   as he opens it at his own name.
+   - After a tap, and never by itself, the page sends `POST /v1/browser/move` with `{to: "name" |
+     "number"}`. **The engine chooses the address,** never the page: the name whose certificate is
+     valid now, or `ownUrl`; otherwise `move_not_possible`. The answer has `url`, `ticket` and
+     `leftMs`.
+   - The ticket: 256 random bits, one use, 5 minutes, only for this pairing and for exactly the
+     `Host` of `url`. The engine keeps only its hash, in memory. A new one of the same browser ends
+     the old one. In every other case: `code_not_valid`. It never counts among the tries for codes.
+   - The page opens `url` with the ticket after the `#`; browsers do not send that part. The page
+     there first takes it out of the address with `history.replaceState`, keeps it in memory, and
+     **sends nothing before the person has tapped "Go on here"**. The question shows no name,
+     because a name could only come from the link: "You came from Cassist at another address. If
+     somebody sent you this link, close this page."
+   - `POST /v1/browser/arrive` with `{ticket}` gives this address a cookie with a new value, which
+     is good only for `session`. **The first `session` with it completes the move:** value and
+     address are saved, then the old value ends with its open connections. Same id, right and name.
+     **So if anything is lost before that, nothing has changed,** and a tap at the old address
+     begins anew. If it cannot be saved: `not_saved`, and the old one goes on.
+   - On a slow disk, `session` answers `saved: still_saving`. Until the save has ended, only the old
+     value works; the page asks again after growing pauses, and keeps the link to the old address
+     until it reads `saved`. After a restart in between, what is on the disk counts.
+   - If this browser has a pairing at the new address already: one with the same or a greater right
+     stays, the ticket ends, and the answer is `moved: false`; one with a smaller right goes in the
+     same save.
+   - The way back to the number belongs only to turning off or changing the name. Whoever controls
+     the network there could take the pairing, as at the first pairing. So the page at the name
+     shows `ownFingerprint` before it.
+   - `log` says `moved`, never the ticket or the address.
+7. **The page** is sent with `Content-Security-Policy: default-src 'none'; script-src 'self';
    style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'none';
    form-action 'none'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`
    and `Referrer-Policy: no-referrer`; it and everything under `/v1/browser/` with `Cache-Control:
@@ -606,20 +639,18 @@ the others:
 - **With the engine's own certificate, somebody who controls the home network can take the code at
   pairing, and the session at any later visit where the browser warns again;** Chrome warns again
   after a week. No code is needed for that. Safe are a browser on the computer itself, and the
-  owner's own name with a real certificate. So the page offers that right after the first set-up.
-  **At that name every browser must be paired anew, and the first one needs a code with `setup`:**
-  from the computer that plays with `--setup`, or from the page for administrators in Home
-  Assistant, not from `make_code`. The page says so before the move. It asks about removing the old
-  browsers only when a browser at the name has `setup`.
+  owner's own name with a real certificate. So the page offers that right after the first set-up. A
+  browser moves there with one tap and keeps its right (point 6). Then the page asks whether the
+  browsers that were paired before should be removed: a stolen session ends only by that.
 - **Every other HTTPS service at the same address, on any port, gets this cookie** when the browser
   opens it, and can replace it. With the Home Assistant app that includes Home Assistant itself, if
   it uses HTTPS. Its own requests to Cassist are refused, because their `Origin` is another port. A
   name used for Cassist alone prevents it.
-- **Not known:** whether a WebSocket works on an iPhone with the engine's own certificate. Reports
-  say that it does not. To be tried before anything is promised there.
+- **iPhones:** expected to work, not tested.
 
-The design had its security review (24 December 2026, by a model of the same vendor); its changes
-are in this text. The code needs a review of its own.
+The design had its security review, and so had the move (24 December 2026, by a model of the same
+vendor); their changes are in this text. The stream was not part of it. The code needs a review of
+its own.
 
 **This way in is for browsers only.** The app and Home Assistant keep their pinned TLS and their
 `Authorization` header as they are, and the engine never accepts a cookie there, nor their token
@@ -650,9 +681,9 @@ and is left out for all others. Our apps show their own words for a `code` that 
   (`unknown_field`, with its name).
 - Casting **from** the phone by Android's own Cast dialog ("Cast to ...") is not in this text. The
   app keeps a place for it, and the session that builds Google Cast owns that part.
-- One header, `Cassist-Router: 1`, for everything except the WebSocket of a browser, which has a
-  sub-protocol for it. An engine that does not send it back is too old: the client says that Cassist
-  must be updated on the computer that plays, and keeps the pairing.
+- One header, `Cassist-Router: 1`, for everything except the paths under `/v1/browser/`, where page
+  and engine come from the same version. An engine that does not send it back is too old: the client
+  says that Cassist must be updated on the computer it runs on, and keeps the pairing.
 - The app and Home Assistant use WebSocket only, as docs/ws-routing.md says. No fractions in
   numbers.
 
@@ -669,8 +700,8 @@ above. `messages` in operations.json has the form of each message, and the examp
   as a refusal without effect. **After `deadline_exceeded` or `unavailable` a change may still have
   been made:** ask.
 - `watchEvent`, `watchAck`, `watchClose` and `watchEnd` as section 11 says. One watch for each
-  connection, and one connection for each paired client; a browser may have 4, for several tabs. The
-  engine keeps places for apps and Home Assistant that browsers cannot take.
+  connection, and one connection for each paired client. The engine keeps places for apps and Home
+  Assistant that browsers cannot take.
 - At most 4 requests are open at a time. One more place is only for `router.transport` with `action:
   "stop"`, by input or by output. A stop inside `apply` is an ordinary change.
 - **Over WebSocket, a request has at most 8 KiB, all of it; a longer one closes the connection**
@@ -751,6 +782,50 @@ examples show messages in order and what a client then has. Every client runs th
 - **Open:** compression or a binary form. They are not allowed today, and would cost memory for each
   client. Bytes, memory and CPU are to be measured once an engine speaks this API. A client could
   then offer it in the upgrade; an engine that does not know it answers without it.
+
+**Browsers.** `browser` in operations.json has the form of each request under `/v1/browser/`; all of
+them are `POST`. Errors come as over HTTP below. The engine asks for no `Content-Type`; `Origin`
+keeps others out.
+
+- **`watch` gives an answer that does not end:** one JSON message in each line, the first one at
+  once. The first is `watch`, then come `watchEvent`, `alive` and `watchEnd`, with the same `from`,
+  `at` and `more` as over WebSocket. There is no `sequence`, no `watchAck` and no `seen`: if the
+  engine cannot write, it keeps only the number where this client stands, and goes on when it can.
+- **`alive`** comes if the engine sent nothing else for `aliveSeconds`. If nothing at all came for
+  twice that time and 5 seconds, the page counts the stream as dead.
+- **`change` puts answers and news in order,** as they come on two connections. Each line has the
+  number up to which everything is in it, and the answer to a `request` that changed something has
+  the number of that change. A page holds its slider, or "now playing", until its stream has reached
+  that number, and lets go at once if the answer has none. An entry that was changed and changed
+  back is sent all the same, so the number is always reached. For a change in a list that this
+  stream does not watch, the page does not wait. When a stream begins anew, all waiting ends: the
+  page takes everything from the state, never from the old answer.
+- **At most 4 streams for each paired browser.** One more gets `too_many_windows`, at once and as an
+  ordinary answer; an `at` that came with it stays good. With `takeOver: true` the stream that began
+  first ends with `taken_over`. **A page that reads `taken_over` never begins again by itself,** or
+  two tabs would throw each other out for ever. Browsers open 6 connections to one address, so there
+  is always one for a `stop`.
+- **A tab has one stream.** A new one with the same `tab` replaces the old one, which ends with
+  `replaced`, and only then the engine counts. A page does not store its `tab`: a copied tab would
+  have the same one.
+- A hidden tab closes its stream after 30 seconds, and goes on with `at` when it is seen. After a
+  break of the network of more than about 15 seconds the stream has ended too; the engine notices it
+  after about 30.
+- **A request:** `{op, body}`, one operation, at most 8 KiB. A slider has at most one step on its
+  way. A connection for requests rests at least 60 seconds before the engine closes it.
+- Removal, `leave` and a completed move end all streams of that pairing at once.
+
+**When a connection fails,** for all clients alike:
+
+- One that ends before the TLS handshake is complete means "try again", never "wrong certificate" or
+  "another Cassist". A flooded engine closes some at that point and cannot say why. Only a complete
+  handshake with another key says that it is another one.
+- A client comes back by itself with the pauses of
+  [Reconnection](../app-wire/local-player.md#reconnection): 2, 4, 8, 16, 32, then 60 seconds, each
+  with up to half of it added by chance, one attempt at a time. `Retry-After` and `retryAfterMs`
+  count at least.
+- After TLS, a limit is always named: `rate_limited`, `too_many_windows`, `no_capacity`, `no_place`.
+  Never as a wrong code or as `not_found`.
 
 **HTTP.** The paths are in operations.json, for programs and agents with a token in `Authorization`.
 A `GET` has its fields in the query, a `POST` has JSON of at most 8 KiB. An error is
@@ -842,21 +917,22 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   a refusal afterwards does.
 - `setups` counts the devices with `setup` that really have access. **A browser is paired at one
   address of Cassist.** If that name goes, or the computer gets another IP address, the browser must
-  be paired again; apps need not. The engine keeps for each browser which address it was; if that is
-  gone, the entry has `addressGone`, and does not count here or for `setupMissing`. The last one can
-  be removed or leave too; a client sees it from there and asks first.
+  be paired again, unless it moved before; apps need not. The engine keeps for each browser which
+  address it was; if that has been gone for 30 seconds, the entry has `addressGone` until it is
+  back, and does not count here or for `setupMissing`. The last one can be removed or leave too; a
+  client sees it from there and asks first.
 - `addedBy` is the device whose code was used. If that one is removed, a client asks: "Synthetic
   phone added 2 devices. Remove them too?" It never does that by itself.
 - **`setupMissing` is true while no device has `setup`,** for every client: after a restore, after
   the last one was removed or ran out, or after an update from an older store. The way back is a
-  code from the computer that plays, with `cassist-engine player pair --browser --setup`, or from
-  the page for administrators in Home Assistant. Right after a restore the installation itself uses
-  `--after-restore`, which works only until the restore is settled.
+  code from the computer Cassist runs on, with `cassist-engine player pair --browser --setup`, or
+  from the page for administrators in Home Assistant. Right after a restore the installation itself
+  uses `--after-restore`, which works only until the restore is settled.
 
 **One-time codes for other devices:** `make_code`, `cancel_code`.
 
-- With `control` or `view`, **never with `setup`:** that is given only at the computer that plays,
-  or on the page for administrators in Home Assistant. A code works once and lives 5 minutes. It
+- With `control` or `view`, **never with `setup`:** that is given only at the computer Cassist runs
+  on, or on the page for administrators in Home Assistant. A code works once and lives 5 minutes. It
   ends with its maker: when that device is removed or loses `setup`.
 - **Only one code waits at a time.** A new one of the same device ends its own old one. If a code of
   somebody else waits: `code_waiting`. A code from the computer itself or from Home Assistant is
@@ -882,6 +958,12 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   `setup`, and the command says why. **A disk or folder that was copied back as a whole is not
   noticed as a restore.**
 - `setup_code_made`: at the computer or in Home Assistant, a code with `setup` was made.
+- `flooded`: somebody opens so many connections that some were closed or refused, because places or
+  the rate were used up. `address` is the one that holds the most places, or null if they come from
+  many. **It can be forged,** and one behind a proxy or on this computer looks like this computer,
+  so a client never tells anybody to remove that device. It goes by itself 10 minutes after the last
+  refused connection and after a restart. `setupAt` changes only when it begins and ends. No address
+  stands in `health`, `state` or `log`.
 - The `id` is new for each notice and never comes from a backup; a confirmation counts only for the
   device that sends it.
 
@@ -930,10 +1012,11 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   counts first. The engine takes each address apart with a real parser; the pattern is only a first
   sieve.
 - **The name can go away under the page itself.** Its cookie belongs to that name, so a browser that
-  has the page open there must be paired again at `ownUrl`. With `check: true`, `set_certificate`
-  and `remove_certificate` say it beforehand with `endsYourAddress` and `browsers`, and change
-  nothing. That needs no secret and no `agreeTerms`, so a token is sent only once. A page asks that
-  first, and shows `ownUrl` as a link before the tap, because the answer may not arrive.
+  has the page open there must move to `ownUrl` before (section 6) or be paired again there. With
+  `check: true`, `set_certificate` and `remove_certificate` say it beforehand with `endsYourAddress`
+  and `browsers`, and change nothing. That needs no secret and no `agreeTerms`, so a token is sent
+  only once. A page asks that first, and shows `ownUrl` as a link before the tap, because the answer
+  may not arrive.
 - `agreeTerms` is the own click of the owner and is never set beforehand.
 - `address` is what would be written into the DNS, only a private one. `conflict` is a record of
   somebody else, which Cassist does not touch. `leftBehind` are own records that only the owner can

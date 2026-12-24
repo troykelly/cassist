@@ -1947,6 +1947,17 @@
            "type": "null"
           }
          ]
+        },
+        "address": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/host"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Only with flooded: the address that holds the most places. Null: many. It can be forged."
         }
        },
        "required": [
@@ -2605,6 +2616,12 @@
      "ownUrl": {
       "$ref": "#/defs/webUrl"
      },
+     "ownFingerprint": {
+      "type": "string",
+      "maxLength": 95,
+      "pattern": "^[0-9A-F]{2}(:[0-9A-F]{2}){31}(?![\\s\\S])",
+      "description": "SHA-256 of the certificate that is shown at ownUrl, as browsers write it."
+     },
      "providers": {
       "type": "array",
       "items": {
@@ -3187,6 +3204,519 @@
    ]
   }
  },
+ "browser": {
+  "pair": {
+   "description": "Pairs this browser with a one-time code.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16
+     },
+     "name": {
+      "$ref": "#/defs/name"
+     },
+     "retryNonce": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22}(?![\\s\\S])",
+      "description": "Random. The same code and nonce give the same session for 60 seconds."
+     }
+    },
+    "required": [
+     "code",
+     "name",
+     "retryNonce"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "paired": {
+      "const": true
+     },
+     "right": {
+      "enum": [
+       "view",
+       "control",
+       "setup"
+      ]
+     }
+    },
+    "required": [
+     "paired",
+     "right"
+    ]
+   },
+   "errors": [
+    "code_not_valid",
+    "forbidden",
+    "invalid_request",
+    "no_place",
+    "not_saved",
+    "rate_limited",
+    "right_would_shrink",
+    "too_large",
+    "unavailable",
+    "unknown_field"
+   ]
+  },
+  "session": {
+   "description": "Whether this browser is paired. Sets the cookie again, and completes a move.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "oneOf": [
+     {
+      "type": "object",
+      "properties": {
+       "paired": {
+        "const": false
+       }
+      },
+      "required": [
+       "paired"
+      ]
+     },
+     {
+      "type": "object",
+      "properties": {
+       "paired": {
+        "const": true
+       },
+       "right": {
+        "enum": [
+         "view",
+         "control",
+         "setup"
+        ]
+       },
+       "saved": {
+        "$ref": "#/defs/word",
+        "description": "saved; not_on_disk: it holds now, but could come back at a restart; still_saving: the disk has not answered in time."
+       }
+      },
+      "required": [
+       "paired",
+       "right"
+      ]
+     }
+    ]
+   },
+   "errors": [
+    "forbidden",
+    "invalid_request",
+    "not_saved",
+    "rate_limited",
+    "too_large",
+    "unavailable",
+    "unknown_field"
+   ]
+  },
+  "leave": {
+   "description": "Ends the pairing of this browser.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "changed": {
+      "type": "boolean"
+     },
+     "saved": {
+      "$ref": "#/defs/word",
+      "description": "saved; not_on_disk: it holds now, but could come back at a restart; still_saving: the disk has not answered in time."
+     }
+    },
+    "required": [
+     "saved"
+    ]
+   },
+   "errors": [
+    "forbidden",
+    "invalid_request",
+    "rate_limited",
+    "too_large",
+    "unavailable",
+    "unknown_field"
+   ]
+  },
+  "move": {
+   "description": "Makes a ticket for the other address of this Cassist.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "to": {
+      "enum": [
+       "name",
+       "number"
+      ]
+     }
+    },
+    "required": [
+     "to"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "url": {
+      "$ref": "#/defs/webUrl"
+     },
+     "ticket": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "A secret for one use. It stands only after the # of the address, and in arrive."
+     },
+     "leftMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 300000
+     }
+    },
+    "required": [
+     "url",
+     "ticket",
+     "leftMs"
+    ]
+   },
+   "errors": [
+    "forbidden",
+    "invalid_request",
+    "move_not_possible",
+    "rate_limited",
+    "too_large",
+    "unavailable",
+    "unknown_field"
+   ]
+  },
+  "arrive": {
+   "description": "Brings a ticket to the address that it was made for.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "ticket": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "A secret for one use. It stands only after the # of the address, and in arrive."
+     }
+    },
+    "required": [
+     "ticket"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "moved": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "moved"
+    ]
+   },
+   "errors": [
+    "code_not_valid",
+    "forbidden",
+    "invalid_request",
+    "rate_limited",
+    "too_large",
+    "unavailable",
+    "unknown_field"
+   ]
+  },
+  "watch": {
+   "description": "The answer does not end: one JSON message in each line, the first one at once.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "tab": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])",
+      "description": "A random value that the page makes when it is loaded, and keeps only in memory."
+     },
+     "at": {
+      "$ref": "#/defs/place"
+     },
+     "engineInstance": {
+      "$ref": "#/defs/id"
+     },
+     "lists": {
+      "type": "array",
+      "items": {
+       "enum": [
+        "inputs",
+        "buses",
+        "outputs",
+        "groups",
+        "routes"
+       ]
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Only these lists. Left out: all. In changes, and in watch with at: the same as in the answer that gave you this at."
+     },
+     "takeOver": {
+      "type": "boolean",
+      "description": "Ends the stream of this browser that began first, if there is no place left."
+     }
+    },
+    "required": [
+     "tab"
+    ],
+    "additionalProperties": false,
+    "dependentRequired": {
+     "at": [
+      "engineInstance"
+     ],
+     "engineInstance": [
+      "at"
+     ]
+    }
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "type": {
+      "const": "watch"
+     },
+     "engineInstance": {
+      "$ref": "#/defs/id"
+     },
+     "at": {
+      "$ref": "#/defs/place"
+     },
+     "setupAt": {
+      "$ref": "#/defs/place"
+     },
+     "changed": {
+      "$ref": "#/defs/lists"
+     },
+     "removed": {
+      "$ref": "#/defs/gone"
+     },
+     "more": {
+      "type": "boolean"
+     },
+     "setupMissing": {
+      "type": "boolean",
+      "description": "Sent with setupAt. True while no paired device has the right setup."
+     },
+     "webAddress": {
+      "$ref": "#/defs/webUrl",
+      "description": "Sent with setupAt. As in state."
+     },
+     "resumed": {
+      "type": "boolean"
+     },
+     "from": {
+      "$ref": "#/defs/place"
+     },
+     "right": {
+      "enum": [
+       "view",
+       "control",
+       "setup"
+      ],
+      "description": "What this client may do: setup includes control, and control includes view. It stays the same as long as the connection lives."
+     },
+     "change": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "A number that only grows while the engine runs. Everything up to it is in what you have. Never compare numbers of two engineInstance."
+     },
+     "aliveSeconds": {
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 30,
+      "description": "So often comes `alive` if nothing else does."
+     }
+    },
+    "required": [
+     "type",
+     "engineInstance",
+     "at",
+     "right",
+     "change",
+     "aliveSeconds"
+    ]
+   },
+   "errors": [
+    "forbidden",
+    "invalid_request",
+    "rate_limited",
+    "too_large",
+    "too_many_windows",
+    "unavailable",
+    "unknown_field"
+   ],
+   "line": {
+    "oneOf": [
+     {
+      "type": "object",
+      "properties": {
+       "type": {
+        "const": "watchEvent"
+       },
+       "at": {
+        "$ref": "#/defs/place"
+       },
+       "setupAt": {
+        "$ref": "#/defs/place"
+       },
+       "changed": {
+        "$ref": "#/defs/lists"
+       },
+       "removed": {
+        "$ref": "#/defs/gone"
+       },
+       "more": {
+        "type": "boolean"
+       },
+       "setupMissing": {
+        "type": "boolean",
+        "description": "Sent with setupAt. True while no paired device has the right setup."
+       },
+       "webAddress": {
+        "$ref": "#/defs/webUrl",
+        "description": "Sent with setupAt. As in state."
+       },
+       "from": {
+        "$ref": "#/defs/place"
+       },
+       "change": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991,
+        "description": "A number that only grows while the engine runs. Everything up to it is in what you have. Never compare numbers of two engineInstance."
+       }
+      },
+      "required": [
+       "type",
+       "at",
+       "from",
+       "change"
+      ]
+     },
+     {
+      "type": "object",
+      "properties": {
+       "type": {
+        "const": "alive"
+       }
+      },
+      "required": [
+       "type"
+      ]
+     },
+     {
+      "type": "object",
+      "properties": {
+       "type": {
+        "const": "watchEnd"
+       },
+       "code": {
+        "$ref": "#/defs/word"
+       }
+      },
+      "required": [
+       "type",
+       "code"
+      ]
+     }
+    ]
+   }
+  },
+  "request": {
+   "description": "One operation of this file. Its own errors come too.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "op": {
+      "enum": [
+       "router.state",
+       "router.changes",
+       "router.watch",
+       "router.browse",
+       "router.details",
+       "router.log",
+       "router.apply",
+       "router.transport",
+       "router.addresses",
+       "router.allow_address",
+       "router.remove_address",
+       "router.output",
+       "router.pairings",
+       "router.remove_pairing",
+       "router.leave",
+       "router.make_code",
+       "router.cancel_code",
+       "router.notices",
+       "router.confirm_notice",
+       "router.networks",
+       "router.add_network",
+       "router.remove_network",
+       "router.certificate",
+       "router.set_certificate",
+       "router.try_certificate",
+       "router.remove_certificate",
+       "router.dismiss_record"
+      ]
+     },
+     "body": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "op",
+     "body"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "body": {
+      "type": "object",
+      "description": "The answer of the operation."
+     },
+     "change": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Only if the request changed something: the number of that change."
+     }
+    },
+    "required": [
+     "body"
+    ]
+   },
+   "errors": [
+    "forbidden",
+    "invalid_request",
+    "rate_limited",
+    "too_large",
+    "unavailable",
+    "unknown_field"
+   ]
+  }
+ },
  "errors": {
   "invalid_request": {
    "status": 400,
@@ -3425,7 +3955,7 @@
   },
   "not_saved": {
    "status": 507,
-   "message": "The computer that plays could not save this. Nothing was changed.",
+   "message": "The computer Cassist runs on could not save this. Nothing was changed.",
    "next": "Check that its disk is not full."
   },
   "this_device": {
@@ -3441,7 +3971,32 @@
   "no_private_address": {
    "status": 409,
    "message": "Cassist has no address in your home network.",
-   "next": "Connect the computer that plays to it, then try again."
+   "next": "Connect the computer Cassist runs on to it, then try again."
+  },
+  "code_not_valid": {
+   "status": 403,
+   "message": "This code is not valid.",
+   "next": "Check it, or make a new one."
+  },
+  "right_would_shrink": {
+   "status": 409,
+   "message": "This browser may do more now than this code allows.",
+   "next": "Use the code on the other device, or end this browser's access first."
+  },
+  "no_place": {
+   "status": 409,
+   "message": "No more devices can be paired.",
+   "next": "Remove one that is not used any more, then try the same code again."
+  },
+  "move_not_possible": {
+   "status": 409,
+   "message": "Cassist has no such address now.",
+   "next": "Look at the settings of the certificate."
+  },
+  "too_many_windows": {
+   "status": 409,
+   "message": "Cassist is open in 4 other tabs.",
+   "next": "Close one, or use this one."
   }
  },
  "words": {
@@ -3610,7 +4165,8 @@
   ],
   "notice.kind": [
    "restored",
-   "setup_code_made"
+   "setup_code_made",
+   "flooded"
   ],
   "notice.cause": [
    "backup",
@@ -3647,6 +4203,11 @@
    "not_saved",
    "settings_lost",
    "no_private_address"
+  ],
+  "browser.watchEnd": [
+   "taken_over",
+   "replaced",
+   "resync_required"
   ]
  },
  "health": {
