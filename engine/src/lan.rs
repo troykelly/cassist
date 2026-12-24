@@ -1142,6 +1142,12 @@ impl LanAuthority {
         }
     }
 
+    pub(crate) fn binding_of(&self, id: ControllerId) -> Option<u64> {
+        let mut controllers = self.controllers.iter();
+        let found = controllers.find(|controller| controller.id == id);
+        found.map(|controller| controller.binding_revision)
+    }
+
     pub(crate) fn has_binding(&self, id: ControllerId, revision: u64) -> bool {
         self.controllers
             .iter()
@@ -2228,6 +2234,10 @@ impl Authenticated<'_> {
 
     pub(crate) fn binding_revision(&self) -> u64 {
         self.0.binding_revision
+    }
+
+    pub(crate) fn controller_id(&self) -> ControllerId {
+        self.0.id
     }
 
     pub(crate) fn authorize(&self, operation: Operation<'_>) -> Result<Authorized, AccessError> {

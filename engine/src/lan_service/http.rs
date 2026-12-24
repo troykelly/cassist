@@ -1,5 +1,5 @@
 use super::{keepalive::Connection, library, sessions, ws, State};
-use crate::lan::{AccessError, ClockSample, PairingError, Permission, Secret};
+use crate::lan::{AccessError, ClockSample, ControllerId, PairingError, Permission, Secret};
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -510,6 +510,14 @@ pub(super) async fn serve<'a, S: Connection>(
     }
     if let Route::App(handshake) = head.route {
         drop(bytes);
+        // Also if it cannot get a socket now, for example because its old one is still open.
+        if let Some(controller) = head
+            .bearer
+            .as_ref()
+            .and_then(|bearer| paired(state, bearer))
+        {
+            stream.proved(controller);
+        }
         let watch = handshake.1 && state.sessions.is_some();
         let commands = handshake.2 && state.sessions.is_some();
         let admission = head
@@ -561,14 +569,11 @@ async fn serve_http<S: Connection>(
                 return Problem::Invalid.send(stream).await;
             };
             drop(body);
-            // Before the code is looked at: it is not used then, and works again.
-            #[cfg(target_os = "linux")]
-            if stream.time_left() < super::pairing::ANSWER_TIME {
-                return Problem::RateLimited.send(stream).await;
-            }
+            // From here on the code may be used, so the answer gets time of its own.
+            stream.takes_time();
             return match pairing_reply(state, payload).await {
-                Ok(reply) => {
-                    stream.proved();
+                Ok((controller, reply)) => {
+                    stream.proved(controller);
                     send(stream, "201 Created", "application/json", "", &reply).await
                 }
                 Err(problem) => problem.send(stream).await,
@@ -579,8 +584,8 @@ async fn serve_http<S: Connection>(
     let Some(bearer) = bearer else {
         return Problem::Unauthenticated.send(stream).await;
     };
-    if is_paired(state, &bearer) {
-        stream.proved();
+    if let Some(controller) = paired(state, &bearer) {
+        stream.proved(controller);
     }
     if let Route::Sessions(route) = head.route {
         let mut body = Zeroizing::new(vec![0; head.length]);
@@ -662,13 +667,13 @@ pub(super) fn capabilities<'a>(
     })
 }
 
+/// Who was paired, and the answer for it.
+type Paired = (ControllerId, Zeroizing<Vec<u8>>);
+
 /// Memory first. This alone answers every request without a store, and with one
 /// every invalid grant, replay and grant that is not stored. So nobody without
 /// a valid grant can use up the few places that wait for the disk.
-async fn pairing_reply(
-    state: &Arc<State>,
-    request: PairingRequest,
-) -> Result<Zeroizing<Vec<u8>>, Problem> {
+async fn pairing_reply(state: &Arc<State>, request: PairingRequest) -> Result<Paired, Problem> {
     let reply = redeem(state, &request)?;
     #[cfg(target_os = "linux")]
     if state.pairings.is_some() && matches!(reply, Err(PairingError::Unavailable)) {
@@ -683,12 +688,14 @@ async fn pairing_reply(
 
 /// Only so that this address is remembered. Each route checks the token again, with the
 /// right that it needs.
-fn is_paired(state: &State, bearer: &Secret) -> bool {
-    let (Ok(mut authority), Ok(now)) = (state.authority(), ClockSample::now()) else {
-        return false;
-    };
-    let is_paired = authority.authenticate(now, bearer).is_ok();
-    is_paired
+fn paired(state: &State, bearer: &Secret) -> Option<ControllerId> {
+    let mut authority = state.authority().ok()?;
+    let now = ClockSample::now().ok()?;
+    if !state.identity.valid_at(now.unix_seconds) {
+        return None;
+    }
+    let user = authority.authenticate(now, bearer).ok()?;
+    Some(user.controller_id())
 }
 
 /// Prepares the reply under the authority lock. The inner error is the
@@ -696,7 +703,7 @@ fn is_paired(state: &State, bearer: &Secret) -> bool {
 fn redeem(
     state: &State,
     request: &PairingRequest,
-) -> Result<Result<Zeroizing<Vec<u8>>, PairingError>, Problem> {
+) -> Result<Result<Paired, PairingError>, Problem> {
     let mut authority = state.authority()?;
     let now = ClockSample::now()?;
     if !state.identity.valid_at(now.unix_seconds) {
@@ -716,7 +723,7 @@ fn redeem(
     };
     let mut body = Zeroizing::new(Vec::with_capacity(256));
     serde_json::to_writer(&mut *body, &reply).expect("fixed response into Vec");
-    Ok(Ok(body))
+    Ok(Ok((receipt.controller_id, body)))
 }
 
 async fn send<S: AsyncWrite + Unpin>(

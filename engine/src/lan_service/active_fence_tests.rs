@@ -122,7 +122,6 @@ fn stopped_run_closes_its_queued_listener_connection() {
     authority.set_output_notify(Arc::clone(&output_wake));
     let state = Arc::new(State {
         identity,
-        places: Default::default(),
         instance: URL_SAFE_NO_PAD.encode([0; 16]),
         sessions: None,
         library: None,

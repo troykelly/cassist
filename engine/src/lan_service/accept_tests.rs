@@ -344,17 +344,34 @@ fn exhaustion_leaves_existing_work_expiry_and_revocation_running() {
     service.shutdown().unwrap();
 }
 
-/// A connection that is ended by its own deadline, by a newer one or by a fault in its
-/// task is never the end of the service.
+/// By a newer one, by a fault in its task, or by its own time limit.
 #[test]
 fn no_end_of_one_connection_ends_the_service() {
     let (service, peer) = start(&[], None);
-    // Each address may hold six. All of these are this computer, which has eight places.
+    // All of these are this computer, which has eight places.
     let silent: Vec<_> = (0..40).map(|_| peer.connect()).collect();
     std::thread::sleep(Duration::from_millis(500));
-    assert!(!service.is_terminated());
     peer.assert_served(peer.connect());
     drop(silent);
+
+    service.state.places().panics = true;
+    for _ in 0..3 {
+        let mut socket = peer.connect();
+        socket.set_read_timeout(Some(LIMIT)).unwrap();
+        let mut byte = [0];
+        assert!(!matches!(
+            std::io::Read::read(&mut socket, &mut byte),
+            Ok(1)
+        ));
+    }
+    service.state.places().panics = false;
+    peer.assert_served(peer.connect());
+
+    let mut slow = peer.connect();
+    slow.set_read_timeout(Some(2 * CONNECTION_DEADLINE))
+        .unwrap();
+    let mut byte = [0];
+    assert!(!matches!(std::io::Read::read(&mut slow, &mut byte), Ok(1)));
     peer.assert_served(peer.connect());
     assert!(!service.is_terminated());
     service.shutdown().unwrap();

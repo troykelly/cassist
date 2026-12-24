@@ -1,6 +1,7 @@
 //! Notices a client that vanished without closing its connection. The kernel
 //! does this, so neither application wakes for it.
 
+use crate::lan::ControllerId;
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -23,12 +24,11 @@ pub(super) trait Connection: AsyncRead + AsyncWrite + Unpin {
     fn keep_alive(&self) -> io::Result<()>;
 
     /// The client has shown a valid token, or has just been paired.
-    fn proved(&self) {}
+    fn proved(&self, _controller: ControllerId) {}
 
-    /// Until this request is cut off, finished or not.
-    fn time_left(&self) -> Duration {
-        Duration::MAX
-    }
+    /// The whole request is there, and its answer may have to wait for the disk. So it is
+    /// not cut off with the time limit for the request, but gets `ANSWER_TIME`.
+    fn takes_time(&self) {}
 }
 
 impl Connection for TlsStream<TcpStream> {

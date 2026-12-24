@@ -1078,10 +1078,10 @@ fn every_device_that_can_be_paired_can_be_connected() {
     service.shutdown().unwrap();
 }
 
-/// The code comes so late that an answer could be cut off. It is refused before the code is
-/// looked at, so the same code works afterwards.
+/// The code comes just before the end of the time for a request, and the disk is slow. The
+/// client still gets its answer, and does not have to guess whether the code was used.
 #[test]
-fn a_pairing_without_enough_time_is_refused_and_its_code_still_works() {
+fn a_late_pairing_on_a_slow_disk_gets_its_answer() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
     let service = real.start(&fixture).unwrap();
@@ -1089,20 +1089,16 @@ fn a_pairing_without_enough_time_is_refused_and_its_code_still_works() {
     let request = redeem_request(&service, &secret(&grant), 1);
     let (head, body) = request.split_at(request.len() - 8);
     real.run(async {
-        let answer = async |pause: Duration| {
-            let mut tls = connect_tls(service.address, &fixture).await;
-            tls.write_all(head.as_bytes()).await.unwrap();
-            tokio::time::sleep(pause).await;
-            tls.write_all(body.as_bytes()).await.unwrap();
-            let mut response = String::new();
-            tls.read_to_string(&mut response).await.unwrap();
-            response
-        };
-        let late = answer(Duration::from_secs(2)).await;
-        assert_eq!(status(&late), 429, "{late}");
-        assert!(late.contains("\r\nRetry-After: "), "{late}");
-        assert!(service.paired_controllers().unwrap().is_empty());
-        assert_eq!(status(&answer(Duration::ZERO).await), 201);
+        let mut tls = connect_tls(service.address, &fixture).await;
+        tls.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let held = service.hang_disk();
+        tls.write_all(body.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(held);
+        let mut response = String::new();
+        tls.read_to_string(&mut response).await.unwrap();
+        assert_eq!(status(&response), 201, "{response}");
     });
     service.shutdown().unwrap();
 }

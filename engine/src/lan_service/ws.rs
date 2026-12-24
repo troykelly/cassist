@@ -327,6 +327,7 @@ pub(super) struct Registry(
     Identifiers<PlayerEntry>,
     std::sync::Arc<Controllers>,
     std::sync::Arc<Watches>,
+    Mutex<super::places::Places>,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
 struct Entries([Option<Entry>; MAX_SOCKETS]);
@@ -365,7 +366,7 @@ struct Revocation {
 impl Registry {
     #[cfg(test)]
     pub(super) fn invalidation_passes(&self) -> usize {
-        self.4.load(Ordering::Relaxed)
+        self.5.load(Ordering::Relaxed)
     }
 
     /// The identifiers of player controllers. They outlive a connection, but
@@ -385,6 +386,13 @@ impl Registry {
         &self.3
     }
 
+    /// Connections that have proved nothing yet, and the addresses of paired devices.
+    pub(super) fn places(&self) -> std::sync::MutexGuard<'_, super::places::Places> {
+        self.4
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Every connection that has not been told to close.
     pub(super) fn each_open(&self, mut open: impl FnMut(ControllerId, u64)) {
         let Ok(entries) = self.0.lock() else { return };
@@ -400,11 +408,12 @@ impl Registry {
     pub(super) fn invalidate(&self, mut affected: impl FnMut(ControllerId, u64) -> bool) -> bool {
         self.1.retain(|id, revision| !affected(id, revision));
         self.3.end(&mut affected);
+        self.places().forget(&mut affected);
         let Ok(entries) = self.0.lock() else {
             return false;
         };
         #[cfg(test)]
-        self.4.fetch_add(1, Ordering::Relaxed);
+        self.5.fetch_add(1, Ordering::Relaxed);
         for entry in entries
             .iter()
             .flatten()
@@ -544,6 +553,9 @@ impl<'a> Admission<'a> {
     pub(super) fn with_local_player(mut self, ready: bool) -> Self {
         self.local_player = ready;
         self
+    }
+    pub(super) fn controller_id(&self) -> ControllerId {
+        self.controller
     }
     fn check(&self, state: &State) -> Result<(), Problem> {
         self.authorized(state, |_| Ok(()))

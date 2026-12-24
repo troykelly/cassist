@@ -6,16 +6,17 @@
 //! here is the address of the sender and how far the connection has come.
 //!
 //! - Connections from this computer have places and a rate of their own.
-//! - An address from which a paired device was served lately goes before others.
-//! - One address holds only a few silent connections. A further one ends its own oldest.
-//! - If all places are taken, a silent connection ends first, of the address that holds
-//!   the most. So a new one nearly always gets in, and only those who say nothing lose.
+//! - So has each address at which a paired device was served lately. Nobody else can take
+//!   these, not even another paired device. They go when the device is removed.
+//! - All others share the rest. One address holds only a few connections without a request.
+//!   A further one ends its own oldest.
+//! - If the shared places are all taken, one without a request ends, of the address that
+//!   holds the most.
 //! - Once a request has begun to arrive, its connection is never ended for another one.
-//!   One address can hold only a few of these, and strangers never all places together, so
-//!   that a paired device always finds one.
 //!
 //! A connection that has proved its pairing leaves this list, and counts elsewhere.
 
+use crate::lan::ControllerId;
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
@@ -23,29 +24,34 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// Bounds the memory of connections that have proved nothing. Paired devices that are
-/// connected do not count, however many there are.
-const WAITING: usize = 64;
+/// Shared by everybody who has no place of his own.
+const SHARED: usize = 64;
 const HERE: usize = 8;
-pub(super) const ALL: usize = WAITING + HERE;
+/// Of each address of a paired device, for itself alone.
+const OWN_EACH: usize = 2;
+/// The latest addresses of one device, for example at home by cable and by Wi-Fi. No more,
+/// or one paired device could hold places without end.
+const ADDRESSES_EACH: usize = 2;
+const MAX_KNOWN: usize = 64;
+#[cfg(target_os = "linux")]
+const _: () = assert!(MAX_KNOWN >= ADDRESSES_EACH * crate::lan::MAX_PAIRINGS);
+/// Connected devices do not count, however many there are.
+pub(super) const ALL: usize = SHARED + HERE + OWN_EACH * MAX_KNOWN;
 /// Of one address without a request, before or after the handshake. Browsers open some
 /// connections before they need them.
 const SILENT_EACH: usize = 6;
 /// With a request on its way. A further one of the same address is refused.
 const ASKING_EACH: usize = 8;
-/// Of all strangers together. The rest can always be ended for a paired device.
-const ASKING_OTHERS: usize = 48;
 /// Handshakes begun in a second, for each group by itself: the signature costs CPU. More
 /// than that wait for their turn.
 const RATE: usize = 32;
 /// Of one address, so that nobody uses up the turns of all others.
 const RATE_EACH: usize = 8;
 const SECOND: Duration = Duration::from_secs(1);
-/// How long and how many addresses of paired devices are remembered, only in memory.
+/// How long an address is remembered, only in memory.
 const REMEMBERED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-const MAX_REMEMBERED: usize = 256;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Group {
     Other,
     /// A paired device was served at this address lately.
@@ -75,8 +81,18 @@ struct Place {
     address: IpAddr,
     group: Group,
     stage: Stage,
+    /// One of those that only this address can take.
+    is_own: bool,
     /// Its handshake has begun.
     has_begun: bool,
+}
+
+/// Where a paired device was served.
+struct Known {
+    address: IpAddr,
+    controller: ControllerId,
+    revision: u64,
+    at: Instant,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,7 +112,10 @@ pub(super) struct Places {
     pub(super) is_here: fn(IpAddr, IpAddr) -> bool,
     /// In the order of their arrival.
     waiting: Vec<Place>,
-    known: HashMap<IpAddr, Instant>,
+    known: Vec<Known>,
+    /// Makes the next connection fail inside its task.
+    #[cfg(test)]
+    pub(super) panics: bool,
     begun: HashMap<Group, VecDeque<(Instant, IpAddr)>>,
     next: u64,
 }
@@ -106,7 +125,9 @@ impl Default for Places {
         Self {
             is_here,
             waiting: Vec::new(),
-            known: HashMap::new(),
+            known: Vec::new(),
+            #[cfg(test)]
+            panics: false,
             begun: HashMap::new(),
             next: 0,
         }
@@ -124,9 +145,8 @@ impl Places {
         } else {
             Group::Other
         };
-        let ends = match self.victim(address, group) {
-            Ok(ends) => ends,
-            Err(()) => return Answer::Refuse,
+        let Ok((is_own, ends)) = self.find(address, group) else {
+            return Answer::Refuse;
         };
         if let Some(ends) = ends {
             self.leave(ends);
@@ -138,6 +158,7 @@ impl Places {
             address,
             group,
             stage: Stage::Silent,
+            is_own,
             has_begun: false,
         });
         Answer::Take { id, ends }
@@ -157,14 +178,9 @@ impl Places {
             return false;
         };
         let (address, group) = (self.waiting[at].address, self.waiting[at].group);
-        let asking = || {
-            let places = self.waiting.iter();
-            places.filter(|place| place.stage == Stage::Asking && place.group != Group::Here)
-        };
-        let own = asking().filter(|place| place.address == address).count();
-        let strangers = asking().filter(|place| place.group == Group::Other).count();
-        let is_full = own >= ASKING_EACH || (group == Group::Other && strangers >= ASKING_OTHERS);
-        if group != Group::Here && is_full {
+        let is_asking = |place: &&Place| place.stage == Stage::Asking && place.address == address;
+        let asking = self.waiting.iter().filter(is_asking).count();
+        if group != Group::Here && asking >= ASKING_EACH {
             self.leave(id);
             return false;
         }
@@ -177,22 +193,45 @@ impl Places {
         self.waiting.retain(|place| place.id != id);
     }
 
-    /// A paired device has proved itself there. Call this only after its token was
-    /// checked.
-    pub(super) fn proved(&mut self, peer: IpAddr, now: Instant) {
+    /// A paired device has proved itself there. Call this only while the authority is
+    /// locked and still has this binding, or an address could outlive it.
+    pub(super) fn proved(
+        &mut self,
+        peer: IpAddr,
+        controller: ControllerId,
+        revision: u64,
+        now: Instant,
+    ) {
         let address = peer.to_canonical();
-        if !self.known.contains_key(&address) && self.known.len() >= MAX_REMEMBERED {
-            let oldest = self.known.iter().min_by_key(|(_, at)| **at);
-            if let Some(oldest) = oldest.map(|(address, _)| *address) {
-                self.known.remove(&oldest);
-            }
+        self.known
+            .retain(|known| (known.controller, known.address) != (controller, address));
+        // The latest ones stand at the end.
+        let of_it = |known: &Known| known.controller == controller;
+        while self.known.iter().filter(|known| of_it(known)).count() >= ADDRESSES_EACH {
+            let first = self.known.iter().position(of_it);
+            first.map(|first| self.known.remove(first));
         }
-        self.known.insert(address, now);
+        if self.known.len() >= MAX_KNOWN {
+            self.known.remove(0);
+        }
+        self.known.push(Known {
+            address,
+            controller,
+            revision,
+            at: now,
+        });
+    }
+
+    /// Forgets the addresses of bindings that have ended.
+    pub(super) fn forget(&mut self, mut ended: impl FnMut(ControllerId, u64) -> bool) {
+        self.known
+            .retain(|known| !ended(known.controller, known.revision));
     }
 
     fn is_known(&self, address: IpAddr, now: Instant) -> bool {
-        let at = self.known.get(&address);
-        at.is_some_and(|at| now.saturating_duration_since(*at) < REMEMBERED)
+        self.known.iter().any(|known| {
+            known.address == address && now.saturating_duration_since(known.at) < REMEMBERED
+        })
     }
 
     /// Call this before the handshake. `Some` says when its turn comes at the earliest: ask
@@ -239,37 +278,61 @@ impl Places {
         None
     }
 
-    /// Who has to go for a new one, or nobody. `Err` if there is no place for it.
-    fn victim(&self, address: IpAddr, group: Group) -> Result<Option<Id>, ()> {
-        let is_here = group == Group::Here;
-        let own = || {
-            let is_idle = |place: &&Place| place.stage != Stage::Asking;
-            let places = self.waiting.iter().filter(is_idle);
-            places.filter(|place| place.address == address)
+    /// Whether a new one gets a place of its own, and who has to go for it. `Err` if there
+    /// is no place for it.
+    fn find(&self, address: IpAddr, group: Group) -> Result<(bool, Option<Id>), ()> {
+        let is_idle = |place: &&Place| place.stage != Stage::Asking;
+        let of = |group: Group| {
+            self.waiting
+                .iter()
+                .filter(move |place| place.group == group)
         };
-        if !is_here && own().count() >= SILENT_EACH {
-            let first = own().min_by_key(|place| place.stage);
-            return Ok(first.map(|place| place.id));
+        if group == Group::Here {
+            if of(Group::Here).count() < HERE {
+                return Ok((false, None));
+            }
+            // The first of equal ones, so the oldest.
+            let first = of(Group::Here)
+                .filter(is_idle)
+                .min_by_key(|place| place.stage);
+            return first.map(|place| (false, Some(place.id))).ok_or(());
         }
-        // The two parts never take a place from each other.
-        let part = || {
+        let own = || {
             let places = self.waiting.iter();
-            places.filter(|place| (place.group == Group::Here) == is_here)
+            places.filter(|place| place.is_own && place.address == address)
         };
-        if part().count() < if is_here { HERE } else { WAITING } {
-            return Ok(None);
+        if group == Group::Known && own().count() < OWN_EACH {
+            return Ok((true, None));
+        }
+        let shared = || {
+            let places = self.waiting.iter();
+            places.filter(|place| place.group != Group::Here && !place.is_own)
+        };
+        let of_it = || {
+            shared()
+                .filter(is_idle)
+                .filter(|place| place.address == address)
+        };
+        if of_it().count() >= SILENT_EACH {
+            let first = of_it().min_by_key(|place| place.stage);
+            return Ok((false, first.map(|place| place.id)));
+        }
+        if shared().count() < SHARED {
+            return Ok((false, None));
         }
         let mut held = HashMap::<IpAddr, usize>::new();
-        for place in part() {
+        for place in shared() {
             *held.entry(place.address).or_default() += 1;
         }
-        // The first of equal ones, so the oldest.
-        let may_end = |place: &&Place| place.group <= group && place.stage != Stage::Asking;
-        let first = part().filter(may_end).min_by_key(|place| {
-            let most = usize::MAX - held[&place.address];
-            (place.group, place.stage, most)
-        });
-        first.map(|place| Some(place.id)).ok_or(())
+        let first = shared()
+            .filter(is_idle)
+            .min_by_key(|place| (usize::MAX - held[&place.address], place.stage));
+        if let Some(first) = first {
+            return Ok((false, Some(first.id)));
+        }
+        // Only its own ones are left, for example of a phone whose Wi-Fi was gone.
+        let first = own().filter(is_idle).min_by_key(|place| place.stage);
+        first.map(|place| (true, Some(place.id))).ok_or(())
     }
 }
 
@@ -278,6 +341,11 @@ mod tests {
     use super::*;
 
     const OWN: [u8; 4] = [192, 168, 1, 20];
+
+    fn device(n: u8) -> ControllerId {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap()
+    }
 
     fn at(last: u8) -> IpAddr {
         [192, 168, 1, last].into()
@@ -293,7 +361,7 @@ mod tests {
     /// Fills all places from many addresses, slowly enough for the rate.
     fn full(now: &mut Instant) -> Places {
         let mut places = Places::default();
-        for last in 0..WAITING {
+        for last in 0..SHARED {
             *now += SECOND / 16;
             let (_, ends) = take(&mut places, at(100 + last as u8), *now);
             assert_eq!(ends, None);
@@ -339,14 +407,14 @@ mod tests {
         // The oldest silent one, not the oldest that has said something.
         let second = places.waiting[1].id;
         assert_eq!(take(&mut places, at(7), now).1, Some(second));
-        assert_eq!(places.waiting.len(), WAITING);
+        assert_eq!(places.waiting.len(), SHARED);
     }
 
     #[test]
     fn who_holds_the_most_loses_first() {
         let mut now = Instant::now();
         let mut places = Places::default();
-        for last in 0..WAITING - 3 {
+        for last in 0..SHARED - 3 {
             now += SECOND / 16;
             take(&mut places, at(100 + last as u8), now);
         }
@@ -355,59 +423,101 @@ mod tests {
         assert_eq!(take(&mut places, at(7), now).1, Some(greedy[0]));
     }
 
-    #[test]
-    fn a_paired_device_goes_before_strangers_and_never_the_other_way() {
-        let mut now = Instant::now();
-        let mut places = full(&mut now);
-        now += SECOND;
-        for place in &mut places.waiting {
-            place.stage = Stage::Speaking;
+    /// All requests that can be on their way, of strangers and of paired devices.
+    fn only_requests(now: &mut Instant, from: impl Iterator<Item = IpAddr>) -> Places {
+        let mut places = Places::default();
+        for guest in from {
+            *now += SECOND / 16;
+            if let Answer::Take { id, .. } = places.arrive(guest, OWN.into(), *now) {
+                places.speaks(id);
+                places.asks(id);
+            }
         }
-        places.proved(at(7), now);
-        // It may even end a stranger that has said something.
-        let first = places.waiting[0].id;
-        assert_eq!(take(&mut places, at(7), now).1, Some(first));
-        // Only paired devices are left: a stranger must wait, another device need not.
-        for place in &mut places.waiting {
-            place.group = Group::Known;
-        }
-        assert_eq!(places.arrive(at(8), OWN.into(), now), Answer::Refuse);
-        take(&mut places, at(7), now);
-        // Forgotten after a while.
-        assert!(places.is_known(at(7), now));
-        assert!(!places.is_known(at(7), now + REMEMBERED));
+        places
     }
 
-    /// Eight addresses are enough to hold 64 requests, and one guest can have that many.
+    /// Eight addresses are enough to hold all shared places with requests, which nobody may
+    /// end, and one guest can have that many.
     #[test]
-    fn requests_of_strangers_leave_places_for_paired_devices() {
+    fn every_paired_device_gets_in_while_strangers_hold_all_shared_places() {
+        let mut now = Instant::now();
+        let guests = (0..400).map(|round| at(100 + (round % 20) as u8));
+        let mut places = only_requests(&mut now, guests);
+        assert_eq!(places.waiting.len(), SHARED);
+        assert_eq!(places.arrive(at(99), OWN.into(), now), Answer::Refuse);
+        for n in 0..32 {
+            places.proved(at(n), device(n), 1, now);
+        }
+        // All of them at once, as after a loss of the Wi-Fi, and none for another one.
+        let ids: Vec<_> = (0..32)
+            .map(|n| {
+                let (id, ends) = take(&mut places, at(n), now);
+                assert_eq!(ends, None, "{n}");
+                id
+            })
+            .collect();
+        assert!(ids.into_iter().all(|id| places.asks(id)));
+    }
+
+    /// Of a guest who was paired once, or who uses the address of a phone that is out.
+    #[test]
+    fn known_addresses_take_nothing_from_each_other() {
         let mut now = Instant::now();
         let mut places = Places::default();
-        places.proved(at(7), now);
-        places.proved(at(8), now);
-        for round in 0..200 {
-            now += SECOND / 16;
-            let guest = at(100 + (round % 10) as u8);
+        for n in 0..32 {
+            places.proved(at(n), device(n), 1, now);
+        }
+        for round in 0..2000 {
+            now += SECOND / 100;
+            let guest = at(1 + (round % 31) as u8);
             if let Answer::Take { id, .. } = places.arrive(guest, OWN.into(), now) {
                 places.speaks(id);
                 places.asks(id);
             }
         }
-        let asking = |places: &Places| {
-            let waiting = places.waiting.iter();
-            waiting.filter(|place| place.stage == Stage::Asking).count()
-        };
-        assert_eq!(asking(&places), ASKING_OTHERS);
-        while places.waiting.len() < WAITING {
-            now += SECOND / 16;
-            let guest = at(200 + (places.waiting.len() % 20) as u8);
-            take(&mut places, guest, now);
+        for _ in 0..OWN_EACH {
+            let (id, ends) = take(&mut places, at(0), now);
+            assert_eq!(ends, None);
+            places.speaks(id);
         }
-        // Two paired devices at once. Neither takes the place of the other.
-        let (one, _) = take(&mut places, at(7), now);
-        let (_, ends) = take(&mut places, at(8), now);
-        assert!(ends.is_some_and(|ends| ends != one));
-        assert!(places.asks(one));
+        // A further one ends its own silent one, if nothing else is left.
+        let (_, ends) = take(&mut places, at(0), now);
+        assert!(ends.is_some());
+        assert_eq!(places.arrive(at(99), OWN.into(), now), Answer::Refuse);
+    }
+
+    #[test]
+    fn an_address_is_forgotten_with_its_device_and_in_time() {
+        let now = Instant::now();
+        let mut places = Places::default();
+        places.proved(at(7), device(1), 1, now);
+        places.proved(at(7), device(2), 1, now);
+        places.forget(|id, _| id == device(1));
+        assert!(places.is_known(at(7), now), "another device is there too");
+        assert!(!places.is_known(at(7), now + REMEMBERED));
+        places.forget(|id, revision| (id, revision) == (device(2), 2));
+        assert!(places.is_known(at(7), now));
+        places.forget(|id, revision| (id, revision) == (device(2), 1));
+        assert!(!places.is_known(at(7), now));
+    }
+
+    #[test]
+    fn one_device_pushes_no_other_out_of_the_memory() {
+        let now = Instant::now();
+        let mut places = Places::default();
+        places.proved(at(7), device(1), 1, now);
+        for n in 0..200 {
+            places.proved(at(n), device(2), 1, now);
+        }
+        assert!(places.is_known(at(7), now));
+        assert_eq!(places.known.len(), 1 + ADDRESSES_EACH);
+        // Its latest ones count.
+        assert!(places.is_known(at(199), now) && places.is_known(at(198), now));
+        assert!(!places.is_known(at(197), now));
+        for n in 0..=255 {
+            places.proved(at(n), device(n), 1, now);
+        }
+        assert_eq!(places.known.len(), MAX_KNOWN);
     }
 
     #[test]
@@ -499,17 +609,5 @@ mod tests {
         }
         assert_eq!(strangers(&places), before);
         assert_eq!(places.waiting.len(), before + HERE);
-    }
-
-    #[test]
-    fn remembers_only_so_many_addresses() {
-        let now = Instant::now();
-        let mut places = Places::default();
-        for number in 0..MAX_REMEMBERED as u32 + 50 {
-            let address = IpAddr::from((0x0a00_0000 + number).to_be_bytes());
-            places.proved(address, now + Duration::from_secs(number.into()));
-        }
-        assert_eq!(places.known.len(), MAX_REMEMBERED);
-        assert!(!places.known.contains_key(&IpAddr::from([10, 0, 0, 0])));
     }
 }

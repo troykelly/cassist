@@ -50,7 +50,10 @@ use std::{
     io,
     net::{SocketAddr, TcpListener},
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     task::{Context, Poll},
     thread::{self, JoinHandle},
     time::Duration,
@@ -67,6 +70,8 @@ use zeroize::Zeroizing;
 /// For the handshake and the first request together, from the turn of this connection on.
 /// App sockets can stay for days.
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
+/// Added to that for the answer to a whole pairing request, however late that came.
+const ANSWER_TIME: Duration = Duration::from_secs(5);
 /// How long a connection may wait for its turn.
 const TURN_WAIT: Duration = Duration::from_secs(5);
 /// Every connection that can be in use, and some that were ended and still have to close.
@@ -174,8 +179,6 @@ fn local_wave_projection_has_only_bounded_pcm_metadata() {
 
 struct State {
     identity: Identity,
-    /// Connections that have proved nothing yet.
-    places: Mutex<places::Places>,
     instance: String,
     authority: Mutex<LanAuthority>,
     output_wake: Arc<Notify>,
@@ -229,7 +232,6 @@ impl State {
         authority.set_output_notify(Arc::clone(&output_wake));
         Ok(Self {
             identity,
-            places: Mutex::default(),
             instance: URL_SAFE_NO_PAD.encode(instance),
             sessions: catalog
                 .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
@@ -264,9 +266,20 @@ impl State {
     }
 
     fn places(&self) -> MutexGuard<'_, places::Places> {
-        self.places
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.app.places()
+    }
+
+    /// Remembers where a paired device was served, unless it was removed meanwhile.
+    fn remember(&self, peer: std::net::IpAddr, controller: ControllerId) {
+        // Locked until it is noted. Whoever ends a binding locks this first too, and then
+        // forgets its addresses.
+        let Ok(authority) = self.authority() else {
+            return;
+        };
+        if let Some(revision) = authority.binding_of(controller) {
+            let now = Instant::now();
+            self.places().proved(peer, controller, revision, now);
+        }
     }
 
     fn authority(&self) -> Result<MutexGuard<'_, LanAuthority>, PairingError> {
@@ -814,7 +827,13 @@ async fn connection(
     if time::timeout_at(accepted + TURN_WAIT, turn).await.is_err() {
         return;
     }
+    #[cfg(test)]
+    {
+        let panics = state.places().panics;
+        assert!(!panics, "synthetic fault");
+    }
     let deadline = Instant::now() + CONNECTION_DEADLINE;
+    let takes_time = AtomicBool::new(false);
     let first = async {
         let mut stream = tls.accept(socket).await.ok()?;
         if !state.identity.accepts_sni(stream.get_ref().1.server_name()) {
@@ -825,20 +844,37 @@ async fn connection(
             stream: &mut stream,
             place: &place,
             has_come: false,
-            deadline,
+            takes_time: &takes_time,
         };
         let admission = http::serve(&mut first, &state).await.ok()??;
         Some((stream, admission))
     };
-    let admitted = time::timeout_at(deadline, first).await;
-    if let Ok(Some((stream, admission))) = admitted {
-        place.proved();
+    let admitted = in_time(first, deadline, &takes_time).await;
+    if let Some(Some((stream, admission))) = admitted {
         // From here on, it counts among the app sockets.
         drop(place);
+        let controller = admission.controller_id();
         ws::serve(stream, &state, admission).await;
         // It may have been open for longer than an address is remembered.
-        state.places().proved(peer, Instant::now());
+        state.remember(peer, controller);
     }
+}
+
+/// `None` if it did not end by `deadline`, or `ANSWER_TIME` later if it says by then that
+/// its answer takes time.
+async fn in_time<T>(
+    work: impl std::future::Future<Output = T>,
+    deadline: Instant,
+    takes_time: &AtomicBool,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    if let Ok(done) = time::timeout_at(deadline, work.as_mut()).await {
+        return Some(done);
+    }
+    if !takes_time.load(Ordering::Relaxed) {
+        return None;
+    }
+    time::timeout(ANSWER_TIME, work).await.ok()
 }
 
 /// The place of one connection until it ends or proves itself.
@@ -851,10 +887,6 @@ struct Place<'a> {
 impl Place<'_> {
     fn begins(&self) -> Option<Instant> {
         self.state.places().begins(self.id, Instant::now())
-    }
-
-    fn proved(&self) {
-        self.state.places().proved(self.peer, Instant::now());
     }
 }
 
@@ -869,7 +901,7 @@ struct FirstByte<'a, S> {
     stream: &'a mut S,
     place: &'a Place<'a>,
     has_come: bool,
-    deadline: Instant,
+    takes_time: &'a AtomicBool,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for FirstByte<'_, S> {
@@ -911,12 +943,12 @@ impl<S: keepalive::Connection> keepalive::Connection for FirstByte<'_, S> {
         self.stream.keep_alive()
     }
 
-    fn proved(&self) {
-        self.place.proved();
+    fn proved(&self, controller: ControllerId) {
+        self.place.state.remember(self.place.peer, controller);
     }
 
-    fn time_left(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
+    fn takes_time(&self) {
+        self.takes_time.store(true, Ordering::Relaxed);
     }
 }
 
