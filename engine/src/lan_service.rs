@@ -908,7 +908,10 @@ async fn run(
             },
             _ = state.output_wake.notified() => expiry = state.output_deadline(),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                result.map_err(|_| io::Error::other("local connection task failed"))?;
+                // One that was ended for a newer connection is no failure.
+                if result.is_err_and(|error| !error.is_cancelled()) {
+                    return Err(io::Error::other("local connection task failed"));
+                }
             }
             _ = time::sleep_until(deferred.unwrap_or(now)), if deferred.is_some() => {},
             incoming = listener.next_socket(), if deferred.is_none() => {
