@@ -1,0 +1,655 @@
+//! The network cards of this computer, their addresses and the networks they are in.
+//!
+//! One reader for all who must know: which devices are at home, which addresses the
+//! certificate covers, where Cassist announces itself, and when a stream must open its sockets
+//! again. It hears of changes from the kernel and sleeps until then. For now it runs in the
+//! engine; later in the service that opens all sockets.
+
+use cassist_raw_ethernet::netlink::{messages, Message, Netlink, Received};
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::fd::{AsFd, AsRawFd, RawFd},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{unix::AsyncFd, Interest},
+    sync::watch,
+    time::{sleep, sleep_until, timeout, Instant},
+};
+
+/// `None` until the first list could be read. After that the last one stays, also if reading
+/// fails later.
+pub type Cards = Option<Arc<[Card]>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Card {
+    /// The kernel's number. Another one if the card is removed and comes back.
+    pub index: u32,
+    pub name: String,
+    /// A real card, or a VLAN, bond, bridge or the like on one. Not a tunnel, and nothing that
+    /// only containers or virtual machines are behind.
+    pub local: bool,
+    /// Another number each time the card may have been away, however briefly: its link was
+    /// lost, or it was switched off. Only "the same or not" means something.
+    pub up: u64,
+    pub addresses: Vec<Address>,
+    /// Those that are reached without a router. Without fe80::/10, which every card has.
+    pub networks: Vec<Network>,
+}
+
+/// An address of this computer that can be used. One that the kernel still checks, or found
+/// twice in the network, is not here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub address: IpAddr,
+    pub length: u8,
+    /// One of those that IPv6 changes now and then for privacy.
+    pub temporary: bool,
+    /// Still valid, but not for new connections of our own.
+    pub deprecated: bool,
+    /// As that of the card, for this address alone.
+    pub up: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Network {
+    pub address: IpAddr,
+    pub length: u8,
+}
+
+/// The card that has this address of ours.
+pub fn card_of(cards: &[Card], address: IpAddr) -> Option<&Card> {
+    let has = |card: &&Card| card.addresses.iter().any(|own| own.address == address);
+    cards.iter().find(has)
+}
+
+/// Changes come in groups. An address that is gone and back at once must not look gone.
+const SETTLE: Duration = Duration::from_millis(100);
+/// A card that never comes to rest is not read more often.
+const PAUSE: Duration = Duration::from_secs(1);
+/// The kernel answers at once. After this long, the answer is lost.
+const ANSWER: Duration = Duration::from_secs(5);
+/// After an error, longer each time.
+const RETRY: Duration = Duration::from_secs(1);
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
+
+/// More than that is no home, and no list for others to work with.
+const MOST_CARDS: usize = 64;
+const MOST_ADDRESSES: usize = 32;
+const MOST_NETWORKS: usize = 64;
+
+/// Reads, and goes on until the last receiver is dropped. The first list is there at once,
+/// if it can be read.
+pub fn watch(runtime: &tokio::runtime::Handle) -> watch::Receiver<Cards> {
+    let _guard = runtime.enter();
+    let (tell, cards) = watch::channel(None);
+    let first = News::open().and_then(|mut news| {
+        news.ask()?;
+        if let Some(list) = news.take()? {
+            say(&tell, list);
+        }
+        Ok(news)
+    });
+    runtime.spawn(async move {
+        tokio::select! {
+            () = tell.closed() => {}
+            () = follow(&tell, first) => {}
+        }
+    });
+    cards
+}
+
+fn say(tell: &watch::Sender<Cards>, list: Vec<Card>) {
+    tell.send_if_modified(|cards| {
+        let is_new = cards.as_deref() != Some(&*list);
+        if is_new {
+            *cards = Some(list.into());
+        }
+        is_new
+    });
+}
+
+async fn follow(tell: &watch::Sender<Cards>, mut news: io::Result<News>) {
+    let mut wait = RETRY;
+    // Kept over an error, so that no number is used twice.
+    let mut stamp = 0;
+    loop {
+        if let Ok(news) = &mut news {
+            news.reader.stamp = news.reader.stamp.max(stamp);
+            let begin = Instant::now();
+            let _ = news.follow(tell).await;
+            stamp = news.reader.stamp;
+            if begin.elapsed() > LONGEST_RETRY {
+                wait = RETRY;
+            }
+        }
+        sleep(wait).await;
+        wait = (wait * 2).min(LONGEST_RETRY);
+        news = News::open();
+    }
+}
+
+struct Socket(Netlink);
+
+impl AsRawFd for Socket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_fd().as_raw_fd()
+    }
+}
+
+struct News {
+    socket: AsyncFd<Socket>,
+    buffer: Vec<u8>,
+    reader: Reader,
+}
+
+impl News {
+    /// Listens from here on. So whoever asks after this misses nothing in between.
+    fn open() -> io::Result<Self> {
+        // Deprecated only because a safe signature cannot require that the descriptor stays
+        // open. `Socket` owns its own and never replaces it; the successor is an unsafe
+        // function, which this crate forbids.
+        #[allow(deprecated)]
+        let socket = AsyncFd::with_interest(Socket(Netlink::open()?), Interest::READABLE)?;
+        Ok(Self {
+            socket,
+            buffer: vec![0; 32 << 10],
+            reader: Reader {
+                is_old: true,
+                ..Reader::default()
+            },
+        })
+    }
+
+    async fn follow(&mut self, tell: &watch::Sender<Cards>) -> io::Result<()> {
+        loop {
+            let begin = Instant::now();
+            if !self.reader.is_asking() && self.reader.is_old {
+                self.ask()?;
+            }
+            while self.reader.is_asking() {
+                if let Some(list) = self.take()? {
+                    say(tell, list);
+                } else if self.reader.is_asking() {
+                    match timeout(ANSWER, self.socket.readable()).await {
+                        Ok(ready) => ready?.clear_ready(),
+                        Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+                    }
+                }
+            }
+            while !self.reader.is_old {
+                self.socket.readable().await?.clear_ready();
+                self.take()?;
+            }
+            sleep(SETTLE).await;
+            sleep_until(begin + PAUSE).await;
+        }
+    }
+
+    fn ask(&mut self) -> io::Result<()> {
+        let question = self.reader.ask();
+        self.socket.get_ref().0.ask(&question)
+    }
+
+    /// Takes in all that is there. Gives a list once all questions have their answer.
+    fn take(&mut self) -> io::Result<Option<Vec<Card>>> {
+        let mut list = None;
+        loop {
+            let length = match self.socket.get_ref().0.receive(&mut self.buffer) {
+                Ok(Received::Messages(length)) => length,
+                Ok(Received::Lost) => {
+                    self.reader.lose();
+                    continue;
+                }
+                Ok(Received::TooLong) => return Err(io::ErrorKind::InvalidData.into()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(list),
+                Err(error) => return Err(error),
+            };
+            for message in messages(&self.buffer[..length]) {
+                match self.reader.take(&message?)? {
+                    Next::Nothing => {}
+                    Next::Ask(question) => self.socket.get_ref().0.ask(&question)?,
+                    Next::List(all) => list = Some(all),
+                }
+            }
+        }
+    }
+}
+
+// Kernel messages, see rtnetlink(7) and linux/rtnetlink.h.
+const ERROR: u16 = 2;
+const DONE: u16 = 3;
+const NEW_LINK: u16 = 16;
+const DEL_LINK: u16 = 17;
+const GET_LINK: u16 = 18;
+const NEW_ADDRESS: u16 = 20;
+const DEL_ADDRESS: u16 = 21;
+const GET_ADDRESS: u16 = 22;
+const NEW_ROUTE: u16 = 24;
+const DEL_ROUTE: u16 = 25;
+const GET_ROUTE: u16 = 26;
+/// A part of an answer. Changes do not have it, and can carry any number.
+const PART: u16 = 2;
+/// Something changed while the kernel gave the answer, so it may not fit together.
+const TORN: u16 = 16;
+/// A question for all that there is.
+const ALL: u16 = 0x301;
+
+const IPV4: u8 = 2;
+const IPV6: u8 = 10;
+
+enum Next {
+    Nothing,
+    Ask(Vec<u8>),
+    List(Vec<Card>),
+}
+
+/// What the messages say, without the socket.
+#[derive(Default)]
+struct Reader {
+    number: u32,
+    /// What was asked last. `None` if every answer is there.
+    asked: Option<u16>,
+    /// Something changed since the first question.
+    is_old: bool,
+    is_torn: bool,
+    links: Vec<Link>,
+    addresses: Vec<Own>,
+    routes: Vec<(u32, Network)>,
+    /// Counts all that was away. So no two things ever have the same number, also a card or
+    /// an address that comes back after it was forgotten here.
+    stamp: u64,
+    cards: HashMap<u32, (Link, u64)>,
+    owns: HashMap<(u32, IpAddr), (Own, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Link {
+    index: u32,
+    name: String,
+    is_ethernet: bool,
+    /// What the kernel calls the kind of a card that is only software. Empty for a real one.
+    kind: String,
+    /// The card below this one, for example that of a VLAN.
+    below: Option<u32>,
+    /// The bridge or bond that this one belongs to.
+    above: Option<u32>,
+    is_on: bool,
+    /// How often its link came up.
+    ups: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Own {
+    index: u32,
+    address: IpAddr,
+    length: u8,
+    temporary: bool,
+    deprecated: bool,
+    /// Not tentative, and nobody else has it.
+    usable: bool,
+}
+
+impl Reader {
+    fn is_asking(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    /// Begins anew with the first question.
+    fn ask(&mut self) -> Vec<u8> {
+        (self.is_old, self.is_torn) = (false, false);
+        self.links.clear();
+        self.addresses.clear();
+        self.routes.clear();
+        self.question(GET_LINK)
+    }
+
+    fn question(&mut self, kind: u16) -> Vec<u8> {
+        self.asked = Some(kind);
+        self.number = self.number.wrapping_add(1);
+        // Zeroes: all families, all cards. So the kernel leaves out virtual functions, whose
+        // list could have any length.
+        let body = match kind {
+            GET_LINK => 16,
+            GET_ADDRESS => 8,
+            _ => 12,
+        };
+        let mut out = (16 + body as u32).to_ne_bytes().to_vec();
+        out.extend(kind.to_ne_bytes());
+        out.extend(ALL.to_ne_bytes());
+        out.extend(self.number.to_ne_bytes());
+        out.resize(16 + body, 0);
+        out
+    }
+
+    /// Some messages are missing: anything can have been away.
+    fn lose(&mut self) {
+        self.asked = None;
+        self.is_old = true;
+        for (_, up) in self.cards.values_mut() {
+            self.stamp += 1;
+            *up = self.stamp;
+        }
+        for (_, up) in self.owns.values_mut() {
+            self.stamp += 1;
+            *up = self.stamp;
+        }
+    }
+
+    fn take(&mut self, message: &Message<'_>) -> io::Result<Next> {
+        let is_answer = self.is_asking() && message.question == self.number;
+        if message.flags & PART != 0 || matches!(message.kind, ERROR | DONE) {
+            // An answer to an older question, which was given up.
+            if !is_answer {
+                return Ok(Next::Nothing);
+            }
+            self.is_torn |= message.flags & TORN != 0;
+            return self.answer(message);
+        }
+        self.change(message);
+        Ok(Next::Nothing)
+    }
+
+    fn answer(&mut self, message: &Message<'_>) -> io::Result<Next> {
+        let body = message.body;
+        match (message.kind, self.asked) {
+            (NEW_LINK, Some(GET_LINK)) => self.links.extend(link(body)),
+            (NEW_ADDRESS, Some(GET_ADDRESS)) => self.addresses.extend(own(body)),
+            (NEW_ROUTE, Some(GET_ROUTE)) => self.routes.extend(route(body)),
+            (DONE, Some(GET_LINK)) => return Ok(Next::Ask(self.question(GET_ADDRESS))),
+            (DONE, Some(GET_ADDRESS)) => return Ok(Next::Ask(self.question(GET_ROUTE))),
+            (DONE, _) => {
+                self.asked = None;
+                // Asked again after a pause, since something is changing right now.
+                self.is_old |= self.is_torn;
+                if !self.is_torn {
+                    return self.list().map(Next::List);
+                }
+            }
+            (ERROR, _) => return Err(io::ErrorKind::InvalidData.into()),
+            _ => {}
+        }
+        Ok(Next::Nothing)
+    }
+
+    /// Only what is new counts: the kernel repeats much, for example when an address gets more
+    /// time.
+    fn change(&mut self, message: &Message<'_>) {
+        let body = message.body;
+        let is_new = match message.kind {
+            NEW_LINK => link(body).is_some_and(|link| self.see_link(link)),
+            DEL_LINK => link(body).is_some_and(|link| self.cards.remove(&link.index).is_some()),
+            NEW_ADDRESS => own(body).is_some_and(|own| self.see_own(own)),
+            DEL_ADDRESS => {
+                own(body).is_some_and(|own| self.owns.remove(&(own.index, own.address)).is_some())
+            }
+            NEW_ROUTE | DEL_ROUTE => route(body).is_some(),
+            _ => false,
+        };
+        self.is_old |= is_new;
+    }
+
+    /// Whether anything is new.
+    fn see_link(&mut self, link: Link) -> bool {
+        let before = self.cards.get(&link.index);
+        if before.is_some_and(|(before, _)| *before == link) {
+            return false;
+        }
+        let up = match before {
+            Some((before, up)) if (before.is_on, before.ups) == (link.is_on, link.ups) => *up,
+            _ => {
+                self.stamp += 1;
+                self.stamp
+            }
+        };
+        self.cards.insert(link.index, (link, up));
+        true
+    }
+
+    fn see_own(&mut self, own: Own) -> bool {
+        let key = (own.index, own.address);
+        let before = self.owns.get(&key);
+        if before.is_some_and(|(before, _)| *before == own) {
+            return false;
+        }
+        let up = match before {
+            Some((before, up)) if before.usable == own.usable => *up,
+            _ => {
+                self.stamp += 1;
+                self.stamp
+            }
+        };
+        self.owns.insert(key, (own, up));
+        true
+    }
+
+    fn list(&mut self) -> io::Result<Vec<Card>> {
+        let mut links = std::mem::take(&mut self.links);
+        links.sort_unstable_by_key(|link| link.index);
+        for link in &links {
+            self.see_link(link.clone());
+        }
+        let owns = std::mem::take(&mut self.addresses);
+        for own in &owns {
+            self.see_own(*own);
+        }
+        // What went is forgotten once the list is whole. What changed since it was asked for
+        // makes it old, so there is another one soon.
+        if !self.is_old {
+            self.cards
+                .retain(|index, _| links.iter().any(|link| link.index == *index));
+            self.owns.retain(|key, _| {
+                let is = |own: &Own| (own.index, own.address) == *key;
+                owns.iter().any(is)
+            });
+        }
+        let mut cards: Vec<_> = links
+            .iter()
+            .filter_map(|link| {
+                let (_, up) = self.cards.get(&link.index)?;
+                Some(Card {
+                    index: link.index,
+                    name: link.name.clone(),
+                    local: is_local(link, &links, 0),
+                    up: *up,
+                    addresses: Vec::new(),
+                    networks: Vec::new(),
+                })
+            })
+            .collect();
+        for own in owns.iter().filter(|own| own.usable) {
+            let Some((_, up)) = self.owns.get(&(own.index, own.address)) else {
+                continue;
+            };
+            if let Some(card) = cards.iter_mut().find(|card| card.index == own.index) {
+                card.addresses.push(Address {
+                    address: own.address,
+                    length: own.length,
+                    temporary: own.temporary,
+                    deprecated: own.deprecated,
+                    up: *up,
+                });
+            }
+        }
+        for (index, network) in std::mem::take(&mut self.routes) {
+            if let Some(card) = cards.iter_mut().find(|card| card.index == index) {
+                card.networks.push(network);
+            }
+        }
+        for card in &mut cards {
+            card.addresses.sort_unstable_by_key(|own| own.address);
+            card.networks.sort_unstable();
+            card.networks.dedup();
+            let is_too_much =
+                card.addresses.len() > MOST_ADDRESSES || card.networks.len() > MOST_NETWORKS;
+            if is_too_much && card.local {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            card.addresses.truncate(MOST_ADDRESSES);
+            card.networks.truncate(MOST_NETWORKS);
+        }
+        // A computer with many containers has many cards, but few of its own.
+        cards.sort_by_key(|card| (!card.local, card.index));
+        if cards.iter().filter(|card| card.local).count() > MOST_CARDS {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        cards.truncate(MOST_CARDS);
+        cards.sort_unstable_by_key(|card| card.index);
+        Ok(cards)
+    }
+}
+
+/// By the kernel's kind: tunnels can call themselves Ethernet too. What is not known is not
+/// local.
+fn is_local(link: &Link, links: &[Link], depth: u8) -> bool {
+    // Cards can stand on each other, but not for ever.
+    if !link.is_ethernet || depth > 4 {
+        return false;
+    }
+    let is = |other: &Link| is_local(other, links, depth + 1);
+    match link.kind.as_str() {
+        // The second is a port of a switch that is built in.
+        "" | "dsa" => true,
+        "vlan" | "macvlan" => {
+            let below = links.iter().find(|other| Some(other.index) == link.below);
+            below.is_some_and(is)
+        }
+        "bridge" | "bond" | "team" => links
+            .iter()
+            .any(|other| other.above == Some(link.index) && is(other)),
+        _ => false,
+    }
+}
+
+fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at.checked_add(N)?)?.try_into().ok()
+}
+
+/// Kind and value of each part. Ends at the first one that is wrong.
+fn parts(mut rest: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let length = usize::from(u16::from_ne_bytes(number(rest, 0)?));
+        // Two bits say how it is written.
+        let kind = u16::from_ne_bytes(number(rest, 2)?) & 0x3fff;
+        let value = rest.get(4..length)?;
+        rest = rest.get(length.next_multiple_of(4)..).unwrap_or_default();
+        Some((kind, value))
+    })
+}
+
+fn word(value: &[u8]) -> Option<u32> {
+    Some(u32::from_ne_bytes(value.try_into().ok()?))
+}
+
+fn text(value: &[u8]) -> Option<String> {
+    let text = value.split(|&byte| byte == 0).next()?;
+    Some(String::from_utf8_lossy(text).into_owned())
+}
+
+fn ip(family: u8, value: &[u8]) -> Option<IpAddr> {
+    match family {
+        IPV4 => Some(Ipv4Addr::from(<[u8; 4]>::try_from(value).ok()?).into()),
+        IPV6 => Some(Ipv6Addr::from(<[u8; 16]>::try_from(value).ok()?).into()),
+        _ => None,
+    }
+}
+
+fn link(body: &[u8]) -> Option<Link> {
+    // Bridges tell of their ports in messages of their own family: gone from a bridge is not
+    // gone.
+    if *body.first()? != 0 {
+        return None;
+    }
+    let mut link = Link {
+        index: u32::from_ne_bytes(number(body, 4)?),
+        name: String::new(),
+        is_ethernet: u16::from_ne_bytes(number(body, 2)?) == 1,
+        kind: String::new(),
+        below: None,
+        above: None,
+        is_on: u32::from_ne_bytes(number(body, 8)?) & 1 != 0,
+        ups: 0,
+    };
+    let mut is_elsewhere = false;
+    for (kind, value) in parts(body.get(16..)?) {
+        match kind {
+            3 => link.name = text(value)?,
+            5 => link.below = word(value),
+            10 => link.above = word(value),
+            18 => {
+                for (kind, value) in parts(value) {
+                    if kind == 1 {
+                        link.kind = text(value)?;
+                    }
+                }
+            }
+            // The card below is in another network namespace, and its number means nothing.
+            37 => is_elsewhere = true,
+            47 => link.ups = word(value)?,
+            _ => {}
+        }
+    }
+    if is_elsewhere {
+        link.below = None;
+    }
+    Some(link)
+}
+
+fn own(body: &[u8]) -> Option<Own> {
+    let family = *body.first()?;
+    let (mut local, mut address) = (None, None);
+    let mut flags = u32::from(*body.get(2)?);
+    for (kind, value) in parts(body.get(8..)?) {
+        match kind {
+            1 => address = ip(family, value),
+            // Ours, if the other one is that of the far end.
+            2 => local = ip(family, value),
+            8 => flags = word(value)?,
+            _ => {}
+        }
+    }
+    let address = local.or(address)?;
+    Some(Own {
+        index: u32::from_ne_bytes(number(body, 4)?),
+        address,
+        length: *body.get(1)?,
+        // The same bit means something else for IPv4.
+        temporary: address.is_ipv6() && flags & 0x01 != 0,
+        deprecated: flags & 0x20 != 0,
+        usable: flags & (0x40 | 0x08) == 0,
+    })
+}
+
+/// A network that is reached without a router, and its card.
+fn route(body: &[u8]) -> Option<(u32, Network)> {
+    let (family, length) = (*body.first()?, *body.get(1)?);
+    let is_unicast = *body.get(7)? == 1;
+    let mut table = u32::from(*body.get(4)?);
+    let (mut address, mut index) = (None, None);
+    for (kind, value) in parts(body.get(12..)?) {
+        match kind {
+            1 => address = ip(family, value),
+            4 => index = word(value),
+            // A router, in one of the ways to say so, or several of them.
+            5 | 9 | 18 | 30 => return None,
+            15 => table = word(value)?,
+            _ => {}
+        }
+    }
+    let address = address?;
+    let is_everywhere = match address {
+        IpAddr::V4(address) => address.is_multicast(),
+        IpAddr::V6(address) => address.is_multicast() || address.is_unicast_link_local(),
+    };
+    // 254 is the table for what is not otherwise ruled.
+    if !is_unicast || table != 254 || length == 0 || is_everywhere {
+        return None;
+    }
+    Some((index?, Network { address, length }))
+}
+
+#[cfg(test)]
+mod tests;

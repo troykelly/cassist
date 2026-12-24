@@ -109,6 +109,7 @@ name = "cassist-engine"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "cassist-raw-ethernet",
  "domain",
  "flate2",
  "futures-util",
