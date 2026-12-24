@@ -49,7 +49,7 @@ export const syncLine = (o, short) => (ui.lost ? state('', 'sound', 'Was playing
 export const gone = (o) => (o.reason === 'in_use' ? state('warn', 'warn', 'Used by another app') : o.reason === 'not_taken' ? state('warn', 'warn', 'Silent since Cassist restarted') : state('err', 'off', `Not found for ${o.forMin} min`));
 export const helpFor = (o) => (o.reason === 'in_use' ? 'Stop the sound in the other app, then try again.' : 'Check that the speaker has power and Wi-Fi.');
 export const roomsOf = (x) => S.outputs.filter((o) => E.find(x.id, o.id));   // always in the same order, also after Undo
-export const names = (os) => (os.length > 2 ? `${os[0].name} and ${os.length - 1} more rooms` : list(os.map((o) => o.name)));
+export const names = (os) => (os.length > 2 ? `${os[0].name} and ${os.length - 1} more ${ui.tab === 'board' ? 'places' : 'rooms'}` : list(os.map((o) => o.name)));
 export const freePlaces = () => S.outputs.filter((o) => o.available && !E.into(o.id).length);
 export const shared = (o) => E.into(o.id).length > 1;   // two sounds together
 

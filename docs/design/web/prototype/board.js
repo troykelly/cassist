@@ -8,7 +8,7 @@ export const markOf = (x) => { const k = S.buses.indexOf(x); return k >= 0 ? `${
 export const mk = (x, on) => `<span class="mk ${isBus(x) ? 'n' : ''} ${on ? 'on' : ''}" style="--c:${color(x.id)}" aria-hidden="true">${markOf(x)}</span>`;
 const tag = (x, on) => `<span class="tag">${mk(x, on)}${bdi(x.name)}</span>`;
 const thing = (id) => E.source(id) || E.output(id);
-const waits = (x, o) => !o.available && !x.player;   // live sound and mixes may wait for a speaker that is not found
+const waits = (x, o) => o.reason === 'not_found' && !x.player;   // live sound and mixes may wait for a speaker that is not found, never for one that another app uses
 
 // what a place does now, and if not, why not
 export function placeState(o) {
@@ -32,7 +32,7 @@ const gets = (b) => { const xs = E.into(b.id).map((r) => E.source(r.from)); retu
 
 function shown() {   // which cards the search, the filters and "only this sound" leave
   const f = ui.bfind.trim().toLowerCase(), has = (x) => `${x.name} ${x.player?.track || ''}`.toLowerCase().includes(f), next = (x) => S.routes.filter((r) => r.from === x.id || r.to === x.id).map((r) => thing(r.from === x.id ? r.to : r.from));
-  let ok = (x) => !f || has(x) || next(x).some(has);
+  let ok = (x) => !f || has(x) || (!narrow() && next(x).some(has));   // a phone has no lines that would explain a neighbour
   if (ui.filter) { const p = new Set(S.outputs.filter((o) => placeState(o)[ui.filter])); const a = ok; ok = (x) => a(x) && (S.outputs.includes(x) ? p.has(x) : (ui.filter === 'problem' && x.state === 'waiting') || next(x).some((y) => p.has(y)) || ui.sel === x.id); }
   const x = ui.only && E.source(ui.sel);
   if (x) { const set = new Set([x]), down = (y) => E.from(y.id).forEach((r) => { const t = thing(r.to); set.add(t); if (E.bus(r.to)) down(t); }), up = (y) => E.into(y.id).forEach((r) => { const t = E.source(r.from); set.add(t); up(t); }); down(x); up(x); const a = ok; ok = (y) => a(y) && set.has(y); }
@@ -43,7 +43,7 @@ const src = (x, phone) => card(x, ui.sel === x.id ? 'sel' : '', act('sel', x.id)
   phone ? `<span class="mark">${icon('go')}</span>` : '', `aria-pressed="${ui.sel === x.id}" data-from="${x.id}" data-to="${isBus(x) ? x.id : ''}"`);
 function target(o, x) {   // where the chosen sound can go
   const b = E.bus(o.id), on = E.find(x.id, o.id), loop = b && E.feeds(o.id, x.id), busy = !b && !on && E.into(o.id).length, off = loop || (!on && !b && !o.available && !waits(x, o));
-  const [ic, word] = loop ? ['', ''] : on ? ['check', b ? 'Goes in' : !o.available ? 'Waits' : sounding(x) ? 'Plays here' : 'Is sent here'] : b ? ['plus', 'Put it in'] : !o.available ? (waits(x, o) ? ['wait', 'Can wait'] : ['', '']) : busy ? ['mix', 'Busy: asks first'] : ['plus', 'Play here'];
+  const [ic, word] = loop ? ['', ''] : on ? ['check', b ? 'Goes in' : !o.available ? 'Waits' : !sounding(x) ? 'Is sent here' : o.sync === 'joining' ? 'Joining' : 'Plays here'] : b ? ['plus', 'Put it in'] : !o.available ? (waits(x, o) ? ['wait', 'Can wait'] : ['', '']) : busy ? ['mix', 'Busy: asks first'] : ['plus', 'Play here'];
   return card(o, `ready ${on ? 'yes' : ''} ${off ? 'no' : ''}`, off ? 'disabled' : act('link', x.id, o.id), b ? mk(b) : '', loop ? 'Not possible: it would feed itself' : b ? gets(b) : placeState(o).text, `<span class="mark">${word && `<span class="word">${word}</span>`}${ic && icon(ic)}</span>`, `aria-pressed="${!!on}" data-to="${o.id}" ${b ? `data-from="${b.id}"` : ''}`);
 }
 const place = (o, phone) => card(o, ui.sel === o.id ? 'sel' : '', phone ? act('open', 'place', o.id) : act('sel', o.id), '', placeState(o).text, phone ? `<span class="mark">${icon('go')}</span>` : '', `aria-pressed="${ui.sel === o.id}" data-to="${o.id}"`);

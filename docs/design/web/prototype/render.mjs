@@ -35,7 +35,7 @@ const shots = [
   ['30-320px-rooms', 'theme=light', N], ['30-320px-playing', 'theme=light&open=show,p1', N], ['30-320px-chosen', `theme=light&${ST}&sel=b1`, N],
   ['31-200pct-rooms', 'theme=light', P, { big: 2 }], ['31-200pct-playing-dark', 'theme=dark&open=show,p1', P, { big: 2 }], ['31-200pct-joined-rooms', 'theme=light&open=where,m6,p1', P, { big: 2 }], ['31-200pct-chosen', `theme=light&${ST}&sel=b1`, P, { big: 2 }],
   ['32-rtl-rooms-phone', 'theme=light&dir=rtl', P], ['32-rtl-playing-phone', 'theme=light&dir=rtl&open=show,p1', P], ['32-rtl-board-desktop', `theme=light&dir=rtl&${ST}&sel=b1`, D],
- , ['33-focus-switch-desktop-dark', 'theme=dark', D, { focus: '[role=switch]' }], ['33-focus-board-desktop-light', `theme=light&${ST}&sel=i1`, D, { focus: '.ready:not(:disabled)' }], ['33-focus-checkbox-phone-light', 'theme=light&open=where,m6,p1', P, { focus: 'dialog [type=checkbox]' }], ['33-focus-undo-phone-dark', 'theme=dark&open=show,p1&msg=Slow Morning stopped in Living room.&undo', P, { focus: '[data-act=undo]' }],
+  ['33-focus-switch-desktop-dark', 'theme=dark', D, { focus: '[role=switch]' }], ['33-focus-board-desktop-light', `theme=light&${ST}&sel=i1`, D, { focus: '.ready:not(:disabled)' }], ['33-focus-checkbox-phone-light', 'theme=light&open=where,m6,p1', P, { focus: 'dialog [type=checkbox]' }], ['33-focus-undo-phone-dark', 'theme=dark&open=show,p1&msg=Slow Morning stopped in Living room.&undo', P, { focus: '[data-act=undo]' }],
 ];
 await mkdir(outDir, { recursive: true }); let bad = 0;
 const need = new Set(singles.map(([n]) => n));
@@ -43,7 +43,7 @@ for (const [name, query, [w, h], o = {}] of shots) {
   if (only === '.' ? !need.has(name) && !need.has(`${name}-full`) : !name.match(only)) continue;   // only what a sheet shows
   const p = await b.newPage(), scale = w > 1000 ? 1 : 2; p.on('pageerror', (e) => { bad++; console.log(name, 'ERROR', e.message); }); p.on('requestfailed', (r) => console.log(name, 'FAILED', r.url()));
   await p.setViewport({ width: w, height: h, deviceScaleFactor: scale });
-  if (o.big) await p.evaluateOnNewDocument((s) => addEventListener('DOMContentLoaded', () => { document.documentElement.style.fontSize = `${s * 100}%`; }), o.big);
+  if (o.big) await p.evaluateOnNewDocument((s) => new MutationObserver((_, m) => { if (document.documentElement) { document.documentElement.style.fontSize = `${s * 100}%`; m.disconnect(); } }).observe(document, { childList: true }), o.big);   // before the first layout, as a person's own setting is
   await p.goto(`http://127.0.0.1:${srv.address().port}/?still=1&${encodeURI(query)}`, { waitUntil: 'networkidle0' });
   if (o.act) await p.evaluate(async (c) => { const m = await import('./app.js'); m.E.apply([c]); }, o.act);
   if (o.tap) await (await p.waitForSelector(o.tap, { visible: true })).click();

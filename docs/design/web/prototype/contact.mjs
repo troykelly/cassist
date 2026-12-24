@@ -24,9 +24,9 @@ if (main) {
   const { default: puppeteer } = await import(pathToFileURL(path.join(pp, 'lib/puppeteer/puppeteer-core.js')).href), b = await puppeteer.launch({ executablePath: '/usr/bin/chromium', args: ['--no-sandbox'] }), p = await b.newPage();
   await mkdir(path.join(dir, 'sheets'), { recursive: true });
   for (const [name, l] of Object.entries(SHEETS)) {
-    const wide = l.filter((n) => /desktop/.test(n)).length > l.length / 2, w = wide ? 980 : l.length > 6 ? 480 : 380;   // wide screens two in a row, phones in one or two rows
+    const wide = l.filter((n) => /desktop/.test(n)).length > l.length / 2, w = wide ? 980 : l.some((n) => /desktop/.test(n)) ? 480 : Math.floor(1960 / Math.min(l.length, l.length > 5 ? 3 : 5)) - 10;   // wide screens two in a row, phones in one or two rows
     const im = await Promise.all(l.map(async (n) => `<figure style="width:${/desktop/.test(n) ? 980 : w}px"><figcaption>${singles.find(([m]) => m === n)[1]}</figcaption><img src="data:image/png;base64,${(await readFile(path.join(dir, `all/${n}.png`))).toString('base64')}"></figure>`));
-    await p.setViewport({ width: 2000, height: 1200 }); await p.setContent(`<style>body{margin:0;padding:10px;width:1980px;box-sizing:border-box;background:#777;display:flex;flex-wrap:wrap;gap:10px;align-items:start;font:700 20px sans-serif;color:#fff}figure{margin:0}figcaption{padding:2px 0 6px}img{width:100%;display:block}</style>${im.join('')}`);
+    await p.setViewport({ width: 2000, height: 1200 }); await p.setContent(`<style>body{margin:0;padding:10px;width:1980px;box-sizing:border-box;background:#777;display:flex;flex-wrap:wrap;gap:10px;align-items:start;font:700 20px sans-serif;color:#fff}figure{margin:0}figcaption{padding:2px 0 6px}img{max-width:100%;max-height:1500px;display:block;margin:auto}</style>${im.join('')}`);
     await (await p.$('body')).screenshot({ path: path.join(dir, 'sheets', `${name}.png`) });
     const h = await p.evaluate(() => document.body.scrollHeight); console.log(name, l.length, `2000x${h}`);
   }
