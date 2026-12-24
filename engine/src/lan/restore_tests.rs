@@ -1553,3 +1553,68 @@ fn a_use_counts_by_the_time_that_never_goes_back() {
     authority.use_binding(receipt.controller_id, 0);
     assert_eq!(authority.controllers[0].expires_at_unix_seconds, before);
 }
+
+/// A restart makes a new deadline from the stored end. So only a player that runs on
+/// shows whether a use also moves the deadline itself.
+#[test]
+fn a_pairing_in_use_does_not_end_while_the_player_runs_on() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (_, receipt) = player.pair(Permission::Control);
+    for day in 1..=200 {
+        player.advance(DAY);
+        assert!(player.accepts(&receipt.access_token), "day {day}");
+    }
+    player.advance(CREDENTIAL_SECS - 1);
+    assert!(player.lives(&receipt.access_token));
+    player.advance(1);
+    assert!(!player.accepts(&receipt.access_token));
+}
+
+#[test]
+fn many_devices_in_use_need_no_more_saves_than_none() {
+    let saves_of = |devices: u64| {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let mut tokens = Vec::new();
+        for _ in 0..devices {
+            // Each at another time of the day.
+            tokens.push(player.pair(Permission::Control).1.access_token);
+            player.advance(3_600);
+            player.maintain().unwrap();
+        }
+        let before = disk.saves();
+        for hour in 0..30 * 24 {
+            if let Some(token) = tokens.get(hour % 24) {
+                assert!(player.accepts(token));
+            }
+            player.maintain().unwrap();
+            player.advance(3_600);
+        }
+        disk.saves() - before
+    };
+    let idle = saves_of(0);
+    assert!((29..=31).contains(&idle), "{idle}");
+    for devices in [1, 10] {
+        let used = saves_of(devices);
+        assert!(
+            used.abs_diff(idle) <= 1,
+            "{devices} devices: {used}, none: {idle}"
+        );
+    }
+}
+
+/// Such a player never gets to its daily save, and never stops in order.
+#[test]
+fn a_player_that_loses_its_power_every_evening_keeps_its_pairings() {
+    let disk = Fake::default();
+    let (_, receipt) = disk.start(START).unwrap().pair(Permission::Control);
+    for day in 1..=200 {
+        let player = disk.start(START + day * DAY).unwrap();
+        assert!(player.accepts(&receipt.access_token), "day {day}");
+        for _ in 0..10 {
+            player.advance(3_600);
+            player.maintain().unwrap();
+        }
+    }
+}

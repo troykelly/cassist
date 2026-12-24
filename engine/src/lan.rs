@@ -37,9 +37,10 @@ pub const GRANT_SECS: u64 = 300;
 const RECOVERY_SECS: u64 = 60;
 /// How long a credential lasts after its last use. Pairing counts as one.
 const CREDENTIAL_SECS: u64 = 90 * 24 * 60 * 60;
-/// A use moves the end only if that adds at least this much. So a pairing in use
-/// needs one save a day, not one for each request.
-const RENEWAL_SECS: u64 = 24 * 60 * 60;
+/// The daily save takes all uses along. Only if the stored end of a pairing is this
+/// far behind, a use makes a save due by itself: a player that loses its power every
+/// evening never gets to the daily one.
+pub(crate) const USE_UNSAVED_SECS: u64 = 2 * 24 * 60 * 60;
 /// A stored authority refuses a new pairing that would live for less than this.
 /// Its time never goes back, so a clock behind it shortens new pairings.
 const MIN_CREDENTIAL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -418,6 +419,8 @@ struct Stored {
     number: u32,
     name: Box<str>,
     paired_at: u64,
+    /// The end that the disk certainly has. Later uses may not be there yet.
+    saved_expiry: u64,
 }
 /// Everything fallible about a redemption, made before the grant is consumed.
 struct Prepared {
@@ -1124,10 +1127,7 @@ impl LanAuthority {
         let now = self.last;
         let controller = &mut self.controllers[index];
         let expiry = now.unix_seconds.saturating_add(CREDENTIAL_SECS);
-        let worth = controller
-            .expires_at_unix_seconds
-            .saturating_add(RENEWAL_SECS);
-        if expiry < worth || expiry > MAX_WIRE_INTEGER {
+        if expiry <= controller.expires_at_unix_seconds || expiry > MAX_WIRE_INTEGER {
             return;
         }
         let Ok(deadline) = deadline(now, CREDENTIAL_SECS) else {
@@ -1135,9 +1135,10 @@ impl LanAuthority {
         };
         controller.expires_at_unix_seconds = expiry;
         controller.deadline = deadline;
-        // Soon, and not only with the daily save: a player that loses its power
-        // every evening would otherwise never save a use.
-        self.unsaved |= controller.stored.is_some();
+        #[cfg(target_os = "linux")]
+        if let Some(stored) = &controller.stored {
+            self.unsaved |= expiry.saturating_sub(stored.saved_expiry) >= USE_UNSAVED_SECS;
+        }
     }
 
     pub(crate) fn has_binding(&self, id: ControllerId, revision: u64) -> bool {
@@ -1401,7 +1402,17 @@ mod durable {
             authority.saving_since = None;
             authority.save_error = result.err().map(StoreError::from);
             match result {
-                Ok(()) => authority.saved_wall = self.wall,
+                Ok(()) => {
+                    authority.saved_wall = self.wall;
+                    for record in &self.records {
+                        let mut stored = authority.controllers.iter_mut();
+                        let stored = stored
+                            .find_map(|c| c.stored.as_mut().filter(|s| s.number == record.number));
+                        if let Some(stored) = stored {
+                            stored.saved_expiry = record.expires_at;
+                        }
+                    }
+                }
                 Err(error) => {
                     authority.unsaved |= self.unsaved || !is_old(error);
                     authority.unsaved_removal |= self.unsaved_removal;
@@ -1565,6 +1576,7 @@ mod durable {
                     number,
                     name: "".into(),
                     paired_at: now.unix_seconds,
+                    saved_expiry: prepared.expires_at_unix_seconds,
                 };
                 let record = new_record(&authority.pending[index], &prepared, &stored)?;
                 // Used up now, whatever becomes of the save. So a number that
@@ -1890,6 +1902,7 @@ mod durable {
                 number: record.number,
                 name: record.name.as_str().into(),
                 paired_at: record.paired_at,
+                saved_expiry: record.expires_at,
             }),
         })
     }
@@ -2068,7 +2081,7 @@ pub use durable::{
     PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,
 };
 
-/// When a pairing was last used, to about a day: the real time can be up to a day
+/// When a pairing was last used. After a power cut the real time can be about two days
 /// later. A pairing from before uses counted has a shorter life, and gives the time
 /// of pairing until it is used.
 pub(crate) fn last_used(paired_at: u64, expires_at: u64) -> u64 {

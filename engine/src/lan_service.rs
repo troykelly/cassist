@@ -65,6 +65,10 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open connection counts as a use of its pairing. Requests count by
 /// themselves, so this is only for a client that watches and says nothing.
 const USE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const _: () = assert!(
+    USE_INTERVAL.as_secs() * 24 <= crate::lan::USE_UNSAVED_SECS,
+    "an open connection must count on every day"
+);
 
 /// Check a staged public listener identity without binding, a wall-clock check,
 /// or private-key access. The active service independently validates all live
@@ -166,6 +170,8 @@ struct State {
     /// Set if player controllers are stored. Otherwise all state is in memory.
     #[cfg(target_os = "linux")]
     pairings: Option<pairing::Pairings>,
+    /// `USE_INTERVAL`, or less in a test.
+    use_interval: Duration,
     /// Tests set this to end the worker with an error.
     #[cfg(test)]
     fails: std::sync::atomic::AtomicBool,
@@ -217,6 +223,7 @@ impl State {
             output_wake,
             #[cfg(target_os = "linux")]
             pairings: None,
+            use_interval: USE_INTERVAL,
             #[cfg(test)]
             fails: false.into(),
         })
@@ -301,11 +308,14 @@ impl State {
         }
     }
 
-    /// The registry is locked after the authority, as everywhere.
-    fn count_open_connections(&self, sample: Result<ClockSample, PairingError>) {
-        let (Ok(mut authority), Ok(now)) = (self.authority(), sample) else {
+    /// The registry is locked after the authority, as everywhere. The clock is read
+    /// only once that is locked: a sample from before could be older than one that
+    /// the authority has seen meanwhile, and it takes that for a broken clock.
+    fn count_open_connections(&self, sample: impl FnOnce() -> Result<ClockSample, PairingError>) {
+        let Ok(mut authority) = self.authority() else {
             return;
         };
+        let Ok(now) = sample() else { return };
         if self.identity.valid_at(now.unix_seconds) && authority.maintain(now).is_ok() {
             self.app
                 .each_open(|id, revision| authority.use_binding(id, revision));
@@ -753,8 +763,7 @@ async fn run(
     let mut admissions = Admissions::new();
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut uses = time::interval(USE_INTERVAL);
-    uses.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut next_use = Instant::now();
     let mut expiry = state.output_deadline();
     loop {
         let now = Instant::now();
@@ -772,8 +781,12 @@ async fn run(
                 if state.maintain_authority(false) {
                     expiry = state.output_deadline();
                 }
+                // No timer of its own: this one wakes anyway.
+                if now >= next_use {
+                    next_use = now + state.use_interval;
+                    state.count_open_connections(ClockSample::now);
+                }
             },
-            _ = uses.tick() => state.count_open_connections(ClockSample::now()),
             _ = async { match expiry {
                 Some(at) => time::sleep_until(at.into()).await,
                 None => std::future::pending::<()>().await,

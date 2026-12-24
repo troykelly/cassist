@@ -205,8 +205,8 @@ then, or is behind now. A pairing that has ended leaves the list.
 If the player says that the clock is wrong although it is right, the clock was far ahead
 before, and the saved pairings hold that time. This does not end by itself while the
 player runs, and a short stop does not help. Begin a new list of pairings, as described
-below. Pairings made after such a clock was corrected can also end earlier than the list
-says, by up to 83 days, unless they are used.
+below. Until then a pairing can end earlier than the list says, by as much as the clock was
+ahead.
 
 A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
 IDs start again after the state folder is emptied or an older copy of it is restored.

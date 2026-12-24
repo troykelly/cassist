@@ -37,11 +37,11 @@ To reset, drop the running store and its authority, correct the clock, then call
 
 A controller ends 90 days after its last use. A use is a bearer that `authenticate` has accepted, or an open connection: the service counts those once an hour, for a client that watches and says nothing. A refused bearer, a replayed receipt and the owner's list are no use.
 
-A use moves the wall expiry and the monotonic deadline to 90 days from the authority's own time, but only if that adds at least a day. So a controller in use changes once a day, and the next pass of `maintain` saves it, together with all others that changed. There is no write for each request and no new field in the file. A controller stored by an earlier version, with 30 days, is extended in the same way.
+A use moves the wall expiry and the monotonic deadline to 90 days from the authority's own time, in memory. The save that runs once a day anyway takes all of them along, so devices in use cause no more writes than none. Only if the stored end of a controller is two days behind, a use makes a save due by itself: a player that loses its power every evening never gets to the daily one. There is no write for each request and no new field in the file. A controller stored by an earlier version, with 30 days, is extended in the same way.
 
 - A use is counted in the same step that found the bearer valid, under the same lock as a revocation. So a use never brings back a removed or expired controller.
-- A use that was not saved before a power cut is forgotten. The controller then ends earlier, never later.
-- `last_used` is the expiry less 90 days, and at least the time of pairing. It can be up to a day too early. It is no evidence of who used the bearer.
+- A use that was not saved before a power cut is forgotten: up to about two days of them. The controller then ends earlier, never later.
+- `last_used` is the expiry less 90 days, and at least the time of pairing. While the player runs it is right to about an hour; after a power cut it can be about two days too early. It is no evidence of who used the bearer.
 - A stolen bearer stays valid for as long as somebody uses it. Only removal ends it.
 - An app socket keeps the deadline that it had when it opened, so it closes after at most 90 days. The client connects again.
 
@@ -56,7 +56,7 @@ The time is saved with every save, at least daily, and hourly while the clock is
 What remains:
 
 - A machine that boots in 1970 each time refuses new pairings whenever the stored time is over 83 days ahead of its clock. That time may be a real one, or just the running time added up. Existing pairings expire by running time only. Such a machine needs a correct clock, not a reset: after a reset it would pair again, but some clients, such as Home Assistant, refuse an expiry long past, and the pairings expire once the clock is corrected.
-- A pairing made while the clock was ahead, before its correction, has an expiry that is too late by that error. Unused, it still runs for at most 90 days, but time spent off can stretch it to 90 days plus the error.
+- A pairing made **or used** while the clock was ahead, before its correction, has an expiry that is too late by that error. Without another use it still runs for at most 90 days, but time spent off can stretch it to 90 days plus the error. For example, one use with a clock 80 days ahead can keep it for 170 days if the player is off meanwhile. Removing it ends it at once.
 - Time spent off or suspended does not count while the clock is wrong.
 - A power cut loses up to about an hour of running time if the clock is over an hour behind, and up to about a day otherwise. The latter includes systems that restore a recently saved clock at boot, because that clock looks correct. Failed saves lose more. Running time that is cut off before a save never counts, and this can repeat without limit. So a token can stay valid for as long as someone keeps the clock wrong and cuts the power early. Revoking it is the remedy.
 - If a controller expires while the player is off, or after the last save before a power cut, and the clock is then set back, it returns to whoever holds its token. It has at most the life left at the last saved time. Nothing on disk shows that more time passed.

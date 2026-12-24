@@ -1671,14 +1671,14 @@ fn a_silent_connection_counts_as_a_use_until_it_is_told_to_close() {
     };
     service
         .state
-        .count_open_connections(Err(PairingError::Unavailable));
+        .count_open_connections(|| Err(PairingError::Unavailable));
     assert_eq!(ends(), paired);
-    service.state.count_open_connections(later(days));
+    service.state.count_open_connections(|| later(days));
     assert!(ends() >= paired + days.as_secs());
 
     let used = ends();
     service.state.app.invalidate(|_, _| true);
-    service.state.count_open_connections(later(days * 2));
+    service.state.count_open_connections(|| later(days * 2));
     assert_eq!(ends(), used, "a connection that closes is no use");
     drop(socket);
 }
@@ -1702,4 +1702,61 @@ fn a_valid_token_never_gets_a_401_while_the_player_has_a_problem() {
     panic_holding(|| service.state.authority.lock().unwrap());
     assert_eq!(upgrade(&service, &token), 503);
     assert_eq!(upgrade(&service, unknown.expose()), 503);
+}
+
+/// The running service does it by itself, for a client that says nothing.
+#[test]
+fn the_service_counts_open_connections_by_itself() {
+    let fixture = Fixture::new();
+    let address = fixture.address();
+    let origin = format!("https://{address}");
+    let (identity, tls) =
+        Identity::configure(address, &origin, fixture.leaf.clone(), &fixture.key()).unwrap();
+    let mut state = open(identity, fixture.directory(), given(None)).unwrap();
+    Arc::get_mut(&mut state).unwrap().use_interval = Duration::from_millis(20);
+    let listener = fixture.listener.try_clone().unwrap();
+    let service = LocalService::listen_with_pairings(listener, state, tls).unwrap();
+
+    let bearer = Secret::parse(&pair(&service, &player(&service))).unwrap();
+    let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+    let ends = || service.paired_controllers().unwrap()[0].expires_at_unix_seconds;
+    let before = ends();
+    let days = Duration::from_secs(10 * 24 * 60 * 60);
+    service.pretend_clock_was_ahead(days);
+    wait_for("a use of the open connection", || ends() > before);
+    assert!(ends() >= before + days.as_secs());
+    drop(socket);
+}
+
+/// Another thread that uses the authority must never make a count look like a clock
+/// that goes back, because that closes every output.
+#[test]
+fn counting_beside_other_work_never_looks_like_a_broken_clock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let bearer = Secret::parse(&pair(&service, &player(&service))).unwrap();
+    let fence = Arc::new(crate::session::reservation::HandoffFence::default());
+    {
+        let mut authority = service.state.authority().unwrap();
+        let now = ClockSample::now().unwrap();
+        let later = now.monotonic + Duration::from_secs(3_600);
+        let user = authority.authenticate(now, &bearer).unwrap();
+        user.register_output(&fence, later, later).unwrap();
+    }
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let mut authority = service.state.authority().unwrap();
+                authority.maintain(ClockSample::now().unwrap()).unwrap();
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && !fence.revoked() {
+            service.state.count_open_connections(ClockSample::now);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert!(!fence.revoked(), "an output was closed");
 }
