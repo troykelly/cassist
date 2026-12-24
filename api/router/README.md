@@ -268,20 +268,20 @@ state before the list.
     | A created bus | loses its route to this output; elsewhere it goes on | the bus itself does nothing; what goes into it counts, each by its own row |
     | An announcement, also one that is still fetched | ends there, with its `duck`; it ends altogether if this was its last room | goes on, without a warning |
     | The `out` side of a crossfade there | that route ends at once, and nothing goes back to an earlier gain; its player is not stopped | nothing |
-    | A plain `fade` there, to silence or to any level | the fade ends at its gain of that moment, and the row of its input counts | the fade goes on, and the row of its input counts |
+    | A plain `fade` on the route to this output, not on one into a bus | the fade ends, and the row of its input counts; the route of a player gets the louder end of the fade once the player is silent, so that the next music is not nearly silent | the fade goes on, and the row of its input counts |
     | What waits, joins or has no sender yet | the same as if it were heard, so it does not start later | the same |
     | A `play` or `playHere` for it that still waits | is dropped, also one for a group with this room; never one from the same list | is held, and ends paused at its place; a copy becomes `held` |
     | Nothing, only what is stopped already, or for `pause` an empty bus | `changed: false` | `changed: false` |
 
     A muted route counts too, so a pause never depends on a volume. **`pause` is `unsupported` only
     if a live input reaches the room, directly or through buses, and no player does,** also no
-    paused one: nobody shall believe that the room is silent. A `ref` of an input or a bus as
-    `output` is `not_found`. If the members of a Google speaker group are known, what goes to the
-    group counts for each member, and the other way round; for live sound, `stop` in one member then
-    ends the route to the group, so all its rooms are silent, with the warning `whole_group`, and a
-    client says so. If they are not known, and such a group plays now: the warning `may_still_play`.
-    An answer has one warning; if several fit, `may_still_play` goes before `live_goes_on`, and that
-    before `whole_group`.
+    paused one: nobody shall believe that the room is silent. An input or a bus as `output`, by `id`
+    or `ref`, is `not_found`. If the members of a Google speaker group are known, what goes to the
+    group counts for each member, and the other way round; for live sound, a bus and an
+    announcement, `stop` in one member then ends the route to the group, so all its rooms are
+    silent, with the warning `whole_group`, and a client says so. If they are not known, and such a
+    group plays now, but is not itself the `output`: the warning `may_still_play`. An answer has one
+    warning; `may_still_play` goes before the others.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
 - `output`: `percent` (volume of an output or a group), or `correctionMs`. Outside

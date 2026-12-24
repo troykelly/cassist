@@ -3640,7 +3640,7 @@
  "warnings": {
   "live_goes_on": "Live sound cannot be paused, and is still heard there.",
   "members_unknown": "This speaker group may contain a speaker that already plays this.",
-  "may_still_play": "This room is in a speaker group whose members are not known, and may still play.",
+  "may_still_play": "A speaker group whose members are not known is playing. If this room is in it, it may still play.",
   "whole_group": "All speakers of this Google group are silent now.",
   "provider_addresses": "Some internet providers use these addresses between their customers. Add it only if it belongs to your own VPN."
  },

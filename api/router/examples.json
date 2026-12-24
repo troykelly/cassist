@@ -249,7 +249,7 @@
     {"note": "Taken, not yet heard", "body": {}},
     {"note": "It was paused already", "body": {"changed": false}},
     {"note": "The music pauses, the studio line goes on", "body": {"warning": {"code": "live_goes_on", "message": "Live sound cannot be paused, and is still heard there."}}},
-    {"note": "The room stops, but an unknown speaker group plays", "body": {"warning": {"code": "may_still_play", "message": "This room is in a speaker group whose members are not known, and may still play."}}},
+    {"note": "The room stops, but an unknown speaker group plays", "body": {"warning": {"code": "may_still_play", "message": "A speaker group whose members are not known is playing. If this room is in it, it may still play."}}},
     {"note": "The studio line ends in all speakers of the Google group", "body": {"warning": {"code": "whole_group", "message": "All speakers of this Google group are silent now."}}}
    ],
    "invalid": []
