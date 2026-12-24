@@ -1,14 +1,16 @@
-"""The end-to-end tests once more, against the real player.
+"""The end-to-end tests once more, against the real engine.
 
-The same test bodies as with the fake engine, on a real Core: pairing window,
-entities, reconnecting, quiet minute, repairs and removal. Needs a built engine:
+The same test bodies as with the made-up engines, on a real Core: pairing window,
+rooms, reconnecting, repairs and removal. Needs a built engine that speaks the router API:
 
     CASSIST_SYNTHETIC_PLAYER=/path/to/cassist-engine python -B -m \\
         custom_components.cassist.tests.test_real_engine
 
-Without it every test here is reported as skipped, and nothing of this is proven.
-One computer, loopback, no sound card, no frontend. One more test uses the real
-ffmpeg, which must be installed, and checks what the sound card would get.
+Without it this ends with an error, and nothing of this is proven.
+WRITTEN BEFORE SUCH AN ENGINE EXISTED, so nobody has seen these tests pass. What they
+assume of its test home stands in one place, ``HOME`` in real_engine.py.
+One computer, loopback, no speaker, no frontend. One more test uses the real
+ffmpeg, which must be installed, and checks what a speaker would get.
 """
 
 import asyncio
@@ -16,6 +18,10 @@ import os
 import time
 import unittest
 
+from homeassistant.config_entries import SOURCE_USER
+from homeassistant.data_entry_flow import FlowResultType
+
+from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.tests import (
     test_end_to_end,
     test_interruptions,
@@ -23,17 +29,18 @@ from custom_components.cassist.tests import (
     test_unreadable_file,
 )
 from custom_components.cassist.tests.real_engine import (
-    ALBUM,
+    HOME,
     LIMIT,
     VARIABLE,
     RealEngine,
     SoundEngine,
 )
+from custom_components.cassist.tests.router_scenes import Scenes
 
 DONE = "CASSIST_HA_REAL_PLAYER_OK"
-MINIMUM = 37
+MINIMUM = 40
 RESULT = "CASSIST_REAL_PLAYER_RESULT"  # names a file for the two numbers
-# Only the fake engine can do what these need. Every other test runs here too,
+# Only a made-up engine can do what these need. Every other test runs here too,
 # also one that is added later.
 FAKE_ONLY = {
     "a reply that is lost": {"test_a_lost_pairing_leaves_a_repair_until_it_is_done"},
@@ -41,6 +48,7 @@ FAKE_ONLY = {
     "a moment inside the engine": {
         "test_while_a_command_is_open", "test_while_a_command_is_open_just_after_pairing_again",
         "test_while_the_answer_is_on_its_way", "test_while_the_player_is_opened",
+        "test_a_lost_answer_is_found_after_the_break",
     },
     "503 right after pairing": {
         "test_at_paired_but_not_connected", "test_while_pairing_again", "test_try_again_twice_adds_one_player",
@@ -51,12 +59,14 @@ FAKE_ONLY = {
 }
 
 
-@unittest.skipUnless(os.environ.get(VARIABLE), f"NOT RUN: {VARIABLE} names no engine")
+def setUpModule():
+    """Without an engine this is an error, whoever starts it. "OK, all skipped" would look like a pass."""
+    if not os.environ.get(VARIABLE):
+        raise RuntimeError(f"NOT RUN, SO NOTHING IS PROVEN: {VARIABLE} names no engine")
+
+
 class RealPlayer:
     """What differs with the real player, and nothing else."""
-
-    after_stop = "working"  # it forgets the skipped files, too
-    allowed_again = "stop"  # nothing is left that could be paused
 
     def make_engine(self):
         return RealEngine()
@@ -94,27 +104,15 @@ class RealPlayer:
         self.engine.forget_pairings()
 
     async def play(self):
-        """Its owner starts a folder with a bad file; nobody tells us but the player."""
-        await asyncio.to_thread(self.engine.owner, "play", ALBUM)
-        await self.until(lambda: self.state() == "playing")
-        await self.shows("skipped")
+        """Somebody chooses a folder with a bad file; the engine tells what it skipped."""
+        root = (await self.call("browse_media", response=True))[test_end_to_end.PLAYER]
+        album = next(child for child in root.children if child.can_expand)
+        await self.call("play_media", media_content_id=album.media_content_id, media_content_type=album.media_content_type)
+        await self.until(lambda: self.state() == "playing" and self.shown("skipped_count"))
+        self.engine.requests.clear()  # the tests count what comes after it
 
-    async def block(self):
-        """The player hangs for longer than a command may take, and then goes on."""
-        shown = self.hass.states.get(test_end_to_end.PLAYER).attributes
-        title = shown["media_title"]
-        # After the last track there is no title to wait for.
-        self.assertLess(shown["queue_position"], shown["queue_length"])
-        # The client gives up after 5 s. From 10 s on the player would end the watch.
-        self.engine.freeze()
-        try:
-            await self.refused("command_unconfirmed", "media_next_track")
-        finally:
-            self.engine.thaw()
-        await self.shows("unconfirmed")
-        # It did take effect, late, as the text says it may.
-        await self.until(lambda: self.hass.states.get(test_end_to_end.PLAYER).attributes.get("media_title")
-                         not in (None, title))
+    def shown(self, name):
+        return self.hass.states.get(test_end_to_end.PLAYER).attributes.get(name)
 
 
 def _with_real_player(name, case):
@@ -134,9 +132,6 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
 
     def make_engine(self):
         return SoundEngine()
-
-    def shown(self, name):
-        return self.hass.states.get(test_end_to_end.PLAYER).attributes.get(name)
 
     def names(self):
         return tuple(self.shown(name) for name in ("media_title", "media_artist", "media_album_name"))
@@ -164,9 +159,9 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
             await self.call("media_pause")
             await self.until(lambda: self.state() == "paused")
             await self.until(lambda: engine.sound()[-20:] == [0] * 20)
-            status, so_far = engine.status(), heard(pitch)
-            self.assertEqual(status["state"], "paused")
-            self.assertAlmostEqual(so_far, status["renderedPositionMs"] / 1000, delta=near)
+            so_far = heard(pitch)
+            # Home Assistant shows whole seconds.
+            self.assertAlmostEqual(so_far, self.shown("media_position"), delta=near + 1)
             return so_far
 
         # The first one: a pause sends silence, and nothing is lost or heard twice.
@@ -195,7 +190,6 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         # It goes on by itself, to the end of the folder.
         await self.until(lambda: self.shown("media_title") == names[2])
         self.assertEqual(self.names(), (names[2], None, None))
-        await self.until(lambda: engine.status()["state"] == "stopped")
         await self.until(lambda: self.state() == "idle")
         pieces = engine.sound()
         lengths = {
@@ -207,34 +201,20 @@ class SoundTest(RealPlayer, test_end_to_end.WholeCase):
         if faults := engine.faults(pieces, lengths, silence=engine.seconds(pieces[:at], 0) + 5):
             engine.keep()
             self.fail("\n".join([*faults, engine.around(pieces, lengths)]))
-        self.assertEqual(self.sent(), ["play", "pause", "resume", "pause", "resume", "next", "pause", "seek", "resume"])
-        self.assertIsNone(engine.status()["error"])
-        _, starts, sockets, limited, *_ = engine._notes()
-        self.assertEqual((sockets, limited), (0, starts))  # each time with its limits
+        self.assertEqual(
+            self.sent(), ["playHere", "pause", "resume", "pause", "resume", "next", "pause", "seek", "resume"])
 
 
 class VolumeTest(RealPlayer, test_end_to_end.WholeCase):
-    """The slider and the player's own command line show the same value."""
+    """The slider."""
 
-    def level(self):
-        return self.hass.states.get(test_end_to_end.PLAYER).attributes.get("volume_level")
-
-    def kept(self):
-        """The player names its volume only if it is not full."""
-        return self.engine.status().get("volume", 100)
-
-    async def test_volume_both_ways(self):
+    async def test_a_wheel_sends_few_messages(self):
         await self.pair()
-        self.assertEqual((self.state(), self.level(), self.kept()), ("idle", 1.0, 100))
-        await asyncio.to_thread(self.engine.owner, "volume", "40")
-        await self.until(lambda: self.level() == 0.4)
         await self.call("volume_set", volume_level=0.25)
-        self.assertEqual(self.kept(), 25)
-        await self.until(lambda: self.level() == 0.25)
-
+        await self.until(lambda: self.shown("volume_level") == 0.25)
         # A mouse wheel: 100 calls in about two seconds, on one connection.
         self.time.advance(5)
-        upgrades, before = self.engine.upgrades, len(self.engine.commands)
+        upgrades, before = self.engine.upgrades, len(self.engine.requests)
         turns = []
         for step in range(100):
             turns.append(asyncio.create_task(self.call("volume_set", volume_level=(step % 60) / 100)))
@@ -245,60 +225,55 @@ class VolumeTest(RealPlayer, test_end_to_end.WholeCase):
             await asyncio.sleep(0.02)
             self.time.advance(0.02)
         await asyncio.gather(*turns)
-        self.assertEqual(self.kept(), 39)
-        await self.until(lambda: self.level() == 0.39)
+        await self.until(lambda: self.shown("volume_level") == 0.39)
         self.assertEqual(self.engine.upgrades, upgrades)
-        sent = self.engine.commands[before:]
+        sent = self.engine.requests[before:]
         self.assertTrue(1 < len(sent) <= 20, len(sent))
-        self.assertEqual(sent[-1], {"kind": "volume", "percent": 39})
-
-        # It outlasts a restart of the player.
-        await self.engine.restart()
-        await self.until(lambda: self.state() == "unavailable")
-        await self.shows("working")
-        self.assertEqual((self.level(), self.kept()), (0.39, 39))
+        self.assertEqual(sent[-1][1]["percent"], 39)
 
 
 class ModesTest(RealPlayer, test_end_to_end.WholeCase):
-    """Repeat and shuffle, from Home Assistant and from the player's own command line."""
+    """Repeat and shuffle."""
 
-    def shown(self):
-        state = self.hass.states.get(test_end_to_end.PLAYER).attributes
-        return state.get("repeat"), state.get("shuffle")
-
-    def kept(self):
-        """The player names each only if it is on."""
-        status = self.engine.status()
-        return status.get("repeat", "off"), status.get("shuffle", False)
-
-    async def test_modes_both_ways(self):
+    async def test_modes(self):
         await self.pair()
-        self.assertEqual((self.state(), self.shown(), self.kept()), ("idle", ("off", False), ("off", False)))
-        await asyncio.to_thread(self.engine.owner, "repeat", "all")
-        await self.until(lambda: self.shown() == ("all", False))
         await self.play()
-        queue = self.hass.states.get(test_end_to_end.PLAYER).attributes["queue_length"]
+        length = self.shown("queue_length")
         await self.call("shuffle_set", person=False, shuffle=True)
         await self.call("repeat_set", repeat="one")
-        self.assertEqual(self.kept(), ("one", True))
-        await self.until(lambda: self.shown() == ("one", True))
+        await self.until(lambda: (self.shown("repeat"), self.shown("shuffle")) == ("one", True))
         # What plays goes on, and is now the first of the folder.
-        state = self.hass.states.get(test_end_to_end.PLAYER)
-        self.assertEqual((state.state, state.attributes["queue_position"], state.attributes["queue_length"]),
-                         ("playing", 1, queue))
-        # Both stay through a stop, and end with the player.
+        self.assertEqual((self.state(), self.shown("queue_position"), self.shown("queue_length")), ("playing", 1, length))
+        # Both stay through a stop.
         await self.call("media_stop")
         await self.until(lambda: self.state() == "idle")
-        self.assertEqual(self.shown(), ("one", True))
-        await self.engine.restart()
-        await self.until(lambda: self.state() == "unavailable")
-        await self.shows("working")
-        self.assertEqual((self.shown(), self.kept()), (("off", False), ("off", False)))
+        self.assertEqual((self.shown("repeat"), self.shown("shuffle")), ("one", True))
+
+
+class RealScenes(Scenes, unittest.IsolatedAsyncioTestCase):
+    """The scenes with two rooms, which test_scenes_with_fake_engine.py runs with a made-up engine."""
+
+    KITCHEN, LIVING, LIVE = HOME
+
+    async def begin(self):
+        self.engine = await self.enterAsyncContext(RealEngine())
+        flows = self.hass.config_entries.flow
+        form = await flows.async_init(DOMAIN, context={"source": SOURCE_USER})
+        result = await flows.async_configure(
+            form["flow_id"], {"address": self.engine.origin, "code": self.engine.code()})
+        if result["type"] is FlowResultType.SHOW_PROGRESS:
+            await self.hass.async_block_till_done()
+            result = await flows.async_configure(form["flow_id"])
+        self.assertIs(result["type"], FlowResultType.CREATE_ENTRY)
+        return result["result"]
+
+    async def cut(self):
+        await self.engine.drop()
 
 
 def main():
     if not os.environ.get(VARIABLE):
-        raise SystemExit(f"NOT RUN: {VARIABLE} names no engine")
+        raise SystemExit(f"NOT RUN, SO NOTHING IS PROVEN: {VARIABLE} names no engine")
     suite = unittest.defaultTestLoader.loadTestsFromName(__name__ if __name__ != "__main__" else
                                                         "custom_components.cassist.tests.test_real_engine")
     result = unittest.TextTestRunner(verbosity=2).run(suite)

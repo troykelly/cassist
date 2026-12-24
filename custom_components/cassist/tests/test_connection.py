@@ -65,7 +65,7 @@ class ConnectionTest(RouterCase):
         await self.live()
         self.time.advance(20 * 86400)
         await self.idle()
-        self.assertEqual((self.links, self.engine.commands), (1, []))
+        self.assertEqual((self.links, self.engine.requests), (1, []))
         self.assertEqual(self.waits(), [])
 
     async def test_delays_grow_to_a_cap_with_a_random_part(self):
@@ -348,7 +348,7 @@ class ConnectionTest(RouterCase):
                 self.time.advance(live_for)
                 await self.idle()
                 with self.newer_player():
-                    await self.engine.publish(self.engine.snapshot)
+                    await self.news()
                     await self.until(lambda access=access: player.access is access)
                 self.assertEqual((await self.retry_delay(), self.issues()), (delay, {"update_needed"}))
                 self.time.advance(delay)

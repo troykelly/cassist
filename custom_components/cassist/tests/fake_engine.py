@@ -1,53 +1,23 @@
-"""A fake engine with a local player, over real loopback TLS and WebSocket.
+"""What every made-up engine here has: loopback TLS, pairing, the upgrade and the stream.
 
-It proves a client against the contract in ``api/app-wire``, NOT against the
-real engine. Its messages are the contract's own examples, and it checks each
-client message against the valid client examples. No Home Assistant import.
-
-    async with FakeEngine() as engine:
-        link = await open_link(engine.credentials(), events)
-        await link.watch()
-        await engine.publish(engine.example("watchEvent", "A bad file was skipped")["snapshot"])
-        await engine.settled()                      # the client acknowledged it
-        engine.answer({"outcome": "rejected", "reason": "stale_track"}, {"code": "forbidden"}, None)
+It proves a client against ``api/v1`` and ``api/app-wire``, NOT against the real
+engine. No Home Assistant import. What a router says is in ``fake_router.py``; by
+itself this one knows no request, like an engine from before the router.
 
 Set these at any time; they apply from the next request:
 
 - ``pairing``: accept, refuse, lose_reply (it did pair), busy.
 - ``upgrade``: accept, no_echo, double_echo, 401, 429, 503, hang.
-- ``echo``: the value of the echoed header.
-- ``volume``: 0 to 100, if the engine echoes the offer of ``player-volume.md``. None,
-  as at first, is an engine without it. ``volume_echoes``: how often it echoes.
-- ``tags``: null or an object, once ``tags_known`` says that it echoes the offer of
-  ``player-tags.md``.
-- ``preparing``: the same for ``player-preparing.md``, once ``preparing_known``.
-- ``modes``: an object, if it echoes the offer of ``player-modes.md``. None: it does not.
 - ``retry_after``: seconds in a 429 or 503. ``right``: control, read, none.
-- ``snapshot``: what the next watch starts with; ``publish()`` replaces it.
-- ``folders``: result bodies per folder ID, and None for the root. A cursor
-  works as in the contract. ``{"code": ...}`` instead of a body is an error,
-  and None is storage that hangs until ``release_browse()``.
-
-As in the contract, a command counts for its controller until the player has
-answered it, also on a new connection. Until then only a ``stop`` is taken:
-
-- ``HOLD``: the player has not answered; ``release()`` lets it. A ``play`` waits
-  for storage instead, so a ``stop`` or a lost connection drops it. Its storage
-  call stays, and refuses another ``play``, until ``release()``.
-- ``{"outcome": "unknown"}``: the same, but this reply is sent at once.
-- None: the player has answered, but the reply is lost.
-- A ``stop`` behind an unanswered command is answered after ``release()``.
 
 Like the engine, it counts in windows of ``limit_seconds`` (1). A window starts with
 the first message after the last window is over. A connection that sends more than
 ``message_limit`` messages (32) in one is cut without a close frame, and the last
-message is not carried out; this is a fault too. More than ``browse_limit`` browse
-requests (24) get ``rate_limited``, and their cursors stay valid.
+message is not carried out; this is a fault too.
 
 There are no deadlines: nothing is dropped only because time passes.
 
-Read these: ``commands`` (the body of every command that arrived, also of a
-refused one), ``upgrades`` (attempts), ``connections`` (open now), ``pairings``
+Read these: ``upgrades`` (attempts), ``connections`` (open now), ``pairings``
 (requests that arrived), ``watching``, ``faults``.
 
 If the client breaks the contract, the fake notes it in ``faults``, cuts the
@@ -58,13 +28,10 @@ test that does this on purpose clears ``faults``.
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
-import re
 import secrets
 import time
-from pathlib import Path
 from typing import Self
 
 import h11
@@ -82,87 +49,21 @@ from .loopback_fixture import (
     standard_key,
 )
 
-EXAMPLES = json.loads(
-    (Path(__file__).resolve().parents[3] / "api/app-wire/local-player.examples.json").read_text(encoding="utf-8"),
-)
-HOLD = object()  # answer(HOLD): the player does not answer until release()
+HOLD = object()  # answer(HOLD): no answer until release()
 
-_ID = re.compile(r"[A-Za-z0-9_-]{21}[AQgw]")
-_RANGES = {
-    "id": (1, 2**32 - 1), "timeoutMs": (1, 5000), "sequence": (0, 2**32 - 1),
-    "positionMs": (0, 604_800_000), "trackInstance": (1, 2**53 - 1),
-}
 _WAIT = 2
-
-
-def matches(example, value, key=None) -> bool:
-    """Whether a client frame has the shape of a valid example."""
-    if isinstance(example, dict):
-        return (
-            isinstance(value, dict) and value.keys() == example.keys()
-            and all(matches(example[name], value[name], name) for name in example)
-        )
-    if type(example) is int:
-        low, high = _RANGES[key]
-        return type(value) is int and low <= value <= high
-    if _ID.fullmatch(example):
-        return isinstance(value, str) and _ID.fullmatch(value) is not None
-    return value == example
-
-
-def client_frame(value) -> str | None:
-    """The name of the client message in the contract, or None if it is not valid."""
-    for name, group in EXAMPLES.items():
-        if group["sender"] == "client" and any(matches(case["frame"], value) for case in group["valid"]):
-            return name
-    return None
-
-
-def _sets_volume(value) -> bool:
-    """Whether this is a valid command of ``player-volume.md``."""
-    body = value.get("body")
-    if not (isinstance(body, dict) and body.keys() == {"kind", "percent"} and body["kind"] == "volume"):
-        return False
-    percent = body["percent"]
-    return type(percent) is int and 0 <= percent <= 100 and client_frame(value | {"body": {"kind": "stop"}}) == "commandRequest"
-
-
-def _cancels(value) -> bool:
-    """Whether this is a valid command of ``player-preparing.md``."""
-    stop = value | {"body": {"kind": "stop"}}
-    return value.get("body") == {"kind": "cancelPreparing"} and client_frame(stop) == "commandRequest"
-
-
-def _sets_mode(value) -> bool:
-    """Whether this is a valid command of ``player-modes.md``."""
-    body = value.get("body")
-    repeats = body in [{"kind": "repeat", "mode": mode} for mode in ("off", "all", "one")]
-    shuffles = isinstance(body, dict) and body.keys() == {"kind", "on"} and body["kind"] == "shuffle" and type(body["on"]) is bool
-    return (repeats or shuffles) and client_frame(value | {"body": {"kind": "stop"}}) == "commandRequest"
 
 
 class _Fault(Exception):
     """The client broke the contract."""
 
 
-class _Held:
-    """A command that counts for its controller; no connection: nobody waits."""
-
-    def __init__(self, connection, number: int, kind: str, reply) -> None:
-        self.connection, self.number, self.kind, self.reply = connection, number, kind, reply
-
-
 class _Connection:
     def __init__(self, writer, wire, token) -> None:
         self.writer, self.wire, self.token = writer, wire, token
-        self.player = self.volume = self.tags = self.preparing = self.modes = False
         self.last_id = 0
         self.watch: str | None = None
-        self.old_watches: set[str] = set()
         self.sequence = 0
-        self.waiting = self.dirty = False  # for an acknowledgement; a newer snapshot
-        self.timer: asyncio.TimerHandle | None = None
-        self.cursors: dict[str, tuple[str | None, int]] = {}
         self.browse_window, self.browses = 0.0, 0
 
     async def send(self, value) -> None:
@@ -172,11 +73,6 @@ class _Connection:
             await self.writer.drain()
         except (OSError, ProtocolError):
             self.writer.transport.abort()
-
-    def stop_timer(self) -> None:
-        if self.timer is not None:
-            self.timer.cancel()
-            self.timer = None
 
 
 class FakeEngine:
@@ -191,34 +87,14 @@ class FakeEngine:
         self.origin = ""
         self.pairing = self.upgrade = "accept"
         self.right = "control"
-        self.echo = b"1"
-        self.volume: int | None = None
-        self.volume_echoes = 1
-        self.tags_known = False
-        self.tags: dict | None = None
-        self.preparing_known = False
-        self.modes: dict | None = None
         self.is_router = False  # see fake_router.py
-        self.preparing: dict | None = None
         self.retry_after = 1
-        self.acknowledge_seconds = 10
         self.message_limit = 32
         self.browse_limit = 24
         self.limit_seconds: float = 1
-        self.snapshot = self.example("watchResult", "Nothing playing")["body"]["snapshot"]
-        first = self.example("browseResult", "First page of the root")["body"]
-        last = copy.deepcopy(first) | {"nextCursor": None}
-        last["items"] = [{"id": "U" * 21 + "A", "kind": "track", "title": "02 Synthetic tone"}]
-        folder = self.example("browseResult", "An empty folder")["body"]
-        self.folders: dict[str | None, list[dict | None]] = {None: [first, last], folder["id"]: [folder]}
-        self.commands: list[dict] = []
         self.faults: list[str] = []
         self.upgrades = self.pairings = 0
         self._answers: list = []
-        # Per bearer, so that they outlive a connection.
-        self._player: dict[str, list[_Held]] = {}
-        self._storage: dict[str, _Held] = {}
-        self._browsing: set[str] = set()
         self._grants: set[str] = set()
         self._tokens: set[str] = set()
         self._open: list[_Connection] = []
@@ -253,11 +129,6 @@ class FakeEngine:
     def watching(self) -> bool:
         return any(connection.watch for connection in self._open)
 
-    def example(self, name: str, note: str) -> dict:
-        """A copy of one frame of the contract, valid or invalid, by its note."""
-        group = EXAMPLES[name]
-        return next(copy.deepcopy(c["frame"]) for c in group["valid"] + group["invalid"] if c["note"] == note)
-
     def code(self, *, origin: str | None = None, pin: str | None = None) -> str:
         """A new one-time code, as ``player pair`` prints it."""
         grant = b64(secrets.token_bytes(32))
@@ -276,38 +147,8 @@ class FakeEngine:
         )
 
     def answer(self, *replies) -> None:
-        """Set the replies to the next commands; after them, ``accepted`` again.
-
-        A result body, ``{"code": ...}`` for a base error, None or ``HOLD``: see
-        the module text.
-        """
+        """Set what happens to the next requests; see the module text of the subclass."""
         self._answers.extend(replies)
-
-    async def release(self, reply: dict | None = None) -> None:
-        """Let the player, or storage, finish the one command that it works on."""
-        waiting = [(token, None) for token in self._storage] + [(t, q) for t, q in self._player.items() if q]
-        if len(waiting) != 1:
-            raise AssertionError(f"expected one waiting command, not {len(waiting)}")
-        token, queue = waiting[0]
-        held = queue.pop(0) if queue else self._storage.pop(token)
-        await self._give(held, reply or {"outcome": "accepted"})
-        await self._work(token)
-
-    def release_browse(self) -> None:
-        """Let hanging storage finish; its late listing is dropped."""
-        self._browsing.clear()
-
-    async def publish(self, snapshot: dict) -> None:
-        """Set the snapshot, and send it once the client has acknowledged the last."""
-        self.snapshot = copy.deepcopy(snapshot)
-        for connection in self._open:
-            if connection.watch:
-                connection.dirty = True
-                await self._send_event(connection)
-
-    async def end_watch(self, code: str) -> None:
-        for connection in self._open:
-            await self._end(connection, code)
 
     async def send_raw(self, frame: dict | str) -> None:
         """Send any frame, also one that breaks the contract."""
@@ -323,15 +164,8 @@ class FakeEngine:
         """Cut all connections and come back as a new instance at the same address."""
         await self.drop()
         self.instance = b64(secrets.token_bytes(16))
-        self._player.clear()
-        self._storage.clear()
-        self._browsing.clear()
         if not keep_pairings:
             self._tokens.clear()
-
-    async def settled(self) -> None:
-        """Wait until the client has acknowledged the newest snapshot."""
-        await self.until(lambda: self.watching and not any(c.waiting or c.dirty for c in self._open))
 
     async def until(self, condition) -> None:
         """Wait until something that this fake can see is true, at most 2 s."""
@@ -432,15 +266,6 @@ class FakeEngine:
         self._need(not {b"cookie", b"origin"} & set(names), "forbidden header")
         self._need(names.count(b"authorization") == 1, "one bearer is needed")
         token = dict(fields)[b"authorization"].removeprefix(b"Bearer ").decode("ascii")
-        offered = [value for name, value in fields if name == b"cassist-local-player"] == [b"1"]
-        volume = offered and self.volume is not None and [
-            value for name, value in fields if name == b"cassist-player-volume"] == [b"1"]
-        tags = offered and self.tags_known and [
-            value for name, value in fields if name == b"cassist-player-tags"] == [b"1"]
-        preparing = offered and self.preparing_known and [
-            value for name, value in fields if name == b"cassist-player-preparing"] == [b"1"]
-        modes = offered and self.modes is not None and [
-            value for name, value in fields if name == b"cassist-player-modes"] == [b"1"]
         router = self.is_router and [value for name, value in fields if name == b"cassist-router"] == [b"1"]
         self.upgrades += 1
         self._changed.set()
@@ -460,16 +285,7 @@ class FakeEngine:
             await reader.read(1)
             return
         connection = _Connection(writer, wire, token)
-        connection.player = offered and self.upgrade == "accept"
-        echoes = {"no_echo": 0, "double_echo": 2}.get(self.upgrade, 1) if offered else 0
-        connection.tags, connection.preparing, connection.modes = tags, preparing, modes
-        connection.volume = volume and self.volume_echoes == 1
         writer.write(wire.send(events.AcceptConnection(subprotocol="cassist.app.v1", extra_headers=[
-            *[(b"Cassist-Local-Player", self.echo)] * echoes,
-            *[(b"Cassist-Player-Volume", b"1")] * (self.volume_echoes if volume else 0),
-            *[(b"Cassist-Player-Tags", b"1")] * tags,
-            *[(b"Cassist-Player-Preparing", b"1")] * preparing,
-            *[(b"Cassist-Player-Modes", b"1")] * modes,
             *[(b"Cassist-Router", b"1")] * (router and {"no_echo": 0, "double_echo": 2}.get(self.upgrade, 1)),
         ])))
         self._open.append(connection)
@@ -478,15 +294,11 @@ class FakeEngine:
             await connection.send({
                 "type": "hello", "version": 1, "engineInstance": self.instance,
                 "connectionId": b64(secrets.token_bytes(16)), "binding": "direct_tls",
-                "maxInFlight": 4 if connection.player else 1,
+                "maxInFlight": 4,
             })
             await self._read(reader, connection)
         finally:
-            connection.stop_timer()
             self._open.remove(connection)
-            play = self._storage.get(token)
-            if play is not None and play.connection is connection:
-                play.connection = None
 
     async def _read(self, reader, connection: _Connection) -> None:
         text = ""
@@ -516,186 +328,7 @@ class FakeEngine:
     # Messages
 
     async def _message(self, connection: _Connection, value: dict) -> None:
-        extra = (
-            (connection.volume and _sets_volume(value)) or (connection.preparing and _cancels(value))
-            or (connection.modes and _sets_mode(value))
-        )
-        name = "commandRequest" if extra else client_frame(value)
-        self._need(name is not None, "not a valid client message")
-        self._need(connection.player, "the player was not negotiated")
-        if name == "watchAck":
-            await self._acknowledge(connection, value)
-        elif name == "watchClose":
-            if value["watchId"] == connection.watch:
-                self._retire(connection)
-            else:
-                self._need(value["watchId"] in connection.old_watches, "closed an unknown watch")
-        else:
-            number = value["id"]
-            self._need(number > connection.last_id, "request ID does not rise")
-            connection.last_id = number
-            handler = {
-                "watchRequest": self._watch, "commandRequest": self._command, "browseRequest": self._browse,
-            }[name]
-            await handler(connection, number, value["body"])
-
-    async def _watch(self, connection: _Connection, number: int, _body: dict) -> None:
-        if self.right == "none":
-            await self._respond(connection, number, {"code": "not_found"})
-        elif connection.watch:
-            await self._respond(connection, number, {"code": "rate_limited"})
-        else:
-            connection.watch = b64(secrets.token_bytes(16))
-            connection.sequence = 0
-            connection.dirty = False
-            self._expect(connection)
-            await self._respond(connection, number, {
-                "watchId": connection.watch, "sequence": 0, "snapshot": self._shown_to(connection),
-            })
-
-    async def _acknowledge(self, connection: _Connection, value: dict) -> None:
-        if value["watchId"] != connection.watch:
-            self._need(value["watchId"] in connection.old_watches, "acknowledged an unknown watch")
-            return
-        self._need(
-            connection.waiting and value["sequence"] == connection.sequence, "acknowledged another snapshot",
-        )
-        connection.waiting = False
-        connection.stop_timer()
-        await self._send_event(connection)
-
-    async def _send_event(self, connection: _Connection) -> None:
-        if connection.dirty and not connection.waiting:
-            connection.dirty = False
-            connection.sequence += 1
-            self._expect(connection)
-            await connection.send({
-                "type": "watchEvent", "watchId": connection.watch, "sequence": connection.sequence,
-                "snapshot": self._shown_to(connection),
-            })
-
-    def _expect(self, connection: _Connection) -> None:
-        connection.waiting = True
-        connection.timer = asyncio.get_running_loop().call_later(
-            self.acknowledge_seconds, self._late, connection,
-        )
-
-    def _late(self, connection: _Connection) -> None:
-        self.faults.append("a snapshot was not acknowledged in time")
-        task = asyncio.ensure_future(self._end(connection, "resync_required"))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-
-    async def _end(self, connection: _Connection, code: str) -> None:
-        if connection.watch:
-            watch = connection.watch
-            self._retire(connection)
-            await connection.send({"type": "watchEnd", "watchId": watch, "code": code})
-
-    @staticmethod
-    def _retire(connection: _Connection) -> None:
-        connection.old_watches.add(connection.watch)
-        connection.watch = None
-        connection.waiting = connection.dirty = False
-        connection.stop_timer()
-
-    def _seen(self) -> dict:
-        return self.snapshot | {"controlAllowed": self.right == "control"}
-
-    def _shown_to(self, connection: _Connection) -> dict:
-        extras = {"volume": self.volume} if connection.volume else {}
-        if connection.tags:
-            extras["tags"] = self.tags if self.snapshot["track"] else None
-        if connection.preparing:
-            extras["preparing"] = self.preparing
-        if connection.modes:
-            extras["modes"] = self.modes
-        return self._seen() | extras
-
-    async def _command(self, connection: _Connection, number: int, body: dict) -> None:
-        self.commands.append(body)
-        stop = body["kind"] == "stop"
-        if self.right != "control":
-            await self._respond(connection, number, {"code": "not_found" if self.right == "none" else "forbidden"})
-            return
-        queue = self._player.setdefault(connection.token, [])
-        play = self._storage.get(connection.token)
-        waiting = play is not None and play.connection is not None
-        if stop:
-            if waiting:  # The drop comes first and stands on its own.
-                await self._give(play, {"code": "cancelled"})
-                play.connection = None
-            refused = sum(held.kind == "stop" and held.connection is connection for held in queue) >= 2
-        else:
-            refused = bool(queue) or waiting or (play is not None and body["kind"] == "play")
-        if refused:
-            await self._respond(connection, number, {"code": "rate_limited"})
-            return
-        reply = self._answers.pop(0) if self._answers else {"outcome": "accepted"}
-        held = _Held(connection, number, body["kind"], reply)
-        if reply is HOLD and held.kind == "play":
-            self._storage[connection.token] = held
-        else:
-            queue.append(held)
-            await self._work(connection.token)
-
-    async def _work(self, token: str) -> None:
-        """The player takes one command after the other, up to one it is stuck on."""
-        queue = self._player.get(token, [])
-        while queue and queue[0].reply is not HOLD:
-            held = queue[0]
-            reply, held.reply = held.reply, HOLD
-            await self._give(held, reply)
-            if reply == {"outcome": "unknown"}:
-                held.connection = None
-                return
-            queue.pop(0)
-
-    async def _give(self, held: _Held, reply: dict | None) -> None:
-        if reply is not None and held.connection in self._open:
-            await self._respond(held.connection, held.number, reply)
-
-    async def _browse(self, connection: _Connection, number: int, body: dict) -> None:
-        now = asyncio.get_running_loop().time()
-        if now - connection.browse_window >= self.limit_seconds:
-            connection.browse_window, connection.browses = now, 0
-        connection.browses += 1
-        if connection.browses > self.browse_limit:
-            await self._respond(connection, number, {"code": "rate_limited"})
-            return
-        if self.right == "none":
-            await self._respond(connection, number, {"code": "not_found"})
-            return
-        if connection.token in self._browsing:
-            await self._respond(connection, number, {"code": "rate_limited"})
-            return
-        asked = body.get("id")
-        root = self.folders.get(None)
-        folder = None if root and root[0] and asked == root[0].get("id") else asked
-        if "cursor" in body:
-            held = connection.cursors.get(body["cursor"])
-            if held is None or held[0] != folder:
-                await self._respond(connection, number, {"code": "cursor_expired"})
-                return
-            index = held[1]
-        else:  # A new listing ends all cursors of the one before.
-            connection.cursors.clear()
-            index = 0
-        pages = self.folders.get(folder)
-        reply = pages[index] if pages else {"code": "not_found"}
-        if reply is None:
-            self._browsing.add(connection.token)
-        else:
-            if reply.get("nextCursor"):
-                connection.cursors[reply["nextCursor"]] = (folder, index + 1)
-            await self._respond(connection, number, reply)
-
-    async def _respond(self, connection: _Connection, number: int, reply: dict) -> None:
-        if "code" in reply:
-            waits = {"retryAfterMs": 1000} if reply["code"] in ("rate_limited", "unavailable") else {}
-            await connection.send({"type": "error", "id": number} | waits | reply)
-        else:
-            await connection.send({"type": "result", "id": number, "body": reply})
+        raise _Fault("this engine knows no requests")
 
     @staticmethod
     def _need(condition: bool, fault: str) -> None:

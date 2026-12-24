@@ -26,7 +26,7 @@ from custom_components import cassist
 from custom_components.cassist import _router_link, _router_runtime, runtime
 from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.storage import PairingFile
-from custom_components.cassist.tests.fake_engine import FakeEngine
+from custom_components.cassist.tests.fake_router import FakeRouter
 
 DAY = 86400
 NAME = "Synthetic player"
@@ -80,7 +80,7 @@ class EntryVersion(ConfigFlow):
 
 class RuntimeCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.engine = await self.enterAsyncContext(FakeEngine())
+        self.engine = await self.enterAsyncContext(FakeRouter())
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.hass = HomeAssistant(temporary)
         self.addAsyncCleanup(self.hass.async_stop, force=True)

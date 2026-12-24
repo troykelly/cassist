@@ -407,15 +407,22 @@ Home Assistant takes the icon and logo from `custom_components/cassist/brand/`.
 the receiver, two of them made brighter. They are the project's own drawing, under the same licence as the
 integration. The word is set in Liberation Sans Bold; no font file is included.
 
-`test_real_engine.py` runs 34 of the end-to-end tests once more against the real
-player. Two more set the volume, and repeat and shuffle, from both sides, and one plays real FLAC and MP3 files
-through the installed `/usr/bin/ffmpeg`, checks what the sound card would get, and that the
-names in the files are shown. The check above builds no
-engine, so it only says that they did not run. The
-[hosted check with the real player](../.github/workflows/ha-real-player.yml) builds one
-and runs them on both Core versions, for every change of the engine, the app protocol or
-the integration. It fails if they cannot start, if one is skipped or if there are too few.
-With a built engine, run them by hand from the top of the checkout:
+**Rooms and groups in Home Assistant are proven only against made-up engines so far.** No
+engine speaks the router API yet. `test_real_engine.py` is the test that must change that:
+it runs 31 of the end-to-end tests against the real engine, and the six scenes with two rooms.
+Two more set the volume, and repeat and shuffle, and one plays real FLAC and MP3 files through the
+installed `/usr/bin/ffmpeg`, checks what a speaker would get, and that the names in the files
+are shown. It was written before such an engine existed, so nobody has seen it pass.
+Without an engine it ends with an error, whoever starts it: tests that did not run
+never count as passed. The check above builds no engine and says so.
+
+It needs an engine built with the cargo feature `test-kinds`, which is planned: rooms without a
+speaker that play at normal speed and write down what they would send. A release has no such
+rooms, so even then it proves Home Assistant against the engine's own code, not the program
+that people get, and no speaker. The
+[hosted check](../.github/workflows/ha-real-player.yml) still builds an engine without that
+feature, so on this version it can only fail; it is required, and that keeps this from landing too early.
+By hand, from the top of the checkout:
 
 ```sh
 CASSIST_SYNTHETIC_PLAYER=/path/to/cassist-engine \
@@ -423,10 +430,8 @@ CASSIST_SYNTHETIC_PLAYER=/path/to/cassist-engine \
 ```
 
 It ends with `CASSIST_HA_REAL_PLAYER_OK` and the number of tests, or with an error.
-It uses one computer, loopback, and stand-ins for the sound card and, in all but the one
-test, the decoder.
 The tests that need a lost reply, a refusal at will or a certain moment inside the
-engine stay with the fake engine; the file lists them.
+engine stay with a made-up engine; the file lists them.
 
 The manager fixture copies the unmodified hooks and client into a temporary
 config directory and writes its own private manifest and minimal flow there.

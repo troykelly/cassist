@@ -21,12 +21,17 @@ def tone(pitch, frames, start=0):
     return [round(4096 * math.sin(2 * math.pi * pitch * at / 48000)) for at in range(start, start + frames)]
 
 
-def read(samples):
-    """The pieces that the real reading makes of these samples; the card gets both channels."""
-    both = array.array("h", [one for one in samples for _ in range(2)])
+def recorded(samples):
+    """The recording of these samples; both channels get them."""
+    both = array.array("f", [one / 32768 for one in samples for _ in range(2)])
     if sys.byteorder == "big":
         both.byteswap()
-    raw, size = both.tobytes(), WINDOW * 4
+    return both.tobytes()
+
+
+def read(samples):
+    """The pieces that the real reading makes of these samples."""
+    raw, size = recorded(samples), WINDOW * SoundEngine._FRAME
     return [SoundEngine._pitch(SoundEngine, raw[at:at + size]) for at in range(0, len(raw) - size + 1, size)]
 
 
@@ -92,11 +97,13 @@ class SoundTest(unittest.TestCase):
         engine = object.__new__(SoundEngine)  # without a player
         engine.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         samples = tone(ONE, 4 * WINDOW) + tone(TWO, 4 * WINDOW) + tone(ONE, 2 * WINDOW) + tone(TWO, 5 * WINDOW // 2)
-        both = array.array("h", [one for one in samples for _ in range(2)])
-        if sys.byteorder == "big":
-            both.byteswap()
-        (engine.root / "heard").write_bytes(both.tobytes())
-        pieces = read(samples)
+        engine._pieces = []
+        self.assertEqual(engine.sound(), [])  # nothing has been recorded yet
+        raw = recorded(samples)
+        for part in (raw[:5 * WINDOW * SoundEngine._FRAME + 3], raw):  # it grows while it is read
+            (engine.root / "heard").write_bytes(part)
+            pieces = engine.sound()
+        self.assertEqual(pieces, read(samples))
         self.assertEqual(pieces, [ONE] * 4 + [TWO] * 4 + [ONE] * 2 + [TWO] * 2)
         text = engine.around(pieces, {ONE: (), TWO: ()})
         self.assertIn(f"0.35 s: {TWO}, 49 crossings, 0.0 to 50.0 ms", text)

@@ -242,7 +242,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         ((seen, pairing, connections),) = self.setups
         self.assertIs(seen, entry)
         self.assertEqual((pairing.watched, connections), (True, 0))
-        self.assertEqual((self.engine.pairings, self.engine.upgrades, self.engine.commands), (1, 1, []))
+        self.assertEqual((self.engine.pairings, self.engine.upgrades, self.engine.requests), (1, 1, []))
         self.issues.leftover.assert_not_called()
         # After a crash now, the entry proves that the attempt worked.
         self.assertEqual(await PairingFile(self.hass).leftovers({entry.data[CONF_PAIRING]}), [])

@@ -1,12 +1,15 @@
-"""The real player behind the interface that the end-to-end tests use.
+"""The real engine behind the interface that the end-to-end tests use.
 
-``CASSIST_SYNTHETIC_PLAYER`` names a built ``cassist-engine``. It runs as
-``player serve`` on loopback with a synthetic library. The decoder and the sound
-output are the stand-ins of engine/tests/local_player.rs, so nothing is heard.
+``CASSIST_SYNTHETIC_PLAYER`` names a ``cassist-engine`` that was built with the cargo
+feature ``test-kinds``: it has rooms without a speaker, which play at normal speed and
+can write down what they would send. It runs as ``player serve`` on loopback with a
+synthetic library, and the decoder is the stand-in of engine/tests/local_player.rs.
+So this proves Home Assistant against the engine's own code, not against the program
+that people get, and no speaker. No such engine exists yet: nobody has run this.
 
-The real player tells nobody what it received. So ``commands``, ``pairings`` and
+The real engine tells nobody what it received. So ``requests``, ``pairings`` and
 ``upgrades`` count what this side began to send, through wrappers that change
-nothing. What the player itself knows comes from its owner's commands.
+nothing. What the engine itself knows comes from its owner's commands.
 """
 
 import array
@@ -15,12 +18,10 @@ import base64
 import itertools
 import json
 import os
-import platform
 import re
 import shutil
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -29,11 +30,15 @@ from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
-from custom_components.cassist import _player_link, client
+from custom_components.cassist import _router_link, _stream, client
 
 VARIABLE = "CASSIST_SYNTHETIC_PLAYER"
 KEEP = "CASSIST_KEEP_SOUND"  # a folder; it gets the synthetic sound of a failed test
 LIMIT = 20
+# The home that a test build of a router engine shows: two rooms, and an input that is
+# always there. Only the cargo feature ``test-kinds`` has such rooms. That engine does not
+# exist yet, so nobody has tried it.
+HOME = ("Synthetic kitchen", "Synthetic living room", "Synthetic studio")
 TITLE = "02 Synthetic tone"
 ALBUM = "01 Synthetic album"
 _BROKEN = "not a track"
@@ -62,22 +67,6 @@ def _decoder():
     return text.replace(reads, f'{reads}exit 1 if $end eq "{_BROKEN}";\n')
 
 
-# Numbers of the kernel's calls, which Perl cannot look up: x86-64 and ARM64.
-_CALLS = {
-    "x86_64": {"PREAD": 17, "READ": 0, "MMAP": 9, "PPOLL": 271},
-    "aarch64": {"PREAD": 67, "READ": 63, "MMAP": 222, "PPOLL": 73},
-}
-_HEARD = 1 << 28  # bytes of sound; the file has holes, so it takes no such space
-
-
-def _output():
-    """The one that works with the limits of network control."""
-    text = _stand_in("CONFINED_APLAY").replace("HEARD", str(_HEARD))
-    for name, number in _CALLS[platform.machine()].items():  # PREAD first, as it holds READ
-        text = text.replace(name, str(number))
-    return text
-
-
 class RealEngine:
     def __init__(self):
         self.program = str(Path(os.environ[VARIABLE]).resolve(strict=True))
@@ -85,7 +74,7 @@ class RealEngine:
         # then every attempt to play fails.
         if Path(self.program).name != "cassist-engine":
             raise ValueError(f"{VARIABLE} must name a file called cassist-engine")
-        self.commands, self.codes, self._tokens = [], [], set()
+        self.requests, self.codes, self._tokens = [], [], set()
         self.pairings = self.upgrades = 0
         self.pin = None
         self._server = None
@@ -98,10 +87,11 @@ class RealEngine:
             for name in ("run", "state"):
                 (self.root / name).mkdir(mode=0o700)
             self.decoder = self._program("ffmpeg", _decoder())
-            self._program("aplay", _output())
-            for name, size in (("heard", _HEARD), ("notes", 4096)):
-                with (self.root / name).open("xb") as file:
-                    file.truncate(size)
+            kitchen, living, studio = HOME
+            (self.root / "home.json").write_text(json.dumps({
+                "outputs": [{"name": kitchen, "leadMs": 100, "record": str(self.root / "heard")},
+                            {"name": living, "leadMs": 100}],
+                "inputs": [{"name": studio, "hz": 440}]}), encoding="utf-8")
             album = self.root / "library" / ALBUM
             album.mkdir(parents=True)
             self._fill(album)
@@ -135,9 +125,6 @@ class RealEngine:
         for one in getattr(self, "_patches", ()):
             one.stop()
         clean = await self.stop()
-        # The decoder cannot write anything down, but it ends with its player.
-        stand_ins = self._notes()[8:]
-        await self.until(lambda: not any(Path(f"/proc/{pid}").exists() for pid in stand_ins))
         log = "".join(path.read_text(errors="replace") for path in self.root.glob("log.*"))
         for folder in (self.root / "state", self.root / "state/identity", self.root / "state/pairings"):
             if folder.exists():
@@ -149,15 +136,9 @@ class RealEngine:
         if not clean:
             raise AssertionError("the player did not end cleanly")
 
-    def _notes(self):
-        """What the output noted: bytes, starts, sockets, starts with limits; from the ninth on, its processes."""
-        notes = self.root / "notes"
-        numbers = struct.unpack("<512Q", notes.read_bytes()) if notes.exists() else (0,) * 512
-        return numbers[:8 + numbers[1]]
-
     def _watch_our_side(self):
         """Count connections, commands and tokens; change nothing."""
-        connect, receipt, command = client.open_pinned, client._receipt, _player_link.PlayerLink.command
+        connect, receipt, act = client.open_pinned, client._receipt, _router_link.RouterLink._act
 
         async def pairing(*arguments):
             self.pairings += 1
@@ -174,20 +155,17 @@ class RealEngine:
             self._tokens.add(credentials._token)
             return credentials
 
-        async def sending(link, one):
-            sent = {name: value for name, value in (
-                ("kind", one.kind), ("id", one.id), ("positionMs", one.position_ms),
-                ("trackInstance", one.track_instance), ("percent", one.percent),
-                ("mode", one.mode), ("on", one.on)) if value is not None}
-            self.commands.append(sent)
-            reply = await command(link, one)
-            if reply.outcome == "not_sent":
-                self.commands.remove(sent)
-            return reply
+        async def sending(link, action, *arguments):
+            sent = action.operation, dict(action.body)
+            self.requests.append(sent)
+            found = await act(link, action, *arguments)
+            if getattr(found, "code", None) == "not_sent":
+                self.requests.remove(sent)
+            return found
 
         patches = [
-            patch.object(client, "open_pinned", pairing), patch.object(_player_link, "open_pinned", upgrade),
-            patch.object(client, "_receipt", received), patch.object(_player_link.PlayerLink, "command", sending),
+            patch.object(client, "open_pinned", pairing), patch.object(_stream, "open_pinned", upgrade),
+            patch.object(client, "_receipt", received), patch.object(_router_link.RouterLink, "_act", sending),
         ]
         for one in patches:
             one.start()
@@ -202,8 +180,8 @@ class RealEngine:
             # From this thread: the kernel's promise is bound to it.
             self._server = subprocess.Popen(
                 [sys.executable, "-ISB", "-c", _LAUNCH, str(os.getpid()), self.program, "player", "serve",
-                 "--library", self.root / "library", "--device", "plughw:stub",
-                 "--ffmpeg", self.decoder, "--aplay", self.root / "aplay",
+                 "--library", self.root / "library", "--test-kinds", self.root / "home.json",
+                 "--ffmpeg", self.decoder,
                  "--lan-address", self.address, "--state", self.root / "state"],
                 env=self._environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
             )
@@ -320,6 +298,7 @@ class SoundEngine(RealEngine):
         (("artist", "Synthetic second artist"),), (), (),
     )
     _WINDOW = 2400  # frames, 50 ms
+    _FRAME = 8  # bytes: two channels of 32-bit floats
 
     def _fill(self, album):
         self.decoder = self.FFMPEG
@@ -342,19 +321,26 @@ class SoundEngine(RealEngine):
 
         A piece in which a tone begins, ends or changes is None.
         """
-        size = self._WINDOW * 4
-        # Counted before it is read: the rest of the file is no sound.
-        whole = self._notes()[0] // size
-        with (self.root / "heard").open("rb") as file:
+        size, path = self._WINDOW * self._FRAME, self.root / "heard"
+        whole = path.stat().st_size // size if path.exists() else 0  # it begins with the first sound
+        if whole <= len(self._pieces):
+            return self._pieces.copy()
+        with path.open("rb") as file:
             file.seek(len(self._pieces) * size)
             while len(self._pieces) < whole:
                 self._pieces.append(self._pitch(file.read(size)))
         return self._pieces.copy()
 
-    def _pitch(self, piece):
-        samples = array.array("h", piece)
+    @staticmethod
+    def _samples(raw):
+        """Both channels, one after the other, as numbers of 16 bits. The recording has 32-bit floats."""
+        samples = array.array("f", raw)
         if sys.byteorder == "big":
             samples.byteswap()
+        return array.array("h", (max(-32768, min(32767, round(one * 32768))) for one in samples))
+
+    def _pitch(self, piece):
+        samples = SoundEngine._samples(piece)
         left = samples[0::2]
         if left != samples[1::2]:
             raise AssertionError("left and right differ")
@@ -413,14 +399,11 @@ class SoundEngine(RealEngine):
                 if last is not None and (last not in order or order[order.index(last) + 1:][:1] != [pitch]):
                     wrong.append(at)
                 last = pitch
-        lines, size = [], self._WINDOW * 4
+        lines, size = [], self._WINDOW * self._FRAME
         with (self.root / "heard").open("rb") as file:
             for at in sorted({near for one in wrong for near in range(one - 4, one + 5) if 0 <= near < len(pieces)}):
                 file.seek(at * size)
-                samples = array.array("h", file.read(size))
-                if sys.byteorder == "big":
-                    samples.byteswap()
-                left = samples[0::2]
+                left = self._samples(file.read(size))[0::2]
                 turns = sum((one < 0) != (two < 0) for one, two in itertools.pairwise(left))
                 heard = [place for place, one in enumerate(left) if one]
                 part = f"{heard[0] / 48:.1f} to {heard[-1] / 48:.1f} ms" if heard else "silent"
@@ -430,6 +413,4 @@ class SoundEngine(RealEngine):
     def keep(self):
         """After a failure, save the sound itself where the caller of the tests asked for it."""
         if folder := os.environ.get(KEEP):
-            path = Path(folder, f"sound-{time.time_ns()}.s16le")
-            with (self.root / "heard").open("rb") as file:
-                path.write_bytes(file.read(self._notes()[0]))
+            shutil.copyfile(self.root / "heard", Path(folder, f"sound-{time.time_ns()}.f32le"))

@@ -98,9 +98,6 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
             await self.engine.settled()
         return link
 
-    def snapshot(self, note="A bad file was skipped"):
-        return self.engine.example("watchEvent", note)["snapshot"]
-
     async def fails(self, awaitable, code):
         with self.assertRaises(RequestFailed) as failure:
             await awaitable

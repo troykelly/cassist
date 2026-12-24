@@ -6,7 +6,7 @@ from custom_components.cassist import _router_link, _router_runtime
 from custom_components.cassist._router import Change
 from custom_components.cassist._router_link import open_router
 from custom_components.cassist.tests import runtime_fixture
-from custom_components.cassist.tests.fake_router import LISTS, FakeRouter, example
+from custom_components.cassist.tests.fake_router import LISTS, example
 
 KITCHEN = "out-kitchen"
 PAUSE = [Change("transport", {"input": "in-player-1", "action": "pause"})]
@@ -14,7 +14,6 @@ PAUSE = [Change("transport", {"input": "in-player-1", "action": "pause"})]
 
 class RouterCase(runtime_fixture.RuntimeCase):
     async def asyncSetUp(self):
-        self.enterContext(patch.object(runtime_fixture, "FakeEngine", FakeRouter))
         # Confirm at once: the tests wait until everything is confirmed.
         self.enterContext(patch.object(_router_link, "CONFIRM_SECONDS", 0))
         await super().asyncSetUp()

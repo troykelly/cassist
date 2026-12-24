@@ -229,7 +229,7 @@ manager_test=$repo/custom_components/cassist/tests/test_core_manager.py
 "${clean[@]}" "$py" -I -B "$manager_test" CoreManagerTest.test_cold_add_failed_publication_reload_and_remove_across_restart
 "${clean[@]}" "$py" -I -B "$manager_test" CoreManagerTest.test_warm_approved_tls_load_and_unload
 # This check builds no engine. Say so, or its result would seem to prove more.
-printf 'NOT RUN: test_real_engine.py, the same tests against the real player\n'
+printf 'NOT RUN, SO NOT PROVEN: test_real_engine.py, 40 tests against the real engine. Rooms have met only made-up engines.\n'
 if [[ $1 = plugin ]]; then
   "${clean[@]}" "$py" -B - <<'PY'
 import pytest
