@@ -21,7 +21,7 @@ The words are those of the Android app.
 
 ## Not shown
 
-In a set of their own: paired devices, allowed addresses, networks at home, secure address, visibility in the network, the notice after a restore.
+In a set of their own: paired devices, allowed addresses, networks at home, secure address, visibility in the network. The first release has no backup and no restore, so no page names them.
 With the build, for gate 2: folders and albums, repeat and shuffle, slow loading, translations by a translator, a real screen reader.
 
 The font is Atkinson Hyperlegible Next, SIL Open Font License 1.1, see `prototype/atkinson-next-LICENSE.txt`.

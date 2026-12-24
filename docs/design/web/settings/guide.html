@@ -12,7 +12,7 @@
 <main class="guide">
 <h1>Cassist: guide</h1>
 <p>What to do if something does not work. This page needs no internet and no pairing.</p>
-<nav aria-label="Topics"><ul><li><a href="#warning">My browser shows a warning</a></li><li><a href="#address">I forgot the address of Cassist</a></li><li><a href="#lost-devices">I lost my phone or my browser</a></li><li><a href="#new-key">Somebody else may have a copy of Cassist</a></li><li><a href="#restore">Restore a backup</a></li><li><a href="#updates">Update Cassist</a></li></ul></nav>
+<nav aria-label="Topics"><ul><li><a href="#warning">My browser shows a warning</a></li><li><a href="#address">I forgot the address of Cassist</a></li><li><a href="#lost-devices">I lost my phone or my browser</a></li><li><a href="#new-key">Somebody else may have a copy of Cassist</a></li><li><a href="#disk">The disk or the folder of Cassist is gone</a></li><li><a href="#updates">Update Cassist</a></li></ul></nav>
 <h2 id="warning">My browser shows a warning</h2>
 <p>Your browser may warn you again, for example after a week. Continue only at home and only at this same address. Anywhere else, go back. With an address of your own, the warning goes away.</p>
 <p><b>What this means:</b> until Cassist has a certificate of its own domain, somebody who controls your home network could take a code or a connected browser. A browser on the computer Cassist runs on is safe from that.</p>
@@ -28,9 +28,9 @@
 <ol><li>Open Cassist on another paired device that can change the setup.</li><li>Go to Settings, Paired devices.</li><li>Remove the lost device. It loses its access at once.</li></ol>
 <h3>No device is left</h3><p>Then you need a new code from the computer Cassist runs on. The guide you installed it from has the exact line. Where Cassist runs in Home Assistant, an administrator chooses “Make a code” there.</p><p>This page never shows a line to type.</p>
 <h2 id="new-key">Somebody else may have a copy of Cassist</h2>
-<p>For example, an old backup was stolen. Then make a new key: Settings, Make a new key. Every device must be paired again after that.</p>
+<p>For example, a disk or a copy of Cassist’s folder was stolen. Then make a new key: Settings, Make a new key. Every device must be paired again after that.</p>
 <p><b>In this order:</b> Remove the old Cassist from every app and from Home Assistant first, and only then look for its address there. Whoever has the old key can show himself there as your Cassist, and no app can notice it.</p>
-<h2 id="restore">Restore a backup</h2><p class="todo">Text from install-fix.</p>
+<h2 id="disk">The disk or the folder of Cassist is gone</h2><p>There is no backup yet. If the disk of this computer dies, Cassist is set up anew.</p><ol><li>If you still have Cassist’s folder, put it back. The guide you installed it from says how.</li><li>If not, begin anew at the computer Cassist runs on. All devices must then be paired again.</li></ol>
 <h2 id="updates">Update Cassist</h2>
 <ul><li>On the computer Cassist runs on, install the updates as usual.</li><li>In Home Assistant: Settings, Updates.</li><li>With Docker: fetch the new image and start Cassist again.</li></ul>
 </main>
