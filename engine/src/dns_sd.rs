@@ -461,7 +461,8 @@ impl Drop for Line {
     }
 }
 
-type Heard = (Link, SocketAddr, wire::Message);
+/// As it came: read one by one, so that many large ones never lie in memory together.
+type Heard = (Link, SocketAddr, Vec<u8>);
 
 struct Owner {
     core: Core,
@@ -516,13 +517,15 @@ async fn run(
                 None => {
                     let now = owner.now();
                     owner.core.withdraw_all(now, &mut out);
-                    owner.send(out).await;
+                    owner.send(out);
                     return;
                 }
             },
-            Some((link, from, message)) = datagrams.recv() => {
-                let now = owner.now();
-                owner.core.receive(link, from, message, now, &mut out);
+            Some((link, from, bytes)) = datagrams.recv() => {
+                if let Ok(message) = wire::Message::read(&bytes) {
+                    let now = owner.now();
+                    owner.core.receive(link, from, message, now, &mut out);
+                }
             }
             () = sleep => {}
         }
@@ -530,7 +533,7 @@ async fn run(
             let now = owner.now();
             owner.core.poll(now, &mut out);
         }
-        owner.send(out).await;
+        owner.send(out);
         owner.old_lines.clear();
         owner.waiting.clear();
         owner.publish();
@@ -542,10 +545,9 @@ async fn read(link: Link, socket: tokio::net::UdpSocket, heard: mpsc::Sender<Hea
     loop {
         match socket.recv_from(&mut bytes).await {
             Ok((len, from)) => {
-                if let Ok(message) = wire::Message::read(&bytes[..len]) {
-                    if heard.send((link, from, message)).await.is_err() {
-                        return;
-                    }
+                let bytes = bytes[..len].to_vec();
+                if heard.send((link, from, bytes)).await.is_err() {
+                    return;
                 }
             }
             // An error of an earlier send, or a card that is down for now.
@@ -620,7 +622,8 @@ impl Owner {
         Ok(Line { link, send, reader })
     }
 
-    async fn send(&self, out: Vec<Outgoing>) {
+    /// Never waits: a card that does not take a message must not stop the others.
+    fn send(&self, out: Vec<Outgoing>) {
         let lines = if self.old_lines.is_empty() {
             &self.lines
         } else {
@@ -633,7 +636,7 @@ impl Owner {
             let bytes = outgoing.message.write();
             // Lost is lost: everything here is repeated.
             let _ = match outgoing.to {
-                To::Group => line.send.send(&bytes).await,
+                To::Group => socket2::SockRef::from(&line.send).send(&bytes),
                 To::One(address) => send_near(&line.send, &bytes, address),
             };
         }

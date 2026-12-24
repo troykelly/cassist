@@ -20,54 +20,70 @@ const MAX_RECORDS: usize = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Malformed;
 
-/// A domain name without the root label. Compares ASCII letters without case.
+/// A domain name without the root label. Compares ASCII letters without case. One block of
+/// memory: each label with its length in front, as in a message.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Name(pub Vec<Vec<u8>>);
+pub(super) struct Name(Vec<u8>);
 
 impl Name {
+    /// Each label has 1 to 63 bytes.
     pub fn new<'a>(labels: impl IntoIterator<Item = &'a str>) -> Self {
-        Self(labels.into_iter().map(|l| l.as_bytes().to_vec()).collect())
+        let mut bytes = Vec::with_capacity(64);
+        for label in labels {
+            bytes.push(label.len() as u8);
+            bytes.extend(label.as_bytes());
+        }
+        Self(bytes)
     }
 
     /// `prefix` in front of this name.
     pub fn under(&self, prefix: &[&str]) -> Self {
-        let mut labels = Self::new(prefix.iter().copied()).0;
-        labels.extend(self.0.iter().cloned());
-        Self(labels)
+        let mut name = Self::new(prefix.iter().copied());
+        name.0.extend(&self.0);
+        name
     }
 
     /// Length bytes are below 64 and so never look like letters.
     pub fn key(&self) -> Vec<u8> {
-        let mut key = Vec::with_capacity(64);
-        for label in &self.0 {
-            key.push(label.len() as u8);
-            key.extend(label.iter().map(u8::to_ascii_lowercase));
-        }
-        key
+        self.0.to_ascii_lowercase()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether it can be `parent` or a name below it. Quick, and seldom wrong.
+    pub fn ends_like(&self, parent: &Name) -> bool {
+        let start = self.0.len().checked_sub(parent.0.len());
+        start.is_some_and(|start| self.0[start..].eq_ignore_ascii_case(&parent.0))
     }
 
     /// The first label, if the rest of the name is `parent`.
     pub fn child_of(&self, parent: &Name) -> Option<String> {
-        let (first, rest) = self.0.split_first()?;
-        (Name(rest.to_vec()) == *parent)
-            .then(|| String::from_utf8(first.clone()).ok())
+        let (len, rest) = self.0.split_first()?;
+        let (first, rest) = rest.split_at_checked(usize::from(*len))?;
+        rest.eq_ignore_ascii_case(&parent.0)
+            .then(|| String::from_utf8(first.to_vec()).ok())
             .flatten()
     }
 
     pub fn text(&self) -> String {
-        let labels: Vec<_> = self.0.iter().map(|l| String::from_utf8_lossy(l)).collect();
-        labels.join(".")
+        let (mut text, mut rest) = (String::new(), &self.0[..]);
+        while let Some((len, tail)) = rest.split_first() {
+            let (label, tail) = tail.split_at(usize::from(*len));
+            if !text.is_empty() {
+                text.push('.');
+            }
+            text.push_str(&String::from_utf8_lossy(label));
+            rest = tail;
+        }
+        text
     }
 }
 
 impl PartialEq for Name {
     fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self
-                .0
-                .iter()
-                .zip(&other.0)
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        self.0.eq_ignore_ascii_case(&other.0)
     }
 }
 impl Eq for Name {}
@@ -164,10 +180,7 @@ fn read_type_bits(raw: &[u8]) -> Option<Vec<u16>> {
 }
 
 fn plain_name(name: &Name, out: &mut Vec<u8>) {
-    for label in &name.0 {
-        out.push(label.len() as u8);
-        out.extend(label);
-    }
+    out.extend(&name.0);
     out.push(0);
 }
 
@@ -220,27 +233,27 @@ impl Reader<'_> {
     }
 
     fn name(&mut self) -> Result<Name, Malformed> {
-        let mut labels = Vec::new();
-        let (mut at, mut end, mut size) = (self.at, None, 1);
+        let mut name = Vec::new();
+        let (mut at, mut end, mut jumps) = (self.at, None, 0);
         loop {
             let len = usize::from(*self.bytes.get(at).ok_or(Malformed)?);
             match len {
                 0 => break,
                 1..=63 => {
-                    size += len + 1;
-                    let label = self.bytes.get(at + 1..at + 1 + len).ok_or(Malformed)?;
+                    let label = self.bytes.get(at..at + 1 + len).ok_or(Malformed)?;
+                    name.extend(label);
                     // 255 bytes and the zero at the end (RFC 6762, appendix C).
-                    if size > 256 {
+                    if name.len() > 255 {
                         return Err(Malformed);
                     }
-                    labels.push(label.to_vec());
                     at += 1 + len;
                 }
                 192.. => {
                     let low = usize::from(*self.bytes.get(at + 1).ok_or(Malformed)?);
                     let target = (len & 0x3f) << 8 | low;
-                    // Only backwards, so that this ends.
-                    if target >= at {
+                    // Only backwards, so that this ends, and soon: no name has more labels.
+                    jumps += 1;
+                    if target >= at || jumps > 127 {
                         return Err(Malformed);
                     }
                     end.get_or_insert(at + 2);
@@ -250,7 +263,7 @@ impl Reader<'_> {
             }
         }
         self.at = end.unwrap_or(at + 1);
-        Ok(Name(labels))
+        Ok(Name(name))
     }
 
     fn record(&mut self) -> Result<Option<Record>, Malformed> {
@@ -407,7 +420,7 @@ impl Message {
 
 struct Writer {
     out: Vec<u8>,
-    names: HashMap<Vec<Vec<u8>>, u16>,
+    names: HashMap<Vec<u8>, u16>,
 }
 
 impl Writer {
@@ -416,8 +429,8 @@ impl Writer {
     }
 
     fn name(&mut self, name: &Name) {
-        for i in 0..name.0.len() {
-            let suffix = &name.0[i..];
+        let mut suffix = &name.0[..];
+        while let Some(len) = suffix.first() {
             if let Some(&at) = self.names.get(suffix) {
                 self.u16(0xc000 | at);
                 return;
@@ -425,8 +438,9 @@ impl Writer {
             if self.out.len() < 0x4000 {
                 self.names.insert(suffix.to_vec(), self.out.len() as u16);
             }
-            self.out.push(name.0[i].len() as u8);
-            self.out.extend(&name.0[i]);
+            let (label, rest) = suffix.split_at(1 + usize::from(*len));
+            self.out.extend(label);
+            suffix = rest;
         }
         self.out.push(0);
     }
@@ -483,7 +497,7 @@ mod tests {
     fn the_longest_name_is_read() {
         let label = "x".repeat(63);
         let mut name = Name::new([label.as_str(); 3]);
-        name.0.push(vec![b'y'; 62]);
+        name = name.under(&["y".repeat(62).as_str()]);
         let message = |name| Message {
             questions: vec![Question {
                 name,
@@ -495,8 +509,29 @@ mod tests {
         // 255 bytes and the zero at the end.
         let long = message(name.clone());
         assert_eq!(Message::read(&long.write()), Ok(long));
-        name.0[3].push(b'y');
-        assert_eq!(Message::read(&message(name).write()), Err(Malformed));
+        let longer = Name::new([label.as_str(); 4]);
+        assert_eq!(Message::read(&message(longer).write()), Err(Malformed));
+    }
+
+    #[test]
+    fn a_long_way_to_a_name_is_refused() {
+        // Pointers that each lead to the one before, and at last to a name.
+        let mut bytes = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for jumps in [100_u16, 1_000] {
+            bytes.truncate(12);
+            bytes.extend([1, b'a', 0]);
+            let mut last = 12_u16;
+            for _ in 0..jumps {
+                let at = bytes.len() as u16;
+                bytes.extend((0xc000 | last).to_be_bytes());
+                last = at;
+            }
+            let mut reader = Reader {
+                bytes: &bytes,
+                at: usize::from(last),
+            };
+            assert_eq!(reader.name().is_ok(), jumps < 128);
+        }
     }
 
     #[test]

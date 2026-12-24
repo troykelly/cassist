@@ -12,6 +12,9 @@ const MAX_RECORDS_EACH: usize = MAX_RECORDS / 4;
 const MAX_BYTES_EACH: usize = MAX_BYTES / 8;
 /// Refresh queries at 80, 85, 90 and 95 % of the life time (RFC 6762, section 5.2).
 const REFRESHES: u64 = 4;
+/// Records with a shorter life are not asked for again. The RFC recommends 120 seconds,
+/// and very short lives would make us ask without end.
+const SHORTEST: u64 = 30 * SECOND;
 
 /// The card and [`Name::key`].
 type Key = (u32, Vec<u8>);
@@ -51,10 +54,10 @@ impl Cached {
     /// About what it takes in memory.
     fn size(&self) -> usize {
         let strings = match &self.record.data {
-            Data::Txt(strings) => strings.len() * 24,
+            Data::Txt(strings) => strings.len() * 40,
             _ => 0,
         };
-        200 + self.record.name.0.len() * 48 + self.record.data.bytes().len() * 2 + strings
+        200 + self.record.name.len() * 2 + self.record.data.bytes().len() * 2 + strings
     }
 }
 
@@ -117,6 +120,7 @@ impl Cache {
     }
 
     /// `browsed`: somebody asked for exactly this name. `later`: 0 to 20, by chance.
+    /// `true` if it was not known before.
     pub fn learn(
         &mut self,
         card: u32,
@@ -124,7 +128,7 @@ impl Cache {
         record: Record,
         (browsed, later): (bool, u64),
         now: u64,
-    ) {
+    ) -> bool {
         let key = (card, record.name.key());
         let known = self
             .names
@@ -136,15 +140,18 @@ impl Cache {
                 old.refreshed = REFRESHES;
                 self.soon(now + SECOND);
             }
-            return;
+            return false;
         }
+        // Nobody needs to be asked again whether something does not exist.
+        let once = record.ttl < (SHORTEST / SECOND) as u32 || matches!(record.data, Data::Nsec(..));
+        let refreshed = if once { REFRESHES } else { 0 };
         // A day at most: a broken sender must not stay for years.
         let expires = now + u64::from(record.ttl.min(86_400)) * SECOND;
         if let Some(old) = known {
-            (old.received, old.expires, old.refreshed) = (now, expires, 0);
+            (old.received, old.expires, old.refreshed) = (now, expires, refreshed);
             let due = old.due();
             self.soon(due);
-            return;
+            return false;
         }
         let wanted = match &record.data {
             Data::Ptr(_) => browsed,
@@ -152,13 +159,13 @@ impl Cache {
             _ => self.targets.contains_key(&key),
         };
         if !wanted {
-            return;
+            return false;
         }
         let new = Cached {
             record,
             received: now,
             expires,
-            refreshed: 0,
+            refreshed,
             later,
             from,
         };
@@ -169,7 +176,7 @@ impl Cache {
             || each.records >= MAX_RECORDS_EACH
             || each.bytes + size > MAX_BYTES_EACH
         {
-            return;
+            return false;
         }
         for used in [&mut self.all, self.each.entry(from).or_default()] {
             used.records += 1;
@@ -180,6 +187,7 @@ impl Cache {
         }
         self.soon(new.due());
         self.names.entry(key).or_default().push(new);
+        true
     }
 
     /// Without `gone`, and without what nothing leads to any more. `true` if that changed
@@ -251,17 +259,22 @@ impl Cache {
         self.next = None;
         let mut next = None;
         for ((card, _), list) in &mut self.names {
+            let mut kinds = Vec::new();
             for cached in list {
                 if cached.refreshed < REFRESHES && cached.refresh_at() <= now {
                     while cached.refreshed < REFRESHES && cached.refresh_at() <= now {
                         cached.refreshed += 1;
                     }
-                    let question = Question {
-                        name: cached.record.name.clone(),
-                        kind: cached.record.data.kind(),
-                        unicast: false,
-                    };
-                    questions.push((*card, question));
+                    let kind = cached.record.data.kind();
+                    if !kinds.contains(&kind) {
+                        kinds.push(kind);
+                        let question = Question {
+                            name: cached.record.name.clone(),
+                            kind,
+                            unicast: false,
+                        };
+                        questions.push((*card, question));
+                    }
                 }
                 let due = cached.due();
                 next = Some(next.map_or(due, |n: u64| n.min(due)));
