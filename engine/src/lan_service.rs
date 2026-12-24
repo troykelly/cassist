@@ -1010,8 +1010,12 @@ async fn run(
             _ = state.output_wake.notified() => expiry = state.output_deadline(),
             // How one connection ended is never a matter for the others, also if it was
             // ended for a newer one, or if its task panicked.
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {
-                waiting.retain(|_, task| !task.is_finished());
+            Some(ended) = tasks.join_next(), if !tasks.is_empty() => {
+                match ended {
+                    Ok(id) => drop(waiting.remove(&id)),
+                    // Ended for a newer one, which is out of the list already, or a fault.
+                    Err(_) => waiting.retain(|_, task| !task.is_finished()),
+                }
                 // But if that left the shared pairings half changed, every answer would be
                 // "unavailable" for good. The owner then starts the service again.
                 if state.authority.is_poisoned() {
@@ -1050,7 +1054,10 @@ async fn run(
                 }
                 let tls = tls.clone();
                 let state = Arc::clone(&state);
-                let task = tasks.spawn(connection(state, tls, socket, peer.ip(), id, accepted));
+                let task = tasks.spawn(async move {
+                    connection(state, tls, socket, peer.ip(), id, accepted).await;
+                    id
+                });
                 waiting.insert(id, task);
             }
         }

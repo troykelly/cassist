@@ -208,8 +208,8 @@ their own, so sockets never keep a pairing out:
 - **8 for this computer,** which others cannot take.
 - **2 for each address of a paired device,** which nobody else can take, not even another
   paired device. An address counts if a device showed a valid token or was paired there in the
-  last 30 days. Only its two latest addresses count, and they are forgotten when the device is
-  removed.
+  last 30 days. Each device has two such addresses at most. A third one takes the place of an
+  older one only while that holds no connection. They are forgotten when the device is removed.
 - **64 for everybody together.** One address holds at most 6 of these without a request, before
   or after the handshake; a further one ends one of its own. If all are taken, one without a
   request ends, of the address that holds the most.
@@ -234,7 +234,7 @@ A place is never a right. **Known limits:**
   out while that lasts, and so they are if silent connections come from very many addresses.
   One guest can have many addresses, above all with IPv6.
 - Who uses the address of a paired device shares its two places. That device can then be kept
-  out, but no other one.
+  out. Others can only be delayed by a few seconds, because paired devices share their turns.
 - Nobody is known after a restart, and a phone is a stranger again when its address changes.
 - Devices behind another router share one address, and so its places.
 - Accepting has no limit of its own, so a very fast flood costs CPU. That is not measured.

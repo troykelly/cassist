@@ -205,14 +205,17 @@ impl Places {
         let address = peer.to_canonical();
         self.known
             .retain(|known| (known.controller, known.address) != (controller, address));
-        // The latest ones stand at the end.
+        // The latest ones stand at the end. One goes only while nothing holds its places, or
+        // a device could fill places at address after address. If all are in use, the new
+        // address has to wait until the next time.
         let of_it = |known: &Known| known.controller == controller;
-        while self.known.iter().filter(|known| of_it(known)).count() >= ADDRESSES_EACH {
-            let first = self.known.iter().position(of_it);
-            first.map(|first| self.known.remove(first));
+        if self.known.iter().filter(|known| of_it(known)).count() >= ADDRESSES_EACH
+            && !self.drop_unused(of_it)
+        {
+            return;
         }
-        if self.known.len() >= MAX_KNOWN {
-            self.known.remove(0);
+        if self.known.len() >= MAX_KNOWN && !self.drop_unused(|_| true) {
+            return;
         }
         self.known.push(Known {
             address,
@@ -222,13 +225,27 @@ impl Places {
         });
     }
 
+    /// Forgets the oldest of these addresses whose places are all free.
+    fn drop_unused(&mut self, of: impl Fn(&Known) -> bool) -> bool {
+        let is_used = |address: IpAddr| {
+            let mut places = self.waiting.iter();
+            places.any(|place| place.is_own && place.address == address)
+        };
+        let mut known = self.known.iter();
+        let Some(at) = known.position(|known| of(known) && !is_used(known.address)) else {
+            return false;
+        };
+        self.known.remove(at);
+        true
+    }
+
     /// Forgets the addresses of bindings that have ended.
     pub(super) fn forget(&mut self, mut ended: impl FnMut(ControllerId, u64) -> bool) {
         self.known
             .retain(|known| !ended(known.controller, known.revision));
     }
 
-    fn is_known(&self, address: IpAddr, now: Instant) -> bool {
+    pub(super) fn is_known(&self, address: IpAddr, now: Instant) -> bool {
         self.known.iter().any(|known| {
             known.address == address && now.saturating_duration_since(known.at) < REMEMBERED
         })
@@ -253,24 +270,14 @@ impl Places {
             let places = self.waiting[..at].iter();
             places.filter(|place| place.group == group && !place.has_begun)
         };
-        // `ahead` are those who take a turn first.
-        let turn = |times: Vec<Instant>, ahead: usize, rate: usize| {
-            let missing = (times.len() + ahead + 1)
-                .checked_sub(rate)
-                .filter(|n| *n > 0)?;
-            let time = times.get(missing - 1).or(times.last());
-            Some(time.map_or(now + SECOND, |at| *at + SECOND))
-        };
         if is_bound {
             let own = before().filter(|place| place.address == address).count();
-            let times = of(address).map(|(at, _)| *at).collect();
-            if let Some(turn) = turn(times, own, RATE_EACH) {
+            if let Some(turn) = turn(of(address), own, RATE_EACH, now) {
                 return Some(turn);
             }
         }
         let others = before().filter(|place| !is_bound || of(place.address).count() < RATE_EACH);
-        let ahead = others.count();
-        if let Some(turn) = turn(begun.iter().map(|(at, _)| *at).collect(), ahead, RATE) {
+        if let Some(turn) = turn(begun.iter(), others.count(), RATE, now) {
             return Some(turn);
         }
         begun.push_back((now, address));
@@ -334,6 +341,20 @@ impl Places {
         let first = own().filter(is_idle).min_by_key(|place| place.stage);
         first.map(|place| (true, Some(place.id))).ok_or(())
     }
+}
+
+/// When the next turn comes, if `begun` were within the last second and `ahead` others take
+/// one first. `None` if it is now.
+fn turn<'a>(
+    begun: impl Iterator<Item = &'a (Instant, IpAddr)> + Clone,
+    ahead: usize,
+    rate: usize,
+    now: Instant,
+) -> Option<Instant> {
+    let missing = (begun.clone().count() + ahead + 1).checked_sub(rate)?;
+    let which = missing.checked_sub(1)?;
+    let at = begun.clone().nth(which).or(begun.last());
+    Some(at.map_or(now, |(at, _)| *at) + SECOND)
 }
 
 #[cfg(test)]
@@ -484,6 +505,31 @@ mod tests {
         let (_, ends) = take(&mut places, at(0), now);
         assert!(ends.is_some());
         assert_eq!(places.arrive(at(99), OWN.into(), now), Answer::Refuse);
+    }
+
+    /// Otherwise it could fill the engine so that not even this computer gets in.
+    #[test]
+    fn one_device_holds_only_the_places_of_two_addresses() {
+        let mut now = Instant::now();
+        let mut places = Places::default();
+        let own = |places: &Places| places.waiting.iter().filter(|place| place.is_own).count();
+        for n in (0..200).filter(|n| at(*n) != IpAddr::from(OWN)) {
+            now += SECOND / 16;
+            places.proved(at(n), device(1), 1, now);
+            for _ in 0..2 {
+                let _ = places.arrive(at(n), OWN.into(), now);
+            }
+            assert!(own(&places) <= OWN_EACH * ADDRESSES_EACH, "{n}");
+            assert!(places.waiting.len() <= SHARED + OWN_EACH * ADDRESSES_EACH);
+        }
+        for peer in [IpAddr::from(OWN), "::1".parse().unwrap()] {
+            assert_eq!(take(&mut places, peer, now).1, None);
+        }
+        // Once its old places are free, its latest address counts again.
+        places.waiting.clear();
+        places.proved(at(250), device(1), 1, now);
+        assert!(places.is_known(at(250), now));
+        assert_eq!(places.known.len(), ADDRESSES_EACH);
     }
 
     #[test]

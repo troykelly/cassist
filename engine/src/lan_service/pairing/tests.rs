@@ -1078,6 +1078,51 @@ fn every_device_that_can_be_paired_can_be_connected() {
     service.shutdown().unwrap();
 }
 
+/// A guest who was removed must not keep the places of a paired device, also if he was
+/// connected at that moment.
+#[test]
+fn the_address_of_a_device_is_forgotten_when_it_is_removed() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let is_known = || {
+        let now = tokio::time::Instant::now();
+        service.state.places().is_known(service.address.ip(), now)
+    };
+    for is_connected in [false, true] {
+        let handoff = player(&service);
+        let id = handoff.id;
+        assert!(!is_known());
+        // Over the real listener, as `pair` has no address.
+        let token = real.run(async {
+            let mut tls = connect_tls(service.address, &fixture).await;
+            let request = redeem_request(&service, &secret(&handoff), 1);
+            tls.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tls.read_to_string(&mut response).await.unwrap();
+            assert_eq!(status(&response), 201, "{response}");
+            body(&response)["accessToken"].as_str().unwrap().to_owned()
+        });
+        assert!(is_known());
+        real.run(async {
+            let mut socket = None;
+            if is_connected {
+                socket = Some(player_socket(&service, &fixture, &token).await);
+            }
+            let directory = fixture.directory();
+            let revoked = service.revoke_grant_saved(id, move || Ok(directory));
+            assert!(revoked.unwrap().found);
+            assert!(!is_known());
+            // Its socket ends now, which must not bring the address back.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(socket);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        assert!(!is_known());
+    }
+    service.shutdown().unwrap();
+}
+
 /// The code comes just before the end of the time for a request, and the disk is slow. The
 /// client still gets its answer, and does not have to guess whether the code was used.
 #[test]
