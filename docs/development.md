@@ -369,7 +369,7 @@ and `None` on Core 2026.11 and later. The tests supply temporary Core loader
 and migration metadata and injected volatile storage; they do not qualify a production
 config flow, manifest, persistent credential provider or Marketplace install.
 
-Each hosted profile runs four resolver checks, 27 direct-client tests, eight
+Each hosted profile runs four resolver checks, seven checks of its downloads, 27 direct-client tests, eight
 low-level lifecycle tests and two manager cases, each in a fresh interpreter.
 It also runs the tests of the [local player](home-assistant.md):
 
