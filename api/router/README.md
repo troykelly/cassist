@@ -237,10 +237,10 @@ state before the list.
   the moment for 30 seconds after the last page, for 4 readers of each client; then
   `cursor_expired`. A position is measured when its page is sent.
 - **`changes`,** for HTTP programs and agents, so that nobody has to ask again and again: `{at,
-  timeoutMs}` answers when something is newer, or after at most 25 seconds: `{at, changed: {inputs,
-  buses, outputs, groups, routes}, removed: {the same}, resync}`. Without news, the same `at` and
-  empty lists. `resync: true`: read `state` again. It comes too after a restart, or if the news is
-  more than 64 KiB.
+  timeoutMs}` answers when something is newer, or after `timeoutMs` (left out: 25 seconds, the
+  most): `{at, changed: {inputs, buses, outputs, groups, routes}, removed: {the same}, resync}`.
+  Without news, the same `at` and empty lists. `resync: true`: read `state` again. It comes too
+  after a restart, or if the news is more than 64 KiB.
 - **`browse`:** the library in pages, with the rules of today: one root, entries `{id, kind, title,
   lasting}`. `lasting` says whether the `id` may be stored.
 - **The answer of `apply`:** `{accepted: true, at, changed, results: [{changed, id, warning}]}`, one
@@ -313,8 +313,9 @@ longer *lead*). The design:
   has `lead: {ms, setBy}`: what is in force, and whether it was `learned` or set by the `owner`. The
   engine learns how much each kind of output needs, and gives it to a live input that is routed to
   such an output, from the start. What the owner set with `setInput` always wins, for example a
-  short one for a microphone; `null` gives it back to the engine. If a new output needs more than
-  there is:
+  short one for a microphone; `null` gives it back to the engine. **A new lead is not heard as a
+  jump:** it holds at once for outputs that join later, and those that play glide to it, or wait for
+  a silent moment (section 10). If a new output needs more than there is:
   - `ifLate: "adjust"` (default): the others go on untouched. **The new output stays silent until it
     is in sync,** with `sync: joining` and `syncInSeconds`.
   - `ifLate: "play_late"`: it plays at once, but not in sync, `sync: out_of_sync`. Whoever hears two
@@ -415,10 +416,9 @@ longer *lead*). The design:
     not taken. A name is taken even if it cannot be looked up now.
   - Removing one ends at once what plays from there, with the reason `host_not_allowed`;
     `interrupted` names those inputs, with `check: true` beforehand.
-  - `refused` has the last 8 addresses that were refused, only in memory, and which client
-    asked. **A client chooses those addresses itself, so nobody allows one without looking:** a program
-    shows it as text and asks first. `log` shows the changes
-    with their `id`, never the address.
+  - `refused` has the last 8 addresses that were refused, only in memory, and which client asked.
+    **A client chooses those addresses itself, so nobody allows one without looking:** a program
+    shows it as text and asks first. `log` shows the changes with their `id`, never the address.
 - `outputs` at each pairing: `"all"` or a list. The field is there from the start, and always
   `"all"` for now.
 - **`log`:** `{at, time, client, clientName, operation, changes: [{kind, id, from, to}]}`, newest
