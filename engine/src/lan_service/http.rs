@@ -2,7 +2,7 @@ use super::{keepalive::Connection, library, sessions, ws, State};
 use crate::lan::{AccessError, ClockSample, PairingError, Permission, Secret};
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const MAX_HEADER: usize = 8192;
@@ -539,7 +539,7 @@ pub(super) async fn serve<'a, S: Connection>(
         .map(|()| None)
 }
 
-async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
+async fn serve_http<S: Connection>(
     stream: &mut S,
     state: &Arc<State>,
     head: Head,
@@ -562,7 +562,10 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
             };
             drop(body);
             return match pairing_reply(state, payload).await {
-                Ok(reply) => send(stream, "201 Created", "application/json", "", &reply).await,
+                Ok(reply) => {
+                    stream.proved();
+                    send(stream, "201 Created", "application/json", "", &reply).await
+                }
                 Err(problem) => problem.send(stream).await,
             };
         }
@@ -571,6 +574,9 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(bearer) = bearer else {
         return Problem::Unauthenticated.send(stream).await;
     };
+    if is_paired(state, &bearer) {
+        stream.proved();
+    }
     if let Route::Sessions(route) = head.route {
         let mut body = Zeroizing::new(vec![0; head.length]);
         body[..buffered_body.len()].copy_from_slice(buffered_body);
@@ -668,6 +674,16 @@ async fn pairing_reply(
         return redeem(state, &request)?.map_err(Problem::from);
     }
     reply.map_err(Problem::from)
+}
+
+/// Only so that this address is remembered. Each route checks the token again, with the
+/// right that it needs.
+fn is_paired(state: &State, bearer: &Secret) -> bool {
+    let (Ok(mut authority), Ok(now)) = (state.authority(), ClockSample::now()) else {
+        return false;
+    };
+    let is_paired = authority.authenticate(now, bearer).is_ok();
+    is_paired
 }
 
 /// Prepares the reply under the authority lock. The inner error is the

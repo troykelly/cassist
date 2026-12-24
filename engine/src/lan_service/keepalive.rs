@@ -21,6 +21,9 @@ pub(super) trait Connection: AsyncRead + AsyncWrite + Unpin {
     /// Turns the probes on. After an error some of it may be set, which does no
     /// harm, but then the player extension must not be negotiated.
     fn keep_alive(&self) -> io::Result<()>;
+
+    /// The client has shown a valid token, or has just been paired.
+    fn proved(&self) {}
 }
 
 impl Connection for TlsStream<TcpStream> {

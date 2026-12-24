@@ -344,6 +344,39 @@ fn exhaustion_leaves_existing_work_expiry_and_revocation_running() {
     service.shutdown().unwrap();
 }
 
+/// A connection that is ended by its own deadline, by a newer one or by a fault in its
+/// task is never the end of the service.
+#[test]
+fn no_end_of_one_connection_ends_the_service() {
+    let (service, peer) = start(&[], None);
+    // Each address may hold six. All of these are this computer, which has eight places.
+    let silent: Vec<_> = (0..40).map(|_| peer.connect()).collect();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!service.is_terminated());
+    peer.assert_served(peer.connect());
+    drop(silent);
+    peer.assert_served(peer.connect());
+    assert!(!service.is_terminated());
+    service.shutdown().unwrap();
+}
+
+/// Otherwise every answer would be "unavailable" until somebody restarts the engine.
+#[test]
+fn pairings_that_a_fault_left_half_changed_end_the_service() {
+    let (service, peer) = start(&[], None);
+    let state = Arc::clone(&service.state);
+    let fault = std::thread::spawn(move || {
+        let _held = state.authority.lock().unwrap();
+        panic!("synthetic fault");
+    });
+    assert!(fault.join().is_err());
+    drop(peer.connect());
+    runtime().block_on(async {
+        time::timeout(LIMIT, service.terminated()).await.unwrap();
+    });
+    assert!(service.shutdown().is_err());
+}
+
 #[test]
 fn unusable_listener_terminates_the_service_with_its_error() {
     for &errno in errno::LISTENER {

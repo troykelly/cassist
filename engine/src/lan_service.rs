@@ -788,15 +788,61 @@ fn worker_main(
     worker_runtime.block_on(work)
 }
 
+/// One connection from its first byte to its end. Returns nothing, so that nothing that
+/// happens in it can reach the loop.
+async fn connection(
+    state: Arc<State>,
+    tls: TlsAcceptor,
+    socket: tokio::net::TcpStream,
+    peer: std::net::IpAddr,
+    id: places::Id,
+    accepted: Instant,
+) {
+    let place = Place {
+        state: &state,
+        id,
+        peer,
+    };
+    let first = async {
+        while let Some(turn) = place.begins() {
+            time::sleep_until(turn).await;
+        }
+        let mut stream = tls.accept(socket).await.ok()?;
+        if !state.identity.accepts_sni(stream.get_ref().1.server_name()) {
+            return None;
+        }
+        state.places().speaks(id);
+        let mut first = FirstByte {
+            stream: &mut stream,
+            place: &place,
+            has_come: false,
+        };
+        let admission = http::serve(&mut first, &state).await.ok()??;
+        Some((stream, admission))
+    };
+    let admitted = time::timeout_at(accepted + CONNECTION_DEADLINE, first).await;
+    if let Ok(Some((stream, admission))) = admitted {
+        place.proved();
+        // From here on, it counts among the app sockets.
+        drop(place);
+        ws::serve(stream, &state, admission).await;
+    }
+}
+
 /// The place of one connection until it ends or proves itself.
 struct Place<'a> {
     state: &'a State,
     id: places::Id,
+    peer: std::net::IpAddr,
 }
 
 impl Place<'_> {
     fn begins(&self) -> Option<Instant> {
         self.state.places().begins(self.id, Instant::now())
+    }
+
+    fn proved(&self) {
+        self.state.places().proved(self.peer, Instant::now());
     }
 }
 
@@ -809,7 +855,8 @@ impl Drop for Place<'_> {
 /// Notes the first byte of a request before anybody can use it.
 struct FirstByte<'a, S> {
     stream: &'a mut S,
-    place: Option<&'a Place<'a>>,
+    place: &'a Place<'a>,
+    has_come: bool,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for FirstByte<'_, S> {
@@ -820,11 +867,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for FirstByte<'_, S> {
     ) -> Poll<io::Result<()>> {
         let before = buffer.filled().len();
         std::task::ready!(Pin::new(&mut *self.stream).poll_read(cx, buffer))?;
-        if buffer.filled().len() > before {
-            if let Some(place) = self.place.take() {
-                if !place.state.places().asks(place.id) {
-                    return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
-                }
+        if buffer.filled().len() > before && !self.has_come {
+            self.has_come = true;
+            if !self.place.state.places().asks(self.place.id) {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
             }
         }
         Poll::Ready(Ok(()))
@@ -850,6 +896,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FirstByte<'_, S> {
 impl<S: keepalive::Connection> keepalive::Connection for FirstByte<'_, S> {
     fn keep_alive(&self) -> io::Result<()> {
         self.stream.keep_alive()
+    }
+
+    fn proved(&self) {
+        self.place.proved();
     }
 }
 
@@ -909,10 +959,13 @@ async fn run(
                 expiry = state.output_deadline();
             },
             _ = state.output_wake.notified() => expiry = state.output_deadline(),
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                // One that was ended for a newer connection is no failure.
-                if result.is_err_and(|error| !error.is_cancelled()) {
-                    return Err(io::Error::other("local connection task failed"));
+            // How one connection ended is never a matter for the others, also if it was
+            // ended for a newer one, or if its task panicked.
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {
+                // But if that left the shared pairings half changed, every answer would be
+                // "unavailable" for good. The owner then starts the service again.
+                if state.authority.is_poisoned() {
+                    return Err(io::Error::other("local authority failed"));
                 }
             }
             _ = time::sleep_until(deferred.unwrap_or(now)), if deferred.is_some() => {},
@@ -947,28 +1000,7 @@ async fn run(
                 }
                 let tls = tls.clone();
                 let state = Arc::clone(&state);
-                let task = tasks.spawn(async move {
-                    let place = Place { state: &state, id };
-                    let result = time::timeout_at(accepted + CONNECTION_DEADLINE, async {
-                        while let Some(turn) = place.begins() {
-                            time::sleep_until(turn).await;
-                        }
-                        let mut stream = tls.accept(socket).await.ok()?;
-                        if !state.identity.accepts_sni(stream.get_ref().1.server_name()) {
-                            return None;
-                        }
-                        state.places().speaks(id);
-                        let mut first = FirstByte { stream: &mut stream, place: Some(&place) };
-                        let admission = http::serve(&mut first, &state).await.ok()??;
-                        Some((stream, admission))
-                    }).await;
-                    if let Ok(Some((stream, admission))) = result {
-                        state.places().proved(peer.ip(), Instant::now());
-                        // From here on, it counts among the app sockets.
-                        drop(place);
-                        ws::serve(stream, &state, admission).await;
-                    }
-                });
+                let task = tasks.spawn(connection(state, tls, socket, peer.ip(), id, accepted));
                 waiting.retain(|_, task| !task.is_finished());
                 waiting.insert(id, task);
             }

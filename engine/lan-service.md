@@ -209,11 +209,13 @@ them, and have places of their own, so sockets never keep a pairing out:
 - One address holds at most 6 without a request, before or after the handshake. A further one
   ends one of its own.
 - If all are taken, a silent one ends, of the address that holds the most. An address at
-  which a paired device opened an app socket in the last 30 days goes before others.
+  which a paired device showed its token or was paired in the last 30 days goes before others.
 - Once a request has begun to arrive, its connection is never ended for another one, or a
   client could not know whether its pairing code was used. At most 8 of these for each address.
 
-A place is never a right. **Known limits:** many addresses that send slow requests can fill the
+How one connection ends is never a matter for the others. The service ends by itself only if
+its listener cannot be used any more, or if a fault left the shared pairings half changed; the
+player then starts it again, and `status` says so meanwhile. A place is never a right. **Known limits:** many addresses that send slow requests can fill the
 64 places for 5 seconds each; then new connections are closed. Nobody is known after a restart. Accepting itself has no
 limit, so a very fast flood costs CPU; that is not measured.
 
