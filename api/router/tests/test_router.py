@@ -118,7 +118,7 @@ class Router(unittest.TestCase):
         """AI agents get no such rules, so each of these fields must say it in words."""
         for change in DOC['defs']['change']['oneOf']:
             self.assertTrue(change['title'] and change['description'])
-        for name, fields in {'transport': ('source', 'positionMs', 'trackInstance', 'mode', 'on'), 'output': ('percent', 'correctionMs'),
+        for name, fields in {'transport': ('input', 'output', 'source', 'positionMs', 'trackInstance', 'mode', 'on'), 'output': ('percent', 'correctionMs'),
                              'apply': ('expect', 'check', 'ask')}.items():
             for field in fields:
                 self.assertIn('description', DOC['operations'][name]['request']['properties'][field], field)
@@ -166,11 +166,26 @@ class Router(unittest.TestCase):
         change = next(one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'transport')
         alone = DOC['operations']['transport']['request']
         self.assertEqual(change['allOf'], alone['allOf'])
-        for name in set(change['properties']) - {'kind', 'input'}:
+        for name in set(change['properties']) - {'kind', 'input', 'output'}:  # These two can be a ref in a list.
             self.assertEqual(change['properties'][name], alone['properties'][name], name)
         self.assertEqual(DOC['messages']['watchEvent'], DOC['operations']['watch']['event'])
         self.assertEqual(DOC['messages']['request']['properties']['op']['enum'], [f'router.{name}' for name in DOC['operations']])
         self.assertEqual(DOC['operations']['changes']['answer']['required'], ['at'])
+
+    def test_only_pause_and_stop_know_a_room(self):
+        for part, more in ((DOC['operations']['transport']['request'], {}), ({'$ref': '#/defs/change'}, {'kind': 'transport'})):
+            for action in DOC['words']['can.input']:
+                fields = {'seek': {'positionMs': 1, 'trackInstance': 1}, 'repeat': {'mode': 'all'}, 'shuffle': {'on': True}}.get(action, {})
+                with self.subTest(action, alone=not more):
+                    schema(part, {**more, 'action': action, 'input': 'i1', **fields})
+                    if action in ('pause', 'stop'):
+                        schema(part, {**more, 'action': action, 'output': 'o1'})
+                    else:
+                        with self.assertRaises(ValidationError):
+                            schema(part, {**more, 'action': action, 'output': 'o1', **fields})
+                    for ends in ({}, {'input': 'i1', 'output': 'o1'}):
+                        with self.assertRaises(ValidationError):
+                            schema(part, {**more, 'action': action, **ends, **fields})
 
     def test_a_change_has_the_fields_of_the_whole(self):
         for name in ('input', 'bus', 'output', 'group', 'route'):
@@ -220,6 +235,30 @@ class Router(unittest.TestCase):
                             values = one.get(field) or []
                             for word in values if isinstance(values, list) else [values]:
                                 self.assertIn(word, words.get(f'{name}.{field}') or words.get(f'{field}.{name}') or words[field], case['note'])
+
+    def test_the_words_of_details_and_health_are_known(self):
+        for case in EXAMPLES['details']['answer']['valid']:
+            self.assertLessEqual({one['event'] for one in case['body']['events']}, set(DOC['words']['details.event']))
+            self.assertLessEqual({one['key'] for one in case['body']['counters']}, set(DOC['words']['details.counter']))
+        self.assertLessEqual(set(DOC['health']), set(DOC['words']['health.state']))
+        for _, _, _, cases in self.parts():
+            for case in cases['valid']:
+                shown = case['body'].get('changed') if isinstance(case['body'].get('changed'), dict) else case['body']
+                for place in ('inputs', 'outputs'):
+                    for one in shown.get(place, []):
+                        state, message = one.get('health', {}).get('state'), one.get('health', {}).get('message')
+                        if message and 'nknown fields' not in case['note']:
+                            self.assertEqual(message, DOC['health'][state], case['note'])
+
+    def test_each_warning_has_its_fixed_sentence(self):
+        seen = set()
+        for name in ('apply', 'transport'):
+            for case in EXAMPLES[name]['answer']['valid']:
+                for one in [case['body'], *case['body'].get('results', [])]:
+                    if one.get('warning'):
+                        self.assertEqual(one['warning']['message'], DOC['warnings'][one['warning']['code']], case['note'])
+                        seen.add(one['warning']['code'])
+        self.assertEqual(seen, set(DOC['warnings']))
 
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():
