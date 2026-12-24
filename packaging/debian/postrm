@@ -40,8 +40,7 @@ if [ "$1" = purge ] && inside /var/lib/cassist "$state"; then
         chmod u+rwx "$state/engine"
         folder "$state/engine/identity" key.der certificate.der certificate.old web.json web.tmp \
             backup.time backup.tmp volume volume.tmp new.tmp
-        folder "$state/engine/pairings" controllers.json controllers.json.tmp
-        folder "$state/engine" restore.mark restore.new
+        folder "$state/engine/pairings" controllers.json controllers.json.tmp restore.mark restore.new
         rmdir "$state/engine/identity" "$state/engine/pairings" 2>/dev/null || :
     fi
     folder "$state" may-make-key router.json router.tmp
@@ -57,22 +56,28 @@ if inside "$cache" "$cache/books"; then
     rmdir "$cache/books" 2>/dev/null || :
 fi
 if inside /run/cassist /run/cassist/cassist; then
-    folder /run/cassist/cassist
-    for path in /run/cassist/cassist/player.sock /run/cassist/cassist/confirm-*; do
-        if [ -S "$path" ] || { [ -f "$path" ] && [ ! -L "$path" ]; }; then rm -f "$path" || :; fi
+    folder /run/cassist/cassist volume volume.tmp
+    for path in /run/cassist/cassist/player.sock /run/cassist/cassist/confirm-* /run/cassist/cassist/backup-*; do
+        if [ ! -L "$path" ] && { [ -S "$path" ] || [ -f "$path" ]; }; then rm -f "$path" || :; fi
     done
+    rmdir /run/cassist/cassist/helpers 2>/dev/null || :
     rmdir /run/cassist/cassist 2>/dev/null || :
 fi
 SCRIPT
 }
 
+# Others have chosen these names. Nothing in them may steer the administrator's terminal.
+plain() {
+    LC_ALL=C tr -c '[:print:]\n' '?'
+}
+
 # The folder itself is in one that belongs to root.
 empty() {
     if [ -L "$1" ]; then
-        echo "Not deleted: $1 is a link to $(readlink "$1"). $2"
+        echo "Not deleted: $1 is a link to $(readlink "$1" | plain). $2"
     elif [ -d "$1" ] && ! rmdir "$1" 2>/dev/null; then
         echo "Not deleted, because something is there that Cassist did not make, or another disk: $1. $2"
-        find "$1" -xdev -mindepth 1 ! -type d -printf '  %p\n' | head -20
+        find "$1" -xdev -mindepth 1 \( ! -type d -o -empty \) -printf '  %p\n' | head -20 | plain
     fi
 }
 

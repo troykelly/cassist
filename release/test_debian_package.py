@@ -21,6 +21,20 @@ def built(target=ARM):
             "rust-sbom.json": b"{}\n"}
 
 
+# What the engine leaves, as seen after real runs with a backup, a restore and a crash. Where names have a random
+# part, one example.
+FILES = {
+    "var/lib/cassist": ["installed"],
+    "var/lib/cassist/state": ["may-make-key", "router.json", "router.tmp"],
+    "var/lib/cassist/state/engine/identity": [
+        "key.der", "certificate.der", "certificate.old", "web.json", "web.tmp", "backup.time", "backup.tmp", "volume",
+        "volume.tmp", "new.tmp"],
+    "var/lib/cassist/state/engine/pairings": [
+        "controllers.json", "controllers.json.tmp", "restore.mark", "restore.new"],
+    "var/cache/cassist/books": ["new.part", "0a" * 32],
+    "run/cassist/cassist": ["player.sock", "volume", "volume.tmp", "confirm-0123", "backup-0123"]}
+
+
 def unit(name):
     """{key: [values]} of a unit. Every line must be one that systemd reads."""
     found = {}
@@ -132,11 +146,12 @@ class FileTests(unittest.TestCase):
             script = script.replace(old, new)
         with tempfile.TemporaryDirectory() as scratch:
             script = re.sub(r"/(var|run)/", rf"{scratch}/\1/", script)
-            made = """umask 077; engine=var/lib/cassist/state/engine; mkdir -p $engine/identity $engine/pairings \\
-                run/cassist/cassist var/cache/cassist/books; touch var/lib/cassist/installed $engine/identity/key.der \\
-                $engine/pairings/controllers.json var/lib/cassist/state/router.json run/cassist/cassist/confirm-12 \\
-                var/cache/cassist/books/$(printf %064d 0) var/cache/cassist/books/new.part; chmod 400 $engine
-                foreign() { mkdir -p $1; echo x >$1/photo; echo x >$1/key.der; }
+            made = "".join(f"mkdir -p {folder}; touch {' '.join(f'{folder}/{name}' for name in names)}\n"
+                           for folder, names in FILES.items())
+            made = f"""umask 077
+                {made}
+                mkdir run/cassist/cassist/helpers; chmod 400 var/lib/cassist/state/engine
+                foreign() {{ mkdir -p $1; echo x >$1/photo; echo x >$1/key.der; }}
                 """
             words = f"cd {scratch}\n{made}\n{prepare}\n( set -- {how}\n{script}\n)\necho ==; find . -mindepth 1 | sort"
             done = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-ec", words],
@@ -151,6 +166,9 @@ class FileTests(unittest.TestCase):
     def test_removing_deletes_only_what_cassist_made(self):
         lib, state = "./var/lib/cassist", "./var/lib/cassist/state"
         self.assertEqual(self.remove(), ("", []))
+        # Names that others have chosen cannot steer a terminal.
+        said, _ = self.remove("touch \"run/cassist/$(printf 'a\\033[2Jb')\"")
+        self.assertIn("/run/cassist/a?[2Jb\n", said)
         said, left = self.remove(how="remove")
         self.assertEqual((said, left[:2]), ("", [lib, state]))
         self.assertIn(f"{state}/router.json", left)
@@ -183,17 +201,17 @@ class FileTests(unittest.TestCase):
                     self.assertNotIn(f"{state}/engine/identity/key.der", left)
 
     def test_every_file_that_the_engine_makes_is_known(self):
-        script = (SOURCE / "postrm").read_text()
+        """Each constant of the engine that names one must be in FILES, in its folder. So a new one is noticed."""
         engine = SOURCE.parents[1] / "engine/src"
-        sources = [engine / "local_player/identity.rs", engine / "local_player/identity/restore.rs",
-                   engine / "acme/store.rs", engine / "local_player/audio/frames/cache.rs",
-                   engine / "local_player/protocol.rs", engine / "local_player/confirm.rs"]
-        names = [name for path in sources
-                 for name in re.findall(r'(?m)^(?:pub\(super\) )?const \w+: &str = "([a-z]+[a-z.-]*)";',
-                                        path.read_text())
-                 if "." in name or name in ("volume", "confirm-")]
-        self.assertGreater(len(names), 14)
-        self.assertEqual([name for name in names if name not in script], [])
+        known = {name for names in FILES.values() for name in names}
+        found = set()
+        for path in ("local_player/identity.rs", "local_player/identity/restore.rs", "acme/store.rs",
+                     "local_player/audio/frames/cache.rs", "local_player/protocol.rs", "local_player/confirm.rs",
+                     "local_player/volume.rs", "local_player/backup/spool.rs"):
+            found |= {name for name in re.findall(r'(?m)^(?:pub\([a-z:]+\) )?const \w+: &str = "([a-z][a-z.-]*)";',
+                                                  (engine / path).read_text())}
+        self.assertGreaterEqual(len(found), 18)
+        self.assertEqual({name for name in found if not any(one.startswith(name) for one in known)}, set())
 
     def test_every_path_is_the_same_everywhere(self):
         service = unit("cassist.service")
