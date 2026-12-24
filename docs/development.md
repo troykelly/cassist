@@ -377,14 +377,14 @@ It also runs the tests of the [local player](home-assistant.md):
 | --- | --- | --- |
 | `test_scenes_with_fake_engine.py` | 6 | What people do with two rooms, on a real Core against `tools/fake-engine`. Nothing plays there: never a proof for the real engine |
 | `test_room_player.py`, `test_room_status.py` | 35, 7 | The media players of rooms and groups, and what a room says in words, on a real Core over a synthetic runtime |
-| `test_router_stream.py` | 64 | The stream below the router: the pinned key, frames, limits, floods, deadlines and the end |
+| `test_router_stream.py` | 65 | The stream below the router: the pinned key, frames, limits, floods, deadlines and the end |
 | `test_connection.py` | 54 | The way to an engine on a real Core: attempts, delays, repairs, tokens and every end |
 | `test_router_runtime.py` | 22 | All rooms of an engine on a real Core: reconnecting, lost answers, volume and browsing, against a fake router |
 | `test_router_order.py` | 14 | What came last counts: a Stop or a pause after a Play that was lost or still waits, each press of Next, a gap in the messages, and a new connection |
 | `test_router.py`, `test_router_wire.py`, `test_router_link.py`, `test_router_rules.py` | 23, 11, 24, 4 | What a room plays, what its buttons change, the messages of the router, checked with the examples that the Android app checks too, the connection against a fake router, and all of it against `tools/fake-engine`, which keeps the router's rules |
-| `test_texts.py` | 10 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
+| `test_texts.py` | 14 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
 | `test_repairs.py` | 52 | The repairs and what leads to them, with a clock that only the test moves |
-| `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
+| `test_storage.py`, `test_config_flow.py` | 73, 59 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 23 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 16 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |

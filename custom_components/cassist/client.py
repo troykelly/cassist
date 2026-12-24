@@ -42,6 +42,10 @@ class Unavailable(ClientError):
         self.retry_after = retry_after
 
 
+class HungUp(Unavailable):
+    """Somebody answered and hung up before anything was sent. Nobody knows who it was."""
+
+
 class ProtocolFailure(ClientError):
     """The authenticated peer did not follow the negotiated protocol."""
 
@@ -345,10 +349,11 @@ async def pair(handoff: bytes, store: CredentialStore) -> str:
                 raise PairingUncertain
             else:
                 raise PairingUncertain
-    except (OSError, TimeoutError):
+    except (OSError, TimeoutError) as error:
         if possibly_sent:
             raise PairingUncertain() from None
-        raise Unavailable() from None
+        # Somebody was there and hung up, for example because too many call at once.
+        raise (HungUp if isinstance(error, ConnectionResetError) else Unavailable)() from None
     except (h11.RemoteProtocolError, ValueError, _NonObjectJSON, RecursionError, ProtocolFailure):
         raise PairingUncertain() from None
     finally:

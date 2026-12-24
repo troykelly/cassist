@@ -53,8 +53,7 @@ class UnreadableFileTest(WholeCase):
         issue = self.issues()["pairings_unreadable"]
         name = issue.translation_placeholders["file"]
         self.assertRegex(name, r"^cassist\.pairings\.[^/]+$")
-        self.assertEqual(issue.translation_placeholders.keys() - {"file"} - {
-            "pair_command", "stop_command"}, {"paired_command", "unpair_command"})
+        self.assertEqual(issue.translation_placeholders.keys(), {"file"})
         await self.hass.async_block_till_done()
         await self.restart()
         await self.shows("working")

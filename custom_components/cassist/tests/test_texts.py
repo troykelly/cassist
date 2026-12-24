@@ -5,17 +5,28 @@ import re
 import struct
 import unittest
 import zlib
+import zoneinfo
 from pathlib import Path
 
+from homeassistant.util import dt as dt_util
 from packaging.requirements import Requirement
 
 from custom_components.cassist import errors
+from custom_components.cassist._words import ADD, PAIRED, moment, place
 
 HERE = Path(__file__).parents[1]
 STRINGS = json.loads((HERE / "strings.json").read_text(encoding="utf-8"))
 COMMON = {"common::state::yes": "Yes", "common::state::no": "No"}
 ROUTER = json.loads((HERE.parents[1] / "api/router/operations.json").read_text(encoding="utf-8"))
 MESSAGES = {key: value["message"] for key, value in STRINGS["exceptions"].items()}
+
+
+def every_text(value, path=""):
+    if isinstance(value, dict):
+        for key, one in value.items():
+            yield from every_text(one, f"{path}/{key}")
+    else:
+        yield path, value
 
 
 class TextsTest(unittest.TestCase):
@@ -66,6 +77,44 @@ class TextsTest(unittest.TestCase):
             "output_unavailable", "output_failed", "unsupported_kernel", "internal", "a_name_from_the_future",
         )
         self.assertEqual({errors.skip_reason(name) for name in names}, set(reasons))
+
+    def test_nobody_needs_a_command(self):
+        """Pairing goes by the web page of Cassist, from the first text to the last repair."""
+        for path, text in every_text(STRINGS):
+            with self.subTest(path):
+                self.assertNotRegex(text, r"(?i)terminal|_command\\b|cassist-engine|music computer|\\brun\\b")
+                self.assertNotRegex(text, r"(?i)\\bengine\\b|safe\\b")
+
+    def test_whoever_is_sent_to_the_web_page_is_told_of_the_warning(self):
+        """Always the whole sentence, and with the address wherever Home Assistant knows one."""
+        begin = "Your browser will probably warn you, because it cannot check that this is really your Cassist. "
+        continue_only = begin + "Continue only if you are at home, trust the people in your network, and the address is exactly "
+        look = ("ask the person who installed Cassist. To continue, look for “Advanced” or “Show Details”, "
+                "then “Proceed”, “Continue” or “visit this website”.")
+        known = continue_only + "{address}. If not, do not continue: " + look
+        unknown = continue_only + (
+            "the one that Cassist showed after the installation. If you do not have that address, do not continue: ") + look
+        sent = {path: text for path, text in every_text(STRINGS) if "**Paired devices**" in text}
+        self.assertEqual(len(sent), 10)
+        for path, text in sent.items():
+            with self.subTest(path):
+                self.assertEqual(text.count(begin), 1)
+                self.assertIn(known if "{page}" in text else unknown, text)
+                self.assertFalse("remove" in text.lower() and "Leave" not in text and "issues" in path)
+
+    def test_a_time_is_never_guessed(self):
+        self.assertEqual(moment(None), {"when": "at a time that Home Assistant does not know"})
+        before = dt_util.get_default_time_zone()
+        self.addCleanup(dt_util.set_default_time_zone, before)
+        for zone, shown in (("Europe/Berlin", "on 24 December 2026 at 15:05"), ("Pacific/Auckland", "on 25 December 2026 at 03:05")):
+            dt_util.set_default_time_zone(zoneinfo.ZoneInfo(zone))
+            self.assertEqual(moment(1_798_121_100), {"when": shown})
+
+    def test_a_link_leads_only_to_the_address(self):
+        self.assertEqual(place("https://192.168.77.20:8443", ADD), {
+            "page": "[Cassist's web page](https://192.168.77.20:8443/#add-home-assistant)", "address": "https://192.168.77.20:8443"})
+        for nothing in (None, ""):
+            self.assertEqual(place(nothing, PAIRED)["page"], "Cassist's web page")
 
     def test_english_equals_the_source(self):
         def resolve(value):

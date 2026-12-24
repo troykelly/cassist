@@ -47,7 +47,7 @@ from custom_components.cassist.tests.fake_router import (
 from custom_components.cassist.tests.runtime_fixture import DAY, FakeTime
 
 PLAYER = "media_player.synthetic_kitchen"
-STATUS = "sensor.cassist_player_status"
+STATUS = "sensor.cassist_status"  # Core names it when the first Cassist is added
 ROOM_STATUS = "sensor.synthetic_kitchen_status"
 INPUT = "in-player-1"
 

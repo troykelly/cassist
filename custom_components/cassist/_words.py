@@ -1,0 +1,27 @@
+"""What the texts about pairing say of a place and a time.
+
+Where Home Assistant does not know one of them, the words say so. Nothing is guessed:
+somebody could otherwise remove the pairing that works.
+"""
+
+from __future__ import annotations
+
+from homeassistant.util import dt as dt_util
+
+ADD, PAIRED = "add-home-assistant", "paired-devices"  # places on the web page of Cassist
+_PAGE = "Cassist's web page"
+
+
+def place(address: str | None, where: str) -> dict[str, str]:
+    """The link to a place on the web page, and the address that must be there."""
+    if not address:
+        return {"page": _PAGE, "address": "the one that Cassist showed after the installation"}
+    return {"page": f"[{_PAGE}]({address}/#{where})", "address": address}
+
+
+def moment(seconds: int | None) -> dict[str, str]:
+    """When a pairing was made, as the list on the web page can show it too."""
+    if seconds is None:
+        return {"when": "at a time that Home Assistant does not know"}
+    local = dt_util.as_local(dt_util.utc_from_timestamp(seconds))
+    return {"when": f"on {local.day} {local:%B %Y at %H:%M}"}

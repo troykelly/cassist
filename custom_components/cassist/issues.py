@@ -13,7 +13,8 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import STORAGE_DIR
 
-from .const import COMMANDS, CONF_PAIRING, DOMAIN
+from ._words import PAIRED, moment, place
+from .const import CONF_PAIRING, DOMAIN
 from .storage import PairingFile, StorageFailed
 
 if TYPE_CHECKING:
@@ -85,7 +86,9 @@ def set_entry_issue(hass: HomeAssistant, entry: ConfigEntry, kind: str, present:
 
 
 @callback
-def set_not_deleted(hass: HomeAssistant, entry: ConfigEntry, present: bool) -> None:
+def set_not_deleted(
+    hass: HomeAssistant, entry: ConfigEntry, present: bool, *, address: str | None = None, paired: int | None = None,
+) -> None:
     """Say that the token of a removed entry may still be in the file.
 
     Removing the pairing on the player makes it useless. Persistent, because
@@ -104,7 +107,7 @@ def set_not_deleted(hass: HomeAssistant, entry: ConfigEntry, present: bool) -> N
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key="pairing_not_deleted",
-        translation_placeholders={**COMMANDS, "name": entry.title},
+        translation_placeholders={**place(address, PAIRED), **moment(paired), "name": entry.title},
     )
 
 
@@ -113,7 +116,9 @@ def _pending(hass: HomeAssistant) -> dict[str, CALLBACK_TYPE]:
 
 
 @callback
-def leftover(hass: HomeAssistant, attempt: str, name: str | None) -> None:
+def leftover(
+    hass: HomeAssistant, attempt: str, name: str | None, begun: int | None = None, address: str | None = None,
+) -> None:
     """Say that an unfinished pairing may be left on the player.
 
     Persistent, so that it outlives a restart. If Cassist is not loaded then,
@@ -128,7 +133,8 @@ def leftover(hass: HomeAssistant, attempt: str, name: str | None) -> None:
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key=kind,
-        translation_placeholders=COMMANDS if name is None else {**COMMANDS, "name": name},
+        # Fixed here and not when somebody opens it: Core shows it also without Cassist.
+        translation_placeholders={**place(address, PAIRED), **moment(begun), **({} if name is None else {"name": name})},
     )
     pending = _pending(hass)
     if attempt in pending:
@@ -190,7 +196,7 @@ async def recover(hass: HomeAssistant) -> None:
             is_persistent=True,
             severity=ir.IssueSeverity.WARNING,
             translation_key="pairings_unreadable",
-            translation_placeholders={**COMMANDS, "file": name},
+            translation_placeholders={"file": name},
         )
         _later(hass, issue_id, SAVED_SECONDS, _tell, issue_id, name)
     if recovery.again_in is not None:
@@ -225,7 +231,6 @@ def _say_orphaned(hass: HomeAssistant, note: str) -> None:
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key="pairing_orphaned",
-        translation_placeholders=COMMANDS,
     )
     _later(hass, issue_id, SAVED_SECONDS, _tell, issue_id, note)
 
@@ -314,4 +319,4 @@ async def raise_leftovers(hass: HomeAssistant) -> None:
     for left in await PairingFile.get(hass).leftovers(used):
         # One raised a moment ago may be done already; do not bring it back.
         if left.attempt not in _pending(hass):
-            leftover(hass, left.attempt, left.name)
+            leftover(hass, left.attempt, left.name, left.begun, left.address)

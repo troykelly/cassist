@@ -660,7 +660,15 @@ async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool |
     return ENTRY_SUCCESS
 
 
-async def _delete(hass: HomeAssistant, handle: str) -> None:
+async def _delete(hass: HomeAssistant, handle: str, known: dict[str, Any]) -> None:
+    # So that the owner can find it on the web page if this fails. A file that
+    # cannot be read must not keep the next step from trying.
+    try:
+        stored = await PairingFile.get(hass).pairing(handle)
+    except StorageFailed:
+        stored = None
+    if stored is not None:
+        known.update(address=stored.address, paired=stored.paired)
     await PairingFile.get(hass).remove(handle, issues.used_handles(hass))
     # This can also have deleted what an earlier removal had to leave.
     try:
@@ -686,16 +694,17 @@ async def async_remove_player(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if not isinstance(handle, str):
         return
     # Core has taken this entry out of its list already.
-    deleting = hass.async_create_task(_delete(hass, handle), "cassist delete pairing")
+    known: dict[str, Any] = {}
+    deleting = hass.async_create_task(_delete(hass, handle, known), "cassist delete pairing")
 
     def settled(task: asyncio.Task[None]) -> None:
-        issues.set_not_deleted(hass, entry, task.cancelled() or task.exception() is not None)
+        issues.set_not_deleted(hass, entry, task.cancelled() or task.exception() is not None, **known)
 
     deleting.add_done_callback(settled)
     await asyncio.wait([deleting], timeout=STOP_SECONDS)
     if not deleting.done():
         # A disk can hang. Say that the token may still be there; settled()
         # takes that back if it goes after all.
-        issues.set_not_deleted(hass, entry, True)
+        issues.set_not_deleted(hass, entry, True, **known)
     # An unusable file can make way once Core has saved that no entry is left.
     issues.recover_later(hass, issues.REMOVED_SECONDS)

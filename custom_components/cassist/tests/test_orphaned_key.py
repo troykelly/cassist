@@ -90,8 +90,7 @@ class OrphanedKeyTest(InterruptedCase):
         await self.start_flow()
         self.assert_no_key_on_disk()
         self.assertEqual(self.issues().keys(), {ORPHANED})
-        self.assertLessEqual(
-            {"paired_command", "unpair_command"}, self.issues()[ORPHANED].translation_placeholders.keys())
+        self.assertIsNone(self.issues()[ORPHANED].translation_placeholders)
 
         await self.restart()
         self.assertEqual(self.issues().keys(), {ORPHANED})

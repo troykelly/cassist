@@ -25,7 +25,8 @@ from custom_components.cassist import (
     runtime,
 )
 from custom_components.cassist._local_transport import IdentityMismatch
-from custom_components.cassist.const import COMMANDS, DOMAIN
+from custom_components.cassist._words import PAIRED, moment, place
+from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.storage import PairingFile, Recovery, StorageFailed
 from custom_components.cassist.tests import router_fixture
@@ -114,6 +115,8 @@ class RepairsTest(RouterCase):
 
     async def test_a_token_that_may_be_left_is_said_and_taken_back(self):
         await self.live()
+        paired = (await self.pairings.pairing(self.entry.data["pairing"])).paired
+        self.assertLess(abs(time.time() - paired), 60)
         await self.unload(self.entry)
         gate, real = asyncio.Event(), self.pairings.remove
         self.addCleanup(gate.set)
@@ -129,7 +132,7 @@ class RepairsTest(RouterCase):
             await self.remove()  # comes back, although the disk hangs
         issue, = ir.async_get(self.hass).issues.values()
         self.assertEqual((issue.translation_key, issue.is_persistent), ("pairing_not_deleted", True))
-        self.assertEqual(issue.translation_placeholders, {**COMMANDS, "name": NAME})
+        self.assertEqual(issue.translation_placeholders, {**place(self.engine.origin, PAIRED), **moment(paired), "name": NAME})
         gate.set()
         await self.until(lambda: not self.issues())
         self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
@@ -440,8 +443,8 @@ class LeftoverTest(RouterCase):
 
         self.enterContext(patch.object(issues, "async_call_later", call_later))
 
-    async def attempt(self, name=None):
-        attempt = await self.pairings.begin_attempt(name)
+    async def attempt(self, name=None, **known):
+        attempt = await self.pairings.begin_attempt(name, **known)
         await self.pairings.release(attempt)
         return attempt
 
@@ -451,13 +454,19 @@ class LeftoverTest(RouterCase):
     open_fix = RepairsTest.open_fix
 
     async def test_the_two_texts_and_their_placeholders(self):
-        await self.attempt()
-        await self.attempt(NAME)
+        begun, address = 1_800_000_000, "https://192.168.77.20:8443"
+        await self.attempt(begun=begun, address=address)
+        await self.attempt(NAME)  # one that an older version left: nobody knows when or where
         await issues.raise_leftovers(self.hass)
         found = {i.translation_key: i for i in ir.async_get(self.hass).issues.values()}
         self.assertEqual(found.keys(), {"pairing_uncertain", "pairing_uncertain_again"})
-        self.assertEqual(found["pairing_uncertain"].translation_placeholders, COMMANDS)
-        self.assertEqual(found["pairing_uncertain_again"].translation_placeholders, {**COMMANDS, "name": NAME})
+        known = found["pairing_uncertain"].translation_placeholders
+        self.assertEqual(known, {**place(address, PAIRED), **moment(begun)})
+        self.assertIn(f"({address}/#paired-devices)", known["page"])
+        unknown = found["pairing_uncertain_again"].translation_placeholders
+        self.assertEqual(unknown, {
+            "page": "Cassist's web page", "address": "the one that Cassist showed after the installation",
+            "when": "at a time that Home Assistant does not know", "name": NAME})
         self.assertTrue(all(issue.is_persistent and issue.is_fixable for issue in found.values()))
 
     async def test_an_open_window_raises_nothing(self):
@@ -503,7 +512,7 @@ class LeftoverTest(RouterCase):
         await issues.recover(self.hass)
         issue, = ir.async_get(self.hass).issues.values()
         name = issue.translation_placeholders["file"]
-        self.assertEqual(issue.translation_placeholders, {**COMMANDS, "file": name})
+        self.assertEqual(issue.translation_placeholders, {"file": name})
         self.assertEqual((issue.translation_key, issue.is_persistent), ("pairings_unreadable", True))
         self.assertFalse((path.parent / name).exists())  # no entry needs it: deleted
         self.assertNotIn("/", name)
@@ -611,7 +620,7 @@ class LeftoverTest(RouterCase):
             await issues.recover(self.hass)
         self.assertEqual([await self.pairings.has(handle) for handle in handles], [False] * 3)
         issue, = ir.async_get(self.hass).issues.values()
-        self.assertEqual((issue.translation_key, issue.translation_placeholders), ("pairing_orphaned", COMMANDS))
+        self.assertEqual((issue.translation_key, issue.translation_placeholders), ("pairing_orphaned", None))
         self.assertTrue(issue.is_persistent and issue.is_fixable)
         self.assertEqual(len(self.later), 1)
 

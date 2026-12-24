@@ -4,9 +4,13 @@ import asyncio
 import base64
 import json
 import logging
+import socket
+import struct
 import tempfile
+import time
 import unittest
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import AsyncMock, Mock, patch
@@ -222,7 +226,10 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
     def assert_leftover(self, name=None):
         """A repair, the mark in the file, and no token."""
         (attempt,) = (one for one, record in self.disk()["attempts"].items() if record["handle"] is None)
-        self.issues.leftover.assert_called_once_with(self.hass, attempt, name)
+        begun, address = (self.disk()["attempts"][attempt][key] for key in ("begun", "address"))
+        self.assertLess(abs(time.time() - begun), 60)
+        self.assertEqual(address, self.engine.origin)
+        self.issues.leftover.assert_called_once_with(self.hass, attempt, name, begun, address)
 
     def assert_clean(self):
         self.issues.leftover.assert_not_called()
@@ -297,6 +304,47 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             self.assert_form(await self.submit(flow, code), "user", {"address": "not_confirmed"})
         self.assertEqual(self.engine.pairings, 0)
         self.assert_clean()
+
+    async def test_somebody_who_hangs_up_is_not_called_absent_or_wrong(self):
+        """As Cassist does when too many call at once. Nothing was sent, so the code stays good."""
+        flow = await self.start()
+        code = self.engine.code()
+        silent = asyncio.Event()
+
+        async def hang_up(_reader, writer):
+            writer.close()
+
+        async def reset(_reader, writer):
+            writer.transport.get_extra_info("socket").setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            writer.transport.abort()
+
+        async def after_a_byte(reader, writer):
+            await reader.read(1)
+            writer.close()
+
+        async def say_nothing(_reader, writer):
+            await silent.wait()
+            writer.close()
+
+        real = client.open_pinned
+        for answer, error in (
+            (hang_up, "connection_closed"), (reset, "connection_closed"), (after_a_byte, "connection_closed"),
+            (say_nothing, "cannot_reach"),
+        ):
+            silent.clear()
+            server = await asyncio.start_server(answer, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            with (
+                self.subTest(answer.__name__), patch.object(client, "_IO_TIMEOUT", 0.3),
+                patch.object(client, "open_pinned", lambda origin, pin, port=port: real(replace(origin, port=port), pin)),
+            ):
+                self.assert_form(await self.submit(flow, code), "user", {"address": error})
+            silent.set()
+            server.close()
+        self.assertEqual(self.engine.pairings, 0)
+        self.assert_clean()
+        self.assertIs((await self.submit(flow, code))["type"], CREATED)
 
     async def test_no_answer_keeps_the_code_good(self):
         flow = await self.start()
@@ -382,7 +430,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_failures_after_pairing(self):
         for change, reason in (
-            ({"right": "none"}, "no_player"), ({"upgrade": "no_echo"}, "update_needed"),
+            ({"right": "none"}, "update_needed"), ({"upgrade": "no_echo"}, "update_needed"),
             ({"upgrade": "double_echo"}, "update_needed"), ({"upgrade": "401"}, "pairing_uncertain"),
         ):
             with self.subTest(change), patch.multiple(self.engine, **change):
@@ -425,7 +473,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_watch_errors(self):
         for code, step in (
-            *((code, "connect") for code in WATCH_RETRY_CODES), ("not_found", "no_player"),
+            *((code, "connect") for code in WATCH_RETRY_CODES), ("not_found", "update_needed"),
             *((code, "update_needed") for code in (
                 "forbidden", "unsupported_operation", "capability_unsupported", "invalid_request", "cursor_expired",
             )),
@@ -971,7 +1019,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         entry = await self.added()
         old = entry.data[CONF_PAIRING]
         for change, reason in (
-            ({"pairing": "lose_reply"}, "pairing_uncertain_again"), ({"right": "none"}, "no_player_again"),
+            ({"pairing": "lose_reply"}, "pairing_uncertain_again"), ({"right": "none"}, "update_needed"),
             ({"upgrade": "no_echo"}, "update_needed"), ({"upgrade": "401"}, "pairing_uncertain_again"),
         ):
             with self.subTest(change), patch.multiple(self.engine, **change):

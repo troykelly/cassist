@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import socket
+import struct
 import sys
 import time
 import traceback
@@ -213,6 +214,31 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
         for reply in (None, b"", UPGRADE_UNAVAILABLE[:40], UPGRADE_UNAVAILABLE[:-5]):
             with self.subTest(reply=reply):
                 await self.refused(client.Unavailable, await self.raw_server(reply))
+
+    async def test_whoever_hangs_up_or_says_nothing_before_tls_is_tried_again(self):
+        """Never a wrong identity: that would stop everything until a person comes."""
+        done = asyncio.Event()
+
+        async def hang_up(_reader, writer):
+            writer.close()
+
+        async def reset(_reader, writer):
+            writer.transport.get_extra_info("socket").setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            writer.transport.abort()
+
+        async def say_nothing(_reader, writer):
+            await done.wait()
+            writer.close()
+
+        for answer in (hang_up, reset, say_nothing):
+            done.clear()
+            server = await asyncio.start_server(answer, "127.0.0.1", 0)
+            origin = client._origin(f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+            with self.subTest(answer.__name__), patch.object(module, "REQUEST_SECONDS", 0.3):
+                await self.refused(client.Unavailable, replace(self.engine.credentials(), _origin=origin))
+            done.set()
+            server.close()
 
     async def test_tls_end_of_file_is_not_a_wrong_identity(self):
         import ssl

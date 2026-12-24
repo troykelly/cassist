@@ -1,23 +1,21 @@
-# The local player in Home Assistant
+# Cassist in Home Assistant
 
-> **Home Assistant is part of Cassist.** This guide describes today's integration, which controls
-> only the local development player. Control of Google Cast, multicast and the [other
-> outputs](README.md#binding-scope) is planned.
+The Cassist integration shows every room and every group of Cassist as a media player: what
+plays, where it is in the track, buttons, volume and Browse media. You can join rooms and
+choose what each one plays. Home Assistant talks to Cassist directly on your network. It
+needs no account and no cloud.
 
-The Cassist integration shows one [local music player](local-player.md) as a
-media player: title, position, buttons and Browse media. It talks to the player
-directly on your network. It needs no account and no cloud.
+You need Home Assistant 2026.10.4 or newer, and Cassist in the same version on the computer
+that plays. [Install Cassist](#install) says how to get both. Until the first version is on
+the [releases page](https://github.com/troykelly/cassist/releases), there is only [a trial of
+one commit](#a-trial-of-one-commit).
 
-You need Home Assistant 2026.10.4 or newer, and the player of the same version on the
-computer that plays the music. [Install Cassist](#install) says how to get both. Until the
-first version is on the [releases page](https://github.com/troykelly/cassist/releases),
-there is only [a trial of one commit](#a-trial-of-one-commit).
+Network control must be on. The installer [switches it on](private-install.md#network-control).
 
-**Pairing needs a player version that supports network control, with network control
-switched on.** If `cassist-engine player pair` gives no code, it says why: follow what it
-says. A player that does not know the command is too old.
-With the installer, `./install lan on --address ADDRESS` in the release folder
-[switches it on](private-install.md#network-control).
+> **From an earlier version?** It showed one player for everything. That player, its "Cancel
+> copy" and "Approval ends" are removed when the new version starts, and your pairing stays.
+> Set each automation, dashboard and voice assistant that used the old player to the player of
+> a room.
 
 ## Install
 
@@ -25,7 +23,7 @@ With the installer, `./install lan on --address ADDRESS` in the release folder
 
 - Make a backup of Home Assistant, and keep a copy of it somewhere else.
 - Home Assistant must reach the address and port that you give to `lan on`, or to the player
-  with `--lan-address`. If the music computer has a firewall, allow that TCP port from your
+  with `--lan-address`. If the computer that plays has a firewall, allow that TCP port from your
   home network only. **Never forward the port in your router**, and never open it to the
   internet.
 - **Turn network control on with the installer.** Starting the player by hand instead is not
@@ -37,7 +35,7 @@ With the installer, `./install lan on --address ADDRESS` in the release folder
 
 ### From a release
 
-First install the player: see the [installer's guide](private-install.md#from-a-release).
+First install Cassist on the computer that plays: see the [installer's guide](private-install.md#from-a-release).
 
 Then switch network control on, in the folder of the release:
 
@@ -45,7 +43,7 @@ Then switch network control on, in the folder of the release:
 ./install lan on --address 192.168.1.20
 ```
 
-Use the address of the music computer in your home network: `ip -4 address` lists them. The
+Use the address of that computer in your home network: `ip -4 address` lists them. The
 player must use a sound card directly, with a device that begins with `plughw:`.
 
 Then install the integration, with HACS or by hand.
@@ -71,7 +69,7 @@ If HACS is not installed yet, install [by hand](#by-hand).
    **Need a different version?** in the download window, select **Show beta versions**, and
    choose it. Without that, HACS reports an error.
 4. Restart Home Assistant.
-5. [Pair your player](#pair-your-player).
+5. [Pair Cassist](#pair-cassist).
 
 HACS offers new releases as updates. **Update the player first,** then accept the update, and
 restart Home Assistant. Your pairing stays.
@@ -91,7 +89,7 @@ release as an update.
 3. Make a new, empty folder `custom_components/cassist` and unpack the ZIP into it. The
    file `manifest.json` must then be directly in that folder.
 4. Restart Home Assistant. An update keeps your pairing. The first time,
-   [pair your player](#pair-your-player).
+   [pair Cassist](#pair-cassist).
 
 There are no automatic updates if you install by hand.
 
@@ -158,7 +156,7 @@ pairing.
 
 **Or restore your backup of Home Assistant,** and take the player back as above. If you have
 paired again since then, the backup brings back the older pairing. It works until it ends, or
-until you remove it on the player. After that, Home Assistant asks you to pair again.
+until you remove it in Cassist. After that, Home Assistant asks you to pair again.
 
 ### A trial of one commit
 
@@ -202,161 +200,225 @@ After `Installed`, restart Home Assistant completely. An update keeps your pairi
 To see which commit is installed, run `cat custom_components/cassist/installed-commit.txt`
 in the same folder. Home Assistant shows version 0.0.0 for every commit.
 
-**Begin with a view-only pairing**, with `cassist-engine player pair --view-only`. When
-the title and status look right, [pair again](#pair-again) with control.
+**Begin with a pairing that may only look**: choose that on Cassist's web page when you make
+the code. When the titles and rooms look right, [pair again](#pair-again) with "May control".
 
-## Pair your player
+## Pair Cassist
 
-1. On the computer that plays the music, open a terminal as the user who runs the player, and run `cassist-engine player pair`. It shows an address and a code. The code works once, for 5 minutes. Do not share it.
-2. In Home Assistant, go to **Settings > Devices & services**, select **Add integration** and choose **Cassist**.
-3. Copy the address and the whole code into the form, then select **Pair**. On a phone, it is easier to open Home Assistant in a browser on the computer where you see the code.
-4. Home Assistant then asks for a name and a room. You can select **Skip and finish**: the player is paired.
+1. Open Cassist's web page. Its address is the one that Cassist showed after the installation.
+   Your browser may have it as a bookmark.
+2. Go to **Settings**, **Paired devices**, and select **Add Home Assistant**. It shows an
+   address and a code. The code works once, for 5 minutes. Do not share it.
+3. In Home Assistant, go to **Settings > Devices & services**, select **Add integration** and
+   choose **Cassist**.
+4. Copy the address and the whole code into the form, then select **Pair**. On a phone, it is
+   easier to do all of this in a browser on one computer.
+5. Home Assistant then asks for names and rooms. You can select **Skip and finish**: Cassist
+   is paired.
 
-On the page **Settings > Devices & services > Cassist**, your player's name appears in two lines, each with three dots at its end. This guide always means **the upper three dots**. The lower line says "entities", and its menu has no **Reload**, **Reconfigure** or **Delete**.
+**Your browser will probably warn you** when you open Cassist's web page, because it cannot
+check that this is really your Cassist. Continue only if you are at home, trust the people in
+your network, and the address is exactly the one that Cassist showed after the installation.
+If you do not have that address, do not continue: ask the person who installed Cassist.
+
+**If the web page is not there yet,** or no browser can open it, make the code on the computer
+that plays, as the user who runs Cassist: `cassist-engine player pair`, or
+`cassist-engine player pair --view-only` to look without control.
+
+On the page **Settings > Devices & services > Cassist**, the name of your Cassist appears in
+two lines, each with three dots at its end. This guide always means **the upper three dots**.
+The menu of the lower line has no **Reload**, **Reconfigure** or **Delete**.
 
 If adding Cassist right after removing it shows an unknown error, wait a moment and try again.
 
-If your browser closed or lost its connection while the player was being added, look under **Settings > Devices & services > Cassist**. If the player is there but does not work, open the upper three dots beside its name and select **Reload**. If it is not there, add Cassist again with a new code. If a repair says that a pairing may be left on the player, do what it says.
-
-To let Home Assistant look but not control, run `cassist-engine player pair --view-only` instead.
+If your browser closed or lost its connection while Cassist was being added, look under
+**Settings > Devices & services > Cassist**. If Cassist is there but does not work, open the
+upper three dots beside its name and select **Reload**. If it is not there, add it again with a
+new code. If a repair says that a pairing may be left, do what it says.
 
 ## Pair again
 
-A pairing stays valid while it is used. It ends 90 days after the last use, or when you remove it. To change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request. On **Settings > Devices & services** it appears under **Discovered**, with the player's name and a **Reconfigure** button. Select that button. If you had opened a window to pair again and left it, the request can take about 5 minutes longer.
+A pairing stays valid while it is used. It ends 90 days after the last use, or when you remove
+it.
 
-Give the music computer a fixed address, for example with a reservation in your router. If the address changes anyway, see the [player's guide](local-player.md#pairing-devices) first. To go on with the new address, run `cassist-engine player pair` again, select **Reconfigure** as above, and enter the new address and code.
+To change between looking only and control, make a new code on Cassist's web page as above.
+Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the
+name of this Cassist and select **Reconfigure**.
+
+If Home Assistant already asks you to pair again, answer that request. On **Settings > Devices
+& services** it appears under **Discovered**, with the name of this Cassist and a
+**Reconfigure** button. If you had opened a window to pair again and left it, the request can
+take about 5 minutes longer.
+
+Give the computer that plays a fixed address, for example with a reservation in your router. If
+the address changes anyway, see [network control](private-install.md#network-control) first.
+Then make a new code, select **Reconfigure** as above, and enter the new address and code.
 
 ## What you see
 
-> **From an earlier version?** Cassist now shows every room and every group as a player of its own.
-> The old single player, its "Cancel copy" and "Approval ends" are removed when Cassist starts.
-> Your pairing stays. An automation, a dashboard or a voice assistant that used the old player has
-> to be set to the player of a room. The rest of this page still describes the single player.
->
-> **Pause and Stop in one room.** Live sound cannot be paused: if music and live sound play in a room,
-> Pause stops only the music, and the room stays "playing". In a Google speaker group, Stop for live
-> sound in one speaker silences the whole group. Home Assistant cannot show a note about either.
-
-To open the player, go to **Settings > Devices & services > Cassist**, select **1 device**, and then select the player under **Controls**. You can also add it to a dashboard. After Stop there is no Play button: select Browse media, the icon with a triangle, and choose music.
-
-The volume slider sets the volume of the player, not of the sound card. 100% leaves the music as it is. If there is no slider, the player is unavailable or too old, or the pairing is view only. There is no button to mute.
-
-The player keeps its volume over updates and restarts, also of the music computer. **In rare cases it is 100% again, or an older value, and the next music is loud:** after you go back to an older version of the player, after you give it a new key or restore a backup of its key, or when network control was off while the computer restarted. Set the volume before you play music then. The slider alone does not protect your ears or speakers: turn down the amplifier too.
-
-The buttons for **repeat** and **shuffle** are in the player's own window while something plays or is paused. Repeat goes from off to the whole folder, then to one track. Shuffle plays each file of the folder once, in any order. Shuffle and Repeat do nothing to a whole book or episode from a music server: it plays once, in order. The player keeps what you set and uses it for the folders and files you play afterwards, also after Stop, until you turn it off or the player restarts. Automations can set both. An older player does not have these buttons.
-
-With a view-only pairing there are no buttons and no slider. The position bar is still shown, but you cannot move it.
-
 | Entity | Shows |
 | --- | --- |
-| Media player | What is playing, the buttons, and your folders under Browse media |
-| Status | In words, how the player is and, if something is wrong, what to do |
-| Cancel copy | A button that cancels the copy of a book or an episode from a music server |
+| Media player, one for each room and group | What plays there, the buttons, the volume, and your music under Browse media |
+| Status, one for each room | In words, how the room is and, if something is wrong, what to do |
+| Problem, one for each room | On if Cassist knows of something wrong with the speaker. "Unknown" means that nobody has checked |
+| Cancel copy, one for each room | A button that cancels the copy of a book or an episode from a music server |
+| Status of Cassist itself | Whether Home Assistant is connected to it, and what to do if not |
 
-If you remove the pairing on the player, Status can first say that there is no connection. It says "No access. Pair again" as soon as the player has refused Home Assistant once. That usually takes a few seconds, and up to about a minute and a half if the connection was lost several times just before.
+You can add the players to a dashboard. A room that Cassist no longer has stays in Home
+Assistant as "unavailable", so that your areas and automations do not lose it.
 
-If Status says that the versions do not match, update both sides: the player on the music computer and Cassist in Home Assistant. Then restart Home Assistant. In some cases Home Assistant also finds an updated player by itself, within about 25 minutes.
+- **Choose music** with Browse media, the icon with a triangle, or choose something that already
+  plays elsewhere under **Source**. "Nothing" silences the room. If a room gets sound from more
+  than one source, it says "Several sources".
+- **Join rooms** with the button for joining on the player. The others then play what this room
+  plays. A speaker can need some minutes to come in at the right moment, and is silent until
+  then. Status says so. Rooms of two different Cassist computers cannot be joined.
+- **Pause, Next and Previous act on the music**, so on all rooms that play it. **Stop** ends the
+  music in all of them too. To silence only one room, take it out of the group, or choose
+  "Nothing" as its source.
+- **Live sound cannot be paused.** Use Stop: it silences only this room. If music and live sound
+  play in one room, Pause stops only the music, and the room stays "playing". In a Google speaker
+  group, Stop for live sound in one speaker silences the whole group. Home Assistant cannot show
+  a note about either.
+- **Buttons appear only if they work** for what plays now. There is no button to mute, and
+  "add to queue" is not offered.
+- **The slider does not protect your ears or speakers.** Turn down the amplifier too before you
+  try something new.
+- With a pairing that may only look there are no buttons and no slider. The position bar is still
+  shown, but you cannot move it.
 
-If Status says there is no answer and asks you to reload, check the player first. Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reload**.
+If you remove the pairing in Cassist, Status can first say that there is no connection. It says
+"No access. Pair again" as soon as Cassist has refused Home Assistant once. That usually takes a
+few seconds, and up to about a minute and a half if the connection was lost several times just
+before.
+
+If Status says that the versions do not match, update both sides, then restart Home Assistant.
+In some cases Home Assistant also finds an updated Cassist by itself, within about 25 minutes.
+
+If Status says there is no answer and asks you to reload, check the computer that plays first.
+Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the
+name of this Cassist and select **Reload**.
 
 ## Who can see your names and titles
 
-Everyone who uses this Home Assistant can see the names of your folders and files. For what plays, it shows the title, artist and album that the file itself names, or else the name of the file, and keeps them in its history. An older player shows only file names. View only hides the buttons and Browse media on the screen, but it does not keep names secret: Home Assistant's action `media_player.browse_media` can still read them, also in automations.
+Everyone who uses this Home Assistant can see the names of your folders and files. For what
+plays, it shows the title, artist and album that the file itself names, or else the name of the
+file, and keeps them in its history. A pairing that may only look hides the buttons and Browse
+media on the screen, but it does not keep names secret: Home Assistant's action
+`media_player.browse_media` can still read them, also in automations.
 
-If you connect the player to an [Audiobookshelf server](local-player.md#audiobookshelf), the same is true for the titles of your books and podcasts. Everyone who uses this Home Assistant can see them, and the one that plays stays in its history. So does one that you chose and that was copied while nothing else played, even if it never played.
+If you connect Cassist to an [Audiobookshelf server](local-player.md#audiobookshelf), the same is
+true for the titles of your books and podcasts. The one that plays stays in the history. So does
+one that you chose and that was copied while nothing else played, even if it never played.
 
-A book or an episode from the server is copied when somebody plays it for the first time. For a long book that can take minutes. **It starts by itself when the copy is ready.** What plays now goes on until then. If nothing plays, the player shows "Buffering" and the title meanwhile. Status says how it stands.
+## Books and episodes from a music server
 
-- **A pause stops it from starting by itself,** also one from an automation, for example at the doorbell. So does a copy that takes longer than 15 minutes. Status then says "Copy ready" once it is done: choose the book again, or select Play if nothing else is playing or paused.
-- **Automations cannot start the book.** If one runs Play for this player, or for a whole area, while a copy is waiting and nothing else is playing or paused, it gets an error and its script stops there. To go on anyway, add `continue_on_error: true` to that step.
-- Home Assistant's own voice command for pause works only while something plays. While a book is copied and nothing plays, use Pause in an automation, or select **Cancel copy**.
-- **Tapped the wrong book?** Choose something else, or select **Cancel copy** on the player's page. That button is only available while there is a copy to cancel. It leaves other music alone, and you can add it to a dashboard. Stop ends the copy too, and the music with it.
-- If the copy fails, Status says why. "No room" means that the disk of the music computer or the player's limit for copies is too small, or that the book is larger than 32 GiB.
-- An older player does not do this: Home Assistant then says that the player is busy, and you have to play the book again later.
+A book or an episode is copied when somebody plays it for the first time. For a long book that
+can take minutes. **It starts by itself when the copy is ready.** What plays now goes on until
+then. If nothing plays, the player shows "Buffering" and the title meanwhile. Status says how it
+stands.
 
-**Already copied** in the folder Audiobookshelf holds what was copied before. It also works while the server is away, but a book then begins at its start.
+- **A pause stops it from starting by itself,** also one from an automation, for example at the
+  doorbell. So does a copy that takes longer than 15 minutes. Status then says "Copy ready" once
+  it is done: choose the book again, or select Play if nothing else is playing or paused.
+- **Automations cannot start the waiting book.** If one runs Play for this room, or for a whole
+  area, while a copy waits and nothing else is playing or paused, it gets an error and its script
+  stops there. To go on anyway, add `continue_on_error: true` to that step.
+- Home Assistant's own voice command for pause works only while something plays. While a book is
+  copied and nothing plays, use Pause in an automation, or select **Cancel copy**.
+- **Tapped the wrong book?** Choose something else, or select **Cancel copy** on the page of the
+  room. It leaves other music alone. Stop ends the copy too, and the music with it.
+- If the copy fails, Status says why.
 
-Playing a whole book or episode begins where the owner of the server account stopped, or at the start if it is finished. Home Assistant does not change that place. To begin elsewhere, open the book and play one of its files.
+Playing a whole book or episode begins where the owner of the server account stopped, or at the
+start if it is finished. Home Assistant does not change that place.
 
-## When the player does not confirm a command
+## If a command gets lost
 
-A command can get lost on the way, or its answer can. Home Assistant then does not
-know whether it worked. It never sends the command again by itself, because that
-could skip two tracks instead of one. Check what is playing before you try again.
+A command can get lost on the way, or its answer can. Home Assistant then asks Cassist whether it
+was done. If it was not, Home Assistant sends it once more, unless you have asked for something
+newer. "Next" never skips two tracks because of this.
 
-From then until about a minute after the player answers again, automations are
-refused, also those that stop the music. They are not run later. People can use the
-buttons. The wait ends sooner when the player accepts a command from a person.
+If there is no answer after some seconds, Home Assistant says that it is not sure. Check what is
+playing before you try again. An automation gets this as an error.
 
-- **Programs with your access token count as you.** If you gave another program a
-  long-lived access token, Home Assistant cannot tell its commands from yours. So it
-  can control the player during that minute too.
-- **A script that you start counts as you for its first 5 seconds.** After that it
-  counts as an automation.
-- **Apple Home and voice devices count as automations.** This is so for Home Assistant's
-  HomeKit Bridge, for Alexa and Google Assistant through Home Assistant Cloud, and for
-  Home Assistant's own voice devices and phone calls to it (VoIP), because Home Assistant
-  does not say which person it was. During that minute they
-  are refused, **also when you ask them to stop the music**. Use the buttons instead.
+If Status says "Not sure, checking", Home Assistant has missed something and asks for everything
+again. What it shows may be some seconds old until then.
 
 ## Stop does nothing while there is no connection
 
-If the network breaks, Home Assistant can still show the player as playing for up to about
-half a minute. The music on the player goes on.
+If the network breaks, Home Assistant can still show a room as playing for up to about half a
+minute. The music goes on.
 
-While the media player is "unavailable", Home Assistant drops every command to it,
-also Stop, and shows no error. The music can go on. To stop it, run this on the music
-computer:
+While a media player is "unavailable", Home Assistant drops every command to it, also Stop, and
+shows no error. Stop the music on Cassist's web page instead, or turn off the speaker.
 
-```sh
-cassist-engine player stop
-```
+## Automations that start music
 
-## Automations cannot start chosen music
+An automation can pause, go on, stop, change the track or the volume, join rooms and choose a
+source. It can also play:
 
-An automation can pause, resume, stop or change the track. It cannot start a file or
-folder, because the player forgets its list of files when it restarts. Choose music
-yourself in Browse media.
+- **an address that begins with `http`**, for example of a radio station. For an address in your
+  own home, allow it first on Cassist's web page, under **Settings**, **Allowed addresses at
+  home**.
+- **some entries of Browse media.** Others get a new place in the list whenever Cassist starts.
+  An automation that plays one of those gets an error that says so.
 
-**Do not choose music in the script or automation editor.** The editor saves the
-name of the file or folder, together with a random code for it. The name is then in the
-script or automation, in its traces, and in backups of Home Assistant. The code stops
-working when the player restarts, but the name stays until you delete it there. The
-integration cannot prevent this.
+Announcements are not possible yet.
 
-## Old pairings stay on the player
+**An entry that you choose in the editor is saved there with its name.** The name is then in the
+script or automation, in its traces, and in backups of Home Assistant. The integration cannot
+prevent this.
 
-Backups of Home Assistant contain the key that controls your player. Keep them private. If you pair again, Home Assistant deletes the old key once the new one has worked for about a minute. If you remove the integration, Home Assistant normally deletes its own copy of the key. Older backups still contain it.
+Apple Home, voice devices and phone calls count as automations here, because Home Assistant does
+not say which person it was. A script that you start counts as you for its first 5 seconds.
 
-There is one exception. If Home Assistant found its list of integrations damaged, it keeps a copy in its `.storage` folder, with a name that begins with `core.config_entries.corrupt`. While that copy is there, Cassist keeps all old keys, also those that you replaced by pairing again, so that your players still work if you restore the list. Cassist does not delete the copy, and you do not have to: to make an old key useless, remove its pairing on the player, as shown below. Home Assistant's own repair, "Storage corruption detected", says what you can do. If the copy is gone afterwards, restart Home Assistant: Cassist deletes the unused keys about a minute after it has connected. If no Cassist player is left, open the window to add one instead. Removing a player normally still deletes its keys at once.
+## Old pairings stay in Cassist
 
-Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant can only clean it up after you have removed all Cassist players. Then it normally deletes the copy soon, but keeps a file from a newer version for at least 90 more days of running. That file is deleted only while Cassist stays installed. If Home Assistant restarts before that, it goes on when a Cassist player is set up or someone opens the window to add one.
+Backups of Home Assistant contain the key that controls your Cassist. Keep them private. If you
+pair again, Home Assistant deletes the old key once the new one has worked for about a minute. If
+you remove the integration, Home Assistant normally deletes its own copy of the key. Older backups
+still contain it.
 
-The sure way to make a key useless is to remove its pairing on the player. The player lists an old pairing until it ends, 90 days after its last use. To remove it at once, run this on the music computer, as the user who runs the player:
+**The sure way to make a key useless is to remove its pairing.** Open Cassist's web page, go to
+**Settings**, **Paired devices**, and remove the entry there. Look at when it was paired and last
+used, so that you do not remove one that is in use. A pairing that nobody removes ends by itself
+90 days after its last use.
 
-```sh
-cassist-engine player paired      # the list, newest first, with an ID for each
-cassist-engine player unpair 3    # removes the pairing with ID 3
-```
+If Home Assistant found its list of integrations damaged, it keeps a copy in its `.storage`
+folder, with a name that begins with `core.config_entries.corrupt`. While that copy is there,
+Cassist keeps all old keys, also those that you replaced by pairing again, so that everything
+still works if you restore the list. Cassist does not delete the copy, and you do not have to.
+Home Assistant's own repair, "Storage corruption detected", says what you can do. If the copy is
+gone afterwards, restart Home Assistant: Cassist deletes the unused keys about a minute after it
+has connected. If no Cassist is left in Home Assistant, open the window to add one instead.
+Removing a Cassist normally still deletes its keys at once.
+
+Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer
+version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant can only
+clean it up after you have removed every Cassist from it. Then it normally deletes the copy soon,
+but keeps a file from a newer version for at least 90 more days of running. That file is deleted
+only while the integration stays installed. If Home Assistant restarts before that, it goes on
+when a Cassist is set up or someone opens the window to add one.
 
 ## Diagnostics
 
-What Cassist adds to the diagnostics file is the state of the connection and the player,
+What Cassist adds to the diagnostics file is the state of the connection and of Cassist,
 counts and delays: no titles, addresses, codes or keys. Home Assistant adds facts about
-itself and its open repairs. Those can contain the name that you gave the player.
+itself and its open repairs. Those can contain the name that you gave Cassist or a room.
 
 ## Remove Cassist
 
-**Remove the player in Home Assistant first, then the files, also with HACS.** Home
+**Remove Cassist in Home Assistant first, then the files, also with HACS.** Home
 Assistant deletes the key only while Cassist is installed.
 
 1. Go to **Settings > Devices & services > Cassist**, open the upper three dots beside
-   the player's name and select **Delete**. Do this for every Cassist player.
+   its name and select **Delete**. Do this for every Cassist there.
 2. Look under **Settings > System > Repairs** and do what any Cassist repair says. Then
    remove Cassist in HACS (its three dots, **Remove**), or delete the folder `custom_components/cassist`, and restart
    Home Assistant.
-3. On the music computer, remove the pairing, as shown under
-   [Old pairings stay on the player](#old-pairings-stay-on-the-player).
+3. Remove the pairing in Cassist, as shown under
+   [Old pairings stay in Cassist](#old-pairings-stay-in-cassist).
 
 If HACS warns that Cassist is still configured, do not select **Ignore**. Select **Go to
 integrations** and begin with step 1.
@@ -365,20 +427,20 @@ integrations** and begin with step 1.
 
 Home Assistant then reports "Integration cassist not found":
 
-- **The player is still listed in Home Assistant:** do not select "Remove previous
+- **Cassist is still listed in Home Assistant:** do not select "Remove previous
   configurations". Install the same version again, restart, and then follow the three steps
   under [Remove Cassist](#remove-cassist).
 - **You have removed it already:** the key is still in the file `cassist.pairings` in the
-  folder `.storage`. Remove the pairing on the music computer. The key is useless then,
+  folder `.storage`. Remove [the pairing in Cassist](#old-pairings-stay-in-cassist). The key is useless then,
   also in backups, so you do not have to do anything else.
 
   If you also want to delete the key, install the same version again, restart, and open
-  the window to add a Cassist player. You can close it without pairing. If no Cassist
-  player is listed in Home Assistant, Cassist then normally deletes all its old keys, and a
-  repair tells you what to check on the music computer. It keeps a file from a newer
+  the window to add Cassist. You can close it without pairing. If no Cassist
+  is listed in Home Assistant, the integration then normally deletes all its old keys, and a
+  repair tells you what to check in Cassist. It keeps a file from a newer
   version for at least 90 more days of running, and deletes it only while Cassist stays
   installed; the repair then names that file. You may still delete the folder: the file
-  then stays, and removing its pairings on the player makes its keys useless. Do what the
+  then stays, and removing its pairings in Cassist makes its keys useless. Do what the
   repair says and select **Done** first: without Cassist's files, Home Assistant cannot
   show its text. Then delete the folder `custom_components/cassist` again, and restart
   Home Assistant.
@@ -386,7 +448,7 @@ Home Assistant then reports "Integration cassist not found":
   If no repair appears, the key may still be there. That happens, for example, while a
   damaged copy of Home Assistant's list of integrations is in `.storage`. Its name begins
   with `core.config_entries.corrupt`. Change nothing in `.storage` by hand, and rely on
-  removing the pairing on the music computer.
+  removing the pairing in Cassist.
 
 ## What network control risks
 
@@ -408,25 +470,16 @@ restart.
 
 ## What was tried
 
-Installing, updating and both orders of removal were tried with Home Assistant Core
-2026.12.2 and 2026.10.4, in a Python environment and with a test player.
+**This version, with rooms, was tried only with an engine that a test program imitates**, with
+Home Assistant Core 2026.12.2 and 2026.10.4 in a Python environment. Not tried: rooms with the
+real Cassist, in a browser, or with a real speaker.
 
-In a browser, also in a window as small as a phone, these were tried once with Core
-2026.12.2 and the real player: pairing with view only and with control, the buttons, Browse
-media, a player that ends and starts again, pairing again, and removal. That was a build
-from before the first release, with Home Assistant and the player on one computer, synthetic
-music and no real sound.
-
-Once more in a browser, with player and Home Assistant in two separate networks on one
-computer, and with a virtual sound card: the buttons, with the sound compared to the files,
-and a connection that breaks and comes back.
-
-Once more with the player that the installer had set up, on Debian 13: `lan on`, pairing,
-the buttons, a restart of the player, `lan off`, and removal.
+The version before it, with one player, was also tried in a browser with the real player and
+without real sound, and with the player that the installer had set up on Debian 13.
 
 Going back to an older version was tried with a player that a test program imitates: a
 restored backup with 2026.12.2 and 2026.10.4, an older integration only with 2026.12.2.
 
-Not tried: HACS, the commands that check a download with a release of ours, a player and an
+Also not tried: HACS, the commands that check a download with a release of ours, a player and an
 integration of different versions, Operating System, Container, the download of the Python
 packages, two separate computers, a real phone, and real sound.

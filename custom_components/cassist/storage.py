@@ -61,6 +61,7 @@ class StoredPairing:
     expires: int  # Unix seconds, as the engine said when pairing; nothing is decided by it
     watched: bool  # had a live watch: reconnecting is allowed
     silent_since: int | None = None  # Unix seconds; an outage worth remembering
+    paired: int | None = None  # Unix seconds
 
     @property
     def address(self) -> str:
@@ -73,6 +74,8 @@ class Leftover:
 
     attempt: str
     name: str | None = field(repr=False)  # None: the player was never added
+    begun: int | None = None  # Unix seconds
+    address: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,11 +241,14 @@ class PairingFile:
 
     # Attempts
 
-    async def begin_attempt(self, name: str | None, mark: str | None = None) -> str:
+    async def begin_attempt(
+        self, name: str | None, mark: str | None = None, *, begun: int | None = None, address: str | None = None,
+    ) -> str:
         """Save a mark before a code is sent, so that a crash cannot hide it.
 
         ``mark`` stands for the code. One that was sent before raises CodeUsed,
-        also if another window sends it at the same moment.
+        also if another window sends it at the same moment. The time and the address
+        help the owner to find the right pairing, if this one is left over.
         """
         attempt = secrets.token_urlsafe(16)
         marked = False
@@ -256,7 +262,8 @@ class PairingFile:
                     raise CodeUsed
                 self._sent.add(mark)
                 marked = True
-            data["attempts"][attempt] = {"name": name, "handle": None, "mark": mark}
+            data["attempts"][attempt] = {
+                "name": name, "handle": None, "mark": mark, "begun": begun, "address": address}
             return True
 
         self._open[attempt] = None
@@ -350,7 +357,7 @@ class PairingFile:
         # Until tidy() has proof, attempts of replaced tokens are still there.
         used = _with_replaced(data, used)
         return [
-            Leftover(attempt, record.get("name"))
+            Leftover(attempt, record.get("name"), _seconds(record.get("begun")), _address(record.get("address")))
             for attempt, record in data["attempts"].items()
             if attempt not in self._open and attempt not in self._ended
             and record.get("handle") not in used
@@ -763,7 +770,20 @@ def _record(credentials: client.Credentials) -> dict[str, Any]:
         "expires": credentials._expires,
         "watched": False,
         "replaces": None,
+        "paired": int(time.time()),
     }
+
+
+def _seconds(value: object) -> int | None:
+    return value if type(value) is int and 0 < value < 2**33 else None
+
+
+def _address(value: object) -> str | None:
+    """An address that is safe to show as a link."""
+    try:
+        return f"https://{client._origin(value).authority}"
+    except ValueError:
+        return None
 
 
 def _pairing(pairings: dict[str, Any], handle: str) -> StoredPairing | None:
@@ -775,10 +795,9 @@ def _pairing(pairings: dict[str, Any], handle: str) -> StoredPairing | None:
         )
         if not client._valid_credentials(credentials):
             return None
-        silent = record.get("silent_since")
         return StoredPairing(
             credentials, credentials._expires, record["watched"] is True,
-            silent if type(silent) is int and silent > 0 else None,
+            _seconds(record.get("silent_since")), _seconds(record.get("paired")),
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         return None

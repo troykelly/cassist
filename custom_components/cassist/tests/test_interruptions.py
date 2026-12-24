@@ -283,8 +283,8 @@ class ClosedWindowTest(InterruptedCase):
         form = await self.start_flow()
         begin = PairingFile.begin_attempt
 
-        async def beginning(*arguments):
-            attempt = await begin(*arguments)
+        async def beginning(*arguments, **more):
+            attempt = await begin(*arguments, **more)
             self.hass.config_entries.flow.async_abort(form["flow_id"])
             return attempt
 

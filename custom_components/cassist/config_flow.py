@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime
@@ -27,6 +28,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import CALLBACK_TYPE, HassJob, callback
 from homeassistant.data_entry_flow import UnknownFlow
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.selector import (
     TextSelector,
@@ -40,8 +42,8 @@ from ._player_types import NotNegotiated, RequestFailed
 from ._router_link import open_router
 from ._router_reader import Reader
 from ._router_wire import Part, Refusal
+from ._words import ADD, PAIRED, moment, place
 from .const import (
-    COMMANDS,
     CONF_PAIRING,
     DOMAIN,
     EXAMPLE_ADDRESS,
@@ -99,6 +101,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._failure = "pairing_uncertain"
         self._finishing = False
         self._removed = False
+        self._begun: int | None = None  # when the code was sent
+        self._known: str | None = None  # the address of a pairing that worked
         self._cancel_abandoned: CALLBACK_TYPE | None = None
 
     # Forms
@@ -130,7 +134,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             with suppress(StorageFailed):
                 await issues.raise_leftovers(self.hass)
             pairing = await self._async_saved()
-            self._address = "" if pairing is None else pairing.address
+            self._known = self._address_of_device() if pairing is None else pairing.address
+            self._address = self._known or ""
         return self._show_fields()
 
     def _show_fields(self) -> ConfigFlowResult:
@@ -181,7 +186,9 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         await self._async_recover()
         file = PairingFile.get(self.hass)
         try:
-            attempt = await file.begin_attempt(entry.title if entry else None, handoff.mark)
+            self._begun = int(time.time())
+            attempt = await file.begin_attempt(
+                entry.title if entry else None, handoff.mark, begun=self._begun, address=self._address)
         except CodeUsed:
             self._errors[_CODE] = "code_refused"
             return self._show_fields()
@@ -217,6 +224,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             self._handle = await client.pair(handoff.envelope, self)
         except client.InvalidHandoff:
             return await self._async_ask_again(_CODE, "invalid_code", unsent=True)
+        except client.HungUp:
+            return await self._async_ask_again(_ADDRESS, "connection_closed", unsent=True)
         except client.Unavailable:
             return await self._async_ask_again(_ADDRESS, "cannot_reach", unsent=True)
         except IdentityMismatch:
@@ -266,13 +275,11 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             finally:
                 await link.close()
             if isinstance(found, Refusal):
-                raise RequestFailed("not_found" if found.code == "forbidden" else found.code)
+                raise RequestFailed(found.code)
             await PairingFile.get(self.hass).set_flags(self._handle, watched=True)
         except client.Unavailable:
             return "connect"
         except RequestFailed as error:
-            if error.code == "not_found":
-                return self._fail("no_player")
             if error.code in WATCH_RETRY_CODES:
                 return "connect"
             return self._fail("update_needed")
@@ -347,7 +354,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         reason = self._failure
         if reason != "update_needed" and self._entry() is not None:
             reason += "_again"
-        return self.async_abort(reason=reason, description_placeholders=self._placeholders())
+        return self.async_abort(reason=reason, description_placeholders={
+            **self._placeholders(), **place(self._address, PAIRED), **moment(self._begun)})
 
     @callback
     def async_remove(self) -> None:
@@ -361,7 +369,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if self._in_use():
             return
         entry = self._entry()
-        issues.leftover(self.hass, self._attempt, entry.title if entry else None)
+        issues.leftover(self.hass, self._attempt, entry.title if entry else None, self._begun, self._address)
         self.hass.async_create_task(self._async_release(self._attempt), "cassist unused pairing")
 
     async def _async_release(self, attempt: str) -> None:
@@ -426,9 +434,20 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         except StorageFailed:
             return None
 
+    def _address_of_device(self) -> str | None:
+        """Without the saved pairing, the link of the device still knows the address."""
+        if (entry := self._entry()) is None or (
+            device := dr.async_get(self.hass).async_get_device({(DOMAIN, entry.unique_id)})
+        ) is None or not device.configuration_url:
+            return None
+        try:
+            return f"https://{read_address(device.configuration_url).authority}"
+        except InvalidAddress:
+            return None
+
     def _placeholders(self, **more: str) -> dict[str, str]:
         entry = self._entry()
-        return {**COMMANDS, **more, "name": entry.title if entry else TITLE}
+        return {**place(self._known, ADD), **more, "name": entry.title if entry else TITLE}
 
     @callback
     def _expect_end(self, expect: bool = True) -> None:

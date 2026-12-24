@@ -191,6 +191,21 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
         pairing = await self.restarted().pairing(handle)
         self.assertEqual((pairing.watched, pairing.address), (True, (await self.file.pairing(handle)).address))
 
+    async def test_when_and_where_an_attempt_was_made(self):
+        """For the owner, who has to find the right pairing. Damaged or older notes say nothing, and cost nothing."""
+        known = await self.file.begin_attempt("Cassist", begun=1_800_000_000, address=ADDRESS)
+        older = await self.file.begin_attempt(None)
+        found = {left.attempt: left for left in await self.restarted().leftovers(set())}
+        self.assertEqual((found[known].begun, found[known].address), (1_800_000_000, ADDRESS))
+        self.assertEqual((found[older].begun, found[older].address), (None, None))
+        self.assertNotIn(ADDRESS, repr(found[known]))
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        for begun, address in (("now", 7), (True, "https://192.0.2.10:8443/#x) [click](https://bad.example"), (-1, "http://192.0.2.10")):
+            data["data"]["attempts"][known] |= {"begun": begun, "address": address}
+            with self.subTest(address=address), patch("homeassistant.util.json.load_json", return_value=data):
+                left = next(one for one in await self.restarted().leftovers(set()) if one.attempt == known)
+                self.assertEqual((left.begun, left.address), (None, None))
+
     async def test_damaged_outage_does_not_cost_the_pairing(self):
         handle = await self.file.save(credentials())
         data = json.loads(self.path.read_text(encoding="utf-8"))

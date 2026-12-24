@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.components.media_player import BrowseError
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import COMMANDS, DOMAIN
+from .const import DOMAIN
 
 # "Not done" is only for commands that never reached the player. So a reply we
 # cannot place gets the text for an unknown outcome.
@@ -36,9 +36,6 @@ def error(key: str) -> HomeAssistantError:
     return HomeAssistantError(
         translation_domain=DOMAIN,
         translation_key=key,
-        translation_placeholders=(
-            {"pair_command": COMMANDS["pair_command"]} if key == "view_only" else None
-        ),
     )
 
 
