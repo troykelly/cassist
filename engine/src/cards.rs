@@ -889,6 +889,11 @@ struct Route {
     /// In a table that some rule can ask before the usual one, as VPNs do. The rules are not looked
     /// at, so this never makes a home, and only takes away from one.
     is_aside: bool,
+    /// Only for packets from one network, or of one type of service. For those it goes before
+    /// another one for the same network.
+    is_partial: bool,
+    /// Without a link, it can still be the way that packets take.
+    has_link: bool,
     /// Of two that are the same otherwise, the kernel takes the lower one.
     metric: u32,
 }
@@ -897,10 +902,11 @@ fn route(body: &[u8]) -> Option<Route> {
     let (family, length) = (*body.first()?, *body.get(1)?);
     let kind = *body.get(7)?;
     // Not if it is only for packets from one network, or of one type of service.
-    let mut is_direct = kind == 1 && *body.get(2)? == 0 && *body.get(3)? == 0;
+    let is_partial = *body.get(2)? != 0 || *body.get(3)? != 0;
+    let mut is_direct = kind == 1 && !is_partial;
     let flags = u32::from_ne_bytes(number(body, 8)?);
-    // Only remembered for one far end: not a route that somebody made. Or its card has no link.
-    let is_none = flags & (0x200 | 0x11) != 0;
+    // Only remembered for one far end: not a route that somebody made.
+    let is_cached = flags & 0x200 != 0;
     let mut table = u32::from(*body.get(4)?);
     let (mut address, mut index, mut metric) = (None, None, 0);
     for (kind, value) in parts(body.get(12..)?) {
@@ -920,17 +926,22 @@ fn route(body: &[u8]) -> Option<Route> {
         IpAddr::V6(address) => address.is_multicast() || address.is_unicast_link_local(),
     };
     // 254 is the usual table. The others here hold our own addresses, or are asked after it. And
-    // "throw" says: go on to the next table. The default route of a VPN in a table of its own is not
-    // seen as such: common tools let the home network go before it.
+    // "throw" says: go on to the next table.
+    //
+    // Known limit: a default route in a table that is asked first is not seen here. wg-quick and
+    // Tailscale let the home network go before theirs. Somebody who makes such a table by hand
+    // without that sends his home into the tunnel, and what is in there counts as home.
     let is_aside = table != 254;
     let is_elsewhere = matches!(table, 0 | 253 | 255) || is_aside && kind == 9;
-    if is_none || is_elsewhere || length == 0 || is_no_home {
+    if is_cached || is_elsewhere || length == 0 || is_no_home {
         return None;
     }
     Some(Route {
         network: Network { address, length },
         card: index.filter(|_| is_direct),
         is_aside,
+        is_partial,
+        has_link: flags & 0x11 == 0,
         metric,
     })
 }
@@ -941,7 +952,7 @@ impl Route {
             IpAddr::V4(_) => SHORTEST_IPV4,
             IpAddr::V6(_) => SHORTEST_IPV6,
         };
-        !self.is_aside && self.network.length >= shortest
+        !self.is_aside && self.has_link && self.network.length >= shortest
     }
 
     /// Whether packets to some addresses of `other` go this way instead.
@@ -952,7 +963,7 @@ impl Route {
         }
         theirs.has(ours.address)
             && (ours.length > theirs.length
-                || ours.length == theirs.length && self.metric <= other.metric)
+                || ours.length == theirs.length && (self.is_partial || self.metric <= other.metric))
     }
 }
 

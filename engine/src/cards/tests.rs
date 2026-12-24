@@ -508,6 +508,10 @@ fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
     };
     let mut blackhole = a_route(1, "10.9.0.0", 24);
     blackhole[7] = 6;
+    let mut partial = with_metric(4, "203.0.113.128", 25, 200);
+    partial[3] = 0x10;
+    let mut no_link = a_route(4, "10.4.1.0", 24);
+    no_link[8] = 0x10;
     let mut world = home();
     let cards = [(4, "veth"), (5, "")].map(|(index, kind)| {
         let is = Is {
@@ -530,6 +534,12 @@ fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
         with_metric(4, "192.0.2.0", 24, 50),
         with_metric(3, "198.51.100.0", 24, 100),
         with_metric(4, "198.51.100.0", 24, 200),
+        // Only for some packets, but for those it goes first.
+        with_metric(3, "203.0.113.128", 25, 100),
+        partial,
+        // On a card without a link, and all the same the way that packets take.
+        a_route(3, "10.4.0.0", 16),
+        no_link,
         // Nobody knows which of two equal ones it is.
         with_metric(3, "203.0.113.0", 24, 100),
         with_metric(4, "203.0.113.0", 24, 100),
@@ -554,6 +564,8 @@ fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
         "10.8.200.1",
         "10.9.0.1",
         "203.0.113.9",
+        "203.0.113.200",
+        "10.4.1.7",
         "192.0.2.77",
         "172.20.2.1",
     ] {
