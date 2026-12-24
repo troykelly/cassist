@@ -100,6 +100,7 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.state()['inputs']['in-1']['player']['track']['title'], title)
         self.assertEqual(self.ask('transport', {**body, 'action': 'previous'})['code'], 'request_id_reused')
         self.assertEqual(self.ask('transport', {**body, 'requestId': 'req-2', 'ask': True})['code'], 'not_received')
+        self.assertEqual(self.ask('transport', {**body, 'requestId': 'req-2'})['code'], 'cancelled')
         self.assertFalse(self.ask('transport', body, 'client-2').get('repeated', False))
         self.now += 601
         self.assertNotIn('repeated', self.ask('transport', body))
@@ -146,6 +147,38 @@ class Rules(unittest.TestCase):
         self.ask('transport', {'output': 'out-kitchen', 'action': 'pause'}, 'other')  # Nothing plays there, and it counts all the same.
         self.assertEqual(self.apply({'kind': 'route', 'from': 'in-studio', 'to': bus}, **{**old, 'requestId': 'req-3'})['code'], 'newer_command')
 
+    def test_a_newer_command_counts_in_other_ways_too(self):
+        def old(id, **more):
+            return {'requestId': id, 'engineInstance': self.engine.instance, 'ageMs': 3000, **more}
+        self.apply(play())
+        self.now += 100
+        self.apply({'kind': 'createGroup', 'name': 'Up', 'outputs': ['out-garden'], 'ref': 'g'}, {'kind': 'playHere', 'output': 'ref:g', 'source': {'id': 'night'}})
+        self.assertEqual(self.apply({'kind': 'unroute', 'from': 'in-studio', 'to': 'out-garden'}, {'kind': 'setRoutes', 'to': 'out-garden', 'from': []}, **old('r1'))['code'], 'newer_command')
+        self.now += 100
+        self.apply({'kind': 'setGroup', 'group': 'grp-1' if 'grp-1' in self.state()['groups'] else next(iter(self.state()['groups'])), 'add': ['out-living']})
+        self.assertEqual(self.ask('transport', {'output': 'out-living', 'action': 'stop', **old('r2')}, 'other')['code'], 'newer_command')
+        self.now += 100
+        self.apply(play(ifBusy='replace'), check=True)
+        self.assertNotIn('code', self.ask('transport', {'output': 'out-kitchen', 'action': 'stop', **old('r3')}, 'other'))  # A check is no command.
+
+    def test_a_google_group_and_its_members_are_the_same_rooms(self):
+        self.engine.data['outputs']['out-garden']['members'] = ['out-kitchen', 'out-living']
+        for stopped, asked in (('out-living', 'out-garden'), ('out-garden', 'out-kitchen')):
+            self.now += 100
+            self.ask('transport', {'output': stopped, 'action': 'stop'}, 'other')
+            self.assertEqual(self.apply(play(asked), requestId=f'r-{asked}', engineInstance=self.engine.instance, ageMs=3000)['code'], 'newer_command')
+
+    def test_a_newer_value_wins(self):
+        self.apply(play())
+        route, = self.state()['routes']
+        old = {'engineInstance': self.engine.instance, 'ageMs': 3000}
+        self.now += 100
+        self.apply({'kind': 'setRoute', 'route': route, 'mute': True}, {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 5})
+        for place, (change, held) in enumerate((({'kind': 'setRoute', 'from': 'in-1', 'to': 'out-kitchen', 'mute': False}, True), ({'kind': 'setRoute', 'route': route, 'gain': -30}, False),
+                                               ({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 80}, True), ({'kind': 'setVolume', 'output': 'out-living', 'percent': 80}, False))):
+            answer = self.apply(change, requestId=f'r{place}', **old)
+            self.assertEqual(answer.get('code'), 'newer_command' if held else None, change)
+
     def book(self):
         return self.state()['inputs']['in-1']['player']
 
@@ -171,10 +204,10 @@ class Rules(unittest.TestCase):
         self.ask('transport', {'input': 'in-1', 'action': 'play', 'source': {'id': 'novel', 'begin': 'start'}})
         self.assertEqual(self.book()['track']['title'], 'Chapter 1')
         self.jump(positionMs=200_000)
-        self.now += 1
+        self.now += 5
         self.ask('transport', {'input': 'in-1', 'action': 'stop'})
         self.ask('transport', {'input': 'in-1', 'action': 'play'})
-        self.assertEqual((self.book()['track']['positionMs'], self.book()['track']['canGoBack']), (201_000, False))  # `begin` counted once.
+        self.assertEqual((self.book()['track']['positionMs'], self.book()['track']['canGoBack']), (205_000, False))  # `begin` counted once.
         self.jump(placeMs=3 * CHAPTER_MS - 20_000)
         self.now += 5
         self.ask('transport', {'input': 'in-1', 'action': 'stop'})
@@ -198,6 +231,29 @@ class Rules(unittest.TestCase):
         self.jump(byMs=-30_000)
         self.assertEqual((self.book()['queue']['position'], self.book()['track']['positionMs']), (1, 0))
         self.assertEqual(self.jump(placeMs=1)['code'], 'unsupported')
+        old = self.book()['track']['trackInstance']
+        self.apply(play(source='novel', ifBusy='replace'))
+        self.assertEqual(self.jump(byMs=1000, trackInstance=old)['code'], 'stale_track')
+
+    def test_a_place_is_kept_only_once_it_was_heard(self):
+        def kept():
+            return self.ask('browse', {'id': 'books'})['items'][0].get('placeMs')
+        self.apply(play(source='novel'))
+        self.now += 90
+        self.assertEqual(kept(), 90_000)
+        self.jump(placeMs=2 * CHAPTER_MS)
+        self.now += 2
+        self.assertEqual(kept(), 90_000)
+        self.now += 2
+        self.assertEqual(kept(), 2 * CHAPTER_MS + 4000)
+
+    def test_next_in_a_book_is_a_far_jump(self):
+        self.apply(play(source='novel'))
+        self.now += 90
+        self.ask('transport', {'input': 'in-1', 'action': 'next'})
+        self.assertEqual((self.book()['queue']['position'], self.book()['track']['canGoBack']), (2, True))
+        self.jump(back=True)
+        self.assertEqual((self.book()['queue']['position'], self.book()['track']['positionMs']), (1, 90_000))
 
     def test_back_after_a_wrong_jump(self):
         self.apply(play(source='novel'))
