@@ -522,6 +522,79 @@ fn ask(fixture: &Fixture, args: &[&str]) -> (bool, String, String) {
     texts(command)
 }
 
+/// A package gives the service a user of its own. Here both are the same user, but each asks the
+/// kernel for the one that it was told, and for no other.
+#[test]
+fn a_service_with_a_user_of_its_own_answers_only_the_one_it_was_told() {
+    use std::os::unix::fs::MetadataExt;
+    let shelf = Shelf::open();
+    let fixture = Fixture::idle();
+    added(&shelf, &fixture);
+    let folder = fixture.path("meeting");
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::create_dir(fixture.path("cache")).unwrap();
+    let socket = folder.join("source.sock");
+    let own = fs::metadata(&folder).unwrap().uid();
+    let start = |user: u32| {
+        let mut command = fixture.command();
+        command.args(["source", "serve", "--account"]);
+        command.arg(fixture.path("account")).arg("--cache");
+        command.arg(fixture.path("cache")).arg("--socket");
+        command
+            .arg(&socket)
+            .args(["--engine-user", &user.to_string()]);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        Service(command.spawn().unwrap())
+    };
+    let ask = |user: Option<u32>| {
+        let mut command = fixture.command();
+        command.args(["source", "list"]);
+        command.env("CASSIST_SOURCE_SOCKET", &socket);
+        if let Some(user) = user {
+            command.env("CASSIST_SOURCE_USER", user.to_string());
+        }
+        texts(command)
+    };
+    let service = start(own);
+    fixture.wait("source service", |_| ask(Some(own)).0);
+    let made = fs::metadata(&socket).unwrap();
+    let group = fs::metadata(&folder).unwrap().gid();
+    assert_eq!((made.mode() & 0o777, made.gid()), (0o660, group));
+    // Somebody else at the other end, or only half of the two names.
+    let (is_listed, _, stderr) = ask(Some(own + 1));
+    assert!(
+        !is_listed && stderr.contains("No source service"),
+        "{stderr}"
+    );
+    let (is_listed, _, stderr) = ask(None);
+    assert!(
+        !is_listed && stderr.contains("Set both, or none"),
+        "{stderr}"
+    );
+    // Nobody finds it at the usual place.
+    let (is_listed, _, stderr) = self::ask(&fixture, &["list"]);
+    assert!(
+        !is_listed && stderr.contains("No source service"),
+        "{stderr}"
+    );
+    service.stop();
+    // It answers nothing at all to a user that it was not told.
+    let service = start(own + 1);
+    fixture.wait("socket", |_| {
+        fs::metadata(&socket).is_ok_and(|found| found.mode() & 0o777 == 0o660)
+    });
+    let (is_listed, _, stderr) = ask(Some(own));
+    assert!(
+        !is_listed && stderr.contains("no usable answer"),
+        "{stderr}"
+    );
+    service.stop();
+    // A folder in which others can write is refused.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(!start(own).0.wait().unwrap().success());
+}
+
 /// The player has network control all the time, as with paired devices.
 #[test]
 fn a_service_copies_for_a_player_with_network_control() {

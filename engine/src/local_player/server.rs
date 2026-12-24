@@ -300,6 +300,7 @@ pub(super) fn run(
 ) -> Result<(), &'static str> {
     let mut library = Library::open(&options.library)?;
     if let Some(copies) = &options.copies {
+        super::source::place::check_environment()?;
         library = library.with_copies(&options.library, copies);
         if library.copies_are_missing() {
             // Music does not depend on it.
