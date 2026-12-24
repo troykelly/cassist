@@ -198,7 +198,6 @@
     <string name="another_pair">Pair with %1$s</string>
     <string name="refused_title">This code does not work</string>
     <string name="refused_text">Perhaps it was used already or is too old: a code works once, for 5 minutes. Choose <b>Add a phone</b> again on the web page, then scan the new one.</string>
-    <string name="refused_scan">Scan the new code</string>
     <string name="unreached_title">Cannot reach %1$s</string>
     <string name="unreached_text">Nothing answers at %1$s. Is that computer switched on, and is this phone on the same Wi‑Fi? A guest Wi‑Fi is often a network of its own.</string>
     <string name="unproven_title">This is not the right Cassist</string>

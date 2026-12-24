@@ -96,7 +96,7 @@ final class StartScreen {
         if (activity.findViewById(R.id.scan) != null) activity.findViewById(R.id.scan).setVisibility(View.GONE);
         switch (shown) {
             case SEARCH -> {
-                activity.findViewById(R.id.brand_mark).setVisibility(activity.getResources().getConfiguration().fontScale > 1.5f ? View.GONE : View.VISIBLE);
+                if (big()) activity.<TextView>findViewById(R.id.brand).setCompoundDrawables(null, null, null, null);
                 icon(R.id.type, R.drawable.ic_edit);
                 click(R.id.type, () -> start.open(Start.Page.ADDRESS));
                 click(R.id.again, start::lookAgain);
@@ -171,6 +171,7 @@ final class StartScreen {
         button.setText(words);
     }
 
+    private boolean big() { return activity.getResources().getConfiguration().fontScale > 1.5f; }
     private void visible(int id, boolean now) { activity.findViewById(id).setVisibility(now ? View.VISIBLE : View.GONE); }
 
     private void search() {
@@ -190,7 +191,6 @@ final class StartScreen {
         rows = next;
         ViewGroup list = activity.findViewById(R.id.offers);
         list.removeAllViews();
-        boolean big = activity.getResources().getConfiguration().fontScale > 1.5f;
         for (var offer : nearby.offers()) {
             LinearLayout row = (LinearLayout) LayoutInflater.from(activity).inflate(R.layout.start_offer, list, false);
             row.<TextView>findViewById(R.id.offer_name).setText(offer.name());
@@ -198,7 +198,7 @@ final class StartScreen {
             var pair = row.<Button>findViewById(R.id.offer_pair);
             pair.setContentDescription(activity.getString(R.string.start_pair_with, offer.name()));
             pair.setOnClickListener(v -> start.choose(offer.id()));
-            if (big) { // The button below the words, over the whole width.
+            if (big()) { // The button below the words, over the whole width.
                 row.setOrientation(LinearLayout.VERTICAL);
                 full(row.findViewById(R.id.offer_words), 0);
                 full(pair, (int) (10 * activity.getResources().getDisplayMetrics().density));
