@@ -232,6 +232,14 @@ class Router(unittest.TestCase):
         apart = {'router.watch', 'router.changes', 'router.leave'}  # They have ways of their own here.
         self.assertEqual(set(browser['request']['request']['properties']['op']['enum']), set(DOC['messages']['request']['properties']['op']['enum']) - apart)
 
+    def test_the_limits_for_a_code_are_those_of_the_text(self):
+        limits, text = DOC['browser']['pair']['limits'], ' '.join((ROOT / 'README.md').read_text().split())
+        for name, sentence in {'triesPerSecond': 'at most {} tries a second', 'triesPerAddress': 'one address has at most {} a second', 'repeatSeconds': 'the same session for {} seconds',
+                               'nameBytes': 'a name of at most {} bytes'}.items():
+            self.assertIn(sentence.format(limits[name]), text)
+        self.assertEqual(limits['codeSeconds'], 5 * 60)
+        self.assertIn('It lives 5 minutes and works once.', text)
+
     def test_each_line_of_a_stream_has_one_meaning(self):
         for case in EXAMPLES['browser']['watch']['line']['valid']:
             self.assertEqual(sum(not list(Draft202012Validator({'defs': DOC['defs'], **one}).iter_errors(case['body'])) for one in DOC['browser']['watch']['line']['oneOf']), 1, case['note'])

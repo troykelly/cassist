@@ -910,7 +910,8 @@ keeps others out, and is checked before anything is read from the cookie or coun
   ends that request too, or the browser keeps the connection.
 - **`change` puts answers and news in order,** as they come on two connections. Each line has the
   number up to which everything is in it, and the answer to a `request` that changed something has
-  the number of that change. A page holds its slider, or "now playing", until its stream has reached
+  the number of that change; one with `repeated: true` has the number of now, because the engine
+  does not keep the old one. A page holds its slider, or "now playing", until its stream has reached
   that number, and lets go at once if the answer has none. An entry that was changed and changed
   back is sent all the same, so the number is always reached. If a change brings no other news to a
   stream, the engine sends a line with only `change`, where `from` and `at` are the same. Without a
