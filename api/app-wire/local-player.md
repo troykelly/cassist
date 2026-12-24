@@ -698,8 +698,7 @@ had a live watch is not retried.
 
 **A new engine instance is no reason to stop.** An engine gets a new `engineInstance`
 whenever it restarts, [even if the bearer survives](../v1/README.md#atomic-ordering-and-bounded-retries).
-If the certificate, origin (or the address being tried or followed under the v1 rule for
-a new address) and pin verify, the engine accepts the
+If the certificate, origin and pin verify, the engine accepts the
 bearer, and only the instance in the hello differs, it is the same paired engine after
 a restart. The client then:
 
@@ -707,6 +706,9 @@ a restart. The client then:
 2. treats commands without a reply as unknown, and does not send them again;
 3. adopts the new instance for this pairing; and
 4. registers a watch as usual.
+
+Here, the origin can also be the address being tried or followed under the v1 rule for a
+new address.
 
 An engine that keeps its pairings across restarts must answer `503` with `Retry-After`,
 and **never `401`**, while it is still loading them or cannot read them. It cannot know
