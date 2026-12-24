@@ -86,7 +86,8 @@ can still fail later, with a reason in the lists.
 
 **The changes are worked through in order. Each one sees the result of those before it,** and only
 the result of the whole list is heard. So `unroute` and then `route` finds the output free, and a
-`route` from something that was removed before it is `not_found`. If the same thing is set twice,
+player moved that way plays on: whether anybody hears it is looked at only after the whole list, and
+a `route` from something that was removed before it is `not_found`. If the same thing is set twice,
 the last one counts. **Commands are not settings: each one runs,** so two `next` without
 `trackInstance` skip two tracks, at most 4 for each input in a list. Nothing of a list takes effect
 before all of it can: if a `play` in it is dropped by a `stop`, the whole list is dropped with
@@ -841,8 +842,8 @@ and says. Every client and every engine runs its part in its tests. `begins` for
 player in the kitchen with an album of three tracks, `playing` or `paused` in the first, `playing`
 the `third` from its beginning, `stopped`, or `slow`: stopped, and the next change takes 6 seconds.
 That was a minute ago, except for `third`. A step with `timeoutMs` waits only so long. What begins
-with `@` is filled in: the ids, `@track` the `trackInstance` then, and `@album` the same album
-again.
+with `@` is filled in: the ids (`@other` is another room, free), `@track` the `trackInstance` then,
+and `@album` the same album again.
 
 - **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
   every new one, all in the first messages of a watch, and all after going on. `state` has only
