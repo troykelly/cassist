@@ -17,12 +17,12 @@ use super::{
 };
 use crate::{
     lan::{
-        AccessList, ClockSample, GrantId, PairedController, PairingError, Permission, RedeemError,
-        GRANT_SECS, MAX_PAIRINGS,
+        AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused, GrantId,
+        PairedController, PairingError, Permission, RedeemError, GRANT_SECS, MAX_PAIRINGS,
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
-        PlayerLink, RevocationSave,
+        PlayerLink, RevocationSave, WebName,
     },
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -88,6 +88,8 @@ const QUIET_PAUSE: Duration = Duration::from_millis(100);
 /// A device could not use the player, so nobody is paired. The player always lends
 /// itself to the service, so this protects only against a fault here.
 const NOT_OFFERED: &str = "lan_player_not_offered";
+pub(super) const NOT_FIRST: &str = "not_first_setup";
+const PAIRING_NOW: &str = "pairing_now";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
 
@@ -103,8 +105,8 @@ const REMOVAL_WAIT: Duration = Duration::from_secs(5);
 const SLOW_SAVE: Duration = Duration::from_secs(3);
 /// Work that is only quick ends within this time.
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
-/// 1 January 2026. A clock before this was never set.
-const EARLIEST_CLOCK: u64 = 1_767_225_600;
+/// A clock before this was never set.
+const EARLIEST_CLOCK: u64 = crate::BUILT;
 
 struct Timing {
     /// How long the player waits at its start for each lock and for the state
@@ -118,6 +120,42 @@ struct Timing {
     patience: Duration,
     /// How often to see whether the state folder is still closed.
     look_again: Duration,
+    /// How often to see whether the certificate has to be renewed.
+    look_at_certificate: Duration,
+    /// For how long the clock must have gone on without a jump before that. Otherwise,
+    /// one that is years ahead for a moment would lock devices out.
+    steady: Duration,
+    /// The same before a start replaces a certificate that seems to have ended.
+    settled: Duration,
+}
+
+/// Notices if the clock jumps, by the time since the computer started, which goes on
+/// while it sleeps.
+#[derive(Default)]
+struct Clock {
+    /// The clock and that time when both were first seen, or since the last jump.
+    since: Option<(u64, Duration)>,
+    has_jumped: bool,
+}
+
+impl Clock {
+    /// Looks at both now. Returns for how long they have gone on together.
+    fn look(&mut self, now: u64, up: Duration) -> Duration {
+        const JUMP: u64 = 60 * 60;
+        // Before this it was never set, so its first jump is none.
+        if now < EARLIEST_CLOCK {
+            return Duration::ZERO;
+        }
+        if let Some((then, start)) = self.since {
+            let passed = up.saturating_sub(start);
+            if now.abs_diff(then + passed.as_secs()) <= JUMP {
+                return passed;
+            }
+            self.has_jumped = true;
+        }
+        self.since = Some((now, up));
+        Duration::ZERO
+    }
 }
 
 const TIMING: Timing = Timing {
@@ -126,6 +164,9 @@ const TIMING: Timing = Timing {
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
     look_again: Duration::from_secs(60),
+    look_at_certificate: Duration::from_secs(24 * 60 * 60),
+    steady: Duration::from_secs(20 * 60 * 60),
+    settled: Duration::from_secs(10 * 60),
 };
 
 /// Failures that can end without the owner. All others wait for a restart.
@@ -159,6 +200,8 @@ struct System {
     try_again: fn(&Path, &dyn Fn() -> bool) -> Trial,
     /// The clock, in Unix seconds. `None` if it is before 1970.
     now: fn() -> Option<u64>,
+    /// Since the computer started, with the time that it slept.
+    up: fn() -> Duration,
 }
 
 const SYSTEM: System = System {
@@ -166,6 +209,10 @@ const SYSTEM: System = System {
     try_limits: |ffmpeg| try_limits(ffmpeg, CHECK_LIMIT),
     try_again: |ffmpeg, give_up| try_limits_again(ffmpeg, LATER_CHECK_LIMIT, give_up),
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
+    up: || {
+        let clock = nix::time::ClockId::CLOCK_BOOTTIME;
+        clock.now().map_or(Duration::ZERO, Duration::from)
+    },
 };
 
 enum Source {
@@ -183,6 +230,7 @@ struct Log(mpsc::SyncSender<Line>);
 
 enum Line {
     Category(&'static str),
+    Text(String),
     /// Answered once everything before it is written.
     Flush(oneshot::Sender<()>),
 }
@@ -200,6 +248,9 @@ impl Log {
                         Line::Category(category) => {
                             let _ = writeln!(output, "{category}");
                         }
+                        Line::Text(text) => {
+                            let _ = writeln!(output, "{text}");
+                        }
                         Line::Flush(done) => {
                             let _ = done.send(());
                         }
@@ -211,6 +262,42 @@ impl Log {
 
     fn say(&self, category: &'static str) {
         let _ = self.0.try_send(Line::Category(category));
+    }
+
+    /// Which program is in the way. It chose its name, of which only plain characters
+    /// are left. No path.
+    fn unseen(&self, program: identity::Program, error: nix::errno::Errno) {
+        let text = format!("state_directory_unclear: {program} ({error:?})");
+        let _ = self.0.try_send(Line::Text(text));
+    }
+
+    /// Whether somebody is surely inside, after one look of a running service. If nobody
+    /// knows, that is said once, until a look finds nobody again.
+    fn looked(&self, entered: Result<bool, identity::Error>, said: &mut bool) -> bool {
+        match entered {
+            Ok(entered) => {
+                *said = false;
+                return entered;
+            }
+            Err(_) if *said => {}
+            Err(identity::Error::Unseen(program, number)) => self.unseen(program, number),
+            Err(error) => self.say(error.category()),
+        }
+        *said = true;
+        false
+    }
+
+    /// Home Assistant's page made a code that can change everything. Never the code.
+    fn setup_code(&self, reason: AccessReason, user: &str) {
+        // It comes from outside, so it is written only in the form that it has there.
+        let known = (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_hexdigit());
+        let user = if known { user } else { "unknown" };
+        let reason = match reason {
+            AccessReason::First => "first",
+            AccessReason::Lost => "lost",
+        };
+        let text = format!("setup_code_made: home_assistant, {reason}, user {user}");
+        let _ = self.0.try_send(Line::Text(text));
     }
 
     async fn flush(&self) {
@@ -248,12 +335,18 @@ pub(super) struct Lan {
     barrier: Option<File>,
     /// The state folder, or why there is none. Set by `claim`, and after that only given up.
     claimed: Mutex<Option<Claimed>>,
+    /// The program that could not be looked at, for `status`.
+    unseen: Arc<Mutex<Option<identity::Program>>>,
     /// How `ffmpeg` runs since `claim`.
     limits: OnceLock<Arc<Limits>>,
     /// For another trial.
     ffmpeg: OnceLock<PathBuf>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
+    /// The owner's own name for this engine, with its certificate, for every start of the
+    /// service.
+    web: Arc<WebName>,
+    clock: Arc<Mutex<Clock>>,
 }
 
 type Claimed = Result<Arc<Folder>, &'static str>;
@@ -357,6 +450,48 @@ impl Refusal {
     }
 }
 
+/// As the page in Home Assistant shows it, `XXXX-XXXX`.
+#[allow(dead_code, reason = "that page is not in the engine yet")]
+pub(crate) struct AccessCode {
+    /// Tells this code from every other one. Not a secret, and not to be shown.
+    pub(crate) id: GrantId,
+    pub(crate) code: Zeroizing<String>,
+    pub(crate) life: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessCodeRefused {
+    /// Another reason holds than the one that the person saw.
+    Changed,
+    /// A code lives that must not be ended.
+    Living,
+    Unavailable(AccessTrouble),
+}
+
+/// Why this page can offer no code now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessTrouble {
+    Starting,
+    /// A device is being paired just now. Try again in a moment.
+    Saving,
+    Clock,
+    /// The pairings cannot be used, or network control failed.
+    Pairings,
+    /// No place for another device.
+    Full,
+}
+
+impl From<Refusal> for AccessTrouble {
+    fn from(refusal: Refusal) -> Self {
+        match refusal.error {
+            "lan_starting" => Self::Starting,
+            "clock_not_set" | "clock_behind" | "certificate_renewing" => Self::Clock,
+            "pairing_no_place" => Self::Full,
+            _ => Self::Pairings,
+        }
+    }
+}
+
 fn respond(answer: Result<LanAnswer, Refusal>) -> Response {
     match answer {
         Ok(answer) => Response {
@@ -402,8 +537,10 @@ impl Off {
         };
         Some(LanReport {
             state: "off".to_owned(),
+            program: None,
             reason: Some(reason.to_owned()),
             address: None,
+            fingerprint: None,
             last_backup: None,
         })
     }
@@ -458,9 +595,12 @@ impl Lan {
             looks: Arc::new(Semaphore::new(1)),
             barrier: None,
             claimed: Mutex::default(),
+            unseen: Arc::default(),
             limits: OnceLock::new(),
             ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
+            web: Arc::default(),
+            clock: Arc::default(),
         }
     }
 
@@ -509,6 +649,7 @@ impl Lan {
             }
         };
         let keep_barrier = keep.clone();
+        let (unseen, log) = (Arc::clone(&self.unseen), self.log.clone());
         let claim = move || {
             let trial = (system.try_limits)(&ffmpeg);
             tried.work.store(trial == Trial::Work, Ordering::SeqCst);
@@ -539,8 +680,13 @@ impl Lan {
                         Ok(folder) => {
                             own.store(SHUT, Ordering::SeqCst);
                             keep(folder.lifeline().map_err(|_| STATE_NOT_READY)?);
-                            let settled = folder.settle().map(Arc::new);
-                            return settled.map_err(identity::Error::category);
+                            return folder.settle().map(Arc::new).map_err(|error| {
+                                if let identity::Error::Unseen(program, number) = error {
+                                    *lock(&unseen) = Some(program);
+                                    log.unseen(program, number);
+                                }
+                                error.category()
+                            });
                         }
                         Err(error) => return Err(error.category()),
                     }
@@ -776,6 +922,8 @@ impl Lan {
         let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
+        let web = Arc::clone(&self.web);
+        let (clock, settled) = (Arc::clone(&self.clock), self.timing.settled);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // Before the store saves the address. It may be mistyped, or systemd
@@ -798,7 +946,17 @@ impl Lan {
                 listener()
             };
             let folder = claimed.unwrap_or_else(|| unclaimed(&state, owner))?;
-            let mut running = open(folder, address, system.now, &player, listener, &log)?;
+            // A clock that jumped for a moment must not cost devices the certificate that
+            // is still right for them. It is tried again soon.
+            let now = (system.now)().unwrap_or(0);
+            let is_unsettled = {
+                let mut clock = lock(&clock);
+                clock.look(now, (system.up)()) < settled && clock.has_jumped
+            };
+            if is_unsettled && folder.has_ended(address.ip(), now) {
+                return Err(CLOCK_WRONG);
+            }
+            let mut running = open(folder, address, system.now, &player, web, listener, &log)?;
             if announce {
                 // Devices that are paired do not need it, so the service goes on without.
                 running.announced = Announced::start(address, running.service.pin())
@@ -834,12 +992,14 @@ impl Lan {
     /// Returns why the service has to start again, once it is shut down.
     async fn watch(&self, running: Running) -> &'static str {
         let service = Arc::clone(&running.service);
+        let folder = Arc::clone(&running.folder);
         *self.lock() = Phase::Running(running);
         let category = tokio::select! {
             () = service.terminated() => SERVICE_ENDED,
             // The clock was changed after the certificate was made.
             () = service.certificate_unfit() => CLOCK_WRONG,
             () = self.opened_again() => STATE_OPENED,
+            category = self.keep_certificate(&service, folder) => category,
         };
         drop(service);
         let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(category));
@@ -851,6 +1011,55 @@ impl Lan {
         category
     }
 
+    /// Renews the certificate for paired devices long before it ends, from the same key
+    /// and without ending a connection. Never returns: a failure is tried again.
+    async fn keep_certificate(&self, service: &LocalService, folder: Arc<Folder>) -> &'static str {
+        let mut said = None;
+        loop {
+            let begun = |now: u64| {
+                let from = service.certificate_validity().0;
+                i64::try_from(now).is_ok_and(|now| now >= from)
+            };
+            let look = || {
+                let now = (self.system.now)().unwrap_or(0);
+                (now, lock(&self.clock).look(now, (self.system.up)()))
+            };
+            // Devices refuse one that begins later, so that cannot wait for a day.
+            let is_early = tokio::select! {
+                () = sleep(self.timing.look_at_certificate) => false,
+                () = service.certificate_early() => true,
+            };
+            if is_early {
+                look();
+                sleep(self.timing.settled).await;
+            }
+            let (now, steady) = look();
+            // If the clock is behind after all, devices still accept what is made then,
+            // unless it is behind by more than the certificate lives.
+            let needed = match begun(now) {
+                true => self.timing.steady,
+                false => self.timing.settled,
+            };
+            if steady < needed || !Folder::is_due(service.certificate_validity(), now) {
+                continue;
+            }
+            let (folder, address) = (Arc::clone(&folder), service.local_addr().ip());
+            let loaded = on_a_thread(move || folder.renew(address, now)).await;
+            let failed = match loaded {
+                Ok(Ok(leaf)) => {
+                    let shown = service.renew_certificate(leaf.into());
+                    shown.is_err().then_some(UNAVAILABLE)
+                }
+                Ok(Err(error)) => Some(error.category()),
+                Err(error) => Some(error.category()),
+            };
+            if let Some(category) = failed.filter(|_| said != failed) {
+                self.log.say(category);
+            }
+            said = failed;
+        }
+    }
+
     /// Waits until somebody opens the closed state folder. Closing it again would
     /// not undo that a helper may have been inside.
     async fn opened_again(&self) {
@@ -858,11 +1067,13 @@ impl Lan {
             return std::future::pending().await;
         };
         let mut search = None;
+        let mut said = false;
         while folder.is_untouched() {
             sleep(self.timing.look_again).await;
-            // Somebody may have come in who could not be seen before. If that
-            // cannot be told now, it was told at the start. One search at a time,
-            // as it can hang, and the look above must not wait for it.
+            // Somebody may have come in who could not be seen before. If that cannot
+            // be told now, the service goes on, as it could be told at the start, and
+            // the log says so once. One search at a time, as it can hang, and the look
+            // above must not wait for it.
             let running = search.get_or_insert_with(|| {
                 let folder = Arc::clone(&folder);
                 Box::pin(on_a_thread(move || folder.is_entered()))
@@ -870,7 +1081,7 @@ impl Lan {
             let answer = timeout(SETTLE_WAIT, running.as_mut()).await;
             if let Ok(entered) = answer {
                 search = None;
-                if matches!(entered, Ok(Ok(true))) {
+                if entered.is_ok_and(|entered| self.log.looked(entered, &mut said)) {
                     return;
                 }
             }
@@ -936,19 +1147,27 @@ impl Lan {
             Source::Passed(listener) => listener.local_addr().ok(),
             Source::Unusable(_) => None,
         };
+        let mut fingerprint = None;
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
             Phase::Failed(category) => ("failed", Some(self.explain(category).to_owned())),
             Phase::Running(running) => match running.trouble() {
                 Some(category) => ("failed", Some(category.to_owned())),
-                None => ("running", None),
+                None => {
+                    fingerprint = running.service.certificate_fingerprint();
+                    ("running", None)
+                }
             },
             Phase::Stopped => return None,
         };
         Some(LanReport {
             state: state.to_owned(),
+            program: lock(&self.unseen)
+                .filter(|_| reason.as_deref() == Some("state_directory_unclear"))
+                .map(|program| program.to_string()),
             reason,
             address: known.map(|address| format!("https://{address}")),
+            fingerprint,
             last_backup: None,
         })
     }
@@ -969,11 +1188,79 @@ impl Lan {
         }
     }
 
-    pub(super) fn pair(&self, view_only: bool) -> Response {
-        respond(self.with_service(|running| self.issue(running, view_only)))
+    pub(super) fn pair(&self, right: Permission) -> Response {
+        respond(self.with_service(|running| self.issue(running, right)))
     }
 
-    fn issue(&self, running: &Running, view_only: bool) -> Result<LanAnswer, Refusal> {
+    pub(super) fn pair_browser(&self, right: Permission, first_only: bool) -> Response {
+        respond(self.with_service(|running| {
+            // Before all other reasons, so that a repeated installation is told this one.
+            if first_only && running.service.ever_paired().map_err(refusal)? {
+                return Err(NOT_FIRST.into());
+            }
+            self.may_pair(running)?;
+            let full = Self::is_full(running)?;
+            let made = running.service.issue_browser_code(right, first_only);
+            let made = made.map_err(|refused| match refused {
+                CodeRefused::NotFirst => NOT_FIRST.into(),
+                CodeRefused::Saving => PAIRING_NOW.into(),
+                CodeRefused::Pairing(error) => refusal(error),
+            })?;
+            let code = PairCode::new(made.code).ok_or(Refusal::failed(UNAVAILABLE))?;
+            *self.latest_code() = Some(made.id);
+            Ok(LanAnswer::PairBrowser {
+                address: running.origin.clone(),
+                code,
+                expires_in_seconds: GRANT_SECS,
+                fingerprint: running.service.certificate_fingerprint(),
+                full,
+            })
+        }))
+    }
+
+    /// For the page for administrators in Home Assistant: why it offers a code, and
+    /// which one lives that it must not end. Never waits for the disk.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) fn access(&self) -> Result<AccessState, AccessTrouble> {
+        self.with_service(|running| {
+            self.may_pair(running)?;
+            Self::has_place(running)?;
+            running.service.access().map_err(refusal)
+        })
+        .map_err(AccessTrouble::from)
+    }
+
+    /// Makes the code that this page shows. `reason` is what the person saw there.
+    /// `user` is Home Assistant's id of that person: only a claim, for the log.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) fn make_access_code(
+        &self,
+        reason: AccessReason,
+        user: &str,
+    ) -> Result<AccessCode, AccessCodeRefused> {
+        let made = self.with_service(|running| {
+            self.may_pair(running)?;
+            Self::has_place(running)?;
+            Ok(running.service.issue_access_code(reason))
+        });
+        let made = made.map_err(|refusal| AccessCodeRefused::Unavailable(refusal.into()))?;
+        let made = made.map_err(|refused| match refused {
+            AccessRefused::Changed => AccessCodeRefused::Changed,
+            AccessRefused::Living => AccessCodeRefused::Living,
+            AccessRefused::Saving => AccessCodeRefused::Unavailable(AccessTrouble::Saving),
+            AccessRefused::Pairing(error) => AccessCodeRefused::Unavailable(refusal(error).into()),
+        })?;
+        *self.latest_code() = Some(made.id);
+        self.log.setup_code(reason, user);
+        Ok(AccessCode {
+            id: made.id,
+            code: made.code,
+            life: Duration::from_secs(GRANT_SECS),
+        })
+    }
+
+    /// Whether a code could be used now.
+    fn may_pair(&self, running: &Running) -> Result<(), Refusal> {
         let service = &running.service;
         if !service.offers_player() {
             return Err(NOT_OFFERED.into());
@@ -981,21 +1268,39 @@ impl Lan {
         if (self.system.now)().is_none_or(|now| now < EARLIEST_CLOCK) {
             return Err("clock_not_set".into());
         }
+        // Devices would refuse such a certificate. It is made again within minutes.
+        let from = service.certificate_validity().0;
+        let now = (self.system.now)().and_then(|now| i64::try_from(now).ok());
+        if now.is_some_and(|now| now < from) {
+            return Err("certificate_renewing".into());
+        }
         // The same check as when a device uses the code: it would be refused.
         if service.pairing_health().map_err(refusal)?.clock_behind {
             return Err("clock_behind".into());
         }
-        if service.paired_controllers().map_err(refusal)?.len() >= MAX_PAIRINGS {
-            return Err("pairing_no_place".into());
+        Ok(())
+    }
+
+    /// Then only a browser that is paired already can use a code: it takes its own place.
+    fn is_full(running: &Running) -> Result<bool, Refusal> {
+        let paired = running.service.paired_controllers().map_err(refusal)?;
+        Ok(paired.len() >= MAX_PAIRINGS)
+    }
+
+    fn has_place(running: &Running) -> Result<(), Refusal> {
+        match Self::is_full(running)? {
+            true => Err("pairing_no_place".into()),
+            false => Ok(()),
         }
+    }
+
+    fn issue(&self, running: &Running, right: Permission) -> Result<LanAnswer, Refusal> {
+        self.may_pair(running)?;
+        Self::has_place(running)?;
+        let service = &running.service;
         let new_key = service.last_pairing_number().map_err(refusal)? == 0;
-        let permission = if view_only {
-            Permission::Read
-        } else {
-            Permission::Control
-        };
         let handoff = service
-            .issue_grant(permission, AccessList::for_local_player())
+            .issue_grant(right, AccessList::for_local_player())
             .map_err(refusal)?;
         let code = Zeroizing::new(URL_SAFE_NO_PAD.encode(&*handoff.envelope));
         let code = PairCode::new(code).ok_or(Refusal::failed(UNAVAILABLE))?;
@@ -1048,7 +1353,10 @@ impl Lan {
                     .iter()
                     .map(|controller| PairingEntry {
                         number: controller.number,
-                        control: controller.permission == Permission::Control,
+                        right: controller.permission,
+                        name: controller.name.clone(),
+                        claims: controller.claims,
+                        used: controller.used,
                         paired_at: controller.paired_at_unix_seconds,
                         expires_at: controller.expires_at_unix_seconds,
                         latest_code: latest == Some(controller.grant_id),
@@ -1124,7 +1432,8 @@ impl Lan {
         const NOT_MADE: &str = "backup_not_made";
         let end = Instant::now() + REMOVAL_WAIT;
         // Before the save: whatever is removed after this can be in it.
-        let time = (self.system.now)().ok_or(CLOCK_WRONG)?;
+        let time = (self.system.now)().filter(|now| *now >= EARLIEST_CLOCK);
+        let time = time.ok_or("clock_not_set")?;
         // A device that was removed must not be in it.
         let (save, folder) = self.with_service(|running| {
             let save = running.service.save_pairings(Self::reopen(running));
@@ -1337,6 +1646,7 @@ fn open(
     address: SocketAddr,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
+    web: Arc<WebName>,
     listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
@@ -1359,6 +1669,7 @@ fn open(
         identity.key().clone_key(),
         pairings,
         Some(player),
+        web,
         listener,
     )
     .map_err(|error| start_category(&error))?;
@@ -1455,4 +1766,30 @@ async fn on_a_thread<T: Send + 'static>(
         .spawn(move || drop(answer.send(work())))
         .map_err(|_| NoAnswer::NotStarted)?;
     answered.await.map_err(|_| NoAnswer::Panicked)
+}
+
+/// Above all, not even that somebody was seen in an earlier part of a look.
+#[test]
+fn no_look_that_fails_stays_silent() {
+    use identity::Error;
+    let (lines, said) = mpsc::sync_channel(LOG_LINES);
+    let log = Log(lines);
+    let told = || said.try_iter().count();
+    for error in [
+        Error::Entered,
+        Error::LookTooSlow,
+        Error::UnsafeDirectory,
+        Error::Unavailable(nix::errno::Errno::EIO),
+    ] {
+        let mut known = false;
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 1, "{error:?}");
+        // Once is enough, until a look finds nobody.
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 0);
+        assert!(!log.looked(Ok(false), &mut known));
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 1);
+        assert!(log.looked(Ok(true), &mut known));
+    }
 }

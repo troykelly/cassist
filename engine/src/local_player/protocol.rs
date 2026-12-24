@@ -5,6 +5,7 @@ use super::{
     audio::{Percent, Repeat},
     library::Listing,
 };
+use crate::lan::{Claim, Permission};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{DirBuilder, File, OpenOptions, Permissions},
@@ -62,7 +63,15 @@ pub(super) enum Request {
     },
     /// Asks for a one-time code that pairs one device over the network.
     Pair {
-        view_only: bool,
+        right: Permission,
+    },
+    /// The same for one browser. Its code is short, as a person types it.
+    #[serde(rename = "pairbrowser")]
+    PairBrowser {
+        right: Permission,
+        /// Only if no device was ever paired here. The player checks that in the step
+        /// that makes the code.
+        first_only: bool,
     },
     Paired {},
     /// `pairing` is a number of up to 10 digits, or a whole grant ID.
@@ -115,6 +124,19 @@ pub(super) enum LanAnswer {
         new_key: bool,
         clock_warning: bool,
     },
+    #[serde(rename = "pairbrowser")]
+    PairBrowser {
+        /// Where the browser has to go, as `https://ADDRESS:PORT`.
+        address: String,
+        code: PairCode,
+        expires_in_seconds: u64,
+        /// Of the certificate, as browsers show it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        /// Every place is taken, so only a browser that is paired already can use it.
+        #[serde(default)]
+        full: bool,
+    },
     Paired {
         /// Newest first.
         pairings: Vec<PairingEntry>,
@@ -138,8 +160,13 @@ pub(super) enum LanAnswer {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct PairingEntry {
     pub(super) number: u32,
-    /// Whether it may control the player, or only view it.
-    pub(super) control: bool,
+    pub(super) right: Permission,
+    /// What the device calls itself. Only to show, and already safe for that.
+    pub(super) name: String,
+    /// What it says it is. Nobody checked that.
+    pub(super) claims: Option<Claim>,
+    /// Whether it was ever used since it was paired.
+    pub(super) used: bool,
     pub(super) paired_at: u64,
     pub(super) expires_at: u64,
     /// Paired with the code that was issued last.
@@ -245,6 +272,9 @@ pub(super) struct StatusReport {
     /// The same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) shuffle: Option<bool>,
+    /// Present, and `unavailable`, if the folder after `--source-cache` cannot be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_cache: Option<String>,
     /// Present only if the player was started with network control, because an
     /// older client refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,9 +291,16 @@ pub(super) struct LanReport {
     /// Only with `failed` and `off`: the category, as with `lan_failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<String>,
+    /// Only with `state_directory_unclear`: the program that is in the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) program: Option<String>,
     /// `https://ADDRESS:PORT`, if it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) address: Option<String>,
+    /// The SHA-256 of the player's own certificate, as browsers show it. Only with
+    /// `running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fingerprint: Option<String>,
     /// Absent if the player could not look in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_backup: Option<LastBackup>,

@@ -6,9 +6,10 @@
 
 use super::{
     client::ask,
+    lan::NOT_FIRST,
     protocol::{LanAnswer, LanReport, PairCode, PairingEntry, RemovalSave, Request},
 };
-use crate::lan::GrantId;
+use crate::lan::{last_used, GrantId, Permission};
 use std::{
     borrow::Cow,
     ffi::OsString,
@@ -33,6 +34,14 @@ const REMOVAL_UNKNOWN: &str = "\
 It is not known whether the pairing was removed.
 To check, run: cassist-engine player paired";
 const RESTART: &str = "Then restart the player.";
+/// For the installation, which shows the code of the first browser.
+const FIRST_SETUP: &str = "--first-setup";
+const NOT_FIRST_SETUP: &str = "\
+Devices were paired here before, so this is not the first set-up. No code was made.
+For a code that may also change the setup, run:
+cassist-engine player pair --browser --setup";
+/// The installation tells this from every other failure, which is 1.
+const NOT_FIRST_EXIT: i32 = 3;
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -53,16 +62,28 @@ impl Command {
 
     fn request(self, args: impl Iterator<Item = OsString>) -> Result<Request, String> {
         // One more than any command takes is enough to refuse it.
-        let args: Option<Vec<_>> = args.take(2).map(|arg| arg.into_string().ok()).collect();
+        let args: Option<Vec<_>> = args.take(3).map(|arg| arg.into_string().ok()).collect();
         let args = args.unwrap_or_else(|| vec![String::new()]);
         let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let pair = |right| Request::Pair { right };
+        let browser = |right, first_only| Request::PairBrowser { right, first_only };
         match (self, args.as_slice()) {
-            (Self::Pair, []) => Ok(Request::Pair { view_only: false }),
-            (Self::Pair, ["--view-only"]) => Ok(Request::Pair { view_only: true }),
+            (Self::Pair, []) => Ok(pair(Permission::Control)),
+            (Self::Pair, ["--view-only"]) => Ok(pair(Permission::Read)),
+            (Self::Pair, ["--setup"]) => Ok(pair(Permission::Setup)),
+            (Self::Pair, ["--browser"]) => Ok(browser(Permission::Control, false)),
+            (Self::Pair, ["--browser", "--view-only"]) => Ok(browser(Permission::Read, false)),
+            (Self::Pair, ["--browser", "--setup"]) => Ok(browser(Permission::Setup, false)),
+            (Self::Pair, ["--browser", FIRST_SETUP]) => Ok(browser(Permission::Setup, true)),
             (Self::Pair, _) => Err("\
-This command takes no other options than --view-only. Run one of these:
+This command does not take these options. Run one of these:
 cassist-engine player pair
-cassist-engine player pair --view-only"
+cassist-engine player pair --view-only
+cassist-engine player pair --setup
+With --setup, the device can also change the setup and remove other devices.
+For a web browser, put --browser before the other option:
+cassist-engine player pair --browser
+cassist-engine player pair --browser --setup"
                 .into()),
             (Self::Paired, []) => Ok(Request::Paired {}),
             (Self::Paired, _) => Err("\
@@ -93,7 +114,8 @@ pub(super) fn run(command: Command, args: impl Iterator<Item = OsString>) -> io:
     let failure = match carry_out(command, args) {
         // In one write and with its last newline, so that the buffer of standard
         // output keeps no copy of a code.
-        Ok(text) => {
+        Ok(Said { text, aside }) => {
+            let _ = io::stderr().write_all(aside.as_bytes());
             let mut stdout = io::stdout().lock();
             match stdout
                 .write_all(text.as_bytes())
@@ -107,18 +129,28 @@ pub(super) fn run(command: Command, args: impl Iterator<Item = OsString>) -> io:
     };
     // Nobody may be listening. The exit status still tells.
     let _ = io::stderr().write_all(format!("{failure}\n").as_bytes());
+    if failure == NOT_FIRST_SETUP {
+        // The installation goes on after this one, as after a success.
+        std::process::exit(NOT_FIRST_EXIT);
+    }
     Err(io::ErrorKind::Other.into())
 }
 
-/// What to print on standard output, or else on standard error.
-fn carry_out(
-    command: Command,
-    args: impl Iterator<Item = OsString>,
-) -> Result<Zeroizing<String>, String> {
+/// What a command that succeeded prints.
+struct Said {
+    /// On standard output. It can hold a code.
+    text: Zeroizing<String>,
+    /// On standard error, without the code. For a program that reads the output.
+    aside: String,
+}
+
+/// What to print, or the reason for standard error.
+fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<Said, String> {
     let request = command.request(args)?;
     // This process will hold the code, and a helper of the player could read the
     // memory of another program of this user.
-    if matches!(request, Request::Pair { .. }) && nix::sys::prctl::set_dumpable(false).is_err() {
+    let gives_code = matches!(request, Request::Pair { .. } | Request::PairBrowser { .. });
+    if gives_code && nix::sys::prctl::set_dumpable(false).is_err() {
         return Err(refused(command, "internal"));
     }
     // The answer to `unpair` has only the ID. This tells which one it was. If it
@@ -141,9 +173,10 @@ fn carry_out(
         });
     }
     let now = unix_now();
+    let mut aside = String::new();
     let text = match (&request, response.lan) {
         (
-            Request::Pair { view_only },
+            Request::Pair { right },
             Some(LanAnswer::Pair {
                 address,
                 code,
@@ -156,7 +189,28 @@ fn carry_out(
             if clock_warning {
                 return Err(refused(command, "clock_behind"));
             }
-            pair_text(*view_only, &address, &code, expires_in_seconds, new_key)
+            pair_text(*right, &address, &code, expires_in_seconds, new_key)
+        }
+        (
+            Request::PairBrowser { right, first_only },
+            Some(LanAnswer::PairBrowser {
+                address,
+                code,
+                expires_in_seconds,
+                fingerprint,
+                full,
+            }),
+        ) if is_address(&address) && is_short_code(code.reveal()) => {
+            let warning = browser_warning(&address, fingerprint.as_deref());
+            if *first_only {
+                aside = first_text(&address, expires_in_seconds, &warning);
+                format!("{}\n", code.reveal())
+            } else {
+                if full {
+                    aside = NO_NEW_BROWSER.into();
+                }
+                browser_text(*right, &address, &code, expires_in_seconds, &warning)
+            }
         }
         (Request::Paired {}, Some(LanAnswer::Paired { pairings, health })) => {
             paired_text(&pairings, &health, now)
@@ -175,7 +229,8 @@ fn carry_out(
         }
         _ => return Err(refused(command, "invalid_response")),
     };
-    Ok(Zeroizing::new(text))
+    let text = Zeroizing::new(text);
+    Ok(Said { text, aside })
 }
 
 pub(super) fn unix_now() -> u64 {
@@ -207,18 +262,113 @@ fn unknown(name: &str) -> &str {
     }
 }
 
+/// As `XXXX-XXXX`, so that a program can rely on it.
+fn is_short_code(code: &str) -> bool {
+    let plain = |byte: &u8| byte.is_ascii_uppercase() || byte.is_ascii_digit();
+    let (first, second) = code.split_once('-').unwrap_or_default();
+    [first, second]
+        .iter()
+        .all(|half| half.len() == 4 && half.bytes().all(|byte| plain(&byte)))
+}
+
+fn may(right: Permission) -> &'static str {
+    match right {
+        Permission::Read => "It cannot control the player.\n",
+        Permission::Control => "It can also control the player.\n",
+        Permission::Setup => {
+            "It can also control the player, change the whole setup, pair other devices and\n\
+             remove them.\n"
+        }
+    }
+}
+
+fn minutes(seconds: u64) -> String {
+    match seconds {
+        0..=119 => format!("{seconds} seconds"),
+        _ => format!("{} minutes", seconds / 60),
+    }
+}
+
+/// The sentence that every Cassist program shows, word for word, with the certificate
+/// that this computer made. This is a place that nobody in the network can fake.
+fn browser_warning(address: &str, fingerprint: Option<&str>) -> String {
+    let mut text = format!(
+        "\
+Your browser will probably warn you, because it cannot check that this is really
+your Cassist. Continue only if you are at home, trust the people in your network,
+and the address is exactly {address}.
+Then look for “Advanced” or “Show Details”, then “Proceed”,
+“Continue” or “visit this website”.
+"
+    );
+    if let Some(fingerprint) = fingerprint.filter(|text| is_fingerprint(text)) {
+        let _ = write!(
+            text,
+            "To be sure, compare the SHA-256 fingerprint of the certificate:\n{fingerprint}\n"
+        );
+    }
+    text
+}
+
+const NO_NEW_BROWSER: &str = "\
+There is no free place for another device: 32 are paired. Only a browser that is
+paired already can use this code. For a new one, remove a device first. To see the
+list, run: cassist-engine player paired
+";
+
+const OWN_CODE_ONLY: &str = "Type a code only if you have just made one yourself.\n";
+
+/// Beside the code of the first set-up, which stands alone on standard output.
+fn first_text(address: &str, expires_in_seconds: u64, warning: &str) -> String {
+    format!(
+        "\
+This code lets the first browser change everything, also the setup. Do not share it.
+Open {address} in a browser at home, and enter the code there.
+The code works once, within {}.
+{OWN_CODE_ONLY}
+{warning}",
+        minutes(expires_in_seconds)
+    )
+}
+
+fn browser_text(
+    right: Permission,
+    address: &str,
+    code: &PairCode,
+    expires_in_seconds: u64,
+    warning: &str,
+) -> String {
+    // Room for everything, so that growing leaves no copy of the code behind.
+    let mut text = String::with_capacity(4 * 1024);
+    for part in [
+        "\
+A browser that you pair sees the names of your music folders and files, and what
+plays.
+",
+        may(right),
+        "A pairing ends 90 days after its last use.\n\nOpen this address in the browser:\n\n",
+        address,
+        "\n\n",
+        warning,
+        "\nThen enter this code:\n\n",
+        code.reveal(),
+        "\n\nThe code works once, within ",
+        &minutes(expires_in_seconds),
+        ". It ends the browser code before it.\nDo not share it with anyone else.\n",
+        OWN_CODE_ONLY,
+    ] {
+        text.push_str(part);
+    }
+    text
+}
+
 fn pair_text(
-    view_only: bool,
+    right: Permission,
     address: &str,
     code: &PairCode,
     expires_in_seconds: u64,
     new_key: bool,
 ) -> String {
-    let control = if view_only {
-        "It cannot control the player.\nA pairing usually lasts 30 days."
-    } else {
-        "It can also control the player.\nA pairing usually lasts 30 days."
-    };
     // Room for everything, so that growing leaves no copy of the code behind.
     let mut text = String::with_capacity(4 * 1024);
     text.push_str(
@@ -226,8 +376,8 @@ fn pair_text(
          title, artist and album in each file that plays. If you connected a\n\
          music server, it also sees the titles there.\n",
     );
-    text.push_str(control);
-    text.push_str("\n\n");
+    text.push_str(may(right));
+    text.push_str("A pairing ends 90 days after its last use.\n\n");
     if new_key {
         text.push_str(
             "\
@@ -243,10 +393,7 @@ state folder. If that folder is lost, pair those devices again.
     text.push_str("\n\nThen enter this code. It is one code, even if it fills several lines:\n\n");
     text.push_str(code.reveal());
     text.push_str("\n\nThe code works once, within ");
-    text.push_str(&match expires_in_seconds {
-        seconds @ 0..=119 => format!("{seconds} seconds"),
-        seconds => format!("{} minutes", seconds / 60),
-    });
+    text.push_str(&minutes(expires_in_seconds));
     text.push_str(". Do not share it with anyone else.\n");
     text
 }
@@ -259,16 +406,41 @@ fn paired_text(pairings: &[PairingEntry], health: &[String], now: u64) -> String
         text.push_str("Pairings, newest first:\n\n");
         let width = |entry: &PairingEntry| entry.number.to_string().len();
         let width = pairings.iter().map(width).max().unwrap_or(0).max(2);
-        let mut row = |id: &str, access: &str, paired: &str, ends: &str| {
-            let _ = writeln!(text, "{id:<width$}  {access:<9}  {paired:<31}  {ends}");
+        let named = pairings.iter().any(|entry| !entry.name.is_empty());
+        let mut row = |id: &str, access: &str, paired: &str, used: &str, ends: &str, name: &str| {
+            let line =
+                format!("{id:<width$}  {access:<9}  {paired:<31}  {used:<15}  {ends:<17}  {name}");
+            text.push_str(line.trim_end());
+            text.push('\n');
         };
-        row("ID", "Access", "Paired", "Ends");
+        let name = if named { "Name" } else { "" };
+        row("ID", "Access", "Paired", "Last used", "Ends", name);
         for entry in pairings {
             let paired = dated(&age(entry.paired_at, now), entry.paired_at);
-            let ends = dated(&remaining(entry.expires_at, now), entry.expires_at);
-            row(&entry.number.to_string(), access(entry), &paired, &ends);
+            let used = if entry.used {
+                used(last_used(entry.paired_at, entry.expires_at), now)
+            } else {
+                "never".into()
+            };
+            let ends = remaining(entry.expires_at, now);
+            row(
+                &entry.number.to_string(),
+                access(entry.right),
+                &paired,
+                &used,
+                &ends,
+                // It came from this user's player, but a terminal must be safe in any case.
+                Some(entry.name.as_str())
+                    .filter(|name| is_plain(name))
+                    .unwrap_or_default(),
+            );
         }
-        text.push('\n');
+        text.push_str(
+            "\nA pairing ends 90 days after its last use, which is shown to about a day.\n\n",
+        );
+        if named {
+            text.push_str("Each device chose its name itself.\n");
+        }
         for entry in pairings.iter().filter(|entry| entry.latest_code) {
             let number = entry.number;
             let _ = writeln!(text, "ID {number} was paired with the newest code.");
@@ -317,6 +489,14 @@ fn age(time: u64, now: u64) -> String {
     }
 }
 
+/// Whole days only, because the time of the last use is no more exact.
+pub(super) fn used(time: u64, now: u64) -> String {
+    match now.checked_sub(time) {
+        Some(0..DAY) => "in the last day".into(),
+        _ => age(time, now),
+    }
+}
+
 fn remaining(time: u64, now: u64) -> String {
     match time.checked_sub(now) {
         None | Some(0) => "ended".into(),
@@ -348,17 +528,17 @@ pub(super) fn date(unix_seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn access(entry: &PairingEntry) -> &'static str {
-    if entry.control {
-        "control"
-    } else {
-        "view only"
+pub(super) fn access(right: Permission) -> &'static str {
+    match right {
+        Permission::Read => "view only",
+        Permission::Control => "control",
+        Permission::Setup => "setup",
     }
 }
 
 fn describe(entry: &PairingEntry, now: u64) -> String {
     let (age, date) = (age(entry.paired_at, now), date(entry.paired_at));
-    format!("{}, paired {age}, {date} UTC", access(entry))
+    format!("{}, paired {age}, {date} UTC", access(entry.right))
 }
 
 /// Correcting the clock is not enough if it was far ahead before: the player's
@@ -523,6 +703,13 @@ fn refused(command: Command, error: &str) -> String {
     let text: String = match error {
         // The last one: something else answers there, and not this user's player.
         "not_running" | "wrong_user" => return NO_PLAYER.into(),
+        NOT_FIRST => return NOT_FIRST_SETUP.into(),
+        "pairing_now" => {
+            return "\
+Another device is being paired just now. No code was made.
+Wait a few seconds. Then run this again."
+                .into()
+        }
         "runtime_directory_missing" | "runtime_directory_refused" => return NO_RUNTIME.into(),
         "lan_off" => {
             return "\
@@ -537,6 +724,15 @@ Its --device must begin with plughw:. With --speakers, it needs no --device."
             return "\
 Network control of this player is still starting.
 Wait a few seconds. Then run this again."
+                .into()
+        }
+        "certificate_renewing" => {
+            return "\
+The clock of this computer was changed. The player is making a new certificate for
+devices, which takes about 10 minutes.
+Check that the date and time are right, and leave the player running. Then run this
+again. The pairings stay as they are.
+No code was made."
                 .into()
         }
         "clock_behind" => {
@@ -625,6 +821,13 @@ That folder may be full. Delete what you do not need there, but not its folder
     }
 }
 
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 95
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
+}
+
 /// Network control in words, for `status`.
 pub(super) fn lan_status(lan: &LanReport) -> String {
     let address = lan.address.as_deref().filter(|address| is_address(address));
@@ -641,8 +844,23 @@ Wait a few seconds. Then run this again."
             unknown(other)
         ),
     };
+    // It chose this name itself, so show nothing that could control a terminal.
+    if let Some(program) = lan.program.as_deref().filter(|name| is_plain(name)) {
+        let _ = write!(text, "\nThe name of that program is: {program}");
+    }
     if let Some(address) = address {
         let _ = write!(text, "\nIts address is:\n{address}");
+    }
+    if let Some(fingerprint) = lan
+        .fingerprint
+        .as_deref()
+        .filter(|text| is_fingerprint(text))
+    {
+        let _ = write!(
+            text,
+            "\nA browser there warns about its certificate, which this computer made itself.\n\
+             It is the right one if the browser shows this SHA-256 fingerprint:\n{fingerprint}"
+        );
     }
     if lan.state == "running" {
         let last = lan.last_backup.as_ref();
@@ -920,6 +1138,22 @@ The music plays. Close that program, or leave the folder in it (in a
 terminal, run: cd). It can be a terminal or a file manager.",
             ),
         ),
+        "state_directory_unclear" => (
+            "Another program of yours is in the way: the player cannot see whether it is\ninside the player's state folder.",
+            Restart(
+                "\
+The music plays. Close that program. If you do not know which one it is, log
+out and in again, or restart the computer.",
+            ),
+        ),
+        "state_directory_check_slow" => (
+            "The player could not check the other programs of this computer in time. One of\nthem could be inside its state folder.",
+            Restart(
+                "\
+The music plays. This can happen while the computer is very busy, for example
+just after it was switched on. No program is to blame. Wait until it is calm.",
+            ),
+        ),
         "state_directory_opened" => (
             "The player's state folder was opened or changed while the player ran.",
             Restart(
@@ -1047,7 +1281,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 52] = [
+    const REASONS: [&str; 54] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -1073,6 +1307,8 @@ mod tests {
         "state_directory_not_closed",
         "state_directory_not_ready",
         "state_directory_entered",
+        "state_directory_unclear",
+        "state_directory_check_slow",
         "state_directory_opened",
         "identity_unsafe_directory",
         "identity_unsafe_file",
@@ -1148,7 +1384,13 @@ mod tests {
     #[test]
     fn a_code_never_moves_while_its_text_grows() {
         let code = PairCode::new(Zeroizing::new("x".repeat(1_024))).unwrap();
-        let text = pair_text(false, "https://192.168.1.20:8443", &code, 300, true);
+        let text = pair_text(
+            Permission::Setup,
+            "https://192.168.1.20:8443",
+            &code,
+            300,
+            true,
+        );
         assert!(text.capacity() == 4 * 1024, "{}", text.len());
     }
 
@@ -1214,44 +1456,65 @@ mod tests {
     #[test]
     fn lists_pairings_in_columns() {
         const NOW: u64 = 1_797_966_840;
-        let entry = |number, control, paired_at, expires_at, latest_code| PairingEntry {
+        let entry = |number, right, paired_at, expires_at, latest_code| PairingEntry {
             number,
-            control,
+            right,
+            name: String::new(),
+            claims: None,
+            used: true,
             paired_at,
             expires_at,
             latest_code,
         };
-        let list = [
+        let mut list = [
             entry(
                 12,
-                true,
+                Permission::Setup,
                 NOW - 5 * MINUTE,
-                NOW + 30 * DAY - 5 * MINUTE,
+                NOW + 90 * DAY - 5 * MINUTE,
                 true,
             ),
             entry(
                 7,
-                true,
-                NOW - 59 * MINUTE,
-                NOW + 30 * DAY - 59 * MINUTE,
+                Permission::Control,
+                NOW - 200 * DAY,
+                NOW + 87 * DAY,
                 false,
             ),
-            entry(3, false, NOW - 21 * DAY, NOW + 9 * DAY, false),
+            // From before uses counted, and not used since.
+            entry(3, Permission::Read, NOW - 21 * DAY, NOW + 9 * DAY, false),
         ];
         assert_eq!(
             paired_text(&list, &[], NOW),
             "\
 Pairings, newest first:
 
-ID  Access     Paired                           Ends
-12  control    5 minutes ago (2026-12-22 UTC)   in 29 days (2027-01-21 UTC)
-7   control    59 minutes ago (2026-12-22 UTC)  in 29 days (2027-01-21 UTC)
-3   view only  21 days ago (2026-12-01 UTC)     in 9 days (2026-12-31 UTC)
+ID  Access     Paired                           Last used        Ends
+12  setup      5 minutes ago (2026-12-22 UTC)   in the last day  in 89 days
+7   control    200 days ago (2026-06-05 UTC)    3 days ago       in 87 days
+3   view only  21 days ago (2026-12-01 UTC)     21 days ago      in 9 days
+
+A pairing ends 90 days after its last use, which is shown to about a day.
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:
 cassist-engine player unpair 12
 "
         );
+        list[0].name = "Synthetic phone".into();
+        list[0].used = false;
+        // The player never sends such a name.
+        list[1].name = "\u{1b}[2J".into();
+        let text = paired_text(&list, &[], NOW);
+        let lines: Vec<_> = text.lines().skip(2).collect();
+        assert_eq!(
+            lines[..3],
+            [
+                "ID  Access     Paired                           Last used        Ends               Name",
+                "12  setup      5 minutes ago (2026-12-22 UTC)   never            in 89 days         Synthetic phone",
+                "7   control    200 days ago (2026-06-05 UTC)    3 days ago       in 87 days",
+            ]
+        );
+        assert!(text.contains("\nEach device chose its name itself.\n"));
     }
 }

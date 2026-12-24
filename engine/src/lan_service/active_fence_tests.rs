@@ -132,6 +132,7 @@ fn stopped_run_closes_its_queued_listener_connection() {
         app: ws::Registry::default(),
         #[cfg(target_os = "linux")]
         pairings: None,
+        use_interval: USE_INTERVAL,
         fails: false.into(),
     });
     let runtime = tokio::runtime::Builder::new_current_thread()

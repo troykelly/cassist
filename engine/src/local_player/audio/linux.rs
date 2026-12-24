@@ -29,8 +29,8 @@ use super::{
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
     speakers::Speakers,
-    Config, Error, Folder, Format, Modes, Opener, Percent, QueueStatus, Repeat, Sink, State,
-    Status, Tags, Track,
+    Config, Error, Folder, Format, Modes, Opener, Origin, Percent, QueueStatus, Repeat, Sink,
+    State, Status, Tags, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -60,9 +60,9 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 const LEAST_ROUND: Duration = Duration::from_secs(1);
 /// Rendering may run ahead of its speed limit by this much, to fill buffers.
 const BURST: Duration = Duration::from_secs(1);
-/// An MP3 seek decodes everything before its target. Decoding is expected to
-/// manage at least this multiple of real time.
-const SEEK_DECODE_SPEED: u32 = 20;
+/// An MP3 seek reads everything before its target, which takes time on slow storage. It is
+/// expected to manage at least this multiple of real time.
+const SEEK_READ_SPEED: u32 = 20;
 /// Seven days: longer than any real track.
 pub(in crate::local_player) const MAX_POSITION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// `previous` later than this into a track goes back to its start.
@@ -141,7 +141,7 @@ impl Timing {
         if position_ms > 0 {
             limit += self.seek_allowance;
             if format == Format::Mp3 {
-                limit += Duration::from_millis(position_ms) / SEEK_DECODE_SPEED;
+                limit += Duration::from_millis(position_ms) / SEEK_READ_SPEED;
             }
         }
         limit.min(self.first_audio_limit)
@@ -990,11 +990,12 @@ impl Owner {
         // From here on, a failure only leaves the length unknown.
         self.measured = self.instances;
         if let Ok(file) = source.track.file.try_clone() {
-            self.spawn_measurer(file, source.track.format, self.instances);
+            let origin = source.track.origin.clone();
+            self.spawn_measurer(file, source.track.format, origin, self.instances);
         }
     }
 
-    fn spawn_measurer(&self, file: File, format: Format, instance: u64) {
+    fn spawn_measurer(&self, file: File, format: Format, origin: Option<Origin>, instance: u64) {
         let measuring = Measuring {
             slot: Some(Arc::clone(&self.measurers)),
             wake: Arc::clone(&self.wake),
@@ -1015,7 +1016,10 @@ impl Owner {
                 if let (Some(duration), Some(board)) = (duration, board.upgrade()) {
                     board.set_duration(instance, duration);
                 }
-                let tags = length::tags(&file, format);
+                let mut tags = length::tags(&file, format);
+                if let Some(origin) = origin {
+                    tags = origin.complete(tags);
+                }
                 if let Some(board) = board.upgrade() {
                     board.set_tags(instance, tags);
                 }

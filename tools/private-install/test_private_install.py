@@ -100,8 +100,8 @@ pairing_store_damaged pairing_store_in_use pairing_store_invalid_identity pairin
 pairing_store_unavailable pairing_store_unsafe_directory pairing_store_unsafe_file pairing_store_unsupported_version pairing_stored_clock_ahead
 pairing_capacity pairing_clock_ahead pairing_failed pairing_no_place pairing_save_failed
 pairing_save_invalid pairing_save_no_space pairing_save_too_large pairing_save_unknown
-clock_behind clock_not_set restart_needed save_failed storage_full
-storage_slow unsaved_removal owner_not_confirmed state_directory_not_closed lan_helpers_not_protected state_directory_entered state_directory_opened state_directory_not_ready lan_sound_not_direct
+certificate_renewing clock_behind clock_not_set restart_needed save_failed storage_full
+storage_slow unsaved_removal owner_not_confirmed state_directory_not_closed lan_helpers_not_protected state_directory_entered state_directory_opened state_directory_unclear state_directory_check_slow state_directory_not_ready not_first_setup pairing_now lan_sound_not_direct
 confirmation_unavailable lan_lock_unavailable
 decoder_limits output_limits lan_helpers_slow lan_helpers_unclear lan_key_unprotected
 backup_file_damaged backup_file_newer backup_file_unknown restore_key_exists restore_other_begun restore_pairings_present restore_unfinished
@@ -120,7 +120,11 @@ NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake
               # A command, and a field of the status.
               'volume',
               # How the player repeats.
-              'off', 'all', 'one'}
+              'off', 'all', 'one',
+              # The list of pairings: two rights, and one that nobody has used.
+              'control', 'setup', 'never',
+              # Why Home Assistant's page made a code, and a user's id that is not written.
+              'first', 'lost', 'unknown'}
 ENGINE = r'''#!/bin/sh
 # {label}
 [ "$*" = "player capabilities" ] && {{ echo '{{"schema":2}}'; exit 0; }}

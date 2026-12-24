@@ -17,7 +17,7 @@ use nix::{
     errno::Errno,
     fcntl::{fcntl, open, openat, renameat, AtFlags, FcntlArg, FdFlag, Flock, FlockArg, OFlag},
     sys::{
-        stat::{fchmod, fstat, fstatat, mkdirat, FileStat, Mode, SFlag},
+        stat::{self, fchmod, fstat, fstatat, mkdirat, FileStat, Mode, SFlag},
         statfs::{
             fstatfs, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC,
             TMPFS_MAGIC, XFS_SUPER_MAGIC,
@@ -52,7 +52,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use x509_parser::{parse_x509_certificate, time::ASN1Time};
 use zeroize::Zeroizing;
@@ -64,6 +64,8 @@ mod tests;
 /// PKCS#8 with the public key, which shows damage to either half.
 const KEY: &str = "key.der";
 const CERTIFICATE: &str = "certificate.der";
+/// The one before. If the clock was wrong when it was replaced, it can be the right one.
+const EARLIER: &str = "certificate.old";
 /// When the last backup was made. Only a help for the owner.
 const BACKED_UP: &str = "backup.time";
 /// Not `TEMPORARY`: the service can renew its certificate at the same moment.
@@ -78,13 +80,19 @@ const TEMPORARY: &str = "new.tmp";
 const MAX_FILE: usize = 8 * 1024;
 
 const DAY: i64 = 24 * 60 * 60;
-/// 1 January 2026. A clock before this was never set.
-const EARLIEST_CLOCK: i64 = 1_767_225_600;
-/// Allows for a device whose clock is behind.
-const BACKDATED: i64 = DAY;
-const LIFETIME: i64 = 3650 * DAY;
-/// Renewed at a start with less than this left: a running service cannot.
-const RENEW_BEFORE: i64 = 365 * DAY;
+/// A clock before this was never set.
+const EARLIEST_CLOCK: i64 = crate::BUILT as i64;
+/// The end of a certificate that was made with such a clock. It begins when the program
+/// was built, and is made again once the clock is right.
+const PROVISIONAL: i64 = EARLIEST_CLOCK + LIFETIME;
+/// Home Assistant stops for good if a certificate is not valid by its own clock, so
+/// allow for one that is behind, and for ours being ahead.
+const BACKDATED: i64 = 7 * DAY;
+const LIFETIME: i64 = 800 * DAY;
+/// Macs refuse a certificate that is valid for longer, in some browsers for good.
+const LONGEST: i64 = 825 * DAY;
+/// For the same reason as `BACKDATED`. Checked at a start, and while the service runs.
+const RENEW_BEFORE: i64 = 200 * DAY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -109,6 +117,10 @@ pub(super) enum Error {
     Clock,
     NoSpace,
     Unavailable(Errno),
+    /// This program could not be looked at, so nobody knows whether it is inside.
+    Unseen(Program, Errno),
+    /// There was not enough time to look at all programs. No program is to blame.
+    LookTooSlow,
     /// The cryptography failed, for example without random numbers.
     Failed,
     /// `player restore` was stopped before its end. Nothing is made until it is run
@@ -133,6 +145,8 @@ impl Error {
             Self::UnsafeDirectory => "identity_unsafe_directory",
             Self::NotClosed => "state_directory_not_closed",
             Self::Entered => "state_directory_entered",
+            Self::Unseen(..) => "state_directory_unclear",
+            Self::LookTooSlow => "state_directory_check_slow",
             Self::InUse => "identity_in_use",
             Self::UnsafeFile => "identity_unsafe_file",
             Self::KeyMissing => "identity_key_missing",
@@ -148,6 +162,38 @@ impl Error {
             Self::NotEmpty => "restore_folder_not_empty",
             Self::Pairings(category) => category,
         }
+    }
+}
+
+/// The name of another program, for the owner. It chose that itself, so only plain
+/// characters stay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Program([u8; 15]);
+
+impl Program {
+    const NONE: Self = Self([b' '; 15]);
+
+    fn of(process: &Path) -> Self {
+        let name = std::fs::read(process.join("comm")).unwrap_or_default();
+        let Self(mut plain) = Self::NONE;
+        for (place, byte) in plain.iter_mut().zip(name.trim_ascii()) {
+            let keeps = byte.is_ascii_alphanumeric() || b"-_.".contains(byte);
+            *place = if keeps { *byte } else { b'?' };
+        }
+        Self(plain)
+    }
+}
+
+impl std::fmt::Display for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = std::str::from_utf8(&self.0).unwrap_or_default().trim_end();
+        f.write_str(if name.is_empty() { "unknown" } else { name })
+    }
+}
+
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self}")
     }
 }
 
@@ -453,7 +499,6 @@ impl Folder {
                 if restore::is_marked(&self.pairings)? {
                     restore::unmark(&self.pairings, self.owner)?;
                 }
-                check_clock(now)?;
                 key
             }
             None => {
@@ -466,7 +511,6 @@ impl Folder {
                 {
                     return Err(Error::KeyMissing);
                 }
-                check_clock(now)?;
                 let key = Key::generate()?;
                 self.replace(KEY, &key.der)?;
                 key
@@ -475,18 +519,30 @@ impl Folder {
 
         let certificate = self.read(CERTIFICATE)?;
         let created = made || (certificate.is_none() && !self.has_pairings()?);
-        let current = certificate.and_then(|der| {
-            let until = usable_until(&der, &key, address, now)?;
-            Some((der, until))
+        // While the clock is surely or probably behind, the present one is used as it is.
+        let current = certificate.as_ref().and_then(|der| {
+            let from = begins(der)?;
+            let until = usable_until(der, &key, address, now.max(from))?;
+            if until < EARLIEST_CLOCK {
+                return None; // It has surely ended, whatever the clock says.
+            }
+            let is_behind = now < EARLIEST_CLOCK || now < from;
+            let is_enough = is_behind
+                || (until - now >= RENEW_BEFORE && until != PROVISIONAL && !is_too_long(der));
+            Some((der.clone(), is_enough))
         });
+        // The clock was behind when the present one was made, and is right again.
         let mut not_renewed = None;
+        let current = current.or_else(|| {
+            let der = self.earlier(certificate.as_ref(), &key, address, now)?;
+            // It is the right one, also if the disk cannot keep that now.
+            not_renewed = self.replace(CERTIFICATE, &der).err();
+            Some((der, true))
+        });
         let leaf = match current {
-            Some((der, until)) if until - now >= RENEW_BEFORE => der.to_vec(),
+            Some((der, true)) => der.to_vec(),
             current => {
-                let renewed = certify(&key, address, now).and_then(|der| {
-                    self.replace(CERTIFICATE, &der)?;
-                    Ok(der)
-                });
+                let renewed = self.certify_anew(certificate.as_ref(), &key, address, now);
                 match (renewed, current) {
                     (Ok(der), _) => der,
                     (Err(error), Some((der, _))) => {
@@ -503,6 +559,77 @@ impl Folder {
             created,
             not_renewed,
         })
+    }
+
+    /// Whether a running service has to get a new certificate, if the clock is right.
+    /// `validity` is that of the one in use. One that begins later than now was made
+    /// while the clock was ahead.
+    pub(super) fn is_due(validity: (i64, i64), now: u64) -> bool {
+        let (from, until) = validity;
+        i64::try_from(now).is_ok_and(|now| {
+            now >= EARLIEST_CLOCK
+                && (now < from || until - now < RENEW_BEFORE || until == PROVISIONAL)
+        })
+    }
+
+    /// Makes a certificate for the present time, whatever the old one says. Only if
+    /// `is_due` says so and the clock is surely right.
+    pub(super) fn renew(&self, address: IpAddr, now: u64) -> Result<Vec<u8>, Error> {
+        let now = i64::try_from(now).map_err(|_| Error::Clock)?;
+        let key = Key::parse(self.read(KEY)?.ok_or(Error::KeyMissing)?)?;
+        self.certify_anew(self.read(CERTIFICATE)?.as_ref(), &key, address, now)
+    }
+
+    /// Keeps the present certificate beside the new one.
+    fn certify_anew(
+        &self,
+        present: Option<&Zeroizing<Vec<u8>>>,
+        key: &Key,
+        address: IpAddr,
+        now: i64,
+    ) -> Result<Vec<u8>, Error> {
+        let new = certify(key, address, now)?;
+        if let Some(present) = present {
+            if lifetime(present, key, address).is_some() && !is_too_long(present) {
+                // Only a help, so a new one is made also without it.
+                let _ = self.replace(EARLIER, present);
+            }
+        }
+        self.replace(CERTIFICATE, &new)?;
+        Ok(new)
+    }
+
+    /// The certificate before the present one, if that has ended and this one is valid.
+    /// One that cannot be read is only a help that is missing.
+    fn earlier(
+        &self,
+        present: Option<&Zeroizing<Vec<u8>>>,
+        key: &Key,
+        address: IpAddr,
+        now: i64,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let (_, until) = lifetime(present?, key, address)?;
+        if now < EARLIEST_CLOCK || now <= until {
+            return None;
+        }
+        let earlier = self.read(EARLIER).ok()??;
+        usable_until(&earlier, key, address, now)?;
+        Some(earlier)
+    }
+
+    /// Whether `load` would make a new certificate for this address, because the present
+    /// one seems to have ended.
+    pub(super) fn has_ended(&self, address: IpAddr, now: u64) -> bool {
+        let (Ok(Some(key)), Ok(Some(der)), Ok(now)) =
+            (self.read(KEY), self.read(CERTIFICATE), i64::try_from(now))
+        else {
+            return false;
+        };
+        let Ok(key) = Key::parse(key) else {
+            return false;
+        };
+        lifetime(&der, &key, address).is_some_and(|(_, until)| until < now)
+            && self.earlier(Some(&der), &key, address, now).is_none()
     }
 
     /// The directory for the pairing store. Call `load` first: once there are
@@ -653,7 +780,7 @@ pub(super) struct Exported {
 
 /// The content of a private file of ours, with at most one byte more than
 /// allowed. Neither a key nor a certificate can be that long.
-fn read_private(
+pub(super) fn read_private(
     folder: &OwnedFd,
     name: &str,
     owner: u32,
@@ -693,7 +820,7 @@ fn read_private(
 
 /// Returns only once the new content would survive a power cut. After an
 /// error, the old or the new content is there, never a mixture.
-fn replace_private(
+pub(super) fn replace_private(
     folder: &OwnedFd,
     temporary: &str,
     name: &str,
@@ -923,99 +1050,272 @@ fn mounted_alone(line: &[u8]) -> Option<PathBuf> {
     Some(OsString::from_vec(path).into())
 }
 
-/// A process that is just being started has everything open for a moment, and does
-/// not count.
-fn someone_stays_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
-    for _ in 0..10 {
-        if !someone_is_in(inside)? {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Ok(true)
+/// Whether a line of `mountinfo` names another disk than all of `inside`. Never says so
+/// on btrfs, where files have other numbers than their mount.
+fn is_elsewhere(line: &[u8], inside: &HashSet<(u64, u64)>) -> bool {
+    let line = String::from_utf8_lossy(line);
+    let Some((mount, disk)) = line.split_once(" - ") else {
+        return false;
+    };
+    let device = mount.split(' ').nth(2).and_then(|numbers| {
+        let (major, minor) = numbers.split_once(':')?;
+        Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))
+    });
+    let is_other = |(major, minor)| {
+        let here = |&(device, _): &(u64, u64)| (stat::major(device), stat::minor(device));
+        !inside.iter().any(|place| here(place) == (major, minor))
+    };
+    !disk.starts_with("btrfs ") && device.is_some_and(is_other)
 }
 
-/// Whether any other process works in one of these places or has it open.
-fn someone_is_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
-    // It has ended, or this user may not look at it.
-    fn unless_hidden<T>(result: std::io::Result<T>) -> Result<Option<T>, Error> {
-        match result {
-            Ok(found) => Ok(Some(found)),
-            Err(error) => match errno(&error) {
-                Errno::ENOENT | Errno::ESRCH | Errno::EACCES | Errno::EPERM => Ok(None),
-                other => Err(other.into()),
-            },
+/// For all looks together. After that, nobody knows.
+const LOOK_LIMIT: Duration = Duration::from_secs(2);
+
+/// A process that is just being started has everything open for a moment, and does
+/// not count. Nor does one that cannot be looked at for a moment, for example because
+/// it changes what it has open. A failure that stays is a failure, and never "nobody".
+///
+/// What this cannot see: a program that is inside and starts itself again and again as
+/// another process, as one look that finds nobody is enough; one that moves what it has
+/// open between two numbers; and one in a removed folder that nobody may look into. All
+/// of them were inside before the folder was closed, and run as the same user.
+fn someone_stays_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
+    let until = Instant::now() + LOOK_LIMIT;
+    stays(10, Duration::from_millis(50), until, || {
+        someone_is_in(&processes()?, inside, until)
+    })
+}
+
+fn stays(
+    looks: usize,
+    pause: Duration,
+    until: Instant,
+    mut look: impl FnMut() -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    let mut last = look();
+    // All looks share their time, so on a busy computer the last one is normally cut off.
+    // Then what an earlier one found is the better reason. It is an error all the same:
+    // nobody knows whether that still holds.
+    let better = |known: Option<Error>, last: Result<bool, Error>| match last {
+        Ok(true) => Some(Error::Entered),
+        Err(error) if error != Error::LookTooSlow && known != Some(Error::Entered) => Some(error),
+        _ => known,
+    };
+    let mut known = better(None, last);
+    for _ in 1..looks {
+        if last == Ok(false) || Instant::now() + pause >= until {
+            break;
         }
+        std::thread::sleep(pause);
+        last = look();
+        known = better(known, last);
     }
-    let is_in = |link: PathBuf| -> Result<bool, Error> {
-        let found = unless_hidden(std::fs::metadata(link))?;
-        Ok(found.is_some_and(|found| inside.contains(&(found.dev(), found.ino()))))
+    match last {
+        Err(Error::LookTooSlow) => Err(known.unwrap_or(Error::LookTooSlow)),
+        last => last,
+    }
+}
+
+/// How often to look again at a descriptor that another program reuses meanwhile.
+const LOOKS: usize = 100;
+
+/// It has ended, or this user may not look at it.
+fn unless_hidden<T>(result: std::io::Result<T>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(error) => match errno(&error) {
+            Errno::ENOENT | Errno::ESRCH | Errno::EACCES | Errno::EPERM => Ok(None),
+            other => Err(other.into()),
+        },
+    }
+}
+
+/// What is in a folder of `/proc`. Nothing if it is hidden.
+fn list(folder: PathBuf) -> Result<Vec<PathBuf>, Error> {
+    let Some(entries) = unless_hidden(std::fs::read_dir(folder))? else {
+        return Ok(Vec::new());
     };
-    // Also one that was removed below such a place, which still leads back there.
-    let is_below = |mut link: PathBuf| -> Result<bool, Error> {
-        loop {
-            if is_in(link.clone())? {
-                return Ok(true);
-            }
-            link.push("..");
-            let parent = match std::fs::metadata(&link) {
-                // Not a folder.
-                Err(error) if errno(&error) == Errno::ENOTDIR => return Ok(false),
-                parent => unless_hidden(parent)?,
-            };
-            match parent {
-                Some(parent) if parent.nlink() == 0 => {}
-                Some(_) => return is_in(link),
-                None => return Ok(false),
-            }
-        }
-    };
-    let list = |folder: PathBuf| -> Result<Vec<PathBuf>, Error> {
-        let Some(entries) = unless_hidden(std::fs::read_dir(folder))? else {
-            return Ok(Vec::new());
-        };
-        let entries = entries.map(|entry| unless_hidden(entry.map(|entry| entry.path())));
-        entries.filter_map(Result::transpose).collect()
-    };
-    let own = std::process::id().to_string();
-    for process in list("/proc".into())? {
+    let entries = entries.map(|entry| unless_hidden(entry.map(|entry| entry.path())));
+    entries.filter_map(Result::transpose).collect()
+}
+
+fn all_processes() -> Result<Vec<PathBuf>, Error> {
+    let mut all = list("/proc".into())?;
+    all.retain(|process| {
         let name = process.file_name().and_then(|name| name.to_str());
-        let name = name.unwrap_or_default();
-        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
-            continue;
+        name.is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    Ok(all)
+}
+
+#[cfg(not(test))]
+use all_processes as processes;
+
+/// Only this one and those that it started, so that a test does not depend on what else
+/// runs on the computer.
+#[cfg(test)]
+fn processes() -> Result<Vec<PathBuf>, Error> {
+    let own = std::process::id().to_string();
+    let mut all = all_processes()?;
+    all.retain(|process| {
+        let stat = std::fs::read_to_string(process.join("stat")).unwrap_or_default();
+        let parent = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().nth(1));
+        process.ends_with(&own) || parent == Some(&own)
+    });
+    Ok(all)
+}
+
+/// Whether any of these processes works in one of these places or has it open.
+///
+/// One that cannot be looked at does not end this: it must not hide the others. Only if
+/// nobody was found, the first failure is the answer.
+fn someone_is_in(
+    processes: &[PathBuf],
+    inside: &HashSet<(u64, u64)>,
+    until: Instant,
+) -> Result<bool, Error> {
+    let mut failed = None;
+    for process in processes {
+        if Instant::now() >= until {
+            return Err(failed.unwrap_or(Error::LookTooSlow));
         }
-        // One of the folders or files can be mounted alone at another place. A
-        // process that has ended has no mounts, which is an error of its own.
-        let mounts = match std::fs::read(process.join("mountinfo")) {
-            Err(error) if errno(&error) == Errno::EINVAL => Vec::new(),
-            mounts => unless_hidden(mounts)?.unwrap_or_default(),
-        };
-        for place in mounts
-            .split(|byte| *byte == b'\n')
-            .filter_map(mounted_alone)
-        {
-            if is_in(process.join("root").join(place))? {
-                return Ok(true);
-            }
-        }
-        // What this process has open is meant to be.
-        if name == own {
-            continue;
-        }
-        // Each thread can have a working directory of its own.
-        for thread in list(process.join("task"))? {
-            if is_below(thread.join("cwd"))? || is_below(thread.join("root"))? {
-                return Ok(true);
-            }
-            // It can have files of its own too, and outlive the first thread.
-            for file in list(thread.join("fd"))? {
-                if is_below(file)? {
-                    return Ok(true);
-                }
+        match process_is_in(process, inside, until) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => {
+                failed.get_or_insert_with(|| blamed(process, error));
             }
         }
     }
-    Ok(false)
+    failed.map_or(Ok(false), Err)
+}
+
+/// Why this process could not be looked at. That our own time ran out is not its fault.
+/// `ETIMEDOUT` is something else: a network drive on which it has a file answered so.
+fn blamed(process: &Path, error: Error) -> Error {
+    match error {
+        Error::Unavailable(error) => Error::Unseen(Program::of(process), error),
+        other => other,
+    }
+}
+
+/// Like `someone_is_in`, a failure is the answer only if everything else was looked at.
+fn process_is_in(
+    process: &Path,
+    inside: &HashSet<(u64, u64)>,
+    until: Instant,
+) -> Result<bool, Error> {
+    let mut failed = None;
+    let mut keep = |error: Error| {
+        failed.get_or_insert(error);
+    };
+    // One of the folders or files can be mounted alone at another place. A
+    // process that has ended has no mounts, which is an error of its own.
+    let mounts = match std::fs::read(process.join("mountinfo")) {
+        Err(error) if errno(&error) == Errno::EINVAL => Vec::new(),
+        mounts => unless_hidden(mounts)
+            .unwrap_or_else(|error| {
+                keep(error);
+                None
+            })
+            .unwrap_or_default(),
+    };
+    for line in mounts.split(|byte| *byte == b'\n') {
+        let Some(place) = mounted_alone(line) else {
+            continue;
+        };
+        match unless_hidden(std::fs::metadata(process.join("root").join(place))) {
+            Ok(Some(found)) if inside.contains(&(found.dev(), found.ino())) => return Ok(true),
+            Ok(_) => {}
+            // Something else was mounted over it. That matters only if it can be ours.
+            Err(Error::Unavailable(Errno::ENOTDIR)) if is_elsewhere(line, inside) => {}
+            Err(error) => keep(error),
+        }
+    }
+    // What this process has open is meant to be.
+    if process.ends_with(std::process::id().to_string()) {
+        return failed.map_or(Ok(false), Err);
+    }
+    let threads = list(process.join("task")).unwrap_or_else(|error| {
+        keep(error);
+        Vec::new()
+    });
+    for thread in threads {
+        // Each thread can have a working directory of its own. It can have files of its
+        // own too, and outlive the first thread.
+        let files = list(thread.join("fd")).unwrap_or_else(|error| {
+            keep(error);
+            Vec::new()
+        });
+        for link in [thread.join("cwd"), thread.join("root")]
+            .into_iter()
+            .chain(files)
+        {
+            if Instant::now() >= until {
+                // Not `ETIMEDOUT`, which a network drive can answer by itself.
+                return Err(failed.unwrap_or(Error::LookTooSlow));
+            }
+            match leads_in(&link, inside) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => keep(error),
+            }
+        }
+    }
+    failed.map_or(Ok(false), Err)
+}
+
+/// Whether a link of `/proc` leads to one of these places, or to something that was
+/// removed below one, which still leads back there.
+///
+/// The other program can close what is there and open something else under the same
+/// number between two looks. Then this begins again, as nobody has looked at the new
+/// one yet. It opens nothing itself: another player would take that for a way in.
+fn leads_in(link: &Path, inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
+    until_it_holds_still(|| look(link.to_owned(), inside, |place| std::fs::metadata(place)))
+}
+
+/// Never "nobody" because nothing could be seen.
+fn until_it_holds_still(
+    mut look: impl FnMut() -> Result<Option<bool>, Error>,
+) -> Result<bool, Error> {
+    for _ in 0..LOOKS {
+        if let Some(answer) = look()? {
+            return Ok(answer);
+        }
+    }
+    Err(Errno::ENOTDIR.into())
+}
+
+/// `None` if a folder became something else meanwhile. Each place is looked up only
+/// once. Like every look at `/proc`, this can miss a program that moves what it has
+/// open from one number to another on purpose.
+fn look(
+    mut link: PathBuf,
+    inside: &HashSet<(u64, u64)>,
+    mut metadata: impl FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Option<bool>, Error> {
+    let mut here = unless_hidden(metadata(&link))?;
+    let mut removed = true;
+    while let Some(found) = here {
+        if inside.contains(&(found.dev(), found.ino())) {
+            return Ok(Some(true));
+        }
+        if !removed || !found.is_dir() {
+            break;
+        }
+        link.push("..");
+        here = match metadata(&link) {
+            Err(error) if errno(&error) == Errno::ENOTDIR => return Ok(None),
+            parent => unless_hidden(parent)?,
+        };
+        // Go on from a removed one only.
+        removed = here.as_ref().is_some_and(|parent| parent.nlink() == 0);
+    }
+    Ok(Some(false))
 }
 
 /// Opens both folders, and makes what may be made.
@@ -1104,13 +1404,6 @@ fn is_private(stat: &FileStat, kind: SFlag, mode: u32, owner: u32) -> bool {
         && stat.st_uid == owner
 }
 
-fn check_clock(now: i64) -> Result<(), Error> {
-    if now < EARLIEST_CLOCK {
-        return Err(Error::Clock);
-    }
-    Ok(())
-}
-
 /// An ECDSA P-256 key. No `Debug`, so that it cannot be printed.
 struct Key {
     pair: EcdsaKeyPair,
@@ -1171,7 +1464,12 @@ fn certify(key: &Key, address: IpAddr, now: i64) -> Result<Vec<u8>, Error> {
     let mut params = CertificateParams::new(names).map_err(|_| Error::Failed)?;
     params.distinguished_name = name;
     params.serial_number = Some(SerialNumber::from_slice(&serial));
-    params.not_before = time(now - BACKDATED)?;
+    // With a clock that was never set, it can only begin when the program was built.
+    let (from, now) = match now < EARLIEST_CLOCK {
+        true => (EARLIEST_CLOCK, EARLIEST_CLOCK),
+        false => (now - BACKDATED, now),
+    };
+    params.not_before = time(from)?;
     params.not_after = time(now.saturating_add(LIFETIME))?;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -1179,6 +1477,25 @@ fn certify(key: &Key, address: IpAddr, now: i64) -> Result<Vec<u8>, Error> {
     let der = certificate.der().to_vec();
     usable_until(&der, key, address, now).ok_or(Error::Failed)?;
     Ok(der)
+}
+
+fn begins(der: &[u8]) -> Option<i64> {
+    let (_, certificate) = parse_x509_certificate(der).ok()?;
+    Some(certificate.validity().not_before.timestamp())
+}
+
+/// When a certificate of this key, for this address, begins and ends.
+fn lifetime(der: &[u8], key: &Key, address: IpAddr) -> Option<(i64, i64)> {
+    let from = begins(der)?;
+    Some((from, usable_until(der, key, address, from)?))
+}
+
+/// As older players made it.
+fn is_too_long(der: &[u8]) -> bool {
+    parse_x509_certificate(der).is_ok_and(|(_, certificate)| {
+        let validity = certificate.validity();
+        validity.not_after.timestamp() - validity.not_before.timestamp() > LONGEST
+    })
 }
 
 /// The end of the certificate's validity, if it is undamaged, made with this

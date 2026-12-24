@@ -30,9 +30,33 @@ use std::{
     ffi::{OsStr, OsString},
     io::{self, Write},
     net::{IpAddr, SocketAddr},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
+use zeroize::Zeroizing;
+
+/// Reads a private file of this user, or nothing if there is none.
+pub(crate) fn read_private_file(
+    folder: &OwnedFd,
+    name: &str,
+    owner: u32,
+    most: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>, ()> {
+    let read = identity::read_private(folder, name, owner, most);
+    read.map_err(drop)
+}
+
+/// Returns only once the new content would survive a power cut.
+pub(crate) fn replace_private_file(
+    folder: &OwnedFd,
+    temporary: &str,
+    name: &str,
+    owner: u32,
+    bytes: &[u8],
+) -> Result<(), ()> {
+    identity::replace_private(folder, temporary, name, owner, bytes).map_err(drop)
+}
 
 const USAGE: &str = "invalid_arguments";
 
@@ -306,11 +330,11 @@ fn private_address(address: SocketAddr) -> Result<SocketAddr, &'static str> {
 
 /// A private directory for one unit test.
 #[cfg(test)]
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 #[cfg(test)]
 impl Scratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::below(&std::env::temp_dir())
     }
 

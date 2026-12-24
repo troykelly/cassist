@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Read-only access confined to one library directory opened at startup.
 
-use super::audio::{Folder, Format, Track, MAX_POSITION_MS};
+use super::{
+    audio::{Folder, Format, Origin, Track, MAX_POSITION_MS},
+    remote::title_of_track,
+    source::cache::{self, LABEL},
+};
 use nix::{
     errno::Errno,
     fcntl::{openat2, OFlag, OpenHow, ResolveFlag},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cmp::Ordering,
+    cmp,
     ffi::OsString,
     fs::File,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Entries examined per request, whether or not they are playable.
@@ -26,10 +31,32 @@ pub(super) const COPIES: &str = "/source/";
 pub(super) struct Library {
     root: File,
     /// What the source process copied. See `source::cache`.
-    copies: Option<File>,
+    copies: Option<Copies>,
     /// Tests hold this for writing to make every open hang.
     #[cfg(test)]
     pub(super) hang: tokio::sync::RwLock<()>,
+}
+
+/// Opened each time that it is needed, because it can be emptied, removed and made anew
+/// while the player runs: it is only a cache.
+struct Copies {
+    /// Of the library, resolved at the start. So its storage is not needed here.
+    root: Option<PathBuf>,
+    folder: PathBuf,
+    /// As it was found last.
+    missing: AtomicBool,
+}
+
+impl Copies {
+    fn open(&self) -> Option<File> {
+        let folder = self.folder.canonicalize().ok();
+        let apart = folder
+            .zip(self.root.as_ref())
+            .filter(|(folder, root)| !folder.starts_with(root) && !root.starts_with(folder));
+        let opened = apart.and_then(|(folder, _)| open_root(&folder).ok());
+        self.missing.store(opened.is_none(), Ordering::Relaxed);
+        opened
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -75,16 +102,24 @@ impl Library {
     }
 
     /// `root` is that of `open`. The copies must not be in it, where they could be
-    /// played without their lock.
-    pub(super) fn with_copies(mut self, root: &Path, folder: &Path) -> Result<Self, &'static str> {
-        const REFUSED: &str = "source_cache_unavailable";
-        let resolved = |path: &Path| path.canonicalize().map_err(|_| REFUSED);
-        let (root, copies) = (resolved(root)?, resolved(folder)?);
-        if copies.starts_with(&root) || root.starts_with(&copies) {
-            return Err(REFUSED);
-        }
-        self.copies = Some(open_root(folder).map_err(|_| REFUSED)?);
-        Ok(self)
+    /// played without their lock. Whatever is wrong with their folder only keeps them
+    /// from being played, for as long as it is so.
+    pub(super) fn with_copies(mut self, root: &Path, folder: &Path) -> Self {
+        let copies = Copies {
+            root: root.canonicalize().ok(),
+            folder: folder.to_owned(),
+            missing: AtomicBool::new(false),
+        };
+        copies.open();
+        self.copies = Some(copies);
+        self
+    }
+
+    /// Whether the folder of the copies could not be used when it was last needed. Never
+    /// waits for storage.
+    pub(super) fn copies_are_missing(&self) -> bool {
+        let copies = self.copies.as_ref();
+        copies.is_some_and(|copies| copies.missing.load(Ordering::Relaxed))
     }
 
     /// Finds a file or a folder to play. The files in a folder are not opened.
@@ -98,7 +133,7 @@ impl Library {
         let folder = if let Some(format) = format {
             let file = self.open_beneath(path, OFlag::O_NOCTTY)?;
             if !file.metadata().map_err(|_| "library_io")?.is_dir() {
-                return regular(file, format, path).map(Selection::Track);
+                return self.regular(file, format, path).map(Selection::Track);
             }
             file
         } else {
@@ -139,7 +174,7 @@ impl Library {
         if file.metadata().map_err(|_| "library_io")?.is_dir() {
             return Err("not_found");
         }
-        regular(file, format, path).map(Selection::Track)
+        self.regular(file, format, path).map(Selection::Track)
     }
 
     /// Folders and playable files of one folder, in playing order. The path is
@@ -157,7 +192,7 @@ impl Library {
     pub(super) fn track(&self, path: &str) -> Result<Track, &'static str> {
         check_path(path)?;
         let format = format_of(path).ok_or("unsupported_type")?;
-        regular(self.open_beneath(path, OFlag::O_NOCTTY)?, format, path)
+        self.regular(self.open_beneath(path, OFlag::O_NOCTTY)?, format, path)
     }
 
     pub(super) fn list(&self, path: Option<&str>) -> Result<Listing, &'static str> {
@@ -171,6 +206,29 @@ impl Library {
             .sort_unstable_by(|left, right| left.name.cmp(&right.name));
         listing.limit();
         Ok(listing)
+    }
+
+    fn regular(&self, file: File, format: Format, path: &str) -> Result<Track, &'static str> {
+        if !file.metadata().map_err(|_| "library_io")?.is_file() {
+            return Err("not_a_regular_file");
+        }
+        Ok(Track {
+            file,
+            format,
+            label: path.to_owned(),
+            origin: self.origin(path),
+        })
+    }
+
+    /// Nothing depends on it, so whatever is wrong with it only leaves it out.
+    fn origin(&self, path: &str) -> Option<Origin> {
+        let (copy, _) = path.rsplit_once('/').filter(|_| path.starts_with(COPIES))?;
+        let label = self.open_beneath(&format!("{copy}/{LABEL}"), OFlag::O_NOCTTY);
+        let label = label.ok()?;
+        if !label.metadata().ok()?.is_file() {
+            return None;
+        }
+        cache::origin(label, title_of_track(path))
     }
 
     fn open_beneath(&self, path: &str, extra: OFlag) -> Result<File, &'static str> {
@@ -189,8 +247,8 @@ impl Library {
                     | ResolveFlag::RESOLVE_NO_MAGICLINKS,
             );
         if let Some(path) = path.strip_prefix(COPIES) {
-            let copies = self.copies.as_ref().ok_or(Errno::ENOENT)?;
-            return openat2(copies, path, how).map(File::from);
+            let copies = self.copies.as_ref().and_then(Copies::open);
+            return openat2(copies.ok_or(Errno::ENOENT)?, path, how).map(File::from);
         }
         openat2(&self.root, path, how).map(File::from)
     }
@@ -241,17 +299,6 @@ impl Folder {
         };
         self.start = start.filter(fits).unwrap_or_default();
     }
-}
-
-fn regular(file: File, format: Format, path: &str) -> Result<Track, &'static str> {
-    if !file.metadata().map_err(|_| "library_io")?.is_file() {
-        return Err("not_a_regular_file");
-    }
-    Ok(Track {
-        file,
-        format,
-        label: path.to_owned(),
-    })
 }
 
 fn category(error: Errno) -> &'static str {
@@ -327,7 +374,7 @@ impl Listing {
 /// Compares names as people do: runs of ASCII digits by value, so `2` comes
 /// before `10`, and letters without regard to case. Names that differ only in
 /// case or leading zeros fall back to the order of their bytes.
-pub(super) fn natural_order(left: &str, right: &str) -> Ordering {
+pub(super) fn natural_order(left: &str, right: &str) -> cmp::Ordering {
     let digits = |text: &str| {
         text.bytes()
             .take_while(|byte| byte.is_ascii_digit())
@@ -393,6 +440,8 @@ fn format_of(path: &str) -> Option<Format> {
         ("flac", Format::Flac),
         ("mp3", Format::Mp3),
         ("m4a", Format::Mp4),
+        // The same container. Audio books have this name.
+        ("m4b", Format::Mp4),
         ("aac", Format::Aac),
         ("wav", Format::Wav),
     ]
@@ -455,7 +504,7 @@ mod tests {
         assert_eq!(found(&without, "/source/book"), Err("not_found"));
         assert_eq!(found(&without, "source"), Ok(()));
 
-        let library = without.with_copies(&root, &copies).unwrap();
+        let library = without.with_copies(&root, &copies);
         assert_eq!(found(&library, "/source/book"), Ok(()));
         assert_eq!(found(&library, "/source/book/1.flac"), Ok(()));
         for path in [
@@ -489,14 +538,95 @@ mod tests {
     }
 
     #[test]
+    fn a_file_of_a_copy_knows_its_book() {
+        let scratch = Scratch::new();
+        let (root, copies) = (scratch.0.join("library"), scratch.0.join("copies"));
+        for folder in [&root, &copies.join("book")] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("1 one.flac"), "").unwrap();
+        }
+        let library = Library::open(&root).unwrap();
+        let library = library.with_copies(&root, &copies);
+        let origin = |path: &str| {
+            let origin = library.track(path).ok().unwrap().origin?;
+            Some((origin.title, origin.is_episode, origin.part))
+        };
+        let copied = |label: &str| {
+            fs::write(copies.join("book").join(LABEL), label).unwrap();
+            origin("/source/book/1 one.flac")
+        };
+        // One from an older version has no label.
+        assert_eq!(origin("/source/book/1 one.flac"), None);
+        let label = |title: &str, episode: &str, files: &str| {
+            format!(r#"{{"item":"i","episode":{episode},"title":"{title}","files":[{files}]}}"#)
+        };
+        let (one, two) = (r#"["1","one"]"#, r#"["1","one"],["2","two"]"#);
+        assert_eq!(
+            copied(&label("A Book", "null", two)),
+            Some(("A Book".into(), false, Some("one".into())))
+        );
+        assert_eq!(
+            copied(&label("A Book", "null", one)),
+            Some(("A Book".into(), false, None))
+        );
+        assert_eq!(
+            copied(&label("A Talk", r#""e1""#, one)),
+            Some(("A Talk".into(), true, None))
+        );
+        // The server had no title for it, or the label is damaged.
+        assert_eq!(copied(&label("Untitled", "null", one)), None);
+        assert_eq!(copied("{"), None);
+        fs::remove_file(copies.join("book").join(LABEL)).unwrap();
+        // Nor one that lies elsewhere.
+        let good = label("A Book", "null", one);
+        fs::write(scratch.0.join("elsewhere"), &good).unwrap();
+        symlink("../../elsewhere", copies.join("book").join(LABEL)).unwrap();
+        assert_eq!(origin("/source/book/1 one.flac"), None);
+        fs::remove_file(copies.join("book").join(LABEL)).unwrap();
+        assert!(copied(&good).is_some());
+        let long = label(&"x".repeat(MAX_NAME + 1), "null", one);
+        assert_eq!(copied(&long), None);
+        // Music of the owner has none, whatever lies beside it.
+        fs::create_dir(root.join("book")).unwrap();
+        fs::write(root.join("book/1 one.flac"), "").unwrap();
+        fs::write(root.join("book").join(LABEL), &good).unwrap();
+        assert_eq!(origin("book/1 one.flac"), None);
+    }
+
+    /// Somebody can empty a cache at any time.
+    #[test]
+    fn a_folder_of_copies_can_go_and_come_back() {
+        let scratch = Scratch::new();
+        let (root, copies) = (scratch.0.join("library"), scratch.0.join("copies"));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("own.flac"), "").unwrap();
+        let library = Library::open(&root).unwrap().with_copies(&root, &copies);
+        let found = |path: &str| (library.select(path).err(), library.copies_are_missing());
+        for _ in 0..2 {
+            assert_eq!(found("/source/book"), (Some("not_found"), true));
+            assert_eq!(found("own.flac").0, None);
+            fs::create_dir_all(copies.join("book")).unwrap();
+            fs::write(copies.join("book/1.flac"), "").unwrap();
+            assert_eq!(found("/source/book"), (None, false));
+            fs::remove_dir_all(&copies).unwrap();
+        }
+        // It may not be replaced by a way into the library either.
+        symlink(&root, &copies).unwrap();
+        assert_eq!(found("/source/own.flac"), (Some("not_found"), true));
+    }
+
+    #[test]
     fn copies_inside_the_library_are_refused() {
         let scratch = Scratch::new();
         let inside = scratch.0.join("library/copies");
         fs::create_dir_all(&inside).unwrap();
         let root = scratch.0.join("library");
         for (root, copies) in [(&root, &inside), (&root, &root), (&inside, &root)] {
-            let library = Library::open(root).unwrap();
-            assert!(library.with_copies(root, copies).is_err());
+            fs::create_dir_all(copies.join("book")).unwrap();
+            fs::write(copies.join("book/1.flac"), "").unwrap();
+            let library = Library::open(root).unwrap().with_copies(root, copies);
+            assert!(library.copies_are_missing());
+            assert_eq!(library.select("/source/book").err(), Some("not_found"));
         }
     }
 

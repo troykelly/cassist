@@ -2,10 +2,11 @@
 
 use super::{
     http::{PairingRequest, Problem},
-    ws, Identity, LocalService, PlayerLink, State, CONNECTION_DEADLINE,
+    ws, Identity, LocalService, PlayerLink, State, WebName, CONNECTION_DEADLINE,
 };
 use crate::lan::{
-    ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,
+    AccessReason, AccessRefused, AccessState, BrowserCode, ClockSample, CodeFrom, CodeRefused,
+    ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore, Permission,
     RedeemError, Revocation, StoreError,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -30,7 +31,7 @@ use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Redemptions that may wait for the disk at once. A disk that hangs keeps this
 /// many threads, and the connections stay free for everything else.
@@ -189,9 +190,14 @@ pub(super) struct Pairings {
     failed_pairing: Mutex<Option<RedeemError>>,
     /// Told while the certificate is not valid by the clock.
     unfit: Notify,
+    /// The certificate begins later than now, although the clock can be right.
+    early: Notify,
     /// Tests set this, as they cannot change the clock.
     #[cfg(test)]
     pretend_unfit: std::sync::atomic::AtomicBool,
+    /// How long the thread of a pairing goes on after its result is known.
+    #[cfg(test)]
+    stays: Mutex<Duration>,
 }
 
 /// Called with the regular maintenance. Requests are refused while the
@@ -201,6 +207,14 @@ pub(super) fn check_certificate(state: &State) {
     if let Some(pairings) = &state.pairings {
         if !pairings.certificate_fits(state) {
             pairings.unfit.notify_one();
+        }
+        let from = state.identity.validity().0;
+        let is_early = ClockSample::now().is_ok_and(|now| {
+            now.unix_seconds >= crate::BUILT
+                && i64::try_from(now.unix_seconds).is_ok_and(|now| now < from)
+        });
+        if is_early {
+            pairings.early.notify_one();
         }
     }
 }
@@ -219,7 +233,10 @@ impl Pairings {
 
     fn note_pairing(&self, result: Result<(), RedeemError>) {
         // This one is about the request, not about the player.
-        if result == Err(PairingError::InvalidGrant.into()) {
+        if matches!(
+            result,
+            Err(RedeemError::Pairing(PairingError::InvalidGrant) | RedeemError::WouldShrink)
+        ) {
             return;
         }
         *self
@@ -272,7 +289,18 @@ pub(super) async fn redeem(
     state: &Arc<State>,
     request: &Arc<PairingRequest>,
 ) -> Result<(), Problem> {
-    let mut result = start_or_join(state, request)?;
+    let mut result = match start_or_join(state, request) {
+        // 429 promises that the code was not used. An earlier attempt with it may have
+        // ended just now, after the caller had looked. Then the caller looks again.
+        Err(Problem::RateLimited)
+            if !state
+                .authority()?
+                .is_waiting(&request.grant, request.browser.is_some()) =>
+        {
+            return Ok(())
+        }
+        started => started?,
+    };
     let result = match timeout(REDEEM_WAIT, result.wait_for(Option::is_some)).await {
         Ok(Ok(result)) => *result,
         _ => None,
@@ -292,7 +320,12 @@ fn start_or_join(
         .saves
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    saves.retain(|save| save.strong_count() > 0);
+    // One that has ended goes away a moment later. Nobody may join it any more: its result
+    // is not that of a new try.
+    saves.retain(|save| {
+        let save = save.upgrade();
+        save.is_some_and(|save| save.result.borrow().is_none())
+    });
     let grant = request.grant.expose().as_bytes();
     let same = |save: &Arc<Save>| bool::from(save.request.grant.expose().as_bytes().ct_eq(grant));
     if let Some(save) = saves.iter().filter_map(Weak::upgrade).find(same) {
@@ -310,10 +343,20 @@ fn start_or_join(
             ClockSample::now,
             &save.request.grant,
             &save.request.retry_nonce,
+            &save.request.introduction,
+            save.request.browser.as_ref(),
         );
+        let browser = save.request.browser.as_ref();
+        if redeemed.is_ok() && browser.is_some_and(|browser| browser.replaces.is_some()) {
+            if let Ok(authority) = state.authority() {
+                close_sockets(state, &authority);
+            }
+        }
         let redeemed = redeemed.map(drop);
         pairings.note_pairing(redeemed);
         save.result.send_replace(Some(redeemed));
+        #[cfg(test)]
+        thread::sleep(*pairings.stays.lock().unwrap());
     })?;
     saves.push(entry);
     Ok(result)
@@ -323,9 +366,11 @@ impl From<RedeemError> for Problem {
     fn from(error: RedeemError) -> Self {
         match error {
             RedeemError::Pairing(error) => error.into(),
-            RedeemError::NoPlace => Self::RateLimited,
+            RedeemError::WouldShrink => Self::WouldShrink,
+            RedeemError::NoPlace => Self::NoPlace,
             // Never 401 or 403: the grant is still good.
-            RedeemError::NotSaved(_) | RedeemError::ClockBehind => Self::Unavailable,
+            RedeemError::NotSaved(_) => Self::NotSaved,
+            RedeemError::ClockBehind => Self::Unavailable,
         }
     }
 }
@@ -456,9 +501,16 @@ impl LocalService {
         directory: OwnedFd,
         player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
-        Self::start_stored(address, origin, leaf, key, directory, player, |_| {
-            TcpListener::bind(address)
-        })
+        Self::start_stored(
+            address,
+            origin,
+            leaf,
+            key,
+            directory,
+            player,
+            Arc::default(),
+            |_| TcpListener::bind(address),
+        )
     }
 
     /// Like `bind_with_pairings`, on a listener that is already open, such as
@@ -472,15 +524,26 @@ impl LocalService {
         player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
         let address = listener.local_addr()?;
-        Self::start_stored(address, origin, leaf, key, directory, player, |_| {
-            Ok(listener)
-        })
+        Self::start_stored(
+            address,
+            origin,
+            leaf,
+            key,
+            directory,
+            player,
+            Arc::default(),
+            |_| Ok(listener),
+        )
     }
 
     /// Opens the store, and only then asks for the listener on `address`. So
     /// its owner can use it until the disk has answered. `listener` is told
     /// what `PairingStore::moved_with` says. The new origin is saved by then, so
     /// no later start says it again.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each has its own type and meaning"
+    )]
     pub(crate) fn start_stored(
         address: SocketAddr,
         origin: &str,
@@ -488,10 +551,11 @@ impl LocalService {
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
         player: Option<&PlayerLink>,
+        web: Arc<WebName>,
         listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
-        let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
+        let (identity, tls) = Identity::configure_with(address, origin, leaf, &key, web)?;
         let state = open(identity, directory, given(player))?;
         let pairings = state.pairings.as_ref();
         let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());
@@ -513,6 +577,15 @@ impl LocalService {
         }
     }
 
+    /// Returns once the certificate begins later than now: it was made while the clock
+    /// was ahead, and devices refuse it. That can take a second to notice.
+    pub(crate) async fn certificate_early(&self) {
+        match &self.state.pairings {
+            Some(pairings) => pairings.early.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn pretend_certificate_unfit(&self) {
         let pairings = self.state.pairings.as_ref().unwrap();
@@ -524,6 +597,58 @@ impl LocalService {
     /// code: the device would be paired, and could do nothing.
     pub(crate) fn offers_player(&self) -> bool {
         self.state.local_player.has_player()
+    }
+
+    /// Trusted process owner only. Makes the short code for one browser, and ends the
+    /// browser code before it. With `only_first`, only if there never was a pairing.
+    pub(crate) fn issue_browser_code(
+        &self,
+        permission: Permission,
+        only_first: bool,
+    ) -> Result<BrowserCode, CodeRefused> {
+        let mut authority = self.state.authority()?;
+        let now = self.may_issue()?;
+        let from = CodeFrom::Engine;
+        let code = authority.issue_browser_code(now, permission, from, only_first)?;
+        Ok(self.give(&mut authority, code)?)
+    }
+
+    /// Hands a new code out, unless the service ends just now.
+    fn give(
+        &self,
+        authority: &mut LanAuthority,
+        code: BrowserCode,
+    ) -> Result<BrowserCode, PairingError> {
+        let id = code.id;
+        let given = self.with_owner_release(|| code);
+        if given.is_none() {
+            authority.revoke_grant_immediately(id);
+        }
+        given.ok_or(PairingError::Unavailable)
+    }
+
+    /// Whether a client was ever paired here, also if it is gone. Never waits for the
+    /// disk.
+    pub(crate) fn ever_paired(&self) -> Result<bool, PairingError> {
+        Ok(self.state.authority()?.ever_paired())
+    }
+
+    /// For the page for administrators in Home Assistant. Never waits for the disk.
+    pub(crate) fn access(&self) -> Result<AccessState, PairingError> {
+        let mut authority = self.state.authority()?;
+        let now = self.may_issue()?;
+        authority.access(now)
+    }
+
+    /// The code that this page shows. The reason is checked in the same step.
+    pub(crate) fn issue_access_code(
+        &self,
+        reason: AccessReason,
+    ) -> Result<BrowserCode, AccessRefused> {
+        let mut authority = self.state.authority()?;
+        let now = self.may_issue()?;
+        let code = authority.issue_access_code(now, reason)?;
+        Ok(self.give(&mut authority, code)?)
     }
 
     /// The highest number that a pairing was ever given, or 0. Lower ones that
@@ -743,8 +868,11 @@ fn open(
         saves: Mutex::default(),
         failed_pairing: Mutex::default(),
         unfit: Notify::new(),
+        early: Notify::new(),
         #[cfg(test)]
         pretend_unfit: false.into(),
+        #[cfg(test)]
+        stays: Mutex::default(),
     });
     Ok(Arc::new(state))
 }

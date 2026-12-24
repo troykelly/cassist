@@ -16,6 +16,7 @@ import subprocess
 import tarfile
 import tempfile
 import textwrap
+import time
 
 from release.ha_integration import require, write_new
 from release.rights.engine import TARGETS, canonical, collect, committed_input, notice_text, require_clean
@@ -61,8 +62,9 @@ def start_file(package, folder):
     write_new(folder / "Scrt1.o", data)
 
 
-def build_command(target, target_dir, map_file, start_folder):
-    return ["cargo", "rustc", "--locked", "--offline", "--release", "--package", "cassist-engine",
+def build_command(target, target_dir, map_file, start_folder, built):
+    """`built` is the time of the commit, never that of the build, so it does not make two builds differ."""
+    return ["env", f"CASSIST_BUILT={built}", "cargo", "rustc", "--locked", "--offline", "--release", "--package", "cassist-engine",
             "--bin", "cassist-engine", "--target", target, "--target-dir", str(target_dir),
             "--", *(["-C", f"link-arg=-B{start_folder}"] if target == ARM64 else []),
             "-C", f"link-arg=-Wl,-Map={map_file}"]
@@ -197,12 +199,16 @@ def main():
         require(libc == LIBC_DEV, "another version of libc6-dev than the notices name")
         cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
         sbom, licence, texts = collect(root, args.commit, args.target, cargo_home)
-        sbom["build"] = build_command(args.target, "<folder>", "<file>", "<folder with Scrt1.o of glibc 2.41>")
+        built = int(subprocess.check_output(["git", "--no-replace-objects", "show", "-s", "--format=%ct", args.commit],
+                                            cwd=root, text=True))
+        # The engine takes no time before this one as right.
+        require(built <= time.time(), "the commit is from the future")
+        sbom["build"] = build_command(args.target, "<folder>", "<file>", "<folder with Scrt1.o of glibc 2.41>", built)
         with tempfile.TemporaryDirectory() as scratch:
             target_dir, map_file, start_folder = (Path(scratch, name) for name in ("target", "map", "start"))
             if args.target == ARM64:
                 start_file(args.start_package, start_folder)
-            subprocess.run(build_command(args.target, target_dir, map_file, start_folder), cwd=root, check=True)
+            subprocess.run(build_command(args.target, target_dir, map_file, start_folder, built), cwd=root, check=True)
             own, std = linked(map_file.read_text(), *([f"{start_folder}/Scrt1.o"] if args.target == ARM64 else []))
             program = target_dir / args.target / "release/cassist-engine"
             glibc = newest_glibc(subprocess.run(["readelf", "--version-info", "--wide", program], check=True,

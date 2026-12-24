@@ -5,12 +5,15 @@
 //! handle. Authenticate the operator and out-of-band handoff before calling it.
 
 mod accept;
+#[cfg(target_os = "linux")]
+mod browser;
 mod http;
 mod identity;
 mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
+mod plain_http;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
 mod player;
 mod sessions;
@@ -27,12 +30,15 @@ use crate::lan::{
     LanAuthority, Operation, PairingError, Permission,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+pub(crate) use identity::is_web_name;
+pub use identity::WebName;
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
 #[cfg(target_os = "linux")]
 pub use pairing::{
     PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
     ShutdownSaveError,
 };
+pub use plain_http::{Challenge, PlainHttp};
 #[cfg(target_os = "linux")]
 pub use player::remote::PlayerLink;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -62,6 +68,13 @@ const SHORT_CONNECTIONS: usize = 8;
 const MAX_CONNECTIONS: usize = ws::MAX_SOCKETS + SHORT_CONNECTIONS;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
+/// How often an open connection counts as a use of its pairing. Requests count by
+/// themselves, so this is only for a client that watches and says nothing.
+const USE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const _: () = assert!(
+    USE_INTERVAL.as_secs() * 24 <= crate::lan::USE_UNSAVED_SECS,
+    "an open connection must count on every day"
+);
 
 /// Check a staged public listener identity without binding, a wall-clock check,
 /// or private-key access. The active service independently validates all live
@@ -85,6 +98,11 @@ pub fn validate_public_identity(
 #[allow(deprecated, reason = "classical TLS 1.2 and 1.3 per the v1 contract")]
 fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[cfg(test)]
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    tls_provider()
 }
 
 /// Owns the listener and the process-local authority. Not a cloneable or remotely
@@ -163,6 +181,8 @@ struct State {
     /// Set if player controllers are stored. Otherwise all state is in memory.
     #[cfg(target_os = "linux")]
     pairings: Option<pairing::Pairings>,
+    /// `USE_INTERVAL`, or less in a test.
+    use_interval: Duration,
     /// Tests set this to end the worker with an error.
     #[cfg(test)]
     fails: std::sync::atomic::AtomicBool,
@@ -214,6 +234,7 @@ impl State {
             output_wake,
             #[cfg(target_os = "linux")]
             pairings: None,
+            use_interval: USE_INTERVAL,
             #[cfg(test)]
             fails: false.into(),
         })
@@ -295,6 +316,20 @@ impl State {
                 }
                 true
             }
+        }
+    }
+
+    /// The registry is locked after the authority, as everywhere. The clock is read
+    /// only once that is locked: a sample from before could be older than one that
+    /// the authority has seen meanwhile, and it takes that for a broken clock.
+    fn count_open_connections(&self, sample: impl FnOnce() -> Result<ClockSample, PairingError>) {
+        let Ok(mut authority) = self.authority() else {
+            return;
+        };
+        let Ok(now) = sample() else { return };
+        if self.identity.valid_at(now.unix_seconds) && authority.maintain(now).is_ok() {
+            self.app
+                .each_open(|id, revision| authority.use_binding(id, revision));
         }
     }
 
@@ -543,6 +578,44 @@ impl LocalService {
         self.address
     }
 
+    /// Every `Host` that this service answers to now. It can change while it runs.
+    pub fn authorities(&self) -> Vec<String> {
+        self.state.identity.authorities()
+    }
+
+    /// Shows another certificate of the same key from the next handshake on. Open
+    /// connections go on, and paired devices notice nothing.
+    pub fn renew_certificate(&self, leaf: CertificateDer<'static>) -> io::Result<()> {
+        self.state.identity.renew(leaf)
+    }
+
+    /// When the certificate for paired devices begins and ends, in Unix seconds.
+    pub fn certificate_validity(&self) -> (i64, i64) {
+        self.state.identity.validity()
+    }
+
+    /// Its SHA-256, as browsers show it.
+    pub fn certificate_fingerprint(&self) -> Option<String> {
+        self.state.identity.fingerprint()
+    }
+
+    /// Whether paired devices get exactly this certificate.
+    pub fn shows_certificate(&self, leaf: &CertificateDer<'_>) -> bool {
+        self.state.identity.is_shown(leaf)
+    }
+
+    /// The present time, if a code can be used now. Call it with the authority locked.
+    fn may_issue(&self) -> Result<ClockSample, PairingError> {
+        let now = ClockSample::now()?;
+        if self.is_terminated()
+            || self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+            || !self.state.identity.valid_at(now.unix_seconds)
+        {
+            return Err(PairingError::Unavailable);
+        }
+        Ok(now)
+    }
+
     /// Trusted process owner only. The caller must authenticate the envelope as
     /// a unit with a handoff independent of this TCP listener and discovery.
     pub fn issue_grant(
@@ -551,13 +624,7 @@ impl LocalService {
         acl: AccessList,
     ) -> Result<PairingHandoff, PairingError> {
         let mut authority = self.state.authority()?;
-        let now = ClockSample::now()?;
-        if self.is_terminated()
-            || self.worker.as_ref().is_none_or(JoinHandle::is_finished)
-            || !self.state.identity.valid_at(now.unix_seconds)
-        {
-            return Err(PairingError::Unavailable);
-        }
+        let now = self.may_issue()?;
         let grant = authority.issue(now, permission, acl)?;
         let envelope = Envelope {
             version: 1,
@@ -745,6 +812,7 @@ async fn run(
     let mut admissions = Admissions::new();
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut next_use = Instant::now();
     let mut expiry = state.output_deadline();
     loop {
         let now = Instant::now();
@@ -761,6 +829,11 @@ async fn run(
                 }
                 if state.maintain_authority(false) {
                     expiry = state.output_deadline();
+                }
+                // No timer of its own: this one wakes anyway.
+                if now >= next_use {
+                    next_use = now + state.use_interval;
+                    state.count_open_connections(ClockSample::now);
                 }
             },
             _ = async { match expiry {

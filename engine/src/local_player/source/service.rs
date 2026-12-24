@@ -9,7 +9,7 @@ use super::{
     cache::{self, Cache, Label},
     episodes, explain, items, libraries, plain,
     shelf::{self, Rows},
-    Problem, INTERNAL, USAGE,
+    Problem, INTERNAL, TOO_SLOW, USAGE,
 };
 use crate::{
     audiobookshelf::{Client, Error, Id, Originals, Target, Track},
@@ -24,7 +24,15 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     borrow::Cow,
     cell::Cell,
+    ffi::OsStr,
     fs::File,
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    },
     path::PathBuf,
     sync::PoisonError,
     time::{Duration, Instant},
@@ -42,7 +50,7 @@ const SOCKET: &str = "source.sock";
 const MAX_CONNECTIONS: usize = 8;
 
 const RUNNING: Problem = "A source service is running already.";
-const NOT_RUNNING: Problem = "\
+pub(super) const NOT_RUNNING: Problem = "\
 No source service is running for this user. Start one with \"player source serve\",
 or name the account with --account.";
 const ENDED: Problem = "\
@@ -52,6 +60,8 @@ version than this command. Restart it.";
 const DEVICE_LIMIT: Duration = Duration::from_secs(3);
 /// The part of it for others who ask the server.
 const ASKING_LIMIT: Duration = Duration::from_secs(1);
+/// For whoever asks how things are, and does not want to wait long.
+const CHECK_LIMIT: Duration = Duration::from_secs(5);
 /// While somebody follows a copy.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 pub(super) const UNREACHABLE: shelf::Refusal = "source_unavailable";
@@ -62,6 +72,8 @@ const COPYING: Problem = "Another copy is being made. Wait until it is done.";
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum Request {
+    /// Whether the server can be reached and accepts the key. Names nothing.
+    Check {},
     Libraries {},
     Items {
         library: String,
@@ -168,6 +180,8 @@ impl Place {
 /// Runs until it is dropped, which ends every copy.
 pub(super) async fn run(client: &Client, cache: Cache, place: Place) -> Result<String, Problem> {
     let socket = Socket::bind(place.socket.clone()).map_err(|_| NO_RUNTIME)?;
+    // The key was read before, so a player may start now.
+    tell_systemd();
     let (begin, mut begun) = mpsc::channel(1);
     let service = Service {
         client,
@@ -195,6 +209,24 @@ pub(super) async fn run(client: &Client, cache: Cache, place: Place) -> Result<S
             Some(()) = copies.next() => {}
         }
     }
+}
+
+/// If this runs as a service of the type `notify`. Nobody else needs it.
+fn tell_systemd() {
+    let Some(name) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let address = match name.as_bytes() {
+        [b'@', name @ ..] => SocketAddr::from_abstract_name(name),
+        path => SocketAddr::from_pathname(OsStr::from_bytes(path)),
+    };
+    // If this fails, systemd gives up by itself after a while, and says so.
+    let _ = address.and_then(|address| {
+        let socket = UnixDatagram::unbound()?;
+        // It never waits here, whoever listens there.
+        socket.set_nonblocking(true)?;
+        socket.send_to_addr(b"READY=1", &address)
+    });
 }
 
 impl Service<'_> {
@@ -435,8 +467,19 @@ impl Service<'_> {
                 self.ready(&path, begin).await.unwrap_or_else(refused)
             }
             Request::Copy { item, episode } => Answer::Copy(self.copy_now(item, episode).await?),
+            Request::Check {} => Answer::Text(self.check().await?),
             request => Answer::Text(self.text(request).await?),
         })
+    }
+
+    async fn check(&self) -> Result<String, Problem> {
+        let answer = timeout(CHECK_LIMIT, async {
+            let _asking = self.asking.lock().await;
+            self.client.libraries().await
+        });
+        let answer = answer.await.map_err(|_| TOO_SLOW)?;
+        answer.map_err(explain)?;
+        Ok("The server answers and accepts the API key.\n".to_owned())
     }
 
     async fn text(&self, request: Request) -> Result<String, Problem> {
@@ -446,7 +489,8 @@ impl Service<'_> {
             Request::Libraries {} => libraries(self.client).await,
             Request::Items { library, page } => items(self.client, &id(&library)?, page).await,
             Request::Episodes { podcast } => episodes(self.client, &id(&podcast)?).await,
-            Request::Copy { .. }
+            Request::Check {}
+            | Request::Copy { .. }
             | Request::Browse { .. }
             | Request::Ready { .. }
             | Request::Follow { .. } => Err(INTERNAL),
@@ -508,7 +552,9 @@ async fn read_line<T: DeserializeOwned>(
 }
 
 pub(super) fn ask(request: &Request) -> Result<String, Cow<'static, str>> {
-    match exchange(request, None)? {
+    // Longer than the service itself takes for that.
+    let limit = matches!(request, Request::Check {}).then_some(CHECK_LIMIT * 2);
+    match exchange(request, limit)? {
         Answer::Text(text) => Ok(text),
         answer => Err(problem(answer)),
     }

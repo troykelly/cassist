@@ -21,7 +21,8 @@ identity/billing flows, or the engine's authenticated provider APIs.
    identity and app profile. Discovery, SSID, DNS and IP reachability are hints,
    never identity. Use bounded local probes on the intended LAN interface.
    Follow [paired TLS and authority rules](../api/v1/README.md#bootstrap-and-authority):
-   validate the exact provisioned host/port, SAN, validity and SPKI pin before
+   validate the exact provisioned host/port (or the address being tried or
+   followed under the v1 rule for a new address), SAN, validity and SPKI pin before
    exposing credentials. Require authenticated WSS, negotiated protocol and
    authenticated hello confirming engine identity, runtime instance, current
    authority and capabilities before any operation. No redirects, proxies,

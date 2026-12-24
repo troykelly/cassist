@@ -63,21 +63,22 @@ non-zero and prints one short error category, such as `not_found`,
 | `presentation` | Always `unknown` |
 | `trackInstance` | Number of this playback, never used twice while the server runs |
 | `durationMs` | [Length](#length) the file states, or null if unknown or not yet read |
-| `title`, `artist`, `album` | What the file itself says, each at most 255 bytes long. Left out if it says nothing, and until it is read, a moment after the start. A raw AAC file can have them too |
+| `title`, `artist`, `album` | What the file itself says, or for a copy from [Audiobookshelf](#audiobookshelf) the title of the book or episode as well, each at most 255 bytes long. Left out if it says nothing, and until it is read, a moment after the start. A raw AAC file can have them too |
 | `queuePosition` | Place of `track` in the folder being played, from 1 |
 | `queueLength` | Number of files in that folder's queue |
 | `queueTruncated` | `true` if the folder holds more than the queue |
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
+| `sourceCache` | `unavailable`, only if the folder after [`--source-cache`](#source-service) could not be used when it was last needed. Music plays all the same |
 | `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known |
 
-The last eight are absent when they do not apply. The queue fields are absent for a
+All fields from `queuePosition` on are absent when they do not apply. The queue fields are absent for a
 single file. `trackInstance` changes whenever a file starts, even the same one again.
 Pause, resume and seek keep it. After a folder ends, the two skip fields stay until the next `play` or
 `stop`.
 
 `list` prints one sorted entry per line, relative to the library root, with `/`
-after directories. It shows directories and `flac`, `mp3`, `m4a`, `aac` and `wav`
+after directories. It shows directories and `flac`, `mp3`, `m4a`, `m4b`, `aac` and `wav`
 files. One request reads one directory, examines at most 16,384 entries and prints
 at most 1,024. If either limit applies, it prints `list_truncated` on standard
 error. When the first limit applies, the entries shown are an arbitrary part of the
@@ -140,6 +141,8 @@ Run these as the user who started the player:
 ```sh
 cassist-engine player pair                  # a code for a device that may control
 cassist-engine player pair --view-only      # a code for a device that may only view
+cassist-engine player pair --setup          # a code for a device that may change everything
+cassist-engine player pair --browser        # a short code for a web browser
 cassist-engine player paired                # the list of pairings
 cassist-engine player unpair 3              # remove the pairing with ID 3
 ```
@@ -155,7 +158,7 @@ A device that you pair sees the names of your music folders and files, and the
 title, artist and album in each file that plays. If you connected a
 music server, it also sees the titles there.
 It can also control the player.
-A pairing usually lasts 30 days.
+A pairing ends 90 days after its last use.
 
 Enter this address on the device:
 
@@ -168,7 +171,16 @@ EXAMPLE-ONLY-a-real-code-has-about-220-characters
 The code works once, within 5 minutes. Do not share it with anyone else.
 ```
 
-With `--view-only`, the second line is `It cannot control the player.` The code is
+With `--view-only`, it says `It cannot control the player.` With `--setup`, the device can
+also change the setup, pair other devices and remove them, so give that code only to your
+own. A browser gets a short code such as `AB2C-D3EF`; `--view-only` or `--setup` can follow
+`--browser`. A new browser code ends the one before it.
+
+All devices at home together can try 32 browser codes a second. If one of them does nothing
+but try, other browsers are told `Too many requests` for that time, and their code stays
+valid. A browser on the music computer itself is not affected.
+
+The code is
 shown once and cannot be shown again. Run `pair` again for another one. It is kept out
 of errors and of the player's messages, but your terminal may keep what it showed.
 
@@ -181,14 +193,25 @@ Later, it can mean that the state folder is missing or empty.
 ```text
 Pairings, newest first:
 
-ID  Access     Paired                           Ends
-12  control    5 minutes ago (2026-12-22 UTC)   in 29 days (2027-01-21 UTC)
-3   view only  21 days ago (2026-12-01 UTC)     in 9 days (2026-12-31 UTC)
+ID  Access     Paired                           Last used        Ends
+12  control    5 minutes ago (2026-12-22 UTC)   in the last day  in 89 days
+3   view only  21 days ago (2026-12-01 UTC)     18 days ago      in 71 days
+
+A pairing ends 90 days after its last use, which is shown to about a day.
 
 ID 12 was paired with the newest code.
 To remove a pairing, use its ID. For ID 12, run:
 cassist-engine player unpair 12
 ```
+
+**A pairing stays valid while the device uses it.** It ends 90 days after the last use, or at
+once when you remove it. A device that stays connected uses it all the time. After a power cut,
+`Last used` can be up to about a week too early. If the music
+computer is off for more than 90 days, every pairing has ended: run
+`cassist-engine player pair` and pair each device again.
+
+Look at `Last used` now and then. A device that you no longer use, or do not know, keeps its
+access for as long as something uses its pairing. Remove it.
 
 Below the list it names problems, such as a full disk, a wrong clock or a removal that
 is not saved. The dates are in UTC, so near midnight they can differ from yours by one
@@ -199,8 +222,8 @@ then, or is behind now. A pairing that has ended leaves the list.
 If the player says that the clock is wrong although it is right, the clock was far ahead
 before, and the saved pairings hold that time. This does not end by itself while the
 player runs, and a short stop does not help. Begin a new list of pairings, as described
-below. Pairings made after such a clock was corrected can also end earlier than the list
-says, by up to 23 days.
+below. Until then a pairing can end earlier than the list says, by as much as the clock was
+ahead.
 
 A pairing keeps its ID, and no other pairing gets it while the saved pairings exist.
 IDs start again after the state folder is emptied or an older copy of it is restored.
@@ -262,6 +285,10 @@ The player tries again by itself. To check, run: cassist-engine player status
 There is no free place for another device: 32 are paired.
 Remove one first. To see them, run: cassist-engine player paired
 ```
+
+While network control runs, `status` also prints the SHA-256 fingerprint of the player's
+certificate, as browsers show it. The player makes a new certificate about every 600 days, and
+the fingerprint changes then. The key stays the same, so paired devices notice nothing.
 
 Keep this computer's address the same, for example with a reservation in your router. If
 it changes, start the player with the new one; with the installer, run
@@ -372,8 +399,8 @@ You then choose one of two ways. The state folder must have no key: an existing 
 replaced.
 
 - `--with-pairings`: the devices of the backup may connect again. **That includes a device that
-  you removed after the backup,** so remove it again. Pairings keep their old end, at most 30
-  days after the backup.
+  you removed after the backup,** so remove it again. A pairing that nobody uses ends at most
+  90 days after the backup; one that is used stays valid.
 - `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
   player on each device, and pair it again.
 
@@ -616,7 +643,7 @@ and a damaged file can state a wrong length.
 | --- | --- | --- |
 | `flac` | Sample count in STREAMINFO | The encoder left it out |
 | `wav` | Size of the audio data | The file is cut off, or was written without a size |
-| `m4a` | Length of the first audio track after edits | The file is fragmented, or its index is damaged |
+| `m4a`, `m4b` | Length of the first audio track after edits | The file is fragmented, or its index is damaged |
 | `mp3` | Frame count in a Xing or Info header, less the padding the encoder noted | There is no such header, or its size does not match the file |
 | `aac` | Nothing: raw ADTS states no length | Always |
 
@@ -774,7 +801,11 @@ cassist-engine player source serve --account "$HOME/books.account" \
   --cache "$HOME/.cache/cassist-source" --limit 20
 ```
 
-Then start the player with one more option, `--source-cache` and the same folder. Without
+Then start the player with one more option, `--source-cache` and the same folder. If that folder is
+missing, or lies in your music folder or around it, the player says `source_cache_unavailable` and plays
+music, but no books. It looks again each time that somebody wants a copy, so a folder that
+you make later is found. (A player that runs as a service with a hidden home, as the installer sets it up,
+may see it only after a restart.) Without
 `--account`, the commands now go to the service:
 
 ```sh
@@ -784,13 +815,34 @@ cassist-engine player source play PODCAST EPISODE
 cassist-engine player source play --from-start ITEM
 ```
 
+To see whether the service runs, reaches the server and is accepted there:
+
+```sh
+cassist-engine player source check
+```
+
+It names no title. For programs, `check` and `add` have these exit codes. The sentences can change
+from version to version, and the codes stay:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | `check`: the server answers and accepts the key. `add`: the account is saved |
+| 10 | The server refused the API key |
+| 11 | The server could not be reached, was not ready, or did not answer in time |
+| 12 | No source service is running for this user |
+| 13 | `add`: there is something with the name of the account file already, whatever it is. The server was not asked |
+| 1 | Anything else, also a service that does not answer `check` within 10 seconds |
+
+A service of systemd can have `Type=notify`: `serve` says that it is ready once it has read the key. From
+then on a player can be started.
+
 A book or an episode begins where the user of the API key stopped on the server, or at the
 start if it is finished there. **The player does not tell the server how far you listen.** So
 without another app that does, it begins at the same place every time. Playing one of its files
 always begins at the start of that file.
 
 Two things can go wrong with that place. A far position in a long MP3 file takes time to reach,
-because the file is decoded from its start. On a slow computer that can be too long, and the file
+because the file is read from its start. On slow storage that can be too long, and the file
 is then skipped: use `--from-start`, or play one file. And if the file with that place and all
 files after it are damaged, the files before it are not tried.
 
@@ -815,6 +867,9 @@ of your books and podcasts there, and the device can keep what was played,** as 
 Home Assistant does. If the source service does not run, the folder is still there but cannot be
 opened.
 
+While a book plays, devices that ask for it get the title of the book together with that of the file,
+such as `A Book: Chapter 3`. A copy from an older version shows only what the file says.
+
 What is copied is also in the folder `Already copied` there. It can be played while the server is
 away, but begins at the start if the server does not answer in time. A copy from an older version is not in that folder.
 
@@ -834,7 +889,7 @@ file's extension:
 | --- | --- |
 | `flac` | FLAC |
 | `mp3` | MP3 |
-| `m4a` | AAC, ALAC or MP3, in an MP4 container |
+| `m4a`, `m4b` | AAC, ALAC or MP3, in an MP4 container |
 | `aac` | AAC, as a raw ADTS stream |
 | `wav` | Little-endian PCM: unsigned 8-bit; signed 16-, 24- or 32-bit; 32- or 64-bit float; A-law; mu-law |
 
@@ -848,9 +903,19 @@ card clicks then has not been tried. Once the last audio of a track has been ren
 no longer holds it and the track ends.
 
 A seek past the end counts as a normal end of track: the state becomes `stopped`,
-not `failed`. A seek beyond 7 days is refused with `invalid_position`. Seeking in
-raw ADTS files is approximate. Seeking in MP3 decodes from the start to land on
-the right audio, so far seeks in very long files start after a silence.
+not `failed`. So does a seek in an MP3, more than one second in, to a place after which nothing can be decoded. A seek beyond 7 days is refused with `invalid_position`. Seeking in
+raw ADTS files is approximate. Seeking in MP3 reads the file from its start to find
+the right audio, without decoding it, so far seeks in very long files start after a
+silence on slow storage.
+
+Compared sample by sample with a decoder of the whole file, `ffmpeg` 6.1 and 7.1 give the same
+sound after such a seek, or begin at most one sample apart, in synthetic files with tags, false
+frame headers, joined parts and changing bit rates. Where the sample rate changes within a file,
+the place was right to within a tenth of a millisecond with 7.1. A synthetic MP3 without a stated
+bit rate ("free format") from its start on hardly played at all, with or without a seek.
+With 5.1, a seek landed at the same places as with 7.1, at 20 places in two synthetic files, of which
+one changes its sample rate and one turns to free format in the middle. Behind such a change, a full
+decode with 5.1 was silent at some places where the seek gave sound.
 
 Raw `hw:` devices are refused with `unsupported_device`: they do not convert, and
 may play at the wrong speed. Use `default` or `plughw:`. Other names that bypass
@@ -875,7 +940,7 @@ or that the system has no thread to spare. The other commands still work.
   needed, the file fails with `decoder_failed`. In a folder, only a first stall
   before any audio skips the file; otherwise the queue ends: see
   [Folders](#folders). The first audio after a seek may take 30 seconds, except that
-  a seek to 0 has the ordinary 15 second limit. MP3 is decoded from the start to
+  a seek to 0 has the ordinary 15 second limit. MP3 is read from the start to
   find the position, so it gets a further twentieth of the position, up to 5 minutes
   in total. Until then the output is silent: before `aplay` gets
   its first sound, the player sends it nothing at all unless it is paused, so that this sound

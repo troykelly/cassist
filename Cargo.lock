@@ -185,6 +185,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cassist-raw-ethernet"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

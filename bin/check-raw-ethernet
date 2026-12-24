@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run all tests of engine/raw-ethernet, also those that need raw sockets, in a network
+# namespace of their own with two made-up interfaces. It lives only as long as this process.
+# Uses a user namespace, or passwordless sudo where those are not allowed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if [[ ${1:-} == --inside ]]; then
+  # Never touch a namespace that has real interfaces.
+  [[ $(readlink /proc/self/ns/net) != "$2" ]] || { echo 'network namespace is not private' >&2; exit 1; }
+  # Some tests change its addresses, and without this 127.0.0.1 would then be gone for the others.
+  ip link set lo up
+  ip link add name raw-a type veth peer name raw-b
+  ip link set raw-a up
+  ip link set raw-b up
+  sleep 0.5
+  exec "$3" --include-ignored --skip helper_
+fi
+
+program=$(cargo test --locked --offline -p cassist-raw-ethernet --no-run --message-format=json |
+  python3 -c '
+import json, sys
+found = [m["executable"] for m in map(json.loads, sys.stdin)
+         if m.get("reason") == "compiler-artifact" and m["profile"]["test"] and m.get("executable")]
+if len(found) != 1:
+    raise SystemExit("expected one test program")
+print(found[0])')
+host=$(readlink /proc/self/ns/net)
+if unshare --user --map-root-user --net true 2>/dev/null; then
+  enter=(unshare --user --map-root-user --net)
+else
+  enter=(sudo -n unshare --net)
+fi
+exec "${enter[@]}" bash "$PWD/bin/check-raw-ethernet" --inside "$host" "$program"

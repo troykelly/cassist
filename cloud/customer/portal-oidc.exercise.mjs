@@ -33,7 +33,7 @@ export async function exercisePortalOidc(compose) {
         return tx;
       },
       async network(url,opts) {
-        check(opts.redirect==='error');
+        check(opts.redirect==='manual'); // Cloudflare refuses 'error' before it sends anything
         if (String(url)===config.discovery) {
           counts.discovery++;
           check(opts.method==='GET');
@@ -43,7 +43,8 @@ export async function exercisePortalOidc(compose) {
           if (mode==='endpoint') metadata.token_endpoint='https://other.invalid/token';
           if (mode==='large') return new Response(' '.repeat(16385),{headers:{'content-type':'application/json'}});
           if (mode==='redirect') return Response.redirect('https://other.invalid/',302);
-          return Response.json(metadata);
+          // A redirect is refused even if it carries a good answer.
+          return Response.json(metadata,{status:mode==='redirect-json'?302:200});
         }
         if (String(url)===config.jwks) {
           counts.jwks++;
@@ -99,7 +100,7 @@ export async function exercisePortalOidc(compose) {
   const results=await Promise.all([good.adapter.complete(callback,browser),good.adapter.complete(callback,browser)]);
   const accepted=results.filter(Boolean);
   check(accepted.length===1 && accepted[0].subject==='synthetic-sub' && Object.keys(accepted[0]).length===4 &&
-    good.counts.discovery===2 && good.counts.token===1 && good.counts.jwks===1 && good.records.size===0);
+    good.counts.discovery===1 && good.counts.token===1 && good.counts.jwks===1 && good.records.size===0);
   check(await good.adapter.complete(callback,browser)===null && good.counts.token===1);
   let denied=0;
   for (const mode of ['signature','nonce','aud','azp','issuer','expired','key','ambiguous']) {
@@ -109,20 +110,21 @@ export async function exercisePortalOidc(compose) {
     check(await f.adapter.complete(cb,browser)===null);
     denied++;
   }
-  for (const mode of ['endpoint','redirect','large']) {
-    const f=fixture(mode);check(await f.initiate()===null && f.counts.put===0 && f.counts.token===0);denied++;
+  for (const mode of ['endpoint','redirect','redirect-json','large']) {
+    const f=fixture(mode), cb=await f.initiate();
+    check(cb!==null && f.counts.discovery===0 && await f.adapter.complete(cb,browser)===null && f.counts.discovery===1 && f.counts.token===0 && f.records.size===0);denied++;
   }
   const elapsed=fixture(), expired=await elapsed.initiate();elapsed.advance();
   check(await elapsed.adapter.complete(expired,browser)===null && elapsed.counts.token===0);
   const late=fixture('elapsed-at-take'), lateCallback=await late.initiate();
-  check(await late.adapter.complete(lateCallback,browser)===null && late.counts.discovery===1 && late.counts.token===0 && late.records.size===0);
+  check(await late.adapter.complete(lateCallback,browser)===null && late.counts.discovery===0 && late.counts.token===0 && late.records.size===0);
   const refusal=fixture(), refusalCallback=await refusal.initiate();
   const stateOnly=refusalCallback.split('&code=')[0];
   for (const suffix of ['', '&code=', '&code='+ 'x'.repeat(2049), '&error_description=reason', '&code=abc&error=access_denied', '&error=']) {
     check(await refusal.adapter.complete(stateOnly+suffix,browser)===null && refusal.counts.take===0);
   }
   check(await refusal.adapter.complete(stateOnly+'&error=access_denied&error_description=not+granted',browser)===null);
-  check(refusal.counts.take===1 && refusal.records.size===0 && refusal.counts.discovery===1 && refusal.counts.token===0);
+  check(refusal.counts.take===1 && refusal.records.size===0 && refusal.counts.discovery===0 && refusal.counts.token===0);
   check(await refusal.adapter.complete(refusalCallback,browser)===null && refusal.counts.token===0);
   return {accepted:accepted.length,negativeCases:denied+9,acceptedNetwork:{discovery:good.counts.discovery,token:good.counts.token,jwks:good.counts.jwks},sealed:await exercisePortalTransaction()};
 }

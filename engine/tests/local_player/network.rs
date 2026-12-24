@@ -539,11 +539,21 @@ fn a_removal_beside_a_backup_is_never_lost() {
         // A process of its own, and the removal beside it.
         let mut backup = fixture.command();
         backup.arg("backup").arg(&file);
-        backup.stdout(Stdio::null()).stderr(Stdio::null());
-        let mut backup = backup.spawn().unwrap();
-        let is_removed = fixture.client(&["unpair", &id]).0;
-        let made = backup.wait().unwrap().success();
-        assert!(made && is_removed);
+        backup.stdout(Stdio::null()).stderr(Stdio::piped());
+        let began = Instant::now();
+        let backup = backup.spawn().unwrap();
+        let (is_removed, _, unpair_said) = fixture.client(&["unpair", &id]);
+        let removal_took = began.elapsed();
+        let backup = backup.wait_with_output().unwrap();
+        let both_took = began.elapsed();
+        // Neither prints a secret there. Say which one failed, and why.
+        let backup_said = String::from_utf8_lossy(&backup.stderr);
+        assert!(
+            is_removed && backup.status.success(),
+            "round {number}\nunpair {is_removed} after {removal_took:?}: {unpair_said}\n\
+             backup {:?} after {both_took:?}: {backup_said}",
+            backup.status.code()
+        );
         // Whatever this one holds, the next one does not hold the device.
         let next = fixture.path(&format!("{number}.next"));
         assert!(fixture.client(&["backup", next.to_str().unwrap()]).0);
@@ -555,6 +565,59 @@ fn a_removal_beside_a_backup_is_never_lost() {
         let id = format!("\"number\":{number},");
         assert!(!held.windows(id.len()).any(|part| part == id.as_bytes()));
     }
+}
+
+/// What the installation does, and then the first browser.
+#[test]
+fn the_first_browser_gets_the_setup_and_no_second_one_does() {
+    let (fixture, address) = networked();
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
+    let first = || {
+        let mut command = fixture.command();
+        command.args(["pair", "--browser", "--first-setup"]);
+        let output = command.output().unwrap();
+        let code = String::from_utf8(output.stdout).unwrap();
+        (output.status.code(), code.trim_end().to_owned())
+    };
+    // The code of an app is no pairing yet. It only tells this test the key.
+    let engine = Engine::from_code(&code(&fixture, &address, &["pair"]));
+    let (status, repeated) = first();
+    assert_eq!(status, Some(0));
+    let (status, code) = first();
+    assert_eq!(status, Some(0));
+    let ask = |path: &str, lines: &str, body: &str| {
+        let host = engine.address;
+        let length = body.len();
+        let lines = format!("Origin: https://{host}\r\n{lines}Content-Length: {length}\r\n");
+        engine.request(&format!("POST /v1/browser/{path}"), &lines, body)
+    };
+    let enter = |code: &str| {
+        let nonce = URL_SAFE_NO_PAD.encode([7; 32]);
+        let body = json!({"code": code, "retryNonce": nonce, "name": "Synthetic browser"});
+        ask("pair", "", &body.to_string())
+    };
+    assert_eq!(enter(&repeated).0, 403);
+    // The fingerprint of the certificate, which `status` shows too.
+    let shown = fixture.status()["lan"]["fingerprint"].clone();
+    let text = fixture.client(&["pair", "--browser"]).1;
+    assert!(text.contains(shown.as_str().unwrap()), "{text}");
+    assert_eq!(enter(&code).0, 403, "a newer code ends it");
+    let (status, code) = first();
+    assert_eq!(status, Some(0));
+    let (status, body) = enter(&code);
+    assert_eq!(
+        (status, &*body),
+        (200, r#"{"paired":true,"right":"setup"}"#)
+    );
+    assert_eq!(first(), (Some(3), String::new()));
+    let list = fixture.client(&["paired"]).1;
+    assert!(list.contains("1   setup      "), "{list}");
+    assert!(list.contains("  Synthetic browser\n"), "{list}");
+    assert!(fixture.client(&["unpair", "1"]).0);
+    // Not even with an empty list.
+    assert_eq!(first(), (Some(3), String::new()));
 }
 
 /// Real files and a real decoder. Only the sound card is missing.

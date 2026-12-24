@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime
@@ -109,13 +108,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         return await self._async_fields("reconfigure", user_input)
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
-        """Core starts here. The wire cannot tell an ended approval from a removed one."""
-        pairing = await self._async_saved()
-        ended = pairing is not None and pairing.expires <= time.time()
-        return await self._async_fields("reauth_expired" if ended else "reauth_removed", None)
-
-    async def async_step_reauth_expired(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return await self._async_fields("reauth_expired", user_input)
+        """Core starts here. The engine does not say why a pairing no longer works."""
+        return await self._async_fields("reauth_removed", None)
 
     async def async_step_reauth_removed(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return await self._async_fields("reauth_removed", user_input)
