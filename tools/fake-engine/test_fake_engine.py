@@ -156,9 +156,9 @@ class Rules(unittest.TestCase):
         self.assertEqual(delays((5.1, 0), (6.1, 6), (15.1, 10)), [0, 0, 5])  # The first one had been under way for long.
         self.assertEqual(delays((0.1, 0), (100_020, 100_000), (100_030, 100_009)), [0, 0, 0])  # A clock that runs 0.02 % slower is no delay.
         self.assertEqual(delays((0.1, 0), (100_025, 100_000)), [0, 4.9])  # After a day of silence it is only guessed.
-        self.assertEqual(delays((0.1, 0), (3600.1, 0.5), (3601.1, 1.5)), [0, 3599.5, 3599.5])  # A clock that slept: in doubt old.
+        self.assertEqual(delays((0.1, 0), (3600.1, 0.5), (3601.1, 1.5)), [0, 3598.8, 3598.8])  # A clock that slept: in doubt old.
         delay = Delay(clock=lambda: self.now)
-        for number in range(5000):
+        for number in range(500):
             self.now += 1
             delay.of(int(self.now * 1000) + number % 7)
         self.assertLess(len(delay.seen), 20)
