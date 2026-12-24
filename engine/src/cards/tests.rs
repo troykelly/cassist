@@ -289,23 +289,26 @@ fn only_a_real_card_or_something_on_one_is_local() {
 }
 
 #[test]
-fn a_modem_is_not_at_home() {
-    assert!(is_wwan("DEVTYPE=wwan\nINTERFACE=wwan0\nIFINDEX=3\n"));
+fn a_card_that_leads_elsewhere_is_not_at_home() {
+    for kind in ["wwan", "l2tpeth", "bluetooth", "something new"] {
+        let text = format!("DEVTYPE={kind}\nINTERFACE=net0\nIFINDEX=3\n");
+        assert!(is_special(&text), "{text}");
+    }
     for text in [
         "",
         "INTERFACE=eth0\nIFINDEX=3\n",
-        "DEVTYPE=wlan\n",
+        "DEVTYPE=wlan\nINTERFACE=wlan0\n",
         "INTERFACE=DEVTYPE=wwan\n",
     ] {
-        assert!(!is_wwan(text), "{text}");
+        assert!(!is_special(text), "{text}");
     }
     for name in ["", ".", "..", "../lo", "lo/x", "no-such-card"] {
-        assert!(!is_modem(name), "{name}");
+        assert!(!leads_elsewhere(name), "{name}");
     }
     let mut world = home();
     let first = world.list();
     // It is asked for once, and stays known until the card is another one.
-    world.reader.modems.insert(3, ("card3".to_owned(), true));
+    world.reader.elsewhere.insert(3, ("card3".to_owned(), true));
     let second = world.list();
     assert!(first[0].local && !second[0].local);
     assert_eq!(first[0].up, second[0].up);
@@ -333,11 +336,19 @@ fn only_what_is_reached_without_a_router_is_a_network() {
         with(9, &[0; 8]),
         with(18, &[0; 8]),
         with(30, &[0; 4]),
+        with(21, &[1, 0]),
+        with(22, &[0; 8]),
         with(15, &1000_u32.to_ne_bytes()),
         set(4, 255),
         set(7, 2),
+        // Remembered for one far end.
+        set(9, 2),
         default,
         a_route(3, "0.0.0.0", 0),
+        // Half of all addresses, twice, in place of the default route.
+        a_route(3, "0.0.0.0", 1),
+        a_route(3, "128.0.0.0", 1),
+        a_route(3, "2000::", 3),
         a_route(3, "224.0.0.0", 4),
         a_route(3, "fe80::", 64),
         a_route(3, "ff00::", 8),
@@ -382,7 +393,7 @@ fn an_address_says_what_it_is_good_for() {
 }
 
 #[test]
-fn too_much_is_no_list_but_many_containers_are_no_trouble() {
+fn too_much_is_left_out_and_what_we_live_in_stays() {
     let mut world = home();
     for index in 100..300 {
         let is = Is {
@@ -395,25 +406,117 @@ fn too_much_is_no_list_but_many_containers_are_no_trouble() {
     let cards = world.list();
     assert_eq!(cards.len(), MOST_CARDS);
     assert!(cards[0].local && cards[0].index == 3);
-    for index in 1000..1000 + MOST_CARDS as u32 {
-        world.links.push(a_link(&Is { index, ..REAL }, true));
-    }
-    assert!(world.answer().is_err());
 
+    // Many that come and go for privacy, and many old ones. The lasting ones stay.
     let mut world = home();
-    for last in 100..100 + MOST_ADDRESSES as u8 {
-        world
-            .addresses
-            .push(an_address(3, &format!("192.0.2.{last}"), 24, 0));
+    for last in 0..2 * MOST_ADDRESSES {
+        let flags = if last % 2 == 0 { 0x01 } else { 0x20 };
+        let address = an_address(3, &format!("fd00::1:{last:x}"), 64, flags);
+        world.addresses.insert(0, address);
     }
-    assert!(world.answer().is_err());
-    let mut world = home();
-    for third in 0..MOST_NETWORKS as u8 {
+    for third in 0..2 * MOST_NETWORKS {
         world
             .routes
-            .push(a_route(3, &format!("10.0.{third}.0"), 24));
+            .insert(0, a_route(3, &format!("10.0.{third}.0"), 24));
     }
-    assert!(world.answer().is_err());
+    let cards = world.list();
+    assert_eq!(cards[0].addresses.len(), MOST_ADDRESSES);
+    assert_eq!(cards[0].networks.len(), MOST_NETWORKS);
+    for ours in ["192.0.2.10", "fd00::10"] {
+        let ours = ours.parse().unwrap();
+        assert!(card_of(&cards, ours).is_some());
+        assert!(cards[0].networks.iter().any(|network| network.has(ours)));
+    }
+}
+
+#[test]
+fn a_network_has_only_its_own_addresses() {
+    for (network, length, address, has) in [
+        ("192.0.2.0", 24, "192.0.2.255", true),
+        ("192.0.2.0", 24, "192.0.3.0", false),
+        ("192.0.2.4", 32, "192.0.2.4", true),
+        ("192.0.2.4", 32, "192.0.2.5", false),
+        ("0.0.0.0", 0, "203.0.113.1", true),
+        ("fd00::", 64, "fd00::1", true),
+        ("fd00::", 64, "fd00:0:0:1::1", false),
+        ("::", 0, "fd00::1", true),
+        ("0.0.0.0", 0, "::1", false),
+    ] {
+        let address: IpAddr = address.parse().unwrap();
+        let network = network.parse().unwrap();
+        let network = Network {
+            address: network,
+            length,
+        };
+        assert_eq!(network.has(address), has, "{network:?} {address}");
+    }
+}
+
+#[test]
+fn a_route_that_takes_the_place_of_another_is_news() {
+    let mut world = home();
+    world.list();
+    let mut over_a_router = a_route(3, "192.0.2.0", 24);
+    over_a_router.extend(part(5, &[192, 0, 2, 1]));
+    // By itself it is nothing to us.
+    world.change(NEW_ROUTE, &over_a_router);
+    assert!(!world.reader.is_old);
+    world.say(NEW_ROUTE, 0x100, &over_a_router).unwrap();
+    assert!(world.reader.is_old);
+    for kind in [NEW_ROUTE, DEL_ROUTE] {
+        world.list();
+        assert!(!world.reader.is_old);
+        world.change(kind, &a_route(3, "198.51.100.0", 24));
+        assert!(world.reader.is_old);
+    }
+}
+
+#[test]
+fn a_search_for_wifi_networks_is_no_change() {
+    let mut world = home();
+    let first = world.list();
+    // Name and the part for Wi-Fi, but nothing of the link.
+    let mut found = a_link(&REAL, true);
+    found.truncate(16);
+    found.extend(part(3, b"card3\0"));
+    found.extend(part(11, &[0; 16]));
+    world.change(NEW_LINK, &found);
+    assert!(!world.reader.is_old);
+    assert_eq!(world.list(), first);
+}
+
+#[test]
+fn one_address_with_two_lengths_is_two() {
+    let mut world = home();
+    let other = an_address(3, "192.0.2.10", 16, 0x80);
+    world.addresses.push(other.clone());
+    let first = world.list();
+    world.addresses.pop();
+    world.change(DEL_ADDRESS, &other);
+    assert!(world.reader.is_old);
+    let second = world.list();
+    let up = |cards: &[Card]| {
+        let mut all = cards[0].addresses.iter();
+        all.find(|own| own.length == 24).unwrap().up
+    };
+    assert_eq!(first[0].addresses.len(), second[0].addresses.len() + 1);
+    assert_eq!(up(&first), up(&second));
+}
+
+#[test]
+fn sleep_is_noticed_by_the_two_clocks() {
+    let at = |seconds| Some(Duration::from_secs_f64(seconds));
+    assert!(has_slept(at(5.0), at(6.0)));
+    for (before, now) in [
+        (at(5.0), at(5.05)),
+        (at(5.0), at(5.0)),
+        (at(5.0), at(4.0)),
+        (at(5.0), None),
+        (None, at(5.0)),
+    ] {
+        assert!(!has_slept(before, now), "{before:?} {now:?}");
+    }
+    assert!(asleep().is_some());
 }
 
 #[test]
@@ -493,6 +596,8 @@ async fn the_first_list_is_there_at_once() {
 async fn the_kernel_tells_every_change() {
     let mut cards = watch(&tokio::runtime::Handle::current());
     let first = cards.borrow_and_update().clone().unwrap();
+    // Made by bin/check-network-cards. So this never changes a computer itself.
+    assert!(named(&first, "cards-here").is_some());
     assert_eq!(named(&first, "cards-a"), None);
     let own: IpAddr = [198, 51, 100, 1].into();
     ip_tool(
@@ -564,6 +669,33 @@ async fn the_kernel_tells_every_change() {
     assert_ne!(again.addresses[0].up, up);
     assert_eq!(again.up, card.up);
 
+    // Routes alone, one after another.
+    let networks = |cards: &[Card]| {
+        let mut all: Vec<_> = card_of(cards, own).map_or(vec![], |card| card.networks.clone());
+        all.retain(|network| {
+            !network.has(own) && network.address != IpAddr::from([0xfd01u16, 0, 0, 0, 0, 0, 0, 0])
+        });
+        all.len()
+    };
+    ip_tool("addr add fd01::1/64 dev cards-a nodad\n");
+    ip_tool(
+        "route add 10.8.0.0/24 dev cards-a\nroute add 10.7.0.0/24 dev cards-a\n\
+         route add fd08::/64 dev cards-a\n",
+    );
+    until(&mut cards, |cards| networks(cards) == 3).await;
+    ip_tool("route replace 10.8.0.0/24 via 198.51.100.7\n");
+    until(&mut cards, |cards| networks(cards) == 2).await;
+    ip_tool("route replace fd08::/64 via fd01::7\n");
+    until(&mut cards, |cards| networks(cards) == 1).await;
+    ip_tool("route replace blackhole 10.7.0.0/24\n");
+    until(&mut cards, |cards| networks(cards) == 0).await;
+    ip_tool("route add 10.6.0.0/24 dev cards-a\n");
+    until(&mut cards, |cards| networks(cards) == 1).await;
+    ip_tool("route del 10.6.0.0/24\n");
+    until(&mut cards, |cards| networks(cards) == 0).await;
+
+    let again = cards.borrow_and_update().clone().unwrap();
+    let again = card_of(&again, own).unwrap();
     ip_tool("link set cards-b down\nlink set cards-b up\n");
     let old = again.up;
     until(&mut cards, |cards| {
@@ -580,6 +712,21 @@ async fn the_kernel_tells_every_change() {
     );
     let back = until(&mut cards, there).await;
     assert_ne!(card_of(&back, own).unwrap().index, index);
+
+    // More than is taken at once, and then nothing new comes. The rest is taken all the same.
+    let mut news = News::open().unwrap();
+    let some = (0..AT_ONCE)
+        .map(|n| format!("addr add 10.78.0.{n}/32 dev lo\naddr del 10.78.0.{n}/32 dev lo\n"));
+    ip_tool(&some.collect::<String>());
+    news.ready().await.unwrap();
+    news.take().unwrap();
+    assert!(news.has_more);
+    while timeout(Duration::from_secs(1), news.ready()).await.is_ok() {
+        news.take().unwrap();
+    }
+    let rest = news.socket.get_ref().0.receive(&mut news.buffer);
+    assert_eq!(rest.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    drop(news);
 
     // More than the socket can hold. What is lost is read again.
     let many = (0..3000).map(|n| {
