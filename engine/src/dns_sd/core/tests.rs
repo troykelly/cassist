@@ -2267,6 +2267,84 @@ fn a_name_alone_protects_nothing() {
     }
 }
 
+/// Every honest device has two places under its name: its server and its details.
+#[test]
+fn many_forged_senders_do_not_take_the_place_of_the_one_in_use() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "Used");
+    let honest = offer("Used", false, 4_500);
+    core.receive(LINK, neighbour(8, 5353), honest, 100, &mut Vec::new());
+    core.connected(1, SocketAddr::from(([192, 0, 2, 8], 1)));
+    let before = core.found(browse);
+    assert_eq!(before.len(), 1);
+    for i in 0..30_u8 {
+        let false_one = many_servers("Used", i.into(), 1, 4_500);
+        let from = neighbour(60 + i, 5353);
+        core.receive(LINK, from, false_one, 200, &mut Vec::new());
+        assert_eq!(core.found(browse), before, "after {i}");
+    }
+}
+
+/// Somebody can add addresses to any computer. The one that answered comes first.
+#[test]
+fn the_connected_address_comes_first() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "x");
+    let mut message = offer("x", false, 4_500);
+    let host = message.answers[3].clone();
+    for last in [3, 77] {
+        message.answers.push(Record {
+            data: Data::A(Ipv4Addr::new(192, 0, 2, last)),
+            ..host.clone()
+        });
+    }
+    core.receive(LINK, neighbour(8, 5353), message, 100, &mut Vec::new());
+    let last = |core: &Core| {
+        let found = core.found(browse).remove(0);
+        let addresses = found.addresses.into_iter();
+        let last = addresses.map(|ip| match ip {
+            IpAddr::V4(ip) => ip.octets()[3],
+            IpAddr::V6(_) => 0,
+        });
+        last.collect::<Vec<_>>()
+    };
+    assert_eq!(last(&core), [3, 8, 77]);
+    core.connected(1, SocketAddr::from(([192, 0, 2, 8], 1)));
+    assert_eq!(last(&core), [8, 3, 77]);
+}
+
+/// Two streams have the same service from two computers, such as one that took over.
+#[test]
+fn each_connected_address_protects_its_computer() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let mut message = many_servers("x", 0, 2, 4_500);
+    message
+        .answers
+        .splice(..0, offer("x", false, 4_500).answers);
+    for i in 0..2_u8 {
+        message.answers.push(Record {
+            name: Name::new([format!("h{i}").as_str(), "local"]),
+            flush: false,
+            ttl: 4_500,
+            data: Data::A(Ipv4Addr::new(192, 0, 2, 20 + i)),
+        });
+    }
+    core.receive(LINK, neighbour(8, 5353), message, 100, &mut Vec::new());
+    for i in 0..2_u8 {
+        core.need(i.into(), "_rtsp._tcp", "x");
+        core.connected(i.into(), SocketAddr::from(([192, 0, 2, 20 + i], 1)));
+    }
+    for host in ["h0", "h1"] {
+        assert!(
+            core.cache.is_in_use(1, &Name::new([host, "local"])),
+            "{host}"
+        );
+    }
+}
+
 /// The false one must not hide that the real one is lost.
 #[test]
 fn a_false_service_does_not_hide_that_ours_is_lost() {

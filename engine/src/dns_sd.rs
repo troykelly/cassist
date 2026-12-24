@@ -77,6 +77,7 @@ pub struct Found {
     /// The network card where it was seen.
     pub card: u32,
     pub host: String,
+    /// The one that a stream is connected to comes first; see [`Needed::connected`].
     pub addresses: Vec<IpAddr>,
     pub port: u16,
     /// Keys in small letters.
@@ -407,8 +408,10 @@ pub struct Needed {
 impl Needed {
     /// The stream is connected to this address and port, and got it as this service. Call it
     /// only once the other side has really answered there, never with what the list says.
-    /// As long as the list agrees, the service does not have to go for others, and nobody
-    /// takes its place in the list by its name.
+    /// As long as the list agrees, the service does not have to go for others, and this
+    /// address comes first. Forged records can still end it in the list, as for every name in
+    /// multicast DNS, so the stream keeps its own address and never ends because of the list.
+    /// If streams are connected to two computers under one name, the list shows the first.
     pub fn connected(&self, address: SocketAddr) {
         let _ = self.commands.send(Command::Connected(self.id, address));
     }
