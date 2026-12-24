@@ -1,3 +1,4 @@
+<<<<<<< /tmp/setup-tests.py
 # SPDX-License-Identifier: Apache-2.0
 """The one description of the router API and its shared examples; not an engine or socket test."""
 import json
@@ -291,3 +292,5 @@ class Router(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+=======
+>>>>>>> /dev/fd/63
