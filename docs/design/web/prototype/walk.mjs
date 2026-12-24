@@ -32,7 +32,7 @@ for (const [w, h] of [[390, 844], [1440, 900]]) {
   await any('Change rooms in this group'); await p.click('dialog input[value=o4]'); await inD('Save'); await see('Group of 3 rooms');
   await go('world=home'); await word('Terrace'); await see('cannot find this speaker');
   // one mix into another: asked first. The other way round is not possible
-  await go('world=studio&tab=board'); await word('Main programme'); await see('it would feed itself');
+  await go('world=studio&tab=board'); await tap(`${phone ? '.slim' : '.wide'} [data-k="sel-b2"]`); await see('it would feed itself');
   await go('world=studio&tab=board'); await word('New mix'); await p.click('dialog input[value=i2]'); await inD('Make the mix'); await tap(`${phone ? '.slim' : '.wide'} [data-k^="link-"][data-k$="-b1"]`); await see('Put Mix 4 into Music mix?'); await see('becomes one more sound'); await inD('Put it into'); await see('goes into Music mix');
   await go('world=studio&tab=board'); await word('Studio A'); await word('All '); await see('Added to'); await word('Done');
   await word('New mix'); await p.type('dialog #mn', ' test'); for (const v of ['b1', 'i2']) await p.click(`dialog input[value=${v}]`); await inD('Make the mix'); await see('goes nowhere yet'); await word('Levels');
