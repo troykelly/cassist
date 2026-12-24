@@ -114,8 +114,8 @@ final class StartScreen {
             case CONFIRM -> {
                 activity.<TextView>findViewById(R.id.offer_name).setText(start.name());
                 activity.<TextView>findViewById(R.id.offer_number).setText(start.read().origin.host());
-                activity.<EditText>findViewById(R.id.phone_name).setText(home.phone);
-                watch(R.id.phone_name, () -> home.phone = text(R.id.phone_name));
+                activity.<EditText>findViewById(R.id.own_name).setText(home.phone);
+                watch(R.id.own_name, () -> home.phone = text(R.id.own_name));
                 click(R.id.submit, start::confirm);
                 click(R.id.cancel, home::back);
             }
@@ -245,7 +245,7 @@ final class StartScreen {
     private void confirm() {
         boolean busy = home.pairing();
         activity.findViewById(R.id.submit).setEnabled(!busy);
-        activity.findViewById(R.id.phone_name).setEnabled(!busy);
+        activity.findViewById(R.id.own_name).setEnabled(!busy);
         visible(R.id.progress, busy);
     }
 

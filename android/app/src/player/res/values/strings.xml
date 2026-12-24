@@ -180,8 +180,7 @@
     <string name="address_wrong">This is not an address in your home network. It looks like https://192.0.2.10:8443.</string>
     <string name="paste_title">Paste the code</string>
     <string name="paste_text">This is for a browser on this phone: choose <b>Add a phone</b> there, then <b>Copy the code</b>.</string>
-    <string name="paste_label">Code</string>
-    <string name="paste_hint">Paste the whole code</string>
+    <string name="paste_label">The whole code</string>
     <string name="paste_now">Paste</string>
     <string name="paste_only_own">Type a code only if you have just made one yourself.</string>
     <string name="paste_check">Check the code</string>

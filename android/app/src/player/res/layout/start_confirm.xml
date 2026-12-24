@@ -51,11 +51,11 @@
     <TextView
         style="@style/Body.Strong"
         android:layout_marginTop="20dp"
-        android:labelFor="@id/phone_name"
+        android:labelFor="@id/own_name"
         android:text="@string/confirm_name" />
 
     <EditText
-        android:id="@id/phone_name"
+        android:id="@id/own_name"
         style="@style/Field"
         android:importantForAutofill="no"
         android:saveEnabled="false"
