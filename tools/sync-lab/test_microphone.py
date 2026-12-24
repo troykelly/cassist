@@ -37,8 +37,9 @@ def room(seconds, second_ms, *, joins=ALONE, stops=None, start=700, levels=(0.3,
             if louder and not speaker and mark >= louder[0] * RATE:
                 level *= louder[1]
             late = second_ms(number) * RATE / 1000 if speaker else 0
-            for way, part, *since in ((0, 1.0), *echoes[speaker]):
-                if since and mark < since[0] * RATE:
+            for way, part, *when in ((0, 1.0), *echoes[speaker]):
+                since, until = (*when, 0, math.inf)[:2] if len(when) != 1 else (when[0], math.inf)
+                if not since * RATE <= mark < until * RATE:
                     continue
                 place = round((mark + late + way * RATE / 1000) * (1 + ppm / 1e6)) - start
                 if level and 0 <= place < len(sound) - CHIRP:
@@ -56,16 +57,31 @@ def reverberation(strength, seed=3):
 
 
 def run(sound, distances=(100, 100)):
-    # Until just before the second one stops.
-    minutes = (len(sound) / RATE - 20 - ALONE - 2) / 60
+    # Until just before the chirps that are kept whole, and then the second one stops.
+    minutes = (len(sound) / RATE - 20 - ALONE - 2 - 13) / 60
     found = microphone.measure(io.BytesIO(sound.tobytes()), 200, minutes)
     return microphone.evaluate(found[0], distances, 3, 20, *found[1:])
 
 
 class Microphone(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Many of these recordings begin with the same sound. Working it out is most of the time.
+        work, known = microphone.Filtered.filter, {}
+
+        def filtered(self, one, two):
+            key = one.tobytes(), two.tobytes()
+            if key not in known:
+                known[key] = array('d', work(self, one, two))
+            return known[key]
+
+        patch = mock.patch.object(microphone.Filtered, 'filter', filtered)
+        patch.start()
+        cls.addClassCleanup(patch.stop)
+
     def check(self, result, late, within=0.1):
         found = result['difference_ms_where_both_were_heard']
-        self.assertTrue(result['second_speaker_vanished_when_stopped'])
+        self.assertTrue(result['second_speaker_proved_by_its_stop'])
         self.assertGreater(result['due'], 8)
         self.assertEqual(result['heard_from_both'], result['due'])
         self.assertAlmostEqual(found['middle'], late, delta=within)
@@ -78,47 +94,47 @@ class Microphone(unittest.TestCase):
         except ValueError as exc:
             self.assertRegex(str(exc), words)
             return
-        self.assertFalse(result['second_speaker_vanished_when_stopped'])
+        self.assertFalse(result['second_speaker_proved_by_its_stop'])
         self.assertNotIn('kept', result['limits'].values())
         self.assertFalse(result['limits']['may_be_published'])
 
     def test_finds_a_known_difference_in_noise(self):
         for late in (0.5, -3, 14):
-            self.check(run(room(58, lambda _: 100 + late)), late)
+            self.check(run(room(68, lambda _: 100 + late)), late)
 
     def test_an_echo_of_one_speaker_louder_than_its_sound_changes_nothing(self):
         for part in (1.4, 4):
             for echoes in ((((9, part),), ()), ((), ((9, part),))):
-                result = run(room(58, lambda _: 102, levels=(0.15, 0.15), echoes=echoes))
+                result = run(room(68, lambda _: 102, levels=(0.15, 0.15), echoes=echoes))
                 self.check(result, 2, 0.2)
 
     def test_reverberation_and_another_clock_are_no_trouble(self):
         for strength in (0.1, 0.25):
             echoes = (reverberation(strength), reverberation(strength, seed=9))
-            result = run(room(58, lambda _: 101, levels=(0.25, 0.25), echoes=echoes, ppm=150))
+            result = run(room(68, lambda _: 101, levels=(0.25, 0.25), echoes=echoes, ppm=150))
             self.check(result, 1, 0.2)
 
     def test_the_way_through_the_air_is_taken_out(self):
         # 3.434 m more at 20 degrees are 10 ms.
-        result = run(room(58, lambda _: 110), (100, 443.4))
+        result = run(room(68, lambda _: 110), (100, 443.4))
         self.check(result, 0)
         self.assertAlmostEqual(result['way_taken_out_ms'], 10, delta=0.01)
 
     def test_lost_chirps_are_counted_and_never_hidden(self):
         lost = {(0, 34), (1, 36), (1, 37), (0, 40), (1, 40)}
-        result = run(room(66, lambda _: 101, lost=lost))
+        result = run(room(80, lambda _: 101, lost=lost))
         self.assertEqual(result['not_heard'], [2, 3])
         self.assertEqual(result['due'] - result['heard_from_both'], 4)
         self.assertNotEqual(result['limits']['never'], 'kept')
 
     def test_what_was_left_out_while_joining_is_named(self):
-        result = run(room(66, lambda number: 100 if number % 5 or number > 36 else 600))
+        result = run(room(80, lambda number: 100 if number % 5 or number > 36 else 600))
         self.assertGreater(result['left_out_while_joining'], 3)
 
     def test_a_jump_is_seen_or_counted_as_not_heard(self):
-        near = run(room(66, lambda number: 100 if number < 38 else 108))
+        near = run(room(80, lambda number: 100 if number < 38 else 108))
         self.assertAlmostEqual(near['difference_ms_where_both_were_heard']['largest'], 8, delta=0.3)
-        far = run(room(66, lambda number: 100 if number < 38 else 700))
+        far = run(room(80, lambda number: 100 if number < 38 else 700))
         self.assertGreater(far['not_heard'][1], 4)
         self.assertNotEqual(far['limits']['never'], 'kept')
         self.assertEqual(far['limits']['floor'], 'broken')
@@ -126,14 +142,14 @@ class Microphone(unittest.TestCase):
     def test_says_what_is_wrong_instead_of_a_number(self):
         for name, sound, words in (
             ('silence', room(30, lambda _: 100, levels=(0, 0)), 'no speaker'),
-            ('no second one', room(58, lambda _: 100, levels=(0.3, 0)), 'was not heard'),
+            ('no second one', room(68, lambda _: 100, levels=(0.3, 0)), 'was not heard'),
             # A whole chirp late, or without its correction.
-            ('far off', room(58, lambda _: 1100), 'was not heard'),
-            ('both from the start', room(58, lambda _: 100, joins=0), 'play alone'),
+            ('far off', room(68, lambda _: 1100), 'was not heard'),
+            ('both from the start', room(68, lambda _: 100, joins=0), 'play alone'),
             # The speaker with the correction plays alone first. Then the other one is early.
-            ('swapped', room(58, lambda _: -100), 'was not heard'),
+            ('swapped', room(68, lambda _: -100), 'was not heard'),
             # One speaker, and the same again 100 ms later: in software, or an echo.
-            ('double', room(58, lambda _: 0, levels=(0.3, 0), echoes=(((100, 0.5),), ())),
+            ('double', room(68, lambda _: 0, levels=(0.3, 0), echoes=(((100, 0.5),), ())),
              'play alone'),
             ('short', room(5, lambda _: 100), 'too short'),
         ):
@@ -143,25 +159,58 @@ class Microphone(unittest.TestCase):
     def test_something_else_than_the_second_speaker_is_never_kept(self):
         one = (0.3, 0)
         for name, sound in (
-            ('a double that begins late', room(58, lambda _: 0, levels=one,
+            ('a double that begins late', room(68, lambda _: 0, levels=one,
                                                echoes=(((100, 0.5, 25),), ()))),
-            ('the first one louder', room(58, lambda _: 0, levels=(0.1, 0), louder=(25, 4),
+            ('the first one louder', room(68, lambda _: 0, levels=(0.1, 0), louder=(25, 4),
                                           echoes=(((101, 0.1),), ()))),
-            ('its echo grows', room(58, lambda _: 0, levels=one,
+            ('its echo grows', room(68, lambda _: 0, levels=one,
                                     echoes=(((100, 0.05), (100, 0.4, 25)), ()))),
-            ('its echo moves a little', room(58, lambda _: 0, levels=one,
+            ('its echo moves a little', room(68, lambda _: 0, levels=one,
                                              echoes=(((100, 0.2, 0), (100.06, 0.1, 25)), ()))),
             # The second one is there, but 20 ms late, and an echo takes its place.
-            ('hidden behind an echo', room(58, lambda _: 120, levels=(0.3, 0.05),
+            ('hidden behind an echo', room(68, lambda _: 120, levels=(0.3, 0.05),
                                            echoes=(((100, 0.05), (100, 0.4, 25)), ()))),
-            ('does not stop', room(58, lambda _: 100, stops=58)),
+            ('does not stop', room(68, lambda _: 100, stops=68)),
+        ):
+            with self.subTest(name):
+                self.refuse(sound)
+
+    def test_an_echo_of_the_second_speaker_is_not_taken_for_it(self):
+        for name, way, second, part, after_ms in (
+            ('60 ms early', 40, 0.3, 0.05, 60),
+            ('50 ms early', 50, 0.3, 0.05, 50),
+            ('just behind the first one', 0.6, 0.3, 0.3, 99.4),
+            ('110 ms early', -10, 0.3, 0.3, 110),
+            ('110 ms early, seen from itself', -10, 0.3, 0.3, 100),
+            ('160 ms early', -60, 0.3, 0.3, 160),
+            ('500 ms early', -400, 0.3, 0.3, 500),
+            ('quieter', 40, 0.06, 0.6, 60),
+            # The correction was forgotten: both sound together.
+            ('without its correction', 0, 0.3, 0.3, 100),
+        ):
+            with self.subTest(name):
+                echoes = ((), ((after_ms, part),))
+                self.refuse(room(68, lambda _: way, levels=(0.3, second), echoes=echoes))
+
+    def test_only_a_real_stop_proves_anything(self):
+        # Until second 48 as if the second one were there, and then something else than a stop.
+        two = (0.3, 0.3)
+        for name, sound in (
+            ('a double that becomes quieter', room(68, lambda _: 0, levels=(0.3, 0),
+                echoes=(((100, 0.5, 24, 48), (100, 0.125, 48)), ()))),
+            ('turned down', room(68, lambda _: 100, levels=two, stops=48, echoes=(
+                ((100, 0.25, 48),), ()))),
+            ('the first one turned up', room(68, lambda _: 100, stops=68, louder=(48, 4),
+                                             levels=(0.1, 0.1))),
+            ('jumps', room(68, lambda _: 100, stops=48, echoes=(((105, 1, 48),), ()))),
+            ('the first one stops', room(68, lambda _: 100, stops=68, louder=(48, 0))),
         ):
             with self.subTest(name):
                 self.refuse(sound)
 
     def test_a_first_sound_that_is_not_sure_is_not_heard(self):
         # Its own echo is 7 times louder, 9 ms later. That must not be taken for the speaker.
-        sound = room(58, lambda _: 91, levels=(0.3, 0.05), echoes=((), ((9, 7),)))
+        sound = room(68, lambda _: 91, levels=(0.3, 0.05), echoes=((), ((9, 7),)))
         self.refuse(sound)
 
     def test_nonsense_in_the_options_is_refused(self):
@@ -218,12 +267,19 @@ class Microphone(unittest.TestCase):
             with wave.open(str(track)) as written:
                 self.assertEqual(written.getparams()[:3], (1, 2, RATE))
                 self.assertGreater(written.getnframes(), 30 * RATE)
-            options = ('--result', result, '--distance-cm', 100, 100, '--minutes', 0.2)
+            for wrong in (('--distance-cm', 0, 100), ('--distance-cm', 100, 100, '--celsius', 200),
+                          ('--distance-cm', 100, 100, '--minutes', 0),
+                          ('--distance-cm', 100, 100, '--result', folder / 'none' / 'result')):
+                # Before it even looks for the recording, or records for an hour.
+                with (mock.patch.object(microphone, 'mono') as opened, self.assertRaises(SystemExit)):
+                    command('read', recording, '--result', result, *wrong)
+                opened.assert_not_called()
+            options = ('--result', result, '--distance-cm', 100, 100, '--minutes', 0.1)
             record(room(5, lambda _: 100))
             with self.assertRaises(SystemExit):
                 command('read', recording, *options)
             self.assertTrue(recording.exists() and not result.exists())
-            record(room(58, lambda _: 100))
+            record(room(68, lambda _: 100))
             with (mock.patch.object(microphone, 'write_result', side_effect=OSError('disk full')),
                   self.assertRaises(SystemExit)):
                 command('read', recording, *options)
