@@ -313,6 +313,17 @@ def parse_tree(text, packages, root_key):
     return sorted(units), sorted(edges)
 
 
+def listed_packages(text, packages):
+    """The packages in a Cargo tree without branches, one on each line."""
+    found = set()
+    for line in filter(None, text.splitlines()):
+        row = re.fullmatch(r"(\S+) v(\S+)(?: \([^\n]*\))*", line)
+        require(row is not None and f"{row[1]}@{row[2]}" in packages, "unexpected Cargo tree row")
+        found.add(f"{row[1]}@{row[2]}")
+    require(bool(found), "empty Cargo tree")
+    return found
+
+
 def active_platform(predicate, triple, cfg):
     """Evaluate Cargo's target predicates against rustc's cfg for this triple."""
     if predicate is None:
@@ -776,7 +787,7 @@ def collect(root, commit, target, cargo_home):
     root_key, own = own_packages(root, packages, metadata["workspace_members"])
     artifacts = production_targets(root, packages[root_key])
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    reviewed = set()
+    reviewed, every = set(), set()
     for platform in sorted(TARGETS):
         tree = run(root, "cargo", "tree", *flags, "-p", ROOT, "--target", platform, "-e", "normal,build",
                    "--charset", "ascii", "--color", "never", "--no-dedupe", "--format", "{p}|{f}")
@@ -785,6 +796,12 @@ def collect(root, commit, target, cargo_home):
         reviewed.update(u[0] for u in platform_units if u[0] != root_key and u[0] not in own)
         if platform == target:
             units, edges = platform_units, platform_edges
+        every |= listed_packages(run(root, "cargo", "tree", *flags, "--workspace", "--target", platform, "-e", "normal,build,dev",
+                                     "--color", "never", "--prefix", "none", "--format", "{p}"), packages)
+    # Only tests, benches, examples or a package of our own that is not used yet need these. They are
+    # checked like the others, but are in neither the SBOM nor the notices, because they do not ship.
+    unshipped = every - reviewed - own.keys() - {root_key}
+    reviewed |= unshipped
     lock_bytes = committed_input(root, commit, "Cargo.lock")
     lock = tomllib.loads(lock_bytes.decode())
     require(lock["version"] == 4, "unsupported Cargo lock format")
@@ -814,6 +831,9 @@ def collect(root, commit, target, cargo_home):
                                          lambda name: committed_input(root, commit, name))
         components.append(component)
         texts[key] = notices
+    for key in sorted(unshipped):
+        verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry",
+                     lambda name: committed_input(root, commit, name))
     def unit(u):
         return {"package": u[0], "role": u[1], "features": list(u[2])}
     sbom = {"schema": 3, "scope": "rust-library-and-foreground-source-closure", "commit": commit,

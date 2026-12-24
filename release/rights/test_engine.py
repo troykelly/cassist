@@ -98,6 +98,14 @@ class ProductionTargetsTests(unittest.TestCase):
 
 
 class TreeTests(unittest.TestCase):
+    def test_lists_every_package_of_a_plain_tree_and_refuses_what_it_does_not_know(self):
+        packages = {"cassist-engine@0.0.0": {}, "derive@1.0.0": {}, "tool@2.0.0": {}}
+        text = "cassist-engine v0.0.0 (/repository/engine)\nderive v1.0.0 (proc-macro)\n\ntool v2.0.0\ntool v2.0.0 (*)\n"
+        self.assertEqual(engine.listed_packages(text, packages), packages.keys())
+        for wrong in ("", "\n", "other v1.0.0\n", "tool v3.0.0\n", "tool 2.0.0\n", "[dev-dependencies]\n", "tool v2.0.0 extra\n"):
+            with self.subTest(text=wrong), self.assertRaises(Invalid):
+                engine.listed_packages(wrong, packages)
+
     def test_target_and_build_feature_context_and_proc_macro(self):
         packages = {name + "@1.0.0": {"targets": [{"kind": ["lib"]}]}
                     for name in ("root", "a", "b", "derive", "helper")}
