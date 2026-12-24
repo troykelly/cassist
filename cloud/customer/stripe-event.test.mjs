@@ -65,13 +65,19 @@ test('rejects bounded input and shape errors without leaking provider data',asyn
   assert.equal(await verify('not bytes',header(original)),null);
   for (const bad of [null,[],{...event(),object:'v2.core.event'},{...event(),id:'evt_bad\n'},
     {...event(),created:0},{...event(),api_version:'2025-03-31.basil'},{...event(),api_version:null},
-    {...event(),account:'acct_fixture'},{...event(),account:null},{...event(),context:'acct_fixture'},
-    {...event(),livemode:0},event('invoice.payment_succeeded',invoice),event('invoice.paid',subscription),
+    {...event(),account:'acct_fixture'},{...event(),context:'acct_fixture'},
+    {...event(),type:null},{...event(),livemode:0},event('invoice.paid',subscription),
     event(undefined,{...subscription,customer:{id:'cus_fixture'}}),event(undefined,{...subscription,livemode:true}),
-    event('invoice.paid',{...invoice,parent:null,subscription:'sub_legacy'}),
-    event('invoice.paid',{...invoice,parent:{type:'quote_details'}}),
     event('invoice.paid',{...invoice,parent:{type:'subscription_details',subscription_details:{subscription:{id:'sub_expanded'}}}}),
   ]) { const raw = bytes(bad); assert.equal(await verify(raw,header(raw)),null); }
+  // Genuine, but not about a subscription: known as such, so that Stripe is not asked to send it again.
+  for (const other of [event('invoice.payment_succeeded',invoice),event('customer.created',{object:'customer',id:'cus_fixture',livemode:false}),
+    event('charge.dispute.created',{object:'dispute',id:'dp_fixture',charge:'ch_fixture',livemode:false}),
+    event('invoice.paid',{...invoice,parent:null,subscription:'sub_legacy'}),event('invoice.paid',{...invoice,parent:{type:'quote_details'}})]) {
+    const raw = bytes(other); assert.deepEqual(await verify(raw,header(raw)),{ignored:true});assert.equal(await verify(raw,header(raw,at,previous)),null);
+  }
+  const nulls = bytes({...event(),account:null,context:null});
+  assert.deepEqual(await verify(nulls,header(nulls)),result(event().type),'Stripe may send both as null');
 });
 
 test('takes ownership before yielding and uses fresh nonregressing time for the result',async()=>{
