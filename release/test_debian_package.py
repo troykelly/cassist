@@ -116,6 +116,8 @@ class FileTests(unittest.TestCase):
         self.assertEqual(words["root"], {"pair", "paired", "unpair", "backup", "restore"})
         self.assertEqual(words.keys(), {"root", "_cassist"})
         self.assertFalse(words["root"] & words["_cassist"])
+        # Else a program of the service's account would stand where root stands, perhaps beside the key.
+        self.assertLess(text.index("\n    cd /\n"), text.index("setpriv --reuid=_cassist"))
         done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", "serve"], capture_output=True, text=True)
         self.assertEqual((done.returncode, done.stdout), (2, ""))
 

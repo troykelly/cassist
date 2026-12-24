@@ -34,6 +34,8 @@ set -- "$engine" player "$@"
 # A decoder that a music file has taken over runs as "_cassist" too. So nobody gets a code as that
 # user, and nothing that runs as that user can type into the administrator's terminal: setsid.
 if [ "$user" = _cassist ]; then
+    # Or the program would stand in the folder that the administrator is in, perhaps that of the key.
+    cd /
     set -- setsid --wait setpriv --reuid=_cassist --regid=_cassist --clear-groups --inh-caps=-all \
         --bounding-set=-all --no-new-privs "$@"
 fi
