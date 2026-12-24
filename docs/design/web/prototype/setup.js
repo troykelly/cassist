@@ -53,7 +53,7 @@ export function secure(st = 'form') {
     <label class="row tick"><input type="checkbox" name="terms" required><span class="t">I accept the <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener" style="color:var(--acc)">terms of Let’s Encrypt</a>, who issue the certificate.</span></label><button class="btn pri">${icon('lock')}Get the certificate</button></form>`;
 }
 export const first = () => `<p class="brand gap">${mark}Cassist</p><h1>Your browser will show a warning. That is expected.</h1>
-  <p class="block">Your browser warns, because Cassist made its certificate itself. This can happen again. Continue only if you are at home and the address is the one shown here.</p>
+  <p class="block">Your browser shows a warning, because Cassist made its certificate itself. It can come again, for example after a week. Continue only if you are at home and the address is the one shown here.</p>
   <p class="note block">${icon('lock')}<b class="mono">https://192.0.2.10:8443</b></p>
   <ol class="num block"><li><p>Tap <b>Continue</b>. The warning appears.</p></li><li><p>Check the address. Then tap <b>Advanced</b>.</p></li><li><p>Tap <b>Proceed</b>.</p></li></ol>
   <button class="btn pri wide-btn" onclick="location.search='?open=pair'"><span>Continue</span></button>
