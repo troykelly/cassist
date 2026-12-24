@@ -7,11 +7,11 @@
 //! must be announced (RFC 6762, section 6.2), so a card with more than one is refused.
 
 use crate::{
-    dns_sd::{Card, DnsSd, Pair},
+    dns_sd::{network_of, on_one_card, Card, DnsSd, Network, Pair},
     visibility::{cassist, host_name, Visibility, CASSIST},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::InterfaceIndexOrAddress;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -21,8 +21,6 @@ use std::{
 pub(super) const FAILED: &str = "announce_failed";
 /// How long the goodbye may take at the end.
 const GOODBYE: Duration = Duration::from_millis(500);
-/// Every computer listens to this group on each card.
-const ALL_HOSTS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
 
 /// Why this player cannot be announced. Each is final: the owner has to change something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,13 +82,6 @@ impl Announced {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct OwnCard {
-    name: String,
-    index: u32,
-    length: u8,
-}
-
 /// Before anything else is started: whether this address can be announced at all.
 pub(super) fn check(address: IpAddr) -> Result<(), Refused> {
     match card_of(address) {
@@ -100,49 +91,38 @@ pub(super) fn check(address: IpAddr) -> Result<(), Refused> {
     }
 }
 
-fn card_of(address: IpAddr) -> Result<OwnCard, Refused> {
+fn card_of(address: IpAddr) -> Result<Network, Refused> {
     let IpAddr::V4(address) = address else {
         return Err(Refused::NotIpv4);
     };
     if address.is_loopback() {
         return Err(Refused::Loopback);
     }
-    let read = |path: &str| std::fs::read_to_string(path).map_err(|_| Refused::CardUnknown);
-    let (routes, v4, v6) = (
-        read("/proc/net/route")?,
-        read("/proc/net/fib_trie")?,
-        // Not there if the computer has no IPv6.
-        std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default(),
-    );
-    let same_card = |other| on_one_card(address, other);
-    let (name, length) = only_address(address, &routes, &v4, &v6, same_card)?;
-    let index = read(&format!("/sys/class/net/{name}/ifindex"))?;
-    Ok(OwnCard {
-        index: index.trim().parse().map_err(|_| Refused::CardUnknown)?,
-        name,
-        length,
-    })
+    let card = network_of(address).ok_or(Refused::CardUnknown)?;
+    let v4 = std::fs::read_to_string("/proc/net/fib_trie").map_err(|_| Refused::CardUnknown)?;
+    // Not there if the computer has no IPv6.
+    let v6 = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+    let same_card = |other| on_one_card(address, InterfaceIndexOrAddress::Address(other));
+    only_address(address, &card.name, &v4, &v6, same_card)?;
+    Ok(card)
 }
 
-/// The name of the card with `address`, and the length of its network, if that is its only
-/// address. `same_card` says whether another address of this computer is on the same card.
+/// Whether `address` is the only one on its card. `same_card` says whether another address
+/// of this computer is on the same card.
 fn only_address(
     address: Ipv4Addr,
-    routes: &str,
+    card: &str,
     v4: &str,
     v6: &str,
     same_card: impl Fn(Ipv4Addr) -> io::Result<bool>,
-) -> Result<(String, u8), Refused> {
+) -> Result<(), Refused> {
     let own = own_v4(v4);
     if !own.contains(&address) {
         return Err(Refused::CardUnknown);
     }
-    let (name, length) = crate::dns_sd::find_route(routes, address).ok_or(Refused::CardUnknown)?;
     // The last field of each line is the name of the card.
-    if v6
-        .lines()
-        .any(|line| line.split_whitespace().last() == Some(&name))
-    {
+    let mut v6 = v6.lines().map(|line| line.split_whitespace().last());
+    if v6.any(|name| name == Some(card)) {
         return Err(Refused::SeveralAddresses);
     }
     for other in own.into_iter().filter(|other| *other != address) {
@@ -150,7 +130,7 @@ fn only_address(
             return Err(Refused::SeveralAddresses);
         }
     }
-    Ok((name, length))
+    Ok(())
 }
 
 /// Without those of loopback. The table is described at `lists_v4` in `lan.rs`.
@@ -166,25 +146,10 @@ fn own_v4(table: &str) -> Vec<Ipv4Addr> {
     own
 }
 
-/// Whether two addresses of this computer are on one card. A socket can join a group only
-/// once on each card, and the system says so the second time. Nothing is sent to do this.
-fn on_one_card(first: Ipv4Addr, second: Ipv4Addr) -> io::Result<bool> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.join_multicast_v4(&ALL_HOSTS, &first)?;
-    match socket.join_multicast_v4(&ALL_HOSTS, &second) {
-        Ok(()) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ROUTES: &str = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
-        eth0\t004DA8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\n\
-        eth1\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\n";
     const HOME: Ipv4Addr = Ipv4Addr::new(192, 168, 77, 20);
 
     fn trie(own: &[&str]) -> String {
@@ -200,19 +165,17 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_endian = "little")]
     fn one_address_on_the_card_is_needed() {
         let ask = |own: &[&str], v6: &str, same: fn(Ipv4Addr) -> io::Result<bool>| {
-            only_address(HOME, ROUTES, &trie(own), v6, same)
+            only_address(HOME, "eth0", &trie(own), v6, same)
         };
         let lo = "00000000000000000000000000000001 01 80 10 80       lo\n";
         let other = "fe800000000000008c8799fffe8249c4 0b 40 20 80     eth1\n";
         let ours = "fe800000000000008c8799fffe8249c5 0a 40 20 80     eth0\n";
-        let fine = Ok(("eth0".to_owned(), 24));
-        assert_eq!(ask(&["192.168.77.20"], lo, never), fine);
+        assert_eq!(ask(&["192.168.77.20"], lo, never), Ok(()));
         // Another card can have as many as it likes.
         let two = ["192.168.77.20", "10.0.0.1"];
-        assert_eq!(ask(&two, &format!("{lo}{other}"), never), fine);
+        assert_eq!(ask(&two, &format!("{lo}{other}"), never), Ok(()));
         assert_eq!(ask(&two, lo, |_| Ok(true)), Err(Refused::SeveralAddresses));
         // Also a link-local IPv6 address, which most cards have by themselves.
         let v6 = format!("{lo}{ours}");
