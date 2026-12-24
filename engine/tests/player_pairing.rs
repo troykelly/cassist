@@ -193,7 +193,7 @@ A device that you pair sees the names of your music folders and files, and the
 title, artist and album in each file that plays. If you connected a
 music server, it also sees the titles there.
 {control}
-A pairing usually lasts 30 days.
+A pairing ends 90 days after its last use.
 
 Enter this address on the device:
 
@@ -290,11 +290,11 @@ fn paired_shows_age_and_time_left() {
     let lines: Vec<_> = stdout.lines().collect();
     assert_eq!(lines[0], "Pairings, newest first:");
     assert!(lines[3].starts_with("12  control    "), "{stdout}");
-    assert!(lines[3].contains(" days ago (2020-09-13 UTC)   in "));
-    assert!(lines[3].ends_with(" days (2096-10-02 UTC)"));
+    assert!(lines[3].contains(" days ago (2020-09-13 UTC)"));
+    assert!(lines[3].contains("  in ") && lines[3].ends_with(" days"));
     assert_eq!(
         lines[4],
-        "3   view only  in the future (2096-10-02 UTC)   ended (2020-09-13 UTC)"
+        "3   view only  in the future (2096-10-02 UTC)   in the future    ended"
     );
 }
 
@@ -309,8 +309,7 @@ fn paired_shows_none_and_thirty_two() {
         .map(|index| entry(highest - index, true, PAST, FUTURE, false))
         .collect();
     let stdout = accepted(&["paired"], &paired(&all, &["pairing_no_place"]));
-    let rows =
-        |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC)   in ");
+    let rows = |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC) ");
     assert_eq!(stdout.lines().filter(rows).count(), 32);
     assert!(stdout.ends_with(
         "
