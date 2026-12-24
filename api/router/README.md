@@ -550,15 +550,16 @@ the others:
    `https://`, the entry of our own list, and `/`. Path and query are dropped, with
    `Cache-Control: no-store`. Any other `Host` gets 400 without a link. Never 301 or 308, because
    browsers keep those.
-2. **A code of its own kind.** `cassist-engine player pair --browser` shows 8 characters, as
-   `XXXX-XXXX`, from 32 that are hard to confuse. Case, spaces and the dash do not matter. It lives
-   5 minutes and works once. A new one ends the old one. **Wrong tries do not end it,** or any
-   device at home could block pairing; guessing is bounded by the listener: at most 32 connections a
-   second, with one try for each, and a test holds that. The rights belong to the code: `control`,
-   or `view` with `--view-only`, or `setup` only if the owner asks for it with `--setup`. The very
-   first set-up uses `--first-setup`: also `setup`, but only if the engine has never had a pairing,
-   otherwise `not_first_setup` and no code. Wrong, used and ended get the same answer. It is never
-   in an address, a log or an error.
+2. **A code of its own kind.** `cassist-engine player pair --browser`, or `make_code` (section 12),
+   gives 8 characters, as `XXXX-XXXX`, from 32 that are hard to confuse. Case, spaces and the dash
+   do not matter. It lives 5 minutes and works once. Section 12 says when it ends before that.
+   **Wrong tries do not end it,** or any device at home could block pairing; guessing is bounded by
+   the listener: at most 32 connections a second, with one try for each, and a test holds that. The
+   rights belong to the code: `control`, or `view` with `--view-only`, or `setup` only if the owner
+   asks for it with `--setup`. The very first set-up uses `--first-setup`: also `setup`, but only if
+   the engine has never had a pairing, otherwise `not_first_setup` and no code. After a restore,
+   `--after-restore` does the same, only while nobody has `setup`. Wrong, used and ended get the
+   same answer. It is never in an address, a log or an error.
 3. **`POST /v1/browser/pair` with `{code, name, retryNonce}`** (a name of at most 128 bytes) makes a
    session. The same code and nonce give the same session for 60 seconds, so a lost answer costs
    nothing. The cookie: `__Host-cassist` with 256 random bits, `Secure`, `HttpOnly`,
@@ -571,20 +572,23 @@ the others:
    - **`POST /v1/browser/session`** says whether this browser is paired and with which right, and
      sets the cookie again. The page calls it before each connection, so a page that stays open for
      months does not lose the cookie.
-   - **`POST /v1/browser/leave`** ends the own pairing, then answers, and always deletes the cookie.
+   - **`POST /v1/browser/leave`** ends the own pairing, then answers as `leave` does, and always
+     deletes the cookie.
 4. **The cookie is accepted only under `/v1/browser/`,** which has a WebSocket of its own,
    `/v1/browser/app`, with the same messages. Never at `/v1/app` or under `/v1/router/`. A request
    with both `Cookie` and `Authorization` is refused. **That WebSocket has the sub-protocol
    `cassist.router.v1` in place of the header `Cassist-Router`,** because a page cannot set headers,
    and a parser of its own: extensions that a browser offers are ignored there. The way in for apps
-   stays as strict as it is, and a test holds that.
+   stays as strict as it is, and a test holds that. **Still to be decided, so nobody builds on it
+   yet:** this WebSocket, or in its place an answer to a `POST` that never ends, for the news, and
+   ordinary requests for everything else.
 5. **Where a request comes from** is checked in this order: `Host` is exactly one of our addresses
-   that are valid now, with its port; `Origin` is exactly `https://` and that `Host`; then the cookie
-   or the code. **Everything under `/v1/browser/` needs `Origin`.** Missing, `null`, another port or
-   doubled: 403, and nothing is done, also not to the code. The name of the cookie is compared
-   exactly, and twice in one request is refused; cookies of others are ignored, with up to 16 KiB of
-   headers. `OPTIONS` gets 403. No CORS headers. The page and its files are the same for everybody
-   and need nothing.
+   that are valid now, with its port; `Origin` is exactly `https://` and that `Host`; then the
+   cookie or the code. **Everything under `/v1/browser/` needs `Origin`.** Missing, `null`, another
+   port or doubled: 403, and nothing is done, also not to the code. The name of the cookie is
+   compared exactly, and twice in one request is refused; cookies of others are ignored, with up to
+   16 KiB of headers. `OPTIONS` gets 403. No CORS headers. The page and its files are the same for
+   everybody and need nothing.
 6. **The page** is sent with `Content-Security-Policy: default-src 'none'; script-src 'self';
    style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'none';
    form-action 'none'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`
@@ -598,17 +602,17 @@ the others:
 - **With the engine's own certificate, somebody who controls the home network can take the code at
   pairing, and the session at any later visit where the browser warns again;** Chrome warns again
   after a week. No code is needed for that. Safe are a browser on the computer itself, and the
-  owner's own name with a real certificate. So the page offers that right after the first set-up, and
-  afterwards asks whether the browsers that were paired before should be removed.
+  owner's own name with a real certificate. So the page offers that right after the first set-up,
+  and afterwards asks whether the browsers that were paired before should be removed.
 - **Every other HTTPS service at the same address, on any port, gets this cookie** when the browser
-  opens it, and can replace it. With the Home Assistant app that includes Home Assistant itself, if it
-  uses HTTPS. Its own requests to Cassist are refused, because their `Origin` is another port. A name
-  used for Cassist alone prevents it.
+  opens it, and can replace it. With the Home Assistant app that includes Home Assistant itself, if
+  it uses HTTPS. Its own requests to Cassist are refused, because their `Origin` is another port. A
+  name used for Cassist alone prevents it.
 - **Not known:** whether a WebSocket works on an iPhone with the engine's own certificate. Reports
   say that it does not. To be tried before anything is promised there.
 
-The design had its security review (24 December 2026, by a model of the same vendor); its changes are
-in this text. The code needs a review of its own.
+The design had its security review (24 December 2026, by a model of the same vendor); its changes
+are in this text. The code needs a review of its own.
 
 **This way in is for browsers only.** The app and Home Assistant keep their pinned TLS and their
 `Authorization` header as they are, and the engine never accepts a cookie there, nor their token
@@ -800,48 +804,104 @@ Where they and this text differ, this text counts.
 
 ## 12. Setting up Cassist itself
 
-All of this needs the right `setup`, with the one exception named below, and `agents` is false for
-it in operations.json: **no tool for an AI agent is ever made from it.** A client learns by
-`setupAt` that something changed, and reads it again. Not built yet.
+All of this needs the right `setup`, except `leave`, and `agents` is false for it in
+operations.json: **no tool for an AI agent is ever made from it.** A client learns by `setupAt` that
+something changed, and reads it again. `setupMissing` and `webAddress` come with `setupAt`: a
+`setupAt` without them means false and none. Not built yet.
 
 **Secrets** (tokens, the secret of a customer) go only into Cassist. They are never in an answer, an
-error or the `log`; `secrets` names only which are set. `log` has the client and the `id`, never a
-name, an address or a network. These operations have no `requestId`: after a lost answer, a client
-reads what is there now.
+error or the `log`; `secrets` names only which are set. The engine decides by `secret` in
+`providers`, and treats a field that it does not know as a secret. `log` has the client, its name
+and the `id`, never the name, the address or the network of what was changed. These operations have
+no `requestId`: after a lost answer, a client reads what is there now.
 
-**Paired devices:** `pairings`, `remove_pairing`.
+**Texts from outside,** such as the names of devices and DNS records or the links of an authority,
+are only text to show. A page makes a link only of a `terms` or `url` that begins with `https://`.
+
+**Paired devices:** `pairings`, `remove_pairing`, `leave`.
 
 - `id` is a random value, stable over a restart and a restore. `number` is the one that
   `cassist-engine player paired` shows. It is only to show, never to remove by: after a restore it
   can belong to another device.
 - `claims` is what the device said it is when it paired: `app`, `home_assistant`, `browser`,
-  `agent`, `script`, `other`. A display says "says it is ...".
+  `agent`, `script`, `other`. A display says "says it is ...". `POST /v1/pairing` takes `claims` and
+  a `name` of at most 128 bytes, both optional. **Everybody with `view` sees that name,** in the
+  `log` and as `createdBy`; a client says so beside the field.
 - Removing works at once, and open connections end. **A removal that is not on the disk yet stays in
-  the list,** with its `saved`, until it is. Sent again, it saves again.
-- **Without `id`, a client removes itself, with any right.** The connection can end before the
-  answer. A lost connection proves nothing; a refusal afterwards does. `POST /v1/browser/leave` does
-  the same for a browser and answers in the same way.
-- An `id` of another device without `setup` is `forbidden`, whether it exists or not. The last
-  device with `setup` can be removed too; a client sees that from the list and asks first.
+  the list,** with its `saved`, until it is. Such a device has no access any more. Sent again, it
+  saves again.
+- **`remove_pairing` never removes the device that asks** (`this_device`), so a forgotten or wrong
+  field cannot do it. `leave` ends the own access, with any right. A lost connection proves nothing;
+  a refusal afterwards does.
+- `setups` counts the devices with `setup` that really have access. The last one can be removed or
+  leave too; a client sees it from there and asks first.
+- `addedBy` is the device whose code was used. If that one is removed, a client asks: "Synthetic
+  phone added 2 devices. Remove them too?" It never does that by itself.
 - **`setupMissing` is true while no device has `setup`,** for every client: after a restore, after
-  that removal, or after an update from an older store. A new code from the computer that plays
-  gives it again.
+  the last one was removed or ran out, or after an update from an older store. The way back is a
+  code from the computer that plays: after a restore `cassist-engine player pair --browser
+  --after-restore`, otherwise `--setup` in place of `--after-restore`.
 
-**After a restore from a backup:** `notices`, `confirm_notice`. Devices keep `view` and `control`,
-but nobody has `setup` until somebody uses a new one-time code. The `id` of a notice is new for each
-restore and never comes from the backup; a confirmation counts only for the device that sends it.
+**One-time codes for other devices:** `make_code`, `cancel_code`.
+
+- With `control` or `view`, **never with `setup`:** that is given only at the computer that plays,
+  or on the page for administrators in Home Assistant. A code works once and lives 5 minutes. It
+  ends with its maker: when that device is removed or loses `setup`.
+- **Only one code waits at a time.** A new one of the same device ends its own old one. If a code of
+  somebody else waits: `code_waiting`. A code from the computer itself or from Home Assistant is
+  always given, and ends the one of a device, so that a stolen device cannot block the owner.
+- The code is in this one answer only, never in the `log`. A lost answer is not repeated: make
+  another. A page shows the long code only after a click, as text and as a QR code that holds just
+  this text, and takes it away when it was used, cancelled or has ended. It counts `leftMs` down
+  itself.
+- `setupAt` changes when a code was used, cancelled, replaced, or ended with its maker, not when its
+  time is up. Used means: `pairings` has a new entry with the own `id` as `addedBy`.
+- **A long code names an IP address, never a name:** there the client could meet the certificate of
+  the page, which has another key. It is the engine's own address to which the device that asks is
+  connected, if that is in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`; otherwise
+  a private IPv4 address of the engine, then one in `fc00::/7`; without any: `no_private_address`.
+  The port is the one for apps. With two networks at home, the new device may not reach it, so a
+  page shows `address` too.
+
+**What the owner should know:** `notices`, `confirm_notice`.
+
+- `restored`: Cassist was restored from a backup, so removed devices may have access again. Devices
+  keep `view` and `control`, but nobody has `setup` until somebody uses a code made with
+  `--after-restore`. While the engine cannot write to its disk that this is settled, no code gives
+  `setup`, and the command says why. **A disk or folder that was copied back as a whole is not
+  noticed as a restore.**
+- `setup_code_made`: at the computer or in Home Assistant, a code with `setup` was made.
+- The `id` is new for each notice and never comes from a backup; a confirmation counts only for the
+  device that sends it.
 
 **Networks that count as home:** `networks`, `add_network`, `remove_network`.
 
 - Cassist closes a connection from any other network before TLS, without a word. Being at home
   allows only to connect: every request still needs its pairing.
-- The networks of this computer count by themselves (`own`). Others are added by the owner, only
-  private ones: inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and
-  `fc00::/7`. Everything else is `network_never_allowed`. Networks that overlap are joined, and the
-  answer has the `id` of the joined one; one that is covered already is `changed: false`.
-- **Removing one ends its connections at once.** `check: true` says beforehand how many, and with
-  `isYou` whether this client is one of them. If the network of the computer itself changes,
-  connections end only after 30 seconds without it.
+
+    | A connection comes from | At home? |
+    | --- | --- |
+    | This computer itself | Always |
+    | Private IPv4 or `fc00::/7`, in a network to which a real network card is connected directly | Yes (`own`) |
+    | A link-local address, on the card that it names | Yes |
+    | Public IPv6 | Only in a directly connected prefix of 64 bits or longer, if it called an address of the same card, and that card also has a private address |
+    | A VPN, a mobile connection, a container bridge, a network behind a router | Only if the owner added that network |
+    | Public IPv4 | Never |
+
+- If the engine cannot read its networks, only this computer itself counts.
+- **Only private networks can be added:** inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and
+  `fc00::/7`, and of `100.64.0.0/10` a part of `/16` to `/32`, with the warning
+  `provider_addresses`. Everything else is `network_never_allowed`. `check: true` gives the warning
+  and the stored `range` before the tap, and changes nothing.
+- If one added network lies inside another, they become one, with a new `id`; the old ones are
+  `not_found` then. Neighbours stay two. An added one that is covered already is `changed: false`,
+  with the `id` of the one that covers it. `own` networks take no part in this: one that the
+  computer has itself can be added too, and stays when the computer moves.
+- There is no fixed number: the stored list has at most 16 KiB, then `no_capacity`. `networks`
+  answers in pages, as `state` does.
+- **Removing one ends at once the connections that no other network covers.** `check: true` says
+  beforehand how many, and with `isYou` whether this client is one of them. If the network of the
+  computer itself changes, connections end only after 30 seconds without it.
 - `refused` counts by network, never by address, for a day: "Devices from 10.20.0.0/24 were refused.
   Is that one of your networks?"
 
@@ -850,8 +910,19 @@ restore and never comes from the backup; a confirmation counts only for the devi
 
 - `set_certificate` replaces all settings and begins; whether it works is seen in `certificate`:
   `state`, `step` and `problem`. `renewal_failed` means that the certificate still works.
+- **A secret that is left out stays only if `name`, `directory`, `provider` and all its other fields
+  are unchanged;** otherwise `field_missing`. So nobody can have a stored token sent to another
+  place. The secret of `customer` stays only with the same `directory` and the same `customer.id`.
+- All `settings` together have at most 4 KiB.
+- **The name can go away under the page itself.** Its cookie belongs to that name, so a browser that
+  has the page open there must be paired again at `ownUrl`. With `check: true`, `set_certificate`
+  and `remove_certificate` say it beforehand with `endsYourAddress` and change nothing. A page asks
+  that first, and shows `ownUrl` as a link before the tap, because the answer may not arrive.
 - `agreeTerms` is the own click of the owner and is never set beforehand.
 - `address` is what would be written into the DNS, only a private one. `conflict` is a record of
   somebody else, which Cassist does not touch. `leftBehind` are own records that only the owner can
   delete now.
 - The pinned key of the apps is another one and never changes with this.
+- **`webAddress` in `state`,** for every client, is the page at the owner's name while its
+  certificate is valid. The name may not work in every network at home, so a client offers it beside
+  the address with the number, never alone.
