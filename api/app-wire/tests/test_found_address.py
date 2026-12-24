@@ -32,7 +32,7 @@ def candidates(example):
     return found
 
 
-def passes(server, address, key):
+def key_fits(server, address, key):
     return (
         server["answers"] == "handshake"
         and server["key"] == key
@@ -48,16 +48,34 @@ class FoundAddress(unittest.TestCase):
             with self.subTest(example["name"]):
                 self.check(example)
 
+    def test_lists(self):
+        for example in json.loads(FILE.read_text())["lists"]:
+            with self.subTest(example["name"]):
+                names = {told["id"]: told["name"] for told in example["announcements"]}
+                listed = [
+                    {
+                        "id": key,
+                        "name": name,
+                        "sameName": list(names.values()).count(name) > 1,
+                        "address": None,
+                    }
+                    for key, name in names.items()
+                ]
+                self.assertEqual(listed, example["expected"])
+
     def check(self, example):
         expected = example["expected"]
         (key,) = {told["id"] for told in example["announcements"]}
         tried = candidates(example)
         servers = {server["address"]: server for server in example["network"]}
-        good = [
+        fits = [
             at
             for at, address in tried.items()
-            if at in servers and passes(servers[at], address, key)
+            if at in servers and key_fits(servers[at], address, key)
         ]
+        good = [at for at in fits if servers[at].get("datesFit", True)]
+        if not good:
+            self.assertEqual("date and time" in expected["says"], bool(fits))
         # With more than one, the first to answer counts, and an example cannot tell which.
         self.assertLessEqual(len(good), 1)
         self.assertEqual(expected["shown"], good[0] if good else None)

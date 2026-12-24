@@ -1,5 +1,5 @@
 {
-  "about": "What a client shows when a person chooses an engine that mDNS found and that is not paired (api/v1/README.md, An address found before pairing). Synthetic. Keys A and B stand for the values in 'keys'. An address that is not in 'network' does not answer. 1.1.1.1 only stands for a public address: a test never connects to it. 'applicationBytesSent' is before the handoff.",
+  "about": "What a client shows when a person chooses an engine that mDNS found and that is not paired (api/v1/README.md, An address found before pairing). Synthetic. Keys A and B stand for the values in 'keys'. An address that is not in 'network' does not answer. 1.1.1.1 only stands for a public address: a test never connects to it. 'applicationBytesSent' is before the handoff. 'lists' says what is listed before a person chooses.",
   "keys": {
     "A": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
     "B": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBI"
@@ -133,7 +133,7 @@
       ],
       "expected": {
         "shown": null,
-        "says": "this Cassist does not answer",
+        "says": "this Cassist did not answer",
         "applicationBytesSent": 0
       }
     },
@@ -197,7 +197,7 @@
       ],
       "expected": {
         "shown": null,
-        "says": "this Cassist does not answer",
+        "says": "this Cassist did not answer",
         "applicationBytesSent": 0
       }
     },
@@ -222,7 +222,7 @@
       "network": [],
       "expected": {
         "shown": null,
-        "says": "this Cassist does not answer",
+        "says": "this Cassist did not answer",
         "applicationBytesSent": 0,
         "connections": 0
       }
@@ -284,7 +284,7 @@
       "network": [],
       "expected": {
         "shown": null,
-        "says": "this Cassist does not answer",
+        "says": "this Cassist did not answer",
         "applicationBytesSent": 0,
         "connectionsAtMost": 8,
         "atTheSameTimeAtMost": 4
@@ -395,6 +395,146 @@
         "applicationBytesSent": 0,
         "grantSentTo": "192.168.77.21:8443"
       }
+    },
+    {
+      "name": "only the dates do not fit",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.20",
+          "datesFit": false
+        }
+      ],
+      "expected": {
+        "shown": null,
+        "says": "the date and time of this device or of the computer with Cassist may be wrong",
+        "applicationBytesSent": 0
+      }
+    },
+    {
+      "name": "the dates do not fit, and the key is another one",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "B",
+          "certificateFor": "192.168.77.20",
+          "datesFit": false
+        }
+      ],
+      "expected": {
+        "shown": null,
+        "says": "this Cassist did not answer",
+        "applicationBytesSent": 0
+      }
+    }
+  ],
+  "lists": [
+    {
+      "name": "two engines with one name",
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "B",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.21"
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "id": "A",
+          "name": "Cassist",
+          "sameName": true,
+          "address": null
+        },
+        {
+          "id": "B",
+          "name": "Cassist",
+          "sameName": true,
+          "address": null
+        }
+      ]
+    },
+    {
+      "name": "two names, and one engine announced twice",
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        },
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.22"
+          ]
+        },
+        {
+          "name": "Kitchen",
+          "id": "B",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.21"
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "id": "A",
+          "name": "Cassist",
+          "sameName": false,
+          "address": null
+        },
+        {
+          "id": "B",
+          "name": "Kitchen",
+          "sameName": false,
+          "address": null
+        }
+      ]
     }
   ]
 }
