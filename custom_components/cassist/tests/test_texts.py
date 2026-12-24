@@ -101,6 +101,11 @@ class TextsTest(unittest.TestCase):
                 self.assertEqual(text.count(begin), 1)
                 self.assertIn(known if "{page}" in text else unknown, text)
                 self.assertFalse("remove" in text.lower() and "Leave" not in text and "issues" in path)
+                # The warning comes when the page opens, so it stands before that.
+                steps = min((text.find(one) for one in ("\n1. ", "Open {page}") if one in text), default=len(text))
+                self.assertTrue("step/user" in path or text.index(begin) < steps)
+                if "{when}" in text:
+                    self.assertIn("If the time is not known, or several entries fit, remove none", text)
 
     def test_a_time_is_never_guessed(self):
         self.assertEqual(moment(None), {"when": "at a time that Home Assistant does not know"})

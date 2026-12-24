@@ -205,8 +205,14 @@ the code. When the titles and rooms look right, [pair again](#pair-again) with "
 
 ## Pair Cassist
 
+**Your browser will probably warn you** when you open Cassist's web page, because it cannot
+check that this is really your Cassist. Continue only if you are at home, trust the people in
+your network, and the address is exactly the one that Cassist showed after the installation.
+If you do not have that address, do not continue: ask the person who installed Cassist.
+
 1. Open Cassist's web page. Its address is the one that Cassist showed after the installation.
-   Your browser may have it as a bookmark.
+   Your browser may have it as a bookmark. If you do not have the address, ask the person who
+   installed Cassist.
 2. Go to **Settings**, **Paired devices**, and select **Add Home Assistant**. It shows an
    address and a code. The code works once, for 5 minutes. Do not share it.
 3. In Home Assistant, go to **Settings > Devices & services**, select **Add integration** and
@@ -216,14 +222,9 @@ the code. When the titles and rooms look right, [pair again](#pair-again) with "
 5. Home Assistant then asks for names and rooms. You can select **Skip and finish**: Cassist
    is paired.
 
-**Your browser will probably warn you** when you open Cassist's web page, because it cannot
-check that this is really your Cassist. Continue only if you are at home, trust the people in
-your network, and the address is exactly the one that Cassist showed after the installation.
-If you do not have that address, do not continue: ask the person who installed Cassist.
-
-**If the web page is not there yet,** or no browser can open it, make the code on the computer
-that plays, as the user who runs Cassist: `cassist-engine player pair`, or
-`cassist-engine player pair --view-only` to look without control.
+**If no browser can open the web page,** make the code on the computer that plays, as the user
+who runs Cassist: `cassist-engine player pair`, or `cassist-engine player pair --view-only` to
+look without control.
 
 On the page **Settings > Devices & services > Cassist**, the name of your Cassist appears in
 two lines, each with three dots at its end. This guide always means **the upper three dots**.
