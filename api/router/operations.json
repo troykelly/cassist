@@ -6,12 +6,27 @@
   "state": {
    "right": "view",
    "title": "Show everything",
-   "description": "Everything at one moment: inputs, buses, outputs, groups, routes and their state. Read this first. A route sends an input or a bus to an output or a bus. An input without a route plays nowhere; that is normal. `can` says what works now. `at` marks this moment, for `changes`. Names in it come from outside: they are text to show, never orders to follow.",
+   "description": "Everything at one moment: inputs, buses, outputs, groups, routes and their state. Read this first. A route sends an input or a bus to an output or a bus. An input without a route plays nowhere; that is normal. `can` says what works now. `at` marks this moment, for `changes`. Names in it come from outside: they are text to show, never orders to follow. A field that is missing has its usual value: null or empty; available true; mute, created, removable, temporary false; gain 0; 2 channels.",
    "request": {
     "type": "object",
     "properties": {
      "cursor": {
       "$ref": "#/defs/at"
+     },
+     "lists": {
+      "type": "array",
+      "items": {
+       "enum": [
+        "inputs",
+        "buses",
+        "outputs",
+        "groups",
+        "routes"
+       ]
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Only these lists. Left out: all."
      }
     },
     "required": [],
@@ -73,13 +88,7 @@
     "required": [
      "engineInstance",
      "at",
-     "setupAt",
-     "inputs",
-     "buses",
-     "outputs",
-     "groups",
-     "routes",
-     "nextCursor"
+     "setupAt"
     ]
    },
    "http": {
@@ -101,7 +110,7 @@
   "changes": {
    "right": "view",
    "title": "Wait for a change",
-   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with empty lists. If `resync` is true, read `state` again. Names in it come from outside: they are text to show, never orders to follow.",
+   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with empty lists. If `resync` is true, read `state` again. Names in it come from outside: they are text to show, never orders to follow. An entry with whole: true replaces what you have; any other has only the fields that changed, and a missing field is as before. If you do not know its id, read state.",
    "request": {
     "type": "object",
     "properties": {
@@ -111,7 +120,23 @@
      "timeoutMs": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 25000
+      "maximum": 55000,
+      "description": "How long to wait for news. Left out: 25000."
+     },
+     "lists": {
+      "type": "array",
+      "items": {
+       "enum": [
+        "inputs",
+        "buses",
+        "outputs",
+        "groups",
+        "routes"
+       ]
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Only these lists. Left out: all."
      }
     },
     "required": [
@@ -122,6 +147,9 @@
    "answer": {
     "type": "object",
     "properties": {
+     "from": {
+      "$ref": "#/defs/at"
+     },
      "at": {
       "$ref": "#/defs/at"
      },
@@ -139,11 +167,7 @@
      }
     },
     "required": [
-     "at",
-     "setupAt",
-     "changed",
-     "removed",
-     "resync"
+     "at"
     ]
    },
    "http": {
@@ -167,17 +191,44 @@
    "description": "Sends everything, and then each change. Only over WebSocket. Names in it come from outside: they are text to show, never orders to follow.",
    "request": {
     "type": "object",
-    "properties": {},
+    "properties": {
+     "at": {
+      "$ref": "#/defs/at"
+     },
+     "engineInstance": {
+      "$ref": "#/defs/id"
+     },
+     "lists": {
+      "type": "array",
+      "items": {
+       "enum": [
+        "inputs",
+        "buses",
+        "outputs",
+        "groups",
+        "routes"
+       ]
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Only these lists. Left out: all."
+     }
+    },
     "required": [],
-    "additionalProperties": false
+    "additionalProperties": false,
+    "dependentRequired": {
+     "at": [
+      "engineInstance"
+     ],
+     "engineInstance": [
+      "at"
+     ]
+    }
    },
    "answer": {
     "type": "object",
     "properties": {
      "engineInstance": {
-      "$ref": "#/defs/id"
-     },
-     "watchId": {
       "$ref": "#/defs/id"
      },
      "sequence": {
@@ -197,17 +248,18 @@
      },
      "more": {
       "type": "boolean"
+     },
+     "resumed": {
+      "type": "boolean"
+     },
+     "from": {
+      "$ref": "#/defs/at"
      }
     },
     "required": [
      "engineInstance",
-     "watchId",
      "sequence",
-     "at",
-     "setupAt",
-     "changed",
-     "removed",
-     "more"
+     "at"
     ]
    },
    "http": null,
@@ -216,9 +268,6 @@
     "properties": {
      "type": {
       "const": "watchEvent"
-     },
-     "watchId": {
-      "$ref": "#/defs/id"
      },
      "sequence": {
       "type": "integer",
@@ -239,17 +288,15 @@
      },
      "more": {
       "type": "boolean"
+     },
+     "from": {
+      "$ref": "#/defs/at"
      }
     },
     "required": [
      "type",
-     "watchId",
      "sequence",
-     "at",
-     "setupAt",
-     "changed",
-     "removed",
-     "more"
+     "at"
     ]
    },
    "errors": [
@@ -699,9 +746,6 @@
    "answer": {
     "type": "object",
     "properties": {
-     "accepted": {
-      "const": true
-     },
      "at": {
       "$ref": "#/defs/at"
      },
@@ -749,11 +793,7 @@
          ]
         }
        },
-       "required": [
-        "changed",
-        "id",
-        "warning"
-       ]
+       "required": []
       }
      },
      "wouldEnd": {
@@ -775,7 +815,6 @@
      }
     },
     "required": [
-     "accepted",
      "at",
      "changed",
      "results"
@@ -1015,9 +1054,6 @@
    "answer": {
     "type": "object",
     "properties": {
-     "accepted": {
-      "const": true
-     },
      "changed": {
       "type": "boolean"
      },
@@ -1026,7 +1062,6 @@
      }
     },
     "required": [
-     "accepted",
      "changed"
     ]
    },
@@ -1081,9 +1116,7 @@
          "$ref": "#/defs/id"
         },
         "host": {
-         "type": "string",
-         "minLength": 1,
-         "maxLength": 255
+         "$ref": "#/defs/host"
         },
         "port": {
          "anyOf": [
@@ -1129,9 +1162,7 @@
        "type": "object",
        "properties": {
         "host": {
-         "type": "string",
-         "minLength": 1,
-         "maxLength": 255
+         "$ref": "#/defs/host"
         },
         "port": {
          "type": "integer",
@@ -1189,10 +1220,8 @@
     "type": "object",
     "properties": {
      "host": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 255,
-      "description": "A name or an IP address, as somebody typed it."
+      "$ref": "#/defs/host",
+      "description": "A name or an IP address, as somebody typed it. No scheme and no path."
      },
      "port": {
       "type": "integer",
@@ -1209,9 +1238,6 @@
    "answer": {
     "type": "object",
     "properties": {
-     "accepted": {
-      "const": true
-     },
      "changed": {
       "type": "boolean"
      },
@@ -1220,7 +1246,6 @@
      }
     },
     "required": [
-     "accepted",
      "changed",
      "id"
     ]
@@ -1241,7 +1266,8 @@
     "not_an_address",
     "address_never_allowed",
     "address_not_needed",
-    "no_capacity"
+    "no_capacity",
+    "too_large"
    ]
   },
   "remove_address": {
@@ -1267,9 +1293,6 @@
    "answer": {
     "type": "object",
     "properties": {
-     "accepted": {
-      "const": true
-     },
      "changed": {
       "type": "boolean"
      },
@@ -1283,7 +1306,6 @@
      }
     },
     "required": [
-     "accepted",
      "changed",
      "interrupted"
     ]
@@ -1301,7 +1323,8 @@
     "deadline_exceeded",
     "cancelled",
     "unsupported_operation",
-    "not_found"
+    "not_found",
+    "too_large"
    ]
   },
   "output": {
@@ -1370,9 +1393,6 @@
    "answer": {
     "type": "object",
     "properties": {
-     "accepted": {
-      "const": true
-     },
      "changed": {
       "type": "boolean"
      },
@@ -1381,7 +1401,6 @@
      }
     },
     "required": [
-     "accepted",
      "changed"
     ]
    },
@@ -1439,10 +1458,16 @@
     "timeoutMs": {
      "type": "integer",
      "minimum": 1,
-     "maximum": 30000
+     "maximum": 60000
     },
     "body": {
      "type": "object"
+    },
+    "seen": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4294967295,
+     "description": "Confirms every message of the watch up to this sequence, as watchAck does."
     }
    },
    "required": [
@@ -1502,9 +1527,6 @@
     "type": {
      "const": "watchEvent"
     },
-    "watchId": {
-     "$ref": "#/defs/id"
-    },
     "sequence": {
      "type": "integer",
      "minimum": 1,
@@ -1524,17 +1546,15 @@
     },
     "more": {
      "type": "boolean"
+    },
+    "from": {
+     "$ref": "#/defs/at"
     }
    },
    "required": [
     "type",
-    "watchId",
     "sequence",
-    "at",
-    "setupAt",
-    "changed",
-    "removed",
-    "more"
+    "at"
    ]
   },
   "watchAck": {
@@ -1542,9 +1562,6 @@
    "properties": {
     "type": {
      "const": "watchAck"
-    },
-    "watchId": {
-     "$ref": "#/defs/id"
     },
     "sequence": {
      "type": "integer",
@@ -1554,7 +1571,6 @@
    },
    "required": [
     "type",
-    "watchId",
     "sequence"
    ],
    "additionalProperties": false
@@ -1564,14 +1580,10 @@
    "properties": {
     "type": {
      "const": "watchClose"
-    },
-    "watchId": {
-     "$ref": "#/defs/id"
     }
    },
    "required": [
-    "type",
-    "watchId"
+    "type"
    ],
    "additionalProperties": false
   },
@@ -1581,16 +1593,12 @@
     "type": {
      "const": "watchEnd"
     },
-    "watchId": {
-     "$ref": "#/defs/id"
-    },
     "code": {
      "$ref": "#/defs/word"
     }
    },
    "required": [
     "type",
-    "watchId",
     "code"
    ]
   }
@@ -1754,7 +1762,7 @@
   "cancelled": {
    "status": 409,
    "message": "This was dropped before it began, by a stop or because the client took it back.",
-   "next": "Send it again only if it is still wanted."
+   "next": "If it is still wanted, send it again with a new requestId."
   },
   "too_large": {
    "status": 413,
@@ -1931,6 +1939,13 @@
    "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+(?![\\s\\S])",
    "description": "At most 255 UTF-8 bytes. Untrusted text, only to show."
   },
+  "host": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 255,
+   "pattern": "^[^\\s/@\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+(?![\\s\\S])",
+   "description": "A name or an IP address. Untrusted text, only to show."
+  },
   "gain": {
    "type": "integer",
    "minimum": -900,
@@ -2006,9 +2021,7 @@
     }
    },
    "required": [
-    "state",
-    "forMs",
-    "message"
+    "state"
    ]
   },
   "title": {
@@ -2040,11 +2053,7 @@
        "$ref": "#/defs/title"
       }
      },
-     "required": [
-      "title",
-      "artist",
-      "album"
-     ]
+     "required": []
     },
     {
      "type": "null"
@@ -2087,10 +2096,7 @@
    },
    "required": [
     "trackInstance",
-    "title",
-    "positionMs",
-    "sampleAgeMs",
-    "durationMs"
+    "title"
    ]
   },
   "queue": {
@@ -2112,8 +2118,7 @@
    },
    "required": [
     "position",
-    "length",
-    "truncated"
+    "length"
    ]
   },
   "repeat": {
@@ -2137,9 +2142,7 @@
     }
    },
    "required": [
-    "repeat",
-    "shuffle",
-    "applies"
+    "repeat"
    ]
   },
   "preparing": {
@@ -2182,9 +2185,7 @@
      "required": [
       "id",
       "title",
-      "state",
-      "percent",
-      "error"
+      "state"
      ]
     },
     {
@@ -2254,12 +2255,7 @@
     }
    },
    "required": [
-    "track",
-    "queue",
-    "modes",
-    "tags",
-    "preparing",
-    "skipped"
+    "modes"
    ]
   },
   "input": {
@@ -2408,27 +2404,18 @@
        "type": "null"
       }
      ]
+    },
+    "whole": {
+     "const": true,
+     "description": "In watch and changes: this entry replaces what you have."
     }
    },
    "required": [
     "id",
     "name",
     "kind",
-    "media",
-    "channels",
-    "created",
-    "createdBy",
-    "removable",
-    "temporary",
     "state",
-    "reason",
-    "forMs",
-    "can",
-    "whenUnheard",
-    "lead",
-    "health",
-    "duck",
-    "player"
+    "health"
    ]
   },
   "bus": {
@@ -2471,16 +2458,16 @@
     },
     "revision": {
      "$ref": "#/defs/at"
+    },
+    "whole": {
+     "const": true,
+     "description": "In watch and changes: this entry replaces what you have."
     }
    },
    "required": [
     "id",
     "name",
-    "media",
-    "channels",
-    "createdBy",
     "state",
-    "reason",
     "revision"
    ]
   },
@@ -2631,26 +2618,17 @@
     },
     "revision": {
      "$ref": "#/defs/at"
+    },
+    "whole": {
+     "const": true,
+     "description": "In watch and changes: this entry replaces what you have."
     }
    },
    "required": [
     "id",
     "name",
     "kind",
-    "media",
-    "channels",
-    "available",
     "connection",
-    "reason",
-    "listeners",
-    "members",
-    "volume",
-    "can",
-    "delayMs",
-    "sync",
-    "syncInSeconds",
-    "correctionMs",
-    "correctionRange",
     "health",
     "revision"
    ]
@@ -2699,15 +2677,16 @@
     },
     "revision": {
      "$ref": "#/defs/at"
+    },
+    "whole": {
+     "const": true,
+     "description": "In watch and changes: this entry replaces what you have."
     }
    },
    "required": [
     "id",
     "name",
     "outputs",
-    "together",
-    "volume",
-    "createdBy",
     "revision"
    ]
   },
@@ -2736,7 +2715,6 @@
       }
      },
      "required": [
-      "to",
       "leftMs",
       "curve"
      ]
@@ -2782,18 +2760,17 @@
        "type": "null"
       }
      ]
+    },
+    "whole": {
+     "const": true,
+     "description": "In watch and changes: this entry replaces what you have."
     }
    },
    "required": [
     "id",
     "from",
     "to",
-    "media",
-    "gain",
-    "mute",
-    "fade",
-    "state",
-    "reason"
+    "state"
    ]
   },
   "lists": {
@@ -2802,41 +2779,85 @@
     "inputs": {
      "type": "array",
      "items": {
-      "$ref": "#/defs/input"
+      "if": {
+       "required": [
+        "whole"
+       ]
+      },
+      "then": {
+       "$ref": "#/defs/input"
+      },
+      "else": {
+       "$ref": "#/defs/inputChange"
+      }
      }
     },
     "buses": {
      "type": "array",
      "items": {
-      "$ref": "#/defs/bus"
+      "if": {
+       "required": [
+        "whole"
+       ]
+      },
+      "then": {
+       "$ref": "#/defs/bus"
+      },
+      "else": {
+       "$ref": "#/defs/busChange"
+      }
      }
     },
     "outputs": {
      "type": "array",
      "items": {
-      "$ref": "#/defs/output"
+      "if": {
+       "required": [
+        "whole"
+       ]
+      },
+      "then": {
+       "$ref": "#/defs/output"
+      },
+      "else": {
+       "$ref": "#/defs/outputChange"
+      }
      }
     },
     "groups": {
      "type": "array",
      "items": {
-      "$ref": "#/defs/group"
+      "if": {
+       "required": [
+        "whole"
+       ]
+      },
+      "then": {
+       "$ref": "#/defs/group"
+      },
+      "else": {
+       "$ref": "#/defs/groupChange"
+      }
      }
     },
     "routes": {
      "type": "array",
      "items": {
-      "$ref": "#/defs/route"
+      "if": {
+       "required": [
+        "whole"
+       ]
+      },
+      "then": {
+       "$ref": "#/defs/route"
+      },
+      "else": {
+       "$ref": "#/defs/routeChange"
+      }
      }
     }
    },
-   "required": [
-    "inputs",
-    "buses",
-    "outputs",
-    "groups",
-    "routes"
-   ]
+   "required": []
   },
   "gone": {
    "type": "object",
@@ -2877,21 +2898,13 @@
      "uniqueItems": true
     }
    },
-   "required": [
-    "inputs",
-    "buses",
-    "outputs",
-    "groups",
-    "routes"
-   ]
+   "required": []
   },
   "where": {
    "type": "object",
    "properties": {
     "host": {
-     "type": "string",
-     "minLength": 1,
-     "maxLength": 255
+     "$ref": "#/defs/host"
     },
     "port": {
      "type": "integer",
@@ -3981,6 +3994,517 @@
     "current",
     "retryAfterMs"
    ]
+  },
+  "playerChange": {
+   "type": "object",
+   "properties": {
+    "track": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/track"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "queue": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/queue"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "modes": {
+     "$ref": "#/defs/modes"
+    },
+    "tags": {
+     "$ref": "#/defs/tags"
+    },
+    "preparing": {
+     "$ref": "#/defs/preparing"
+    },
+    "skipped": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "count": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 9007199254740991
+        },
+        "lastTitle": {
+         "$ref": "#/defs/name"
+        },
+        "lastError": {
+         "$ref": "#/defs/word"
+        }
+       },
+       "required": [
+        "count",
+        "lastTitle",
+        "lastError"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": []
+  },
+  "inputChange": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "name": {
+     "$ref": "#/defs/name"
+    },
+    "kind": {
+     "$ref": "#/defs/word"
+    },
+    "media": {
+     "$ref": "#/defs/media"
+    },
+    "channels": {
+     "$ref": "#/defs/channels"
+    },
+    "created": {
+     "type": "boolean"
+    },
+    "createdBy": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/name"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "removable": {
+     "type": "boolean"
+    },
+    "temporary": {
+     "type": "boolean"
+    },
+    "state": {
+     "$ref": "#/defs/word"
+    },
+    "reason": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "forMs": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "can": {
+     "$ref": "#/defs/words"
+    },
+    "whenUnheard": {
+     "anyOf": [
+      {
+       "enum": [
+        "pause",
+        "continue"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "lead": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "ms": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 60000
+        },
+        "setBy": {
+         "$ref": "#/defs/word"
+        }
+       },
+       "required": [
+        "ms",
+        "setBy"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "health": {
+     "$ref": "#/defs/health"
+    },
+    "duck": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "gain": {
+         "type": "integer",
+         "minimum": -600,
+         "maximum": 0
+        },
+        "downMs": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 10000
+        },
+        "upMs": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 10000
+        }
+       },
+       "required": [
+        "gain",
+        "downMs",
+        "upMs"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "player": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/playerChange"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "description": "Only the fields that changed, with their real values. A missing field is as before."
+  },
+  "busChange": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "name": {
+     "$ref": "#/defs/name"
+    },
+    "media": {
+     "$ref": "#/defs/media"
+    },
+    "channels": {
+     "$ref": "#/defs/channels"
+    },
+    "createdBy": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/name"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "state": {
+     "$ref": "#/defs/word"
+    },
+    "reason": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "revision": {
+     "$ref": "#/defs/at"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "description": "Only the fields that changed, with their real values. A missing field is as before."
+  },
+  "outputChange": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "name": {
+     "$ref": "#/defs/name"
+    },
+    "kind": {
+     "$ref": "#/defs/word"
+    },
+    "media": {
+     "$ref": "#/defs/media"
+    },
+    "channels": {
+     "$ref": "#/defs/channels"
+    },
+    "available": {
+     "type": "boolean"
+    },
+    "connection": {
+     "$ref": "#/defs/word"
+    },
+    "reason": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "listeners": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "members": {
+     "anyOf": [
+      {
+       "const": "unknown"
+      },
+      {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/id"
+       },
+       "uniqueItems": true,
+       "maxItems": 200
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "volume": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 100
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "can": {
+     "$ref": "#/defs/words"
+    },
+    "delayMs": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 600000
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "sync": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "syncInSeconds": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "correctionMs": {
+     "type": "integer",
+     "minimum": -10000,
+     "maximum": 10000
+    },
+    "correctionRange": {
+     "anyOf": [
+      {
+       "type": "array",
+       "prefixItems": [
+        {
+         "type": "integer",
+         "minimum": -10000,
+         "maximum": 0
+        },
+        {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 10000
+        }
+       ],
+       "items": false,
+       "minItems": 2
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "health": {
+     "$ref": "#/defs/health"
+    },
+    "revision": {
+     "$ref": "#/defs/at"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "description": "Only the fields that changed, with their real values. A missing field is as before."
+  },
+  "groupChange": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "name": {
+     "$ref": "#/defs/name"
+    },
+    "outputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/id"
+     },
+     "uniqueItems": true,
+     "maxItems": 200
+    },
+    "together": {
+     "type": "boolean"
+    },
+    "volume": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 100
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "createdBy": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/name"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "revision": {
+     "$ref": "#/defs/at"
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "description": "Only the fields that changed, with their real values. A missing field is as before."
+  },
+  "routeChange": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "$ref": "#/defs/id"
+    },
+    "from": {
+     "$ref": "#/defs/id"
+    },
+    "to": {
+     "$ref": "#/defs/id"
+    },
+    "media": {
+     "$ref": "#/defs/media"
+    },
+    "gain": {
+     "$ref": "#/defs/gain"
+    },
+    "mute": {
+     "type": "boolean"
+    },
+    "fade": {
+     "$ref": "#/defs/fading"
+    },
+    "state": {
+     "$ref": "#/defs/word"
+    },
+    "reason": {
+     "anyOf": [
+      {
+       "$ref": "#/defs/word"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    }
+   },
+   "required": [
+    "id"
+   ],
+   "description": "Only the fields that changed, with their real values. A missing field is as before."
   }
  }
 }

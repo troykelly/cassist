@@ -30,7 +30,7 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
 
 | List | Fields |
 | --- | --- |
-| `inputs` | `id`, `name`, `kind`, `media`, `channels`, `created`, `createdBy`, `removable`, `temporary`, `state`, `reason`, `forMs`, `can`, `whenUnheard`, `lead`, `health`, `player` |
+| `inputs` | `id`, `name`, `kind`, `media`, `channels`, `created`, `createdBy`, `removable`, `temporary`, `state`, `reason`, `forMs`, `can`, `whenUnheard`, `lead`, `health`, `duck`, `player` |
 | `buses` | `id`, `name`, `media`, `channels`, `createdBy`, `state`, `reason`, `revision` |
 | `outputs` | `id`, `name`, `kind`, `media`, `channels`, `available`, `connection`, `reason`, `listeners`, `members`, `volume`, `can`, `delayMs`, `sync`, `syncInSeconds`, `correctionMs`, `correctionRange`, `health`, `revision` |
 | `groups` | `id`, `name`, `outputs: [ids]`, `together`, `volume`, `createdBy`, `revision` |
@@ -38,9 +38,9 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
 
 - `media` is `["audio"]` for now, so that video needs no new form later.
 - Input `state`: `stopped`, `playing`, `paused`, `failed` for a player, a `url` and an
-  `announcement`, which all have the commands of a player and a filled `player`; `playing`,
-  `waiting`, `failed` for the others, the *live inputs*. `reason` and `forMs` say why and for how
-  long.
+  `announcement`, which all have a filled `player`; `playing`, `waiting`, `failed` for the others,
+  the *live inputs*. A `url` has the commands of a player. **An `announcement` has only `play` and
+  `stop`;** everything else is `unsupported`. `reason` and `forMs` say why and for how long.
 - `player`: null, or `track`, `queue`, `modes`, `tags`, `preparing`, `skipped` as section 11 says. A
   book can be copied while something else still plays.
 - `can`: what works now, so that nobody has to guess.
@@ -120,28 +120,38 @@ state before the list.
     ends the inputs or buses themselves, and nothing in other rooms.
   - If the members of a Google speaker group are known, it counts in both directions: the group is
     busy if something plays on one of them, and each of them is busy if something plays on the
-    group. `mix` is refused there with `group_member`: such a speaker cannot mix.
+    group. `mix` between the group and one of its members is refused with `group_member`, because
+    such a speaker cannot mix. Two sounds that both go to the same output, also to the group, are
+    mixed by the engine as everywhere.
 - **`playHere` is made by the engine,** so that no two clients make a player for the same room:
   1. If a player goes to this output, and no other input or bus that is not temporary does, that one
      plays, on all its outputs. So joined rooms stay together.
   2. Otherwise the player that the engine made for this output before, if it goes nowhere and is
      `stopped` or `failed`: it is routed again, with its repeat and shuffle. **A paused one is left
-     alone,** so a place in a book is not lost without a question.
+     alone,** so a place in a book is not lost without a question. If there are several, the one
+     used last.
   3. Otherwise a new one, named after the output ("Kitchen player"). If that name exists already, it
      gets a number ("Kitchen player 2").
+
+  "A player" is an input of the kind `player`, not a `url`. **A paused player that goes nowhere and
+  that the engine made by itself, with `playHere`, is removed 7 days after its last use,** or
+  earlier if memory is needed, the one used longest ago first. One that somebody created with
+  `createInput` or renamed is never removed by itself.
 
   | What is there | `refuse` (default) | `mix` | `replace` |
   | --- | --- | --- | --- |
   | Nothing | the player of rule 2 or 3 plays | the same | the same |
-  | The player of rule 1, `stopped` or `failed` | it plays | it plays | it plays |
-  | The player of rule 1 plays, is paused, or has something in `preparing` | `output_busy` | `unsupported`: one player plays one thing | it plays the new source |
+  | The player of rule 1, idle | it plays | it plays | it plays |
+  | The player of rule 1, not idle | `output_busy` | `unsupported`: one player plays one thing | it plays the new source |
   | Something else, without the player that the engine made for this output | `output_busy` | the player of rule 2 or 3 is added | the other routes **here** end, that player plays |
-  | Something else, and that player too | `output_busy` | it plays if it is `stopped` or `failed`, otherwise `unsupported` | the other routes here end, it plays |
+  | Something else, and that player too | `output_busy` | it plays if it is idle, otherwise `unsupported` | the other routes here end, it plays |
 
+  *Idle* is a player that is `stopped` or `failed` and has nothing in `preparing` that is `copying`
+  or `held`. A copy that is `ready` or `failed` there keeps no room busy.
   - **Without `source`** it only prepares, and `replace` is refused with `invalid_request`. If the
     player is there already: `changed: false`. If nothing is there: it is found or made, and routed;
-    here rule 2 also takes a paused one, which stays paused. If only something else is there:
-    `output_busy`, or with `mix` it is added.
+    here rule 2 also takes a paused one, the one used last, which stays paused. If only something
+    else is there: `output_busy`, or with `mix` it is added.
   - The result has the `id` of the player, and `ref` works on it. So two silent rooms are joined
     with `playHere` (kitchen, `ref: "a"`) and `setRoutes` (living room, from `ref:a`) in one list.
 - **`playHere` on a group:** the same rules, with "goes to every output of the group" in place of
@@ -200,12 +210,18 @@ state before the list.
   the reason `other_app`, `unreachable` or `not_taken`. **`playHere` is refused:** `output_in_use`
   if somebody else uses it, `output_unavailable` if it is not found.
   - **Nothing takes a device from somebody else, and nothing takes one by itself,** also not after a
-    restart or on a timer. News from the device may change the reason, but start no sound.
+    restart or on a timer. News from the device may change the reason, but start no sound. The only
+    exception is a device that was lost while it played, and comes back (section 5).
   - **Every `route`, `setRoutes`, `playHere`, and `transport` with `play` or `resume` looks again
     whether the devices are free now,** also if the route exists already, and connects if so
     (`changed: true`). That is how a person starts a route that waits. `play` and `resume` do it for
-    all routes of the player; if it has routes, but none of its devices can be had, they are refused
-    with `output_in_use` or `output_unavailable`, so nobody waits for a sound that cannot come.
+    all routes of the player, also those through a bus; if it has routes, but none of its devices
+    can be had, they are refused with `output_in_use` or `output_unavailable`, so nobody waits for a
+    sound that cannot come. A player without any route is accepted, and is then `paused` with
+    `no_output`.
+  - **If a book must first be copied,** the device is taken when the sound begins, not at the tap:
+    for at most 15 minutes, the person's `play` covers that. If the device is not free then, the
+    player is `paused` with `no_output`, nothing is taken, and the route shows why.
 - A bus that would feed itself, directly or in a circle, is refused with `loop`.
 - **AES3 (ST 2110-31) is never touched:** no gain, mute, fade or mix; `format_unsupported`.
 - **New settings** of an established input or output (address, port) are not in this list. They
@@ -222,44 +238,55 @@ state before the list.
   `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
   and 20 become 60 and 30. The engine remembers the proportion, also at 0, so nothing is lost by
-  turning down and up again. Each output has one remembered value, for all its groups; setting an
-  output alone replaces it. Nobody gets above the number that was set. If all are at 0 and no
-  proportion is known, all get the same. An output whose volume is not known is left alone; if none
-  is known, `volume` is null, and setting it is `unsupported`. Each output keeps its own volume,
-  which can be set alone.
+  turning down and up again. Each output has one remembered value, for all its groups and without
+  rounding; every setting above 0 replaces it, and so does setting the output alone. Nobody gets
+  above the number that was set. If all are at 0 and no proportion is known, all get the same. An
+  output whose volume is not known is left alone; if none is known, `volume` is null, and setting it
+  is `unsupported`. Each output keeps its own volume, which can be set alone.
 - **`details`:** an input or output; its `health`, counters since it was opened as `{key, label,
   value}` (`frames_lost`, `frames_late`, `silence_ms`, `stalls`, `connections`, `clock_error_ns`
   ...), and the last events as `{time, event, listener, reason, value}`. Whole numbers only, with
   the unit in the key. It stays on this computer; reports to us are a separate choice of the owner,
-  off by default. For "what is wrong with this speaker?". No names, titles or addresses.
-- **`state`:** everything at one moment: `{engineInstance, at, inputs, buses, outputs, groups,
-  routes}`, in pages that belong together, each at most 64 KiB. `at` is opaque. The engine keeps
-  the moment for 30 seconds after the last page, for 4 readers of each client; then
+  off by default. For "what is wrong with this speaker?". No names, titles or addresses, except
+  `refused` (section 6).
+- **`state`:** everything at one moment: `{engineInstance, at, setupAt, inputs, buses, outputs,
+  groups, routes}`, in pages that belong together, each at most 64 KiB. `at` is opaque. The engine
+  keeps the moment for 30 seconds after the last page, for 4 readers of each client; then
   `cursor_expired`. A position is measured when its page is sent.
 - **`changes`,** for HTTP programs and agents, so that nobody has to ask again and again: `{at,
-  timeoutMs}` answers when something is newer, or after `timeoutMs` (left out: 25 seconds, the
-  most): `{at, changed: {inputs, buses, outputs, groups, routes}, removed: {the same}, resync}`.
-  Without news, the same `at` and empty lists. `resync: true`: read `state` again. It comes too
-  after a restart, or if the news is more than 64 KiB.
+  timeoutMs}` answers when something is newer, or after `timeoutMs` (left out: 25 seconds; at most
+  55): `{from, at, changed: {inputs, buses, outputs, groups, routes}, removed: {the same}}`. Without
+  news, only the same `at`. `resync: true`: read `state` again. It comes too after a restart, or if
+  the news is more than 64 KiB. The engine keeps nothing for it: several calls at a time, each with
+  its own `at`, are fine.
 - **`browse`:** the library in pages, with the rules of today: one root, entries `{id, kind, title,
   lasting}`. `lasting` says whether the `id` may be stored.
-- **The answer of `apply`:** `{accepted: true, at, changed, results: [{changed, id, warning}]}`, one
-  result for each change, in order. `warning` is null, or `{code, message}` with a fixed sentence.
+- **The answer of `apply`:** `{at, changed, results: [{changed, id, warning}]}`, one result for each
+  change, in order. In a result, `changed` is left out if it is true, and `id` and `warning` if they
+  are null, so `{}` means: done. `warning` is `{code, message}` with a fixed sentence.
   `id`: for `playHere` the player; for `create...` what was made; for `route`, `setRoute`, `unroute`
   and `fade` the route; for `crossfade` the new route; else what was named. For changes of routes on
   a group it is null.
 - A new `delayMs`, `forMs`, `syncInSeconds`, position or `leftMs` of a fade is no news if only time
   has passed. **A jump of the position is news:** a seek, a pause, a stall (section 11). `setupAt`
   in `state`, `changes` and `watch` is opaque and changes when the setup changed: whoever has that
-  right reads the setup again.
-- **`watch`,** for our apps: one for all lists, `{at, changed: {...}, removed: {...}, more}`. A new
-  one begins with an empty list. `more: false` comes when everything was sent that existed at its
-  beginning; from then on, both ends of every route are known to the client. The engine sends at
-  most 8 messages a second and 16 KiB each, so that acknowledgements never break a limit.
-  A larger change is split, with `more: true` until all of it was sent. Things come before the
-  routes that need them, and removed routes before removed things. A client that has not
+  right reads the setup again. It is news too, then without lists.
+- **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
+  more}`. A new one begins with an empty list. The first message without `more` comes when
+  everything was sent that existed at its beginning; from then on, both ends of every route are
+  known to the client. **Changes within 100 ms go together;** the first after quiet goes at once.
+  The engine sends at most 10 messages a second and 16 KiB each, so that acknowledgements never
+  break a limit. A larger change is split, with `more: true` until all of it was sent. Things come
+  before the routes that need them, and removed routes before removed things. A client that has not
   acknowledged for 10 seconds, or for which too many removed ids would have to be kept, gets
   `watchEnd` with `resync_required`: begin again after 1 second, then after 2, 4 and so on up to 30.
+- **Going on where it was:** `watch` with `at` and `engineInstance` gets only what changed since
+  then, with `resumed: true`. The `at` must have come with or after the first message without
+  `more`. If the engine is another instance, does not reach back that far, or the `lists` are
+  others, **it sends everything, never a part,** without `resumed`, and the client forgets what it
+  had. The engine keeps nothing for a client that is away, only one list of removed ids for all, at
+  least 1,024. So a page or an app that nobody sees closes its watch and its connection.
+- **Only what is wanted:** `lists` in `state`, `changes` and `watch` names the lists. Left out: all.
 - **`requestId`** (1 to 64 characters) in `apply`, `transport` and `output`; our apps always send
   one, a new one for each new action, with the `engineInstance` that they saw then. Both are kept
   together.
@@ -281,8 +308,10 @@ state before the list.
     could be untrue.
   - The engine keeps at least 256 answers for each client. If there are more, it drops the oldest
     answers, **but keeps their ids** for the 10 minutes, at least 8,192: only such an id gets
-    `outcome_unknown`. A new id is always taken, or gets `rate_limited` if even the ids are full.
-  - A slider sends at most 10 values a second, and always the newest.
+    `outcome_unknown`. A new id is always taken, or gets `rate_limited` if even the ids are full; a
+    `stop` is taken even then.
+  - A slider sends at most 10 values a second, and always the newest. Its steps need no `requestId`,
+    only the last value has one; without a `requestId`, no `engineInstance` is needed either.
 - **One transport command at a time for each input,** and one volume for each output. The next ones
   wait in order, at most 4, then `rate_limited`. **A `stop` is always taken: it also drops every
   `play` for this input that still waits,** for example for slow storage, also one from an `apply`.
@@ -348,22 +377,34 @@ longer *lead*). The design:
   `url` and `announcement`. A `player` that plays an address has `pause`: it stops to fetch, and
   goes on with what is sent then. A bus that goes nowhere does not count as hearing, nor does a
   route that waits for its device.
+- **A device that is lost while it plays,** such as a speaker that drops out of the Wi-Fi:
+  - Other rooms with the same sound go on without a break. When it comes back while that sound still
+    plays, it joins again by itself, in sync, if nobody else uses it.
+  - If it was the only one that was heard, 10 seconds pass first. If it is back by then, the sound
+    goes on. If not, the player is `paused` with `no_output` at the place that was last **heard**,
+    and goes on only when somebody presses play. A live input comes back by itself with the device,
+    if that is free.
+  - This holds only for a route that was heard, and until the sound ends, somebody stops, pauses or
+    changes it, or the engine restarts. If another app takes the device meanwhile, the route waits
+    with `other_app`, and does not come back by itself.
 - A live input that stops sending is `waiting`. Its sound comes back by itself with the sender, once
   its clock is locked.
 - **Temporary inputs** go when they have ended, 60 seconds after they failed (so that their client
   can read why), or when for 10 minutes nobody has started or heard them.
 - **An `announcement`** is a file or URL that is always temporary; route it with `ifBusy: mix`.
   There is no speech from text in the engine. It has at most 20 MiB and 5 minutes of sound, 20
-  seconds to begin, and counts as ended after 3 seconds without sound from its sender.
+  seconds to begin, and counts as ended after 3 seconds without data from its sender; silence in it
+  is no end. **It goes on if its client disconnects,** as a script does after its request.
 - **`duck: {gain, downMs, upMs}`** at an announcement: everything else at the same outputs gets
-  quieter by `gain` meanwhile.
+  quieter by `gain` meanwhile, also if the announcement gets there through a bus. Announcements
+  never make each other quieter.
   - **It is a level of its own.** `gain`, `mute`, `volume` and `revision` of the others never change
     because of it, so nobody has to put anything back. If somebody changes them meanwhile, that
     holds.
   - The announcement waits until the ramp is down, so that its first word is heard. 0 means the
     shortest ramp, 5 ms, never a jump. Nothing gets quieter while it is still fetched.
-  - It ends with the announcement, however that ends: played, stopped, removed, failed, its route or
-    its client gone.
+  - It ends with the announcement, however that ends: played, stopped, removed, failed, its route
+    gone, or the pairing of its client removed.
   - Several at once: the quietest level counts, never the sum. The level comes back after the last.
   - It works for each output on its own: a room without the announcement stays as it is.
   - The announcement and the quieter music always fit together. On outputs with a long lead, such as
@@ -387,27 +428,36 @@ longer *lead*). The design:
     (`host_not_allowed`). At home is every address that is not public, every address in a network
     that the engine itself is connected to, also a public one, and every special address of the IANA
     lists, also inside IPv6 forms such as NAT64. `::ffff:a.b.c.d` is the IPv4 address.
-  - **Never allowed:** loopback, link-local, multicast, and Cassist itself, which means the
-    addresses and ports on which its processes listen, not the whole computer.
-  - The engine looks the name up once, checks **every** address it gets, and connects to exactly the
-    address and port that it checked. The same for each redirect, at most 5, never from `https` to
-    `http`, and for every address in a playlist. The engine sends no token there.
+  - **Never allowed:** loopback, unspecified (`0.0.0.0/8` and `::`, which lead to the computer
+    itself), broadcast, reserved, link-local, multicast, and Cassist itself, which means the
+    addresses and ports on which its processes listen, not the whole computer. The same if such an
+    address stands inside an IPv6 form.
+  - The engine looks the name up once, checks **every** address it gets, leaves out those that are
+    not allowed, and connects to exactly the address and port that it checked, without a second
+    lookup in between. Only if none is left, it is `host_not_allowed`. The same for each redirect,
+    at most 5, never from `https` to `http`, and for every address in a playlist. The engine sends
+    no token there.
   - What fails after `accepted` becomes the `reason` of the input: `host_not_allowed` only if an
     address was the cause, otherwise `unreachable`, `timed_out`, `not_found`, `too_large` or
     `not_playable`. Where a refused redirect led is in `details`, as host and port, only for the
     client that made the input and with `setup`.
-- **An `announcement` from the client's own computer** needs no setup: allowed is exactly the IP
-  address from which this client is connected at that moment, with the port that the URL names.
-  - It is the peer address of the socket, never taken from a header.
+- **An `announcement` from the client's own computer** needs no setup: allowed, in addition to all
+  of the above, is exactly the IP address from which this client is connected, with the port that
+  the URL names.
+  - It is the peer address of the socket that brings the request with the `source`, never taken from
+    a header. The engine keeps it with the input: whoever sends `play` later, it is fetched only
+    from there.
   - **If the client runs on the same computer as Cassist,** so that it is connected from loopback or
     from one of this computer's own addresses, every home address of this computer counts as its
     address. Loopback stays refused as a target, and so do the ports of Cassist.
-  - If the URL has a name, every address that it gives must be such a one. For a client on another
-    computer, a second address of that computer, also IPv6 in place of IPv4, is `host_not_allowed`.
-    No redirect to another address, and no playlist.
+  - For a client on another computer, a second address of that computer, also IPv6 in place of IPv4,
+    is not allowed in this way. No redirect to another address, and no playlist.
+  - Said openly: behind a proxy, a tunnel or NAT, all clients have the address of that computer.
 - **The allowed addresses,** with `setup`: `addresses`, `allow_address`, `remove_address`.
   - An entry is a name or an IP address, and a port; without one it counts for 80 with `http` and
-    443 with `https`. At most 64. It is good for every client with `control`.
+    443 with `https`. At most 64. It is good for every client with `control`. Compared are names
+    without regard to capitals and without a final dot, and IP addresses in the form that the
+    [URL standard](https://url.spec.whatwg.org/#host-parsing) makes of them.
   - **The permission belongs to what was typed.** The engine looks a name up at each fetch and
     connects only to the address that it has just checked, at home and never one of those above. So
     a name may lead somewhere else at home tomorrow. A redirect needs an entry of its own.
@@ -509,12 +559,11 @@ above. `messages` in operations.json has the form of each message, and the examp
 
 - A request: `{type: "request", id, op, timeoutMs, body}`. `op` is `router.` and the name of the
   operation, such as `router.apply`. `timeoutMs` is at most 5,000; only `router.changes` may have
-  30,000.
-- The answer: `{type: "result", id, body}`, or `{type: "error", id, error}` with the error of
-  section
-  7. The app protocol has only a code there. A client that does not know the `code` takes it as a
-  refusal without effect. **After `deadline_exceeded` or `unavailable` a change may still have been
-  made:** ask.
+  60,000.
+- The answer: `{type: "result", id, body}`, or `{type: "error", id, error}`, with the error as in
+  section 7. The app protocol has only a code there. A client that does not know the `code` takes it
+  as a refusal without effect. **After `deadline_exceeded` or `unavailable` a change may still have
+  been made:** ask.
 - `watchEvent`, `watchAck`, `watchClose` and `watchEnd` as section 11 says. One watch for each
   connection, and one connection for each paired client; a browser may have 4, for several tabs.
 - At most 4 requests are open at a time. One more place is only for `router.transport` with
@@ -527,6 +576,52 @@ above. `messages` in operations.json has the form of each message, and the examp
 - An unknown operation gets `unsupported_operation`.
 - What this section does not name stays as in the app protocol: rising ids, `cancel`, text frames
   only, no compression, limits for the whole computer.
+
+**Small messages.** [reader.py](reader.py) is the reference for all of this, and `sequences` in the
+examples show messages in order and what a client then has. Every client runs them in its tests.
+
+- **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
+  every new one, all in the first messages of a watch, and all after going on. `state` has only
+  whole ones, without the mark. **A change** has the `id` and only the fields that changed, and is
+  merged.
+- **In a whole entry, a missing field has its usual value; in a change, it is as before.** A change
+  always has the real value, such as `mute: false` or `can: []`, and null only where the value is
+  null.
+- Objects inside an entry come whole: `health`, `lead`, `fade`, `duck`, and in `player` each of
+  `track`, `queue`, `modes`, `tags`, `preparing`, `skipped`. Only `player` itself is merged.
+- **Usual values:** null, if a field can be null (but `channels` is 2, and null is sent); empty for
+  lists; `media` `["audio"]`; `available` true; everything else that is true or false: false;
+  `gain`, `correctionMs`, `positionMs` and `sampleAgeMs` 0.
+- **What warns is never left out of a whole entry:** `health.state`, also `ok` and `unknown`, and
+  every `state`, `sync` and `reason` that is not null. A client that finds a field missing shows
+  nothing about it, never "all is well".
+- Ages count from the message: `forMs` comes again with `state` or `reason`, `syncInSeconds` with
+  `sync`. When `state` changes between playing and any other, `track` is sent too, so that every
+  client shows the same place in a paused book.
+- **A message with changes has `from`** and fits only if the client stands exactly there. If it does
+  not, or if a change is for an unknown `id`, the client begins again, at most once in 5 seconds. A
+  message with only whole entries has no `from` and always fits.
+- **A slow client gets no queue.** The engine keeps one number for each client: where it stands.
+  What changed meanwhile comes whole. An entry that changes before a client ever got it comes whole
+  later.
+- **Acknowledging costs more than its 32 bytes:** a packet and a wake-up on both sides. So
+  `watchAck` with a `sequence` confirms everything up to it. The engine sends on while at most 8
+  messages and 64 KiB are not confirmed; then it keeps only the number. A client confirms at once
+  after 4 messages, otherwise at the latest 1 second after the first that is not confirmed; or with
+  any request, which can carry `seen`, the last `sequence` that it has read. The 10 seconds begin
+  with the oldest message that is not confirmed.
+- **Ids are short.** The engine gives the things that it makes a letter and a stored counter, such
+  as `r1k`, never used a second time. After a restore from a backup the counter jumps far ahead, so
+  that an old id never means another thing. `at` has at most 12 characters. An id is no secret and
+  gives no right. For a client, both stay opaque.
+- Everybody gets the same events, also the client that made the change. Answers and events of one
+  connection come in the order in which the engine applied the changes. What comes before the answer
+  to a new `watch` belongs to the old one, what comes after it to the new one.
+- Empty lists in `changed` and `removed`, an empty `removed`, and `setupAt` that did not change are
+  not sent.
+- **Open:** compression or a binary form. They are not allowed today, and would cost memory for each
+  client. Bytes, memory and CPU are to be measured once an engine speaks this API. A client could
+  then offer it in the upgrade; an engine that does not know it answers without it.
 
 **HTTP.** The paths are in operations.json, for programs and agents with a token in `Authorization`.
 A `GET` has its fields in the query, a `POST` has JSON of at most 8 KiB. An error is
@@ -570,12 +665,17 @@ Where they and this text differ, this text counts.
 | `modes`: order, repeat, the end of a folder | [player-modes.md](../app-wire/player-modes.md) |
 | `preparing`: `copying`, `held`, `ready`, `failed`, and when something starts by itself | [player-preparing.md](../app-wire/player-preparing.md) |
 | `tags` | [player-tags.md](../app-wire/player-tags.md) |
-| `browse`: order, `truncated`, how long an `id` lives, how many requests | local-player.md, browsing |
-| For `seek`: `not_active` is checked before `stale_track` | local-player.md, commands |
+| `browse`: order, `truncated`, how long an `id` lives, how many requests | [Browse](../app-wire/local-player.md#browse) |
+| Where a folder or a book begins, and which file is refused with what; for `seek`, `not_active` is checked before `stale_track` | [Commands](../app-wire/local-player.md#commands) |
+| Storage that is slow or hangs never holds up a `stop` | [Slow or hung storage](../app-wire/local-player.md#slow-or-hung-storage) |
 | Watch: one message without acknowledgement, always the newest state, a gap in the sequence, limits for a client | local-player.md and [session-watch.md](../app-wire/session-watch.md) |
-| Reconnecting, `401`, `429`, `503`, a new `engineInstance`, keepalive | local-player.md, reconnection |
+| Keepalive; reconnecting, `401`, `429`, `503`, a new `engineInstance` | [Connections](../app-wire/local-player.md#connections-and-vanished-clients), [Reconnection](../app-wire/local-player.md#reconnection) |
+| What the owner is told, and no titles in the engine's own logs | local-player.md, the introduction |
 
-**Every exception that the [app protocol](../app-wire/README.md) and the session watch make for
-`Cassist-Local-Player: 1` holds for `Cassist-Router: 1` too,** for reconnecting, for a new
-`engineInstance` and for the answer to a cancelled request. Only the block after an unknown outcome
-does not: `requestId` takes its place.
+**Every exception that the [app protocol](../app-wire/README.md), the session watch, the
+[v1 API](../v1/README.md) and the [LAN service](../../engine/lan-service.md) make for
+`Cassist-Local-Player: 1` holds for `Cassist-Router: 1` too:** for reconnecting, for a new
+`engineInstance`, for keepalive and for the answer to a cancelled request. Where these texts say
+*player watch*, read `router.watch`; for `localplayer.command`, read `router.apply`,
+`router.transport` and `router.output`. Only the block after an unknown outcome does not hold:
+`requestId` takes its place.

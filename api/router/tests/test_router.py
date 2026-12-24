@@ -37,12 +37,12 @@ def rules(value, page=False):
     shown = value.get('changed') if isinstance(value.get('changed'), dict) else value
     for name in LISTS:
         ids = [one['id'] for one in shown.get(name, [])]
-        gone = value['removed'][name] if isinstance(value.get('removed'), dict) else []
+        gone = value['removed'].get(name, []) if isinstance(value.get('removed'), dict) else []
         if len(ids + gone) != len(set(ids + gone)):
             broken.add('once')
-    if 'nextCursor' in value and value['nextCursor'] is None and 'routes' in value and not page:
-        known = {one['id'] for name in ('inputs', 'buses', 'outputs') for one in value[name]}
-        if any(end not in known for one in value['routes'] for end in (one['from'], one['to'])):
+    if 'engineInstance' in value and 'sequence' not in value and not value.get('nextCursor') and not page:
+        known = {one['id'] for name in ('inputs', 'buses', 'outputs') for one in value.get(name, [])}
+        if any(end not in known for one in value.get('routes', []) for end in (one['from'], one['to'])):
             broken.add('ends')
     made = set()
     for change in value.get('changes', []) if isinstance(value.get('changes'), list) else []:
@@ -64,6 +64,8 @@ def rules(value, page=False):
 class Router(unittest.TestCase):
     def parts(self):
         for operation, sides in EXAMPLES.items():
+            if operation == 'sequences':
+                continue
             for side, cases in sides.items():
                 yield operation, side, self.part(operation, side), cases
 
@@ -80,7 +82,7 @@ class Router(unittest.TestCase):
     def test_the_description_itself(self):
         for _, _, part, _ in self.parts():
             Draft202012Validator.check_schema({'defs': DOC['defs'], **part})
-        self.assertEqual(set(DOC['operations']) | {'errors', 'messages'}, set(EXAMPLES))
+        self.assertEqual(set(DOC['operations']) | {'errors', 'messages', 'sequences'}, set(EXAMPLES))
 
     def test_every_example(self):
         for operation, side, part, cases in self.parts():
@@ -140,7 +142,7 @@ class Router(unittest.TestCase):
         answers = {name: operation['answer'] for name, operation in DOC['operations'].items()}
         self.assertIn('wouldEnd', answers['apply']['properties'])
         self.assertIn('wouldInterrupt', answers['apply']['properties'])
-        self.assertIn('resync', answers['changes']['required'])
+        self.assertIn('resync', answers['changes']['properties'])
         self.assertIn('interrupted', answers['remove_address']['required'])
 
     def test_no_list_can_grow_past_a_message(self):
@@ -156,7 +158,7 @@ class Router(unittest.TestCase):
             self.assertEqual(change['properties'][name], alone['properties'][name], name)
         self.assertEqual(DOC['messages']['watchEvent'], DOC['operations']['watch']['event'])
         self.assertEqual(DOC['messages']['request']['properties']['op']['enum'], [f'router.{name}' for name in DOC['operations']])
-        self.assertEqual({'changed', 'removed', 'at', 'setupAt'} - set(DOC['operations']['changes']['answer']['required']), set())
+        self.assertEqual(DOC['operations']['changes']['answer']['required'], ['at'])
 
     def test_every_change_refuses_an_unknown_field(self):
         for case in EXAMPLES['apply']['request']['valid']:
@@ -186,9 +188,9 @@ class Router(unittest.TestCase):
         for _, _, _, cases in self.parts():
             for case in cases['valid']:
                 if isinstance(case['body'].get('inputs'), list):
-                    heard = {route['from'] for route in case['body']['routes'] if route['state'] != 'waiting'}
+                    heard = {route['from'] for route in case['body'].get('routes', []) if route['state'] != 'waiting'}
                     for one in case['body']['inputs']:
-                        if one['whenUnheard'] == 'pause' and one['state'] == 'playing':
+                        if one.get('whenUnheard') == 'pause' and one['state'] == 'playing':
                             self.assertIn(one['id'], heard, case['note'])
 
     def test_requests_are_closed_and_answers_open(self):
