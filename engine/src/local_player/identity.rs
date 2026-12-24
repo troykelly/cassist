@@ -391,15 +391,25 @@ impl Folder {
     }
 
     fn settle(self) -> Result<Self, Error> {
+        self.settle_after(|folder| folder.is_entered(START_LOOK))
+    }
+
+    /// `look` is whether somebody else is inside.
+    fn settle_after(self, look: impl FnOnce(&Self) -> Result<bool, Error>) -> Result<Self, Error> {
         // Also if nothing was made: an earlier player may have stopped before this.
         step(Step::SyncState, || fsync(&self.state))?;
         if self.closed_at.is_some() {
-            if !self.is_closed()? || !self.is_untouched() {
+            let stays_closed = || Ok::<_, Error>(self.is_closed()? && self.is_untouched());
+            if !stays_closed()? {
                 return Err(Error::NotClosed);
             }
             // Only now, as nobody else gets in from here on.
-            if self.is_entered()? {
+            if look(&self)? {
                 return Err(Error::Entered);
+            }
+            // Unless somebody opened it during the look, and came in behind it.
+            if !stays_closed()? {
+                return Err(Error::NotClosed);
             }
         }
         // Left by a crash. Nothing ever used it.
@@ -433,7 +443,7 @@ impl Folder {
     /// helper. One that this user may not look at is no way for a helper either:
     /// both have the same rights. Any other failure is no proof. Can hang if a
     /// program uses a dead network drive.
-    pub(super) fn is_entered(&self) -> Result<bool, Error> {
+    pub(super) fn is_entered(&self, limit: Duration) -> Result<bool, Error> {
         // If something else is mounted there, it has another way in.
         let mount = mount_of(&self.state)?;
         if mount_of(&*self.identity)? != mount || mount_of(&self.pairings)? != mount {
@@ -468,7 +478,7 @@ impl Folder {
                 }
             }
         }
-        someone_stays_in(&inside)
+        someone_stays_in(&inside, limit)
     }
 
     /// The directory of the pairings, as the next start will find it.
@@ -1068,8 +1078,13 @@ fn is_elsewhere(line: &[u8], inside: &HashSet<(u64, u64)>) -> bool {
     !disk.starts_with("btrfs ") && device.is_some_and(is_other)
 }
 
-/// For all looks together. After that, nobody knows.
-const LOOK_LIMIT: Duration = Duration::from_secs(2);
+/// For all looks together, before the key is used or written. After that, nobody knows.
+/// No helper runs yet then, so whoever has left before the end cannot have let one in. A
+/// look ends once it has found nobody. It takes this long only on a computer that is very
+/// busy, or beside a program with very many threads and open files.
+pub(super) const START_LOOK: Duration = Duration::from_secs(10);
+/// The same while the service runs. That look opens nothing, and comes again.
+pub(super) const LATER_LOOK: Duration = Duration::from_secs(2);
 
 /// A process that is just being started has everything open for a moment, and does
 /// not count. Nor does one that cannot be looked at for a moment, for example because
@@ -1079,8 +1094,8 @@ const LOOK_LIMIT: Duration = Duration::from_secs(2);
 /// another process, as one look that finds nobody is enough; one that moves what it has
 /// open between two numbers; and one in a removed folder that nobody may look into. All
 /// of them were inside before the folder was closed, and run as the same user.
-fn someone_stays_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
-    let until = Instant::now() + LOOK_LIMIT;
+fn someone_stays_in(inside: &HashSet<(u64, u64)>, limit: Duration) -> Result<bool, Error> {
+    let until = Instant::now() + limit;
     stays(10, Duration::from_millis(50), until, || {
         someone_is_in(&processes()?, inside, until)
     })

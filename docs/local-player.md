@@ -313,17 +313,23 @@ without `--state` in between. A backup program saves the closed folder empty, so
 ends until the next start. The player closes the folder again when it starts.
 
 If it cannot close the folder, network control stays off. This happens as root, on a disk
-without file modes, and on network drives. It also stays off if another program of yours,
-such as a terminal, is inside the folder. `status` says which it is. If the player cannot
+without file modes, and on network drives. `status` says which it is. If the player cannot
 even close it again, the music still plays, and a damaged music file could then reach the
-key. A version of the
-player from before this change refuses a closed folder with `identity_unsafe_directory`:
-run `chmod 700` before you go back to it. That version runs `ffmpeg` without limits, so treat
-the key as exposed from then on.
+key.
+
+At its start, the player also looks whether another program of yours, such as a terminal, is
+inside the folder. If so, network control stays off until the next start. The look can take
+up to 10 seconds if the computer is very busy, and only then does the music wait for it. If
+that is not enough, network control stays off too, and `status` says so: start the player
+again when the computer is calm.
+
+A version of the player from before this change refuses a closed folder with
+`identity_unsafe_directory`: run `chmod 700` before you go back to it. That version runs
+`ffmpeg` without limits, so treat the key as exposed from then on.
 
 If the disk hangs in the very moment in which the player has the folder open at its start,
 the music waits until it answers. This protects the key. In all other cases, a problem
-with the folder does not hold up the music for more than about 25 seconds.
+with the folder does not hold up the music for more than about 35 seconds.
 
 A helper program that a damaged music file took over could outlive the player. So every
 helper keeps two locks: one on the state folder, and one on the folder `helpers` beside the

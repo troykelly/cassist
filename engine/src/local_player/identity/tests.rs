@@ -1422,3 +1422,33 @@ fn a_look_that_ran_out_of_time_blames_nobody() {
     assert_eq!(drive.category(), "state_directory_unclear");
     assert_eq!(blamed(own, Error::LookTooSlow), Error::LookTooSlow);
 }
+
+/// Somebody opens the folder while the others are looked at, and comes in behind that. He
+/// may even close it again.
+#[test]
+fn a_folder_that_is_opened_during_the_look_is_not_used() {
+    let user = current_user().unwrap();
+    for closes_again in [false, true] {
+        let state = Synthetic::seeded();
+        let path = state.path("");
+        let open = || {
+            Folder::open(&path, user, Access::Closed, || true)
+                .unwrap()
+                .0
+        };
+        let settled = open().settle_after(|_| {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            if closes_again {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            Ok(false)
+        });
+        assert_eq!(settled.err(), Some(Error::NotClosed));
+        // Whoever only waits does no harm, however long.
+        assert!(open_when_free(&path, user, Access::Closed, || true)
+            .unwrap()
+            .0
+            .settle_after(|_| Ok(false))
+            .is_ok());
+    }
+}

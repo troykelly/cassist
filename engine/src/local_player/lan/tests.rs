@@ -2224,3 +2224,62 @@ fn a_removed_device_stays_removed_at_another_address() {
         .await;
     });
 }
+
+/// Nobody knows yet whether somebody is inside. Until the look has ended, no helper gets
+/// its orders, and the player has neither the key nor the pairings.
+#[test]
+fn the_start_waits_for_a_slow_look_and_opens_nothing_after_it_gave_up() {
+    static ENDS: AtomicBool = AtomicBool::new(false);
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    fn slowly(folder: identity::Unsettled) -> Result<Folder, identity::Error> {
+        while !ENDS.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        FOUND.store(true, Ordering::SeqCst);
+        folder.settle()
+    }
+    let slow = System {
+        settle: slowly,
+        ..FREE
+    };
+    let (home, other) = (Home::new(), Home::new());
+    let device = audio("plughw:0");
+    block_on(async {
+        // Slower than the two seconds of before, and in time.
+        let lan = home.player(&home.runtime.0, slow);
+        {
+            let mut claim = pin!(lan.claim(&device));
+            assert!(timeout(Duration::from_millis(2_500), &mut claim)
+                .await
+                .is_err());
+            assert!(lan.claimed().is_none());
+            ENDS.store(true, Ordering::SeqCst);
+            drop(claim.await);
+        }
+        assert_eq!(claim_failure(&lan), None);
+        drop(lan);
+
+        // It never ends in time. The music goes on without network control, and what the
+        // look finds later changes nothing.
+        ENDS.store(false, Ordering::SeqCst);
+        FOUND.store(false, Ordering::SeqCst);
+        let home = other;
+        let lan = Arc::new(home.player(&home.runtime.0, slow));
+        let begun = Instant::now();
+        let helpers = lan.claim(&device).await;
+        assert!(begun.elapsed() >= LONGER_LOOK, "{:?}", begun.elapsed());
+        assert_eq!(claim_failure(&lan), Some(STATE_NOT_READY));
+        let left = Arc::downgrade(&helpers.lifelines);
+        with_running(&lan, async {
+            until_failed(&lan, STATE_NOT_READY).await;
+            ENDS.store(true, Ordering::SeqCst);
+            until("the end of the look", || left.strong_count() == 1).await;
+            assert!(FOUND.load(Ordering::SeqCst));
+            assert_eq!(claim_failure(&lan), Some(STATE_NOT_READY));
+            assert!(lan.folder().is_none());
+        })
+        .await;
+        assert!(!home.path("identity/key.der").exists(), "nothing was made");
+        assert!(!home.path("pairings/controllers.json").exists());
+    });
+}
