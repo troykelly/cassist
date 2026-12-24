@@ -77,6 +77,10 @@ fn set<T: Plain>(fd: &OwnedFd, level: c_int, name: c_int, value: &T) -> io::Resu
     .map(|_| ())
 }
 
+/// What the kernel counts for a short frame, with its own notes about it. Measured on a virtual
+/// card (ARM64, Linux 7.0). Longer frames, or a real card, can count more.
+const ROOM_OF_FRAME: usize = 896;
+
 /// Which frames a socket gets. The kernel drops all others before it copies them, so that many
 /// streams on one interface do not disturb each other, or the control beside them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +347,37 @@ impl Socket {
             tv_usec: wait.subsec_micros().into(),
         };
         set(&self.fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &value)
+    }
+
+    /// How many frames the kernel keeps while nobody reads, and says how many that are. The
+    /// default is about 240, however short they are; for 8 streams in one socket that is 4 ms.
+    /// Without a right, the kernel gives at most what `net.core.rmem_max` allows. It is no
+    /// memory until frames wait.
+    pub fn set_room(&self, frames: usize) -> io::Result<usize> {
+        let bytes = c_int::try_from(frames.saturating_mul(ROOM_OF_FRAME) / 2);
+        set(
+            &self.fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &bytes.unwrap_or(c_int::MAX),
+        )?;
+        let mut given = [0 as c_int];
+        get(&self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &mut given)?;
+        Ok(given[0] as usize / ROOM_OF_FRAME)
+    }
+
+    /// Frames that the kernel has dropped since the last call, because nobody read this
+    /// socket in time. All who hold the socket share this count, and asking clears it.
+    pub fn dropped(&self) -> io::Result<u32> {
+        // `struct tpacket_stats`: all frames, and those of them that were dropped.
+        let mut counts = [0 as libc::c_uint; 2];
+        get(
+            &self.fd,
+            libc::SOL_PACKET,
+            libc::PACKET_STATISTICS,
+            &mut counts,
+        )?;
+        Ok(counts[1])
     }
 
     /// Sends a whole frame that begins with its Ethernet header. Does not wait for room:

@@ -391,3 +391,35 @@ fn a_socket_outlives_the_process_that_opened_it() {
         assert_eq!(to.receive(&mut into).unwrap().unwrap().length, 50);
     }
 }
+
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn what_nobody_reads_is_kept_or_counted() {
+    let sender = Socket::open("raw-a", 0x88f8).unwrap();
+    let receiver = Socket::open("raw-b", 0x88f8).unwrap();
+    let whole = frame(receiver.mac(), sender.mac(), &[0x88, 0xf8], &[1; 216]);
+    let mut into = [0; 216];
+    // Few frames: another test hears all that is on these interfaces, and keeps only 240.
+    let mut fill = |frames: u32| {
+        for _ in 0..frames {
+            sender.send(&whole).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut kept = 0;
+        while receiver.receive_now(&mut into).unwrap().is_some() {
+            kept += 1;
+        }
+        (kept, receiver.dropped().unwrap())
+    };
+    let small = receiver.set_room(10).unwrap();
+    assert!((10..30).contains(&small), "{small}");
+    let (kept, dropped) = fill(40);
+    assert!(kept as usize >= small, "{kept}");
+    assert!(dropped > 0);
+    assert_eq!((kept + dropped, receiver.dropped().unwrap()), (40, 0));
+    assert!(receiver.set_room(100).unwrap() >= 100);
+    assert_eq!(fill(40), (40, 0));
+    // More than the kernel allows is no error, but the answer says what there is.
+    let most = receiver.set_room(usize::MAX).unwrap();
+    assert!((100..usize::MAX).contains(&most), "{most}");
+}
