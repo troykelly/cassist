@@ -312,6 +312,18 @@ class Router(unittest.TestCase):
                     with self.assertRaises(ValidationError, msg=bad):
                         schema(part, {**more, 'action': action, 'input': 'i1', **bad})
 
+    def test_an_age_belongs_to_an_id(self):
+        id = {'requestId': 'r', 'engineInstance': 'e'}
+        for operation, body in {'transport': {'input': 'i1', 'action': 'play'}, 'output': {'id': 'o1', 'percent': 1}, 'apply': {'changes': [{'kind': 'unroute', 'route': 'r1'}]}}.items():
+            part = DOC['operations'][operation]['request']
+            schema(part, {**body, **id, 'ageMs': 1})
+            schema(part, {**body, **id, 'ageMs': 1, 'ask': True})
+            with self.assertRaises(ValidationError):
+                schema(part, {**body, 'ageMs': 1})
+        for more in ('ask', 'ageMs'):
+            with self.assertRaises(ValidationError):
+                schema(DOC['operations']['apply']['request'], {'changes': [{'kind': 'unroute', 'route': 'r1'}], **id, more: True if more == 'ask' else 1, 'check': True})
+
     def test_the_repeats_can_be_played(self):
         """Their form, not their truth: that is for each engine and each client, who fill in what begins with @."""
         outcomes = {'done', 'unchanged', 'repeated'}
@@ -365,7 +377,7 @@ class Router(unittest.TestCase):
             for field in ('outputs', 'add', 'take'):
                 self.assertEqual(one['properties'].get(field, {}).get('maxItems', 200), 200, field)
         for name in ('apply', 'transport', 'output'):
-            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId']})
+            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
         self.assertEqual(DOC['operations']['watch']['answer']['dependentRequired'], {'resumed': ['from']})
 
     def test_every_change_refuses_an_unknown_field(self):
