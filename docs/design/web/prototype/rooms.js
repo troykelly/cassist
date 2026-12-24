@@ -17,6 +17,7 @@ export function waitWords(x, o) {
 }
 // chosen and in order, but nobody hears it: the volume is 0, or the sound is muted in this room
 const hush = (x, o) => (!o.available || !sounding(x) ? '' : E.find(x.id, o.id)?.mute ? 'Silent. The sound is muted here' : o.volume === 0 ? 'Silent. The volume is 0' : '');
+const mutedAll = (x) => roomsOf(x).length > 0 && roomsOf(x).every((o) => hush(x, o));
 function status(x) {
   if (ui.lost) return sounding(x) ? state('', 'sound', 'Was playing') : state('', 'pause', `Was paused${x.player?.kind === 'book' ? ` at ${at(x.player)}` : ''}`);
   const os = roomsOf(x), ok = os.filter((o) => o.available && o.sync === 'in_sync').length, miss = os.filter((o) => !o.available), stuck = os.find((o) => o.stuck);
@@ -25,7 +26,7 @@ function status(x) {
   if (!sounding(x)) return x.state === 'paused' ? pausedLine(x) : x.state === 'stopped' ? 'Stopped' : 'Silent';
   if (miss.length) return state('err', 'off', `${bdi(miss[0].name)} is not found`);
   if (stuck) return state('warn', 'warn', `${bdi(stuck.name)} is silent`);
-  if (os.length && os.every((o) => hush(x, o))) return state('warn', 'warn', os.length === 1 ? hush(x, os[0]) : 'Silent in all rooms');
+  if (mutedAll(x)) return state('warn', 'warn', os.length === 1 ? hush(x, os[0]) : 'Silent in all rooms');
   if (os.length === 1) return ['in_sync', 'unknown'].includes(os[0].sync) ? state('good', 'sound', 'Playing') : syncLine(os[0], true);
   if (ok === os.length) return state('good', 'check', 'Playing in sync');
   return os.every((o) => o.sync === 'unknown') ? state('warn', 'warn', 'Playing. Not known if in sync') : state('warn', 'wait', `${ok} of ${os.length} rooms in sync`);
@@ -38,7 +39,7 @@ function placeLine(o) {
 }
 export { placeLine };
 export const cover = (x) => (x.player ? art(x.player.art) : `<span class="live-pic" style="--c:${color(x.id)}">${icon(isBus(x) ? 'mix' : 'live')}</span>`);
-const wave = (x) => `<span class="wave ${x.state === 'waiting' ? 'gap' : sounding(x) ? 'on' : 'flat'}" style="--c:${color(x.id)}"></span>`;
+const wave = (x) => `<span class="wave ${x.state === 'waiting' ? 'gap' : sounding(x) && !mutedAll(x) ? 'on' : 'flat'}" style="--c:${color(x.id)}"></span>`;
 export const volume = (o) => `<div class="vol">${icon('vol')}<input type="range" min="0" max="100" value="${o.volume}" style="--v:${o.volume}%" aria-label="${esc(o.name)} volume" aria-valuetext="${o.volume} percent" data-in="volume" data-id="${o.id}" data-k="vol-${o.id}"><output>${o.volume}</output></div>`;
 const playBtn = (x, big = '') => (x.player && x.state !== 'stopped' ? round(x.state === 'playing' ? 'pause' : 'play', `${x.state === 'playing' ? 'Pause' : 'Play'} ${x.player.track}${roomsOf(x).length ? ` in ${list(roomsOf(x).map((o) => o.name))}` : ''}`, act('toggle', x.id), `${x.state === 'playing' ? 'pri' : 'line'} ${big}`) : '');
 export const step = (a, ic, t, sub, end) => `<li><button class="row" ${a}>${ic}<span class="t"><b>${bdi(t)}</b><span>${sub}</span></span>${end}</button></li>`;
@@ -110,7 +111,7 @@ export function home() {
   const one = (x) => {
     const os = own(x), more = both.filter((o) => E.find(x.id, o.id)), slim = isLive(x), miss = os.find((o) => !o.available), extra = more.length ? whatL(`Also heard in ${esc(names(more))}`) : '';
     const none = os.every((o) => !o.available), tell = miss && none && !ui.lost ? whatL(state(miss.reason === 'not_found' ? 'err' : 'warn', miss.reason === 'not_found' ? 'off' : 'warn', waitWords(x, miss))) : '';
-    return li(x, `live ${slim ? 'slim' : ''} ${sounding(x) && !none && !ui.lost ? 'loud' : ''}`, os, cover(x), nm(soundName(x)), [where(os), tell || whatL(status(x)), extra, '<span class="sr">Rooms and volume</span>'], slim ? (ui.lost ? '' : `<span class="arrow">${icon('go')}</span>`) : playBtn(x), slim ? '' : foot(x, 'Rooms and volume'));
+    return li(x, `live ${slim ? 'slim' : ''} ${sounding(x) && !none && !mutedAll(x) && !ui.lost ? 'loud' : ''}`, os, cover(x), nm(soundName(x)), [where(os), tell || whatL(status(x)), extra, '<span class="sr">Rooms and volume</span>'], slim ? (ui.lost ? '' : `<span class="arrow">${icon('go')}</span>`) : playBtn(x), slim ? '' : foot(x, 'Rooms and volume'));
   };
   const two = (o) => li(o, 'live loud', [o], `<span class="live-pic two">${icon('sound')}</span>`, nm(`${E.into(o.id).length} sounds together`), [where([o]), whatL(list(E.into(o.id).map((r) => bdi(soundName(E.source(r.from)))))), '<span class="sr">Sounds and volume</span>'], '', foot(null, 'Sounds and volume'));
   const stray = (x) => li(x, 'live ask', [], cover(x), nm(soundName(x)), ['<span class="wh">No room</span>', whatL(pausedLine(x))], `<button class="btn tone" aria-label="Choose a room for ${esc(soundName(x))}" ${act('show', x.id)}><span>Choose a room</span></button>`);
