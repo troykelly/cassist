@@ -4,12 +4,12 @@
 //! settings has to say so.
 
 use super::{
-    control::{Access, Answers, Router, Session},
+    control::{Access, Router, Session},
     Framing, Unwrapper, MAX_PACKET,
 };
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -33,6 +33,15 @@ const WRITE_LIMIT: Duration = Duration::from_secs(5);
 /// Changes are collected for so long, so that a fade is not a flood.
 const NEWS_EVERY: Duration = Duration::from_millis(50);
 const RECEIVE_BYTES: usize = 4_096;
+
+/// Over UDP, an address can be forged, so somebody else can ask in the name of a controller.
+/// Then it gets the whole state only so often, and never more bytes in a second than this,
+/// with those of the network, and so many more after a silence.
+const ALL_EVERY: Duration = Duration::from_secs(5);
+const BYTES_PER_SECOND: u32 = 64 * 1_024;
+const BURST: u32 = 16 * 1_024;
+/// Of IPv4 and UDP, for each packet.
+const HEADERS: u32 = 28;
 
 /// One other computer that may send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,13 +82,110 @@ async fn until_due(sessions: impl Iterator<Item = u64>) {
     }
 }
 
-/// Until there are news to send, but not too often. Nothing is lost if this is dropped before
-/// it is ready.
-async fn until_news(news: &mut News, last: Instant) {
-    sleep_until(last + NEWS_EVERY).await;
+/// Until the state is another one.
+async fn until_news(news: &mut News) {
     if news.changed().await.is_err() {
         // The router is gone. Whoever holds this ends it.
         std::future::pending::<()>().await;
+    }
+}
+
+/// One controller of the owner over UDP, whatever comes in its name. Answers go only where he
+/// said, and never to where a packet seems to come from.
+struct Remote {
+    address: IpAddr,
+    to: SocketAddr,
+    session: Session,
+    /// Not sent yet. As long as something is here, nothing is added.
+    outbox: VecDeque<Vec<u8>>,
+    /// Bytes that may be sent now, as of this time.
+    allowance: u32,
+    counted: Instant,
+    answered: Option<Instant>,
+    told_all: Option<Instant>,
+}
+
+impl Remote {
+    fn new(sender: &Sender, is_ipv6: bool, now: Instant) -> Self {
+        let address = sender.address.to_canonical();
+        let reachable = match address {
+            IpAddr::V4(address) if is_ipv6 => address.to_ipv6_mapped().into(),
+            address => address,
+        };
+        Self {
+            address,
+            to: SocketAddr::from((reachable, sender.feedback_port)),
+            session: Session::new(sender.access, sender.with_titles),
+            outbox: VecDeque::new(),
+            allowance: BURST,
+            counted: now,
+            answered: None,
+            told_all: None,
+        }
+    }
+
+    /// The next packet that may be sent now.
+    fn next(&mut self, router: &dyn Router, now: Instant) -> Option<Vec<u8>> {
+        if self.outbox.is_empty() && self.answer_at().is_some_and(|at| at <= now) {
+            let tells_all = self.session.wants_all() && self.all_at().is_none_or(|at| at <= now);
+            self.outbox.extend(self.session.answer(router, tells_all));
+            self.answered = Some(now);
+            if tells_all {
+                self.told_all = Some(now);
+            }
+        }
+        let cost = cost_of(self.outbox.front()?);
+        let since = now.saturating_duration_since(self.counted);
+        let more = since.as_micros() * u128::from(BYTES_PER_SECOND) / 1_000_000;
+        // What is less than a byte is not lost.
+        if more > 0 {
+            let more = u32::try_from(more).unwrap_or(BURST);
+            self.allowance = self.allowance.saturating_add(more).min(BURST);
+            self.counted = now;
+        }
+        self.allowance = self.allowance.checked_sub(cost)?;
+        self.outbox.pop_front()
+    }
+
+    fn all_at(&self) -> Option<Instant> {
+        self.told_all.map(|told| told + ALL_EVERY)
+    }
+
+    /// When the session may say something. `None` if it has nothing to say.
+    fn answer_at(&self) -> Option<Instant> {
+        let answer_at = self.answered.map_or(self.counted, |at| at + NEWS_EVERY);
+        if self.session.wants_to_speak() {
+            Some(answer_at)
+        } else if self.session.wants_all() {
+            Some(self.all_at().map_or(answer_at, |at| at.max(answer_at)))
+        } else {
+            None
+        }
+    }
+
+    /// When to ask for the next packet again, once there was none.
+    fn wakes_at(&self) -> Option<Instant> {
+        let Some(packet) = self.outbox.front() else {
+            return self.answer_at();
+        };
+        let missing = cost_of(packet).saturating_sub(self.allowance);
+        // A little more, so that it is surely enough.
+        let wait = Duration::from_secs(1) * (missing + 1) / BYTES_PER_SECOND;
+        Some(self.counted + wait)
+    }
+}
+
+/// A packet that is longer than any that is made here could never be sent, so it costs only
+/// what there can be.
+fn cost_of(packet: &[u8]) -> u32 {
+    let length = u32::try_from(packet.len()).unwrap_or(BURST);
+    length.saturating_add(HEADERS).min(BURST)
+}
+
+async fn until(time: Option<Instant>) {
+    match time {
+        Some(time) => sleep_until(time).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -127,14 +233,26 @@ impl Server {
 
     /// Never ends by itself. Dropping it ends all connections.
     pub async fn run(self, router: Arc<dyn Router>, mut news: News) {
-        let mut sessions: BTreeMap<IpAddr, (SocketAddr, Session)> = BTreeMap::new();
+        let is_ipv6 = self.udp.local_addr().is_ok_and(|own| own.is_ipv6());
+        let now = Instant::now();
+        let remotes = self.senders.iter();
+        let mut remotes: Vec<_> = remotes
+            .map(|sender| Remote::new(sender, is_ipv6, now))
+            .collect();
         let mut connections = JoinSet::new();
         // Each connection has one of them, whatever ends it.
         let mut open: BTreeMap<IpAddr, Arc<()>> = BTreeMap::new();
         let mut packet = vec![0; MAX_PACKET + 1];
-        let mut last_news = Instant::now() - NEWS_EVERY;
         loop {
-            let due = sessions.values().filter_map(|(_, one)| one.next_due());
+            for remote in &mut remotes {
+                // One message in each: not every controller understands bundles.
+                while let Some(answer) = remote.next(&*router, Instant::now()) {
+                    // Nobody promised that somebody is there.
+                    let _ = self.udp.send_to(&answer, remote.to).await;
+                }
+            }
+            let wakes_at = remotes.iter().filter_map(Remote::wakes_at).min();
+            let due = remotes.iter().filter_map(|one| one.session.next_due());
             tokio::select! {
                 received = self.udp.recv_from(&mut packet) => {
                     let Ok((length, from)) = received else {
@@ -142,18 +260,10 @@ impl Server {
                         tokio::task::yield_now().await;
                         continue;
                     };
-                    let Some(sender) = self.sender(from.ip()) else { continue };
-                    let session = || {
-                        // As the system gave it, which can be an IPv4 address within IPv6.
-                        let mut to = from;
-                        to.set_port(sender.feedback_port);
-                        (to, Session::new(sender.access, sender.with_titles))
-                    };
-                    let key = sender.address.to_canonical();
-                    let (to, session) = sessions.entry(key).or_insert_with(session);
-                    let mut answers = Answers::default();
-                    session.take(&packet[..length], ntp_now(), &*router, &mut answers);
-                    self.send(*to, answers.packets).await;
+                    let from = from.ip().to_canonical();
+                    if let Some(remote) = remotes.iter_mut().find(|one| one.address == from) {
+                        remote.session.take(&packet[..length], ntp_now(), &*router);
+                    }
                 }
                 accepted = self.tcp.accept() => {
                     let Ok((stream, from)) = accepted else {
@@ -175,27 +285,17 @@ impl Server {
                 }
                 Some(_) = connections.join_next() => {}
                 () = until_due(due) => {
-                    for (to, session) in sessions.values_mut() {
-                        let answers = session.run_due(ntp_now(), &*router);
-                        self.send(*to, answers).await;
+                    for remote in &mut remotes {
+                        remote.session.run_due(ntp_now(), &*router);
                     }
                 }
-                () = until_news(&mut news, last_news) => {
-                    last_news = Instant::now();
-                    for (to, session) in sessions.values_mut() {
-                        let answers = session.news(&*router);
-                        self.send(*to, answers).await;
+                () = until_news(&mut news) => {
+                    for remote in &mut remotes {
+                        remote.session.notice();
                     }
                 }
+                () = until(wakes_at) => {}
             }
-        }
-    }
-
-    /// One message in each datagram: not every controller understands bundles.
-    async fn send(&self, to: SocketAddr, answers: Vec<Vec<u8>>) {
-        for answer in answers {
-            // Nobody promised that somebody is there.
-            let _ = self.udp.send_to(&answer, to).await;
         }
     }
 }
@@ -230,9 +330,8 @@ async fn serve(
     SockRef::from(&stream).set_tcp_keepalive(&alive)?;
     let mut unwrapper = Unwrapper::default();
     let mut bytes = [0; RECEIVE_BYTES];
-    let mut last_news = Instant::now() - NEWS_EVERY;
+    let mut next_news = Instant::now();
     loop {
-        let answers;
         let mut is_lost = false;
         tokio::select! {
             read = stream.read(&mut bytes) => {
@@ -240,20 +339,23 @@ async fn serve(
                 if length == 0 {
                     return Ok(());
                 }
-                let mut all = Answers::default();
-                let take = |packet: &[u8]| session.take(packet, ntp_now(), router, &mut all);
+                let take = |packet: &[u8]| session.take(packet, ntp_now(), router);
                 is_lost = unwrapper.take(&bytes[..length], take).is_err();
-                answers = all.packets;
             }
             () = until_due(session.next_due().into_iter()) => {
-                answers = session.run_due(ntp_now(), router);
+                session.run_due(ntp_now(), router);
             }
-            () = until_news(&mut news, last_news), if session.wants_news() => {
-                last_news = Instant::now();
-                answers = session.news(router);
+            () = async {
+                sleep_until(next_news).await;
+                until_news(&mut news).await;
+            } => {
+                next_news = Instant::now() + NEWS_EVERY;
+                session.notice();
             }
         }
         let framing = unwrapper.framing().unwrap_or(Framing::Size);
+        // Nobody can forge the address of a connection.
+        let answers = session.answer(router, true);
         let all: Vec<u8> = answers.iter().flat_map(|one| framing.wrap(one)).collect();
         timeout(WRITE_LIMIT, stream.write_all(&all)).await??;
         if is_lost {

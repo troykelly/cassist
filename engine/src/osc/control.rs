@@ -13,8 +13,8 @@ use std::{
 
 /// More than that in one message is rather a mistake in its pattern.
 const MAX_MATCHES: usize = 64;
-/// Messages that wait for their time, over all bundles, and for how long at most, in seconds.
-const MAX_LATER: usize = 256;
+/// Memory for messages that wait for their time, and for how long at most, in seconds.
+const MAX_LATER_BYTES: usize = 64 * 1024;
 const MAX_AHEAD: u64 = 60;
 /// In tenths of a decibel.
 const GAIN: std::ops::RangeInclusive<f64> = -900.0..=120.0;
@@ -128,48 +128,37 @@ pub trait Router: Send + Sync {
     fn apply(&self, command: Command) -> Result<(), &'static str>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Access {
+    #[default]
     View,
     Control,
 }
 
 type Value = Vec<Arg<'static>>;
 
-/// One sender: a computer over UDP, or one TCP connection.
+/// One sender: a computer over UDP, or one TCP connection. It never answers by itself: what it
+/// has to say is collected until somebody asks for it, so that many requests are one answer.
 pub struct Session {
     access: Access,
     with_titles: bool,
-    /// What it was told last. `None` if it does not want to be told.
-    told: Option<BTreeMap<String, Value>>,
-    /// Messages of bundles that are not due yet, the earliest first.
-    later: VecDeque<(u64, Vec<(String, Value)>)>,
+    is_subscribed: bool,
+    /// Asked for the whole state, and did not get it yet.
+    wants_all: bool,
+    /// Something can have changed since `told`.
+    has_news: bool,
+    /// What it was told last, whether it subscribed or only asked once.
+    told: BTreeMap<String, Value>,
+    /// The first one since the last answer.
+    refusal: Option<Vec<u8>>,
+    /// Bundles that are not due yet, the earliest first, with their size in memory.
+    later: VecDeque<Later>,
 }
 
-/// Messages for the sender. What a small packet asks for must not make a flood, since its
-/// address can be forged: the whole state comes only once, and after that what has changed.
-#[derive(Default)]
-pub struct Answers {
-    pub packets: Vec<Vec<u8>>,
-    /// What these packets tell.
-    state: Option<BTreeMap<String, Value>>,
-    has_refusal: bool,
-}
-
-impl Answers {
-    /// Only the first refusal of each packet.
-    fn refuse(&mut self, address: &str, reason: &str) {
-        if !std::mem::replace(&mut self.has_refusal, true) {
-            let args = vec![text(address), text(reason)];
-            self.packets.push(write("/cassist/error", args));
-        }
-    }
-
-    fn tell(&mut self, values: &BTreeMap<String, Value>) {
-        let told = self.state.take().unwrap_or_default();
-        self.packets.extend(changes(&told, values));
-        self.state = Some(values.clone());
-    }
+struct Later {
+    due: u64,
+    bytes: usize,
+    messages: Vec<(String, Value)>,
 }
 
 /// What has to be told to somebody who knows the first ones.
@@ -189,113 +178,155 @@ impl Session {
         Self {
             access,
             with_titles,
-            told: None,
+            is_subscribed: false,
+            wants_all: false,
+            has_news: false,
+            told: BTreeMap::new(),
+            refusal: None,
             later: VecDeque::new(),
         }
     }
 
-    pub fn wants_news(&self) -> bool {
-        self.told.is_some()
+    pub fn wants_all(&self) -> bool {
+        self.wants_all
     }
 
-    fn waiting(&self) -> usize {
-        self.later.iter().map(|(_, messages)| messages.len()).sum()
+    /// Whether there is something to say, apart from the whole state.
+    pub fn wants_to_speak(&self) -> bool {
+        self.refusal.is_some() || self.has_changes()
+    }
+
+    /// Without having been told the whole state, changes alone would only confuse.
+    fn has_changes(&self) -> bool {
+        self.is_subscribed && self.has_news && !self.told.is_empty()
+    }
+
+    /// The router has another state.
+    pub fn notice(&mut self) {
+        self.has_news = true;
     }
 
     /// When the next bundle is due, as in NTP.
     pub fn next_due(&self) -> Option<u64> {
-        self.later.front().map(|(time, _)| *time)
+        self.later.front().map(|later| later.due)
     }
 
-    /// Takes a packet. `now` is the time as in NTP. Packets that come together can share
-    /// their answers.
-    pub fn take(&mut self, packet: &[u8], now: u64, router: &dyn Router, answers: &mut Answers) {
-        answers.has_refusal = false;
+    /// Takes a packet. `now` is the time as in NTP.
+    pub fn take(&mut self, packet: &[u8], now: u64, router: &dyn Router) {
         let Some(bundles) = parse(packet) else {
-            answers.refuse("", "packet_invalid");
+            self.refuse("", "packet_invalid");
             return;
         };
         for bundle in bundles {
             match bundle.time.filter(|time| *time > now) {
                 None => {
                     for message in &bundle.messages {
-                        self.run(message.address, &message.args, router, answers);
+                        self.run(message.address, &message.args, router);
                     }
                 }
-                Some(time) if time - now > MAX_AHEAD << 32 => {
-                    answers.refuse("", "too_far_ahead");
-                }
-                Some(_) if self.waiting() + bundle.messages.len() > MAX_LATER => {
-                    answers.refuse("", "too_many");
-                }
-                Some(time) => {
-                    let messages = bundle.messages.iter().map(|message| {
-                        let args = message.args.iter().map(owned).collect();
-                        (message.address.to_owned(), args)
-                    });
-                    let at = self.later.partition_point(|(other, _)| *other <= time);
-                    self.later.insert(at, (time, messages.collect()));
-                }
+                Some(time) if time - now > MAX_AHEAD << 32 => self.refuse("", "too_far_ahead"),
+                Some(due) => self.keep(due, &bundle.messages),
             }
         }
+    }
+
+    fn keep(&mut self, due: u64, messages: &[Message<'_>]) {
+        let bytes = messages.iter().map(bytes_of).sum();
+        let waiting: usize = self.later.iter().map(|later| later.bytes).sum();
+        if waiting + bytes > MAX_LATER_BYTES {
+            self.refuse("", "too_many");
+            return;
+        }
+        let messages = messages.iter().map(|message| {
+            let args = message.args.iter().map(owned).collect();
+            (message.address.to_owned(), args)
+        });
+        let later = Later {
+            due,
+            bytes,
+            messages: messages.collect(),
+        };
+        let at = self.later.partition_point(|other| other.due <= due);
+        self.later.insert(at, later);
     }
 
     /// Carries out what is due by now.
-    pub fn run_due(&mut self, now: u64, router: &dyn Router) -> Vec<Vec<u8>> {
-        let mut answers = Answers::default();
-        while self.next_due().is_some_and(|time| time <= now) {
-            let (_, messages) = self.later.pop_front().expect("one is due");
-            for (address, args) in messages {
-                self.run(&address, &args, router, &mut answers);
+    pub fn run_due(&mut self, now: u64, router: &dyn Router) {
+        while self.next_due().is_some_and(|due| due <= now) {
+            let later = self.later.pop_front().expect("one is due");
+            for (address, args) in later.messages {
+                self.run(&address, &args, router);
             }
         }
-        answers.packets
     }
 
-    /// What has changed since the last time, if the sender wants to know.
-    pub fn news(&mut self, router: &dyn Router) -> Vec<Vec<u8>> {
-        let Some(told) = &mut self.told else {
-            return Vec::new();
-        };
+    fn refuse(&mut self, address: &str, reason: &str) {
+        self.refusal.get_or_insert_with(|| {
+            let args = vec![text(address), text(reason)];
+            write("/cassist/error", args)
+        });
+    }
+
+    /// All that there is to say now: a refusal, and the whole state if it was asked for and
+    /// `may_tell_all`, or else what has changed.
+    pub fn answer(&mut self, router: &dyn Router, may_tell_all: bool) -> Vec<Vec<u8>> {
+        let mut packets = Vec::from_iter(self.refusal.take());
+        let tells_all = self.wants_all && may_tell_all;
+        if !tells_all && !self.has_changes() {
+            return packets;
+        }
+        if tells_all {
+            self.told.clear();
+            self.wants_all = false;
+        }
+        self.has_news = false;
         let values = values(&router.state(), self.with_titles);
-        let news = changes(told, &values);
-        *told = values;
-        news
+        packets.extend(changes(&self.told, &values));
+        self.told = values;
+        packets
     }
 
-    fn run(&mut self, address: &str, args: &[Arg<'_>], router: &dyn Router, out: &mut Answers) {
+    fn run(&mut self, address: &str, args: &[Arg<'_>], router: &dyn Router) {
         let is_wanted = is_pressed(args);
         match address {
             "/cassist/subscribe" | "/cassist/state" if is_wanted => {
-                let values = values(&router.state(), self.with_titles);
-                out.tell(&values);
-                if address == "/cassist/subscribe" {
-                    self.told = Some(values);
-                }
+                self.is_subscribed |= address == "/cassist/subscribe";
+                self.wants_all = true;
+                self.has_news = true;
                 return;
             }
             "/cassist/unsubscribe" if is_wanted => {
-                self.told = None;
+                self.is_subscribed = false;
                 return;
             }
             "/cassist/subscribe" | "/cassist/unsubscribe" | "/cassist/state" => return,
             _ => {}
         }
         if self.access != Access::Control {
-            out.refuse(address, "not_allowed");
+            self.refuse(address, "not_allowed");
             return;
         }
         match commands(address, args, &router.state()) {
-            Err(reason) => out.refuse(address, reason),
+            Err(reason) => self.refuse(address, reason),
             Ok(commands) => {
                 for command in commands {
                     if let Err(reason) = router.apply(command) {
-                        out.refuse(address, reason);
+                        self.refuse(address, reason);
                     }
                 }
             }
         }
     }
+}
+
+/// About what it takes in memory while it waits.
+fn bytes_of(message: &Message<'_>) -> usize {
+    let texts = message.args.iter().map(|arg| match arg {
+        Arg::Text(text) => text.len(),
+        _ => 0,
+    });
+    let fixed = size_of::<(String, Value)>() + message.args.len() * size_of::<Arg<'_>>();
+    fixed + message.address.len() + texts.sum::<usize>()
 }
 
 fn owned(arg: &Arg<'_>) -> Arg<'static> {
@@ -466,17 +497,16 @@ fn commands(pattern: &str, args: &[Arg<'_>], state: &State) -> Result<Vec<Comman
             }
         }
         [root, kind, from, to, method] if matches(root, "cassist") && matches(kind, "route") => {
-            // Each id is compared only once, and not once for each pair.
+            // Each id is compared only once, and not once for each pair or route.
             let inputs = state.inputs.iter().map(|input| &input.id);
-            let from: BTreeSet<_> = inputs
-                .chain(state.routes.iter().map(|route| &route.from))
-                .filter(|id| matches(from, id))
-                .collect();
-            let ends = state.outputs.iter().map(|output| &output.id);
-            let to: BTreeSet<_> = ends
-                .chain(state.groups.iter().map(|group| &group.id))
-                .filter(|id| matches(to, id))
-                .collect();
+            let mut from_ids: BTreeSet<_> = inputs.collect();
+            from_ids.extend(state.routes.iter().map(|route| &route.from));
+            from_ids.retain(|id| matches(from, id));
+            let outputs = state.outputs.iter().map(|output| &output.id);
+            let mut to_ids: BTreeSet<_> = outputs.collect();
+            to_ids.extend(state.groups.iter().map(|group| &group.id));
+            to_ids.retain(|id| matches(to, id));
+            let (from, to) = (from_ids, to_ids);
             if matches(method, "on") {
                 for (from, to) in from
                     .iter()

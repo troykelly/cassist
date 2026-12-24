@@ -10,6 +10,9 @@ SLIP (version 1.1). Cassist answers in the way that the other side uses.
 
 > **Anybody in the same network can listen or pretend to be an allowed sender. Use it only in a network you trust.**
 
+Over UDP, a device in your network can pretend to be your controller: it can then see what Cassist tells and, if that
+controller has `control`, change the volume, the music and the routes. Over TCP it cannot pretend that.
+
 ## Setting it up
 
 It is off until you add a program that may send. For each one you enter:
@@ -54,9 +57,12 @@ Cassist tells each value at the same address at which you set it, so a fader or 
 - Address patterns work: `/cassist/output/*/volume` sets the volume of all outputs. More than 64 matches are
   refused. Only `subscribe`, `unsubscribe` and `state` must be written out.
 - A bundle with a time up to 60 seconds ahead waits for it. A bundle can have up to 128 messages, and is answered
-  with the whole state at most once and with one `/cassist/error`, the first. At most 256 messages wait.
+  with the whole state at most once and with one `/cassist/error`, the first. What waits can take 64 KiB in all.
 - After a restart of Cassist or of the controller, subscribe again. That may be repeated at any time.
 - Changes are told at most 20 times a second.
+- Over UDP, the whole state is told at most once in 5 seconds; who asks again meanwhile gets the changes at once and
+  the whole state after that time. Cassist sends at most about 64 KiB a second to each controller, and only to the
+  address and feedback port that you entered.
 - Words after `/cassist/error`: `address_unknown`, `value_invalid`, `not_allowed`, `too_many`, `too_far_ahead`,
   `packet_invalid`, and those of the engine, such as `output_busy`.
 

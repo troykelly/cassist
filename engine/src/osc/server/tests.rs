@@ -111,6 +111,90 @@ async fn answers_and_news_go_to_the_feedback_port() {
             .unwrap();
     }
     until(&feedback, VOLUME, 100.0 / 128.0).await;
+    // Not a single byte to where the packets came from.
+    let nothing = controller.try_recv(&mut [0; 9]);
+    assert_eq!(nothing.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+/// In the name of a controller, somebody asks for the whole state a thousand times a second.
+#[test]
+fn a_forged_address_makes_no_flood() {
+    let (news, _) = watch::channel(0);
+    let state = Mutex::new(Arc::new(State::default()));
+    let outputs = |volume| {
+        let output = |index| Output {
+            id: format!("o{index}"),
+            name: "x".repeat(40),
+            is_available: true,
+            volume: Some(volume),
+        };
+        Arc::new(State {
+            outputs: (0..300).map(output).collect(),
+            ..State::default()
+        })
+    };
+    struct Big(Mutex<Arc<State>>, watch::Sender<u64>);
+    impl Router for Big {
+        fn state(&self) -> Arc<State> {
+            Arc::clone(&self.0.lock().unwrap())
+        }
+        fn apply(&self, _: Command) -> Result<(), &'static str> {
+            Ok(())
+        }
+    }
+    let router = Big(state, news);
+    *router.0.lock().unwrap() = outputs(0.0);
+    let sender = Sender {
+        address: "192.168.1.20".parse().unwrap(),
+        access: Access::default(),
+        feedback_port: 9_000,
+        with_titles: false,
+    };
+    assert_eq!(sender.access, Access::View);
+    let begin = Instant::now();
+    let mut remote = Remote::new(&sender, true, begin);
+    assert_eq!(remote.to, "[::ffff:192.168.1.20]:9000".parse().unwrap());
+    let ask = message("/cassist/subscribe", vec![]);
+    let (mut sent, mut names) = (Vec::new(), 0);
+    for ms in 0..12_000_u32 {
+        let now = begin + Duration::from_millis(ms.into());
+        remote.session.take(&ask, 0, &router);
+        while let Some(packet) = remote.next(&router, now) {
+            names += u32::from(
+                parse(&packet).unwrap()[0].messages[0]
+                    .address
+                    .ends_with("o7/name"),
+            );
+            sent.push((ms, cost_of(&packet)));
+        }
+    }
+    // At the beginning, after five seconds, and after ten.
+    assert_eq!(names, 3);
+    for (index, (from, _)) in sent.iter().enumerate() {
+        let second = sent[index..].iter().take_while(|(at, _)| at - from < 1_000);
+        let bytes: u32 = second.map(|(_, bytes)| bytes).sum();
+        assert!(bytes <= BURST + BYTES_PER_SECOND + 100, "{bytes}");
+    }
+    // When everything changes faster than it may be told, the last values still arrive, and
+    // nothing wakes this without need.
+    let mut now = begin + Duration::from_secs(20);
+    let mut last = Vec::new();
+    for step in 1..=50_u8 {
+        *router.0.lock().unwrap() = outputs(f32::from(step) / 64.0);
+        remote.session.notice();
+        now += Duration::from_millis(10);
+        while remote.next(&router, now).is_some() {}
+    }
+    let mut wakes = 0;
+    while let Some(at) = remote.wakes_at() {
+        wakes += 1;
+        now = now.max(at);
+        while let Some(packet) = remote.next(&router, now) {
+            last.push(packet);
+        }
+    }
+    let volume = message("/cassist/output/o7/volume", vec![Arg::Float(50.0 / 64.0)]);
+    assert!(last.contains(&volume) && wakes < 3_000, "{wakes}");
 }
 
 /// Other systems have only one address of their own.
