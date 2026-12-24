@@ -144,6 +144,9 @@ class Router(unittest.TestCase):
         self.assertIn('wouldInterrupt', answers['apply']['properties'])
         self.assertIn('resync', answers['changes']['properties'])
         self.assertIn('interrupted', answers['remove_address']['required'])
+        for name in ('state', 'watch'):
+            self.assertIn('right', answers[name]['required'])
+            self.assertEqual(answers[name]['properties']['right']['enum'], ['view', 'control', 'setup'])
 
     def test_each_operation_has_the_errors_of_its_kind(self):
         errors = {name: set(one['errors']) for name, one in DOC['operations'].items()}

@@ -1,5 +1,9 @@
 # First install on Debian 13 or Raspberry Pi OS 13
 
+> **A development tool, not the product.** Cassist is for [playing in sync across Google Cast,
+> multicast and other network devices](README.md#binding-scope). This page is for people who
+> work on it.
+
 This puts cassist's player on one computer. It plays the music files in one folder through
 one sound card. It does not change your music, open a port or need an account.
 
