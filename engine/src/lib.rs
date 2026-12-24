@@ -10,6 +10,7 @@ pub mod aes67_sdp;
 pub mod announcement;
 pub mod artwork;
 pub mod audiobookshelf;
+mod bounded_queue;
 pub mod broadcast_clock;
 pub mod cast_discovery;
 pub mod emby;
