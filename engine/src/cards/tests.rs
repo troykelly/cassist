@@ -182,6 +182,16 @@ fn whatever_was_away_for_a_moment_gets_another_number() {
     assert_ne!(fourth[0].up, third[0].up);
     assert_eq!(fourth[0].addresses, second[0].addresses);
 
+    // Its cable is out: news for the routes, but the card gets another number only once it is back.
+    let mut out = a_link(&Is { ups: 2, ..REAL }, true);
+    let flags = u32::from_ne_bytes(out[8..12].try_into().unwrap()) ^ 0x1_0000;
+    out[8..12].copy_from_slice(&flags.to_ne_bytes());
+    world.change(NEW_LINK, &out);
+    assert!(world.reader.is_old);
+    let usual = std::mem::replace(&mut world.links, vec![out]);
+    assert_eq!(world.list()[0].up, fourth[0].up);
+    world.links = usual;
+
     // Lost news can have been about anything.
     world.reader.lose();
     assert!(world.reader.is_old && !world.reader.is_asking());
@@ -341,7 +351,15 @@ fn only_what_is_reached_without_a_router_is_a_network() {
         with(21, &[1, 0]),
         with(22, &[0; 8]),
         with(15, &1000_u32.to_ne_bytes()),
+        set(4, 0),
+        set(4, 253),
         set(4, 255),
+        // Only for packets from one network, or of one type of service.
+        set(2, 24),
+        set(3, 0x10),
+        // Its card has no link.
+        set(8, 0x10),
+        set(8, 0x01),
         set(7, 2),
         // Remembered for one far end.
         set(9, 2),
@@ -512,6 +530,9 @@ fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
         with_metric(4, "192.0.2.0", 24, 50),
         with_metric(3, "198.51.100.0", 24, 100),
         with_metric(4, "198.51.100.0", 24, 200),
+        // Nobody knows which of two equal ones it is.
+        with_metric(3, "203.0.113.0", 24, 100),
+        with_metric(4, "203.0.113.0", 24, 100),
         // A wider one takes nothing away.
         over_a_router("172.16.0.0", 12),
         a_route(3, "172.20.1.0", 24),
@@ -532,11 +553,44 @@ fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
         "10.7.0.9",
         "10.8.200.1",
         "10.9.0.1",
+        "203.0.113.9",
         "192.0.2.77",
         "172.20.2.1",
     ] {
         assert!(!is_in(address), "{address}");
     }
+
+    // Another table, which a rule can ask first: a part, all, and more than all of a network. But
+    // not if it only says "go on", nor its default route, nor if it is another card at home.
+    let aside = |index: u32, address: &str, length, kind| {
+        let mut out = a_route(index, address, length);
+        out[7] = kind;
+        out.extend(part(15, &52_u32.to_ne_bytes()));
+        out
+    };
+    let before = world.routes.clone();
+    for (route, inside, outside) in [
+        (aside(4, "10.5.0.0", 16, 1), Some("10.4.0.1"), "10.5.0.9"),
+        (aside(4, "172.20.1.0", 24, 1), None, "172.20.1.4"),
+        (aside(4, "172.16.0.0", 12, 1), None, "172.20.1.4"),
+    ] {
+        world.routes.push(route);
+        let cards = world.list();
+        let is_in = |address: &str| cards[0].network_of(address.parse().unwrap()).is_some();
+        assert!(!is_in(outside), "{outside}");
+        assert!(inside.is_none_or(is_in));
+        world.routes = before.clone();
+    }
+    world.routes.extend([
+        aside(3, "10.0.0.0", 8, 9),
+        aside(4, "0.0.0.0", 0, 1),
+        aside(5, "10.0.0.0", 8, 1),
+        aside(3, "203.0.113.0", 24, 1),
+    ]);
+    let cards = world.list();
+    assert!(cards[0].network_of([10, 1, 2, 3].into()).is_some());
+    assert!(cards[0].network_of([203, 0, 113, 3].into()).is_none());
+    world.routes = before;
 
     // More than can be kept: then the whole network counts no longer.
     let some = (0..=MOST_NETWORKS).map(over_a_router_at);
@@ -858,7 +912,8 @@ async fn the_kernel_tells_every_change() {
         news.take().unwrap();
     }
     news.has_more = true;
-    news.ask_anew().await.unwrap();
+    let (tell, _) = watch::channel(None);
+    news.ask_anew(&tell).await.unwrap();
     assert!(!news.is_lost);
     ip_tool("link set cards-b down\n");
     while timeout(Duration::from_secs(1), news.ready()).await.is_ok() {

@@ -88,6 +88,10 @@ impl Network {
         let rest = u32::from(size - self.length.min(size));
         (left ^ right).checked_shr(rest).unwrap_or(0) == 0
     }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.has(other.address) || other.has(self.address)
+    }
 }
 
 /// The card that has this address of ours.
@@ -265,8 +269,7 @@ impl News {
         loop {
             let begin = Instant::now();
             if !self.reader.is_asking() && self.reader.is_old {
-                take_back(tell, &mut self.old_since);
-                self.ask_anew().await?;
+                self.ask_anew(tell).await?;
             }
             while self.reader.is_asking() {
                 if let Some(list) = self.take()? {
@@ -311,8 +314,10 @@ impl News {
         Ok(())
     }
 
-    async fn ask_anew(&mut self) -> io::Result<()> {
+    async fn ask_anew(&mut self, tell: &watch::Sender<Cards>) -> io::Result<()> {
+        take_back(tell, &mut self.old_since);
         while self.is_lost {
+            take_back(tell, &mut self.old_since);
             self.ready().await?;
             self.take()?;
         }
@@ -433,6 +438,8 @@ struct Link {
     /// The bridge or bond that this one belongs to.
     above: Option<u32>,
     is_on: bool,
+    /// Now, by its cable or Wi-Fi. If it goes, only the routes change.
+    has_link: bool,
     /// How often its link came up.
     ups: u32,
     /// To a mobile network or another place, though it calls itself Ethernet and has no kind.
@@ -663,7 +670,7 @@ impl Reader {
             }
         }
         let routes = std::mem::take(&mut self.routes);
-        for route in routes.iter().filter(|route| route.is_home_sized()) {
+        for route in routes.iter().filter(|route| route.makes_home()) {
             let is = |card: &&mut Card| Some(card.index) == route.card;
             if let Some(card) = cards.iter_mut().find(is) {
                 card.networks.push(route.network);
@@ -700,7 +707,8 @@ impl Reader {
 /// one has it in its own list.
 fn find_elsewhere(card: &mut Card, routes: &[Route], local: &HashSet<u32>) {
     let index = Some(card.index);
-    let own: Vec<_> = routes.iter().filter(|route| route.card == index).collect();
+    let is_own = |route: &&Route| route.card == index && route.makes_home();
+    let own: Vec<_> = routes.iter().filter(is_own).collect();
     let is_local = |route: &&Route| route.card.is_some_and(|card| local.contains(&card));
     for other in routes.iter().filter(|route| !is_local(route)) {
         // If there is a still more exact one of ours in it, that part is given up. So nobody gets
@@ -714,7 +722,7 @@ fn find_elsewhere(card: &mut Card, routes: &[Route], local: &HashSet<u32>) {
     // What does not fit cannot be left out. The network that it lies in goes instead.
     let rest = card.elsewhere.len().min(MOST_NETWORKS);
     for over in card.elsewhere.split_off(rest) {
-        card.networks.retain(|network| !network.has(over.address));
+        card.networks.retain(|network| !network.overlaps(&over));
     }
 }
 
@@ -815,6 +823,7 @@ fn link(body: &[u8]) -> Option<Link> {
         below: None,
         above: None,
         is_on: u32::from_ne_bytes(number(body, 8)?) & 1 != 0,
+        has_link: u32::from_ne_bytes(number(body, 8)?) & 0x1_0000 != 0,
         ups: 0,
         leads_elsewhere: false,
     };
@@ -875,17 +884,23 @@ fn own(body: &[u8]) -> Option<Own> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Route {
     network: Network,
-    /// `None` over a router, into a tunnel, or nowhere.
+    /// `None` over a router, into a tunnel, nowhere, or only for some packets.
     card: Option<u32>,
+    /// In a table that some rule can ask before the usual one, as VPNs do. The rules are not looked
+    /// at, so this never makes a home, and only takes away from one.
+    is_aside: bool,
     /// Of two that are the same otherwise, the kernel takes the lower one.
     metric: u32,
 }
 
 fn route(body: &[u8]) -> Option<Route> {
     let (family, length) = (*body.first()?, *body.get(1)?);
-    let mut is_direct = *body.get(7)? == 1;
-    // Only remembered for one far end. Not a route that somebody made.
-    let is_cached = u32::from_ne_bytes(number(body, 8)?) & 0x200 != 0;
+    let kind = *body.get(7)?;
+    // Not if it is only for packets from one network, or of one type of service.
+    let mut is_direct = kind == 1 && *body.get(2)? == 0 && *body.get(3)? == 0;
+    let flags = u32::from_ne_bytes(number(body, 8)?);
+    // Only remembered for one far end: not a route that somebody made. Or its card has no link.
+    let is_none = flags & (0x200 | 0x11) != 0;
     let mut table = u32::from(*body.get(4)?);
     let (mut address, mut index, mut metric) = (None, None, 0);
     for (kind, value) in parts(body.get(12..)?) {
@@ -904,29 +919,37 @@ fn route(body: &[u8]) -> Option<Route> {
         IpAddr::V4(address) => address.is_multicast(),
         IpAddr::V6(address) => address.is_multicast() || address.is_unicast_link_local(),
     };
-    // 254 is the table for what is not otherwise ruled.
-    if is_cached || table != 254 || length == 0 || is_no_home {
+    // 254 is the usual table. The others here hold our own addresses, or are asked after it. And
+    // "throw" says: go on to the next table. The default route of a VPN in a table of its own is not
+    // seen as such: common tools let the home network go before it.
+    let is_aside = table != 254;
+    let is_elsewhere = matches!(table, 0 | 253 | 255) || is_aside && kind == 9;
+    if is_none || is_elsewhere || length == 0 || is_no_home {
         return None;
     }
     Some(Route {
         network: Network { address, length },
         card: index.filter(|_| is_direct),
+        is_aside,
         metric,
     })
 }
 
 impl Route {
-    fn is_home_sized(&self) -> bool {
-        self.network.length
-            >= match self.network.address {
-                IpAddr::V4(_) => SHORTEST_IPV4,
-                IpAddr::V6(_) => SHORTEST_IPV6,
-            }
+    fn makes_home(&self) -> bool {
+        let shortest = match self.network.address {
+            IpAddr::V4(_) => SHORTEST_IPV4,
+            IpAddr::V6(_) => SHORTEST_IPV6,
+        };
+        !self.is_aside && self.network.length >= shortest
     }
 
     /// Whether packets to some addresses of `other` go this way instead.
     fn goes_before(&self, other: &Self) -> bool {
         let (ours, theirs) = (&self.network, &other.network);
+        if self.is_aside {
+            return ours.overlaps(theirs);
+        }
         theirs.has(ours.address)
             && (ours.length > theirs.length
                 || ours.length == theirs.length && self.metric <= other.metric)
