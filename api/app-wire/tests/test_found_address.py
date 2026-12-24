@@ -66,6 +66,7 @@ class FoundAddress(unittest.TestCase):
                         "name": name,
                         "sameName": list(names.values()).count(name) > 1,
                         "address": None,
+                        "own": key in example.get("pairedKeys", []),
                     }
                     for key, name in names.items()
                 ]
@@ -90,7 +91,7 @@ class FoundAddress(unittest.TestCase):
             "stored": False,
         }
         if good:
-            wanted["warning"] = True
+            wanted["warning"] = key not in example.get("pairedKeys", [])
         else:
             silent = NO_ANSWER if tried else NOT_ALLOWED
             wanted["says"] = CLOCK if fits else silent
