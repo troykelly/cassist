@@ -92,7 +92,7 @@ class FileTests(unittest.TestCase):
         run = service["Environment"][0].removeprefix("XDG_RUNTIME_DIR=")
         self.assertEqual(service["ReadWritePaths"], [run])
         made = (SOURCE / "root/usr/lib/tmpfiles.d/cassist.conf").read_text()
-        self.assertEqual(made, f"d {run} 0755 cassist cassist -\n")
+        self.assertEqual(made, f"d {run} 0755 _cassist _cassist -\n")
         wrapper = (SOURCE / "root/usr/bin/cassist").read_text()
         self.assertIn(f"engine={words[0]}\n", wrapper)
         self.assertIn(f"XDG_RUNTIME_DIR={run} ", wrapper)
@@ -100,7 +100,7 @@ class FileTests(unittest.TestCase):
 
     def test_the_service_has_no_right_that_nobody_decided(self):
         service = unit("cassist.service")
-        self.assertEqual(service["User"], ["cassist"])
+        self.assertEqual(service["User"], ["_cassist"])
         for name in ("CapabilityBoundingSet", "AmbientCapabilities"):
             self.assertEqual(service[name], [""], name)
         # systemd would then block openat2(), with which the engine opens every music file.
@@ -114,8 +114,8 @@ class FileTests(unittest.TestCase):
         words = {user: set(re.split(r"\s*\|\s*", found)) for found, user in
                  re.findall(r"^(\S.*?)\) user=(\w+) ;;$", text, re.M)}
         self.assertEqual(words["root"], {"pair", "paired", "unpair", "backup", "restore"})
-        self.assertEqual(words.keys(), {"root", "cassist"})
-        self.assertFalse(words["root"] & words["cassist"])
+        self.assertEqual(words.keys(), {"root", "_cassist"})
+        self.assertFalse(words["root"] & words["_cassist"])
         done = subprocess.run(["sh", SOURCE / "root/usr/bin/cassist", "serve"], capture_output=True, text=True)
         self.assertEqual((done.returncode, done.stdout), (2, ""))
 

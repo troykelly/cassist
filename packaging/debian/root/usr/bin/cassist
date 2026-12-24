@@ -22,7 +22,7 @@ TEXT
 word=${1:-}
 case "$word" in
 pair | paired | unpair | backup | restore) user=root ;;
-status | list | play | pause | resume | stop | next | previous | seek | repeat | shuffle | volume | source) user=cassist ;;
+status | list | play | pause | resume | stop | next | previous | seek | repeat | shuffle | volume | source) user=_cassist ;;
 '' | help | -h | --help) usage; exit 0 ;;
 *) usage >&2; exit 2 ;;
 esac
@@ -31,10 +31,10 @@ if [ "$(id -u)" != 0 ]; then
     exit 1
 fi
 set -- "$engine" player "$@"
-# A decoder that a music file has taken over runs as "cassist" too. So nobody gets a code as that
+# A decoder that a music file has taken over runs as "_cassist" too. So nobody gets a code as that
 # user, and nothing that runs as that user can type into the administrator's terminal: setsid.
-if [ "$user" = cassist ]; then
-    set -- setsid --wait setpriv --reuid=cassist --regid=cassist --clear-groups --inh-caps=-all \
+if [ "$user" = _cassist ]; then
+    set -- setsid --wait setpriv --reuid=_cassist --regid=_cassist --clear-groups --inh-caps=-all \
         --bounding-set=-all --no-new-privs "$@"
 fi
 exec env -i PATH="$PATH" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR=/run/cassist "$@"

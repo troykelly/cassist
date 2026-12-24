@@ -8,8 +8,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=exec
-User=cassist
-Group=cassist
+User=_cassist
+Group=_cassist
 ExecStart=/usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
 Restart=always
 RestartSec=1
