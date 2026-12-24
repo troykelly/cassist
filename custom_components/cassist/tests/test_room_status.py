@@ -101,6 +101,11 @@ class RoomStatusTest(PlayerCase):
                 self.runtime.show(*routes, sources=(source,) if source else (), outputs=(replace(KITCHEN, **room), LIVING))
                 self.assertEqual(self.state(STATUS).state, status)
                 seen.add(status)
+        self.runtime.checking = True  # after a gap; the runtime tells every room of that
+        for changed in self.runtime.rooms["out-kitchen"]:
+            changed()
+        seen.add(self.state(STATUS).state)
+        self.runtime.checking = False
         self.assertEqual(seen, set(_room_status.ROOM_STATUSES))
         self.runtime.route = {}
         self.runtime.access = Access.WAITING
@@ -142,6 +147,10 @@ class RoomStatusTest(PlayerCase):
             self.runtime.access = access
             self.runtime.show((FILES, "out-kitchen"))
             seen.add(self.state(entity).state)
+        self.runtime.access, self.runtime.checking = Access.LIVE, True
+        self.runtime.show()
+        seen.add(self.state(entity).state)
+        self.runtime.checking = False
         self.runtime.access, self.runtime.view_only = Access.LIVE, True
         self.runtime.show()
         seen.add(self.state(entity).state)

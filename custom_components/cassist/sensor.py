@@ -22,7 +22,7 @@ _ENDED = {
     Access.NO_ANSWER: "no_answer",
 }
 
-ENGINE_STATUSES = ["working", "view_only", "reconnecting", *_ENDED.values()]
+ENGINE_STATUSES = ["working", "view_only", "checking", "reconnecting", *_ENDED.values()]
 
 
 async def async_setup_entry(
@@ -50,6 +50,8 @@ class EngineStatus(SensorEntity):
         self._attr_native_value = self._read()
 
     def _read(self) -> str:
+        if self._runtime.checking:
+            return "checking"
         if self._runtime.access is Access.LIVE:
             return "view_only" if self._runtime.view_only else "working"
         return _ENDED.get(self._runtime.access, "reconnecting")

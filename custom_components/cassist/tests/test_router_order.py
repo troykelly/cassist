@@ -148,6 +148,54 @@ class RouterOrderTest(RouterCase):
         await self.until(lambda: player.access is Access.WAITING)
         self.assertGreaterEqual(min(self.waits()), _router_runtime.AGAIN_SECONDS)
 
+    async def gap(self, *, answers=True):
+        """A message is missing, and the answer with all of the state takes a while."""
+        player, seen = self.player, []
+        player.subscribe_room(KITCHEN, lambda: seen.append((player.access, player.checking, player.router.lists.outputs[KITCHEN].volume)))
+        go_on, respond = asyncio.Event(), self.engine._respond
+
+        async def slow(*arguments):
+            if answers:
+                await go_on.wait()
+                await respond(*arguments)
+
+        self.engine._respond = slow
+        self.engine.set(outputs=[self.engine.lists["outputs"][KITCHEN] | {"volume": 7}])  # nobody told us
+        await self.engine.end_watch("resync_required")
+        await self.until(lambda: player._trying and "checking" in player._timers)
+        await self.idle()
+        self.engine._respond = respond
+        return seen, go_on
+
+    async def test_after_a_gap_nothing_jumps_and_after_a_second_it_says_that_it_checks(self):
+        player = await self.live()
+        for waits in (False, True):
+            with self.subTest(waits=waits):
+                before = player.router.lists.outputs[KITCHEN].volume
+                seen, go_on = await self.gap()
+                self.assertEqual((player.access, player.router.lists.outputs[KITCHEN].volume, seen), (Access.LIVE, before, []))
+                self.assertIsNotNone(player._live_link())  # buttons still work
+                if waits:
+                    self.time.advance(_router_runtime.SAY_SECONDS)
+                    self.assertEqual(seen, [(Access.LIVE, True, before)])
+                go_on.set()
+                await self.until(lambda: not player._trying)
+                self.assertEqual(seen[-1], (Access.LIVE, False, 7))
+                self.assertEqual((player.checking, "checking" in player._timers, self.links), (False, False, 1))
+                self.engine.set(outputs=[self.engine.lists["outputs"][KITCHEN] | {"volume": 40}])
+                self.time.advance(_router_runtime.AGAIN_SECONDS)  # and then again at once
+
+    async def test_after_a_gap_without_an_answer_the_rooms_are_not_connected(self):
+        player = await self.live()
+        with patch.object(_router_runtime, "CHECK_SECONDS", 0.05):
+            seen, _ = await self.gap(answers=False)
+            await self.until(lambda: player.access is Access.WAITING)
+        self.assertEqual({access for access, *_ in seen}, {Access.WAITING})
+        self.assertEqual((player.checking, "checking" in player._timers), (False, False))
+        self.time.advance(3)
+        await self.until(lambda: player.access is Access.LIVE)
+        self.assertEqual(player.router.lists.outputs[KITCHEN].volume, 7)
+
     async def test_what_an_older_connection_still_says_is_ignored(self):
         player = await self.live()
         events = player._events

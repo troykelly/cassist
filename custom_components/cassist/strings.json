@@ -213,6 +213,7 @@
         "state": {
           "working": "Working",
           "view_only": "Working, view only",
+          "checking": "Not sure, checking",
           "reconnecting": "No connection. Check that the player is on",
           "pair_again": "No access. Pair again",
           "not_confirmed": "Not connected. See Repairs",
@@ -251,7 +252,8 @@
           "not_playing_here": "Not playing here. Choose music again",
           "computer_late": "The computer that plays is too slow now",
           "clock_unsteady": "The timing of this speaker is unsteady",
-          "no_network": "The computer that plays is not connected"
+          "no_network": "The computer that plays is not connected",
+          "checking": "Not sure, checking"
         }
       }
     },

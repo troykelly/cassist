@@ -200,7 +200,7 @@ SUITES = (
     ("test_local_client.py", 28), ("test_core_lifecycle.py", 8),
     ("test_router.py", 22), ("test_router_wire.py", 11), ("test_router_link.py", 24), ("test_router_rules.py", 4), ("test_router_stream.py", 64),
     ("test_scenes_with_fake_engine.py", 6),
-    ("test_connection.py", 54), ("test_router_runtime.py", 22), ("test_router_order.py", 8),
+    ("test_connection.py", 54), ("test_router_runtime.py", 22), ("test_router_order.py", 10),
     ("test_room_player.py", 35), ("test_room_status.py", 7),
     ("test_texts.py", 10),
     ("test_repairs.py", 52),

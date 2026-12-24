@@ -22,8 +22,10 @@ from .const import REQUEST_SECONDS
 from .runtime import Access, Connection, _Events
 
 PART_SECONDS = 10  # at most between two parts of the lists
-RESYNC_SECONDS = 60  # one new watch in this time costs nobody the state of the rooms
-AGAIN_SECONDS = 5  # the contract: not more often
+AGAIN_SECONDS = 5  # the contract: a new watch not more often than this
+# After a gap in the messages, the old state may be wrong. A new watch asks for all of it at once.
+CHECK_SECONDS = 5  # without all of the answer by then, the rooms are not connected
+SAY_SECONDS = 1  # mostly it is here before anybody could read that we are checking
 UNSURE_SECONDS = 30  # between two questions about a lost answer
 SETTLE_SECONDS = 1
 BROWSE_SECONDS = 20
@@ -67,6 +69,7 @@ class RouterRuntime(Connection):
         self._unsure: list[Action] = []
         self._levels: dict[str, _Level] = {}
         self._resynced = float("-inf")
+        self.checking = False  # for a moment, nobody knows whether what is shown is still true
         self._browsing = asyncio.Lock()
         self._browsers = 0
         self._rooms: dict[str, list[Callable[[], None]]] = {}
@@ -92,7 +95,7 @@ class RouterRuntime(Connection):
         return lambda: here.remove(changed)
 
     def _notify(self) -> None:
-        touched, way = self.router.taken(), (self.access, self.instance, self.reader.right)
+        touched, way = self.router.taken(), (self.access, self.instance, self.reader.right, self.checking)
         if way != self._told:  # the connection concerns all of them
             self._told, touched = way, set(self._rooms)
         if not self._stopped:
@@ -297,6 +300,18 @@ class RouterRuntime(Connection):
 
     async def _follow(self, link: RouterLink, events: _Events) -> None:
         """Begin a watch, and wait until all lists are complete."""
+        if self.access is not Access.LIVE:
+            await self._follow_all(link, events)
+            return
+        # After a gap. Meanwhile the rooms show what they showed, so this must not take long.
+        try:
+            async with asyncio.timeout(CHECK_SECONDS):
+                await self._follow_all(link, events)
+        except TimeoutError:
+            self._drop_link()
+            raise RequestFailed(_LOST) from None
+
+    async def _follow_all(self, link: RouterLink, events: _Events) -> None:
         events.early, events.more = [], False
         part = await link.watch(self.reader)
         if link.malformed:
@@ -313,7 +328,7 @@ class RouterRuntime(Connection):
             if events.dead:
                 raise client.ProtocolFailure if link.malformed else RequestFailed(_LOST)
             if events.ended is not None:
-                raise RequestFailed(events.ended)
+                raise RequestFailed(events.ended, AGAIN_SECONDS if events.ended == "resync_required" else None)
             if not events.more:
                 return
             self._turn.clear()
@@ -346,10 +361,12 @@ class RouterRuntime(Connection):
         now = self._around.now()
         if (
             code == "resync_required" and events is self._events and not self._stopped and not self._trying
-            and self.access is Access.LIVE and now - self._resynced >= RESYNC_SECONDS
+            and self.access is Access.LIVE and now - self._resynced >= AGAIN_SECONDS
         ):
-            # The engine could not keep up. The rooms stay as they were until the new lists are complete.
+            # The rooms stay as they were until the new lists are complete, so that no automation
+            # takes a gap for the end of the music.
             self._resynced = now
+            self._set_timer("checking", SAY_SECONDS, self._say_checking)
             self._start_attempt()
             return
         if code == "resync_required" and events is self._events and not self._stopped and not self._trying:
@@ -363,13 +380,23 @@ class RouterRuntime(Connection):
         super()._on_lost(events)
         self._turn.set()
 
+    def _say_checking(self) -> None:
+        self.checking = True
+        self._notify()
+
+    def _checked(self) -> None:
+        self._cancel("checking")
+        self.checking = False
+
     def _went_live(self) -> None:
+        self._checked()
         self._turn.set()
         self._ask_now()
 
     def _forget_state(self) -> None:
         super()._forget_state()
+        self._checked()
         self._levels = {id: level for id, level in self._levels.items() if level.waits}
 
     def _state(self) -> tuple[object, ...]:
-        return self.router.version, self.unsure, self.reader.right
+        return self.router.version, self.unsure, self.reader.right, self.checking

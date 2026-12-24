@@ -22,7 +22,7 @@ ROOM_STATUSES = [
     "working", "nothing_chosen", "joining", "joining_1", "joining_5", "joining_12", "not_in_sync", "waiting_for_source", "other_app",
     "speaker_gone", "speaker_silent", "loses_sound", "finding", "copying", "copy_held", "copy_ready", "copy_failed_server",
     "copy_failed_space", "copy_failed_disk", "copy_failed_item", "too_much", "unexpected", "not_checked", "unclear",
-    "waiting", "not_playing_here", "computer_late", "clock_unsteady", "no_network",
+    "waiting", "not_playing_here", "computer_late", "clock_unsteady", "no_network", "checking",
 ]
 _REASONS = {
     "other_app": "other_app", "unreachable": "speaker_gone", "not_taken": "speaker_silent", "no_capacity": "too_much",
@@ -93,7 +93,7 @@ class RoomStatus(RoomEntity, SensorEntity):
     def _read(self) -> Hashable:
         room = self._now()
         self._attr_available = room is not None
-        self._attr_native_value = room_status(room) if room else None
+        self._attr_native_value = None if room is None else "checking" if self._runtime.checking else room_status(room)
         return self._attr_native_value
 
 

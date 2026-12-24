@@ -74,7 +74,7 @@ class Rooms:
 
     def __init__(self):
         self.access, self.instance, self.view_only = Access.LIVE, "start-1", False
-        self.device, self.unsure = None, False
+        self.device, self.unsure, self.checking = None, False, False
         self.router, self.listeners, self.rooms = Router(), [], {}
         self.told, self.keys, self.route = [], [], {}
         self.done, self.volumes, self.asked = [], [], []
