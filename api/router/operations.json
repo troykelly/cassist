@@ -3436,7 +3436,14 @@
     "too_large",
     "unavailable",
     "unknown_field"
-   ]
+   ],
+   "limits": {
+    "triesPerSecond": 32,
+    "triesPerAddress": 4,
+    "codeSeconds": 300,
+    "repeatSeconds": 60,
+    "nameBytes": 128
+   }
   },
   "session": {
    "description": "Whether this browser is paired. Sets the cookie again, and completes a move.",
@@ -3875,7 +3882,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991,
-      "description": "Only if the request changed something: the number of that change."
+      "description": "Only if the request changed something: the number of that change. With repeated: the number of now."
      }
     },
     "required": [
