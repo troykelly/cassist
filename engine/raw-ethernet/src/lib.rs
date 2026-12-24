@@ -17,6 +17,9 @@ use std::{
     time::Duration,
 };
 
+mod pass;
+pub use pass::{receive_descriptor, send_descriptor};
+
 pub type Mac = [u8; 6];
 
 /// Destination, source and protocol.
@@ -75,32 +78,78 @@ fn set<T: Plain>(fd: &OwnedFd, level: c_int, name: c_int, value: &T) -> io::Resu
     .map(|_| ())
 }
 
-/// The kernel drops frames of other protocols before it copies them. The tag is out of the
-/// frame by then, so the protocol is always at byte 12.
-fn only(fd: &OwnedFd, protocol: u16) -> io::Result<()> {
-    let step = |code: u32, jt, jf, k| libc::sock_filter {
+/// Keeps the frames of one protocol. The tag is out of the frame by the time it runs, so the
+/// protocol is always at byte 12.
+fn filter(protocol: u16) -> [libc::sock_filter; 4] {
+    let step = |code: u32, jf, k| libc::sock_filter {
         code: code as u16,
-        jt,
+        jt: 0,
         jf,
         k,
     };
-    let mut steps = [
-        step(libc::BPF_LD | libc::BPF_H | libc::BPF_ABS, 0, 0, 12),
+    [
+        step(libc::BPF_LD | libc::BPF_H | libc::BPF_ABS, 0, 12),
         step(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            0,
             1,
             protocol.into(),
         ),
-        step(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX),
-        step(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
-    ];
+        step(libc::BPF_RET | libc::BPF_K, 0, u32::MAX),
+        step(libc::BPF_RET | libc::BPF_K, 0, 0),
+    ]
+}
+
+/// The kernel drops frames of other protocols before it copies them.
+fn only(fd: &OwnedFd, protocol: u16) -> io::Result<()> {
+    let mut steps = filter(protocol);
     let program = libc::sock_fprog {
         len: steps.len() as u16,
         filter: steps.as_mut_ptr(),
     };
     // The kernel copies the steps during the call, and they live until its end.
     set(fd, libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &program)
+}
+
+/// Fills `into`, and gives the size that the kernel names. For a filter it counts steps.
+fn get<T: Plain>(fd: &OwnedFd, name: c_int, into: &mut [T]) -> io::Result<usize> {
+    let mut size = if name == libc::SO_GET_FILTER {
+        into.len()
+    } else {
+        size_of_val(into)
+    } as libc::socklen_t;
+    // SAFETY: the kernel writes at most `size` bytes, or steps for a filter, to `into`, which
+    // has room for them. `Plain` allows only C values for which any bytes are a value.
+    check(unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            name,
+            into.as_mut_ptr().cast(),
+            &raw mut size,
+        )
+    })?;
+    Ok(size as usize)
+}
+
+/// Whether it is as `open` leaves it.
+fn is_ours(fd: &OwnedFd, protocol: u16) -> io::Result<bool> {
+    let number = |name| {
+        let mut value = [0 as c_int];
+        get(fd, name, &mut value).map(|_| value[0])
+    };
+    if number(libc::SO_DOMAIN)? != libc::AF_PACKET
+        || number(libc::SO_TYPE)? != libc::SOCK_RAW
+        || number(libc::SO_LOCK_FILTER)? != 1
+    {
+        return Ok(false);
+    }
+    let wanted = filter(protocol);
+    let mut found = filter(!protocol);
+    let steps = get(fd, libc::SO_GET_FILTER, &mut found)?;
+    let same = |(a, b): (&libc::sock_filter, &libc::sock_filter)| {
+        (a.code, a.jt, a.jf, a.k) == (b.code, b.jt, b.jf, b.k)
+    };
+    Ok(steps == wanted.len() && wanted.iter().zip(&found).all(same))
 }
 
 impl Socket {
@@ -121,6 +170,8 @@ impl Socket {
         // SAFETY: `fd` is open, new, and owned by nobody else.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         only(&fd, protocol)?;
+        // Nobody can change the filter any more, also not whoever gets the socket later.
+        set(&fd, libc::SOL_SOCKET, libc::SO_LOCK_FILTER, &1)?;
         set(&fd, libc::SOL_PACKET, IGNORE_OUTGOING, &1)?;
         // Linux takes the tag out of the frame. This gives it back beside the frame.
         set(&fd, libc::SOL_PACKET, libc::PACKET_AUXDATA, &1)?;
@@ -131,22 +182,46 @@ impl Socket {
         // tag of a VLAN that the interface does not have.
         address.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
         address.sll_ifindex = index;
-        let mut size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        let size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
         // SAFETY: the pointer and the size describe `address`, which outlives the call.
         check(unsafe { libc::bind(fd.as_raw_fd(), (&raw const address).cast(), size) })?;
+        Self::from_open(fd, index as u32, protocol)
+    }
+
+    /// Goes on with a socket that `open` made, perhaps in another process. That needs no
+    /// right. Refuses everything that is not a raw packet socket on this interface, with
+    /// the locked filter for this protocol. The time limit, the groups and the priority
+    /// belong to the socket and are as they were.
+    ///
+    /// **The check holds for this moment only.** Linux lets whoever holds the socket bind it
+    /// to another interface, send there, and send any protocol, without any right. A process
+    /// that must not be able to do that needs a limit on its system calls.
+    pub fn from_open(fd: OwnedFd, interface: u32, protocol: u16) -> io::Result<Self> {
+        if !is_ours(&fd, protocol)? {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        // SAFETY: a plain C struct of integers, for which all zeroes is a value.
+        let mut address: libc::sockaddr_ll = unsafe { zeroed() };
+        let mut size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
         // SAFETY: the kernel writes at most `size` bytes to `address`; both outlive the call.
         check(unsafe {
             libc::getsockname(fd.as_raw_fd(), (&raw mut address).cast(), &raw mut size)
         })?;
-        if address.sll_halen != 6 {
+        let there = interface != 0 && u32::try_from(address.sll_ifindex) == Ok(interface);
+        if !there || address.sll_halen != 6 {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let [a, b, c, d, e, f, ..] = address.sll_addr;
         Ok(Self {
             fd,
-            index,
+            index: address.sll_ifindex,
             mac: [a, b, c, d, e, f],
         })
+    }
+
+    /// The number of the interface, for `from_open`.
+    pub fn interface(&self) -> u32 {
+        self.index as u32
     }
 
     /// The address of the interface.
@@ -206,6 +281,8 @@ impl Socket {
     /// the times of the network card, which come only if somebody has turned them on there.
     ///
     /// Linux begins with it in the background: the first frames after this can have none.
+    /// After this, call `sent` until it gives `None`, again and again: what waits there takes
+    /// its room from the frames that are received.
     pub fn set_stamps(&self, card: bool) -> io::Result<()> {
         let mut flags = libc::SOF_TIMESTAMPING_SOFTWARE
             | libc::SOF_TIMESTAMPING_RX_SOFTWARE
@@ -218,14 +295,15 @@ impl Socket {
         set(&self.fd, libc::SOL_SOCKET, libc::SO_TIMESTAMPING, &flags)
     }
 
-    /// Puts the payload of the next frame into `into`. `None` if the time ran out, or if the
-    /// frame was longer than `into`.
+    /// Puts the payload of the next frame into `into`. `None` if the time ran out, a signal
+    /// came, or the frame was longer than `into` and is lost.
     ///
     /// If the interface goes down or away, Linux gives **one** error, and after that only
     /// silence. `send` fails each time.
     pub fn receive(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
         let mut header = [0u8; HEADER];
-        let Some(message) = self.take(&mut header, into, 0)? else {
+        let message = self.take(&mut header, into, 0)?;
+        let Some(message) = message.filter(|message| !message.cut) else {
             return Ok(None);
         };
         let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = header;
@@ -238,13 +316,22 @@ impl Socket {
         }))
     }
 
-    /// When an earlier frame was sent, if that is known by now. It can come late or never.
-    /// Puts the whole frame into `into`, as it was given to `send`, so that the caller can
-    /// tell which one it was. Never waits.
+    /// The next frame that was sent, and when. `None` if none is known by now; it can come
+    /// late or never. Puts the whole frame into `into`, as it was given to `send`, so that
+    /// the caller can tell which one it was. If `into` is too short, that time is lost, and
+    /// it is an error. Never waits.
     pub fn sent(&self, into: &mut [u8]) -> io::Result<Option<(usize, Stamp)>> {
         let flags = libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT;
-        let message = self.take(&mut [], into, flags)?;
-        Ok(message.and_then(|message| Some((message.length, message.stamp?))))
+        while let Some(message) = self.take(&mut [], into, flags)? {
+            if message.cut {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            // Something else than a time: the next one may be there already.
+            if let Some(stamp) = message.stamp {
+                return Ok(Some((message.length, stamp)));
+            }
+        }
+        Ok(None)
     }
 
     /// One message, first into `head` and then into `body`.
@@ -277,12 +364,10 @@ impl Socket {
                 _ => Err(error),
             };
         };
-        if message.msg_flags & libc::MSG_TRUNC != 0 {
-            return Ok(None);
-        }
         let (vlan, stamp) = extras(&message);
         Ok(Some(Message {
             length,
+            cut: message.msg_flags & libc::MSG_TRUNC != 0,
             vlan,
             stamp,
         }))
@@ -291,6 +376,8 @@ impl Socket {
 
 struct Message {
     length: usize,
+    /// There was more than fitted.
+    cut: bool,
     vlan: Option<u16>,
     stamp: Option<Stamp>,
 }
@@ -315,7 +402,8 @@ fn extras(message: &libc::msghdr) -> (Option<u16>, Option<Stamp>) {
             }
             (libc::SOL_SOCKET, libc::SCM_TIMESTAMPING) => {
                 // The kernel's time, one that is no longer used, and the card's.
-                // SAFETY: the kernel puts three `timespec` into this kind of item.
+                // SAFETY: the kernel puts three `timespec` into this kind of item, on all
+                // targets with 64 bits.
                 let times: Option<[libc::timespec; 3]> = unsafe { value(item) };
                 stamp = times.and_then(|[kernel, _, card]| {
                     let card = nanoseconds(card).map(|ns| Stamp { ns, card: true });
@@ -357,6 +445,13 @@ fn nanoseconds(time: libc::timespec) -> Option<u64> {
         .filter(|ns| *ns != 0)
 }
 
+/// To hand it to another process. Go on there with [`Socket::from_open`].
+impl From<Socket> for OwnedFd {
+    fn from(socket: Socket) -> Self {
+        socket.fd
+    }
+}
+
 impl AsFd for Socket {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
@@ -370,6 +465,7 @@ impl Plain for libc::c_uint {}
 impl Plain for libc::timeval {}
 impl Plain for libc::packet_mreq {}
 impl Plain for libc::sock_fprog {}
+impl Plain for libc::sock_filter {}
 
 #[cfg(test)]
 mod tests;

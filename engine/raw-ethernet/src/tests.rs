@@ -106,3 +106,126 @@ fn both_ends_get_the_time_of_a_frame() {
     }
     assert_eq!(sender.sent(&mut into).unwrap(), None);
 }
+
+#[test]
+fn only_a_packet_socket_is_accepted() {
+    let other = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(Socket::from_open(other.into(), 1, 0x88b6).is_err());
+    let file = std::fs::File::open("/dev/null").unwrap();
+    assert!(Socket::from_open(file.into(), 1, 0x88b6).is_err());
+}
+
+/// The second half of the next test, in a process without any right.
+#[test]
+#[ignore = "started by another test"]
+fn helper_without_rights() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    assert!(status.contains("CapEff:\t0000000000000000"), "{status}");
+    assert!(Socket::open("raw-a", 0x88b6).is_err());
+    let input = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+    let interface = std::env::var("RAW_INTERFACE").unwrap().parse().unwrap();
+    let copy = || input.try_clone().unwrap();
+    assert!(Socket::from_open(copy(), interface + 1, 0x88b6).is_err());
+    assert!(Socket::from_open(copy(), interface, 0x22f0).is_err());
+    let socket = Socket::from_open(input, interface, 0x88b6).unwrap();
+    socket.set_timeout(Duration::from_secs(5)).unwrap();
+    let mut into = [0; 100];
+    let got = socket.receive(&mut into).unwrap().unwrap();
+    let back = frame(got.source, socket.mac(), &[0x88, 0xb6], &into[..got.length]);
+    socket.send(&back).unwrap();
+}
+
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b, and setpriv"]
+fn a_finished_socket_needs_no_right() {
+    let drop_rights = [
+        "setpriv",
+        "--bounding-set=-all",
+        "--inh-caps=-all",
+        "--ambient-caps=-all",
+        "--no-new-privs",
+        "--",
+    ];
+    answers_from(&drop_rights);
+    // The same from a network of its own, in which the interface does not exist.
+    answers_from(&[&["unshare", "--net"], &drop_rights[..]].concat());
+}
+
+fn answers_from(wrapper: &[&str]) {
+    let far = Socket::open("raw-b", 0x88b6).unwrap();
+    far.set_timeout(Duration::from_millis(500)).unwrap();
+    let opened = Socket::open("raw-a", 0x88b6).unwrap();
+    let to = opened.mac();
+    let mut helper = std::process::Command::new(wrapper[0])
+        .args(&wrapper[1..])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::helper_without_rights", "--ignored"])
+        .env("RAW_INTERFACE", opened.interface().to_string())
+        // The only copy goes to the helper.
+        .stdin(OwnedFd::from(opened))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut into = [0; 100];
+    let answered = (0..20).any(|_| {
+        far.send(&frame(to, far.mac(), &[0x88, 0xb6], &[5; 50]))
+            .unwrap();
+        far.receive(&mut into).unwrap().is_some()
+    });
+    assert!(helper.wait().unwrap().success());
+    assert!(answered);
+    assert_eq!(into[..50], [5; 50]);
+}
+
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn a_short_buffer_for_a_sent_frame_is_an_error_and_not_silence() {
+    let sender = Socket::open("raw-a", 0x88b9).unwrap();
+    sender.set_stamps(false).unwrap();
+    let whole = frame([0xff; 6], sender.mac(), &[0x88, 0xb9], &[1; 50]);
+    let mut into = [0; 100];
+    let found = (0..100).any(|_| {
+        sender.send(&whole).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        match sender.sent(&mut into[..20]) {
+            Err(error) => error.kind() == io::ErrorKind::InvalidInput,
+            Ok(sent) => {
+                assert_eq!(sent, None);
+                false
+            }
+        }
+    });
+    assert!(found);
+}
+
+/// Opens a socket with its right, hands it over standard input, and ends.
+#[test]
+#[ignore = "started by another test"]
+fn helper_that_opens() {
+    let socket = Socket::open("raw-a", 0x88b7).unwrap();
+    send_descriptor(std::io::stdin(), socket.as_fd()).unwrap();
+}
+
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn a_socket_outlives_the_process_that_opened_it() {
+    let (near, far) = std::os::unix::net::UnixStream::pair().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::helper_that_opens", "--ignored"])
+        .stdin(OwnedFd::from(far))
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let interface = Socket::open("raw-a", 0x88b7).unwrap().interface();
+    let socket = Socket::from_open(receive_descriptor(&near).unwrap(), interface, 0x88b7).unwrap();
+    socket.set_timeout(Duration::from_millis(500)).unwrap();
+    let other = Socket::open("raw-b", 0x88b7).unwrap();
+    other.set_timeout(Duration::from_millis(500)).unwrap();
+    let mut into = [0; 100];
+    for (from, to) in [(&other, &socket), (&socket, &other)] {
+        let whole = frame(to.mac(), from.mac(), &[0x88, 0xb7], &[4; 50]);
+        from.send(&whole).unwrap();
+        assert_eq!(to.receive(&mut into).unwrap().unwrap().length, 50);
+    }
+}
