@@ -448,16 +448,11 @@ impl Socket {
         })
     }
 
-    /// The same, but never waits, and passes over frames that are lost. `None` only if nothing
-    /// is there, or a signal came. To take all that is there after one wake-up.
-    pub fn receive_now(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
-        loop {
-            match self.next(into, libc::MSG_DONTWAIT)? {
-                Next::Frame(frame) => return Ok(Some(frame)),
-                Next::Lost => {}
-                Next::Nothing => return Ok(None),
-            }
-        }
+    /// The same, but never waits, and tells a lost frame from none. To take what is there
+    /// after one wake-up. Each call takes one frame at most, so whoever counts his calls has a
+    /// limit, whatever others send.
+    pub fn receive_now(&self, into: &mut [u8]) -> io::Result<Next> {
+        self.next(into, libc::MSG_DONTWAIT)
     }
 
     fn next(&self, into: &mut [u8], flags: c_int) -> io::Result<Next> {
@@ -540,10 +535,13 @@ impl Socket {
     }
 }
 
-enum Next {
+/// What `receive_now` found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
     Frame(Received),
-    /// Too long, or not one of ours.
+    /// One was there, but too long for the buffer, or not one of ours. More can follow.
     Lost,
+    /// Nothing is there, or a signal came.
     Nothing,
 }
 

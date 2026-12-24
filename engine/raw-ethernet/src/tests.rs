@@ -343,14 +343,14 @@ fn the_shortest_time_limit_ends() {
     let socket = Socket::open("raw-b", 0x88bd).unwrap();
     // Would wait for ever.
     socket.set_timeout(Duration::ZERO).unwrap();
-    assert_eq!(socket.receive_now(&mut [0; 100]).unwrap(), None);
+    assert_eq!(socket.receive_now(&mut [0; 100]).unwrap(), Next::Nothing);
     socket.set_timeout(Duration::from_nanos(1)).unwrap();
     assert_eq!(socket.receive(&mut [0; 100]).unwrap(), None);
 }
 
 #[test]
 #[ignore = "needs a network namespace with raw-a and raw-b"]
-fn a_lost_frame_does_not_hide_the_ones_behind_it() {
+fn each_call_takes_one_frame_and_tells_a_lost_one() {
     let sender = Socket::open("raw-a", 0x88be).unwrap();
     let receiver = Socket::open("raw-b", 0x88be).unwrap();
     for (length, first) in [(200, 1), (50, 2), (200, 3), (200, 4), (50, 5)] {
@@ -359,8 +359,14 @@ fn a_lost_frame_does_not_hide_the_ones_behind_it() {
     }
     std::thread::sleep(Duration::from_millis(50));
     let mut into = [0; 100];
-    let next = || receiver.receive_now(&mut into).unwrap().map(|_| into[0]);
-    assert_eq!(std::iter::from_fn(next).collect::<Vec<_>>(), [2, 5]);
+    let mut next = || match receiver.receive_now(&mut into).unwrap() {
+        Next::Frame(frame) => Some((frame.length, into[0])),
+        Next::Lost => Some((0, 0)),
+        Next::Nothing => None,
+    };
+    let lost = Some((0, 0));
+    let expected = [lost, Some((50, 2)), lost, lost, Some((50, 5)), None, None];
+    assert_eq!(expected.map(|_| next()), expected);
 }
 
 /// Opens a socket with its right, hands it over standard input, and ends.
@@ -409,7 +415,7 @@ fn what_nobody_reads_is_kept_or_counted() {
         }
         std::thread::sleep(Duration::from_millis(50));
         let mut kept = 0;
-        while receiver.receive_now(&mut into).unwrap().is_some() {
+        while receiver.receive_now(&mut into).unwrap() != Next::Nothing {
             kept += 1;
         }
         (kept, receiver.dropped().unwrap())
