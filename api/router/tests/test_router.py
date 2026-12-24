@@ -174,6 +174,8 @@ class Router(unittest.TestCase):
         self.assertEqual(operations['leave']['request']['properties'], {})
         self.assertEqual(operations['make_code']['request']['properties']['right']['enum'], ['view', 'control'])
         self.assertIn('setups', operations['pairings']['answer']['required'])
+        for name in ('set_certificate', 'remove_certificate'):
+            self.assertLessEqual({'endsYourAddress', 'browsers', 'ownUrl'}, set(operations[name]['answer']['properties']))
 
     def test_what_comes_from_outside_is_bounded(self):
         """A text without a limit, or a link that is no https address, never reaches a page."""
@@ -191,7 +193,7 @@ class Router(unittest.TestCase):
             for path, bounded in texts(DOC['operations'][name]['answer'], name):
                 if path.rsplit('.', 1)[-1] not in ours:
                     self.assertTrue(bounded, path)
-        for url in ('javascript:alert(1)', 'http://192.0.2.1/', 'https://somebody@example.invalid/', 'https://example.invalid/\u202e', 'https://'):
+        for url in ('javascript:alert(1)', 'http://192.0.2.1/', 'https://somebody@example.invalid/', 'https://example.invalid/\u202e', 'https://', 'https://bad.invalid\\.good.invalid/'):
             with self.subTest(url), self.assertRaises(ValidationError):
                 schema({'$ref': '#/defs/webUrl'}, url)
         for url in ('https://cassist.example.invalid', 'https://192.0.2.1:8443/', 'https://[2001:db8::1]:8443/a?b#c', 'https://ca.example.invalid?terms'):
@@ -210,6 +212,9 @@ class Router(unittest.TestCase):
         for name, operation in DOC['operations'].items():
             for where in ('answer', 'event'):
                 self.assertFalse([field for field, one in fields(operation.get(where, {})) if isinstance(one, dict) and one.get('writeOnly')], name)
+        with_code = {name for name, one in DOC['operations'].items() for path, _ in fields(one['answer']) if path.endswith('.code') and name not in ('apply', 'transport', 'add_network', 'certificate')}
+        self.assertEqual(with_code, {'make_code'})  # The others have the code of a warning or a problem.
+        self.assertNotIn('code', DOC['operations']['certificate']['answer']['properties'])
         given = DOC['operations']['set_certificate']['request']['properties']
         self.assertTrue(given['settings']['writeOnly'] and given['customer']['properties']['secret']['writeOnly'])
         shown = json.dumps([case['body'] for name in ('certificate', 'pairings') for case in EXAMPLES[name]['answer']['valid']])

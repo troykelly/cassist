@@ -1564,7 +1564,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991,
-      "description": "How many devices with setup really have access now. Not counted: one that is removed and only waits for the disk."
+      "description": "How many devices with setup really have access now. Not counted: one that is removed and only waits for the disk, and a browser whose address is gone."
      },
      "pairings": {
       "type": "array",
@@ -1648,6 +1648,10 @@
          "$ref": "#/defs/id",
          "description": "The device that made its code. It stays here after that one was removed."
         },
+        "addressGone": {
+         "type": "boolean",
+         "description": "Only for a browser: it was paired at an address or name that Cassist has no more, so it must be paired again."
+        },
         "saved": {
          "anyOf": [
           {
@@ -1696,7 +1700,7 @@
   "remove_pairing": {
    "right": "setup",
    "title": "Remove a paired device",
-   "description": "Ends the access of another device at once, never that of the one that asks. The error unavailable means that nothing was removed.",
+   "description": "Ends the access of another device at once, never that of the one that asks. The error unavailable means that nothing was removed. An id that is not there any more is changed: false.",
    "request": {
     "type": "object",
     "properties": {
@@ -2754,7 +2758,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "description": "The certificate of an authority at home, in PEM."
+      "description": "The certificate of an authority at home, in PEM. It counts only for directory."
      },
      "customer": {
       "type": "object",
@@ -2772,10 +2776,10 @@
        }
       },
       "required": [
-       "id",
-       "secret"
+       "id"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "description": "Left out: none any more. Without secret: it stays, if id and directory are unchanged."
      },
      "writeAddress": {
       "type": "boolean",
@@ -2787,7 +2791,7 @@
      },
      "check": {
       "type": "boolean",
-      "description": "Change nothing, only say what would happen."
+      "description": "Change nothing, only say what would happen. Secrets and agreeTerms are not needed for it."
      }
     },
     "required": [
@@ -2804,6 +2808,12 @@
      "endsYourAddress": {
       "type": "boolean",
       "description": "Only with check. True: this client is connected by the name that goes, so it must be paired again at ownUrl."
+     },
+     "browsers": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Only with check. How many other browsers must be paired again."
      },
      "ownUrl": {
       "$ref": "#/defs/webUrl",
@@ -2900,6 +2910,12 @@
      "endsYourAddress": {
       "type": "boolean",
       "description": "Only with check. True: this client is connected by the name that goes, so it must be paired again at ownUrl."
+     },
+     "browsers": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Only with check. How many other browsers must be paired again."
      },
      "ownUrl": {
       "$ref": "#/defs/webUrl",
@@ -5763,7 +5779,7 @@
    "type": "string",
    "minLength": 9,
    "maxLength": 1024,
-   "pattern": "^https://[^\\s/@?#\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+([/?#][^\\s\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]*)?(?![\\s\\S])",
+   "pattern": "^https://[^\\s/\\\\@?#\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+([/?#][^\\s\\\\\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]*)?(?![\\s\\S])",
    "description": "Only https, without a user name."
   },
   "playerChange": {
