@@ -45,6 +45,7 @@ elif [[ -n $(git status --porcelain --untracked-files=all) ]]; then
   echo '**** SKIPPED: licences of the real packages. Commit your changes, then run bin/check again. ****' >&2
 else
   rights=$(mktemp -d)
+  # The only EXIT trap in this file. A second one would replace it: add its work here instead.
   trap 'rm -rf "$rights"' EXIT
   clean=(PATH="$PATH" HOME="$HOME" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}")
   for name in RUSTUP_HOME RUSTUP_TOOLCHAIN TMPDIR; do [[ -z ${!name:-} ]] || clean+=("$name=${!name}"); done
