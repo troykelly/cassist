@@ -75,8 +75,49 @@ class PackageTests(unittest.TestCase):
 
 
 class FileTests(unittest.TestCase):
+    def test_no_package_for_an_engine_that_lets_in_strangers(self):
+        self.assertEqual(unit("cassist-lan.socket")["ListenStream"], ["8443"])
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "packaging/debian").mkdir(parents=True)
+            words = ["x", "--version", str(VERSION), "--target", ARM, "--when", "1", "--input", scratch,
+                     "--output", scratch]
+            with (patch.object(debian_package, "SOURCE", Path(scratch) / "packaging/debian"), patch("sys.argv", words),
+                  patch("sys.stderr") as said, self.assertRaises(SystemExit)):
+                debian_package.main()
+        self.assertIn("strangers", str(said.write.call_args_list))
+
+    def text(self, name):
+        return (SOURCE / "root/usr/lib/systemd/system" / name).read_text()
+
+    def check(self, names, may_make):
+        """What the check before each start says of a folder with these names, and whether the leave is there."""
+        with tempfile.TemporaryDirectory() as scratch:
+            state = Path(scratch, "state")
+            state.mkdir()
+            if may_make:
+                (state / "may-make-key").touch()
+            for name in names or ():
+                (state / "engine" / name).mkdir(parents=True)
+            if names == ():
+                (state / "engine").mkdir()
+            script = (SOURCE / "root/usr/lib/cassist/check-state").read_text()
+            self.assertEqual(script.count("/var/lib/cassist/state"), 1)
+            done = subprocess.run(["sh", "-c", script.replace("/var/lib/cassist/state", str(state))],
+                                  capture_output=True, text=True)
+            return done.returncode, (state / "may-make-key").exists(), done.stderr
+
+    def test_a_key_is_made_only_once(self):
+        self.assertEqual(self.check((), True), (0, True, ""))
+        self.assertEqual(self.check(("identity", "pairings"), True), (0, False, ""))
+        self.assertEqual(self.check(("identity",), False), (0, False, ""))
+        for names, words in ((None, "is missing"), ((), "is gone"), (("not-identity",), "is gone")):
+            code, _, said = self.check(names, False)
+            self.assertEqual(code, 1)
+            self.assertIn(words, said)
+
     def test_the_scripts_are_well_formed(self):
-        for path in [*(SOURCE / name for name in debian_package.SCRIPTS), SOURCE / "root/usr/bin/cassist"]:
+        programs = [f"root/{name}" for name in debian_package.PROGRAMS]
+        for path in [SOURCE / name for name in (*debian_package.SCRIPTS, *programs)]:
             with self.subTest(path=path.name):
                 self.assertTrue(path.read_text().startswith("#!/bin/sh\n# SPDX-License-Identifier: Apache-2.0\n"))
                 subprocess.run(["sh", "-n", path], check=True)
@@ -87,10 +128,15 @@ class FileTests(unittest.TestCase):
         words = service["ExecStart"][0].split()
         self.assertEqual("/" + BUILT["cassist-engine"][0], words[0])
         state = words[words.index("--state") + 1]
-        self.assertEqual([f"/var/lib/{folder}" for folder in service["StateDirectory"]], [state])
-        self.assertIn(f"state={state}\n", (SOURCE / "postinst").read_text())
+        # systemd changes the mode of its StateDirectory at each start, and makes it if it is missing.
+        # The engine goes by the mode of its folder, and must not begin anew. So that one lies inside.
+        folder = f"/var/lib/{service['StateDirectory'][0]}"
+        self.assertEqual((service["StateDirectory"], state), (["cassist/state"], f"{folder}/engine"))
+        self.assertIn("ExecStartPre=/usr/lib/cassist/check-state", self.text("cassist.service"))
+        for name in ("postinst", "postrm", "root/usr/lib/cassist/check-state"):
+            self.assertIn(f"\nstate={folder}\n", (SOURCE / name).read_text(), name)
         run = service["Environment"][0].removeprefix("XDG_RUNTIME_DIR=")
-        self.assertEqual(service["ReadWritePaths"], [run])
+        self.assertEqual(service["BindPaths"], [run])
         made = (SOURCE / "root/usr/lib/tmpfiles.d/cassist.conf").read_text()
         self.assertEqual(made, f"d {run} 0755 _cassist _cassist -\n")
         wrapper = (SOURCE / "root/usr/bin/cassist").read_text()

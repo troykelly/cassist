@@ -1,14 +1,27 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 set -e
+state=/var/lib/cassist/state
 case "$1" in
 remove)
     [ ! -d /run/systemd/system ] || systemctl daemon-reload
     rm -rf /run/cassist /var/cache/cassist
+    rm -f /var/lib/cassist/installed
     ;;
 purge)
     # Music is never in here. The user stays, so that nobody else ever gets its number.
-    rm -rf /run/cassist /var/cache/cassist /var/lib/cassist
+    rm -rf /run/cassist /var/cache/cassist
+    rm -f /var/lib/cassist/installed
+    # Only our own folder. The owner may have put a link there, or a disk that holds more.
+    if [ -L "$state" ]; then
+        echo "Not deleted, because $state is a link: the settings and the key in $(readlink "$state")"
+        rm -f "$state"
+    elif [ -d "$state" ]; then
+        rm -rf --one-file-system "$state" || echo "Not all could be deleted in $state"
+    fi
+    if [ -d /var/lib/cassist ] && [ ! -L /var/lib/cassist ]; then
+        rmdir --ignore-fail-on-non-empty /var/lib/cassist || :
+    fi
     deb-systemd-helper purge cassist.target >/dev/null
     ;;
 esac

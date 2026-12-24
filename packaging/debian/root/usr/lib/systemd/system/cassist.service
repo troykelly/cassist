@@ -10,7 +10,8 @@ StartLimitIntervalSec=0
 Type=exec
 User=_cassist
 Group=_cassist
-ExecStart=/usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
+ExecStartPre=/usr/lib/cassist/check-state
+ExecStart=/usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state/engine --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
 Restart=always
 RestartSec=1
 RestartSteps=5
@@ -18,6 +19,7 @@ RestartMaxDelaySec=30
 TimeoutStartSec=30
 TimeoutStopSec=15
 KillMode=control-group
+ExecStopPost=-/usr/lib/cassist/check-state after
 # A helper that uses too much memory ends alone.
 OOMPolicy=continue
 TasksMax=512
@@ -26,20 +28,28 @@ LimitCORE=0
 # So the engine may raise its sound threads, and nothing else (tried on Debian 13).
 LimitRTPRIO=10
 
-# systemd makes these again if they are missing, but never the folder "engine" in the first one:
-# without it, Cassist must not take itself for new. See the script "postinst".
+# At each start systemd gives these the mode below, and makes them if they are missing. The engine
+# closes the folder with its key itself and goes by that mode. So that one is "engine" inside the
+# first, which systemd neither touches nor makes. See "check-state".
 StateDirectory=cassist/state
 StateDirectoryMode=0700
 CacheDirectory=cassist
 CacheDirectoryMode=0700
 # tmpfiles.d makes it and no unit does, because a unit would remove it when it stops.
 Environment=XDG_RUNTIME_DIR=/run/cassist
-ReadWritePaths=/run/cassist
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
+# Nothing of the computer's other services, such as D-Bus. The lines with "-" are for names of
+# other computers, and for drives that a desktop has mounted.
+TemporaryFileSystem=/run:mode=0755,ro
+BindPaths=/run/cassist
+BindReadOnlyPaths=-/run/systemd/resolve -/run/NetworkManager -/run/resolvconf -/run/media
+# So ffmpeg cannot follow other programs of this account, such as the owner's commands, into what
+# they have open.
+PrivateUsers=yes
 # Music can be in a home folder, if its owner allows it.
 ProtectHome=read-only
 PrivateTmp=yes

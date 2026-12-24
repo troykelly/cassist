@@ -3,5 +3,5 @@
 set -e
 # At an update, the old version plays on until the new one is there.
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-    deb-systemd-invoke stop cassist.target cassist.service cassist-lan.socket >/dev/null
+    deb-systemd-invoke stop cassist.target cassist.service cassist-lan.socket >/dev/null || :
 fi

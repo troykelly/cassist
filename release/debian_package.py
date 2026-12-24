@@ -22,7 +22,7 @@ BUILT = {"cassist-engine": ("usr/lib/cassist/cassist-engine", 0o755),
          "LICENSE": ("usr/share/doc/cassist/copyright", 0o644),
          "THIRD-PARTY-NOTICES.txt": ("usr/share/doc/cassist/THIRD-PARTY-NOTICES.txt", 0o644),
          "rust-sbom.json": ("usr/share/doc/cassist/rust-sbom.json", 0o644)}
-PROGRAMS = {"usr/bin/cassist"}  # Of the files below packaging/debian/root.
+PROGRAMS = {"usr/bin/cassist", "usr/lib/cassist/check-state"}  # Of the files below packaging/debian/root.
 MAX_FILE = 64 * 1024**2
 
 
@@ -105,6 +105,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="existing folder for the package")
     args = parser.parse_args()
     try:
+        # Its port is open on all addresses. So no package without the code that asks who is at home.
+        require((SOURCE.parents[1] / "engine/src/lan_service/home.rs").is_file(), "this engine lets in strangers")
         version = Version.parse(args.version)
         data = pack({name: (args.input / name).read_bytes() for name in BUILT}, version, args.target, args.when)
         path = args.output / f"cassist-{version}-{PLATFORMS[args.target][0]}.deb"

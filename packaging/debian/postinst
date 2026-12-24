@@ -3,6 +3,9 @@
 set -e
 [ "$1" = configure ] || exit 0
 state=/var/lib/cassist/state
+# There from the first configuration until "apt remove". After that, the old version is still named
+# in $2, but this is no update.
+installed=/var/lib/cassist/installed
 systemd-sysusers cassist.conf
 # "_cassist" can write to neither /var/lib/cassist nor what is above it. So it cannot put a link in the way.
 [ -d /var/lib/cassist ] || install -d -m 0755 /var/lib/cassist
@@ -11,6 +14,8 @@ systemd-sysusers cassist.conf
 if [ -z "$2" ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
     rm -rf "$state.new"
     install -d -m 0700 -o _cassist -g _cassist "$state.new" "$state.new/engine"
+    # Allows the engine to make its key. "check-state" takes it away once there is one.
+    install -m 0600 -o _cassist -g _cassist /dev/null "$state.new/may-make-key"
     mv -T "$state.new" "$state"
 fi
 if [ -d /run/systemd/system ]; then
@@ -23,12 +28,25 @@ if deb-systemd-helper --quiet was-enabled cassist.target; then
 else
     deb-systemd-helper update-state cassist.target >/dev/null
 fi
+# If it cannot start, the package is installed all the same, and systemd tries again.
 if [ -d /run/systemd/system ]; then
-    if [ -z "$2" ]; then
-        deb-systemd-invoke start cassist.target >/dev/null
+    if [ -z "$2" ] || [ ! -e "$installed" ]; then
+        deb-systemd-invoke start cassist.target >/dev/null || :
+        if systemctl --quiet is-active cassist.target && ! systemctl --quiet is-active cassist-lan.socket; then
+            cat <<'TEXT'
+
+Cassist is installed, but no browser or app can reach it: another program uses port 8443.
+Cassist does not take it away.
+  1. See which program it is:  sudo ss -ltnp 'sport = :8443'
+  2. Stop that program, or give it another port.
+  3. Then type:                sudo systemctl restart cassist.target
+
+TEXT
+        fi
     else
         # Only if it runs. The port stays open meanwhile, and new connections wait. A version that
         # changes cassist-lan.socket must restart that too, here.
-        deb-systemd-invoke try-restart cassist.service >/dev/null
+        deb-systemd-invoke try-restart cassist.service >/dev/null || :
     fi
 fi
+: >"$installed"
