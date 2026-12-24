@@ -201,27 +201,45 @@ service stays off. Local playback does not need it.
 
 One control thread and one current-thread reactor run off the render path.
 
-33 app sockets are possible: one for each of the 32 devices that can be paired, and one more. Connections that have proved nothing yet do not count among
-them, and have places of their own, so sockets never keep a pairing out:
+33 app sockets are possible: one for each of the 32 devices that can be paired, and one
+more. Connections that have proved nothing yet do not count among them, and have places of
+their own, so sockets never keep a pairing out:
 
-- 64 for the network, and 8 for this computer, which others cannot take. Every connection is
-  accepted at once, and at most 32 handshakes a second begin for each group.
+- 64 for the network, and 8 for this computer, which others cannot take.
 - One address holds at most 6 without a request, before or after the handshake. A further one
   ends one of its own.
-- If all are taken, a silent one ends, of the address that holds the most. An address at
-  which a paired device showed its token or was paired in the last 30 days goes before others.
+- If all are taken, one without a request ends: a stranger's before that of a paired device,
+  then of the address that holds the most. A device counts as paired here if its address
+  showed a valid token, was paired, or had an app socket in the last 30 days.
 - Once a request has begun to arrive, its connection is never ended for another one, or a
-  client could not know whether its pairing code was used. At most 8 of these for each address.
+  client could not know whether its pairing code was used. At most 8 of these for each address
+  and 48 for all strangers together, so that a paired device always finds a place. A further
+  one ends before anything of it is used.
+- Every connection is accepted at once and then waits for its turn, 5 seconds at most: 32
+  handshakes begin in any second for each of the groups strangers, paired devices and this
+  computer, and 8 for each address. Only then the time limit of the request begins.
+
+A pairing request that comes so late that its answer could be cut off gets `429`, before its
+code is looked at. The code works again.
 
 How one connection ends is never a matter for the others. The service ends by itself only if
-its listener cannot be used any more, or if a fault left the shared pairings half changed; the
-player then starts it again, and `status` says so meanwhile. A place is never a right. **Known limits:** many addresses that send slow requests can fill the
-64 places for 5 seconds each; then new connections are closed. Nobody is known after a restart. Accepting itself has no
-limit, so a very fast flood costs CPU; that is not measured.
+its listener cannot be used any more, or if a fault left the shared pairings half changed. The
+player then starts it again, and `status` says so meanwhile.
+
+A place is never a right. **Known limits:**
+
+- About eight addresses that send slow requests hold the 48 places for strangers. New devices
+  are then kept out while that lasts, and so are they if silent connections come from very many
+  addresses. One guest can have many addresses, above all with IPv6.
+- Nobody is known after a restart, and a phone is a stranger again when its address changes.
+- Devices behind another router share one address, and so its places.
+- Accepting has no limit of its own, so a very fast flood costs CPU. That is not measured.
 
 **Memory, measured on ARM64 in a debug build with both ends in one process,** so each figure is
 too high for the engine alone: 178 KB for an idle app socket, 15 KB for a silent connection. In
-all: 5.9 MB for 33 app sockets, 1.1 MB for 72 places. Kernel buffers are not in it.
+all: 5.9 MB for 33 app sockets, 1.1 MB for 72 places. TLS can hold up to 64 KiB of an unfinished
+handshake for each, so 4.6 MB for 72 is the worst case there (calculated). Kernel buffers are not
+in it.
 
 After failures of accept, at most 32 attempts are made in any rolling second. Transport errors/timeouts are possible without an HTTP
 reply. There is no unbounded application accept queue. A five-second monotonic
@@ -233,18 +251,14 @@ unanswered until a service starts again or the owner closes it. Time limits boun
 real-time OS scheduling guarantees or upstream network protections.
 
 Accept can fail for one connection. Such a failure drops that connection and
-counts as an attempt, exactly like a connection that succeeds, so it gives a
-peer no cheaper way to use up the limit. When descriptors or memory run out, the
+counts as an attempt; connections that succeed do not. When descriptors or memory run out, the
 next attempt waits 250 ms. Neither wait delays shutdown, expiry, revocation or
 connections already accepted, and an idle listener has no retry timer. Only an
-accept error that describes the listener itself ends the service. Separately, an
-unexpected internal failure of a connection task still ends it. The per-platform
+accept error that describes the listener itself ends the service. The per-platform
 classification is in `src/lan_service/accept.rs`. Unknown OS errors are treated
 as belonging to one connection.
 
-The limits are shared by all peers, not kept per peer. One host can still delay
-others by using all 32 attempts each second or by holding all free connections
-until their deadlines. While a resource shortage or an unrecognised error lasts,
+While a resource shortage or an unrecognised error lasts,
 the service stays alive but may accept nobody; the owner is not notified.
 
 Rustls offers TLS 1.3/1.2 with a full handshake on each connection, no session
@@ -255,7 +269,7 @@ The parser limits a header to 8 KiB, 32 fields, and a 1 KiB target. It requires
 CRLF, origin-form target, exactly one matching Host, and unambiguous lengths.
 The implemented pairing request is closed UTF-8 JSON, limited to 4 KiB. Two
 bounded wiped byte buffers can coexist briefly when a pairing body starts in the
-header buffer (12 KiB per connection or 204 KiB over 17, excluding worker,
+header buffer (12 KiB per connection or 864 KiB over 72, excluding worker,
 request structs, TLS and OS buffers). Responses are fixed small JSON or closed
 RFC 9457 problems, never cached, and never echo input. Unimplemented paths do
 not parse or commit control writes. The capabilities response has no visible
@@ -293,10 +307,8 @@ await or start detached work. WSS duplicate keys (including cross-transport
 reuse) never replay a receipt. If an accepted edit loses its receipt to an
 expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 
-Nine sockets globally and one per controller can be upgraded, with one active
-request per socket, or four with the player extension. That is enough for four player devices that each pair again,
-which makes each a new controller while its old one can still be connected, and one
-more. At most 32 sockets can have a watch, of sessions or of the player, because
+33 sockets globally and one per controller can be upgraded, with one active
+request per socket, or four with the player extension. At most 32 sockets can have a watch, of sessions or of the player, because
 only a socket with a watch may stay silent. So a silent client cannot hold the last
 place for more than a minute. This limit of the service is below the 64 watches of the
 protocol. A further `session.watch` or `localplayer.watch` gets `rate_limited`. A
@@ -340,7 +352,7 @@ TLS record storage or kernel socket buffers.
 The engine keeps opaque identifiers for each
 player controller in memory: at most 4,096 and 2 MiB of names for each of 33
 controllers, and 36 MiB for all, with an allowance of 400 bytes for each identifier.
-Four controllers with full tables need about that much. If it is not enough,
+About ten controllers with full tables need that much. If it is not enough,
 controllers without a connection lose theirs first. Then the longest unused go, but no
 controller goes below 1 MiB this way, and the longest folder list needs less. They survive a reconnect, and end with a revocation, an expiry, a
 changed binding or this process. At a limit the longest unused goes first.

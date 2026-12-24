@@ -561,6 +561,11 @@ async fn serve_http<S: Connection>(
                 return Problem::Invalid.send(stream).await;
             };
             drop(body);
+            // Before the code is looked at: it is not used then, and works again.
+            #[cfg(target_os = "linux")]
+            if stream.time_left() < super::pairing::ANSWER_TIME {
+                return Problem::RateLimited.send(stream).await;
+            }
             return match pairing_reply(state, payload).await {
                 Ok(reply) => {
                     stream.proved();

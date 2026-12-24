@@ -11,7 +11,8 @@
 //! - If all places are taken, a silent connection ends first, of the address that holds
 //!   the most. So a new one nearly always gets in, and only those who say nothing lose.
 //! - Once a request has begun to arrive, its connection is never ended for another one.
-//!   One address can hold only a few of these.
+//!   One address can hold only a few of these, and strangers never all places together, so
+//!   that a paired device always finds one.
 //!
 //! A connection that has proved its pairing leaves this list, and counts elsewhere.
 
@@ -26,14 +27,19 @@ use tokio::time::Instant;
 /// connected do not count, however many there are.
 const WAITING: usize = 64;
 const HERE: usize = 8;
+pub(super) const ALL: usize = WAITING + HERE;
 /// Of one address without a request, before or after the handshake. Browsers open some
 /// connections before they need them.
 const SILENT_EACH: usize = 6;
 /// With a request on its way. A further one of the same address is refused.
 const ASKING_EACH: usize = 8;
+/// Of all strangers together. The rest can always be ended for a paired device.
+const ASKING_OTHERS: usize = 48;
 /// Handshakes begun in a second, for each group by itself: the signature costs CPU. More
 /// than that wait for their turn.
 const RATE: usize = 32;
+/// Of one address, so that nobody uses up the turns of all others.
+const RATE_EACH: usize = 8;
 const SECOND: Duration = Duration::from_secs(1);
 /// How long and how many addresses of paired devices are remembered, only in memory.
 const REMEMBERED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -69,6 +75,8 @@ struct Place {
     address: IpAddr,
     group: Group,
     stage: Stage,
+    /// Its handshake has begun.
+    has_begun: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -89,7 +97,7 @@ pub(super) struct Places {
     /// In the order of their arrival.
     waiting: Vec<Place>,
     known: HashMap<IpAddr, Instant>,
-    begun: HashMap<Group, VecDeque<Instant>>,
+    begun: HashMap<Group, VecDeque<(Instant, IpAddr)>>,
     next: u64,
 }
 
@@ -130,6 +138,7 @@ impl Places {
             address,
             group,
             stage: Stage::Silent,
+            has_begun: false,
         });
         Answer::Take { id, ends }
     }
@@ -148,9 +157,14 @@ impl Places {
             return false;
         };
         let (address, group) = (self.waiting[at].address, self.waiting[at].group);
-        let is_asking = |place: &&Place| place.stage == Stage::Asking && place.address == address;
-        let asking = self.waiting.iter().filter(is_asking).count();
-        if group != Group::Here && asking >= ASKING_EACH {
+        let asking = || {
+            let places = self.waiting.iter();
+            places.filter(|place| place.stage == Stage::Asking && place.group != Group::Here)
+        };
+        let own = asking().filter(|place| place.address == address).count();
+        let strangers = asking().filter(|place| place.group == Group::Other).count();
+        let is_full = own >= ASKING_EACH || (group == Group::Other && strangers >= ASKING_OTHERS);
+        if group != Group::Here && is_full {
             self.leave(id);
             return false;
         }
@@ -181,22 +195,48 @@ impl Places {
         at.is_some_and(|at| now.saturating_duration_since(*at) < REMEMBERED)
     }
 
-    /// Call this before the handshake. `Some` says when to ask again: too many of the
-    /// same group have begun within a second. It keeps its place meanwhile.
+    /// Call this before the handshake. `Some` says when its turn comes at the earliest: ask
+    /// again then. In the order of arrival, but nobody waits behind an address that has used
+    /// up its own share.
     pub(super) fn begins(&mut self, id: Id, now: Instant) -> Option<Instant> {
-        let group = self.waiting.iter().find(|place| place.id == id)?.group;
+        let at = self.waiting.iter().position(|place| place.id == id)?;
+        let (address, group) = (self.waiting[at].address, self.waiting[at].group);
         let begun = self.begun.entry(group).or_default();
         while begun
             .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) >= SECOND)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= SECOND)
         {
             begun.pop_front();
         }
-        if begun.len() < RATE {
-            begun.push_back(now);
-            return None;
+        let of = |other: IpAddr| begun.iter().filter(move |(_, address)| *address == other);
+        let is_bound = group != Group::Here;
+        let before = || {
+            let places = self.waiting[..at].iter();
+            places.filter(|place| place.group == group && !place.has_begun)
+        };
+        // `ahead` are those who take a turn first.
+        let turn = |times: Vec<Instant>, ahead: usize, rate: usize| {
+            let missing = (times.len() + ahead + 1)
+                .checked_sub(rate)
+                .filter(|n| *n > 0)?;
+            let time = times.get(missing - 1).or(times.last());
+            Some(time.map_or(now + SECOND, |at| *at + SECOND))
+        };
+        if is_bound {
+            let own = before().filter(|place| place.address == address).count();
+            let times = of(address).map(|(at, _)| *at).collect();
+            if let Some(turn) = turn(times, own, RATE_EACH) {
+                return Some(turn);
+            }
         }
-        begun.front().map(|at| *at + SECOND)
+        let others = before().filter(|place| !is_bound || of(place.address).count() < RATE_EACH);
+        let ahead = others.count();
+        if let Some(turn) = turn(begun.iter().map(|(at, _)| *at).collect(), ahead, RATE) {
+            return Some(turn);
+        }
+        begun.push_back((now, address));
+        self.waiting[at].has_begun = true;
+        None
     }
 
     /// Who has to go for a new one, or nobody. `Err` if there is no place for it.
@@ -227,7 +267,7 @@ impl Places {
         let may_end = |place: &&Place| place.group <= group && place.stage != Stage::Asking;
         let first = part().filter(may_end).min_by_key(|place| {
             let most = usize::MAX - held[&place.address];
-            (place.stage, place.group, most)
+            (place.group, place.stage, most)
         });
         first.map(|place| Some(place.id)).ok_or(())
     }
@@ -338,6 +378,57 @@ mod tests {
         assert!(!places.is_known(at(7), now + REMEMBERED));
     }
 
+    /// Eight addresses are enough to hold 64 requests, and one guest can have that many.
+    #[test]
+    fn requests_of_strangers_leave_places_for_paired_devices() {
+        let mut now = Instant::now();
+        let mut places = Places::default();
+        places.proved(at(7), now);
+        places.proved(at(8), now);
+        for round in 0..200 {
+            now += SECOND / 16;
+            let guest = at(100 + (round % 10) as u8);
+            if let Answer::Take { id, .. } = places.arrive(guest, OWN.into(), now) {
+                places.speaks(id);
+                places.asks(id);
+            }
+        }
+        let asking = |places: &Places| {
+            let waiting = places.waiting.iter();
+            waiting.filter(|place| place.stage == Stage::Asking).count()
+        };
+        assert_eq!(asking(&places), ASKING_OTHERS);
+        while places.waiting.len() < WAITING {
+            now += SECOND / 16;
+            let guest = at(200 + (places.waiting.len() % 20) as u8);
+            take(&mut places, guest, now);
+        }
+        // Two paired devices at once. Neither takes the place of the other.
+        let (one, _) = take(&mut places, at(7), now);
+        let (_, ends) = take(&mut places, at(8), now);
+        assert!(ends.is_some_and(|ends| ends != one));
+        assert!(places.asks(one));
+    }
+
+    #[test]
+    fn one_address_does_not_use_up_the_turns_of_others() {
+        let mut now = Instant::now();
+        let mut places = Places::default();
+        let mut turns = 0;
+        for _ in 0..200 {
+            now += SECOND / 200;
+            let (id, _) = take(&mut places, at(66), now);
+            turns += usize::from(places.begins(id, now).is_none());
+        }
+        assert!(turns <= RATE_EACH, "{turns}");
+        let (new, _) = take(&mut places, at(7), now);
+        assert_eq!(places.begins(new, now), None);
+        // Its own next turn comes when its first one is a second old.
+        let (id, _) = take(&mut places, at(66), now);
+        let turn = places.begins(id, now).unwrap();
+        assert!(turn > now && turn <= now + SECOND);
+    }
+
     /// Or a client could not know whether its pairing code was used.
     #[test]
     fn a_request_on_its_way_is_never_ended_for_another() {
@@ -380,6 +471,17 @@ mod tests {
             let again = places.begins(id, now);
             assert_eq!(again, (number >= RATE).then_some(now + SECOND));
         }
+        // Those who came first then have their turn first.
+        let next = |places: &Places| {
+            let mut waiting = places.waiting.iter();
+            let next = waiting.find(|place| !place.has_begun && place.group == Group::Other);
+            next.unwrap().id
+        };
+        let last = places.waiting.last().unwrap().id;
+        let first = next(&places);
+        now += SECOND;
+        assert_eq!(places.begins(last, now), None, "there is enough for all");
+        assert_eq!(places.begins(first, now), None);
         for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "192.168.1.20"] {
             let (_, ends) = take(&mut places, peer.parse().unwrap(), now);
             assert_eq!(ends, None, "{peer}");

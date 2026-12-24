@@ -38,8 +38,11 @@ const REDEEM_SLOTS: usize = 2;
 /// How long a client waits for its pairing to be saved. Shorter than the
 /// connection deadline, so that it still gets an answer. The save goes on.
 const REDEEM_WAIT: Duration = Duration::from_secs(3);
+/// What a pairing needs at least, so that its client gets an answer in any case.
+pub(super) const ANSWER_TIME: Duration = Duration::from_millis(3_500);
 const _: () = assert!(
-    REDEEM_WAIT.as_secs() < CONNECTION_DEADLINE.as_secs(),
+    REDEEM_WAIT.as_millis() < ANSWER_TIME.as_millis()
+        && ANSWER_TIME.as_millis() < CONNECTION_DEADLINE.as_millis(),
     "a client must get its 503 before its connection ends"
 );
 

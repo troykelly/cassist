@@ -1078,6 +1078,35 @@ fn every_device_that_can_be_paired_can_be_connected() {
     service.shutdown().unwrap();
 }
 
+/// The code comes so late that an answer could be cut off. It is refused before the code is
+/// looked at, so the same code works afterwards.
+#[test]
+fn a_pairing_without_enough_time_is_refused_and_its_code_still_works() {
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let grant = player(&service);
+    let request = redeem_request(&service, &secret(&grant), 1);
+    let (head, body) = request.split_at(request.len() - 8);
+    real.run(async {
+        let answer = async |pause: Duration| {
+            let mut tls = connect_tls(service.address, &fixture).await;
+            tls.write_all(head.as_bytes()).await.unwrap();
+            tokio::time::sleep(pause).await;
+            tls.write_all(body.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            tls.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let late = answer(Duration::from_secs(2)).await;
+        assert_eq!(status(&late), 429, "{late}");
+        assert!(late.contains("\r\nRetry-After: "), "{late}");
+        assert!(service.paired_controllers().unwrap().is_empty());
+        assert_eq!(status(&answer(Duration::ZERO).await), 201);
+    });
+    service.shutdown().unwrap();
+}
+
 /// Prints what connections cost in this process, which holds both of their ends. Not
 /// part of the normal run, because other tests in the same process would disturb it:
 ///

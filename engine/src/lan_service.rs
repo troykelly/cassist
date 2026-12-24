@@ -5,9 +5,6 @@
 //! handle. Authenticate the operator and out-of-band handoff before calling it.
 
 mod accept;
-#[cfg(target_os = "linux")]
-#[allow(dead_code, reason = "connected with the listener on all addresses")]
-mod home;
 mod http;
 mod identity;
 mod keepalive;
@@ -67,8 +64,14 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
-/// For the handshake and the first request together. App sockets can stay for days.
+/// For the handshake and the first request together, from the turn of this connection on.
+/// App sockets can stay for days.
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a connection may wait for its turn.
+const TURN_WAIT: Duration = Duration::from_secs(5);
+/// Every connection that can be in use, and some that were ended and still have to close.
+/// So a flood cannot pile those up faster than they go.
+const MAX_TASKS: usize = ws::MAX_SOCKETS + places::ALL + 32;
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open connection counts as a use of its pairing. Requests count by
 /// themselves, so this is only for a client that watches and says nothing.
@@ -803,10 +806,16 @@ async fn connection(
         id,
         peer,
     };
-    let first = async {
+    let turn = async {
         while let Some(turn) = place.begins() {
             time::sleep_until(turn).await;
         }
+    };
+    if time::timeout_at(accepted + TURN_WAIT, turn).await.is_err() {
+        return;
+    }
+    let deadline = Instant::now() + CONNECTION_DEADLINE;
+    let first = async {
         let mut stream = tls.accept(socket).await.ok()?;
         if !state.identity.accepts_sni(stream.get_ref().1.server_name()) {
             return None;
@@ -816,16 +825,19 @@ async fn connection(
             stream: &mut stream,
             place: &place,
             has_come: false,
+            deadline,
         };
         let admission = http::serve(&mut first, &state).await.ok()??;
         Some((stream, admission))
     };
-    let admitted = time::timeout_at(accepted + CONNECTION_DEADLINE, first).await;
+    let admitted = time::timeout_at(deadline, first).await;
     if let Ok(Some((stream, admission))) = admitted {
         place.proved();
         // From here on, it counts among the app sockets.
         drop(place);
         ws::serve(stream, &state, admission).await;
+        // It may have been open for longer than an address is remembered.
+        state.places().proved(peer, Instant::now());
     }
 }
 
@@ -857,6 +869,7 @@ struct FirstByte<'a, S> {
     stream: &'a mut S,
     place: &'a Place<'a>,
     has_come: bool,
+    deadline: Instant,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for FirstByte<'_, S> {
@@ -900,6 +913,10 @@ impl<S: keepalive::Connection> keepalive::Connection for FirstByte<'_, S> {
 
     fn proved(&self) {
         self.place.proved();
+    }
+
+    fn time_left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 }
 
@@ -962,6 +979,7 @@ async fn run(
             // How one connection ended is never a matter for the others, also if it was
             // ended for a newer one, or if its task panicked.
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {
+                waiting.retain(|_, task| !task.is_finished());
                 // But if that left the shared pairings half changed, every answer would be
                 // "unavailable" for good. The owner then starts the service again.
                 if state.authority.is_poisoned() {
@@ -969,7 +987,7 @@ async fn run(
                 }
             }
             _ = time::sleep_until(deferred.unwrap_or(now)), if deferred.is_some() => {},
-            incoming = listener.next_socket(), if deferred.is_none() => {
+            incoming = listener.next_socket(), if deferred.is_none() && tasks.len() < MAX_TASKS => {
                 let accepted = Instant::now();
                 let socket = match incoming {
                     Ok(socket) => socket,
@@ -1001,7 +1019,6 @@ async fn run(
                 let tls = tls.clone();
                 let state = Arc::clone(&state);
                 let task = tasks.spawn(connection(state, tls, socket, peer.ip(), id, accepted));
-                waiting.retain(|_, task| !task.is_finished());
                 waiting.insert(id, task);
             }
         }

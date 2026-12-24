@@ -24,6 +24,11 @@ pub(super) trait Connection: AsyncRead + AsyncWrite + Unpin {
 
     /// The client has shown a valid token, or has just been paired.
     fn proved(&self) {}
+
+    /// Until this request is cut off, finished or not.
+    fn time_left(&self) -> Duration {
+        Duration::MAX
+    }
 }
 
 impl Connection for TlsStream<TcpStream> {
