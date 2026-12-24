@@ -209,9 +209,10 @@ the last one counts. `expect` is compared with the state before the list.
   `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
   and 20 become 60 and 30. The engine remembers the proportion, also at 0, so nothing is lost by
-  turning down and up again. If all are at 0 and no proportion is known, all get the same. An output
-  whose volume is not known is left alone; if none is known, `volume` is null, and setting it is
-  `unsupported`. Each output keeps its own volume, which can be set alone.
+  turning down and up again. If one reaches 100, it stays there, and the proportion comes back on
+  the way down. If all are at 0 and no proportion is known, all get the same. An output whose volume
+  is not known is left alone; if none is known, `volume` is null, and setting it is `unsupported`.
+  Each output keeps its own volume, which can be set alone.
 - **`details`:** an input or output; its `health`, counters since it was opened as `{key, label,
   value}` (`frames_lost`, `frames_late`, `silence_ms`, `stalls`, `connections`, `clock_error_ns`
   ...), and the last events as `{time, event, listener, reason, value}`. Whole numbers only, with
@@ -337,8 +338,8 @@ longer *lead*). The design:
     whoever pairs a client is told that.
   - `control`: created inputs, buses and groups (also those of others), routes, fades, transport,
     volume.
-  - `setup`: `rename` and `leadMs` of established inputs and outputs, `correctionMs`, and the hosts
-    at home that a URL may name.
+  - `setup`: `rename` of outputs and established inputs, `leadMs` of established inputs,
+    `correctionMs`, and the hosts at home that a URL may name.
   - A pairing from before this API keeps what it has: reading becomes `view`, controlling becomes
     `control`. The release that brings this tells the owner what `view` now shows. None gets
     `setup`.
@@ -368,14 +369,16 @@ the others:
    and Cloudflare first.
 2. **A code of its own kind.** `cassist-engine player pair --browser` shows 10 characters, as
    `XXXXX-XXXXX`, from 32 that are hard to confuse. It lives 5 minutes, works once, and dies after 5
-   wrong tries by anybody. A new one ends the old one. The rights belong to the code. Wrong, used
+   wrong tries by anybody. A new one ends the old one. The rights belong to the code: `control`, or
+   `view` with `--view-only`, or `setup` only if the owner asks for it with `--setup`. Wrong, used
    and ended get the same answer. It is never in an address, a log or an error.
 3. **`POST /v1/browser/pair` with `{code, name}`** makes a session: a cookie `__Host-cassist` with
    256 random bits, `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, without `Domain`. The engine
    keeps only its hash. It is **a paired client like any other:** the same list, the same rights,
    the same 90 days after the last use, and removing it ends open connections at once. `POST
    /v1/browser/leave` ends the own one. `GET /v1/browser/session` says only whether this browser is
-   paired, and with which rights.
+   paired, and with which rights, and sets the cookie again. The page calls it before each
+   connection, so a page that stays open for months does not lose the cookie.
 4. **The cookie is accepted only there and on the WebSocket,** never under `/v1/router/`. A request
    with both `Cookie` and `Authorization` is refused.
 5. **Where a request comes from:** `Host` must be one of the engine's configured addresses that are

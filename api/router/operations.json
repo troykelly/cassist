@@ -2591,7 +2591,7 @@
       ]
      },
      "title": "Create an input",
-     "description": "Creates an input. It does not start: add a transport with action play to the same list. url and announcement need a source."
+     "description": "Creates an input that does not start by itself; url and announcement need a source."
     },
     {
      "type": "object",
@@ -2618,7 +2618,7 @@
      ],
      "additionalProperties": false,
      "title": "Create a mix",
-     "description": "Creates a bus: a mix of what is routed into it. It is silent until it has a route from something, and a route to an output."
+     "description": "Creates a mix of everything that is routed into it."
     },
     {
      "type": "object",
@@ -2649,7 +2649,7 @@
      ],
      "additionalProperties": false,
      "title": "Create a group of rooms",
-     "description": "Gives several outputs one name, such as Downstairs. It plays nothing by itself."
+     "description": "Gives several outputs one name, such as Downstairs."
     },
     {
      "type": "object",
@@ -2753,7 +2753,7 @@
       ]
      },
      "title": "Change a group",
-     "description": "Renames a group, or changes its outputs. An output that is added plays what the others share. One that is taken out loses that, and is silent."
+     "description": "Renames a group or changes its outputs; a new one plays what the others share, a removed one is silent."
     },
     {
      "type": "object",
@@ -2777,7 +2777,7 @@
      ],
      "additionalProperties": false,
      "title": "Remove an input, bus or group",
-     "description": "Removes something that was created here. The routes of an input or bus end. Of a group only the name goes: its rooms play on."
+     "description": "Removes something created here; routes of an input or bus end, rooms of a group play on."
     },
     {
      "type": "object",
@@ -2822,7 +2822,7 @@
      ],
      "additionalProperties": false,
      "title": "Send a sound to an output",
-     "description": "Connects an input or bus to an output, a group or a bus. If the route exists, only gain and mute change; if its speaker was in use, it is tried again."
+     "description": "Connects an input or bus to an output, group or bus, and tries again if the speaker was in use."
     },
     {
      "type": "object",
@@ -2896,7 +2896,7 @@
       }
      ],
      "title": "Set gain or mute of a route",
-     "description": "Makes one source quieter, louder or silent in one place. The device itself keeps its volume."
+     "description": "Makes one source quieter, louder or silent in one place."
     },
     {
      "type": "object",
@@ -2946,7 +2946,7 @@
       }
      ],
      "title": "End a route",
-     "description": "Ends one connection. To make a room silent although a live input plays there, use this."
+     "description": "Ends one connection, for example to silence a live input in one room."
     },
     {
      "type": "object",
@@ -2981,7 +2981,7 @@
      ],
      "additionalProperties": false,
      "title": "Set all routes of an output",
-     "description": "The output or bus gets exactly these sources. EVERYTHING ELSE THAT PLAYS THERE ENDS, without a question. An empty list makes it silent."
+     "description": "The output gets exactly these sources; EVERYTHING ELSE THERE ENDS without a question."
     },
     {
      "type": "object",
@@ -3037,7 +3037,7 @@
       }
      },
      "title": "Play something in a room or group",
-     "description": "The easy way to play something in one room or group. The engine finds or makes the player. Without source it only prepares the player, and ifBusy cannot be replace."
+     "description": "Plays something in one room or group; without source it only prepares, and ifBusy cannot be replace."
     },
     {
      "type": "object",
@@ -3121,7 +3121,7 @@
       }
      ],
      "title": "Fade a route",
-     "description": "Changes the gain of one route slowly. With mute: true it is silent at the end."
+     "description": "Changes the gain of one route slowly; with mute: true it ends silent."
     },
     {
      "type": "object",
@@ -3166,7 +3166,7 @@
      ],
      "additionalProperties": false,
      "title": "Crossfade two sources",
-     "description": "Fades one source out and another in, in the same place. By default it begins only when the new one is ready."
+     "description": "Fades one source out and another in; by default it begins when the new one is ready."
     },
     {
      "type": "object",
@@ -3339,7 +3339,7 @@
       }
      ],
      "title": "Control a player",
-     "description": "Play, pause, next, seek and so on for one player, in all rooms that hear it."
+     "description": "Controls one player in all rooms that hear it."
     },
     {
      "type": "object",
@@ -3363,7 +3363,7 @@
      ],
      "additionalProperties": false,
      "title": "Set the volume of a device",
-     "description": "The volume of an output or a group, 0 to 100."
+     "description": "Sets the volume of an output or a group, 0 to 100."
     },
     {
      "type": "object",
@@ -3386,7 +3386,7 @@
      ],
      "additionalProperties": false,
      "title": "Rename something",
-     "description": "Changes the name of an input, bus, output or group. An established input or output needs the right setup."
+     "description": "Changes the name of an input, bus, output or group; only ESTABLISHED inputs and all outputs need setup."
     },
     {
      "type": "object",
@@ -3425,7 +3425,7 @@
      "additionalProperties": false,
      "minProperties": 3,
      "title": "Settings of an input",
-     "description": "Says what a player does when nobody hears it, or how much delay a live input gets."
+     "description": "What a player does when nobody hears it, or the delay of a live input; leadMs of an ESTABLISHED input needs setup."
     }
    ]
   },
