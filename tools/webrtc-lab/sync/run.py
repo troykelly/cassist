@@ -200,6 +200,16 @@ def spread(errors):
             "steady_within_1_5_15_ms_percent": [share(steady, 1), share(steady, 5), share(steady, 15)]}
 
 
+def drift(settled):
+    """The last minute against the first one."""
+    good = [(second, error) for second, error, unsure, whole in settled if error is not None and not unsure and whole >= WHOLE]
+    if not good or good[-1][0] - good[0][0] < 120:
+        return None
+    first = [error for second, error in good if second < good[0][0] + 60]
+    last = [error for second, error in good if second > good[-1][0] - 60]
+    return round(statistics.median(last) - statistics.median(first), 2)
+
+
 def heard(folder, line, ways):
     """Each chirp in the sound that the card played, against the time at which it was due. Without a
     line, only the reference is judged: the error of this measurement."""
@@ -248,8 +258,10 @@ def heard(folder, line, ways):
         result[way] = {"start_ms": [error and round(error, 1) for _, error, *_ in found[:10]],
                        "cannot_tell": sum(unsure for _, _, unsure, _ in settled),
                        "missing": sum(error is None and not unsure for _, error, unsure, _ in settled),
-                       "damaged_ms": [round(error, 1) for _, error, unsure, whole in settled
-                                      if error is not None and not unsure and whole < WHOLE],
+                       # When, how late the rest seems, and how much of the chirp a listener still hears.
+                       "damaged": [[second, round(error, 1), whole] for second, error, unsure, whole in settled
+                                   if error is not None and not unsure and whole < WHOLE],
+                       "drift_ms": drift(settled),
                        **spread([error for _, error, unsure, whole in settled
                                  if error is not None and not unsure and whole >= WHOLE])}
     return result
@@ -277,7 +289,8 @@ def judge(page, way):
             "within_5_ms_percent": share(5), "within_15_ms_percent": share(15),
             "spread_ms": [round(min(errors), 2), round(max(errors), 2)],
             "clock_error_ms": round(max(clocks, default=0), 2), "state": way.get("state"), "decoder": way.get("decoder"), "notes": page["notes"][:5],
-            "output_latency_ms": round(1000 * outputs[-1][2], 1)}
+            "output_latency_ms": round(1000 * outputs[-1][2], 1),
+            "base_latency_ms": page.get("base_latency") and round(1000 * page["base_latency"], 1)}
 
 
 main()

@@ -114,6 +114,7 @@ async function main() {
     peer.close();
   }
   report.hidden = document.hidden;
+  report.base_latency = context.baseLatency;
 }
 main().catch(error => { report.error = String(error.stack ?? error); })
   .then(() => fetch('/report', {method: 'POST', body: JSON.stringify(report)}));
