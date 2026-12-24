@@ -83,8 +83,8 @@ class TextsTest(unittest.TestCase):
         """Pairing goes by the web page of Cassist, from the first text to the last repair."""
         for path, text in every_text(STRINGS):
             with self.subTest(path):
-                self.assertNotRegex(text, r"(?i)terminal|_command\\b|cassist-engine|music computer|\\brun\\b")
-                self.assertNotRegex(text, r"(?i)\\bengine\\b|safe\\b")
+                self.assertNotRegex(text, r"(?i)terminal|_command\b|cassist-engine|music computer|\brun\b")
+                self.assertNotRegex(text, r"(?i)\bengine\b|safe\b")
 
     def test_whoever_is_sent_to_the_web_page_is_told_of_the_warning(self):
         """Always the whole sentence, and with the address wherever Home Assistant knows one."""
@@ -95,14 +95,13 @@ class TextsTest(unittest.TestCase):
         known = "{address}. If not, " + ask
         unknown = "the one that Cassist showed after the installation. If you do not have that address, " + ask
         look = "To continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”."
-        # Short only where the address is that of a pairing, whose key was checked, or none is named.
-        # After an uncertain pairing, nobody knows whether it was checked.
-        brief = {"pairing_not_deleted", "pairing_orphaned", "pairings_unreadable"}
         sent = {path: text for path, text in every_text(STRINGS) if "**Paired devices**" in text}
         self.assertEqual(len(sent), 10)
         for path, text in sent.items():
             with self.subTest(path):
-                is_brief = path.startswith("/issues/") and path.split("/")[2] in brief
+                # A repair is kept, also over a restart, and another device can answer there later.
+                is_brief = path.startswith("/issues/")
+                self.assertFalse(is_brief and re.search(r"{page}|{address}", text))
                 begin = short if is_brief else long
                 self.assertEqual((text.count(long), text.count(short)), (not is_brief, is_brief))
                 self.assertIn(

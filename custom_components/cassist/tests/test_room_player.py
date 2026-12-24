@@ -523,7 +523,7 @@ class RoomPlayerTest(PlayerCase):
         self.runtime.listing = Page("root", None, (), None, True), items
         entity = self.hass.data[component.DATA_COMPONENT].get_entity(ROOM)
         shown = (await entity.async_browse_media()).as_dict()
-        self.assertEqual((shown["title"], shown["can_play"]), ("Music on this player", False))
+        self.assertEqual((shown["title"], shown["can_play"]), ("Music in Cassist", False))
         note, folder, song = shown["children"]
         self.assertEqual((note["media_content_id"], note["can_play"], note["can_expand"]), ("cassist:note", False, False))
         self.assertEqual(folder["media_content_id"], f"cassist:~{UNIQUE_ID}:folder:f-1")

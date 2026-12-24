@@ -27,6 +27,7 @@ from ._entry import ENTRY_SUCCESS
 from ._local_transport import IdentityMismatch
 from ._player_types import NotNegotiated, RequestFailed
 from ._router_link import open_router
+from ._words import note_check
 from .const import (
     CONF_PAIRING,
     DOMAIN,
@@ -269,6 +270,7 @@ class Connection:
             self._link = await self._around.open_link(self._credentials, events)
             self.instance = self._link.instance
             self._set_issue(issues.NOT_CONFIRMED, False)
+            self._note_check(True)
         link, events = self._link, self._events
         events.ended = None
         if events.dead:
@@ -279,6 +281,7 @@ class Connection:
         """Decide between waiting and stopping for good."""
         match error:
             case IdentityMismatch():
+                self._note_check(False)
                 self._end(Access.NOT_CONFIRMED)
                 return "not_confirmed"
             case client.ReauthenticationRequired():
@@ -311,6 +314,14 @@ class Connection:
                     self._set_issue(issues.NOT_CONFIRMED, False)
                 self._wait(retry_after)
         return "ok"
+
+    def _note_check(self, ours: bool) -> None:
+        """Lead people to this address only while the engine with our key answers there."""
+        address = f"https://{self._credentials._origin.authority}"
+        note_check(self._hass, self._entry.unique_id, address, ours)
+        devices = dr.async_get(self._hass)
+        if self.device is not None and devices.async_get(self.device) is not None:
+            devices.async_update_device(self.device, configuration_url=address if ours else None)
 
     def _live(self, state: Any) -> None:
         if self.access is not Access.LIVE:
@@ -582,11 +593,11 @@ async def async_setup_player(
     except StorageFailed:
         _LOGGER.warning("Could not look for unfinished pairings of Cassist")
     runtime = entry.runtime_data = _make(hass, entry, pairings, stored, around)
-    # The rooms hang on this device, so it must be there before them. Its link leads to the
-    # web page of the engine, at the address that the pinned key has proven.
+    # The rooms hang on this device, so it must be there before them. Its link to the web page
+    # comes with the first connection, when the key is proven at that address.
     runtime.device = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, entry.unique_id)}, manufacturer="Cassist",
-        name=entry.title, configuration_url=stored.address,
+        name=entry.title,
     ).id
     _drop_old_entities(hass, entry, runtime.device)
     # If the browser goes away, Core cancels the setup of a new entry. Loading
@@ -661,15 +672,8 @@ async def async_unload_player(hass: HomeAssistant, entry: ConfigEntry) -> bool |
 
 
 async def _delete(hass: HomeAssistant, handle: str, known: dict[str, Any]) -> None:
-    # So that the owner can find it on the web page if this fails. A file that
-    # cannot be read must not keep the next step from trying.
-    try:
-        stored = await PairingFile.get(hass).pairing(handle)
-    except StorageFailed:
-        stored = None
-    if stored is not None:
-        known.update(address=stored.address, paired=stored.paired)
-    await PairingFile.get(hass).remove(handle, issues.used_handles(hass))
+    # If this fails, `known` says when it was paired, so that the owner can find it.
+    await PairingFile.get(hass).remove(handle, issues.used_handles(hass), known)
     # This can also have deleted what an earlier removal had to leave.
     try:
         await issues.clear_deleted(hass)

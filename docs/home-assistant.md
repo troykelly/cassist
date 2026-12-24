@@ -415,7 +415,7 @@ when a Cassist is set up or someone opens the window to add one.
 ## Diagnostics
 
 What Cassist adds to the diagnostics file is the state of the connection and of Cassist,
-counts and delays: no titles, addresses, codes or keys. Home Assistant adds facts about
+counts and words: no titles, addresses, codes or keys. Home Assistant adds facts about
 itself and its open repairs. Those can contain the name that you gave Cassist or a room.
 
 ## Remove Cassist

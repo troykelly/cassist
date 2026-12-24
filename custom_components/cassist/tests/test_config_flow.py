@@ -226,10 +226,9 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
     def assert_leftover(self, name=None):
         """A repair, the mark in the file, and no token."""
         (attempt,) = (one for one, record in self.disk()["attempts"].items() if record["handle"] is None)
-        begun, address = (self.disk()["attempts"][attempt][key] for key in ("begun", "address"))
+        begun = self.disk()["attempts"][attempt]["begun"]
         self.assertLess(abs(time.time() - begun), 60)
-        self.assertEqual(address, self.engine.origin)
-        self.issues.leftover.assert_called_once_with(self.hass, attempt, name, begun, address)
+        self.issues.leftover.assert_called_once_with(self.hass, attempt, name, begun)
 
     def assert_clean(self):
         self.issues.leftover.assert_not_called()

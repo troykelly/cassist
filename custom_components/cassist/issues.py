@@ -13,7 +13,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import STORAGE_DIR
 
-from ._words import PAIRED, moment, place
+from ._words import moment
 from .const import CONF_PAIRING, DOMAIN
 from .storage import PairingFile, StorageFailed
 
@@ -87,7 +87,7 @@ def set_entry_issue(hass: HomeAssistant, entry: ConfigEntry, kind: str, present:
 
 @callback
 def set_not_deleted(
-    hass: HomeAssistant, entry: ConfigEntry, present: bool, *, address: str | None = None, paired: int | None = None,
+    hass: HomeAssistant, entry: ConfigEntry, present: bool, *, paired: int | None = None,
 ) -> None:
     """Say that the token of a removed entry may still be in the file.
 
@@ -107,7 +107,7 @@ def set_not_deleted(
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key="pairing_not_deleted",
-        translation_placeholders={**place(address, PAIRED), **moment(paired), "name": entry.title},
+        translation_placeholders={**moment(paired), "name": entry.title},
     )
 
 
@@ -117,7 +117,7 @@ def _pending(hass: HomeAssistant) -> dict[str, CALLBACK_TYPE]:
 
 @callback
 def leftover(
-    hass: HomeAssistant, attempt: str, name: str | None, begun: int | None = None, address: str | None = None,
+    hass: HomeAssistant, attempt: str, name: str | None, begun: int | None = None,
 ) -> None:
     """Say that an unfinished pairing may be left on the player.
 
@@ -133,8 +133,9 @@ def leftover(
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key=kind,
-        # Fixed here and not when somebody opens it: Core shows it also without Cassist.
-        translation_placeholders={**place(address, PAIRED), **moment(begun), **({} if name is None else {"name": name})},
+        # Fixed here and not when somebody opens it: Core shows it also without Cassist. For the
+        # same reason no address is named: later, another device can answer there.
+        translation_placeholders={**moment(begun), **({} if name is None else {"name": name})},
     )
     pending = _pending(hass)
     if attempt in pending:
@@ -319,4 +320,4 @@ async def raise_leftovers(hass: HomeAssistant) -> None:
     for left in await PairingFile.get(hass).leftovers(used):
         # One raised a moment ago may be done already; do not bring it back.
         if left.attempt not in _pending(hass):
-            leftover(hass, left.attempt, left.name, left.begun, left.address)
+            leftover(hass, left.attempt, left.name, left.begun)

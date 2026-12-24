@@ -42,7 +42,7 @@ from ._player_types import NotNegotiated, RequestFailed
 from ._router_link import open_router
 from ._router_reader import Reader
 from ._router_wire import Part, Refusal
-from ._words import ADD, PAIRED, moment, place
+from ._words import ADD, PAIRED, is_ours, moment, note_check, place
 from .const import (
     CONF_PAIRING,
     DOMAIN,
@@ -102,7 +102,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._finishing = False
         self._removed = False
         self._begun: int | None = None  # when the code was sent
-        self._known: str | None = None  # the address of a pairing that worked
+        self._known: str | None = None  # where the paired Cassist answered in this session
+        self._stranger = ""  # the saved address, if something else answered there
         self._cancel_abandoned: CALLBACK_TYPE | None = None
 
     # Forms
@@ -134,8 +135,14 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             with suppress(StorageFailed):
                 await issues.raise_leftovers(self.hass)
             pairing = await self._async_saved()
-            self._known = self._address_of_device() if pairing is None else pairing.address
-            self._address = self._known or ""
+            self._address = (self._address_of_device() if pairing is None else pairing.address) or ""
+            if self._address and (entry := self._entry()) is not None:
+                ours = is_ours(self.hass, entry.unique_id, self._address)
+                if ours:
+                    self._known = self._address
+                elif ours is False:
+                    self._stranger, self._address = self._address, ""
+                    self._errors["base"] = "stranger"
         return self._show_fields()
 
     def _show_fields(self) -> ConfigFlowResult:
@@ -188,7 +195,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         try:
             self._begun = int(time.time())
             attempt = await file.begin_attempt(
-                entry.title if entry else None, handoff.mark, begun=self._begun, address=self._address)
+                entry.title if entry else None, handoff.mark, begun=self._begun)
         except CodeUsed:
             self._errors[_CODE] = "code_refused"
             return self._show_fields()
@@ -233,11 +240,17 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         except client.PairingRejected:
             return await self._async_ask_again(_CODE, "code_refused", unsent=False)
         except client.PairingUncertain:
+            self._note_check(handoff)  # it is raised only after the check of the key
             return self._fail("pairing_uncertain")
         except Exception as error:  # noqa: BLE001 - the code may have been sent
             _LOGGER.error("Unexpected %s while pairing", type(error).__name__)
             return self._fail("pairing_uncertain")
+        self._note_check(handoff)
         return await self._async_check()
+
+    def _note_check(self, handoff: Handoff) -> None:
+        self._known = f"https://{handoff.origin.authority}"
+        note_check(self.hass, handoff.pin, self._known, True)
 
     async def save(self, credentials: client.Credentials) -> str:
         """Store the token for client.pair (client.CredentialStore)."""
@@ -355,7 +368,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if reason != "update_needed" and self._entry() is not None:
             reason += "_again"
         return self.async_abort(reason=reason, description_placeholders={
-            **self._placeholders(), **place(self._address, PAIRED), **moment(self._begun)})
+            **self._placeholders(), **place(self._known, PAIRED), **moment(self._begun)})
 
     @callback
     def async_remove(self) -> None:
@@ -369,7 +382,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if self._in_use():
             return
         entry = self._entry()
-        issues.leftover(self.hass, self._attempt, entry.title if entry else None, self._begun, self._address)
+        issues.leftover(self.hass, self._attempt, entry.title if entry else None, self._begun)
         self.hass.async_create_task(self._async_release(self._attempt), "cassist unused pairing")
 
     async def _async_release(self, attempt: str) -> None:
@@ -447,7 +460,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _placeholders(self, **more: str) -> dict[str, str]:
         entry = self._entry()
-        return {**place(self._known, ADD), **more, "name": entry.title if entry else TITLE}
+        return {**place(self._known, ADD), **more, "stranger": self._stranger, "name": entry.title if entry else TITLE}
 
     @callback
     def _expect_end(self, expect: bool = True) -> None:

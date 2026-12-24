@@ -75,7 +75,6 @@ class Leftover:
     attempt: str
     name: str | None = field(repr=False)  # None: the player was never added
     begun: int | None = None  # Unix seconds
-    address: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,17 +196,20 @@ class PairingFile:
         for attempt in [one for one, held in self._open.items() if held is not None and held == handle]:
             del self._open[attempt]
 
-    async def remove(self, handle: str, remaining: set[str] | None) -> None:
+    async def remove(self, handle: str, remaining: set[str] | None, known: dict[str, int | None] | None = None) -> None:
         """Delete the token of a removed entry and all that is unused without it.
 
         ``remaining`` has the tokens of all other entries, or None if that is
         unclear. Then, or if Core's file is, only the entry's own token and
         those it replaced go. Their attempts need no proof: the owner has
-        removed what they led to.
+        removed what they led to. ``known`` gets the time of the pairing, also
+        if the file then cannot be written.
         """
 
         def change(data: dict[str, Any], saved: set[str] | None, lost: bool) -> bool:
             pairings = data["pairings"]
+            if known is not None and (stored := _pairing(pairings, handle)) is not None:
+                known["paired"] = stored.paired
             # A damaged record has no lineage, but can still hold a token.
             own = {handle, *_lineage(pairings, handle)} - (remaining or set())
             ended = _bound(data, own | {handle})
@@ -242,13 +244,13 @@ class PairingFile:
     # Attempts
 
     async def begin_attempt(
-        self, name: str | None, mark: str | None = None, *, begun: int | None = None, address: str | None = None,
+        self, name: str | None, mark: str | None = None, *, begun: int | None = None,
     ) -> str:
         """Save a mark before a code is sent, so that a crash cannot hide it.
 
         ``mark`` stands for the code. One that was sent before raises CodeUsed,
-        also if another window sends it at the same moment. The time and the address
-        help the owner to find the right pairing, if this one is left over.
+        also if another window sends it at the same moment. The time
+        helps the owner to find the right pairing, if this one is left over.
         """
         attempt = secrets.token_urlsafe(16)
         marked = False
@@ -263,7 +265,7 @@ class PairingFile:
                 self._sent.add(mark)
                 marked = True
             data["attempts"][attempt] = {
-                "name": name, "handle": None, "mark": mark, "begun": begun, "address": address}
+                "name": name, "handle": None, "mark": mark, "begun": begun}
             return True
 
         self._open[attempt] = None
@@ -357,7 +359,7 @@ class PairingFile:
         # Until tidy() has proof, attempts of replaced tokens are still there.
         used = _with_replaced(data, used)
         return [
-            Leftover(attempt, record.get("name"), _seconds(record.get("begun")), _address(record.get("address")))
+            Leftover(attempt, record.get("name"), _seconds(record.get("begun")))
             for attempt, record in data["attempts"].items()
             if attempt not in self._open and attempt not in self._ended
             and record.get("handle") not in used
@@ -776,14 +778,6 @@ def _record(credentials: client.Credentials) -> dict[str, Any]:
 
 def _seconds(value: object) -> int | None:
     return value if type(value) is int and 0 < value < 2**33 else None
-
-
-def _address(value: object) -> str | None:
-    """An address that is safe to show as a link."""
-    try:
-        return f"https://{client._origin(value).authority}"
-    except ValueError:
-        return None
 
 
 def _pairing(pairings: dict[str, Any], handle: str) -> StoredPairing | None:

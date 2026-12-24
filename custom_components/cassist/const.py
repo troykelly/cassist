@@ -6,7 +6,7 @@ DOMAIN = "cassist"
 TITLE = "Cassist"
 CONF_PAIRING = "pairing"
 
-# Placeholders in strings.json. They are commands, so they are never translated.
+# A placeholder in strings.json.
 EXAMPLE_ADDRESS = "https://192.0.2.10:8443"
 
 # Where the guide names the buttons of the browsers. Never a page of Cassist itself, which is behind the warning.

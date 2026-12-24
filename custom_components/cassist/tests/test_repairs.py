@@ -25,7 +25,7 @@ from custom_components.cassist import (
     runtime,
 )
 from custom_components.cassist._local_transport import IdentityMismatch
-from custom_components.cassist._words import PAIRED, moment, place
+from custom_components.cassist._words import moment
 from custom_components.cassist.const import DOMAIN, GUIDE
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.storage import PairingFile, Recovery, StorageFailed
@@ -118,21 +118,31 @@ class RepairsTest(RouterCase):
         paired = (await self.pairings.pairing(self.entry.data["pairing"])).paired
         self.assertLess(abs(time.time() - paired), 60)
         await self.unload(self.entry)
-        gate, real = asyncio.Event(), self.pairings.remove
+        gate, real = asyncio.Event(), self.pairings._save
         self.addCleanup(gate.set)
+        writing = asyncio.Event()
 
         async def slow(*arguments):
+            writing.set()
             await gate.wait()
             await real(*arguments)
 
+        real_wait = asyncio.wait
+
+        async def wait(tasks, *, timeout=None, **more):
+            if timeout is None:
+                return await real_wait(tasks, **more)
+            await writing.wait()  # not a number of seconds, which a busy computer needs for the reading
+            return set(), tasks
+
         with (
-            patch.object(self.pairings, "remove", slow), patch.object(runtime, "STOP_SECONDS", 0.01),
+            patch.object(self.pairings, "_save", slow), patch.object(runtime.asyncio, "wait", wait),
             self.assertLogs("custom_components.cassist", "WARNING"),
         ):
             await self.remove()  # comes back, although the disk hangs
         issue, = ir.async_get(self.hass).issues.values()
         self.assertEqual((issue.translation_key, issue.is_persistent), ("pairing_not_deleted", True))
-        self.assertEqual(issue.translation_placeholders, {**place(self.engine.origin, PAIRED), **moment(paired), "name": NAME})
+        self.assertEqual(issue.translation_placeholders, {**moment(paired), "name": NAME})
         gate.set()
         await self.until(lambda: not self.issues())
         self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
@@ -454,18 +464,14 @@ class LeftoverTest(RouterCase):
     open_fix = RepairsTest.open_fix
 
     async def test_the_two_texts_and_their_placeholders(self):
-        begun, address = 1_800_000_000, "https://192.168.77.20:8443"
-        await self.attempt(begun=begun, address=address)
-        await self.attempt(NAME)  # one that an older version left: nobody knows when or where
+        begun = 1_800_000_000
+        await self.attempt(begun=begun)
+        await self.attempt(NAME)  # one that an older version left: nobody knows when
         await issues.raise_leftovers(self.hass)
         found = {i.translation_key: i for i in ir.async_get(self.hass).issues.values()}
         self.assertEqual(found.keys(), {"pairing_uncertain", "pairing_uncertain_again"})
-        known = found["pairing_uncertain"].translation_placeholders
-        self.assertEqual(known, {**place(address, PAIRED), **moment(begun)})
-        self.assertIn(f"({address}/#paired-devices)", known["page"])
-        unknown = found["pairing_uncertain_again"].translation_placeholders
-        self.assertEqual(unknown, {
-            "page": "Cassist's web page", "address": "the one that Cassist showed after the installation",
+        self.assertEqual(found["pairing_uncertain"].translation_placeholders, moment(begun))
+        self.assertEqual(found["pairing_uncertain_again"].translation_placeholders, {
             "when": "at a time that Home Assistant does not know", "name": NAME})
         self.assertTrue(all(issue.is_persistent and issue.is_fixable for issue in found.values()))
 

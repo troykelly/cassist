@@ -36,6 +36,7 @@ from homeassistant.setup import async_setup_component
 
 from custom_components.cassist import _router_runtime, client, runtime
 from custom_components.cassist.const import DOMAIN
+from custom_components.cassist.runtime import Access
 from custom_components.cassist.tests.fake_engine import HOLD
 from custom_components.cassist.tests.fake_router import (
     EXAMPLES,
@@ -294,13 +295,49 @@ class EndToEndTest(WholeCase):
         await self.shows("working")
         self.assertEqual(len(self.engine.done), 1)
 
+    def link_of(self, entry):
+        return dr.async_get(self.hass).async_get_device({(DOMAIN, entry.unique_id)}).configuration_url
+
+    async def test_another_device_at_the_saved_address_is_never_called_right(self):
+        """The router gave the address away. Whoever has it now may show a page that asks for the code."""
+        entry = await self.pair()
+        await self.until(lambda: self.link_of(entry) == self.engine.origin)
+        flows, form = self.hass.config_entries.flow, None
+
+        async def pair_again():
+            nonlocal form
+            if form is not None:
+                flows.async_abort(form["flow_id"])
+            form = await flows.async_init(DOMAIN, context={"source": SOURCE_RECONFIGURE, "entry_id": entry.entry_id})
+            (address,) = [(key.description or {}).get("suggested_value") for key in form["data_schema"].schema if key == "address"]
+            return form["errors"], form["description_placeholders"]["address"], address
+
+        self.assertEqual(await pair_again(), ({}, self.engine.origin, self.engine.origin))
+        async with FakeRouter() as other:  # with a key of its own
+            self.engine._server.close()
+            await self.engine.drop()
+            port = int(self.engine.origin.rpartition(":")[2])
+            stranger = await asyncio.start_server(other._accept, "127.0.0.1", port, ssl=other._context)
+            runtime = entry.runtime_data
+            await self.until(lambda: runtime.access is Access.WAITING)
+            runtime._cancel("retry")
+            runtime._start_attempt()
+            await self.until(lambda: runtime.access is Access.NOT_CONFIRMED)
+            self.assertEqual((other.upgrades, other.pairings), (0, 0))
+            errors, shown, filled = await pair_again()
+            self.assertEqual((errors, shown), ({"base": "stranger"}, "the one that Cassist showed after the installation"))
+            self.assertEqual((filled, form["description_placeholders"]["stranger"]), (None, self.engine.origin))
+            self.assertNotIn(self.engine.origin, form["description_placeholders"]["page"])
+            self.assertIsNone(self.link_of(entry))
+            stranger.close()
+
     async def test_devices(self):
         entry = await self.pair()
         devices = {device.name: device for device in dr.async_entries_for_config_entry(dr.async_get(self.hass), entry.entry_id)}
         self.assertEqual(devices.keys(), {entry.title, "Synthetic kitchen", "Synthetic bath", "Synthetic downstairs"})
         engine = devices.pop(entry.title)
         self.assertEqual({device.via_device_id for device in devices.values()}, {engine.id})
-        self.assertEqual(engine.configuration_url, self.engine.origin)
+        await self.until(lambda: self.link_of(entry) == self.engine.origin)
         kinds = {name: sorted(e.domain for e in er.async_entries_for_device(er.async_get(self.hass), device.id))
                  for name, device in devices.items()}
         room = ["binary_sensor", "button", "media_player", "sensor"]
