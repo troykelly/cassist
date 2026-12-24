@@ -1645,7 +1645,10 @@ fn runs_before_the_clock_is_right_and_gives_no_code_until_then() {
             let running = service(&lan);
             let first = running.certificate_validity();
             assert_eq!(first.0, i64::try_from(EARLIEST_CLOCK).unwrap());
-            assert_eq!(seen(&lan.pair(Permission::Control)), json!({"error": "clock_not_set"}));
+            assert_eq!(
+                seen(&lan.pair(Permission::Control)),
+                json!({"error": "clock_not_set"})
+            );
             let key = fs::read(home.path("identity/key.der")).unwrap();
             sleep(Duration::from_millis(300)).await;
             assert_eq!(running.certificate_validity(), first);
