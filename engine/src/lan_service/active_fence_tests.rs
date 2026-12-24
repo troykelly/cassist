@@ -132,6 +132,8 @@ fn stopped_run_closes_its_queued_listener_connection() {
         app: ws::Registry::default(),
         #[cfg(target_os = "linux")]
         pairings: None,
+        #[cfg(target_os = "linux")]
+        cards: None,
         use_interval: USE_INTERVAL,
         fails: false.into(),
     });

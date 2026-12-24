@@ -621,6 +621,12 @@ This computer's clock is not set, so no device can be paired.
 Correct the date and time. Then run this again."
                 .into()
         }
+        "no_private_address" => {
+            return "\
+This computer has no private address in your home network now, so no device can be
+paired. Connect it to your network. Then run this again."
+                .into()
+        }
         "owner_not_confirmed" => {
             return "\
 The player could not make sure that this command comes from you.
@@ -908,7 +914,8 @@ check that the systemd socket of the player is enabled and started.",
             "The port that systemd gave the player cannot be used.",
             Restart(
                 "\
-The systemd socket needs exactly one ListenStream= with an address and a port.",
+The systemd socket needs exactly one ListenStream=, with a port from 1024 up,
+and FileDescriptorName=cassist-lan.",
             ),
         ),
         "lan_address_not_private" | "lan_port_refused" => (

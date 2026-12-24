@@ -43,7 +43,8 @@ dependencies, render-path work, media buffering or transport connections.
 The process owner must transfer a dedicated listener, not a descriptor shared
 with a proxy, accept loop, or port-sharing group. The owner may keep a copy, as
 systemd does for a listener that it passes, if nothing accepts on it or shuts it
-down while the service runs. `start` rejects wildcard,
+down while the service runs. Only the player can also listen on
+[every address](#on-every-address). `start` rejects wildcard,
 multicast, mapped IPv6, and public interfaces. It accepts explicitly bound
 loopback, private IPv4, unique-local IPv6 and link-local interfaces. An IPv6
 link-local listener must include a nonzero interface scope ID in its local
@@ -65,6 +66,39 @@ of the exact leaf DER SPKI, never a value learned from discovery or client input
 The client must independently authenticate the entire envelope, then verify the
 TLS version, key possession, name, validity, and pin before sending either
 secret. A pin in the envelope does not authenticate the envelope itself.
+
+### On every address
+
+The player can listen on `[::]` or `0.0.0.0`. Then the service decides for each connection,
+before TLS, whether the sender is at home. It knows the network cards from the kernel, and
+believes nothing that a client says. Being at home allows only a handshake: every request
+still needs its pairing.
+
+| Sender | At home? |
+| --- | --- |
+| This computer | Always |
+| Private IPv4 or unique local IPv6 | In a network that a real card is directly connected to |
+| Link-local | On the card that it came in by |
+| Public IPv6 | Within a directly connected prefix of 64 bits or longer, at an address of that same card, if the card has a private address and no public IPv4 address |
+| Public IPv4 | Never |
+| Behind a router, tunnel, mobile card or container bridge | Never |
+
+- Everybody else is disconnected without an answer. If the cards cannot be read, only this
+  computer gets in.
+- New connections are judged by the present network. An open one ends once its sender has
+  not been at home for 30 seconds, so a short loss of the network ends nothing.
+- Each address has a certificate of its own, all with the same key, so the pin stays right.
+  None names another address. At an address without one, such as a link-local one, only the
+  owner's own name works.
+- `Host` must be one of the present addresses in its one spelling, or that name.
+- Addresses follow the network without a restart. Certificates of temporary addresses are
+  only in memory. The others are stored, so that browsers do not warn again after a restart.
+- New devices get the address from before while this computer still has it, else a private
+  IPv4 address, else a unique local IPv6 one. Without any, there is no pairing code.
+
+Known limit: a rented server whose card has a private IPv4 address and a public IPv6
+network, but no public IPv4 address, looks like a home. Its neighbours could then try a
+handshake. The provider's firewall keeps them away.
 
 A trusted process-owned caller is the only recipient of the administration
 handle. Authenticate and authorize the local operator before invoking it. An

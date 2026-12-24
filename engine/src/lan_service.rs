@@ -6,8 +6,9 @@
 
 mod accept;
 #[cfg(target_os = "linux")]
-#[allow(dead_code, reason = "connected in the next step")]
 mod home;
+#[cfg(all(test, target_os = "linux"))]
+mod home_tests;
 mod http;
 mod identity;
 mod keepalive;
@@ -37,6 +38,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub(crate) use identity::is_web_name;
 pub use identity::WebName;
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
+#[cfg(target_os = "linux")]
+pub(crate) use pairing::Everywhere;
 #[cfg(target_os = "linux")]
 pub use pairing::{
     PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
@@ -80,6 +83,8 @@ const TURN_WAIT: Duration = Duration::from_secs(5);
 /// Every connection that can be in use, and some that were ended and still have to close.
 /// So a flood cannot pile those up faster than they go.
 const MAX_TASKS: usize = ws::MAX_SOCKETS + places::ALL + 32;
+/// How long an open connection may be without its network before it ends.
+const AWAY: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open connection counts as a use of its pairing. Requests count by
 /// themselves, so this is only for a client that watches and says nothing.
@@ -194,6 +199,10 @@ struct State {
     /// Set if player controllers are stored. Otherwise all state is in memory.
     #[cfg(target_os = "linux")]
     pairings: Option<pairing::Pairings>,
+    /// Decides who is at home. `None` if the service listens on one private address: then
+    /// whoever reaches that is served.
+    #[cfg(target_os = "linux")]
+    cards: Option<watch::Receiver<crate::cards::Cards>>,
     /// `USE_INTERVAL`, or less in a test.
     use_interval: Duration,
     /// Tests set this to end the worker with an error.
@@ -247,6 +256,8 @@ impl State {
             output_wake,
             #[cfg(target_os = "linux")]
             pairings: None,
+            #[cfg(target_os = "linux")]
+            cards: None,
             use_interval: USE_INTERVAL,
             #[cfg(test)]
             fails: false.into(),
@@ -270,6 +281,51 @@ impl State {
 
     fn places(&self) -> MutexGuard<'_, places::Places> {
         self.app.places()
+    }
+
+    /// Whether the sender may begin a handshake.
+    #[cfg(target_os = "linux")]
+    fn admits(&self, peer: SocketAddr, own: SocketAddr) -> bool {
+        let admit = |cards: &watch::Receiver<_>| home::admit(&cards.borrow(), &[], peer, own);
+        self.cards.as_ref().is_none_or(|cards| admit(cards).is_ok())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn admits(&self, _: SocketAddr, _: SocketAddr) -> bool {
+        true
+    }
+
+    /// Returns once the sender has not been at home for as long as `limit`. Until then it may be a
+    /// short loss of the network.
+    #[cfg(target_os = "linux")]
+    async fn stays_away(&self, peer: SocketAddr, own: SocketAddr, limit: Duration) {
+        let Some(mut cards) = self.cards.clone() else {
+            return std::future::pending().await;
+        };
+        // The reader ends only with the engine.
+        let mut change = async || {
+            if cards.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        loop {
+            while self.admits(peer, own) {
+                change().await;
+            }
+            let back = async {
+                while !self.admits(peer, own) {
+                    change().await;
+                }
+            };
+            if time::timeout(limit, back).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn stays_away(&self, _: SocketAddr, _: SocketAddr, _: Duration) {
+        std::future::pending().await
     }
 
     /// Remembers where a paired device was served, unless it was removed meanwhile.
@@ -385,6 +441,8 @@ mod active_fence_tests;
 /// contains the grant secret. Do not log, persist, or send it via this listener.
 pub struct PairingHandoff {
     pub id: GrantId,
+    /// The address in it.
+    pub origin: String,
     pub envelope: Zeroizing<Vec<u8>>,
 }
 
@@ -643,10 +701,12 @@ impl LocalService {
         {
             return Err(PairingError::Unavailable);
         }
+        let origin = self.state.identity.handoff_origin();
+        let origin = origin.ok_or(PairingError::Unavailable)?;
         let grant = authority.issue(now, permission, acl)?;
         let envelope = Envelope {
             version: 1,
-            origin: &self.state.identity.origin,
+            origin: &origin,
             spki_sha256: &self.state.identity.pin,
             grant: grant.secret.expose(),
         };
@@ -655,6 +715,7 @@ impl LocalService {
         serde_json::to_writer(&mut *bytes, &envelope).expect("fixed envelope into Vec");
         let handoff = self.with_owner_release(|| PairingHandoff {
             id: grant.id,
+            origin,
             envelope: bytes,
         });
         if handoff.is_none() {
@@ -810,18 +871,14 @@ fn worker_main(
 /// One connection from its first byte to its end. Returns nothing, so that nothing that
 /// happens in it can reach the loop.
 async fn connection(
-    state: Arc<State>,
+    state: &Arc<State>,
     tls: TlsAcceptor,
     socket: tokio::net::TcpStream,
     peer: std::net::IpAddr,
     id: places::Id,
     accepted: Instant,
 ) {
-    let place = Place {
-        state: &state,
-        id,
-        peer,
-    };
+    let place = Place { state, id, peer };
     let turn = async {
         while let Some(turn) = place.begins() {
             time::sleep_until(turn).await;
@@ -849,7 +906,7 @@ async fn connection(
             has_come: false,
             takes_time: &takes_time,
         };
-        let admission = http::serve(&mut first, &state).await.ok()??;
+        let admission = http::serve(&mut first, state).await.ok()??;
         Some((stream, admission))
     };
     let admitted = in_time(first, deadline, &takes_time).await;
@@ -857,7 +914,7 @@ async fn connection(
         // From here on, it counts among the app sockets.
         drop(place);
         let controller = admission.controller_id();
-        ws::serve(stream, &state, admission).await;
+        ws::serve(stream, state, admission).await;
         // It may have been open for longer than an address is remembered.
         state.remember(peer, controller);
     }
@@ -1041,24 +1098,34 @@ async fn run(
                         Failure::Listener => return Err(error),
                     },
                 };
+                let (Ok(peer), Ok(own)) = (socket.peer_addr(), socket.local_addr()) else {
+                    continue;
+                };
+                if !state.admits(peer, own) {
+                    // Without a word, and without a trace in the kernel.
+                    let _ = socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO));
+                    continue;
+                }
                 // The TLS/HTTP response consists of small records; do not make
                 // an interactive control request wait for delayed TCP ACKs.
                 if socket.set_nodelay(true).is_err() {
                     continue;
                 }
-                let (Ok(peer), Ok(own)) = (socket.peer_addr(), socket.local_addr()) else {
-                    continue;
-                };
                 // Everybody is accepted at once, so that nobody queues behind a flood.
                 let answer = state.places().arrive(peer.ip(), own.ip(), accepted);
                 let places::Answer::Take { id, ends } = answer else { continue };
                 if let Some(other) = ends.and_then(|ends| waiting.remove(&ends)) {
                     other.abort();
                 }
-                let tls = tls.clone();
+                let tls = state.identity.tls_at(own.ip(), &tls);
                 let state = Arc::clone(&state);
                 let task = tasks.spawn(async move {
-                    connection(state, tls, socket, peer.ip(), id, accepted).await;
+                    let away = state.stays_away(peer, own, AWAY);
+                    let served = connection(&state, tls, socket, peer.ip(), id, accepted);
+                    tokio::select! {
+                        () = served => {}
+                        () = away => {}
+                    }
                     id
                 });
                 waiting.insert(id, task);

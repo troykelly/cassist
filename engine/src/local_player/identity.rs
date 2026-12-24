@@ -12,7 +12,7 @@
 //! ring's own copies, here and in the TLS server, cannot be wiped.
 #![allow(dead_code, reason = "only Debug reads the errno in an error")]
 
-use super::{backup::stopped::Stopped, server::thread_builder};
+use super::{addresses::Wanted, backup::stopped::Stopped, server::thread_builder};
 use nix::{
     errno::Errno,
     fcntl::{fcntl, open, openat, renameat, AtFlags, FcntlArg, FdFlag, Flock, FlockArg, OFlag},
@@ -43,7 +43,7 @@ use std::{
     ffi::OsString,
     fmt,
     fs::{File, Permissions, TryLockError},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::{
@@ -54,7 +54,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use x509_parser::{parse_x509_certificate, time::ASN1Time};
+use x509_parser::{extensions::GeneralName, parse_x509_certificate, time::ASN1Time};
 use zeroize::Zeroizing;
 
 pub(super) mod restore;
@@ -66,6 +66,8 @@ const KEY: &str = "key.der";
 const CERTIFICATE: &str = "certificate.der";
 /// The one before. If the clock was wrong when it was replaced, it can be the right one.
 const EARLIER: &str = "certificate.old";
+/// The certificates of all other addresses, one after the other.
+const ADDRESSES: &str = "addresses.der";
 /// When the last backup was made. Only a help for the owner.
 const BACKED_UP: &str = "backup.time";
 /// Not `TEMPORARY`: the service can renew its certificate at the same moment.
@@ -78,6 +80,10 @@ const NEW_VOLUME: &str = "volume.tmp";
 const TEMPORARY: &str = "new.tmp";
 /// What the LAN service accepts, and far more than either file needs.
 const MAX_FILE: usize = 8 * 1024;
+/// Each certificate has about 500 bytes.
+const MAX_ADDRESSES: usize = 64 * 1024;
+/// Some providers give a home other addresses every day.
+const MAX_STORED: usize = 100;
 
 const DAY: i64 = 24 * 60 * 60;
 /// A clock before this was never set.
@@ -575,6 +581,110 @@ impl Folder {
         let now = i64::try_from(now).map_err(|_| Error::Clock)?;
         let key = Key::parse(self.read(KEY)?.ok_or(Error::KeyMissing)?)?;
         self.certify_anew(self.read(CERTIFICATE)?.as_ref(), &key, address, now)
+    }
+
+    /// The address in the stored certificate, if the service can start with it.
+    pub(super) fn certified_address(&self) -> Option<IpAddr> {
+        let der = self.read(CERTIFICATE).ok()??;
+        let (_, certificate) = parse_x509_certificate(&der).ok()?;
+        let names = certificate.subject_alternative_name().ok()??;
+        let address = names
+            .value
+            .general_names
+            .iter()
+            .find_map(|name| match name {
+                GeneralName::IPAddress(bytes) => match bytes.len() {
+                    4 => <[u8; 4]>::try_from(*bytes).ok().map(IpAddr::from),
+                    _ => <[u8; 16]>::try_from(*bytes).ok().map(IpAddr::from),
+                },
+                _ => None,
+            })?;
+        super::private_address(SocketAddr::new(address, 8443)).ok()?;
+        Some(address)
+    }
+
+    /// The address that new devices got before this start.
+    pub(super) fn earlier_origin(&self) -> Option<SocketAddr> {
+        let stored = restore::read_pairings(&self.pairings, self.owner).ok()??;
+        let origin = crate::lan::stored_origin(&stored)?;
+        origin.strip_prefix("https://")?.parse().ok()
+    }
+
+    /// One certificate for each of these addresses. `load` must have made the key. `shown`
+    /// are those in use now. The second value says why they could not be stored: then the
+    /// next start makes others, and browsers ask again whether to trust them.
+    pub(super) fn certify_all(
+        &self,
+        wanted: &[Wanted],
+        shown: &Leaves,
+        when: When,
+        now: u64,
+    ) -> Result<(Leaves, Option<Error>), Error> {
+        let now = i64::try_from(now).map_err(|_| Error::Clock)?;
+        let key = Key::parse(self.read(KEY)?.ok_or(Error::KeyMissing)?)?;
+        let main = self.read(CERTIFICATE)?;
+        // Without this file everything still works.
+        let file = read_private(&self.identity, ADDRESSES, self.owner, MAX_ADDRESSES);
+        let (file, mut failed) = match file {
+            Ok(file) => (file.unwrap_or_default(), None),
+            Err(error) => (Zeroizing::default(), Some(error)),
+        };
+        let stored = split(&file);
+        let is_good = |der: &[u8], address| {
+            // First, because it is much cheaper than the signature.
+            let known = is_for(der, address).then(|| lifetime(der, &key, address));
+            let Some((from, until)) = known.flatten() else {
+                return false;
+            };
+            // As in `load`: while the clock is behind, the present one is used as it is.
+            match when {
+                _ if until < EARLIEST_CLOCK => false,
+                _ if now < EARLIEST_CLOCK => true,
+                When::Renewal if now < from => false,
+                _ if now < from => true,
+                When::Change => until >= now,
+                When::Start | When::Renewal => until - now >= RENEW_BEFORE && until != PROVISIONAL,
+            }
+        };
+        let mut found = Vec::with_capacity(wanted.len());
+        for &Wanted { address, .. } in wanted {
+            let in_use = shown.iter().find(|(shown, _)| *shown == address);
+            let in_use = in_use.map(|(_, der)| der.as_ref());
+            // A clock that jumps for a moment must not change what devices see.
+            let stays = in_use.filter(|_| when == When::Change);
+            let known = in_use
+                .into_iter()
+                .chain(main.as_ref().map(|der| der.as_slice()));
+            let mut known = known.chain(stored.iter().copied());
+            let der = match stays.or_else(|| known.find(|der| is_good(der, address))) {
+                Some(der) => der.to_vec(),
+                None => certify(&key, address, now)?,
+            };
+            found.push((address, CertificateDer::from(der)));
+        }
+
+        let is_main = |der: &[u8]| main.as_ref().is_some_and(|main| main.as_slice() == der);
+        let mut keep: Vec<&[u8]> = Vec::new();
+        for ((_, der), wanted) in found.iter().zip(wanted) {
+            if wanted.is_stable && !is_main(der) {
+                keep.push(der);
+            }
+        }
+        // Then those of addresses that are away now, the latest first, until they would be
+        // renewed anyway.
+        for &der in &stored {
+            let is_here = wanted.iter().any(|own| is_for(der, own.address));
+            let lasts = begins(der).is_some_and(|from| now < from + LIFETIME - RENEW_BEFORE);
+            if !is_here && lasts && !is_main(der) && keep.len() < MAX_STORED {
+                keep.push(der);
+            }
+        }
+        // Another order alone is not worth a write.
+        let is_same = keep.len() == stored.len() && keep.iter().all(|der| stored.contains(der));
+        if failed.is_none() && !is_same {
+            failed = self.replace(ADDRESSES, &keep.concat()).err();
+        }
+        Ok((found, failed))
     }
 
     /// Keeps the present certificate beside the new one.
@@ -1460,6 +1570,30 @@ fn certify(key: &Key, address: IpAddr, now: i64) -> Result<Vec<u8>, Error> {
     Ok(der)
 }
 
+/// Each address with its certificate.
+pub(super) type Leaves = Vec<(IpAddr, CertificateDer<'static>)>;
+
+/// Why certificates for addresses are asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum When {
+    /// The service starts. Those that end within months are made anew.
+    Start,
+    /// An address came or went. No certificate in use changes.
+    Change,
+    /// The clock is surely right.
+    Renewal,
+}
+
+/// The single certificates, up to the first damaged one.
+fn split(mut file: &[u8]) -> Vec<&[u8]> {
+    let mut found = Vec::new();
+    while let Ok((rest, _)) = parse_x509_certificate(file) {
+        found.push(&file[..file.len() - rest.len()]);
+        file = rest;
+    }
+    found
+}
+
 fn begins(der: &[u8]) -> Option<i64> {
     let (_, certificate) = parse_x509_certificate(der).ok()?;
     Some(certificate.validity().not_before.timestamp())
@@ -1479,6 +1613,13 @@ fn is_too_long(der: &[u8]) -> bool {
     })
 }
 
+fn is_for(der: &[u8], address: IpAddr) -> bool {
+    webpki::EndEntityCert::try_from(&CertificateDer::from(der)).is_ok_and(|leaf| {
+        let name = ServerName::from(address);
+        leaf.verify_is_valid_for_subject_name(&name).is_ok()
+    })
+}
+
 /// The end of the certificate's validity, if it is undamaged, made with this
 /// key, for this address, and valid now.
 fn usable_until(der: &[u8], key: &Key, address: IpAddr, now: i64) -> Option<i64> {
@@ -1495,11 +1636,7 @@ fn usable_until(der: &[u8], key: &Key, address: IpAddr, now: i64) -> Option<i64>
         && UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key.der_bytes())
             .verify(certificate.tbs_certificate.as_ref(), &signature.data)
             .is_ok();
-    let leaf = CertificateDer::from(der);
-    let named = webpki::EndEntityCert::try_from(&leaf)
-        .ok()?
-        .verify_is_valid_for_subject_name(&ServerName::from(address))
-        .is_ok();
+    let named = is_for(der, address);
     let from = certificate.validity().not_before.timestamp();
     let until = certificate.validity().not_after.timestamp();
     (ours && named && (from..=until).contains(&now)).then_some(until)

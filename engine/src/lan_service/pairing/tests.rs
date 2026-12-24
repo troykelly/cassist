@@ -57,6 +57,15 @@ impl Fixture {
         PrivatePkcs8KeyDer::from(self.key.clone()).into()
     }
 
+    /// Without a listener.
+    pub(in crate::lan_service) fn state(&self) -> State {
+        let address = self.address();
+        let origin = format!("https://{address}");
+        let (identity, _) =
+            Identity::configure(address, &origin, self.leaf.clone(), &self.key()).unwrap();
+        open_at(identity, &origin, self.directory(), given(None)).unwrap()
+    }
+
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
     fn start(&self) -> Result<LocalService, PairingStartError> {

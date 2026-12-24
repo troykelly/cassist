@@ -144,6 +144,22 @@ fn is_connected(card: &Card, sender: IpAddr) -> bool {
     })
 }
 
+/// Whether a public IPv4 address keeps out neighbours who would otherwise be let in.
+pub(super) fn shuts_out_neighbours(cards: &Cards) -> bool {
+    let is_global = |address: IpAddr| match address {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(v6) => !v6.is_unique_local() && !v6.is_unicast_link_local(),
+    };
+    let mut local = cards.iter().flat_map(|cards| cards.iter());
+    local.any(|card| {
+        let mut networks = card.networks.iter();
+        card.local
+            && has_public_v4(card)
+            && card.addresses.iter().any(|own| is_private(own.address))
+            && networks.any(|network| is_global(network.address) && network.length >= 64)
+    })
+}
+
 /// Some servers have it as a single address, so without a network.
 fn has_public_v4(card: &Card) -> bool {
     let addresses = card.addresses.iter().map(|own| own.address);

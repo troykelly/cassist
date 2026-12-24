@@ -3,6 +3,7 @@
 //!
 //! See `docs/local-player.md`. Output is not synchronised with any broadcast.
 
+mod addresses;
 mod audio;
 mod backup;
 mod capabilities;
@@ -284,11 +285,20 @@ fn lan_options(
 }
 
 fn lan_address(value: &OsStr) -> Result<SocketAddr, &'static str> {
-    let address = value
-        .to_str()
-        .and_then(|value| value.parse().ok())
-        .ok_or("lan_address_invalid")?;
+    let address = value.to_str().and_then(|value| value.parse().ok());
+    let address: SocketAddr = address.ok_or("lan_address_invalid")?;
+    if address.ip().is_unspecified() {
+        return listens_everywhere(address);
+    }
     private_address(address)
+}
+
+/// All addresses of this computer. The service then lets in only who is at home.
+fn listens_everywhere(address: SocketAddr) -> Result<SocketAddr, &'static str> {
+    match address.port() {
+        ..1024 => Err("lan_port_refused"),
+        _ => Ok(address),
+    }
 }
 
 /// One address that the LAN service can listen on, and that a certificate can
@@ -410,6 +420,8 @@ mod tests {
             "127.0.0.1:8443",
             "[fd00::1]:8443",
             "[::1]:8443",
+            "[::]:8443",
+            "0.0.0.0:8443",
         ] {
             assert_eq!(
                 lan(&["--state", "/state", "--lan-address", address]),
@@ -446,8 +458,8 @@ mod tests {
             ("192.168.001.20:8443", "lan_address_invalid"),
             ("player.invalid:8443", "lan_address_invalid"),
             ("fd00::1:8443", "lan_address_invalid"),
-            ("0.0.0.0:8443", "lan_address_not_private"),
-            ("[::]:8443", "lan_address_not_private"),
+            ("[::]:443", "lan_port_refused"),
+            ("0.0.0.0:0", "lan_port_refused"),
             ("192.0.2.1:8443", "lan_address_not_private"),
             ("224.0.0.1:8443", "lan_address_not_private"),
             ("255.255.255.255:8443", "lan_address_not_private"),

@@ -710,6 +710,12 @@ fn seal(body: &[u8]) -> Zeroizing<Vec<u8>> {
     bytes
 }
 
+/// The origin in it, unchecked.
+pub(super) fn origin(bytes: &[u8]) -> Option<String> {
+    let Envelope { body, .. }: Envelope<'_> = serde_json::from_slice(bytes).ok()?;
+    Some(body.origin.to_owned())
+}
+
 /// Only the grant of each record, unchecked.
 pub(super) fn grants(bytes: &[u8]) -> Option<Vec<String>> {
     let Envelope { body, .. }: Envelope<'_> = serde_json::from_slice(bytes).ok()?;

@@ -1938,6 +1938,11 @@ mod durable {
         Some(grants)
     }
 
+    /// Where a store was last found. `None` if it cannot be read.
+    pub(crate) fn stored_origin(bytes: &[u8]) -> Option<String> {
+        persist::origin(bytes)
+    }
+
     /// Reads what a store has saved, for example from a backup. Returns the
     /// controllers, newest first, also expired ones, and the latest time that it
     /// names. Fails if it is damaged or belongs to another `pin`.
@@ -2082,7 +2087,7 @@ mod durable {
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) use durable::{check_stored, stored_grants};
+pub(crate) use durable::{check_stored, stored_grants, stored_origin};
 #[cfg(target_os = "linux")]
 pub use durable::{
     PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,

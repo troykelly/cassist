@@ -7,28 +7,32 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
+    addresses,
     audio::{self, try_limits, try_limits_again, Helpers, Limits, Trial},
     backup::{spool, Archive},
-    identity::{self, Access, Folder},
+    identity::{self, Access, Folder, When},
     protocol::{LanAnswer, LanReport, LastBackup, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
     LanListener, LanOptions,
 };
 use crate::{
+    cards::{self, Cards},
     lan::{
         AccessList, ClockSample, GrantId, PairedController, PairingError, Permission, RedeemError,
         GRANT_SECS, MAX_PAIRINGS,
     },
     lan_service::{
-        LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
-        PlayerLink, RevocationSave, WebName,
+        Everywhere, LocalService, PairingHealth, PairingRevocation, PairingShutdownError,
+        PairingStartError, PlayerLink, RevocationSave, WebName,
     },
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use socket2::{Domain, Socket, Type};
 use std::{
+    convert::Infallible,
     fs::File,
     io::{self, Write},
-    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     pin::pin,
@@ -39,7 +43,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{oneshot, Semaphore},
+    sync::{oneshot, watch, Semaphore},
     time::{sleep, timeout, Instant},
 };
 use zeroize::Zeroizing;
@@ -52,6 +56,10 @@ const PORT_IN_USE: &str = "lan_port_in_use";
 const LISTENER_FAILED: &str = "lan_listener_failed";
 /// Also a note in the list of pairings.
 const ADDRESS_CHANGED: &str = "address_changed";
+/// No device could reach it at an address that stays.
+const NO_PRIVATE_ADDRESS: &str = "no_private_address";
+const PUBLIC_CARD: &str = "This computer has a public address, so devices with only a public \
+                           IPv6 address are not let in.";
 const NOT_PROTECTED: &str = "lan_process_not_protected";
 const HELPERS_NOT_PROTECTED: &str = "lan_helpers_not_protected";
 /// The same, but a key lies open, so `ffmpeg` keeps them and no music plays.
@@ -314,6 +322,11 @@ pub(super) struct Lan {
     /// service.
     web: Arc<WebName>,
     clock: Arc<Mutex<Clock>>,
+    certifying: tokio::sync::Mutex<()>,
+    /// The address that new devices got last, also while it is away.
+    last_own: Arc<Mutex<Option<IpAddr>>>,
+    /// Only if it listens on all addresses, and then for every start.
+    cards: OnceLock<watch::Receiver<Cards>>,
 }
 
 type Claimed = Result<Arc<Folder>, &'static str>;
@@ -335,7 +348,6 @@ struct Running {
     service: Arc<LocalService>,
     /// Keeps other players away from the key.
     folder: Arc<Folder>,
-    origin: String,
 }
 
 impl Running {
@@ -518,7 +530,15 @@ impl Lan {
             phase: Mutex::new(Phase::Starting),
             web: Arc::default(),
             clock: Arc::default(),
+            certifying: tokio::sync::Mutex::default(),
+            last_own: Arc::default(),
+            cards: OnceLock::new(),
         }
+    }
+
+    fn cards(&self) -> &watch::Receiver<Cards> {
+        let runtime = tokio::runtime::Handle::current();
+        self.cards.get_or_init(|| cards::watch(&runtime))
     }
 
     /// Opens the state folder and closes it behind itself. Call this once, before
@@ -826,7 +846,7 @@ impl Lan {
         let (ask, mut asked) = oneshot::channel::<mpsc::Sender<io::Result<TcpListener>>>();
         let listener = move || {
             if !passed {
-                return TcpListener::bind(address);
+                return bind(address);
             }
             let gone = || io::Error::other("the player is shutting down");
             let (give, given) = mpsc::channel();
@@ -840,18 +860,21 @@ impl Lan {
         let player = Arc::clone(player);
         let web = Arc::clone(&self.web);
         let (clock, settled) = (Arc::clone(&self.clock), self.timing.settled);
+        let everywhere = address.ip().is_unspecified();
+        let cards = everywhere.then(|| self.cards().clone());
+        let last_own = Arc::clone(&self.last_own);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // Before the store saves the address. It may be mistyped, or systemd
             // can listen on one that this computer lacks. The installed service cannot
             // tell: there, only the installer looks, at `lan on` and in its `status`.
-            if is_ours(address.ip()) == Some(false) {
+            if !everywhere && is_ours(address.ip()) == Some(false) {
                 return Err(ADDRESS_MISSING);
             }
             // Nor may a start that finds the port in use change what is stored.
             // The port is taken for good only once the disk has answered.
             if !passed {
-                let free = TcpListener::bind(address).map(drop);
+                let free = bind(address).map(drop);
                 free.map_err(|error| start_category(&error.into()))?;
             }
             let listener = |moved: Option<u32>| {
@@ -869,10 +892,27 @@ impl Lan {
                 let mut clock = lock(&clock);
                 clock.look(now, (system.up)()) < settled && clock.has_jumped
             };
-            if is_unsettled && folder.has_ended(address.ip(), now) {
+            // With all addresses, any of them will do for the first certificate. Keep the
+            // one that is there.
+            let own = cards.as_ref().map(|cards| {
+                let certified = folder.certified_address();
+                let mut last = lock(&last_own);
+                let stored = || Some(folder.earlier_origin()?.ip());
+                let before = last.or_else(stored).or(certified);
+                let own = addresses::own(&cards.borrow(), before);
+                *last = own.or(before);
+                let first = certified.or(own).unwrap_or(Ipv6Addr::LOCALHOST.into());
+                (cards.clone(), own, first)
+            });
+            let certified = own.as_ref().map_or(address.ip(), |(_, _, first)| *first);
+            if is_unsettled && folder.has_ended(certified, now) {
                 return Err(CLOCK_WRONG);
             }
-            open(folder, address, system.now, &player, web, listener, &log)
+            let address = SocketAddr::new(certified, address.port());
+            let own = own.map(|(cards, own, _)| (cards, own));
+            open(
+                folder, address, own, system.now, &player, web, listener, &log,
+            )
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -908,7 +948,8 @@ impl Lan {
             // The clock was changed after the certificate was made.
             () = service.certificate_unfit() => CLOCK_WRONG,
             () = self.opened_again() => STATE_OPENED,
-            category = self.keep_certificate(&service, folder) => category,
+            category = self.keep_certificate(&service, Arc::clone(&folder)) => category,
+            never = self.follow_cards(&service, folder) => match never {},
         };
         drop(service);
         let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(category));
@@ -952,9 +993,22 @@ impl Lan {
             if steady < needed || !Folder::is_due(service.certificate_validity(), now) {
                 continue;
             }
-            let (folder, address) = (Arc::clone(&folder), service.local_addr().ip());
-            let loaded = on_a_thread(move || folder.renew(address, now)).await;
-            let failed = match loaded {
+            let (address, validity) = service.own_certificate();
+            let is_everywhere = service.local_addr().ip().is_unspecified();
+            if is_everywhere && !Folder::is_due(validity, now) {
+                let failed = self
+                    .certify_all(service, &folder, When::Renewal)
+                    .await
+                    .err();
+                if let Some(category) = failed.filter(|_| said != failed) {
+                    self.log.say(category);
+                }
+                said = failed;
+                continue;
+            }
+            let own = Arc::clone(&folder);
+            let loaded = on_a_thread(move || own.renew(address, now)).await;
+            let mut failed = match loaded {
                 Ok(Ok(leaf)) => {
                     let shown = service.renew_certificate(leaf.into());
                     shown.is_err().then_some(UNAVAILABLE)
@@ -962,11 +1016,89 @@ impl Lan {
                 Ok(Err(error)) => Some(error.category()),
                 Err(error) => Some(error.category()),
             };
+            if is_everywhere {
+                let others = self.certify_all(service, &folder, When::Renewal).await;
+                failed = failed.or(others.err());
+            }
             if let Some(category) = failed.filter(|_| said != failed) {
                 self.log.say(category);
             }
             said = failed;
         }
+    }
+
+    /// Answers to the addresses that this computer has now, as they come and go.
+    async fn follow_cards(&self, service: &LocalService, folder: Arc<Folder>) -> Infallible {
+        if !service.local_addr().ip().is_unspecified() {
+            std::future::pending::<()>().await;
+        }
+        let mut cards = self.cards().clone();
+        let (mut said, mut is_told) = (None, false);
+        loop {
+            // Marks this list as seen, so a change from here on is noticed.
+            let shuts_out = LocalService::shuts_out_neighbours(&cards.borrow_and_update());
+            if shuts_out && !is_told {
+                let _ = self.log.0.try_send(Line::Text(PUBLIC_CARD.into()));
+            }
+            is_told = shuts_out;
+            let failed = self.certify_all(service, &folder, When::Change).await.err();
+            if let Some(category) = failed.filter(|_| said != failed) {
+                self.log.say(category);
+            }
+            said = failed;
+            let changed = async {
+                // The reader ends only with the player.
+                if cards.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            match failed {
+                Some(_) => drop(timeout(self.timing.look_again, changed).await),
+                None => changed.await,
+            }
+        }
+    }
+
+    /// Shows a certificate at each present address, and at no other one.
+    async fn certify_all(
+        &self,
+        service: &LocalService,
+        folder: &Arc<Folder>,
+        when: When,
+    ) -> Result<(), &'static str> {
+        let _one_at_a_time = self.certifying.lock().await;
+        let cards = self.cards().borrow().clone();
+        let wanted = addresses::wanted(&cards);
+        let before = *lock(&self.last_own);
+        let own = addresses::own(&cards, before);
+        let shown = service.shown();
+        // What is gone goes at once, whatever the disk does.
+        let mut still = shown.clone();
+        still.retain(|(address, _)| wanted.iter().any(|wanted| wanted.address == *address));
+        let is_same = still.len() == wanted.len() && shown.len() == wanted.len();
+        if is_same && when == When::Change && own == service.handoff_address() {
+            return Ok(());
+        }
+        let has = |own: &IpAddr| still.iter().any(|(address, _)| address == own);
+        let known = own.filter(has);
+        service.show(still, known).map_err(|_| UNAVAILABLE)?;
+
+        let (folder, now) = (Arc::clone(folder), (self.system.now)().unwrap_or(0));
+        let made = on_a_thread(move || folder.certify_all(&wanted, &shown, when, now)).await;
+        let (leaves, failed) = made
+            .map_err(NoAnswer::category)?
+            .map_err(identity::Error::category)?;
+        service.show(leaves, own).map_err(|_| UNAVAILABLE)?;
+        if own.is_some() {
+            *lock(&self.last_own) = own;
+            // Paired devices look for the earlier one.
+            let paired = service.last_pairing_number().unwrap_or(0);
+            if before.is_some() && own != before && paired > 0 {
+                self.moved_with.store(paired, Ordering::Relaxed);
+                self.log.say(ADDRESS_CHANGED);
+            }
+        }
+        failed.map_or(Ok(()), |error| Err(error.category()))
     }
 
     /// Waits until somebody opens the closed state folder. Closing it again would
@@ -1062,6 +1194,9 @@ impl Lan {
             Source::Passed(listener) => listener.local_addr().ok(),
             Source::Unusable(_) => None,
         };
+        let mut address = known
+            .filter(|address| !address.ip().is_unspecified())
+            .map(|address| format!("https://{address}"));
         let mut fingerprint = None;
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
@@ -1070,6 +1205,7 @@ impl Lan {
                 Some(category) => ("failed", Some(category.to_owned())),
                 None => {
                     fingerprint = running.service.certificate_fingerprint();
+                    address = running.service.handoff_origin();
                     ("running", None)
                 }
             },
@@ -1081,7 +1217,7 @@ impl Lan {
                 .filter(|_| reason.as_deref() == Some("state_directory_unclear"))
                 .map(|program| program.to_string()),
             reason,
-            address: known.map(|address| format!("https://{address}")),
+            address,
             fingerprint,
             last_backup: None,
         })
@@ -1128,6 +1264,9 @@ impl Lan {
         if service.paired_controllers().map_err(refusal)?.len() >= MAX_PAIRINGS {
             return Err("pairing_no_place".into());
         }
+        if service.handoff_origin().is_none() {
+            return Err(NO_PRIVATE_ADDRESS.into());
+        }
         let new_key = service.last_pairing_number().map_err(refusal)? == 0;
         let permission = if view_only {
             Permission::Read
@@ -1141,7 +1280,7 @@ impl Lan {
         let code = PairCode::new(code).ok_or(Refusal::failed(UNAVAILABLE))?;
         *self.latest_code() = Some(handoff.id);
         Ok(LanAnswer::Pair {
-            address: running.origin.clone(),
+            address: handoff.origin,
             code,
             expires_in_seconds: GRANT_SECS,
             new_key,
@@ -1473,9 +1612,14 @@ fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
 
 /// Opens the key and the store, and starts the service. Blocks on the disk,
 /// without a limit.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each has its own type and meaning"
+)]
 fn open(
     folder: Arc<Folder>,
     address: SocketAddr,
+    everywhere: Option<(watch::Receiver<Cards>, Option<IpAddr>)>,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
     web: Arc<WebName>,
@@ -1493,23 +1637,63 @@ fn open(
         log.say(error.category());
     }
     let pairings = folder.pairings().map_err(identity::Error::category)?;
-    let origin = format!("https://{address}");
-    let service = LocalService::start_stored(
-        address,
-        &origin,
-        identity.leaf.clone(),
-        identity.key().clone_key(),
-        pairings,
-        Some(player),
-        web,
-        listener,
-    )
-    .map_err(|error| start_category(&error))?;
+    let (leaf, key) = (identity.leaf.clone(), identity.key().clone_key());
+    let origin = |address| format!("https://{address}");
+    let service = match everywhere {
+        None => LocalService::start_stored(
+            address,
+            &origin(address),
+            leaf,
+            key,
+            pairings,
+            Some(player),
+            web,
+            listener,
+        ),
+        Some((cards, own)) => {
+            let wanted = addresses::wanted(&cards.borrow());
+            // The network can change at any moment, also between two looks at it.
+            let own = own.filter(|own| wanted.iter().any(|wanted| wanted.address == *own));
+            let (leaves, failed) = folder
+                .certify_all(&wanted, &Vec::new(), When::Start, now)
+                .map_err(identity::Error::category)?;
+            if let Some(error) = failed {
+                log.say(error.category());
+            }
+            let everywhere = Everywhere {
+                cards,
+                certified: address,
+                leaves,
+                own,
+                // At a start without a network, the one from before stays.
+                origin: origin(match own {
+                    Some(own) => SocketAddr::new(own, address.port()),
+                    None => folder.earlier_origin().unwrap_or(address),
+                }),
+            };
+            let player = Some(player);
+            LocalService::start_everywhere(everywhere, leaf, key, pairings, player, web, listener)
+        }
+    };
     Ok(Running {
-        service: Arc::new(service),
+        service: Arc::new(service.map_err(|error| start_category(&error))?),
         folder,
-        origin,
     })
+}
+
+/// `[::]` also takes IPv4. Without IPv6 in the kernel, that is all there is.
+fn bind(address: SocketAddr) -> io::Result<TcpListener> {
+    if address.ip() != IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+        return TcpListener::bind(address);
+    }
+    let Ok(socket) = Socket::new(Domain::IPV6, Type::STREAM, None) else {
+        return TcpListener::bind((Ipv4Addr::UNSPECIFIED, address.port()));
+    };
+    socket.set_only_v6(false)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(512)?;
+    Ok(socket.into())
 }
 
 fn start_category(error: &PairingStartError) -> &'static str {

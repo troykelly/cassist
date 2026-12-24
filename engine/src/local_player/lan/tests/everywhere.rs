@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The service on every address, with a made-up list of cards. Only this computer itself
+//! connects here, so who is refused is tested elsewhere.
+use super::*;
+use crate::cards::{Address, Card, Network};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::CertificateDer,
+};
+
+fn cards(addresses: &[(&str, bool)]) -> Cards {
+    let addresses = addresses.iter().map(|(address, temporary)| Address {
+        address: address.parse().unwrap(),
+        length: 24,
+        temporary: *temporary,
+        deprecated: false,
+        up: 1,
+    });
+    let card = Card {
+        index: 2,
+        name: "eth0".into(),
+        local: true,
+        up: 1,
+        addresses: addresses.collect(),
+        networks: vec![Network {
+            address: [192, 168, 1, 0].into(),
+            length: 24,
+        }],
+    };
+    Some([card].into())
+}
+
+/// Listens on every address, and gets the list of cards from the test.
+fn everywhere(home: &Home, first: Cards) -> (Arc<Lan>, watch::Sender<Cards>) {
+    let lan = home.lan(Source::Passed(home.held.try_clone().unwrap()), QUICK);
+    let (tell, cards) = watch::channel(first);
+    assert!(lan.cards.set(cards).is_ok());
+    (lan, tell)
+}
+
+fn home() -> Arc<Home> {
+    let mut home = Home::new();
+    home.held = bind("[::]:0".parse().unwrap()).unwrap();
+    Arc::new(home)
+}
+
+/// Accepts everything, as the tests look at the certificate themselves.
+#[derive(Debug)]
+struct Anything;
+
+impl ServerCertVerifier for Anything {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+}
+
+/// The certificate at this address, and the status of a request with this `Host` and token.
+fn visit(
+    at: SocketAddr,
+    name: &str,
+    host: &str,
+    token: &str,
+) -> io::Result<(CertificateDer<'static>, u16)> {
+    #[allow(deprecated, reason = "match the service's classical provider")]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Anything))
+        .with_no_client_auth();
+    let name = ServerName::try_from(name.to_owned()).unwrap();
+    let client = ClientConnection::new(Arc::new(config), name).unwrap();
+    let socket = TcpStream::connect(at)?;
+    socket.set_read_timeout(Some(LONG))?;
+    let mut tls = StreamOwned::new(client, socket);
+    let text = format!(
+        "GET /v1/capabilities HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\r\n"
+    );
+    tls.write_all(text.as_bytes())?;
+    let mut response = String::new();
+    tls.read_to_string(&mut response)?;
+    let leaf = tls.conn.peer_certificates().unwrap()[0].clone();
+    let status = response.split(' ').nth(1).unwrap().parse().unwrap();
+    Ok((leaf, status))
+}
+
+fn names(leaf: &CertificateDer<'_>, address: &str) -> bool {
+    let name = ServerName::try_from(address.to_owned()).unwrap();
+    let leaf = webpki::EndEntityCert::try_from(leaf).unwrap();
+    leaf.verify_is_valid_for_subject_name(&name).is_ok()
+}
+
+const NOBODY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const UNKNOWN_TOKEN: u16 = 401;
+const WRONG_HOST: u16 = 400;
+
+#[test]
+fn every_address_has_its_own_certificate_and_follows_the_network() {
+    let home = home();
+    let port = home.address().port();
+    block_on(async {
+        let first = cards(&[("192.168.1.20", false), ("2001:db8::9", true)]);
+        let (lan, tell) = everywhere(&home, first);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let origin = format!("https://192.168.1.20:{port}");
+            let code = seen(&lan.pair(false));
+            assert_eq!(code["lan"]["pair"]["address"], origin);
+            assert_eq!(decoded(&code)["origin"], origin);
+            assert_eq!(lan.report().unwrap().address.unwrap(), origin);
+
+            let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+            let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+            let hosts = [
+                (format!("127.0.0.1:{port}"), UNKNOWN_TOKEN),
+                (format!("192.168.1.20:{port}"), UNKNOWN_TOKEN),
+                (format!("[2001:db8::9]:{port}"), UNKNOWN_TOKEN),
+                (format!("[2001:DB8::9]:{port}"), WRONG_HOST),
+                (format!("[2001:db8:0::9]:{port}"), WRONG_HOST),
+                (format!("[fe80::1]:{port}"), WRONG_HOST),
+                (format!("192.168.1.21:{port}"), WRONG_HOST),
+                ("192.168.1.20".to_owned(), WRONG_HOST),
+                (format!("[::]:{port}"), WRONG_HOST),
+                (format!("[::ffff:192.168.1.20]:{port}"), WRONG_HOST),
+            ];
+            aside(move || {
+                for (host, expected) in hosts {
+                    let (leaf, status) = visit(v4, "127.0.0.1", &host, NOBODY).unwrap();
+                    assert_eq!(status, expected, "{host}");
+                    assert!(names(&leaf, "127.0.0.1"));
+                    assert!(!names(&leaf, "::1") && !names(&leaf, "192.168.1.20"));
+                }
+                let (leaf, status) = visit(v6, "::1", &format!("[::1]:{port}"), NOBODY).unwrap();
+                assert_eq!(status, UNKNOWN_TOKEN);
+                assert!(names(&leaf, "::1") && !names(&leaf, "127.0.0.1"));
+                // Any other name ends the handshake.
+                let host = format!("127.0.0.1:{port}");
+                assert!(visit(v4, "other.example.com", &host, NOBODY).is_err());
+            })
+            .await;
+
+            let before = service(&lan);
+            let leaf = |lan: &Lan, address: &str| {
+                let shown = service(lan).shown();
+                let address: IpAddr = address.parse().unwrap();
+                shown.into_iter().find(|(own, _)| *own == address)
+            };
+            let kept = leaf(&lan, "192.168.1.20");
+            // One address goes, another comes. The one for new devices stays.
+            tell.send_replace(cards(&[("10.0.0.7", false), ("192.168.1.20", false)]));
+            until("the new address", || leaf(&lan, "10.0.0.7").is_some()).await;
+            assert!(leaf(&lan, "2001:db8::9").is_none());
+            assert_eq!(leaf(&lan, "192.168.1.20"), kept);
+            assert_eq!(lan.report().unwrap().address.unwrap(), origin);
+            // Also after a short time without any network.
+            tell.send_replace(cards(&[]));
+            until("no address", || lan.report().unwrap().address.is_none()).await;
+            tell.send_replace(cards(&[("10.0.0.7", false), ("192.168.1.20", false)]));
+            until("the address from before", || {
+                lan.report().unwrap().address.as_deref() == Some(&*origin)
+            })
+            .await;
+            assert_eq!(leaf(&lan, "192.168.1.20"), kept);
+            // Until it goes for good.
+            tell.send_replace(cards(&[("10.0.0.7", false)]));
+            let moved = format!("https://10.0.0.7:{port}");
+            until("another one for new devices", || {
+                lan.report().unwrap().address.as_deref() == Some(&*moved)
+            })
+            .await;
+            assert_eq!(decoded(&seen(&lan.pair(false)))["origin"], moved);
+            // Without a private address, nobody new can be paired, and the rest goes on.
+            tell.send_replace(cards(&[("2001:db8::9", false)]));
+            until("no address for new devices", || {
+                lan.report().unwrap().address.is_none()
+            })
+            .await;
+            assert_eq!(
+                seen(&lan.pair(false)),
+                json!({"error": "no_private_address"})
+            );
+            assert_eq!(state(&lan), "running");
+            assert!(
+                Arc::ptr_eq(&before, &service(&lan)),
+                "it was never restarted"
+            );
+            // It comes back with the certificate that it had.
+            tell.send_replace(cards(&[("192.168.1.20", false)]));
+            until("the first address", || leaf(&lan, "192.168.1.20").is_some()).await;
+            assert_eq!(leaf(&lan, "192.168.1.20"), kept);
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_restart_shows_the_same_certificates_and_forgets_temporary_ones() {
+    let home = home();
+    block_on(async {
+        let mut shown = Vec::new();
+        for _ in 0..2 {
+            let list = cards(&[("192.168.1.20", false), ("2001:db8::9", true)]);
+            let (lan, _tell) = everywhere(&home, list);
+            with_running(&lan, async {
+                until_running(&lan).await;
+                until("a visit", || service(&lan).shown().len() == 4).await;
+                shown.push(service(&lan).shown());
+            })
+            .await;
+        }
+        let of = |shown: &[(IpAddr, CertificateDer<'static>)], address: &str| {
+            let address: IpAddr = address.parse().unwrap();
+            let mut shown = shown.iter();
+            shown.find(|(own, _)| *own == address).unwrap().1.clone()
+        };
+        for address in ["127.0.0.1", "::1", "192.168.1.20"] {
+            assert_eq!(of(&shown[0], address), of(&shown[1], address), "{address}");
+        }
+        assert_ne!(of(&shown[0], "2001:db8::9"), of(&shown[1], "2001:db8::9"));
+    });
+}
+
+/// From a player that listened on one address.
+#[test]
+fn a_paired_device_stays_paired_when_the_service_opens_all_addresses() {
+    let one = Arc::new(Home::new());
+    let port = one.address().port();
+    let token = block_on(async {
+        let lan = one.lan(one.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            paired_device(&one, &lan, false).await
+        })
+        .await
+    });
+    let mut one = Arc::into_inner(one).expect("nobody else has it");
+    let certificate = fs::read(one.path("identity/certificate.der")).unwrap();
+    // Closes the old one first.
+    one.held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    one.held = bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)).unwrap();
+    block_on(async {
+        let (lan, _tell) = everywhere(&one, cards(&[("192.168.1.20", false)]));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let shown = service(&lan).shown();
+            let old = shown.iter().find(|(address, _)| address.is_ipv4()).unwrap();
+            assert_eq!(
+                old.1.as_ref(),
+                certificate,
+                "the same certificate as before"
+            );
+            let at = SocketAddr::from(([127, 0, 0, 1], port));
+            let host = format!("127.0.0.1:{port}");
+            let visited = aside(move || visit(at, "127.0.0.1", &host, &token)).await;
+            assert_eq!(visited.unwrap().1, 200);
+            // The code from before named 127.0.0.1, which is only for this computer now.
+            assert_eq!(health(&lan), json!(["address_changed"]));
+            assert_eq!(numbers(&lan), [1]);
+        })
+        .await;
+    });
+}
+
+/// With the real list of cards.
+#[test]
+fn this_computer_gets_in_by_what_the_kernel_says() {
+    let home = home();
+    let port = home.address().port();
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            assert!(lan.cards().borrow().is_some());
+            let at = SocketAddr::from(([127, 0, 0, 1], port));
+            let host = format!("127.0.0.1:{port}");
+            let visited = aside(move || visit(at, "127.0.0.1", &host, NOBODY)).await;
+            assert_eq!(visited.unwrap().1, UNKNOWN_TOKEN);
+        })
+        .await;
+    });
+}
+
+fn shell(script: &str) -> String {
+    let output = std::process::Command::new("sh")
+        .args(["-ec", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Another computer, reached by a cable. Run this alone: `unshare -Urn` around the test
+/// program, with `everywhere::another_computer --ignored`.
+#[test]
+#[ignore = "needs a network namespace, and the right to change it"]
+fn another_computer_gets_in_only_from_home() {
+    let mut other = std::process::Command::new("unshare")
+        .args(["-n", "sleep", "300"])
+        .spawn()
+        .unwrap();
+    let there = format!("nsenter -t {} -n", other.id());
+    std::thread::sleep(Duration::from_millis(500));
+    shell(&format!(
+        "ip link set lo up
+         ip link add name home-a type veth peer name home-b netns {}
+         {there} ip link set lo up
+         for at in 192.168.7.1/24 fd07::1/64 2001:db8:7::1/64 203.0.113.1/24; do
+             ip addr add $at dev home-a nodad; done
+         for at in 192.168.7.2/24 fd07::2/64 2001:db8:7::2/64 203.0.113.2/24; do
+             {there} ip addr add $at dev home-b nodad; done
+         {there} ip addr add 10.9.9.9/32 dev lo
+         ip link set home-a up
+         {there} ip link set home-b up
+         ip route add 10.9.9.9/32 via 192.168.7.2",
+        other.id()
+    ));
+    std::thread::sleep(Duration::from_secs(2));
+
+    let with = |own: &[(&str, u8)]| {
+        let mut card = cards(&[]).unwrap()[0].clone();
+        card.networks.clear();
+        for (address, length) in own {
+            let address: IpAddr = address.parse().unwrap();
+            card.addresses.push(Address {
+                address,
+                length: *length,
+                temporary: false,
+                deprecated: false,
+                up: 1,
+            });
+            // All of them end in ::1 or .1 here.
+            let network = match address {
+                IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) - 1).into()),
+                IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) - 1).into()),
+            };
+            card.networks.push(Network {
+                address: network,
+                length: *length,
+            });
+        }
+        Some([card].into())
+    };
+    let private = [("192.168.7.1", 24), ("fd07::1", 64), ("2001:db8:7::1", 64)];
+    let public = [&private[..], &[("203.0.113.1", 24)]].concat();
+
+    let home = home();
+    let port = home.address().port();
+    // The status of an answer, or 000 without one.
+    let visit = move |to: &str, from: &str| {
+        shell(&format!(
+            "{there} curl -gsk -m 5 -o /dev/null -w '%{{http_code}}' --interface {from} \
+             -H 'Authorization: Bearer {NOBODY}' https://{to}:{port}/v1/capabilities || true"
+        ))
+    };
+    block_on(async {
+        let (lan, tell) = everywhere(&home, with(&private));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            until("all addresses", || service(&lan).shown().len() == 5).await;
+            let visit = Arc::new(visit);
+            let expect = async |cases: &'static [(&str, &str, &str)]| {
+                let visit = Arc::clone(&visit);
+                aside(move || {
+                    for (to, from, status) in cases {
+                        assert_eq!(visit(to, from), *status, "{from} to {to}");
+                    }
+                })
+                .await;
+            };
+            expect(&[
+                ("192.168.7.1", "192.168.7.2", "401"),
+                ("[fd07::1]", "fd07::2", "401"),
+                ("[2001:db8:7::1]", "2001:db8:7::2", "401"),
+                // Behind a router, and by public IPv4.
+                ("192.168.7.1", "10.9.9.9", "000"),
+                ("203.0.113.1", "203.0.113.2", "000"),
+            ])
+            .await;
+            // It is the same computer with a public address: a rented server.
+            tell.send_replace(with(&public));
+            expect(&[
+                ("192.168.7.1", "192.168.7.2", "401"),
+                ("[fd07::1]", "fd07::2", "401"),
+                ("[2001:db8:7::1]", "2001:db8:7::2", "000"),
+                ("203.0.113.1", "203.0.113.2", "000"),
+            ])
+            .await;
+            // Nothing is known: nobody.
+            tell.send_replace(None);
+            expect(&[
+                ("192.168.7.1", "192.168.7.2", "000"),
+                ("[fd07::1]", "fd07::2", "000"),
+            ])
+            .await;
+        })
+        .await;
+    });
+    let _ = other.kill();
+    let _ = other.wait();
+}

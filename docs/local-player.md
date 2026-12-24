@@ -132,6 +132,11 @@ Other programs cannot use that card while the player plays.
 If you used `default` or a sound server until now,
 [network control goes off with this version](#if-you-used-default-or-a-sound-server).
 
+With `[::]:8443` instead, the player listens on all addresses of this computer and follows
+them when they change. It then lets in only this computer and devices in your home network
+([who counts](../engine/lan-service.md#on-every-address)). It must run in the computer's own
+network, not in that of a container.
+
 Use this computer's own private address, and a port from 1024 up. `ip -4 address` lists
 its addresses.
 
