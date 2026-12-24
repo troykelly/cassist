@@ -1,0 +1,118 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- A browser as sender and as listener. Its settings are in the part of the URL after #. -->
+<meta charset="utf-8">
+<title>WebRTC lab</title>
+<script>
+'use strict';
+const settings = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+const report = {agent: navigator.userAgent, secure: isSecureContext};
+const wait = ms => new Promise(done => setTimeout(done, ms));
+
+async function connect(peer, url, stereo) {
+  const offer = await peer.createOffer();
+  // A browser decodes to mono unless its own offer says otherwise (RFC 7587, 7.1).
+  if (stereo) offer.sdp = offer.sdp.replace('useinbandfec=1', 'useinbandfec=1;stereo=1');
+  await peer.setLocalDescription(offer);
+  await new Promise(done => {
+    if (peer.iceGatheringState === 'complete') done();
+    peer.onicegatheringstatechange = () => peer.iceGatheringState === 'complete' && done();
+  });
+  const reply = await fetch(url, {
+    method: 'POST', body: peer.localDescription.sdp,
+    headers: {'Content-Type': 'application/sdp', Authorization: `Bearer ${settings.token}`},
+  });
+  if (reply.status !== 201) throw new Error(`${reply.status}`);
+  let answer = await reply.text();
+  // Through the relay that loses packets.
+  const relay = settings.relays?.[new URL(url).port];
+  if (relay) answer = answer.replace(/(a=candidate:.* udp \d+ [\d.]+ )\d+/g, `$1${relay}`);
+  await peer.setRemoteDescription({type: 'answer', sdp: answer});
+  await new Promise((done, fail) => {
+    const look = () => {
+      if (peer.connectionState === 'connected') done();
+      if (peer.connectionState === 'failed') fail(new Error('connection failed'));
+    };
+    peer.onconnectionstatechange = look;
+    look();
+  });
+  return {session: new URL(reply.headers.get('Location'), url).href, answer};
+}
+
+async function stats(peer, type) {
+  const all = [...(await peer.getStats()).values()];
+  const pair = all.find(one => one.type === 'transport');
+  return {rtp: all.find(one => one.type === type), srtp: pair?.srtpCipher, dtls: pair?.dtlsCipher,
+    tls: pair?.tlsVersion, remote: all.find(one => one.type.startsWith('remote-'))};
+}
+
+// The strongest pitch of each channel, and how much stronger it is than that of the other one.
+function pitches(analysers, rate) {
+  return analysers.map(analyser => {
+    const bins = new Float32Array(analyser.frequencyBinCount);
+    analyser.getFloatFrequencyData(bins);
+    const at = hz => bins[Math.round(hz * analyser.fftSize / rate)];
+    return {peak: bins.indexOf(Math.max(...bins)) * rate / analyser.fftSize, at440: at(440), at1000: at(1000)};
+  });
+}
+
+async function listen() {
+  const context = new AudioContext({sampleRate: 48000});
+  await context.resume();
+  const peer = new RTCPeerConnection();
+  peer.addTransceiver('audio', {direction: 'recvonly'});
+  const track = new Promise(done => { peer.ontrack = event => done(event); });
+  const {session, answer} = await connect(peer, settings.whep, true);
+  const {receiver, streams} = await track;
+  // Chromium gives sound to Web Audio only if an element plays the stream too.
+  const player = new Audio();
+  player.srcObject = streams[0] ?? new MediaStream([receiver.track]);
+  player.muted = true;
+  await player.play();
+  const splitter = context.createChannelSplitter(2);
+  context.createMediaStreamSource(player.srcObject).connect(splitter);
+  const analysers = [0, 1].map(channel => {
+    const analyser = new AnalyserNode(context, {fftSize: 8192});
+    splitter.connect(analyser, channel);
+    return analyser;
+  });
+  await wait(settings.seconds * 1000);
+  report.listen = {
+    pitches: pitches(analysers, context.sampleRate),
+    stats: await stats(peer, 'inbound-rtp'),
+    // When the browser plays which time stamp, by its own words.
+    sources: receiver.getSynchronizationSources().map(({timestamp, rtpTimestamp, captureTimestamp,
+      senderCaptureTimeOffset}) => ({timestamp, rtpTimestamp, captureTimestamp, senderCaptureTimeOffset})),
+    answer,
+  };
+  await fetch(session, {method: 'DELETE', headers: {Authorization: `Bearer ${settings.token}`}});
+  peer.close();
+}
+
+async function send() {
+  const context = new AudioContext({sampleRate: 48000});
+  await context.resume();
+  const merger = context.createChannelMerger(2);
+  [660, 1500].forEach((frequency, channel) => {
+    const tone = new OscillatorNode(context, {frequency});
+    tone.connect(new GainNode(context, {gain: 0.25})).connect(merger, 0, channel);
+    tone.start();
+  });
+  const target = new MediaStreamAudioDestinationNode(context, {channelCount: 2});
+  merger.connect(target);
+  const peer = new RTCPeerConnection();
+  peer.addTransceiver(target.stream.getAudioTracks()[0], {direction: 'sendonly', streams: [target.stream]});
+  const {session, answer} = await connect(peer, settings.whip, true);
+  await wait(settings.seconds * 1000);
+  report.send = {stats: await stats(peer, 'outbound-rtp'), answer};
+  await fetch(session, {method: 'DELETE', headers: {Authorization: `Bearer ${settings.token}`}});
+  peer.close();
+}
+
+(async () => {
+  const parts = {listen, send};
+  await Promise.all(Object.entries(parts).map(([name, part]) =>
+    part().catch(error => { report[name] = {error: String(error)}; })));
+  await fetch('/report', {method: 'POST', body: JSON.stringify(report)});
+})();
+</script>
