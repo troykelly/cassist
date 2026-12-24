@@ -10,16 +10,17 @@ It needs Python and no packages.
 tools/fake-engine/server.py --port 8787 --page FOLDER --world home
 ```
 
-The page and the API are on the same address: WebSocket at `/v1/app`, HTTP under `/router/`, the page at `/`.
+The page and the API are on the same address: WebSocket at `/v1/app`, HTTP under `/v1/router/`, the page at `/`.
 
 | Option | Meaning |
 | --- | --- |
 | `--world` | `empty`, `home` (5 outputs), `studio` (12 outputs) or `crowded` (200 outputs with long and foreign names) |
-| `--need-pairing` | A browser first sends the printed code to `POST /pair` as `{"code": "…"}` and gets a cookie that scripts cannot read. A code works once. |
+| `--right` | `view`, `control` or `setup` (left out): what every client may do |
+| `--need-pairing` | A browser pairs with the printed code, as in section 6 of the API text. It works once, for 5 minutes and 5 tries. Such a browser has only the WebSocket, not `/v1/router/`. |
 | `--certificate` | A PEM file with a certificate and its key, for HTTPS |
 | `--allow-origin` | Another address that a page may come from, for example a development server |
 
-The path `/pair` and the cookie belong to the fake. The API text does not fix them yet.
+Pairing of browsers is still a proposal. Over plain HTTP the cookie is called `cassist` and is not `Secure`; with `--certificate` it is `__Host-cassist`, as in the text.
 
 ## Make something go wrong
 
@@ -31,10 +32,12 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/fail` | `{"code": "no_capacity"}` | The next request gets this error and changes nothing. |
 | `/fake/disconnect` | `{}` | Every WebSocket is cut. |
 | `/fake/resync` | `{}` | Every watch ends with `resync_required`. |
+| `/fake/right` | `{"right": "view"}` | From now on, clients may only look. |
+| `/fake/code` | `{}` | Gives a new code for a browser. |
 | `/fake/remove-sessions` | `{}` | Every paired browser is removed and cut. |
 | `/fake/restart` | `{}` | The engine starts again: players are stopped, live lines go on. |
 
-To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself.
+To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. Fades and crossfades are at their end at once.
 
 ## Tests
 

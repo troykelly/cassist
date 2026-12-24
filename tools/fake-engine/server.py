@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The fake engine over WebSocket and HTTP. See README.md beside it.
 
-    tools/fake-engine/server.py [--port 8787] [--page FOLDER] [--world home] [--need-pairing]
+    tools/fake-engine/server.py [--port 8787] [--page FOLDER] [--world home] [--right view] [--need-pairing]
 """
 import argparse
 import base64
@@ -13,15 +13,17 @@ import ssl
 import struct
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from model import API, LISTS, Engine, call
+from model import API, LISTS, RIGHTS, Engine, Refused, call
 
 PROTOCOL = 'cassist.app.v1'
 LIMIT, PART = 8 * 1024, 16 * 1024
-STATUS = {'unknown_field': 400, 'invalid_request': 400, 'forbidden': 403, 'not_found': 404, 'rate_limited': 429, 'unavailable': 503}
+LETTERS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+CODE_SECONDS, CODE_TRIES = 300, 5
 PATHS = {(one['http']['method'].upper(), one['http']['path']): name for name, one in API['operations'].items() if one['http']}
 TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json'}
 
@@ -87,7 +89,7 @@ class Watch:
 
     def parts(self, changed, removed, at):
         """Cuts news into messages. Both ends of a route come before or with it."""
-        rest = [('removed', name, id) for name in LISTS for id in removed[name]] + [('changed', name, one) for name in LISTS for one in changed[name]]
+        rest = [('removed', name, id) for name in LISTS[::-1] for id in removed[name]] + [('changed', name, one) for name in LISTS for one in changed[name]]
         while True:
             part = {'at': at, 'changed': {name: [] for name in LISTS}, 'removed': {name: [] for name in LISTS}, 'more': False}
             size = 400
@@ -153,14 +155,19 @@ class Handler(BaseHTTPRequestHandler):
         """Any bearer is a client of its own: the fake checks no token. A browser has a session, if pairing is on. None: neither."""
         if token := self.headers.get('Authorization', '').removeprefix('Bearer '):
             return hashlib.sha256(token.encode()).hexdigest()[:16]
-        if not self.server.code:
+        if not self.server.pairing:
             return 'browser'
         cookies = dict(one.strip().partition('=')[::2] for one in self.headers.get('Cookie', '').split(';'))
-        return self.server.sessions.get(cookies.get('cassist'))
+        return self.server.sessions.get(cookies.get(self.server.cookie))
 
-    def allowed(self):
-        origin = self.headers.get('Origin')
-        return origin is None or origin in self.server.origins or urlsplit(origin).netloc == self.headers.get('Host')
+    def allowed(self, needed=False):
+        """The host is ours, and a page comes from there. With `needed`, a browser has to say where it comes from."""
+        origin, host, port = self.headers.get('Origin'), self.headers.get('Host'), self.server.server_port
+        if host not in (f'127.0.0.1:{port}', f'localhost:{port}') or 'Cookie' in self.headers and 'Authorization' in self.headers:
+            return False
+        if origin is None:
+            return not (needed and self.server.pairing and 'Authorization' not in self.headers)
+        return origin in self.server.origins or origin == f"http{'s' if self.server.tls else ''}://{host}"
 
     def reply(self, status, body, kind='application/json', cookie=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -177,17 +184,33 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def error(self, code):
-        self.reply(STATUS.get(code, 409), {'error': {'code': code, **API['errors'][code], 'change': None, 'field': None, 'id': None, 'current': None, 'retryAfterMs': None}})
+        self.problem(Refused(code).answer())
+
+    def problem(self, error):
+        status = API['errors'][error['code']]['status']
+        self.reply(status, {'type': f"/problems/{error['code']}", 'title': error['message'], 'status': status, 'error': error}, 'application/problem+json')
 
     def do_OPTIONS(self):
         self.reply(200 if self.allowed() else 403, {})
+
+    def program(self):
+        """The HTTP paths are for programs: a browser that is paired has only the WebSocket."""
+        return 'Authorization' in self.headers or not self.server.pairing
 
     def do_GET(self):
         path = urlsplit(self.path)
         if not self.allowed():
             return self.error('forbidden')
-        api = path.path == '/v1/app' or path.path.startswith('/router/')
-        if api and not self.client():
+        if path.path == '/v1/browser/session':
+            if self.server.pairing and 'Origin' not in self.headers and self.headers.get('Sec-Fetch-Site') != 'same-origin':
+                return self.error('forbidden')
+            paired = bool(self.client())
+            cookies = dict(one.strip().partition('=')[::2] for one in self.headers.get('Cookie', '').split(';'))
+            again = self.cookie(cookies[self.server.cookie], 7776000) if paired and self.server.cookie in cookies else None
+            return self.reply(200, {'paired': paired, 'rights': list(RIGHTS[:RIGHTS.index(self.engine.right) + 1]) if paired else []}, cookie=again)
+        if path.path == '/v1/app' and not self.allowed(needed=True):
+            return self.error('forbidden')
+        if path.path == '/v1/app' and not self.client() or path.path.startswith('/v1/router/') and not self.program():
             return self.reply(401, {})
         if path.path == '/v1/app' and self.headers.get('Upgrade', '').lower() == 'websocket':
             return self.talk()
@@ -204,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
         size = self.headers.get('Content-Length', '')
         if not size.isdigit() or int(size) > LIMIT:
             self.close_connection = True
-            return self.error('invalid_request')
+            return self.error('too_large' if size.isdigit() else 'invalid_request')
         raw = self.rfile.read(int(size))
         if not self.allowed():
             return self.error('forbidden')
@@ -212,29 +235,50 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except ValueError:
             return self.error('invalid_request')
-        if self.path == '/pair' and isinstance(body, dict):
+        if self.path.startswith('/v1/browser/') and not self.allowed(needed=True):
+            return self.error('forbidden')
+        if self.path == '/v1/browser/pair' and isinstance(body, dict):
             return self.pair(body)
+        if self.path == '/v1/browser/leave':
+            return self.leave()
         if self.path.startswith('/fake/') and isinstance(body, dict):
             return self.pretend(body)
-        if not self.client():
+        if not self.program():
             return self.reply(401, {})
         name = PATHS.get(('POST', self.path))
         return self.answer(name, body) if name else self.error('not_found')
 
     def answer(self, name, body):
         good, answer = call(self.engine, name, body, self.client())
-        self.reply(200 if good else STATUS.get(answer['code'], 409), answer if good else {'error': answer})
+        self.reply(200, answer) if good else self.problem(answer)
 
     def pair(self, body):
         """A code works once. The page never sees the session: scripts cannot read this cookie."""
         with self.engine.lock:
-            if not self.server.code or not secrets.compare_digest(str(body.get('code')), self.server.code):
-                return self.reply(403, {})
-            self.server.code = secrets.token_hex(8)
+            code, end, tries = self.server.code or ('', 0, 0)
+            typed = str(body.get('code')).upper().replace('-', '').encode()
+            if time.monotonic() > end or not tries or not secrets.compare_digest(typed, code.encode()):
+                self.server.code = (code, end, tries - 1) if tries else None
+                return self.reply(403, {'error': {'code': 'code_not_valid'}})
+            self.server.code = None
+            self.forget()
             session = secrets.token_urlsafe(32)
-            self.server.sessions[session] = f'browser-{len(self.server.sessions) + 1}'
+            self.server.sessions[session] = f'browser-{secrets.token_hex(4)}'
+        self.reply(200, {}, cookie=self.cookie(session, 7776000))
+
+    def cookie(self, session, seconds):
         safe = '; Secure' if self.server.tls else ''
-        self.reply(200, {}, cookie=f'cassist={session}; HttpOnly; SameSite=Strict; Path=/{safe}')
+        return f'{self.server.cookie}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={seconds}{safe}'
+
+    def forget(self):
+        client = self.server.pairing and self.client()
+        self.server.sessions = {key: one for key, one in self.server.sessions.items() if one != client}
+        if client:
+            self.server.cut(lambda socket: socket.client == client)
+
+    def leave(self):
+        self.forget()
+        self.reply(200, {}, cookie=self.cookie('', 0))
 
     def pretend(self, body):
         """Only the fake has this: what a home does by itself."""
@@ -243,6 +287,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.engine.restart()
             elif self.path == '/fake/fail':
                 self.engine.fail = body['code'] if body['code'] in API['errors'] else None
+            elif self.path == '/fake/right':
+                self.engine.right = body['right'] if body['right'] in RIGHTS else self.engine.right
+            elif self.path == '/fake/code':
+                return self.reply(200, {'code': self.server.new_code()})
             elif self.path == '/fake/disconnect':
                 self.server.cut(lambda socket: True)
             elif self.path == '/fake/remove-sessions':
@@ -251,8 +299,10 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/fake/resync':
                 for watch in list(self.server.watches):
                     watch.end('resync_required')
-            else:
+            elif self.path == '/fake/pretend':
                 self.engine.pretend(**body)
+            else:
+                return self.error('not_found')
         except (KeyError, TypeError):
             return self.error('invalid_request')
         self.reply(200, {})
@@ -281,9 +331,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Cassist-Router', '1')
         self.end_headers()
         socket, watch, last, open_ones = Socket(self.rfile, self.wfile), None, 0, set()
-        socket.connection = self.connection
+        socket.connection, socket.client = self.connection, self.client()
         socket.send({'type': 'hello', 'version': 1, 'engineInstance': self.engine.instance, 'connectionId': 'connection-1', 'binding': 'direct_tls', 'maxInFlight': 4})
-        socket.browser, client = 'Authorization' not in self.headers, self.client()
+        socket.browser, client = 'Authorization' not in self.headers, socket.client
         self.server.sockets.add(socket)
 
         def work(message):
@@ -318,9 +368,8 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     body = message.get('body')
                     stop = message['op'] == 'router.transport' and isinstance(body, dict) and body.get('action') == 'stop'
-                    if len(open_ones) >= (4 if stop else 3):
-                        error = {'code': 'rate_limited', **API['errors']['rate_limited'], 'change': None, 'field': None, 'id': None, 'current': None, 'retryAfterMs': 1000}
-                        socket.send({'type': 'error', 'id': id, 'error': error})
+                    if len(open_ones) >= (5 if stop else 4):
+                        socket.send({'type': 'error', 'id': id, 'error': Refused('rate_limited').answer()})
                         continue
                     open_ones.add(id)
                     threading.Thread(target=work, args=({**message, 'body': body},), daemon=True).start()
@@ -343,6 +392,11 @@ class Server(ThreadingHTTPServer):
         if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
             super().handle_error(request, client_address)
 
+    def new_code(self):
+        code = ''.join(secrets.choice(LETTERS) for _ in range(10))
+        self.code = code, time.monotonic() + CODE_SECONDS, CODE_TRIES
+        return f'{code[:5]}-{code[5:]}'
+
     def cut(self, wanted):
         """As if the network had gone."""
         for socket in list(self.sockets):
@@ -357,7 +411,7 @@ def serve(engine=None, port=0, page=None, origins=(), pairing=False, certificate
     server = Server(('127.0.0.1', port), Handler)
     server.engine, server.page, server.origins = engine or Engine(), page and Path(page).resolve(), set(origins)
     server.sockets, server.watches, server.sessions, server.tls = set(), set(), {}, bool(certificate)
-    server.code = secrets.token_hex(8) if pairing else None
+    server.pairing, server.code, server.cookie = pairing, None, '__Host-cassist' if certificate else 'cassist'
     if certificate:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certificate)
@@ -370,14 +424,16 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=8787)
     parser.add_argument('--page', help='a folder with a web page to serve')
     parser.add_argument('--world', choices=('empty', 'home', 'studio', 'crowded'), default='home')
+    parser.add_argument('--right', choices=RIGHTS, default='setup', help='what every client may do')
     parser.add_argument('--need-pairing', action='store_true', help='a browser needs a code first')
     parser.add_argument('--certificate', help='a PEM file with a certificate and its key, for HTTPS')
     parser.add_argument('--allow-origin', action='append', default=[], help='another address that a page may come from')
     options = parser.parse_args()
     server = serve(Engine(home=options.world), options.port, options.page, options.allow_origin, options.need_pairing, options.certificate)
+    server.engine.right = options.right
     print(f'Fake engine on http{"s" if server.tls else ""}://127.0.0.1:{server.server_port}. It plays nothing. Stop it with Ctrl-C.', flush=True)
-    if server.code:
-        print(f'Code for the first browser: {server.code}', flush=True)
+    if server.pairing:
+        print(f'Code for a browser, for 5 minutes: {server.new_code()}', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

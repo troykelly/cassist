@@ -138,15 +138,60 @@ class Rules(unittest.TestCase):
         route = self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'})['results'][0]['id']
         self.assertEqual(self.state()['routes'][route]['reason'], 'other_app')
 
+    def test_looking_again_whether_a_speaker_is_free(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'})
+        for again in ({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}, {'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-studio']}):
+            self.engine.pretend('out-kitchen', other_app=True)
+            self.assertFalse(self.apply(again)['changed'])
+            self.engine.pretend('out-kitchen', other_app=False)
+            self.assertEqual([one['reason'] for one in self.state()['routes'].values()], ['not_taken'])
+            self.assertTrue(self.apply(again)['changed'])
+            self.assertEqual([one['reason'] for one in self.state()['routes'].values()], [None])
+
+    def test_changes_work_in_order(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'})
+        self.assertEqual(self.apply({'kind': 'unroute', 'from': 'in-studio', 'to': 'out-kitchen'}, play())['results'][0]['changed'], True)
+        self.assertEqual(self.apply({'kind': 'remove', 'id': 'in-1', 'ifBusy': 'replace'}, {'kind': 'route', 'from': 'in-1', 'to': 'out-living'})['code'], 'not_found')
+
+    def test_the_table_of_play_here(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'})
+        self.assertEqual(self.apply(play())['code'], 'output_busy')
+        own = self.apply(play(ifBusy='mix'))['results'][0]['id']
+        self.assertEqual(self.heard('out-kitchen'), sorted([own, 'in-studio']))
+        self.assertEqual(self.apply(play(ifBusy='mix'))['code'], 'output_busy')
+        self.assertFalse(self.apply({'kind': 'playHere', 'output': 'out-kitchen'})['changed'])
+        self.assertEqual(self.apply(play(ifBusy='replace'))['results'][0]['id'], own)
+        self.assertEqual(self.heard('out-kitchen'), [own])
+        self.assertEqual(self.apply({'kind': 'playHere', 'output': 'out-kitchen', 'ifBusy': 'replace'})['code'], 'invalid_request')
+
+    def test_a_check_says_which_music_would_stop(self):
+        self.apply(play())
+        answer = self.apply(play(source='night', ifBusy='replace'), check=True)
+        self.assertEqual((answer['wouldEnd'], answer['wouldInterrupt']), ([], ['in-1']))
+
+    def test_rights(self):
+        self.engine.right = 'control'
+        self.assertEqual(self.apply({'kind': 'rename', 'id': 'in-studio', 'name': 'New'})['code'], 'forbidden')
+        self.apply(play())
+        self.assertTrue(self.apply({'kind': 'rename', 'id': 'in-1', 'name': 'New'})['changed'])
+        self.engine.right = 'view'
+        self.assertEqual(self.apply(play())['code'], 'forbidden')
+
+    def test_a_crossfade_never_ends_in_silence(self):
+        self.apply(play())
+        self.engine.pretend('in-studio', sending=False)
+        self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 1000})
+        self.assertEqual(self.heard('out-kitchen'), ['in-1', 'in-studio'])
+
     def test_somebody_was_faster(self):
         seen = self.state()['outputs']['out-kitchen']['revision']
         self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'})
         self.assertEqual(self.apply({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': []}, expect={'out-kitchen': seen})['code'], 'stale')
 
     def test_addresses(self):
-        for url, code in (('https://radio.example.invalid/live', None), ('https://192.168.1.9/x', 'host_not_allowed'), ('file:///etc/passwd', 'not_playable'),
+        for url, code in (('https://radio.example.invalid/live', None), ('https://192.168.1.9/x', 'host_not_allowed'), ('file:///etc/passwd', 'invalid_request'),
                           ('https://user:' + 'synthetic' + '@radio.example.invalid/', 'credentials_in_address')):
-            answer = self.apply({'kind': 'playHere', 'output': 'out-kitchen', 'source': {'url': url}, 'ifBusy': 'replace'})
+            answer = self.apply(play(source=None, ifBusy='replace') | {'source': {'url': url}})
             self.assertEqual(answer.get('code'), code, url)
 
 
@@ -264,35 +309,68 @@ class Wire(unittest.TestCase):
 
     def test_http(self):
         self.begin()
-        _, state = self.http('GET', '/router/state')
-        _, answer = self.http('POST', '/router/apply', {'changes': [play()]})
+        _, state = self.http('GET', '/v1/router/state')
+        _, answer = self.http('POST', '/v1/router/apply', {'changes': [play()]})
         self.assertTrue(answer['changed'])
-        _, news = self.http('GET', f"/router/changes?at={state['at']}&timeoutMs=1000")
+        _, news = self.http('GET', f"/v1/router/changes?at={state['at']}&timeoutMs=1000")
         self.assertEqual(len(news['changed']['routes']), 1)
-        response, answer = self.http('POST', '/router/apply', {'changes': [play(source='night')]})
-        self.assertEqual((response.status, answer['error']['code']), (409, 'output_busy'))
+        response, answer = self.http('POST', '/v1/router/apply', {'changes': [play(source='night')]})
+        self.assertEqual((response.status, answer['error']['code'], answer['type']), (409, 'output_busy', '/problems/output_busy'))
+        self.assertIsNone(schema.problem({'$ref': '#/defs/error'}, answer['error'], API['defs']))
 
     def test_only_its_own_page_may_use_it(self):
         port = self.begin()
         self.assertEqual(self.connect('Origin: https://evil.example.invalid').status, 403)
         self.assertEqual(self.connect(f'Origin: http://127.0.0.1:{port}').status, 101)
-        response, _ = self.http('POST', '/router/apply', {'changes': [play()]}, {'Origin': 'https://evil.example.invalid'})
+        response, _ = self.http('POST', '/v1/router/apply', {'changes': [play()]}, {'Origin': 'https://evil.example.invalid'})
         self.assertEqual(response.status, 403)
 
     def test_a_browser_pairs_once_and_can_be_removed(self):
-        self.begin(pairing=True)
-        self.assertEqual((self.connect().status, self.http('GET', '/router/state')[0].status), (401, 401))
-        code = self.server.code
-        response, _ = self.http('POST', '/pair', {'code': code})
+        port = self.begin(pairing=True)
+        page = {'Origin': f'http://127.0.0.1:{port}'}
+        here = f"Origin: {page['Origin']}"
+        self.assertEqual(self.connect(here).status, 401)
+        code = self.server.new_code()
+        self.assertEqual(self.http('POST', '/v1/browser/pair', {'code': code})[0].status, 403)  # It must say where it comes from.
+        response, _ = self.http('POST', '/v1/browser/pair', {'code': code.lower(), 'name': 'Synthetic browser'}, page)
         cookie = response.getheader('Set-Cookie')
         self.assertIn('HttpOnly; SameSite=Strict', cookie)
-        self.assertEqual(self.http('POST', '/pair', {'code': code})[0].status, 403)
-        client = self.connect(f"Cookie: {cookie.partition(';')[0]}")
+        cookie = cookie.partition(';')[0]
+        self.assertEqual(self.http('POST', '/v1/browser/pair', {'code': code}, page)[0].status, 403)
+        client = self.connect(here, f'Cookie: {cookie}')
         self.assertEqual(client.status, 101)
-        self.http('POST', '/fake/remove-sessions', {})
+        self.assertEqual(self.connect(f'Cookie: {cookie}').status, 403)
+        self.assertEqual(self.http('GET', '/v1/router/state', None, {'Cookie': cookie})[0].status, 401)
+        self.assertEqual(self.http('GET', '/v1/browser/session', None, {'Cookie': cookie, 'Sec-Fetch-Site': 'same-origin'})[1]['rights'][-1], 'setup')
+        self.http('POST', '/v1/browser/leave', {}, {**page, 'Cookie': cookie})
         with self.assertRaises((EOFError, ConnectionError)):
             client.read()
-        self.assertEqual(self.connect(f"Cookie: {cookie.partition(';')[0]}").status, 401)
+        self.assertEqual(self.connect(here, f'Cookie: {cookie}').status, 401)
+
+    def test_a_code_dies_after_five_wrong_tries(self):
+        page = {'Origin': f'http://127.0.0.1:{self.begin(pairing=True)}'}
+        code = self.server.new_code()
+        for _ in range(5):
+            self.http('POST', '/v1/browser/pair', {'code': 'WRONG'}, page)
+        self.assertEqual(self.http('POST', '/v1/browser/pair', {'code': code}, page)[0].status, 403)
+
+    def test_another_name_for_this_address_is_refused(self):
+        port = self.begin()
+        headers = {'Host': f'evil.example.invalid:{port}', 'Origin': f'http://evil.example.invalid:{port}'}
+        self.assertEqual(self.http('POST', '/v1/router/apply', {'changes': [play()]}, headers)[0].status, 403)
+
+    def test_state_comes_in_pages(self):
+        self.begin('crowded')
+        seen, query = set(), ''
+        while True:
+            response, page = self.http('GET', f'/v1/router/state{query}')
+            self.assertLess(int(response.getheader('Content-Length')), 64 * 1024)
+            seen |= {one['id'] for one in page['outputs']}
+            if not page['nextCursor']:
+                break
+            query = f"?cursor={page['nextCursor']}"
+        self.assertEqual(len(seen), 200)
+        self.assertEqual(self.http('GET', '/v1/router/state?cursor=old.1')[1]['error']['code'], 'cursor_expired')
 
 
 if __name__ == '__main__':
