@@ -12,6 +12,7 @@ pub mod artwork;
 pub mod audiobookshelf;
 pub mod broadcast_clock;
 pub mod cast_discovery;
+pub mod dns_sd;
 pub mod emby;
 pub mod fanout;
 pub mod file_source;
