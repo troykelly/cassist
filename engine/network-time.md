@@ -115,7 +115,7 @@ before this one with 230,400, other stalls and lost messages, found no wrong cla
   a virtual interface, both when it was gone for 12 s and when it was replaced at once.
 - With another grandmaster, the old time ends at once, and there is none until the new one is
   known. It is not held.
-- Not built: gPTP (802.1AS), peer delay, IPv6, being a master, and unicast.
+- Not built: IPv6, being a master, and unicast. gPTP is [apart from it](#gptp-for-avb-and-milan).
 
 `Clock::made_up` gives a clock for tests. `media` has the count of frames since 1970 and the RTP
 timestamps. Use only these functions, so that nobody rounds in another way. `tai_now` always
@@ -133,6 +133,37 @@ in a second. Time and memory of the processor were not measured.
 | Calls to the kernel for each message | 2: wait and read |
 | Memory that is taken while it runs | none, except at most 16 entries to learn the speed |
 | Reading the clock | copies 72 bytes, without a call to the kernel or a lock |
+
+## gPTP, for AVB and Milan
+
+`Clock::follow_gptp` follows a clock of IEEE 802.1AS over plain Ethernet. It gives the same `Clock` as
+above. **It was never tried with a real switch, a real device or another program,** only with a made-up
+neighbour over virtual network cards.
+
+- **It speaks only with the device at the other end of the cable.** It asks once a second how far that
+  one is, and answers the same question. Only a neighbour that is near enough takes part, and only its time
+  counts. `GptpStatus::link` says `Capable`, or why not: `NoAnswer`, `Proving`, `TooFar` or `Several`. It can be
+  `Capable` without a grandmaster. **Without it, nothing may be reserved.**
+- **A real AVB switch is not possible yet.** It normally takes a neighbour only up to 800 ns away. That needs
+  time stamps made by the network card, and nothing switches those on yet. With the time stamps of the
+  kernel used here, this computer seems to be several microseconds away. That follows from the way it is
+  measured; no switch was at hand to try it.
+- **The grandmaster** is the one that the neighbour names. This is never a grandmaster itself.
+  `GptpStatus` has its identity and the way to it also before the lock, and counts locks and their ends.
+- **The time** is a straight line through the last four seconds of measurements. Three in a row that agree
+  with each other and not with the line are a jump, and so is a new count of jumps from the grandmaster.
+  Then `time_base` is new. Without messages for three of their intervals it is `Holding`, for 30 s at most.
+- **The error** is made of the way to the neighbour, of what a time stamp can be off, and of the
+  measurements that lie furthest from the line. How far the kernel's time stamps are off is set to 5 us.
+  **That is a guess.** So `error_ns` is no proved limit here, unlike above.
+
+| At most off, with a made-up neighbour | |
+| --- | --- |
+| Simulated, time stamps up to 40 ns off, 2 minutes | 33 ns |
+| Over virtual network cards with the kernel's time stamps, busy ARM64 machine, 3 runs of 15 s | 1.4, 2.1 and 84 us |
+
+It needs a raw Ethernet socket. Whoever opens that needs a right, and the follower does not. It wakes about
+20 times a second, and once a millisecond for a moment after each frame that it sends.
 
 ## Rate adaptation
 

@@ -8,7 +8,7 @@ use super::{
     super::{estimate::Mapping, message::Port, Source, State},
     line::{Fits, Line},
     message::{answer, answer_follow_up, Announce, Body, Message, PEER_BYTES},
-    peer::{Neighbour, Peer},
+    peer::{Link, Neighbour, Peer},
 };
 use crate::broadcast_clock::{Domain, Profile};
 
@@ -49,6 +49,7 @@ pub(super) struct Arrival {
 /// What can be told about this network, also without a lock. Milan asks for all of it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Status {
+    pub link: Link,
     pub neighbour: Option<Neighbour>,
     /// The one that is named now, whether or not it is followed.
     pub announce: Option<Announce>,
@@ -245,6 +246,7 @@ impl Follower {
 
     pub(super) fn status(&self) -> Status {
         Status {
+            link: self.peer.link(),
             neighbour: self.peer.neighbour(),
             announce: self.announce.map(|(announce, ..)| announce),
             locks: self.locks,

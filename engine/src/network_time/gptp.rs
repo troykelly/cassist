@@ -5,6 +5,7 @@
 //! to find out how far the other one is. So this side asks for that and also answers. Only
 //! [`run`] has a socket and reads clocks.
 
+mod card;
 mod follower;
 mod line;
 mod message;
@@ -13,6 +14,6 @@ mod run;
 
 pub use follower::Status as GptpStatus;
 pub use message::Announce as GptpAnnounce;
-pub use peer::Neighbour;
+pub use peer::{Link, Neighbour};
 pub use run::GptpSettings;
 pub(super) use run::{follow, shown, Shown};

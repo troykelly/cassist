@@ -52,6 +52,25 @@ pub struct Neighbour {
     pub is_capable: bool,
 }
 
+/// Whether this port belongs to a network of gPTP (`asCapable`), and if not, why. It can be true
+/// without a grandmaster. Only then may anything be reserved.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Link {
+    /// Nobody answers: the switch or the other device does not know gPTP, or nothing is there.
+    #[default]
+    NoAnswer,
+    /// It answers, and is not proved yet. That takes some seconds.
+    Proving,
+    /// It is further away than a cable can be. An ordinary switch lies between, or one of both
+    /// sides has no exact time stamps.
+    TooFar {
+        delay_ns: i64,
+    },
+    /// Several answer, so an ordinary switch lies between. It is asked again after five minutes.
+    Several,
+    Capable,
+}
+
 pub(super) struct Peer {
     own: Port,
     /// The largest distance at which the neighbour is the next device and nothing lies between.
@@ -65,6 +84,7 @@ pub(super) struct Peer {
     kept: VecDeque<(i128, u64)>,
     delays: VecDeque<i64>,
     neighbour: Option<Neighbour>,
+    is_crowded: bool,
 }
 
 impl Peer {
@@ -81,6 +101,19 @@ impl Peer {
             kept: VecDeque::with_capacity(KEPT + 1),
             delays: VecDeque::with_capacity(KEPT + 1),
             neighbour: None,
+            is_crowded: false,
+        }
+    }
+
+    pub(super) fn link(&self) -> Link {
+        match self.neighbour {
+            _ if self.is_crowded => Link::Several,
+            None => Link::NoAnswer,
+            Some(known) if known.is_capable => Link::Capable,
+            Some(known) if known.delay_ns > self.most_delay_ns => Link::TooFar {
+                delay_ns: known.delay_ns,
+            },
+            Some(_) => Link::Proving,
         }
     }
 
@@ -116,6 +149,7 @@ impl Peer {
             }
         }
         self.ask_at = now + ASK_EVERY;
+        self.is_crowded = false;
         self.sequence = self.sequence.wrapping_add(1);
         self.open = Some(Open {
             sequence: self.sequence,
@@ -159,6 +193,7 @@ impl Peer {
             self.open = None;
             self.unanswered = 0;
             self.ask_at = now.saturating_add(CROWDED_FOR);
+            self.is_crowded = true;
             return;
         }
         match message.body {
@@ -350,6 +385,10 @@ mod tests {
     fn it_has_to_be_proved_first_and_what_is_far_away_never_is() {
         let one = after(&Switch { ppb: 0, ..USUAL }, 1).neighbour().unwrap();
         assert!(!one.is_capable);
+        assert_eq!(Peer::new(OWN, 800, 0).link(), Link::NoAnswer);
+        let near = Switch { ppb: 0, ..USUAL };
+        assert_eq!(after(&near, 1).link(), Link::Proving);
+        assert_eq!(after(&near, 2).link(), Link::Capable);
         // An ordinary switch lies between, or the time stamps are made by a program.
         let far = after(
             &Switch {
@@ -361,6 +400,12 @@ mod tests {
         .neighbour()
         .unwrap();
         assert!(!far.is_capable && far.delay_ns.abs_diff(5_000) <= 2);
+        let delay_ns = far.delay_ns;
+        let switch = Switch {
+            way: 5_000,
+            ..USUAL
+        };
+        assert_eq!(after(&switch, 12).link(), Link::TooFar { delay_ns });
     }
 
     #[test]
@@ -398,6 +443,7 @@ mod tests {
         peer.receive(&one, came);
         peer.receive(&two, came);
         assert_eq!(peer.neighbour(), None);
+        assert_eq!(peer.link(), Link::Several);
         assert_eq!(peer.ask(300 * SECOND), None);
         assert!(peer.ask(314 * SECOND).is_some());
     }

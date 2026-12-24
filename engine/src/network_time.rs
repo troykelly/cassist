@@ -22,7 +22,7 @@ use estimate::Mapping;
 use shared::Shared;
 use std::{io, sync::Arc};
 
-pub use gptp::{GptpAnnounce, GptpSettings, GptpStatus, Neighbour};
+pub use gptp::{GptpAnnounce, GptpSettings, GptpStatus, Link, Neighbour};
 pub use run::Settings;
 
 const BILLION: i128 = 1_000_000_000;
