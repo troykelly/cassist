@@ -64,6 +64,8 @@ mod tests;
 /// PKCS#8 with the public key, which shows damage to either half.
 const KEY: &str = "key.der";
 const CERTIFICATE: &str = "certificate.der";
+/// The one before. If the clock was wrong when it was replaced, it can be the right one.
+const EARLIER: &str = "certificate.old";
 /// When the last backup was made. Only a help for the owner.
 const BACKED_UP: &str = "backup.time";
 /// Not `TEMPORARY`: the service can renew its certificate at the same moment.
@@ -78,13 +80,19 @@ const TEMPORARY: &str = "new.tmp";
 const MAX_FILE: usize = 8 * 1024;
 
 const DAY: i64 = 24 * 60 * 60;
-/// 1 January 2026. A clock before this was never set.
-const EARLIEST_CLOCK: i64 = 1_767_225_600;
-/// Allows for a device whose clock is behind.
-const BACKDATED: i64 = DAY;
-const LIFETIME: i64 = 3650 * DAY;
-/// Renewed at a start with less than this left: a running service cannot.
-const RENEW_BEFORE: i64 = 365 * DAY;
+/// A clock before this was never set.
+const EARLIEST_CLOCK: i64 = crate::BUILT as i64;
+/// The end of a certificate that was made with such a clock. It begins when the program
+/// was built, and is made again once the clock is right.
+const PROVISIONAL: i64 = EARLIEST_CLOCK + LIFETIME;
+/// Home Assistant stops for good if a certificate is not valid by its own clock, so
+/// allow for one that is behind, and for ours being ahead.
+const BACKDATED: i64 = 7 * DAY;
+const LIFETIME: i64 = 800 * DAY;
+/// Macs refuse a certificate that is valid for longer, in some browsers for good.
+const LONGEST: i64 = 825 * DAY;
+/// For the same reason as `BACKDATED`. Checked at a start, and while the service runs.
+const RENEW_BEFORE: i64 = 200 * DAY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -453,7 +461,6 @@ impl Folder {
                 if restore::is_marked(&self.pairings)? {
                     restore::unmark(&self.pairings, self.owner)?;
                 }
-                check_clock(now)?;
                 key
             }
             None => {
@@ -466,7 +473,6 @@ impl Folder {
                 {
                     return Err(Error::KeyMissing);
                 }
-                check_clock(now)?;
                 let key = Key::generate()?;
                 self.replace(KEY, &key.der)?;
                 key
@@ -475,18 +481,30 @@ impl Folder {
 
         let certificate = self.read(CERTIFICATE)?;
         let created = made || (certificate.is_none() && !self.has_pairings()?);
-        let current = certificate.and_then(|der| {
-            let until = usable_until(&der, &key, address, now)?;
-            Some((der, until))
+        // While the clock is surely or probably behind, the present one is used as it is.
+        let current = certificate.as_ref().and_then(|der| {
+            let from = begins(der)?;
+            let until = usable_until(der, &key, address, now.max(from))?;
+            if until < EARLIEST_CLOCK {
+                return None; // It has surely ended, whatever the clock says.
+            }
+            let is_behind = now < EARLIEST_CLOCK || now < from;
+            let is_enough = is_behind
+                || (until - now >= RENEW_BEFORE && until != PROVISIONAL && !is_too_long(der));
+            Some((der.clone(), is_enough))
         });
+        // The clock was behind when the present one was made, and is right again.
         let mut not_renewed = None;
+        let current = current.or_else(|| {
+            let der = self.earlier(certificate.as_ref(), &key, address, now)?;
+            // It is the right one, also if the disk cannot keep that now.
+            not_renewed = self.replace(CERTIFICATE, &der).err();
+            Some((der, true))
+        });
         let leaf = match current {
-            Some((der, until)) if until - now >= RENEW_BEFORE => der.to_vec(),
+            Some((der, true)) => der.to_vec(),
             current => {
-                let renewed = certify(&key, address, now).and_then(|der| {
-                    self.replace(CERTIFICATE, &der)?;
-                    Ok(der)
-                });
+                let renewed = self.certify_anew(certificate.as_ref(), &key, address, now);
                 match (renewed, current) {
                     (Ok(der), _) => der,
                     (Err(error), Some((der, _))) => {
@@ -503,6 +521,77 @@ impl Folder {
             created,
             not_renewed,
         })
+    }
+
+    /// Whether a running service has to get a new certificate, if the clock is right.
+    /// `validity` is that of the one in use. One that begins later than now was made
+    /// while the clock was ahead.
+    pub(super) fn is_due(validity: (i64, i64), now: u64) -> bool {
+        let (from, until) = validity;
+        i64::try_from(now).is_ok_and(|now| {
+            now >= EARLIEST_CLOCK
+                && (now < from || until - now < RENEW_BEFORE || until == PROVISIONAL)
+        })
+    }
+
+    /// Makes a certificate for the present time, whatever the old one says. Only if
+    /// `is_due` says so and the clock is surely right.
+    pub(super) fn renew(&self, address: IpAddr, now: u64) -> Result<Vec<u8>, Error> {
+        let now = i64::try_from(now).map_err(|_| Error::Clock)?;
+        let key = Key::parse(self.read(KEY)?.ok_or(Error::KeyMissing)?)?;
+        self.certify_anew(self.read(CERTIFICATE)?.as_ref(), &key, address, now)
+    }
+
+    /// Keeps the present certificate beside the new one.
+    fn certify_anew(
+        &self,
+        present: Option<&Zeroizing<Vec<u8>>>,
+        key: &Key,
+        address: IpAddr,
+        now: i64,
+    ) -> Result<Vec<u8>, Error> {
+        let new = certify(key, address, now)?;
+        if let Some(present) = present {
+            if lifetime(present, key, address).is_some() && !is_too_long(present) {
+                // Only a help, so a new one is made also without it.
+                let _ = self.replace(EARLIER, present);
+            }
+        }
+        self.replace(CERTIFICATE, &new)?;
+        Ok(new)
+    }
+
+    /// The certificate before the present one, if that has ended and this one is valid.
+    /// One that cannot be read is only a help that is missing.
+    fn earlier(
+        &self,
+        present: Option<&Zeroizing<Vec<u8>>>,
+        key: &Key,
+        address: IpAddr,
+        now: i64,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let (_, until) = lifetime(present?, key, address)?;
+        if now < EARLIEST_CLOCK || now <= until {
+            return None;
+        }
+        let earlier = self.read(EARLIER).ok()??;
+        usable_until(&earlier, key, address, now)?;
+        Some(earlier)
+    }
+
+    /// Whether `load` would make a new certificate for this address, because the present
+    /// one seems to have ended.
+    pub(super) fn has_ended(&self, address: IpAddr, now: u64) -> bool {
+        let (Ok(Some(key)), Ok(Some(der)), Ok(now)) =
+            (self.read(KEY), self.read(CERTIFICATE), i64::try_from(now))
+        else {
+            return false;
+        };
+        let Ok(key) = Key::parse(key) else {
+            return false;
+        };
+        lifetime(&der, &key, address).is_some_and(|(_, until)| until < now)
+            && self.earlier(Some(&der), &key, address, now).is_none()
     }
 
     /// The directory for the pairing store. Call `load` first: once there are
@@ -653,7 +742,7 @@ pub(super) struct Exported {
 
 /// The content of a private file of ours, with at most one byte more than
 /// allowed. Neither a key nor a certificate can be that long.
-fn read_private(
+pub(super) fn read_private(
     folder: &OwnedFd,
     name: &str,
     owner: u32,
@@ -693,7 +782,7 @@ fn read_private(
 
 /// Returns only once the new content would survive a power cut. After an
 /// error, the old or the new content is there, never a mixture.
-fn replace_private(
+pub(super) fn replace_private(
     folder: &OwnedFd,
     temporary: &str,
     name: &str,
@@ -1104,13 +1193,6 @@ fn is_private(stat: &FileStat, kind: SFlag, mode: u32, owner: u32) -> bool {
         && stat.st_uid == owner
 }
 
-fn check_clock(now: i64) -> Result<(), Error> {
-    if now < EARLIEST_CLOCK {
-        return Err(Error::Clock);
-    }
-    Ok(())
-}
-
 /// An ECDSA P-256 key. No `Debug`, so that it cannot be printed.
 struct Key {
     pair: EcdsaKeyPair,
@@ -1171,7 +1253,12 @@ fn certify(key: &Key, address: IpAddr, now: i64) -> Result<Vec<u8>, Error> {
     let mut params = CertificateParams::new(names).map_err(|_| Error::Failed)?;
     params.distinguished_name = name;
     params.serial_number = Some(SerialNumber::from_slice(&serial));
-    params.not_before = time(now - BACKDATED)?;
+    // With a clock that was never set, it can only begin when the program was built.
+    let (from, now) = match now < EARLIEST_CLOCK {
+        true => (EARLIEST_CLOCK, EARLIEST_CLOCK),
+        false => (now - BACKDATED, now),
+    };
+    params.not_before = time(from)?;
     params.not_after = time(now.saturating_add(LIFETIME))?;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -1179,6 +1266,25 @@ fn certify(key: &Key, address: IpAddr, now: i64) -> Result<Vec<u8>, Error> {
     let der = certificate.der().to_vec();
     usable_until(&der, key, address, now).ok_or(Error::Failed)?;
     Ok(der)
+}
+
+fn begins(der: &[u8]) -> Option<i64> {
+    let (_, certificate) = parse_x509_certificate(der).ok()?;
+    Some(certificate.validity().not_before.timestamp())
+}
+
+/// When a certificate of this key, for this address, begins and ends.
+fn lifetime(der: &[u8], key: &Key, address: IpAddr) -> Option<(i64, i64)> {
+    let from = begins(der)?;
+    Some((from, usable_until(der, key, address, from)?))
+}
+
+/// As older players made it.
+fn is_too_long(der: &[u8]) -> bool {
+    parse_x509_certificate(der).is_ok_and(|(_, certificate)| {
+        let validity = certificate.validity();
+        validity.not_after.timestamp() - validity.not_before.timestamp() > LONGEST
+    })
 }
 
 /// The end of the certificate's validity, if it is undamaged, made with this

@@ -468,6 +468,16 @@
       },
       "sha256": "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
     },
+    "domain@0.13.1": {
+      "declared": "BSD-3-Clause",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "BSD-3-Clause": "LICENSE"
+      },
+      "sha256": "86baea5a64d74dca9f2a58eb8a49ac9a6ddc8031cffe310eaefda4941419724d"
+    },
     "errno@0.3.15": {
       "declared": "MIT OR Apache-2.0",
       "notices": [
@@ -830,6 +840,34 @@
       },
       "sha256": "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
     },
+    "jiff-core@1.1.1": {
+      "declared": "Unlicense OR MIT",
+      "notices": [
+        "COPYING",
+        "LICENSE-MIT",
+        "UNLICENSE",
+        "upstream/LICENSE-Neri-Schneider",
+        "upstream/neri_schneider.hpp-lines-1-3"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+    },
+    "jiff@1.1.1": {
+      "declared": "Unlicense OR MIT",
+      "notices": [
+        "COPYING",
+        "LICENSE-MIT",
+        "UNLICENSE",
+        "upstream/LICENSE-libm",
+        "upstream/LICENSE-temporal-polyfill"
+      ],
+      "selected_texts": {
+        "MIT": "LICENSE-MIT"
+      },
+      "sha256": "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+    },
     "lazy_static@1.5.1": {
       "declared": "MIT OR Apache-2.0",
       "notices": [
@@ -1007,6 +1045,16 @@
         "MIT": "LICENSE-MIT"
       },
       "sha256": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+    },
+    "octseq@0.6.1": {
+      "declared": "BSD-3-Clause",
+      "notices": [
+        "LICENSE"
+      ],
+      "selected_texts": {
+        "BSD-3-Clause": "LICENSE"
+      },
+      "sha256": "182eab3e1cd9cdc0ecf1ce3342d9844f3dc7d098f0694569bfdf327b612d69fd"
     },
     "oid-registry@0.8.1": {
       "declared": "MIT OR Apache-2.0",

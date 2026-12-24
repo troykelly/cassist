@@ -302,6 +302,8 @@ class ArchiveTests(unittest.TestCase):
                 "ropus@0.14.0": (b"2017 Google Inc.", b"2013, Koen Vos", b"2024 Arm Limited"),
                 "str0m@0.26.0": (b"The WebRTC project authors", b"2021 WebRTC.rs", b"Additional IP Rights Grant"),
                 "crypto-bigint@0.7.12": b"University of California", "der@0.8.3": b"The humantime Developers", "rsa@0.10.0": b"The Go Authors",
+                "jiff@1.1.1": (b"Rich Felker", b"2024 Adam Shaw"),
+                "jiff-core@1.1.1": (b"2022 Cassio Neri", b"2022 Lorenz Schneider", b"Permission is hereby granted"),
                 "crypto-primes@0.7.2": (b"uutils developers", b"Rich Felker", b"Sun Microsystems")}
         self.assertEqual(set(engine.ADDED_TEXTS), set(said))
         for key, entry in engine.ADDED_TEXTS.items():
@@ -321,25 +323,26 @@ class ArchiveTests(unittest.TestCase):
                     with self.assertRaises(Invalid):
                         engine.added_texts(key, checksum, notices, vcs, reader)
 
-    def test_lan_alternative_is_scoped_to_exact_memchr_mit_text(self):
-        key, digest, expression = engine.MEMCHR_MIT
-        notices = {name: b"synthetic notice" for name in ("COPYING", "LICENSE-MIT", "UNLICENSE")}
-        row = {"sha256": digest, "declared": expression, "notices": sorted(notices),
-               "selected_texts": {"MIT": "LICENSE-MIT"}}
+    def test_unlicense_alternative_is_scoped_to_exact_pins_and_mit_text(self):
+        expression = "Unlicense OR MIT"
+        for key, digest in engine.UNLICENSE_MIT.items():
+            notices = {name: b"synthetic notice" for name in ("COPYING", "LICENSE-MIT", "UNLICENSE")}
+            row = {"sha256": digest, "declared": expression, "notices": sorted(notices),
+                   "selected_texts": {"MIT": "LICENSE-MIT"}}
 
-        def select(k, d, r, n):
-            package = {"license": r["declared"]}
-            return selected_notices(k, package, d, package, n, n, {k: r})
+            def select(k, d, r, n):
+                package = {"license": r["declared"]}
+                return selected_notices(k, package, d, package, n, n, {k: r})
 
-        self.assertIs(select(key, digest, row, notices), row)
-        for k, d, r, n in (("another@2.8.4", digest, row, notices),
-                           (key, "0" * 64, dict(row, sha256="0" * 64), notices),
-                           (key, digest, dict(row, declared="MIT OR Unlicense"), notices),
-                           (key, digest, dict(row, selected_texts={"Unlicense": "UNLICENSE"}), notices),
-                           (key, digest, dict(row, selected_texts={"MIT": "UNLICENSE"}), notices),
-                           (key, digest, dict(row, notices=["LICENSE-MIT"]), {"LICENSE-MIT": b"fixture"})):
-            with self.subTest(key=k, row=r), self.assertRaises(Invalid):
-                select(k, d, r, n)
+            self.assertIs(select(key, digest, row, notices), row)
+            for k, d, r, n in (("another@1.0.0", digest, row, notices),
+                               (key, "0" * 64, dict(row, sha256="0" * 64), notices),
+                               (key, digest, dict(row, declared="MIT OR Unlicense"), notices),
+                               (key, digest, dict(row, selected_texts={"Unlicense": "UNLICENSE"}), notices),
+                               (key, digest, dict(row, selected_texts={"MIT": "UNLICENSE"}), notices),
+                               (key, digest, dict(row, notices=["LICENSE-MIT"]), {"LICENSE-MIT": b"fixture"})):
+                with self.subTest(key=k, row=r), self.assertRaises(Invalid):
+                    select(k, d, r, n)
 
     def test_asn_upstream_requires_exact_source_vcs_and_both_texts(self):
         manifest = {"repository": engine.ASN_IMPL_REPO, "license": "MIT/Apache-2.0"}

@@ -73,8 +73,11 @@ COMPOUND_SELECTIONS = {
     "Apache-2.0 AND ISC": {("Apache-2.0", "ISC")},
     "(MIT OR Apache-2.0) AND Unicode-3.0": {("MIT", "Unicode-3.0"), ("Apache-2.0", "Unicode-3.0")},
 }
-MEMCHR_MIT = ("memchr@2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
-              "Unlicense OR MIT")
+UNLICENSE_MIT = {  # exact archives that declare "Unlicense OR MIT"
+    "jiff@1.1.1": "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec",
+    "jiff-core@1.1.1": "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c",
+    "memchr@2.8.4": "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
+}
 ASN_IMPL = "asn1-rs-impl@0.2.0"
 ASN_IMPL_SHA256 = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
 ASN_IMPL_VCS = "a20e5f7319c896737ad0f2557037817b91ad854f"
@@ -147,6 +150,30 @@ ADDED_TEXTS = {
             "opus.c-lines-1-27": ("ropus-0.14.0/opus.c-lines-1-27",
                 "397d7a719277d56e00afda22aa73fb0f96b1a6ca77b79359ceed89b99f5a0879",
                 "https://github.com/xiph/opus", "788cc89ce4f2c42025d8c70ec1b4457dc89cd50f", "src/opus.c"),
+        }},
+    "jiff@1.1.1": {
+        "archive": "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec",
+        "vcs": {"git": {"sha1": "eaac039b8afb99d2a774661e63bc4ffac53f27a4"}, "path_in_vcs": "crates/jiff"},
+        "reason": "src/util/libm.rs comes from libm. Rounding in src/span.rs follows temporal-polyfill.",
+        "texts": {
+            "LICENSE-libm": ("rust-std-1.100.0/libm",
+                "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7",
+                "https://github.com/rust-lang/compiler-builtins", "a4c748f72a1dce652cc3e41c3a8425731bd1519a", "libm/LICENSE.txt"),
+            "LICENSE-temporal-polyfill": ("temporal-polyfill/LICENSE",
+                "cfc9b4163a202ffe37c834e7d63bd455f78809868549457da5f0db75f3f2c98e",
+                "https://github.com/fullcalendar/temporal-polyfill", "bc1baf3875392ecd8522d40e7eecb55fa582808c", "LICENSE"),
+        }},
+    "jiff-core@1.1.1": {
+        "archive": "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c",
+        "vcs": {"git": {"sha1": "eaac039b8afb99d2a774661e63bc4ffac53f27a4"}, "path_in_vcs": "crates/jiff-core"},
+        "reason": "src/civil/date.rs has two functions of Neri and Schneider. The package names their file, not its terms.",
+        "texts": {
+            "LICENSE-Neri-Schneider": ("neri-schneider/MIT.txt",
+                "da21aa64600bb02dc0f44871042cc5c0f6855dba659997dea98edfe266697553",
+                "https://github.com/cassioneri/eaf", "684d3cc32d14eee371d0abe4f683d6d6a49ed5c1", "LICENSES/MIT.txt"),
+            "neri_schneider.hpp-lines-1-3": ("neri-schneider/neri_schneider.hpp-lines-1-3",
+                "5c41979b95b0faaf6e11224319b2069bb9aae46fafb4e802f38526cf104949f0",
+                "https://github.com/cassioneri/eaf", "684d3cc32d14eee371d0abe4f683d6d6a49ed5c1", "algorithms/neri_schneider.hpp"),
         }},
     "rsa@0.10.0": {
         "archive": "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699",
@@ -524,10 +551,10 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
         require((key, checksum, declared, row["selected_texts"]) == (*WIDE_ZLIB[:3], {"Zlib": WIDE_ZLIB[3]}),
                 "wide requires the exact Zlib selection, the only text that it has")
         valid = {("Zlib",)}
-    elif (key, checksum, declared) == MEMCHR_MIT:
+    elif declared == "Unlicense OR MIT" and UNLICENSE_MIT.get(key) == checksum:
         require(row["selected_texts"] == {"MIT": "LICENSE-MIT"} and
                 {"COPYING", "LICENSE-MIT", "UNLICENSE"} <= notices.keys(),
-                "memchr requires the exact MIT selection and packaged alternatives")
+                f"the exact MIT selection and the packaged alternatives are required: {key}")
         valid = {("MIT",)}
     if valid is None:
         require(all(a in SELECTABLE for a in alternatives), f"unsupported license expression: {key}")

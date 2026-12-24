@@ -21,7 +21,7 @@ use crate::{
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
-        PlayerLink, RevocationSave,
+        PlayerLink, RevocationSave, WebName,
     },
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -102,8 +102,8 @@ const REMOVAL_WAIT: Duration = Duration::from_secs(5);
 const SLOW_SAVE: Duration = Duration::from_secs(3);
 /// Work that is only quick ends within this time.
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
-/// 1 January 2026. A clock before this was never set.
-const EARLIEST_CLOCK: u64 = 1_767_225_600;
+/// A clock before this was never set.
+const EARLIEST_CLOCK: u64 = crate::BUILT;
 
 struct Timing {
     /// How long the player waits at its start for each lock and for the state
@@ -117,6 +117,42 @@ struct Timing {
     patience: Duration,
     /// How often to see whether the state folder is still closed.
     look_again: Duration,
+    /// How often to see whether the certificate has to be renewed.
+    look_at_certificate: Duration,
+    /// For how long the clock must have gone on without a jump before that. Otherwise,
+    /// one that is years ahead for a moment would lock devices out.
+    steady: Duration,
+    /// The same before a start replaces a certificate that seems to have ended.
+    settled: Duration,
+}
+
+/// Notices if the clock jumps, by the time since the computer started, which goes on
+/// while it sleeps.
+#[derive(Default)]
+struct Clock {
+    /// The clock and that time when both were first seen, or since the last jump.
+    since: Option<(u64, Duration)>,
+    has_jumped: bool,
+}
+
+impl Clock {
+    /// Looks at both now. Returns for how long they have gone on together.
+    fn look(&mut self, now: u64, up: Duration) -> Duration {
+        const JUMP: u64 = 60 * 60;
+        // Before this it was never set, so its first jump is none.
+        if now < EARLIEST_CLOCK {
+            return Duration::ZERO;
+        }
+        if let Some((then, start)) = self.since {
+            let passed = up.saturating_sub(start);
+            if now.abs_diff(then + passed.as_secs()) <= JUMP {
+                return passed;
+            }
+            self.has_jumped = true;
+        }
+        self.since = Some((now, up));
+        Duration::ZERO
+    }
 }
 
 const TIMING: Timing = Timing {
@@ -125,6 +161,9 @@ const TIMING: Timing = Timing {
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
     look_again: Duration::from_secs(60),
+    look_at_certificate: Duration::from_secs(24 * 60 * 60),
+    steady: Duration::from_secs(20 * 60 * 60),
+    settled: Duration::from_secs(10 * 60),
 };
 
 /// Failures that can end without the owner. All others wait for a restart.
@@ -158,6 +197,8 @@ struct System {
     try_again: fn(&Path, &dyn Fn() -> bool) -> Trial,
     /// The clock, in Unix seconds. `None` if it is before 1970.
     now: fn() -> Option<u64>,
+    /// Since the computer started, with the time that it slept.
+    up: fn() -> Duration,
 }
 
 const SYSTEM: System = System {
@@ -165,6 +206,10 @@ const SYSTEM: System = System {
     try_limits: |ffmpeg| try_limits(ffmpeg, CHECK_LIMIT),
     try_again: |ffmpeg, give_up| try_limits_again(ffmpeg, LATER_CHECK_LIMIT, give_up),
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
+    up: || {
+        let clock = nix::time::ClockId::CLOCK_BOOTTIME;
+        clock.now().map_or(Duration::ZERO, Duration::from)
+    },
 };
 
 enum Source {
@@ -252,6 +297,10 @@ pub(super) struct Lan {
     ffmpeg: OnceLock<PathBuf>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
+    /// The owner's own name for this engine, with its certificate, for every start of the
+    /// service.
+    web: Arc<WebName>,
+    clock: Arc<Mutex<Clock>>,
 }
 
 type Claimed = Result<Arc<Folder>, &'static str>;
@@ -396,6 +445,7 @@ impl Off {
             state: "off".to_owned(),
             reason: Some(reason.to_owned()),
             address: None,
+            fingerprint: None,
             last_backup: None,
         })
     }
@@ -451,6 +501,8 @@ impl Lan {
             limits: OnceLock::new(),
             ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
+            web: Arc::default(),
+            clock: Arc::default(),
         }
     }
 
@@ -765,6 +817,8 @@ impl Lan {
         let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
+        let web = Arc::clone(&self.web);
+        let (clock, settled) = (Arc::clone(&self.clock), self.timing.settled);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // Before the store saves the address. It may be mistyped, or systemd
@@ -787,7 +841,17 @@ impl Lan {
                 listener()
             };
             let folder = claimed.unwrap_or_else(|| unclaimed(&state, owner))?;
-            open(folder, address, system.now, &player, listener, &log)
+            // A clock that jumped for a moment must not cost devices the certificate that
+            // is still right for them. It is tried again soon.
+            let now = (system.now)().unwrap_or(0);
+            let is_unsettled = {
+                let mut clock = lock(&clock);
+                clock.look(now, (system.up)()) < settled && clock.has_jumped
+            };
+            if is_unsettled && folder.has_ended(address.ip(), now) {
+                return Err(CLOCK_WRONG);
+            }
+            open(folder, address, system.now, &player, web, listener, &log)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -816,12 +880,14 @@ impl Lan {
     /// Returns why the service has to start again, once it is shut down.
     async fn watch(&self, running: Running) -> &'static str {
         let service = Arc::clone(&running.service);
+        let folder = Arc::clone(&running.folder);
         *self.lock() = Phase::Running(running);
         let category = tokio::select! {
             () = service.terminated() => SERVICE_ENDED,
             // The clock was changed after the certificate was made.
             () = service.certificate_unfit() => CLOCK_WRONG,
             () = self.opened_again() => STATE_OPENED,
+            category = self.keep_certificate(&service, folder) => category,
         };
         drop(service);
         let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(category));
@@ -831,6 +897,55 @@ impl Lan {
             let _ = on_a_thread(move || running.shut_down(&log)).await;
         }
         category
+    }
+
+    /// Renews the certificate for paired devices long before it ends, from the same key
+    /// and without ending a connection. Never returns: a failure is tried again.
+    async fn keep_certificate(&self, service: &LocalService, folder: Arc<Folder>) -> &'static str {
+        let mut said = None;
+        loop {
+            let begun = |now: u64| {
+                let from = service.certificate_validity().0;
+                i64::try_from(now).is_ok_and(|now| now >= from)
+            };
+            let look = || {
+                let now = (self.system.now)().unwrap_or(0);
+                (now, lock(&self.clock).look(now, (self.system.up)()))
+            };
+            // Devices refuse one that begins later, so that cannot wait for a day.
+            let is_early = tokio::select! {
+                () = sleep(self.timing.look_at_certificate) => false,
+                () = service.certificate_early() => true,
+            };
+            if is_early {
+                look();
+                sleep(self.timing.settled).await;
+            }
+            let (now, steady) = look();
+            // If the clock is behind after all, devices still accept what is made then,
+            // unless it is behind by more than the certificate lives.
+            let needed = match begun(now) {
+                true => self.timing.steady,
+                false => self.timing.settled,
+            };
+            if steady < needed || !Folder::is_due(service.certificate_validity(), now) {
+                continue;
+            }
+            let (folder, address) = (Arc::clone(&folder), service.local_addr().ip());
+            let loaded = on_a_thread(move || folder.renew(address, now)).await;
+            let failed = match loaded {
+                Ok(Ok(leaf)) => {
+                    let shown = service.renew_certificate(leaf.into());
+                    shown.is_err().then_some(UNAVAILABLE)
+                }
+                Ok(Err(error)) => Some(error.category()),
+                Err(error) => Some(error.category()),
+            };
+            if let Some(category) = failed.filter(|_| said != failed) {
+                self.log.say(category);
+            }
+            said = failed;
+        }
     }
 
     /// Waits until somebody opens the closed state folder. Closing it again would
@@ -918,12 +1033,16 @@ impl Lan {
             Source::Passed(listener) => listener.local_addr().ok(),
             Source::Unusable(_) => None,
         };
+        let mut fingerprint = None;
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
             Phase::Failed(category) => ("failed", Some(self.explain(category).to_owned())),
             Phase::Running(running) => match running.trouble() {
                 Some(category) => ("failed", Some(category.to_owned())),
-                None => ("running", None),
+                None => {
+                    fingerprint = running.service.certificate_fingerprint();
+                    ("running", None)
+                }
             },
             Phase::Stopped => return None,
         };
@@ -931,6 +1050,7 @@ impl Lan {
             state: state.to_owned(),
             reason,
             address: known.map(|address| format!("https://{address}")),
+            fingerprint,
             last_backup: None,
         })
     }
@@ -962,6 +1082,12 @@ impl Lan {
         }
         if (self.system.now)().is_none_or(|now| now < EARLIEST_CLOCK) {
             return Err("clock_not_set".into());
+        }
+        // Devices would refuse such a certificate. It is made again within minutes.
+        let from = service.certificate_validity().0;
+        let now = (self.system.now)().and_then(|now| i64::try_from(now).ok());
+        if now.is_some_and(|now| now < from) {
+            return Err("certificate_renewing".into());
         }
         // The same check as when a device uses the code: it would be refused.
         if service.pairing_health().map_err(refusal)?.clock_behind {
@@ -1106,7 +1232,8 @@ impl Lan {
         const NOT_MADE: &str = "backup_not_made";
         let end = Instant::now() + REMOVAL_WAIT;
         // Before the save: whatever is removed after this can be in it.
-        let time = (self.system.now)().ok_or(CLOCK_WRONG)?;
+        let time = (self.system.now)().filter(|now| *now >= EARLIEST_CLOCK);
+        let time = time.ok_or("clock_not_set")?;
         // A device that was removed must not be in it.
         let (save, folder) = self.with_service(|running| {
             let save = running.service.save_pairings(Self::reopen(running));
@@ -1319,6 +1446,7 @@ fn open(
     address: SocketAddr,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
+    web: Arc<WebName>,
     listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
@@ -1341,6 +1469,7 @@ fn open(
         identity.key().clone_key(),
         pairings,
         Some(player),
+        web,
         listener,
     )
     .map_err(|error| start_category(&error))?;

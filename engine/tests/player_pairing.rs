@@ -509,6 +509,16 @@ Wait a few seconds. Then run this again.
 ",
         ),
         (
+            json!({"error": "certificate_renewing"}),
+            "\
+The clock of this computer was changed. The player is making a new certificate for
+devices, which takes about 10 minutes.
+Check that the date and time are right, and leave the player running. Then run this
+again. The pairings stay as they are.
+No code was made.
+",
+        ),
+        (
             json!({"error": "lan_failed", "reason": "lan_port_in_use"}),
             "\
 Network control of this player is not running.

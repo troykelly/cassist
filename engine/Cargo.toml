@@ -51,6 +51,8 @@ zune-core = { version = "=0.5.5", default-features = false }
 zune-jpeg = { version = "=0.5.17", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Reads answers of DNS servers. Its features must be those of the tests below.
+domain = { version = "=0.13.1", default-features = false }
 nix = { version = "=0.32.0", default-features = false, features = ["event", "fs", "process", "signal", "time"] }
 # Takes over the listener that systemd passes, which needs unsafe code.
 sd-listen-fds = "=0.2.0"

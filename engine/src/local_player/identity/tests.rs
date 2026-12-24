@@ -316,7 +316,7 @@ fn renews_the_certificate_from_the_same_key() {
     assert_eq!(state.start(last).unwrap().leaf, first.leaf);
     // Shortly before the end, after it, and once the clock was corrected.
     let mut earlier = first.leaf.clone();
-    for now in [last + 1, NOW + 2 * LIFETIME, NOW] {
+    for now in [last + 1, NOW + 2 * LIFETIME] {
         let renewed = state.start(now).unwrap();
         assert_ne!(renewed.leaf, earlier);
         assert_eq!(renewed.key(), first.key());
@@ -324,6 +324,96 @@ fn renews_the_certificate_from_the_same_key() {
         assert_eq!(state.certificate(), renewed.leaf.to_vec());
         earlier = renewed.leaf;
     }
+}
+
+/// Home Assistant and the app check the dates by their own clocks, and Home Assistant
+/// stops for good if they do not fit. Installed versions keep doing that.
+#[test]
+fn the_certificate_suits_devices_whose_clock_is_wrong() {
+    const { assert!(BACKDATED >= DAY && RENEW_BEFORE >= 100 * DAY) };
+    const { assert!(BACKDATED + LIFETIME <= LONGEST) };
+    let made = (NOW - BACKDATED, NOW + LIFETIME);
+    let days = |days: i64| u64::try_from(NOW + days * DAY).unwrap();
+    assert!(!Folder::is_due(made, days(0)) && !Folder::is_due(made, days(600)));
+    assert!(Folder::is_due(made, days(601)) && Folder::is_due(made, days(9000)));
+    // Made while the clock was ahead, or before it was ever set.
+    assert!(Folder::is_due(made, days(-8)));
+    assert!(Folder::is_due((EARLIEST_CLOCK, PROVISIONAL), days(0)));
+    // A clock that was never set decides nothing.
+    assert!(!Folder::is_due(made, 5));
+}
+
+/// The clock is behind by years, but after the build. Then it jumps to the right time.
+#[test]
+fn a_good_certificate_survives_a_clock_that_was_far_behind() {
+    let state = Synthetic::new();
+    let right = NOW + 3 * LIFETIME;
+    let time = |now: i64| u64::try_from(now).unwrap();
+    let good = state.start(right).unwrap();
+    // Replaced only by the running service.
+    assert_eq!(state.start(NOW).unwrap().leaf, good.leaf);
+    let made = state.open().unwrap().renew(ADDRESS, time(NOW)).unwrap();
+    assert_eq!(state.start(NOW + DAY).unwrap().leaf.to_vec(), made);
+    let folder = state.open().unwrap();
+    assert!(!folder.has_ended(ADDRESS, time(right)));
+    drop(folder);
+    for _ in 0..2 {
+        assert_eq!(state.start(right + DAY).unwrap().leaf, good.leaf);
+    }
+    // Once both have ended, there is a new one.
+    let later = right + 2 * LIFETIME;
+    assert!(state.open().unwrap().has_ended(ADDRESS, time(later)));
+    let new = state.start(later).unwrap();
+    assert_eq!(validity(&new.leaf), (later - BACKDATED, later + LIFETIME));
+    // With a full disk, it is used all the same. A damaged one does no harm.
+    let prepared = || {
+        let state = Synthetic::new();
+        let good = state.start(right).unwrap().leaf;
+        state.open().unwrap().renew(ADDRESS, time(NOW)).unwrap();
+        (state, good)
+    };
+    let (state, _) = prepared();
+    let folder = state.open().unwrap();
+    fault::start(None);
+    folder.load(ADDRESS, time(right)).unwrap();
+    let steps = fault::finish();
+    let write = steps.iter().position(|step| *step == Step::WriteTemporary);
+    let (state, good) = prepared();
+    let folder = state.open().unwrap();
+    fault::start(Some((write.unwrap(), Fault::Fail(Errno::ENOSPC))));
+    let found = folder.load(ADDRESS, time(right));
+    fault::finish();
+    let found = found.unwrap();
+    assert_eq!(
+        (found.leaf, found.not_renewed),
+        (good, Some(Error::NoSpace))
+    );
+    let (state, good) = prepared();
+    state.mode("identity/certificate.old", 0o644);
+    let new = state.start(right).unwrap().leaf;
+    assert_ne!(new, good);
+    assert_eq!(validity(&new), (right - BACKDATED, right + LIFETIME));
+    // One of another key or for another address is never taken.
+    let state = Synthetic::seeded();
+    fs::write(state.path("identity/certificate.old"), &good).unwrap();
+    state.mode("identity/certificate.old", 0o600);
+    assert_ne!(state.start(right).unwrap().leaf, good);
+}
+
+#[test]
+fn replaces_the_long_certificate_of_an_older_player() {
+    let state = Synthetic::seeded();
+    let key = Key::parse(Zeroizing::new(state.key().unwrap())).unwrap();
+    let time = |at| ASN1Time::from_timestamp(at).unwrap().to_datetime();
+    let mut params = CertificateParams::new([ADDRESS.to_string()]).unwrap();
+    params.not_before = time(NOW - DAY);
+    params.not_after = time(NOW + 3650 * DAY);
+    let old = params.self_signed(&key).unwrap().der().to_vec();
+    fs::write(state.path("identity/certificate.der"), &old).unwrap();
+    let started = state.start(NOW).unwrap();
+    assert_eq!(validity(&started.leaf), (NOW - BACKDATED, NOW + LIFETIME));
+    assert_eq!(started.key().secret_der(), state.key().unwrap());
+    assert!(!started.created);
 }
 
 #[test]
@@ -391,17 +481,42 @@ fn the_certificate_only_serves_tls_and_is_no_authority() {
     assert_ne!(serials[0], serials[1]);
 }
 
+/// Devices whose clock is right accept such a certificate: it has begun, and not ended.
 #[test]
-fn makes_nothing_with_a_clock_that_was_never_set() {
-    let state = Synthetic::new();
-    for now in [0, EARLIEST_CLOCK - 1] {
-        state.start(now).map(drop).unwrap_err();
-        assert_eq!(state.key(), None);
+fn a_first_start_with_a_clock_that_was_never_set_makes_a_certificate_of_the_build_date() {
+    for now in [0, 5, EARLIEST_CLOCK - 1] {
+        let state = Synthetic::new();
+        let first = state.start(now).unwrap();
+        assert!(first.created);
+        assert_eq!(validity(&first.leaf), (EARLIEST_CLOCK, PROVISIONAL));
+        state.pair();
+        // The same at the next start with such a clock.
+        assert_eq!(state.start(now).unwrap().leaf, first.leaf);
+        // Once the clock is right, there is a normal one, for the same key.
+        let right = state.start(NOW).unwrap();
+        assert_eq!(validity(&right.leaf), (NOW - BACKDATED, NOW + LIFETIME));
+        assert_eq!(right.key(), first.key());
+        assert!(!right.created);
     }
-    state.start(EARLIEST_CLOCK).unwrap();
-    assert_eq!(state.start(0).unwrap_err(), Error::Clock);
-    let far = state.open().unwrap().load(ADDRESS, u64::MAX);
+    let far = Synthetic::new().open().unwrap().load(ADDRESS, u64::MAX);
     assert_eq!(far.unwrap_err(), Error::Clock);
+}
+
+#[test]
+fn a_clock_that_is_behind_leaves_the_certificate_alone() {
+    // Also one that would be due by its own dates.
+    for made in [NOW, NOW + 3 * LIFETIME] {
+        let state = Synthetic::new();
+        let first = state.start(made).unwrap();
+        for now in [0, EARLIEST_CLOCK - 1, EARLIEST_CLOCK, made - BACKDATED - 1] {
+            assert_eq!(state.start(now).unwrap().leaf, first.leaf, "{now}");
+        }
+        // Another address needs another one all the same.
+        let other = state.start_at("192.168.1.20".parse().unwrap(), 5).unwrap();
+        assert_ne!(other.leaf, first.leaf);
+        assert_eq!(other.key(), first.key());
+        assert_eq!(validity(&other.leaf), (EARLIEST_CLOCK, PROVISIONAL));
+    }
 }
 
 #[test]
@@ -944,10 +1059,23 @@ fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
     fault::start(None);
     folder.load(ADDRESS, now.try_into().unwrap()).unwrap();
     let steps = fault::finish();
-    let write = steps.iter().position(|&s| s == Step::WriteTemporary);
-    fs::write(state.path("identity/certificate.der"), &old).unwrap();
+    let mut writes = steps.iter().enumerate();
+    let is_write = |step: &(usize, &Step)| *step.1 == Step::WriteTemporary;
+    let help = writes.by_ref().find(is_write).unwrap().0;
+    let write = writes.find(is_write).unwrap().0;
+    let again = || fs::write(state.path("identity/certificate.der"), &old).unwrap();
 
-    let full = Some((write.unwrap(), Fault::Fail(Errno::ENOSPC)));
+    // The copy of the old one is only a help. Without it, there is a new one all the same.
+    again();
+    fault::start(Some((help, Fault::Fail(Errno::ENOSPC))));
+    let identity = folder.load(ADDRESS, now.try_into().unwrap());
+    fault::finish();
+    let identity = identity.unwrap();
+    assert_ne!(identity.leaf.to_vec(), old);
+    assert_eq!(identity.not_renewed, None);
+    again();
+
+    let full = Some((write, Fault::Fail(Errno::ENOSPC)));
     fault::start(full);
     let identity = folder.load(ADDRESS, now.try_into().unwrap());
     fault::finish();
@@ -955,8 +1083,8 @@ fn a_certificate_that_is_still_valid_is_used_if_the_disk_is_full() {
     assert_eq!(identity.leaf.to_vec(), old);
     assert_eq!(identity.not_renewed, Some(Error::NoSpace));
 
-    // It cannot stand in for one with another address.
-    fault::start(full);
+    // It cannot stand in for one with another address, and is not kept beside that.
+    fault::start(Some((help, Fault::Fail(Errno::ENOSPC))));
     let other = folder.load("192.168.1.20".parse().unwrap(), now.try_into().unwrap());
     fault::finish();
     assert_eq!(other.unwrap_err(), Error::NoSpace);

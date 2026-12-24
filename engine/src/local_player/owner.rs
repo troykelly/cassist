@@ -539,6 +539,15 @@ Network control of this player is still starting.
 Wait a few seconds. Then run this again."
                 .into()
         }
+        "certificate_renewing" => {
+            return "\
+The clock of this computer was changed. The player is making a new certificate for
+devices, which takes about 10 minutes.
+Check that the date and time are right, and leave the player running. Then run this
+again. The pairings stay as they are.
+No code was made."
+                .into()
+        }
         "clock_behind" => {
             return format!(
                 "{}\n{CLOCK_WAS_AHEAD}\nNo code was made.",
@@ -625,6 +634,13 @@ That folder may be full. Delete what you do not need there, but not its folder
     }
 }
 
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 95
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
+}
+
 /// Network control in words, for `status`.
 pub(super) fn lan_status(lan: &LanReport) -> String {
     let address = lan.address.as_deref().filter(|address| is_address(address));
@@ -643,6 +659,17 @@ Wait a few seconds. Then run this again."
     };
     if let Some(address) = address {
         let _ = write!(text, "\nIts address is:\n{address}");
+    }
+    if let Some(fingerprint) = lan
+        .fingerprint
+        .as_deref()
+        .filter(|text| is_fingerprint(text))
+    {
+        let _ = write!(
+            text,
+            "\nA browser there warns about its certificate, which this computer made itself.\n\
+             It is the right one if the browser shows this SHA-256 fingerprint:\n{fingerprint}"
+        );
     }
     if lan.state == "running" {
         let last = lan.last_backup.as_ref();

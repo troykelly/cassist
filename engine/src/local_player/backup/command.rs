@@ -56,8 +56,8 @@ fn back_up(args: impl Iterator<Item = OsString>) -> Result<String, String> {
     Ok(made(&path, &archive))
 }
 
-/// 1 January 2026. A clock before this was never set.
-pub(super) const EARLIEST_CLOCK: u64 = 1_767_225_600;
+/// A clock before this was never set.
+pub(super) const EARLIEST_CLOCK: u64 = crate::BUILT;
 
 pub(super) fn is_name(file: &OsString) -> bool {
     !file.is_empty() && !file.as_encoded_bytes().starts_with(b"-")
