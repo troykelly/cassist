@@ -5,6 +5,9 @@
 //! for the difference of both clocks, and each one to there an upper limit, whatever the
 //! network did. Between two messages the limits loosen by how much the speeds of the
 //! clocks can differ. That is learned too, in the same way: from limits some time apart.
+//!
+//! If a message cannot be true, the time or a speed changed, or the message is wrong. Then
+//! new limits are collected from both ways, and what they say decides which it was.
 
 use std::collections::VecDeque;
 
@@ -13,10 +16,17 @@ const BILLION: i128 = 1_000_000_000;
 /// clock of this computer by up to 500 of a million, and its crystal adds to that.
 const WIDE: i64 = 1_000_000;
 /// By how much a speed can change against what was learned over the last seconds.
-const STEADY: i64 = 10_000;
+const STEADY: i64 = 50_000;
 /// How often the limits are kept to learn the speed, and how many of them.
 const KEEP_NS: u64 = 2_000_000_000;
 const KEPT: usize = 16;
+/// After a message that cannot be true at all, the old time is used for so long. An answer
+/// normally comes much sooner, and one wrong message does no harm.
+const HOLD_NS: u64 = 100_000_000;
+/// So many messages in a row that seem to come this late make a question worth asking: the
+/// time may have gone back, which they cannot prove.
+const LATE: u8 = 3;
+const LATE_NS: i64 = 1_000_000;
 
 /// A limit of the network time minus the local time, true at one local time.
 #[derive(Clone, Copy)]
@@ -40,11 +50,59 @@ pub(super) enum Side {
     Upper,
 }
 
+/// The tightest limit of each side. Both move apart by a range of speeds.
+#[derive(Clone, Copy, Default)]
+struct Pair {
+    lower: Option<Limit>,
+    upper: Option<Limit>,
+}
+
+impl Pair {
+    fn take(&mut self, side: Side, new: Limit, now: u64, (slow, fast): (i64, i64)) {
+        let (place, is_tighter) = match side {
+            Side::Lower => {
+                let old = self.lower.map(|old| old.moved(now, slow));
+                let tighter = old.is_none_or(|old| new.moved(now, slow) >= old);
+                (&mut self.lower, tighter)
+            }
+            Side::Upper => {
+                let old = self.upper.map(|old| old.moved(now, fast));
+                let tighter = old.is_none_or(|old| new.moved(now, fast) <= old);
+                (&mut self.upper, tighter)
+            }
+        };
+        if is_tighter {
+            *place = Some(new);
+        }
+    }
+
+    fn at(&self, now: u64, (slow, fast): (i64, i64)) -> Option<(i64, i64)> {
+        Some((self.lower?.moved(now, slow), self.upper?.moved(now, fast)))
+    }
+
+    fn contradicts(&self, side: Side, new: Limit, now: u64, (slow, fast): (i64, i64)) -> bool {
+        match side {
+            Side::Lower => self
+                .upper
+                .is_some_and(|upper| new.moved(now, slow) > upper.moved(now, fast)),
+            Side::Upper => self
+                .lower
+                .is_some_and(|lower| new.moved(now, fast) < lower.moved(now, slow)),
+        }
+    }
+}
+
+/// Something cannot be true. New limits are collected until both ways are known again.
+struct Doubt {
+    since: u64,
+    fresh: Pair,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Change {
     None,
-    /// This cannot be true. If the next one of its side says so too, it is a jump.
-    Doubt,
+    /// Ask at once: the time may have changed.
+    Ask,
     /// The network time jumped. What was known is dropped.
     Jump,
 }
@@ -60,25 +118,29 @@ pub(super) struct Mapping {
     pub(super) rate_error: u64,
 }
 
+const ANY: (i64, i64) = (-WIDE, WIDE);
+
 pub(super) struct Estimator {
-    lower: Option<Limit>,
-    upper: Option<Limit>,
+    limits: Pair,
+    /// The same without trust in the learned speed.
+    wide: Pair,
     /// Slowest and fastest speed that is possible.
     rate: (i64, i64),
     /// Time, lower and upper limit.
     kept: VecDeque<(u64, i64, i64)>,
-    /// How often in a row a limit of each side could not be true.
-    strikes: [u8; 2],
+    doubt: Option<Doubt>,
+    late: u8,
 }
 
 impl Default for Estimator {
     fn default() -> Self {
         Self {
-            lower: None,
-            upper: None,
-            rate: (-WIDE, WIDE),
+            limits: Pair::default(),
+            wide: Pair::default(),
+            rate: ANY,
             kept: VecDeque::new(),
-            strikes: [0; 2],
+            doubt: None,
+            late: 0,
         }
     }
 }
@@ -88,65 +150,76 @@ impl Estimator {
     /// before `at`, nor before any earlier `now`.
     pub(super) fn submit(&mut self, side: Side, at: u64, ns: i64, now: u64) -> Change {
         let new = Limit { at, ns };
-        if self.contradicts(side, new, now, self.rate) {
-            if self.contradicts(side, new, now, (-WIDE, WIDE)) {
-                // One wrong message is dropped. The second one is believed.
-                let strikes = &mut self.strikes[side as usize];
-                *strikes += 1;
-                if *strikes < 2 {
-                    return Change::Doubt;
-                }
-                *self = Self::default();
-                self.take(side, new, now);
-                return Change::Jump;
-            }
-            // Only the speed changed.
-            self.rate = (-WIDE, WIDE);
-            self.kept.clear();
+        if let Some(doubt) = self.doubt.take() {
+            return self.resolve(doubt, side, new, now);
         }
-        self.strikes[side as usize] = 0;
-        self.take(side, new, now);
+        if self.limits.contradicts(side, new, now, self.rate) {
+            let mut fresh = Pair::default();
+            fresh.take(side, new, now, ANY);
+            self.doubt = Some(Doubt { since: now, fresh });
+            return Change::Ask;
+        }
+        let is_late = side == Side::Lower
+            && self
+                .limits
+                .at(now, self.rate)
+                .is_some_and(|(lower, upper)| {
+                    let width = upper.saturating_sub(lower);
+                    new.ns < lower.saturating_sub(width.max(LATE_NS))
+                });
+        self.accept(side, new, now);
+        if side == Side::Upper {
+            return Change::None;
+        }
+        self.late = if is_late {
+            self.late.saturating_add(1)
+        } else {
+            0
+        };
+        match self.late {
+            LATE => Change::Ask,
+            _ => Change::None,
+        }
+    }
+
+    fn accept(&mut self, side: Side, new: Limit, now: u64) {
+        self.limits.take(side, new, now, self.rate);
+        self.wide.take(side, new, now, ANY);
         self.learn(now);
-        Change::None
     }
 
-    fn contradicts(&self, side: Side, new: Limit, now: u64, (slow, fast): (i64, i64)) -> bool {
-        match side {
-            Side::Lower => self
-                .upper
-                .is_some_and(|upper| new.moved(now, slow) > upper.moved(now, fast)),
-            Side::Upper => self
-                .lower
-                .is_some_and(|lower| new.moved(now, fast) < lower.moved(now, slow)),
+    /// One more message after one that could not be true.
+    fn resolve(&mut self, mut doubt: Doubt, side: Side, new: Limit, now: u64) -> Change {
+        if doubt.fresh.contradicts(side, new, now, ANY) {
+            // One of the two is wrong. The later one counts.
+            doubt.fresh = Pair::default();
         }
-    }
-
-    /// Keeps the tighter one.
-    fn take(&mut self, side: Side, new: Limit, now: u64) {
-        let (slow, fast) = self.rate;
-        match side {
-            Side::Lower => {
-                let old = self.lower.map(|old| old.moved(now, slow));
-                if old.is_none_or(|old| new.moved(now, slow) >= old) {
-                    self.lower = Some(new);
-                }
-            }
-            Side::Upper => {
-                let old = self.upper.map(|old| old.moved(now, fast));
-                if old.is_none_or(|old| new.moved(now, fast) <= old) {
-                    self.upper = Some(new);
-                }
-            }
+        doubt.fresh.take(side, new, now, ANY);
+        let fresh = doubt.fresh;
+        let Some((lower, upper)) = fresh.at(now, ANY) else {
+            self.doubt = Some(doubt);
+            return Change::Ask;
+        };
+        let agrees = |old: Option<(i64, i64)>| {
+            old.is_none_or(|(old_lower, old_upper)| lower <= old_upper && old_lower <= upper)
+        };
+        let is_as_before = agrees(self.limits.at(now, self.rate));
+        let is_possible = agrees(self.wide.at(now, ANY));
+        if !is_as_before {
+            *self = Self {
+                limits: fresh,
+                wide: fresh,
+                ..Self::default()
+            };
         }
-    }
-
-    fn limits(&self, now: u64) -> Option<(i64, i64)> {
-        let (slow, fast) = self.rate;
-        Some((self.lower?.moved(now, slow), self.upper?.moved(now, fast)))
+        match is_as_before || is_possible {
+            true => Change::None,
+            false => Change::Jump,
+        }
     }
 
     fn learn(&mut self, now: u64) {
-        let Some((lower, upper)) = self.limits(now) else {
+        let Some((lower, upper)) = self.limits.at(now, self.rate) else {
             return;
         };
         if self
@@ -156,7 +229,7 @@ impl Estimator {
         {
             return;
         }
-        let (mut slow, mut fast) = (-WIDE, WIDE);
+        let (mut slow, mut fast) = ANY;
         for &(then, old_lower, old_upper) in &self.kept {
             let passed = i128::from(now - then);
             let rate = |ns: i64| (i128::from(ns) * BILLION).div_euclid(passed) as i64;
@@ -168,30 +241,54 @@ impl Estimator {
         }
         if slow > fast {
             // The speed was not steady. Learn it again.
-            (slow, fast) = (-WIDE, WIDE);
             self.kept.clear();
+            self.limits = self.wide;
+            self.rate = ANY;
+            return;
         }
         self.kept.push_back((now, lower, upper));
         // The limits themselves become points of now, so that a new speed counts from now.
-        self.lower = Some(Limit { at: now, ns: lower });
-        self.upper = Some(Limit { at: now, ns: upper });
+        self.limits = Pair {
+            lower: Some(Limit { at: now, ns: lower }),
+            upper: Some(Limit { at: now, ns: upper }),
+        };
         self.rate = (slow, fast);
     }
 
-    /// `None` until there was a message each way.
+    /// `None` until there was a message each way, and while the time is unknown.
     pub(super) fn mapping(&self, now: u64) -> Option<Mapping> {
-        let (lower, upper) = self.limits(now)?;
-        let (slow, fast) = self.rate;
-        let width = upper.abs_diff(lower);
-        Some(Mapping {
-            at: now,
-            offset: lower.saturating_add_unsigned(width / 2),
-            // One more, because clocks are read in whole ns.
-            error: width.div_ceil(2) + 1,
-            rate: (slow + fast) / 2,
-            rate_error: fast.abs_diff(slow).div_ceil(2) + 1,
-        })
+        let Some(doubt) = &self.doubt else {
+            return mapping(now, self.limits.at(now, self.rate)?, self.rate);
+        };
+        // If only a speed changed, this is still true.
+        let (mut lower, mut upper) = self.wide.at(now, ANY)?;
+        let width = upper.saturating_sub(lower);
+        let fresh = doubt.fresh;
+        let above = fresh.lower.map(|limit| limit.moved(now, -WIDE));
+        let below = fresh.upper.map(|limit| limit.moved(now, WIDE));
+        if above.is_some_and(|above| above > upper) || below.is_some_and(|below| below < lower) {
+            // It jumped, or one message is wrong.
+            let is_held = now.saturating_sub(doubt.since) < HOLD_NS;
+            let old = self.limits.at(now, self.rate).filter(|_| is_held)?;
+            return mapping(now, old, self.rate);
+        }
+        // Room for a small jump too.
+        upper = upper.max(above.map_or(i64::MIN, |above| above.saturating_add(width)));
+        lower = lower.min(below.map_or(i64::MAX, |below| below.saturating_sub(width)));
+        mapping(now, (lower, upper), ANY)
     }
+}
+
+fn mapping(now: u64, (lower, upper): (i64, i64), (slow, fast): (i64, i64)) -> Option<Mapping> {
+    let width = upper.abs_diff(lower);
+    Some(Mapping {
+        at: now,
+        offset: lower.saturating_add_unsigned(width / 2),
+        // One more, because clocks are read in whole ns.
+        error: width.div_ceil(2) + 1,
+        rate: (slow + fast) / 2,
+        rate_error: fast.abs_diff(slow).div_ceil(2) + 1,
+    })
 }
 
 #[cfg(test)]
@@ -262,8 +359,10 @@ mod tests {
             worst
         }
 
-        fn submit(&mut self, side: Side, at: u64, ns: i64, now: u64) {
-            self.jumps += usize::from(self.estimator.submit(side, at, ns, now) == Change::Jump);
+        fn submit(&mut self, side: Side, at: u64, ns: i64, now: u64) -> Change {
+            let change = self.estimator.submit(side, at, ns, now);
+            self.jumps += usize::from(change == Change::Jump);
+            change
         }
     }
 
@@ -273,55 +372,150 @@ mod tests {
             let mut world = World::new(rate);
             let worst = world.run(1, 120, 200_000);
             println!("{rate}: {worst} ns");
-            // An average message needs 120 us. This must be nearly as good at any time,
-            // although there is only one question a second.
-            assert!(worst < 150_000, "{rate}: {worst}");
+            // An average message needs 120 us. A second without a question adds 50 us.
+            assert!(worst < 200_000, "{rate}: {worst}");
             assert_eq!(world.jumps, 0);
         }
+    }
+
+    /// Ten seconds after a change. One message each 125 ms, and a question as often as given,
+    /// or at once if it is wanted. Returns for how long and by how much a claim was false, and
+    /// until when.
+    fn after(world: &mut World, start: u64, delay: u64, every: u64) -> (u64, u64, u64) {
+        const TURN: u64 = 5 * MS;
+        let (mut false_for, mut beyond, mut last) = (0, 0, 0);
+        let (mut asked, mut wanted) = (start, false);
+        for turn in 1..2_000 {
+            let now = start + turn * TURN;
+            if turn % 25 == 0 {
+                let sent = now - world.delay(delay).min(4 * MS);
+                let limit = world.truth(sent) - (now - sent) as i64;
+                wanted |= world.submit(Side::Lower, now, limit, now) == Change::Ask;
+            }
+            if now - asked >= every || (wanted && now - asked >= 125 * MS) {
+                (asked, wanted) = (now, false);
+                let arrived = now + world.delay(delay).min(2 * MS);
+                let limit = world.truth(arrived) + (arrived - now) as i64;
+                let change = world.submit(Side::Upper, now, limit, now + 4 * MS);
+                wanted |= change == Change::Ask;
+            }
+            let now = now + 4 * MS;
+            if let Some(mapping) = world.estimator.mapping(now) {
+                let wrong = mapping.offset.abs_diff(world.truth(now));
+                if wrong > mapping.error {
+                    false_for += TURN;
+                    beyond = beyond.max(wrong - mapping.error);
+                    last = now - start;
+                }
+            }
+        }
+        (false_for, beyond, last)
     }
 
     #[test]
     fn a_new_speed_is_learned_without_a_jump() {
-        let mut world = World::new(20_000);
-        world.run(1, 60, 200_000);
-        let at = world.truth(61 * SECOND);
-        world.rate = -300_000;
-        world.offset += at - world.truth(61 * SECOND);
-        // Until it is noticed, the limits may be wrong. That is a known weakness.
-        for turn in 0..32 {
-            let sent = 61 * SECOND + turn * 125 * MS;
-            let heard = sent + world.delay(200_000);
-            let limit = world.truth(sent) - (heard - sent) as i64;
-            world.submit(Side::Lower, heard, limit, heard);
-            let limit = world.truth(heard + 40_000) + 20_000;
-            world.submit(Side::Upper, heard + 20_000, limit, heard + 60_000);
+        for (new, delay) in [
+            (50_000, 200_000),
+            (500_000, 200_000),
+            (-460_000, 200_000),
+            (50_000, 1_000_000),
+            (500_000, 1_000_000),
+        ] {
+            let (mut worst_for, mut worst, mut worst_last) = (0, 0, 0);
+            for seed in 1..=40 {
+                let mut world = World::new(20_000);
+                world.random = seed * 7_919;
+                world.run(1, 60, delay);
+                let start = 61 * SECOND;
+                let at = world.truth(start);
+                world.rate = new;
+                world.offset += at - world.truth(start);
+                let (false_for, beyond, last) = after(&mut world, start, delay, SECOND);
+                assert_eq!(world.jumps, 0, "{new} {delay} {seed}");
+                worst_for = worst_for.max(false_for);
+                worst = worst.max(beyond);
+                worst_last = worst_last.max(last);
+            }
+            println!(
+                "speed {new}, delay {delay}: false for {} ms, until {} ms, by {} us",
+                worst_for / MS,
+                worst_last / MS,
+                worst / 1_000
+            );
+            assert!(worst_last < 3 * SECOND && worst < MS, "{new} {delay}");
         }
-        let worst = world.run(65, 60, 200_000);
-        assert!(worst < 150_000, "{worst}");
-        assert_eq!(world.jumps, 0);
     }
 
     #[test]
-    fn a_jump_is_found_both_ways_and_one_wrong_message_is_not_one() {
-        for jump in [SECOND as i64, -(SECOND as i64)] {
-            let mut world = World::new(0);
-            world.run(1, 20, 200_000);
-            let now = 21 * SECOND;
-            let wrong = world.truth(now) + 5 * jump;
-            let side = if jump > 0 { Side::Lower } else { Side::Upper };
-            world.submit(side, now, wrong, now);
-            assert_eq!(world.jumps, 0);
-            world.offset += jump;
-            // Checks against the truth only once the jump was found.
-            for turn in 0..4 {
-                let now = now + (turn + 1) * MS;
-                let truth = world.truth(now);
-                world.submit(Side::Lower, now, truth - 50_000, now);
-                world.submit(Side::Upper, now, truth + 50_000, now);
+    fn a_jump_is_noticed_and_the_claim_is_soon_true_again() {
+        let sizes = [300, 1_000, 1_500, 5_000, 1_000_000];
+        for (us, every) in sizes
+            .into_iter()
+            .flat_map(|us| [us, -us])
+            .flat_map(|us| [(us, SECOND), (us, 16 * SECOND)])
+        {
+            let (mut worst_for, mut worst, mut worst_last, mut reported) = (0, 0, 0, 0);
+            for seed in 1..=40 {
+                let mut world = World::new(20_000);
+                world.random = seed * 7_919;
+                world.run(1, 60, 200_000);
+                world.offset += us * 1_000;
+                let (false_for, beyond, last) = after(&mut world, 61 * SECOND, 200_000, every);
+                worst_for = worst_for.max(false_for);
+                worst = worst.max(beyond);
+                worst_last = worst_last.max(last);
+                reported += usize::from(world.jumps > 0);
+                assert!(world.jumps <= 1, "{us} {seed}");
             }
-            assert_eq!(world.jumps, 1, "{jump}");
-            world.run(22, 20, 200_000);
-            assert_eq!(world.jumps, 1);
+            println!(
+                "jump {us} us, asks each {} s: false for {} ms, until {} ms, by {} us, \
+                 reported in {reported} of 40",
+                every / SECOND,
+                worst_for / MS,
+                worst_last / MS,
+                worst / 1_000
+            );
+            // Up to 1 ms, a jump back cannot be told from messages that come late.
+            if us >= 1_000 || us <= -1_500 {
+                assert!(worst_last < 600 * MS, "{us}: {worst_last}");
+            } else if every == SECOND {
+                assert!(worst_last < 6 * SECOND, "{us}: {worst_last}");
+            }
+            if us.abs() >= 1_500 {
+                assert_eq!(reported, 40, "{us}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_wrong_message_does_little_harm() {
+        for us in [300, 900, 1_500, 1_000_000, 5_000_000_i64] {
+            for side in [Side::Lower, Side::Upper] {
+                let (mut worst_for, mut worst, mut jumps) = (0, 0, 0);
+                for seed in 1..=40 {
+                    let mut world = World::new(20_000);
+                    world.random = seed * 7_919;
+                    world.run(1, 60, 200_000);
+                    let start = 61 * SECOND;
+                    let wrong = match side {
+                        Side::Lower => us,
+                        Side::Upper => -us,
+                    };
+                    let limit = world.truth(start) + wrong * 1_000;
+                    world.submit(side, start, limit, start);
+                    let (false_for, beyond, _) = after(&mut world, start, 200_000, SECOND);
+                    worst_for = worst_for.max(false_for);
+                    worst = worst.max(beyond);
+                    jumps += world.jumps;
+                }
+                println!(
+                    "{side:?} wrong by {us} us: false for {} ms, by {} us, {jumps} jumps",
+                    worst_for / MS,
+                    worst / 1_000
+                );
+                assert_eq!(jumps, 0, "{side:?} {us}");
+                assert!(worst_for < 300 * MS && worst < 300_000, "{side:?} {us}");
+            }
         }
     }
 

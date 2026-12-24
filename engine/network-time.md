@@ -24,27 +24,45 @@ and the address of the network interface.
    to about half a minute apart. At first 0.1 % is assumed.
 
 It is `Locked` while the error is at most `max_error_ns`, and twice that once it is locked.
-There is no holding over: without a message for 5 s, or without an answer for 30 s, it is not
-locked any more.
+Without announcements for three of their intervals, a message for 5 s, or an answer for 30 s (longer
+if the master wants few questions), it is `Holding`: the time goes on at the last speed, and the error
+grows by what is not known about that speed. This is no lock. It ends when the error is five times
+`max_error_ns`. After a short lock the speed is less well known, so it ends sooner.
 
 `Domain::time_base` is new with another grandmaster and after a jump of the time. Then work out
 again everything that came from the old one. Another way to the same grandmaster is no change.
+
+Reading the clock never waits and takes no lock.
 
 ### Limits of the promise
 
 - **`error_ns` trusts the master.** Everybody in the network can say that it is one. PTP
   version 2 has no protection that this follower could use.
 - Clocks of this network that correct the time on the way (transparent clocks) are believed too.
-- The difference in speed must be below 0.1 %. If it changes by more than 0.001 %
-  within a short time, `error_ns` can be too small until the change is noticed.
-- **A jump is believed from the second message that shows it.** Until then the old time stays,
-  and it is wrong. For a jump forward that takes about two messages. For one backward it takes
-  a question and an answer more, up to about two seconds. A jump smaller than the error at that
-  time may not be noticed at all.
+- The difference in speed must be below 0.1 %.
+- **After a sudden change, `error_ns` is too small until the change is noticed.** A message that
+  cannot be true makes it ask the master at once. The table is from 40 simulated runs for each
+  line, with 8 messages and one question a second and random delays up to 0.2 ms. A real network
+  can be worse.
+
+| Change | `error_ns` too small for at most | New `time_base` |
+| --- | --- | --- |
+| Jump forward by 1.5 ms or more | 0.13 s | always |
+| Jump back by 1.5 ms or more | 0.5 s | always |
+| Jump back by 1 ms | until the next question that the master allows | sometimes |
+| Jump by 0.3 ms | 5 s, by up to 0.3 ms | no |
+| Speed of either clock changes by 0.05 % | 1 s, by up to 0.4 ms (2.5 s and 0.7 ms with delays up to 1 ms) | no |
+| One wrong message | 0.2 s, by up to 0.2 ms | no |
+
+- So a small jump can look like a change of speed. The time is right again soon, but `time_base`
+  stays the same. While a large contradiction is open, the old time stays in use for 0.1 s. After
+  that there is no time until an answer is here.
 - A network that is always slower one way than the other makes an error that nobody can see.
   It is within `error_ns`, but it does not go away with time.
 - Time stamps are made by software. How exact that is depends on the computer and its load.
   Hardware time stamps are not built.
+- If the network interface is removed and comes back, it joins the group again within about ten
+  seconds. This was not tested.
 - Not built: gPTP (802.1AS), peer delay, IPv6, being a master, and unicast.
 
 `Clock::made_up` gives a clock for tests. `media` has the count of frames since 1970 and the RTP
@@ -56,8 +74,9 @@ gives a time of day and says whether it comes from the network. It is not for so
 `Adapter` takes frames from one clock and gives them out at the speed of another with the same
 nominal rate. The caller says how late the output is, in frames. Half of an error is corrected in
 about 1.4 s, and the lasting difference of the clocks is learned. The speed changes by at most
-0.1 %. For more, use `skip`. It works with 32 samples around each place, so it needs up to
-18 frames more than it uses. The same calculation was in the speaker program before.
+0.1 %. For more, use `skip`, which is a hard cut and can click. It works with 32 samples around
+each place, so it needs 18 frames more than it uses. The same calculation was in the speaker
+program before.
 
 - It is not for other rates, such as 44.1 to 48 kHz.
 - Sound above 20 kHz (at 48 kHz) is made quieter.

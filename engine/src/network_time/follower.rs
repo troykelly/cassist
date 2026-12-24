@@ -16,15 +16,17 @@ const MASTERS: usize = 8;
 /// So many announcements in four intervals make a master, and so many missing end it.
 const QUALIFIED: u8 = 2;
 const MISSED: u64 = 3;
-/// Without a measurement for so long, the clock is lost.
+/// Without a measurement for so long, the clock is not locked.
 const NO_SYNC: u64 = 5 * SECOND;
 const NO_ANSWER: u64 = 30 * SECOND;
-/// After so long, a small jump could not be told from drift.
-const FORGET: u64 = 60 * SECOND;
+/// A clock that is gone is of use until its error is so many times the largest one allowed.
+const HOLD_ERRORS: u64 = 5;
+/// Never asks more often than this.
+const ASK_LEAST: u64 = SECOND / 8;
 
-/// From the exponent in a message, kept between 1/128 and 16 seconds.
+/// From the exponent in a message, kept between 1/128 and 64 seconds.
 fn interval(exponent: i8) -> u64 {
-    match exponent.clamp(-7, 4) {
+    match exponent.clamp(-7, 6) {
         exponent @ 0.. => SECOND << exponent,
         exponent => SECOND >> -exponent,
     }
@@ -69,6 +71,8 @@ pub(super) struct Follower {
     sequence: u16,
     /// When the open question was sent.
     asked: Option<u64>,
+    /// When the last one was sent.
+    asked_last: u64,
     ask_at: u64,
     ask_every: u64,
     random: u64,
@@ -76,8 +80,10 @@ pub(super) struct Follower {
     /// Of each side, the local time of the last measurement.
     measured: Option<[u64; 2]>,
     generation: u64,
-    locked: bool,
-    was_locked: bool,
+    /// The clock that was locked last, while its time is of use.
+    locked: Option<Source>,
+    /// A clock was found at some time.
+    was_found: bool,
 }
 
 impl Follower {
@@ -93,14 +99,15 @@ impl Follower {
             follow_up: None,
             sequence: 0,
             asked: None,
+            asked_last: 0,
             ask_at: 0,
             ask_every: SECOND,
             random: u64::from_ne_bytes(clock) | 1,
             estimator: Estimator::default(),
             measured: None,
             generation: 0,
-            locked: false,
-            was_locked: false,
+            locked: None,
+            was_found: false,
         }
     }
 
@@ -175,16 +182,21 @@ impl Follower {
         };
         match self.estimator.submit(side, at, limit, now) {
             Change::None => {}
-            // Only a question can show that the time went back. So do not wait for it.
-            Change::Doubt => self.ask_at = now,
+            Change::Ask => self.ask_now(now),
             Change::Jump => self.next_generation(),
         }
         self.measured.get_or_insert([now; 2])[side as usize] = now;
     }
 
+    /// Forgets an open question: its answer can come from before a change.
+    fn ask_now(&mut self, now: u64) {
+        self.asked = None;
+        self.ask_at = now.max(self.asked_last + ASK_LEAST);
+    }
+
     fn next_generation(&mut self) {
         self.generation += 1;
-        self.locked = false;
+        self.locked = None;
         if let Some((_, source)) = &mut self.parent {
             source.domain.time_base = self.generation;
         }
@@ -205,8 +217,8 @@ impl Follower {
             master.heard = now;
             master.interval = interval;
             master.count = master.count.saturating_add(1);
-        } else if self.masters.len() < MASTERS {
-            self.masters.push(Master {
+        } else {
+            self.remember(Master {
                 port: message.from,
                 announce,
                 heard: now,
@@ -217,6 +229,22 @@ impl Follower {
         self.choose(now);
     }
 
+    /// If there is no room, only instead of a worse one that is not followed.
+    fn remember(&mut self, new: Master) {
+        if self.masters.len() < MASTERS {
+            self.masters.push(new);
+            return;
+        }
+        let followed = self.parent.map(|(port, _)| port);
+        let others = self.masters.iter_mut();
+        let worst = others
+            .filter(|master| Some(master.port) != followed)
+            .max_by(|a, b| a.compare(b));
+        if let Some(worst) = worst.filter(|worst| new.compare(worst).is_lt()) {
+            *worst = new;
+        }
+    }
+
     fn choose(&mut self, now: u64) {
         let best = self
             .masters
@@ -225,25 +253,25 @@ impl Follower {
             .min_by(|a, b| a.compare(b));
         let Some(best) = best else {
             self.parent = None;
-            self.locked = false;
             return;
         };
         let (port, announce) = (best.port, best.announce);
         let other_port = self.parent.map(|(port, _)| port) != Some(port);
-        let old = self.measured.map(|measured| measured[0].max(measured[1]));
-        let old = old.is_some_and(|last| now.saturating_sub(last) > FORGET);
-        if self.source_before != Some(announce.grandmaster) || (other_port && old) {
+        // Once the old time is of no more use, a jump could not be told from drift.
+        let is_new = self.source_before != Some(announce.grandmaster)
+            || (other_port && self.locked.is_none());
+        if is_new {
             self.estimator = Estimator::default();
             self.measured = None;
             self.source_before = Some(announce.grandmaster);
             self.next_generation();
         }
-        if other_port {
+        if other_port || is_new {
             self.sync = None;
             self.follow_up = None;
-            self.asked = None;
-            self.ask_at = now;
+            self.ask_now(now);
         }
+        self.was_found = true;
         self.parent = Some((
             port,
             Source {
@@ -268,6 +296,7 @@ impl Follower {
         }
         self.sequence = self.sequence.wrapping_add(1);
         self.asked = Some(now);
+        self.asked_last = now;
         // At random times, so that many followers do not ask all at once.
         self.random ^= self.random << 13;
         self.random ^= self.random >> 7;
@@ -286,33 +315,41 @@ impl Follower {
     }
 
     pub(super) fn state(&mut self, now: u64) -> (State, Option<Mapping>) {
-        if self.masters.iter().any(|master| {
-            Some(master.port) == self.parent.map(|(port, _)| port) && !master.is_live(now)
-        }) {
+        let parent = self.parent.map(|(port, _)| port);
+        let is_gone = |master: &Master| Some(master.port) == parent && !master.is_live(now);
+        if self.masters.iter().any(is_gone) {
             self.masters.retain(|master| master.is_live(now));
             self.choose(now);
         }
-        let Some((_, source)) = self.parent else {
-            let state = match self.was_locked {
-                true => State::Lost,
-                false => State::Searching,
-            };
-            return (state, None);
+        let fresh = self.parent.is_some()
+            && self.measured.is_some_and(|[lower, upper]| {
+                now.saturating_sub(lower) <= NO_SYNC
+                    && now.saturating_sub(upper) <= NO_ANSWER.max(4 * self.ask_every)
+            });
+        // Once locked, it may be a little worse. That avoids changing back and forth.
+        let allowed = self.settings.max_error_ns;
+        let allowed = allowed.saturating_mul(1 + u64::from(self.locked.is_some()));
+        let mapping = self.estimator.mapping(now);
+        if let Some((_, source)) = self.parent {
+            if let Some(mapping) = mapping.filter(|mapping| fresh && mapping.error <= allowed) {
+                self.locked = Some(source);
+                return (State::Locked(source), Some(mapping));
+            }
+        }
+        if let Some(source) = self.locked {
+            // The limits go on loosening by what is known about the speed.
+            let useful = self.settings.max_error_ns.saturating_mul(HOLD_ERRORS);
+            if let Some(mapping) = mapping.filter(|mapping| mapping.error <= useful) {
+                return (State::Holding(source), Some(mapping));
+            }
+            self.locked = None;
+        }
+        let state = match self.parent {
+            Some((_, source)) => State::Settling(source),
+            None if self.was_found => State::Lost,
+            None => State::Searching,
         };
-        let fresh = self.measured.is_some_and(|[lower, upper]| {
-            now.saturating_sub(lower) <= NO_SYNC && now.saturating_sub(upper) <= NO_ANSWER
-        });
-        let mapping = self.estimator.mapping(now).filter(|mapping| {
-            // Once locked, it may be a little worse. That avoids changing back and forth.
-            fresh && mapping.error <= self.settings.max_error_ns << u8::from(self.locked)
-        });
-        self.locked = mapping.is_some();
-        self.was_locked |= self.locked;
-        let state = match self.locked {
-            true => State::Locked(source),
-            false => State::Settling(source),
-        };
-        (state, mapping)
+        (state, None)
     }
 }
 
@@ -412,14 +449,44 @@ mod tests {
             assert_eq!(follower.state(1).0, State::Searching);
             let state = play(&mut follower, (port(1), 9), 1, 10, AHEAD, two_steps);
             assert_eq!(time_base(state), 1);
-            // Three announcements are missing.
+            // Three announcements are missing. The time goes on, less and less exactly.
             assert!(matches!(follower.state(12 * SECOND).0, State::Locked(_)));
-            assert_eq!(follower.state(15 * SECOND), (State::Lost, None));
-            assert_eq!(follower.question(15 * SECOND), None);
-            // The same clock comes back, and nothing has to be worked out again.
-            let state = play(&mut follower, (port(1), 9), 20, 5, AHEAD, two_steps);
+            let mut last = 0;
+            for second in 15..40 {
+                let (state, mapping) = follower.state(second * SECOND);
+                let State::Holding(source) = state else {
+                    panic!("{second}: {state:?}");
+                };
+                assert_eq!(source.domain.time_base, 1);
+                let mapping = mapping.unwrap();
+                assert!(mapping.offset.abs_diff(AHEAD as i64) <= mapping.error);
+                assert!(mapping.error > last);
+                last = mapping.error;
+            }
+            // It comes back in time, and nothing has to be worked out again.
+            let state = play(&mut follower, (port(1), 9), 40, 10, AHEAD, two_steps);
             assert_eq!(time_base(state), 1);
+            // Until it is of no more use.
+            assert_eq!(follower.state(1_000 * SECOND), (State::Lost, None));
+            assert_eq!(follower.question(1_000 * SECOND), None);
+            let state = play(&mut follower, (port(1), 9), 1_001, 5, AHEAD, two_steps);
+            assert_eq!(time_base(state), 2);
         }
+    }
+
+    #[test]
+    fn a_clock_that_was_known_only_briefly_is_held_for_a_shorter_time() {
+        let held = |seconds: u64| {
+            let mut follower = follower();
+            let state = play(&mut follower, (port(1), 9), 1, seconds, AHEAD, false);
+            assert!(matches!(state, State::Locked(_)));
+            (0..1_000)
+                .take_while(|second| follower.state((1 + seconds + second) * SECOND).1.is_some())
+                .count()
+        };
+        let (briefly, long) = (held(3), held(40));
+        println!("held for {briefly} s after 3 s, and for {long} s after 40 s");
+        assert!(briefly >= 3 && long >= 30 && long > 2 * briefly);
     }
 
     #[test]
@@ -461,5 +528,127 @@ mod tests {
             follower.receive(&made_up::response(port(4), &question, 5), 11 * SECOND);
         }
         assert_eq!(follower.estimator.mapping(11 * SECOND), before);
+    }
+
+    #[test]
+    fn corrections_from_the_network_count_in_each_message() {
+        // Each way takes 5 ms, of which the network says that it was 4.9 ms.
+        const WAY: u64 = 5 * MS;
+        let mut known = [0; 8];
+        known.copy_from_slice(&((4_900_000_i64) << 16).to_be_bytes());
+        for two_steps in [false, true] {
+            let mut follower = follower();
+            for turn in 0..80 {
+                let sent = SECOND + turn * 125 * MS;
+                let sequence = turn as u16;
+                if turn % 8 == 0 {
+                    follower.receive(&made_up::announce(port(1), sequence, 9), sent);
+                }
+                let time = made_up::time(sent + AHEAD);
+                if two_steps {
+                    let nothing = made_up::time(0);
+                    let sync = made_up::message(0, [2, 0], port(1), sequence, -3, &nothing);
+                    let mut after = made_up::message(8, [0, 0], port(1), sequence, -3, &time);
+                    after[8..16].copy_from_slice(&known);
+                    follower.receive(&sync, sent + WAY);
+                    follower.receive(&after, sent + WAY);
+                } else {
+                    let mut sync = made_up::message(0, [0, 0], port(1), sequence, -3, &time);
+                    sync[8..16].copy_from_slice(&known);
+                    follower.receive(&sync, sent + WAY);
+                }
+                let asked = sent + 6 * MS;
+                if let Some(question) = follower.question(asked) {
+                    let mut answer = made_up::response(port(1), &question, asked + WAY + AHEAD);
+                    answer[8..16].copy_from_slice(&known);
+                    follower.receive(&answer, asked + 2 * WAY);
+                }
+            }
+            let (state, mapping) = follower.state(11 * SECOND);
+            let mapping = mapping.unwrap();
+            assert!(matches!(state, State::Locked(_)));
+            assert!(mapping.offset.abs_diff(AHEAD as i64) <= mapping.error);
+            // Without the corrections it would be 5 ms.
+            assert!(mapping.error < 300_000, "{}", mapping.error);
+        }
+    }
+
+    /// Announces each for some seconds, in turn, and says which one is followed.
+    fn followed(masters: &[Vec<u8>]) -> Option<Port> {
+        let mut follower = follower();
+        for second in 1..6 {
+            for announcement in masters {
+                follower.receive(announcement, second * SECOND);
+            }
+        }
+        follower.parent.map(|(port, _)| port)
+    }
+
+    #[test]
+    fn the_best_master_wins_in_the_order_of_the_standard() {
+        // Priority 1, class, accuracy, variance, priority 2, identity.
+        let master = |clock: u8, fields: [u8; 5], grandmaster: u8, steps: u8| {
+            let mut bytes = made_up::announce(port(clock), 1, fields[0]);
+            bytes[48] = fields[1];
+            bytes[49] = fields[2];
+            bytes[50] = fields[3];
+            bytes[52] = fields[4];
+            bytes[53..61].fill(grandmaster);
+            bytes[62] = steps;
+            bytes
+        };
+        let middle = [5; 5];
+        for place in 0..5 {
+            // Better in one field, and worse in all that count less.
+            let mut better = [9; 5];
+            better[..place].fill(5);
+            better[place] = 4;
+            let masters = [master(1, middle, 1, 0), master(2, better, 2, 0)];
+            assert_eq!(followed(&masters), Some(port(2)), "{place}");
+        }
+        let masters = [master(2, middle, 2, 0), master(1, middle, 1, 3)];
+        assert_eq!(followed(&masters), Some(port(1)));
+        // The same grandmaster over two ways: the shorter one.
+        let masters = [master(1, middle, 3, 4), master(2, middle, 3, 2)];
+        assert_eq!(followed(&masters), Some(port(2)));
+        // More bad ones than are remembered.
+        let mut masters: Vec<_> = (10..18)
+            .map(|clock| master(clock, [200; 5], clock, 0))
+            .collect();
+        masters.push(master(1, [1; 5], 1, 0));
+        assert_eq!(followed(&masters), Some(port(1)));
+    }
+
+    #[test]
+    fn a_new_grandmaster_behind_the_same_port_gets_no_old_answer() {
+        let mut follower = follower();
+        play(&mut follower, (port(1), 9), 1, 10, AHEAD, false);
+        let now = 11 * SECOND + 500 * MS;
+        let question = follower
+            .question(now)
+            .or_else(|| follower.question(13 * SECOND));
+        let question = question.unwrap();
+        let mut other = made_up::announce(port(1), 99, 9);
+        other[53..61].fill(4);
+        follower.receive(&other, 13 * SECOND + 1);
+        let old = made_up::response(port(1), &question, 13 * SECOND + AHEAD);
+        follower.receive(&old, 13 * SECOND + 2);
+        assert_eq!(follower.measured, None);
+    }
+
+    #[test]
+    fn impossible_messages_do_not_make_it_ask_without_end() {
+        let mut follower = follower();
+        play(&mut follower, (port(1), 9), 1, 10, AHEAD, false);
+        let mut questions = 0;
+        for turn in 0..1_000_u64 {
+            let now = 11 * SECOND + turn * MS;
+            let ahead = AHEAD + (turn % 2) * SECOND;
+            let time = made_up::time(now + ahead);
+            let sync = made_up::message(0, [0, 0], port(1), turn as u16, -3, &time);
+            follower.receive(&sync, now);
+            questions += usize::from(follower.question(now).is_some());
+        }
+        assert!(questions <= 9, "{questions}");
     }
 }

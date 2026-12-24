@@ -13,8 +13,8 @@ const FAR_NS: f64 = 20_000_000.0;
 /// So many of them in a row are believed.
 const JUMP: u8 = 3;
 
-/// A straight line through the last readings of a device: which frame, and when. It takes
-/// about three seconds of them. It allocates nothing.
+/// A straight line through the last 32 readings of a device: which frame, and when. With one
+/// each 100 ms, that is about three seconds. It allocates nothing.
 pub struct Readings {
     frame_ns: f64,
     /// Oldest first. Frame and local time.

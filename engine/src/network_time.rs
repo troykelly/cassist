@@ -9,13 +9,12 @@ mod estimate;
 mod follower;
 mod message;
 mod run;
+mod shared;
 
 use crate::broadcast_clock::Domain;
 use estimate::Mapping;
-use std::{
-    io,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use shared::Shared;
+use std::{io, sync::Arc};
 
 pub use run::Settings;
 
@@ -46,6 +45,9 @@ pub enum State {
     /// One was found, but it is not known well enough.
     Settling(Source),
     Locked(Source),
+    /// It was locked, and is not heard or not exact enough now. Its time goes on at the last
+    /// speed, and the error grows until the time is of no more use. This is no lock.
+    Holding(Source),
     /// There was one, and it is gone.
     Lost,
 }
@@ -65,18 +67,14 @@ pub struct Tai {
     pub from_network: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Snapshot {
-    state: State,
-    mapping: Option<Mapping>,
-    reach: u64,
-}
-
 /// A clock that is followed on its own thread, until the last copy of this is dropped.
 ///
-/// Its calls copy a few numbers behind a lock that is never held for longer than that.
+/// Its calls copy a few numbers. They never wait and take no lock, so the renderer may ask.
 #[derive(Clone)]
-pub struct Clock(Arc<Mutex<Snapshot>>);
+pub struct Clock {
+    shared: Arc<Shared>,
+    reach: u64,
+}
 
 impl Clock {
     /// Starts to follow. Needs the right to use ports 319 and 320.
@@ -100,33 +98,26 @@ impl Clock {
             rate: 0,
             rate_error: 0,
         };
-        let is_locked = matches!(state, State::Locked(_));
-        self.publish(state, is_locked.then_some(mapping));
+        let is_known = matches!(state, State::Locked(_) | State::Holding(_));
+        self.publish(state, is_known.then_some(mapping));
     }
 
     fn new(reach: u64) -> Self {
-        Self(Arc::new(Mutex::new(Snapshot {
-            state: State::Searching,
-            mapping: None,
+        Self {
+            shared: Arc::new(Shared::new()),
             reach,
-        })))
-    }
-
-    fn snapshot(&self) -> MutexGuard<'_, Snapshot> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
     }
 
     fn publish(&self, state: State, mapping: Option<Mapping>) {
-        let mut snapshot = self.snapshot();
-        snapshot.state = state;
-        snapshot.mapping = mapping;
+        self.shared.publish(state, mapping);
     }
 
     pub fn state(&self) -> State {
-        self.snapshot().state
+        self.shared.read().0
     }
 
-    /// Network time at a local time. `None` unless locked, and for a time more than ten
+    /// Network time at a local time. `None` unless locked or held, and for a time more than ten
     /// seconds away.
     pub fn network_at(&self, local_ns: u64) -> Option<Time> {
         let (mapping, reach) = self.mapping()?;
@@ -146,15 +137,16 @@ impl Clock {
     }
 
     fn mapping(&self) -> Option<(Mapping, u64)> {
-        let snapshot = *self.snapshot();
-        Some((snapshot.mapping?, snapshot.reach))
+        Some((self.shared.read().1?, self.reach))
     }
 
     /// Always gives a time of day, for example for a version number or a planned change.
     /// Never use it for sound.
     pub fn tai_now(&self) -> io::Result<Tai> {
         let source = match self.state() {
-            State::Locked(source) if source.is_tai => self.network_at(now()?),
+            State::Locked(source) | State::Holding(source) if source.is_tai => {
+                self.network_at(now()?)
+            }
             _ => None,
         };
         if let Some(time) = source {

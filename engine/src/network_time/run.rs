@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The sockets and the thread of a follower on UDP and IPv4 multicast.
 
-use super::{follower::Follower, now, Clock, Snapshot};
+use super::{follower::Follower, now, shared::Shared, Clock};
 use crate::broadcast_clock::Profile;
 use nix::{
     errno::Errno,
     sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
 };
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
-    sync::{Mutex, Weak},
+    sync::Weak,
     thread,
     time::Duration,
 };
@@ -27,6 +27,9 @@ const BATCH: usize = 64;
 /// The state is looked at so often, even if nothing arrives.
 const TURN_MS: u16 = 250;
 const RETRY: Duration = Duration::from_secs(2);
+/// Without a master, the group is joined again so often. If the interface was gone in
+/// between, the sockets hear nothing any more and give no error.
+const REJOIN_NS: u64 = 10_000_000_000;
 
 /// What to follow, and where.
 #[derive(Clone, Copy, Debug)]
@@ -55,7 +58,7 @@ fn follow_on(settings: Settings, ports: [u16; 2]) -> io::Result<Clock> {
     let follower = Follower::new(settings, identity);
     let sockets = Sockets::open(settings.interface, ports)?;
     let clock = Clock::new(super::REACH_NS);
-    let shared = std::sync::Arc::downgrade(&clock.0);
+    let shared = std::sync::Arc::downgrade(&clock.shared);
     thread::Builder::new()
         .name("network-time".into())
         .spawn(move || run(follower, sockets, settings.interface, ports, &shared))?;
@@ -89,33 +92,53 @@ fn open(interface: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
     // So that another clock program on this computer can run too.
     socket.set_reuse_address(true)?;
     socket.set_multicast_all_v4(false)?;
-    socket.set_multicast_if_v4(&interface)?;
     socket.set_multicast_ttl_v4(1)?;
     // The grandmaster can be on this computer.
     socket.set_multicast_loop_v4(true)?;
     socket.set_tos_v4(TOS)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SocketAddrV4::new(GROUP, port).into())?;
-    socket.join_multicast_v4(&GROUP, &interface)?;
-    Ok(socket.into())
+    let socket = socket.into();
+    join(&socket, interface)?;
+    Ok(socket)
+}
+
+/// Needs no rights, unlike the ports. Also for a socket that was a member before.
+fn join(socket: &UdpSocket, interface: Ipv4Addr) -> io::Result<()> {
+    let socket = SockRef::from(socket);
+    // Fails if it is no member.
+    let _ = socket.leave_multicast_v4(&GROUP, &interface);
+    socket.set_multicast_if_v4(&interface)?;
+    socket.join_multicast_v4(&GROUP, &interface)
 }
 
 /// Ends once nobody has the clock any more.
 fn run(
     mut follower: Follower,
-    mut sockets: Sockets,
+    sockets: Sockets,
     interface: Ipv4Addr,
     ports: [u16; 2],
-    shared: &Weak<Mutex<Snapshot>>,
+    shared: &Weak<Shared>,
 ) {
-    while let Some(clock) = shared.upgrade().map(Clock) {
+    let mut joined = now().unwrap_or(0);
+    while let Some(shared) = shared.upgrade() {
+        let clock = Clock {
+            shared,
+            reach: super::REACH_NS,
+        };
         let turn = turn(&mut follower, &sockets, &clock, ports[0]);
         drop(clock);
         if turn.is_err() {
-            // The network can be gone for a while. Open everything again.
+            // The network can be gone for a while.
             thread::sleep(RETRY);
-            if let Ok(new) = Sockets::open(interface, ports) {
-                sockets = new;
+        }
+        let now = now().unwrap_or(joined);
+        let is_deaf = follower.wake_at().is_none() && now.saturating_sub(joined) >= REJOIN_NS;
+        if turn.is_err() || is_deaf {
+            joined = now;
+            for socket in [&sockets.event, &sockets.general] {
+                // Fails while the interface is gone. Then it is tried again.
+                let _ = join(socket, interface);
             }
         }
     }
@@ -224,7 +247,7 @@ mod tests {
             }
         }
         // The thread ends with the last clock and gives the ports back.
-        let weak = std::sync::Arc::downgrade(&clock.0);
+        let weak = std::sync::Arc::downgrade(&clock.shared);
         drop(clock);
         thread::sleep(Duration::from_millis(600));
         assert_eq!(weak.strong_count(), 0);
