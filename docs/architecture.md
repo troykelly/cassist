@@ -166,13 +166,45 @@ local-first route or permit a shared engine identity.
 
 ## Reliability and cost gate
 
-Compare identical builds/workloads with one, two and many sinks, shared vs distinct
-encodes and active fades on a 64-bit Zero 2 W and a workstation. Record hardware,
-versions, input rate, duration and methodology. Track cycles per output frame,
-wakeups, allocations, peak RSS, queue depths, wire bytes, underruns and deadlines.
-Assert one encode per equivalent profile and bounded memory over a soak. Establish
-budgets from baselines; explain every regression. Backpressure must not let one
-sink block the graph. Prefer measured simplifications over speculative caches.
+The owner wants [every saving, however small](README.md#efficiency). So each change
+states its cost before and after in its pull request: the rows that it can change,
+measured, or "not measured". A change of texts only says "none".
+
+| What | Examples |
+| --- | --- |
+| Processor | Time per second of sound, per output and per connected client; idle too |
+| Wake-ups | Per second when idle, and per playing output |
+| Memory | Bytes kept per bus, output and client; allocations and copies per block |
+| Network | Bytes and packets per second, messages per change |
+| Disk | Writes per day, idle and playing; size on disk |
+| Start and size | Time to the first sound; size of program, page and image |
+| Cloud | Requests, rows read and written, bytes stored |
+
+- **Once:** decode, mix, resample, encode, encrypt and serialise once for all who need
+  the same and may share it. Convert nothing that fits already.
+- **Nothing when nothing happens:** no polling, and no timer that only looks. An idle
+  engine wakes by itself only for [discovery](broadcast-mvp.md#discovery), for a
+  protocol that the user has switched on, or for work that is due at a known time, for
+  example renewing a certificate or a new try with growing pauses. An input that nobody
+  hears decodes nothing, unless it must keep its time.
+- **In the path of the sound:** no allocation, no lock, and no copy that can be avoided.
+- **Send only what changed,** once, and nothing to a client that does not show it.
+- **Write to disk rarely and together:** memory cards wear out.
+- **Build in only what is used:** features of a package, code of a page.
+
+Every review has a section on efficiency: what is wasteful, and what it costs. A clear
+waste in a path that runs for each block, packet, message or client is a finding that
+must be repaired. Tests hold the important figures by counting allocations, wake-ups,
+messages and writes, not by time, so that a busy machine does not make them fail.
+
+For the engine and its outputs, compare identical builds/workloads with one, two and
+many sinks, shared vs distinct encodes and active fades on a 64-bit Zero 2 W and a
+workstation. Record hardware, versions, input rate, duration and methodology. Track
+cycles per output frame, wakeups, allocations, peak RSS, queue depths, wire bytes,
+underruns and deadlines. Assert one encode per equivalent profile and bounded memory
+over a soak. Establish budgets from baselines; explain every regression.
+Backpressure must not let one sink block the graph. Prefer measured simplifications
+over speculative caches.
 
 ## Trust boundary
 

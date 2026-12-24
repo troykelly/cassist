@@ -54,6 +54,18 @@ JPEG_BLOCKER = ("Borrowed stb code attribution and license provenance unresolved
                 "does not clear source or binary redistribution. Resolve exact upstream revision, applicable terms "
                 "and notices before redistribution.")
 JPEG_BORROWED = {"src/bitstream.rs", "src/mcu.rs", "src/worker.rs"}
+# Zlib and BSD-2-Clause are alternatives here. MIT is selected.
+WEBRTC_MIT_PINS = {
+    "bytemuck@1.25.2": ("95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797",
+                        "Zlib OR Apache-2.0 OR MIT", "LICENSE-MIT"),
+    "safe_arch@0.7.4": ("96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323",
+                        "Zlib OR Apache-2.0 OR MIT", "LICENSE-MIT.md"),
+    "zerocopy@0.8.66": ("cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a",
+                        "BSD-2-Clause OR Apache-2.0 OR MIT", "LICENSE-MIT"),
+}
+# Zlib is the only text in this package and in its repository.
+WIDE_ZLIB = ("wide@0.7.33", "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03",
+             "Zlib OR Apache-2.0 OR MIT", "LICENSE-ZLIB.md")
 COMPOUND_SELECTIONS = {
     "Apache-2.0 AND ISC": {("Apache-2.0", "ISC")},
     "(MIT OR Apache-2.0) AND Unicode-3.0": {("MIT", "Unicode-3.0"), ("Apache-2.0", "Unicode-3.0")},
@@ -72,6 +84,112 @@ ASN_IMPL_SOURCE = {
 ASN_IMPL_TEXTS = {
     "LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
     "LICENSE-MIT": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513",
+}
+# Texts that a package needs and does not carry. Each belongs to one exact archive and to the source
+# revision that it names. Per text: file below upstream/, SHA-256, repository, revision, path there.
+ADDED_TEXTS = {
+    "crypto-bigint@0.7.12": {
+        "archive": "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd",
+        "vcs": {"git": {"sha1": "4be8c5cefdc81d1c59bb74cc688056d4201929e9"}, "path_in_vcs": ""},
+        "reason": "Its squaring is a translation from jedi-pairing.",
+        "texts": {
+            "LICENSE-jedi-pairing": ("jedi-pairing/LICENSE",
+                "6533c62368f0a153b49dc861acfd3fd114b844ade2c655e735678e43953b5ac3",
+                "https://github.com/ucbrise/jedi-pairing", "c4bf151b8d2b560973cb3805f9b5f4a144597f7e", "LICENSE.txt"),
+        }},
+    "crypto-primes@0.7.2": {
+        "archive": "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f",
+        "vcs": {"git": {"sha1": "46a94adf4fabc7ddebb1d3275ab5205b4ec3673f"}, "path_in_vcs": ""},
+        "reason": "src/hazmat/gcd.rs comes from uutils, src/hazmat/libm.rs from libm.",
+        "texts": {
+            "LICENSE-libm": ("rust-std-1.100.0/libm",
+                "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7",
+                "https://github.com/rust-lang/compiler-builtins", "a4c748f72a1dce652cc3e41c3a8425731bd1519a", "libm/LICENSE.txt"),
+            "LICENSE-uutils": ("uutils/LICENSE",
+                "29953405eaa3dcc41c37d1621d55b6a47eee93e05613e439e73295029740b10c",
+                "https://github.com/uutils/coreutils", "31087e821dc81dfbe4ed97980ae1faa19cbb3250", "LICENSE"),
+            "log2.rs-lines-1-11": ("crypto-primes-0.7.2/log2.rs-lines-1-11",
+                "7c7c66bfcef7789a2c743ed6208e460c361e8ccc56609a24efe69b330849c90a",
+                "https://github.com/rust-lang/compiler-builtins", "a4c748f72a1dce652cc3e41c3a8425731bd1519a", "libm/src/math/log2.rs"),
+        }},
+    "der@0.8.3": {
+        "archive": "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004",
+        "vcs": {"git": {"sha1": "ea3b305a38f96c03b49a54c9ec54ef2a2ca04629"}, "path_in_vcs": "der"},
+        "reason": "src/datetime.rs comes from humantime.",
+        "texts": {
+            "LICENSE-humantime": ("humantime/LICENSE-MIT",
+                "f6deca8261a8f4a3403dc74c725c46051157fd36c27cd4b100277eb1f303ad11",
+                "https://github.com/tailhook/humantime", "c600fff7dbb8c513ced7fc1a4655c9881ef476f8", "LICENSE-MIT"),
+        }},
+    "is@0.12.1": {
+        "archive": "04258fe9dc0a6452010c36db2fd2bb63ab98554aaaac46bd9daa3696ccbfbc00",
+        "vcs": {"git": {"sha1": "6b996d994df0f333c943e77fba2cc35ee484cabe"}, "path_in_vcs": "crates/is"},
+        "reason": "The package has no licence file.",
+        "texts": {
+            "LICENSE-MIT": ("str0m-repository/LICENSE-MIT",
+                "5b460f37be48ac4cf2181596181cc6cae432fc2caae05944873f380730829a4b",
+                "https://github.com/algesten/str0m", "6b996d994df0f333c943e77fba2cc35ee484cabe", "LICENSE-MIT.txt"),
+        }},
+    "ropus@0.14.0": {
+        "archive": "fa776f60b349773df5eb7f167ac6b2549d6e965a925e0335bc47e95a5b2b5ffd",
+        "vcs": {"git": {"sha1": "5fd6b02e9880cbc7f7097bb2b4cd3b2154225c54"}, "path_in_vcs": "ropus"},
+        "reason": "A port of Opus. Neither its LICENSE nor that of Opus names these three holders of single files.",
+        "texts": {
+            "mapping_matrix.c-lines-1-26": ("ropus-0.14.0/mapping_matrix.c-lines-1-26",
+                "18501522920a174ddbcf28f4204a9e1c437f43d66ee64706030508ef278b22f9",
+                "https://github.com/xiph/opus", "788cc89ce4f2c42025d8c70ec1b4457dc89cd50f", "src/mapping_matrix.c"),
+            "LPC_fit.c-lines-1-26": ("ropus-0.14.0/LPC_fit.c-lines-1-26",
+                "d01bd1035964c2c70e11fcf56f7dc028c64174b5bd9dc3870c6cdd2fedfeb0da",
+                "https://github.com/xiph/opus", "788cc89ce4f2c42025d8c70ec1b4457dc89cd50f", "silk/LPC_fit.c"),
+            "opus.c-lines-1-27": ("ropus-0.14.0/opus.c-lines-1-27",
+                "397d7a719277d56e00afda22aa73fb0f96b1a6ca77b79359ceed89b99f5a0879",
+                "https://github.com/xiph/opus", "788cc89ce4f2c42025d8c70ec1b4457dc89cd50f", "src/opus.c"),
+        }},
+    "rsa@0.10.0": {
+        "archive": "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699",
+        "vcs": {"git": {"sha1": "48270237f4cd9c75ed511f1079518369f2213892"}, "path_in_vcs": ""},
+        "reason": "Parts are a port of crypto/rsa of Go. The package does not say so.",
+        "texts": {
+            "LICENSE-Go": ("go/LICENSE",
+                "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
+                "https://github.com/golang/go", "05e77d41914d247a1e7caf37d7125ccaa5a53505", "LICENSE"),
+        }},
+    "sctp-proto@0.10.9": {
+        "archive": "6f052184dccaad4d50eaf4f748a9c732da07a9adbdce584128747fe588009622",
+        "vcs": {"git": {"sha1": "2f930d1071622adce51c592a71c010eb6c619231"}, "path_in_vcs": ""},
+        "reason": "It comes from webrtc-rs, a rewrite of Pion.",
+        "texts": {
+            "LICENSE-Pion": ("pion-sctp/LICENSE",
+                "83e4dd21429a91fb7cea67a476032a9641425e5355df2e0f589a738b6ec9fd2c",
+                "https://github.com/pion/sctp", "v1.7.12", "LICENSE"),
+        }},
+    "str0m@0.26.0": {
+        "archive": "83d8ae460e1e5b327b60abc80ac8ef9c97f0ed8148d92df4c6e1294d9b8a58e0",
+        "vcs": {"git": {"sha1": "6b996d994df0f333c943e77fba2cc35ee484cabe"}, "path_in_vcs": ""},
+        "reason": "src/bwe is a port from Google's WebRTC; src/packet has code of webrtc-rs, a rewrite of Pion.",
+        "texts": {
+            "LICENSE-Pion": ("pion-sctp/LICENSE",
+                "83e4dd21429a91fb7cea67a476032a9641425e5355df2e0f589a738b6ec9fd2c",
+                "https://github.com/pion/sctp", "v1.7.12", "LICENSE"),
+            "LICENSE-WebRTC": ("str0m-0.26.0/LICENSE-WebRTC",
+                "ab00a482b6a3902e40211b43c5d0441962ea99b6cc7c25c0f243fa270b78d482",
+                "https://webrtc.googlesource.com/src", "bd3d2d31501d3acabd9bd54a7bb1f615f6e1345b", "LICENSE"),
+            "LICENSE-webrtc-rs": ("str0m-0.26.0/LICENSE-webrtc-rs",
+                "56cc6c08157f4faf70d351b3a7ceac143399d5359a78c180e06dcd0390784f4d",
+                "https://github.com/webrtc-rs/webrtc", "c30b5c1db4668bb1314f32e0121270e1bb1dac7a", "rtp/LICENSE-MIT"),
+            "PATENTS-WebRTC": ("str0m-0.26.0/PATENTS-WebRTC",
+                "01462e2068d1a04c2274f3389773014c14ed9bc3446b28303543bd3e3c064145",
+                "https://webrtc.googlesource.com/src", "bd3d2d31501d3acabd9bd54a7bb1f615f6e1345b", "PATENTS"),
+        }},
+    "str0m-proto@0.8.0": {
+        "archive": "e6a9a46a0f013add7a1d0d53d9bc92c85c1ac95243140fe0d073fb6e57c99b63",
+        "vcs": {"git": {"sha1": "5f2183ce7c67117cd1960dfeb11bed11fc188b66"}, "path_in_vcs": "crates/proto"},
+        "reason": "The package has no licence file.",
+        "texts": {
+            "LICENSE-MIT": ("str0m-repository/LICENSE-MIT",
+                "5b460f37be48ac4cf2181596181cc6cae432fc2caae05944873f380730829a4b",
+                "https://github.com/algesten/str0m", "5f2183ce7c67117cd1960dfeb11bed11fc188b66", "LICENSE-MIT.txt"),
+        }},
 }
 RING = "ring@0.17.14"
 RING_LINKS = "ring_core_0_17_14_"
@@ -340,6 +458,20 @@ def tectonic_notices(checksum, row, vcs, read_upstream):
     return result
 
 
+def added_texts(key, checksum, notices, vcs, read_upstream):
+    """The texts of ADDED_TEXTS for this package, and where they come from."""
+    entry = ADDED_TEXTS[key]
+    require(checksum == entry["archive"] and vcs == entry["vcs"], f"unreviewed archive or source revision: {key}")
+    result, sources = {}, {}
+    for name, (local, digest, repository, revision, path) in entry["texts"].items():
+        data = read_upstream(f"release/rights/upstream/{local}")
+        require(sha(data) == digest, f"upstream text checksum mismatch: {key}: {name}")
+        require(f"upstream/{name}" not in notices, f"the package has this text itself: {key}: {name}")
+        result[f"upstream/{name}"] = data
+        sources[name] = {"repository": repository, "revision": revision, "path": path, "sha256": digest}
+    return result, {"reason": entry["reason"], "texts": sources}
+
+
 def selected_notices(key, package, checksum, manifest, notices, files, policy):
     require(key in policy, f"unreviewed crate: {key}")
     row = policy[key]
@@ -380,6 +512,15 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
         require((checksum, declared, row["selected_texts"]) == (pin, expression, {"MIT": text}),
                 f"unsupported JPEG dependency license pin: {key}")
         valid = {("MIT",)}
+    elif key in WEBRTC_MIT_PINS:
+        pin, expression, text = WEBRTC_MIT_PINS[key]
+        require((checksum, declared, row["selected_texts"]) == (pin, expression, {"MIT": text}),
+                f"unsupported WebRTC dependency license pin: {key}")
+        valid = {("MIT",)}
+    elif key == WIDE_ZLIB[0]:
+        require((key, checksum, declared, row["selected_texts"]) == (*WIDE_ZLIB[:3], {"Zlib": WIDE_ZLIB[3]}),
+                "wide requires the exact Zlib selection, the only text that it has")
+        valid = {("Zlib",)}
     elif (key, checksum, declared) == MEMCHR_MIT:
         require(row["selected_texts"] == {"MIT": "LICENSE-MIT"} and
                 {"COPYING", "LICENSE-MIT", "UNLICENSE"} <= notices.keys(),
@@ -447,6 +588,11 @@ def verify_crate(package, locked, policy, cache, read_upstream):
         vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
         require(files.get(".cargo_vcs_info.json") == sha(vcs), "ASN VCS evidence changed during verification")
         notices = asn_upstream_notices(checksum, manifest, notices, files, decode(vcs, "ASN crate VCS"), read_upstream)
+    if key in ADDED_TEXTS:
+        vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
+        require(files.get(".cargo_vcs_info.json") == sha(vcs), f"VCS evidence changed during verification: {key}")
+        extra, added = added_texts(key, checksum, notices, decode(vcs, "crate VCS"), read_upstream)
+        notices = {**notices, **extra}
     row = selected_notices(key, package, checksum, manifest, notices, files, policy)
     component = {"id": key, "source": SOURCE, "archive_sha256": checksum, "license_declared": row["declared"],
                  "license_selected": " AND ".join(sorted(row["selected_texts"])), "selected_texts": row["selected_texts"],
@@ -457,6 +603,8 @@ def verify_crate(package, locked, policy, cache, read_upstream):
         component["upstream_notices"] = {"repository": ASN_IMPL_REPO, "revision": ASN_IMPL_VCS,
                                          "crate_path": "impl", "matched_source_sha256": ASN_IMPL_SOURCE,
                                          "license_sha256": ASN_IMPL_TEXTS}
+    if key in ADDED_TEXTS:
+        component["upstream_notices"] = added
     if package["name"] == "cfg_aliases":
         vcs = (extracted / ".cargo_vcs_info.json").read_bytes()
         require(key == CFG_ALIASES and files.get(".cargo_vcs_info.json") == sha(vcs) and

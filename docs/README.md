@@ -70,16 +70,67 @@ Do not move an MVP item to a later version.
 Also the owner's, in our words: many different casts run at once, bound only by
 resources and never by a fixed number. Sonos and video come later.
 
-How we read it: Google Cast belongs to the MVP too, and every item is an input
-**and** an output. An output can exist without an input, too. Several inputs on one
-output are mixed. An item is done only when each direction works against an
-independent implementation, with [evidence](broadcast-mvp.md). The
-[start page](../README.md) says what works today.
+**Added by the owner later that day, word for word:**
+
+> A feature that's required for MVP that I completely forgot - mDNS broadcasts
+>
+> Follow RFC's where there are any, best practices where RFC's don't exist, and then
+> make up the rest as a new best practice where no existing best practice exists.
+>
+> We need the Cassist App to auto discover local cassist servers (network topology
+> permitting).
+>
+> We need the Cassist Home Assistant device(s) to automatically discover Cassist
+> servers as well.
+>
+> Where possible we should follow RFC/Best Practice to advertise all our "outputs" and
+> "inputs" to make sure they are discoverable by VLC and others for example.
+>
+> Where we are publishing things like HLS - the user needs to be able to configure and
+> manage the M3U point and accopmanying EPG etc.
+>
+> We will (in the future) be adding linear broadcasting to Cassist - so automatic radio
+> stations, automatic "TV" stations - using sourced content from local/emby/etc
+
+In our words:
+
+- **Discovery is an MVP item** with [proof of its own](broadcast-mvp.md#discovery):
+  the app, Home Assistant and VLC each find Cassist or its streams by themselves.
+- **HLS, M3U and EPG: scope being clarified.** HLS is in neither list above. Until the
+  owner has answered, no text calls it MVP and nobody builds it. What is certain:
+  where Cassist publishes such a thing, the user configures and manages its M3U
+  address and its programme guide.
+- **Linear broadcasting is for later**
+  ([#376](https://github.com/troykelly/cassist/issues/376)). Do not build it now. Nothing may design it out:
+  a bus that runs without end, sources that follow each other by a plan, and a
+  programme guide must stay possible.
+
+How we read it: Google Cast belongs to the MVP too, and every item of the list is an
+input **and** an output. An output can exist without an input, too. Several inputs
+on one output are mixed. An item is done only when each direction works against an
+independent implementation, with [evidence](broadcast-mvp.md). The [start
+page](../README.md) says what works today.
 
 Everything on this page is a target, not a claim of implementation. See
 [architecture](architecture.md) for non-negotiable behavior,
 [development](development.md) for tools and sources, and [releases](releases.md)
 for versioning, deployment and publication rules.
+
+### Efficiency
+
+> **EFFICIENCY** every CPU cycle, byte, etc is worth saving if we can be more
+> efficient. No gain is really too small - it all adds up.
+
+The owner, 24 December 2026, word for word. In our words, and in this order:
+
+1. **Correct, never faltering and in sync.** A saving that risks this is none.
+2. **Efficient:** processor, wake-ups, memory, network, disk, battery and cloud
+   cost, in every part of Cassist. "Too small to matter" is no reason to refuse a
+   saving. "Makes the code hard to understand or to prove" can be one; write it down.
+
+The cheapest work is the work that is not done: do it once for all who need it, and
+nothing when nobody does. Every change [states its
+cost](architecture.md#reliability-and-cost-gate).
 
 ## Audio MVP
 
@@ -104,11 +155,11 @@ for versioning, deployment and publication rules.
   Hibernation. No cloud race, mirrored reads, REST or polling fallback.
 - Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
   Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
-- Require live **input and output** for every MVP item of the
-  [binding scope](#binding-scope). All [direction gates](broadcast-mvp.md) are
-  Audio MVP blockers. Generic multicast, a compatible subset or one working
-  direction cannot pass another gate. These requirements do not imply support or
-  certification.
+- Require live **input and output** for Google Cast and every MVP protocol of the
+  [list](#binding-scope). All [direction gates](broadcast-mvp.md) and those of
+  [discovery](broadcast-mvp.md#discovery) are Audio MVP blockers. Generic multicast,
+  a compatible subset or one working direction cannot pass another gate. These
+  requirements do not imply support or certification.
 - Run many programmes at once, each to its own mix of devices. Refuse a new one
   only when measured resources do not suffice, name the resource, and let what
   already plays go on. No fixed number of programmes, sources or outputs.
@@ -212,6 +263,7 @@ Future [local Cast video playback](architecture.md#future-local-cast-video)
 must use direct engine-to-receiver MoQ on the LAN, never Cloudflare or any cloud
 media path. Neither video path is in the Audio MVP.
 
-Later, without a version: Sonos, video. Video follows the same bus principle, with
-[frame rate and dimensions that never falter](video-readiness.md). Possible afterwards: surround and
-display fleets. Validate licensing and device support before promises.
+Later, without a version: Sonos, video, [linear broadcasting](#binding-scope). Video
+follows the same bus principle, with [frame rate and dimensions that never
+falter](video-readiness.md). Possible afterwards: surround and display fleets.
+Validate licensing and device support before promises.

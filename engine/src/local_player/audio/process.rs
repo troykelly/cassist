@@ -100,11 +100,14 @@ impl Process {
         true
     }
 
-    /// Whether it was reaped until `deadline`.
+    /// Whether it was reaped until `deadline`. Always looks once more after that: on a busy
+    /// computer, this thread itself may have slept too long.
     fn reap(&mut self, deadline: Instant) -> bool {
-        while Instant::now() < deadline {
+        loop {
+            let is_last = Instant::now() >= deadline;
             match self.0.as_mut().map(Child::try_wait) {
                 None => return true,
+                Some(Ok(None)) if is_last => return false,
                 Some(Ok(None)) => thread::sleep(Duration::from_micros(500)),
                 Some(Ok(Some(_))) => {
                     self.0 = None;
@@ -116,7 +119,6 @@ impl Process {
                 }
             }
         }
-        self.0.is_none()
     }
 }
 

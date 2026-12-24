@@ -20,6 +20,7 @@ own, never tried against a program or device of others.
 | --- | --- |
 | **Now (MVP)** | |
 | Web interface, API and MCP server | API: parts, for one player and for sessions of an earlier design. A mixing graph exists in the engine, but not yet as inputs, outputs and routes that one can manage. Web interface and MCP server: not started |
+| Discovery: the app, Home Assistant and VLC find Cassist by themselves | Not started |
 | Google Cast, in and out | Parts: code that can keep a list of discovered devices, a decoder used only in tests, and a receiver's screens as a web page, not yet a Cast app. Nothing is found in a network, and nothing is cast |
 | RTP / RTSP | Parts: sending and receiving RTP by multicast between our own programs. No RTSP |
 | AES67 | Parts: packets, session descriptions and clock calculation |

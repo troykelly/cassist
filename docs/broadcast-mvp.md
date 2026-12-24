@@ -33,6 +33,49 @@ row's rules and the shared gates that apply to it. A failure blocks Audio MVP.
 | [VBAN](https://github.com/troykelly/cassist/issues/359) | VBAN-RX: play an independent sender's stream | VBAN-TX: send to an independent receiver |
 | [OSC](https://github.com/troykelly/cassist/issues/360) | OSC-RX: an independent program controls the engine | OSC-TX: the engine reports to and controls an independent program |
 
+## Discovery
+
+**Required, not implemented:** a decoder for mDNS answers of Cast devices exists, used
+only in tests. Nothing announces or finds Cassist ([#375](https://github.com/troykelly/cassist/issues/375)). It proves no stream: the
+gates above stay as they are.
+
+| Gate | Proof with an independent program or device |
+| --- | --- |
+| DISC-APP | The Android app on a real phone lists each Cassist server in its network without a typed address, and drops one that is gone |
+| DISC-HA | A real Home Assistant offers a Cassist server by itself, once, also after a restart and a new address |
+| DISC-VLC | VLC lists a stream that Cassist sends, under the name that the user gave it, and plays it. Record version, system and the way it was found |
+| DISC-OUT | For each other protocol with a way to be found: an independent program finds our outputs and inputs, and we find those of others |
+
+- **In this order:** RFCs, then common practice, then rules of our own, written down for
+  others. [mDNS](https://www.rfc-editor.org/rfc/rfc6762) and
+  [DNS-SD](https://www.rfc-editor.org/rfc/rfc6763) for the server and for what has a
+  service name; [SAP](https://www.rfc-editor.org/rfc/rfc2974) with SDP for multicast
+  streams; and each protocol's own way: NMOS, AVDECC, Google Cast.
+- **What VLC can find,** read in its
+  [source](https://github.com/videolan/vlc/tree/master/modules/services_discovery) on
+  24 December 2026, not tried: multicast streams by SAP, but its Android build leaves
+  that out; RTSP servers by `_rtsp._tcp`, but not on a Mac, and one of its two modules
+  ignores the path to the stream. On an iPhone it finds neither, as far as we read. So
+  a multicast stream is announced by SAP, and our RTSP server also answers usefully
+  without a path. VLC finds nothing by a name that only we use. Say for which systems
+  the gate is proven, and promise no other.
+- **A service name of our own** for the server, `_cassist._tcp`, with a TXT record that
+  holds no more than a client needs to find it. It has to be registered with
+  [IANA](https://www.iana.org/form/ports-services) before the first publication, which
+  can take one to two months.
+- **Being found is no permission.** An announcement holds no secret, account, library
+  title, or address of a music server or file. The app and Home Assistant still pair
+  and check the engine's key; a false announcement leads to a refusal.
+- **The server announces itself from the start,** and the user can switch it off. A
+  stream is announced only while it exists and its announcement is on. Say goodbye when
+  it ends. With mDNS, stay as quiet between questions as the
+  [RFC allows](architecture.md#reliability-and-cost-gate). SAP knows no questions: it is
+  repeated while the stream exists. VLC ignores the goodbye of SAP, by its source, so it
+  can show an ended stream for up to half an hour.
+- **Only where the network lets it through:** mDNS stays within one network segment.
+  Where it does not arrive, an address can be typed. Test two interfaces, a changed
+  address, IPv4 and IPv6, two servers with the same name, and a client that sleeps.
+
 ## Profile rules for both directions
 
 Pin editions and implement their mandatory role requirements. Before testing,
