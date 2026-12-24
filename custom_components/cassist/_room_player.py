@@ -34,7 +34,7 @@ from ._router import Change, Group, Input, Output, Player, Room
 from ._router_wire import Done, Refusal
 from .const import DOMAIN
 from .entity import is_person
-from .errors import browse_error, error
+from .errors import browse_error, error, skip_reason
 from .runtime import Access
 
 Feature = MediaPlayerEntityFeature
@@ -67,8 +67,9 @@ class RoomPlayer(RoomEntity, MediaPlayerEntity):
     """One output or one group."""
 
     _attr_name = None
+    _attr_translation_key = "room"
     _attr_media_content_type = MediaType.MUSIC
-    _unrecorded_attributes = frozenset({"copy_title", "copy_percent"})
+    _unrecorded_attributes = frozenset({"copy_title", "copy_percent", "last_skipped_title"})
 
     def __init__(
         self, entry: RoomEntry, place: Output | Group, texts: Mapping[str, str], here: dict[str, RoomPlayer],
@@ -403,7 +404,11 @@ def _features(room: Room, files: Player | None) -> Feature:
 def _attributes(files: Player | None) -> dict[str, Any]:
     attributes: dict[str, Any] = {}
     if files and (queue := files.queue):
-        attributes |= {"queue_position": queue.position, "queue_length": queue.length}
+        attributes |= {"queue_position": queue.position, "queue_length": queue.length, "queue_cut": queue.truncated}
+    if files and (skipped := files.skipped):
+        attributes |= {
+            "skipped_count": skipped.count, "last_skipped_title": skipped.last_title,
+            "last_skipped_reason": skip_reason(skipped.last_error)}
     if files and (copy := files.preparing):
         # In steps of ten: each new value is a new state for everybody who listens.
         attributes |= {"copy_title": copy.title, "copy_percent": copy.percent and copy.percent // 10 * 10}

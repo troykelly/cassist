@@ -22,6 +22,7 @@ from custom_components.cassist._player_types import (
     Preparing,
     Queue,
     RequestFailed,
+    Skipped,
     Tags,
     Track,
 )
@@ -47,6 +48,7 @@ from custom_components.cassist.tests.player_fixture import (
     UNIQUE_ID,
     PlayerCase,
 )
+from custom_components.cassist.tests.test_texts import STRINGS
 
 Feature = MediaPlayerEntityFeature
 CAN = frozenset({"play", "pause", "resume", "next", "previous", "seek", "repeat", "shuffle"})
@@ -458,6 +460,15 @@ class RoomPlayerTest(PlayerCase):
             with self.subTest(id=id):
                 await self.refused(key, "play_media", media_content_id=id, media_content_type="music", context=context)
 
+    async def test_there_is_no_waiting_list_and_no_announcement_yet(self):
+        await self.rooms()
+        lasting = f"cassist:~{UNIQUE_ID}:track:x-1"
+        for enqueue in ("add", "next"):
+            with self.assertRaises(ServiceNotSupported):
+                await self.play(lasting, enqueue=enqueue)
+        await self.refused("only_own_music", "play_media", media_content_id=lasting, media_content_type="music", announce=True)
+        self.assertEqual(self.runtime.done, [])
+
     async def test_a_pause_is_sent_while_something_is_being_started(self):
         """The doorbell rings while the engine still looks for the book. The engine keeps the order."""
         await self.rooms((STUDIO, "out-living"))
@@ -516,6 +527,16 @@ class RoomPlayerTest(PlayerCase):
                 for changed in self.runtime.rooms[id]:
                     changed()
         self.assertEqual((read.call_count, written.call_count), (1, 1))
+
+    async def test_skipped_files_and_a_folder_that_is_too_long(self):
+        source = replace(FILES, player=replace(
+            FILES.player, skipped=Skipped(2, "Synthetic skipped title", "decoder_failed"), queue=Queue(3, 12, True)))
+        shown = (await self.rooms((source, "out-kitchen"), sources=(source,))).attributes
+        self.assertEqual((shown["skipped_count"], shown["last_skipped_title"], shown["last_skipped_reason"], shown["queue_cut"]),
+                         (2, "Synthetic skipped title", "damaged", True))
+        texts = STRINGS["entity"]["media_player"]["room"]["state_attributes"]
+        names = [name for name in shown if name.startswith(("queue_", "skipped_", "last_skipped_", "copy_"))]
+        self.assertEqual([name for name in names if name not in texts], [])
 
     async def test_only_what_changed_is_written(self):
         await self.rooms()

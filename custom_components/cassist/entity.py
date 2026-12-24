@@ -1,24 +1,13 @@
-"""What all entities share: the device, pushed updates and who is calling."""
+"""Who is calling."""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Hashable
-from typing import TYPE_CHECKING
 
-from homeassistant.core import Context, HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity import Entity
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.util.ulid import ulid_to_bytes_or_none
 
-from .const import DOMAIN, PERSON_SECONDS
-
-if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigEntry
-
-    from .runtime import PlayerRuntime
-
-type PlayerEntry = ConfigEntry[PlayerRuntime]
+from .const import PERSON_SECONDS
 
 
 async def is_person(hass: HomeAssistant, context: Context | None) -> bool:
@@ -37,35 +26,3 @@ async def is_person(hass: HomeAssistant, context: Context | None) -> bool:
         return False
     user = await hass.auth.async_get_user(context.user_id)
     return user is not None and user.is_active and not user.system_generated
-
-
-class CassistEntity(Entity):
-    """An entity that shows the runtime, and writes only what changed."""
-
-    _attr_has_entity_name = True
-    _attr_should_poll = False
-
-    def __init__(self, entry: PlayerEntry, key: str) -> None:
-        self._runtime = entry.runtime_data
-        self._attr_translation_key = key
-        self._attr_unique_id = f"{entry.unique_id}_{key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.unique_id)}, translation_key="player"
-        )
-        self._shown = self._read()
-
-    def _read(self) -> Hashable:
-        """Take over the runtime's values; return what tells them apart."""
-        raise NotImplementedError
-
-    async def async_added_to_hass(self) -> None:
-        """Listen to the runtime. Core writes the first state after this."""
-        self.async_on_remove(self._runtime.subscribe(self._changed))
-        self._shown = self._read()
-
-    @callback
-    def _changed(self) -> None:
-        shown = self._read()
-        if shown != self._shown:
-            self._shown = shown
-            self.async_write_ha_state()

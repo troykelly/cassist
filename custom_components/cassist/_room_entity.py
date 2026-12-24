@@ -57,7 +57,8 @@ class RoomEntity(Entity):
         self._id = place.id
         name = f"{entry.unique_id}_{place.id}"
         self._attr_unique_id = name if key is None else f"{name}_{key}"
-        self._attr_translation_key = key
+        if key is not None:
+            self._attr_translation_key = key
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, name)}, name=place.name, manufacturer="Cassist")
         if self._runtime.device is not None:
             self._attr_device_info["via_device_id"] = self._runtime.device

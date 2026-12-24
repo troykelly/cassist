@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from homeassistant.components import binary_sensor, button, sensor
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.cassist import _room_status
 from custom_components.cassist import button as our_button
@@ -27,7 +28,7 @@ from custom_components.cassist.tests.test_room_player import (
     STUDIO,
     Rooms,
 )
-from custom_components.cassist.tests.test_texts import STRINGS
+from custom_components.cassist.tests.test_texts import HERE, STRINGS
 
 STATUS, CANCEL = (
     "sensor.synthetic_kitchen_status", "button.synthetic_kitchen_cancel_copy")
@@ -97,6 +98,13 @@ class RoomStatusTest(PlayerCase):
         self.assertEqual([text for text in texts.values() if len(text) > 45], [])
         self.assertNotIn("in sync.", " ".join(t for k, t in texts.items() if not k.startswith(("joining", "not_in"))).lower())
 
+    async def test_icons_belong_to_what_there_is(self):
+        icons = json.loads((HERE / "icons.json").read_text(encoding="utf-8"))["entity"]
+        for platform, entities in icons.items():
+            for key, found in entities.items():
+                states = STRINGS["entity"][platform][key].get("state", {})
+                self.assertLessEqual(found.get("state", {}).keys(), states.keys(), key)
+
     async def test_a_problem_nobody_knows_of_is_not_called_none(self):
         await self.rooms(binary_sensor, groups=(DOWN,))
         self.assertIsNone(self.state("binary_sensor.synthetic_downstairs_problem"))
@@ -108,6 +116,25 @@ class RoomStatusTest(PlayerCase):
             with self.subTest(room=room):
                 self.runtime.show(outputs=(replace(KITCHEN, **room), LIVING))
                 self.assertEqual(self.state(entity).state, state)
+
+    async def test_the_engine_says_how_home_assistant_stands_with_it(self):
+        await self.rooms(sensor)
+        entity = "sensor.cassist_player_status"
+        registered = er.async_get(self.hass).async_get(entity)
+        self.assertEqual((registered.unique_id, registered.entity_category), (f"{UNIQUE_ID}_status", "diagnostic"))
+        seen = set()
+        for access in Access:
+            self.runtime.access = access
+            self.runtime.show((FILES, "out-kitchen"))
+            seen.add(self.state(entity).state)
+        self.runtime.access, self.runtime.view_only = Access.LIVE, True
+        self.runtime.show()
+        seen.add(self.state(entity).state)
+        self.assertEqual(seen, set(self.state(entity).attributes["options"]))
+        self.assertEqual(seen, set(STRINGS["entity"]["sensor"]["status"]["state"]))
+        before = self.state(entity).last_reported
+        self.runtime.show((FILES, "out-kitchen"))
+        self.assertEqual(self.state(entity).last_reported, before)
 
     async def test_diagnostics_hold_counts_and_words_only(self):
         self.runtime.show((FILES, "out-kitchen"), (STUDIO, "out-living"), groups=(DOWN,))

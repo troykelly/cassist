@@ -159,11 +159,6 @@
       }
     }
   },
-  "device": {
-    "player": {
-      "name": "Cassist player"
-    }
-  },
   "entity": {
     "button": {
       "cancel_copy": {
@@ -171,7 +166,7 @@
       }
     },
     "media_player": {
-      "player": {
+      "room": {
         "state_attributes": {
           "queue_position": {
             "name": "Folder: track number"
@@ -196,8 +191,8 @@
             "name": "Skipped last: reason",
             "state": {
               "missing": "The file is gone",
-              "no_permission": "The player may not read it",
-              "not_playable": "It is not a music file the player can play",
+              "no_permission": "Cassist may not read it",
+              "not_playable": "It is not a music file that Cassist can play",
               "damaged": "It could not be played and may be damaged",
               "storage": "The music storage did not answer",
               "unexpected": "Unexpected problem"
@@ -218,30 +213,11 @@
         "state": {
           "working": "Working",
           "view_only": "Working, view only",
-          "skipped": "Some files were skipped",
-          "unconfirmed": "Not confirmed. Check what is playing",
-          "copying": "Copying first. It will start by itself",
-          "copy_held": "Copying. It will not start by itself",
-          "copy_ready": "Copy ready. Select Play or choose it again",
-          "copy_ready_browse": "Copy ready. Choose it in Browse media",
-          "copy_failed_server": "Copy failed. Check the music server",
-          "copy_failed_space": "Copy failed. No room for it on the player",
-          "copy_failed_disk": "Copy failed. Check the music computer's disk",
-          "copy_failed_item": "Copy failed. Choose something else",
           "reconnecting": "No connection. Check that the player is on",
           "pair_again": "No access. Pair again",
           "not_confirmed": "Not connected. See Repairs",
           "update_needed": "Cassist versions do not match. Update both",
-          "no_answer": "No answer. Check the player, then reload Cassist",
-          "failed_missing": "File is gone. Choose another",
-          "failed_no_permission": "File may not be read. Change its permissions",
-          "failed_not_playable": "Not a playable file. Choose another",
-          "failed_damaged": "File could not be played. Choose another",
-          "failed_storage": "Cannot read the music. Check disk or server",
-          "failed_program": "ffmpeg or aplay did not start. Install both",
-          "failed_output": "No sound output. Check the speaker",
-          "failed_system": "System too old. Update the music computer",
-          "failed_unexpected": "Unexpected problem. Choose music again"
+          "no_answer": "No answer. Check the player, then reload Cassist"
         }
       },
       "room_status": {
@@ -269,18 +245,6 @@
           "copy_failed_item": "Copy failed. Choose something else",
           "too_much": "Too much at once. Stop another room",
           "unexpected": "Unexpected problem. Try again"
-        }
-      },
-      "engine_status": {
-        "name": "Status",
-        "state": {
-          "working": "Working",
-          "view_only": "Working, view only",
-          "reconnecting": "No connection. Check that the player is on",
-          "pair_again": "No access. Pair again",
-          "not_confirmed": "Not connected. See Repairs",
-          "update_needed": "Cassist versions do not match. Update both",
-          "no_answer": "No answer. Check the player, then reload Cassist"
         }
       }
     },

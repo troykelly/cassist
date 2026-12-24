@@ -77,20 +77,14 @@ class TextsTest(unittest.TestCase):
             self.assert_error(errors.browse_refused(Refused(key)), key)
         self.assert_error(errors.browse_refused(Refused("still_checking")), "browse_closed")
 
-    def test_failures_and_skips_have_texts(self):
-        entity = STRINGS["entity"]
-        states = entity["sensor"]["status"]["state"]
-        reasons = entity["media_player"]["player"]["state_attributes"][
-            "last_skipped_reason"]["state"]
+    def test_skips_have_texts(self):
+        reasons = STRINGS["entity"]["media_player"]["room"]["state_attributes"]["last_skipped_reason"]["state"]
         names = (
             "not_found", "path_refused", "permission_denied", "not_a_regular_file",
             "unsupported_type", "decoder_failed", "library_io", "decoder_unavailable",
-            "output_unavailable", "output_failed", "unsupported_kernel", "internal",
+            "output_unavailable", "output_failed", "unsupported_kernel", "internal", "a_name_from_the_future",
         )
-        failures = {errors.failure(name) for name in names}
-        self.assertEqual(failures, {key for key in states if key.startswith("failed_")})
         self.assertEqual({errors.skip_reason(name) for name in names}, set(reasons))
-        self.assertEqual(errors.failure("a_name_from_the_future"), "failed_unexpected")
 
     def test_english_equals_the_source(self):
         def resolve(value):

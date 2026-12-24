@@ -17,8 +17,8 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CoreState, HomeAssistant
 
 from custom_components import cassist
-from custom_components.cassist import _router_wire as router_wire, client
-from custom_components.cassist import issues, runtime
+from custom_components.cassist import _router_wire as router_wire
+from custom_components.cassist import client, issues, runtime
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist._player_types import (
     RequestFailed,

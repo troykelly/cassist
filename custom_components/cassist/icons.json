@@ -11,17 +11,27 @@
         "state": {
           "working": "mdi:check-circle-outline",
           "view_only": "mdi:eye-outline",
-          "skipped": "mdi:skip-next-circle-outline",
-          "unconfirmed": "mdi:help-circle-outline",
           "reconnecting": "mdi:lan-disconnect",
           "pair_again": "mdi:key-alert",
           "not_confirmed": "mdi:shield-alert-outline",
           "update_needed": "mdi:update",
-          "no_answer": "mdi:lan-disconnect",
+          "no_answer": "mdi:lan-disconnect"
+        }
+      },
+      "room_status": {
+        "default": "mdi:alert-circle-outline",
+        "state": {
+          "working": "mdi:check-circle-outline",
+          "nothing_chosen": "mdi:music-off",
+          "joining": "mdi:timer-sand",
+          "joining_1": "mdi:timer-sand",
+          "joining_5": "mdi:timer-sand",
+          "joining_12": "mdi:timer-sand",
+          "waiting_for_source": "mdi:timer-sand",
+          "finding": "mdi:magnify",
           "copying": "mdi:progress-download",
           "copy_held": "mdi:pause-circle-outline",
-          "copy_ready": "mdi:play-circle-outline",
-          "copy_ready_browse": "mdi:play-circle-outline"
+          "copy_ready": "mdi:play-circle-outline"
         }
       }
     }
