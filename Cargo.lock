@@ -146,6 +146,7 @@ version = "0.0.0"
 dependencies = [
  "aes",
  "base64",
+ "cassist-raw-ethernet",
  "dimpl",
  "domain",
  "flate2",

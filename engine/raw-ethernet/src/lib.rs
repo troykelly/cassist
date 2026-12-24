@@ -3,7 +3,11 @@
 //!
 //! AVB does not use IP, so the engine needs a packet socket. The safe crates that it has do
 //! not offer one with the VLAN tag of a received frame. The engine forbids unsafe code, so
-//! the few calls that need it are here, and nothing else is. It needs `CAP_NET_RAW`.
+//! the few calls that need it are here. It needs `CAP_NET_RAW`.
+//!
+//! Beside that, `netlink` hears from the kernel which interfaces, addresses and routes there
+//! are, and `stay_in_own_network` keeps an ordinary socket away from routers. They are here for
+//! the same reason, and need no right.
 
 #![cfg(target_os = "linux")]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -17,7 +21,10 @@ use std::{
     time::Duration,
 };
 
+pub mod netlink;
+mod own_network;
 mod pass;
+pub use own_network::stay_in_own_network;
 pub use pass::{receive_descriptor, send_descriptor};
 
 pub type Mac = [u8; 6];
@@ -76,6 +83,10 @@ fn set<T: Plain>(fd: &OwnedFd, level: c_int, name: c_int, value: &T) -> io::Resu
     })
     .map(|_| ())
 }
+
+/// What the kernel counts for one frame of a real card, however short: calculated from the source
+/// of a driver, not measured. On a virtual card it is 896 for a short one (measured).
+const ROOM_OF_FRAME: usize = 2_816;
 
 /// Which frames a socket gets. The kernel drops all others before it copies them, so that many
 /// streams on one interface do not disturb each other, or the control beside them.
@@ -259,7 +270,7 @@ impl Socket {
     /// Goes on with a socket that `open` made, perhaps in another process. That needs no
     /// right. Refuses everything that is not a raw packet socket on this interface, with
     /// the locked filter for these frames and the options that `open` sets, or that does not
-    /// wait. The time limit, the groups and the priority belong to the socket and are as they
+    /// wait. The time limit, the room, the groups and the priority belong to the socket and are as they
     /// were.
     ///
     /// **It is no protection against whoever made the socket or holds a copy.** Without any
@@ -343,6 +354,42 @@ impl Socket {
             tv_usec: wait.subsec_micros().into(),
         };
         set(&self.fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &value)
+    }
+
+    /// How many frames the kernel keeps while nobody reads. Says how many that are now: check
+    /// it, because the kernel gives at most what `net.core.rmem_max` allows. An estimate for a
+    /// real card, where even a short frame takes more than 2 KiB; a virtual one keeps more.
+    ///
+    /// The default is about 80 frames there and 240 on a virtual card. For 8 streams in one
+    /// socket that is only 1 to 4 ms. It takes no memory until frames wait. After a long wait
+    /// there are old frames in it: throw away what is too late.
+    pub fn set_room(&self, frames: usize) -> io::Result<usize> {
+        let bytes = c_int::try_from(frames.saturating_mul(ROOM_OF_FRAME) / 2);
+        set(
+            &self.fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &bytes.unwrap_or(c_int::MAX),
+        )?;
+        let mut given = [0 as c_int];
+        get(&self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &mut given)?;
+        Ok(given[0] as usize / ROOM_OF_FRAME)
+    }
+
+    /// Frames that the kernel has dropped since the last call, because nobody read this
+    /// socket in time. All who hold the socket share this count, and asking clears it.
+    /// Whoever gets a socket from somebody else ignores the first answer: it counts from the
+    /// beginning of the socket.
+    pub fn dropped(&self) -> io::Result<u32> {
+        // `struct tpacket_stats`: all frames, and those of them that were dropped.
+        let mut counts = [0 as libc::c_uint; 2];
+        get(
+            &self.fd,
+            libc::SOL_PACKET,
+            libc::PACKET_STATISTICS,
+            &mut counts,
+        )?;
+        Ok(counts[1])
     }
 
     /// Sends a whole frame that begins with its Ethernet header. Does not wait for room:

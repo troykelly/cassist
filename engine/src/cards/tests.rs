@@ -1,0 +1,608 @@
+use super::*;
+use std::{io::Write, process::Command, process::Stdio};
+
+fn part(kind: u16, value: &[u8]) -> Vec<u8> {
+    let mut out = (4 + value.len() as u16).to_ne_bytes().to_vec();
+    out.extend(kind.to_ne_bytes());
+    out.extend(value);
+    out.resize(out.len().next_multiple_of(4), 0);
+    out
+}
+
+struct Is<'a> {
+    index: u32,
+    kind: &'a str,
+    below: u32,
+    above: u32,
+    ups: u32,
+}
+
+const REAL: Is = Is {
+    index: 3,
+    kind: "",
+    below: 0,
+    above: 0,
+    ups: 1,
+};
+
+fn a_link(is: &Is, is_on: bool) -> Vec<u8> {
+    let mut out = vec![0, 0, 1, 0];
+    out.extend(is.index.to_ne_bytes());
+    out.extend(u32::from(is_on).to_ne_bytes());
+    out.extend([0; 4]);
+    out.extend(part(3, format!("card{}\0", is.index).as_bytes()));
+    if !is.kind.is_empty() {
+        out.extend(part(18, &part(1, format!("{}\0", is.kind).as_bytes())));
+    }
+    if is.below != 0 {
+        out.extend(part(5, &is.below.to_ne_bytes()));
+    }
+    if is.above != 0 {
+        out.extend(part(10, &is.above.to_ne_bytes()));
+    }
+    out.extend(part(47, &is.ups.to_ne_bytes()));
+    out
+}
+
+fn bytes(address: &str) -> (u8, Vec<u8>) {
+    match address.parse().unwrap() {
+        IpAddr::V4(address) => (IPV4, address.octets().to_vec()),
+        IpAddr::V6(address) => (IPV6, address.octets().to_vec()),
+    }
+}
+
+fn an_address(index: u32, address: &str, length: u8, flags: u32) -> Vec<u8> {
+    let (family, address) = bytes(address);
+    let mut out = vec![family, length, flags as u8, 0];
+    out.extend(index.to_ne_bytes());
+    out.extend(part(1, &address));
+    out.extend(part(8, &flags.to_ne_bytes()));
+    out
+}
+
+fn a_route(index: u32, address: &str, length: u8) -> Vec<u8> {
+    let (family, address) = bytes(address);
+    let mut out = vec![family, length, 0, 0, 254, 2, 253, 1, 0, 0, 0, 0];
+    out.extend(part(1, &address));
+    out.extend(part(4, &index.to_ne_bytes()));
+    out
+}
+
+/// A reader, and what the kernel would answer.
+#[derive(Default)]
+struct World {
+    reader: Reader,
+    links: Vec<Vec<u8>>,
+    addresses: Vec<Vec<u8>>,
+    routes: Vec<Vec<u8>>,
+}
+
+impl World {
+    fn say(&mut self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Next> {
+        self.reader.take(&Message {
+            kind,
+            flags,
+            question: self.reader.number,
+            body,
+        })
+    }
+
+    /// A change that nobody asked for. Its number can be that of the question by chance.
+    fn change(&mut self, kind: u16, body: &[u8]) {
+        assert!(matches!(self.say(kind, 0, body), Ok(Next::Nothing)));
+    }
+
+    fn answer(&mut self) -> io::Result<Vec<Card>> {
+        self.reader.ask();
+        for (kind, bodies) in [
+            (NEW_LINK, self.links.clone()),
+            (NEW_ADDRESS, self.addresses.clone()),
+            (NEW_ROUTE, self.routes.clone()),
+        ] {
+            for body in bodies {
+                self.say(kind, PART, &body)?;
+            }
+            if let Next::List(cards) = self.say(DONE, PART, &[0; 4])? {
+                return Ok(cards);
+            }
+        }
+        panic!("no list");
+    }
+
+    fn list(&mut self) -> Vec<Card> {
+        self.answer().unwrap()
+    }
+}
+
+fn home() -> World {
+    World {
+        links: vec![a_link(&REAL, true)],
+        addresses: vec![
+            an_address(3, "192.0.2.10", 24, 0x80),
+            an_address(3, "fd00::10", 64, 0x80),
+        ],
+        routes: vec![a_route(3, "192.0.2.0", 24), a_route(3, "fd00::", 64)],
+        ..World::default()
+    }
+}
+
+#[test]
+fn a_list_has_all_that_others_need() {
+    let mut world = home();
+    let cards = world.list();
+    assert_eq!(cards.len(), 1);
+    let card = &cards[0];
+    assert_eq!((card.index, &*card.name, card.local), (3, "card3", true));
+    let own = card.addresses[0];
+    assert_eq!((own.address, own.length), ([192, 0, 2, 10].into(), 24));
+    assert!(!own.temporary && !own.deprecated);
+    assert_eq!(card.addresses.len(), 2);
+    assert_eq!(card.networks.len(), 2);
+    assert_eq!(card.networks[0].length, 24);
+    assert_eq!(card_of(&cards, [192, 0, 2, 10].into()).unwrap().index, 3);
+    assert_eq!(card_of(&cards, [192, 0, 2, 11].into()), None);
+    // The same again is the same.
+    assert_eq!(world.list(), cards);
+}
+
+#[test]
+fn whatever_was_away_for_a_moment_gets_another_number() {
+    let mut world = home();
+    let first = world.list();
+    let ups = |cards: &[Card]| {
+        (
+            cards[0].up,
+            cards[0].addresses[0].up,
+            cards[0].addresses[1].up,
+        )
+    };
+    // The kernel repeats what is known, for example when an address gets more time.
+    world.change(NEW_LINK, &a_link(&REAL, true));
+    world.change(NEW_ADDRESS, &an_address(3, "192.0.2.10", 24, 0x80));
+    assert!(!world.reader.is_old);
+
+    world.change(DEL_ADDRESS, &an_address(3, "192.0.2.10", 24, 0x80));
+    world.change(NEW_ADDRESS, &an_address(3, "192.0.2.10", 24, 0x80));
+    assert!(world.reader.is_old);
+    let second = world.list();
+    assert_ne!(ups(&second).1, ups(&first).1);
+    assert_eq!(
+        (ups(&second).0, ups(&second).2),
+        (ups(&first).0, ups(&first).2)
+    );
+
+    // The link came back: the kernel counts that. Or the card was off.
+    world.links = vec![a_link(&Is { ups: 2, ..REAL }, true)];
+    world.change(NEW_LINK, &world.links[0].clone());
+    let third = world.list();
+    assert_ne!(third[0].up, second[0].up);
+    world.change(NEW_LINK, &a_link(&Is { ups: 2, ..REAL }, false));
+    world.change(NEW_LINK, &a_link(&Is { ups: 2, ..REAL }, true));
+    let fourth = world.list();
+    assert_ne!(fourth[0].up, third[0].up);
+    assert_eq!(fourth[0].addresses, second[0].addresses);
+
+    // Lost news can have been about anything.
+    world.reader.lose();
+    assert!(world.reader.is_old && !world.reader.is_asking());
+    let fifth = world.list();
+    assert_ne!(ups(&fifth).0, ups(&fourth).0);
+    assert_ne!(ups(&fifth).1, ups(&fourth).1);
+    assert_ne!(ups(&fifth).2, ups(&fourth).2);
+
+    // Removed for good, and later back with the same number: not taken for the old one.
+    let (links, addresses) = (world.links.split_off(0), world.addresses.split_off(0));
+    world.change(DEL_LINK, &links[0]);
+    assert_eq!(world.list(), []);
+    (world.links, world.addresses) = (links, addresses);
+    let sixth = world.list();
+    for up in [ups(&fifth), ups(&fourth), ups(&first)] {
+        assert_ne!(ups(&sixth).0, up.0);
+        assert_ne!(ups(&sixth).1, up.1);
+    }
+}
+
+#[test]
+fn a_change_during_the_answer_is_not_lost() {
+    let mut world = home();
+    world.list();
+    world.reader.ask();
+    world.say(NEW_LINK, PART, &a_link(&REAL, true)).unwrap();
+    world.change(DEL_ADDRESS, &an_address(3, "192.0.2.10", 24, 0x80));
+    assert!(world.reader.is_old);
+    // An answer that does not fit together is not used, and asked for again.
+    world.list();
+    world.reader.ask();
+    world
+        .say(NEW_LINK, PART | TORN, &a_link(&REAL, true))
+        .unwrap();
+    for _ in 0..3 {
+        assert!(!matches!(world.say(DONE, PART, &[0; 4]), Ok(Next::List(_))));
+    }
+    assert!(world.reader.is_old && !world.reader.is_asking());
+    // Nor is one to a question that was given up.
+    world.reader.ask();
+    let old = world.reader.number;
+    world.reader.ask();
+    let late = Message {
+        kind: DONE,
+        flags: PART,
+        question: old,
+        body: &[0; 4],
+    };
+    assert!(matches!(world.reader.take(&late), Ok(Next::Nothing)));
+    assert_eq!(world.reader.asked, Some(GET_LINK));
+}
+
+#[test]
+fn only_a_real_card_or_something_on_one_is_local() {
+    let is = |index, kind, below, above| Is {
+        index,
+        kind,
+        below,
+        above,
+        ups: 1,
+    };
+    let mut world = World {
+        links: [
+            is(1, "", 0, 10),
+            is(2, "vlan", 1, 0),
+            is(4, "bond", 0, 0),
+            is(5, "", 0, 4),
+            is(6, "vlan", 4, 0),
+            is(7, "macvlan", 6, 0),
+            is(10, "bridge", 0, 0),
+            is(11, "dsa", 0, 0),
+            is(12, "team", 0, 0),
+            is(13, "", 0, 12),
+            // From here on not.
+            is(20, "bridge", 0, 0),
+            is(21, "veth", 22, 20),
+            is(23, "tun", 0, 20),
+            is(24, "gretap", 0, 0),
+            is(25, "vlan", 21, 0),
+            is(26, "wireguard", 0, 0),
+            is(27, "something new", 0, 0),
+            is(28, "vlan", 0, 0),
+            is(29, "vlan", 29, 0),
+            is(30, "bridge", 0, 31),
+            is(31, "bridge", 0, 30),
+            is(32, "ipvlan", 1, 0),
+            is(33, "vxlan", 1, 0),
+            is(34, "geneve", 1, 0),
+        ]
+        .iter()
+        .map(|is| a_link(is, true))
+        .collect(),
+        ..World::default()
+    };
+    let mut loopback = a_link(&is(40, "", 0, 0), true);
+    loopback[2..4].copy_from_slice(&772_u16.to_ne_bytes());
+    world.links.push(loopback);
+    // On a real card by its number, but that is one in another namespace.
+    let mut elsewhere = a_link(&is(41, "macvlan", 1, 0), true);
+    elsewhere.extend(part(37, &[0; 4]));
+    world.links.push(elsewhere);
+    for card in world.list() {
+        assert_eq!(card.local, card.index < 20, "{card:?}");
+    }
+}
+
+#[test]
+fn a_modem_is_not_at_home() {
+    assert!(is_wwan("DEVTYPE=wwan\nINTERFACE=wwan0\nIFINDEX=3\n"));
+    for text in [
+        "",
+        "INTERFACE=eth0\nIFINDEX=3\n",
+        "DEVTYPE=wlan\n",
+        "INTERFACE=DEVTYPE=wwan\n",
+    ] {
+        assert!(!is_wwan(text), "{text}");
+    }
+    for name in ["", ".", "..", "../lo", "lo/x", "no-such-card"] {
+        assert!(!is_modem(name), "{name}");
+    }
+    let mut world = home();
+    let first = world.list();
+    // It is asked for once, and stays known until the card is another one.
+    world.reader.modems.insert(3, ("card3".to_owned(), true));
+    let second = world.list();
+    assert!(first[0].local && !second[0].local);
+    assert_eq!(first[0].up, second[0].up);
+    world.change(NEW_LINK, &a_link(&REAL, true));
+    assert!(!world.reader.is_old);
+}
+
+#[test]
+fn only_what_is_reached_without_a_router_is_a_network() {
+    let mut world = home();
+    let with = |kind, value: &[u8]| {
+        let mut out = a_route(3, "198.51.100.0", 24);
+        out.extend(part(kind, value));
+        out
+    };
+    let set = |at: usize, value| {
+        let mut out = a_route(3, "198.51.100.0", 24);
+        out[at] = value;
+        out
+    };
+    let mut default = a_route(3, "0.0.0.0", 0);
+    default.drain(12..20);
+    world.routes.extend([
+        with(5, &[192, 0, 2, 1]),
+        with(9, &[0; 8]),
+        with(18, &[0; 8]),
+        with(30, &[0; 4]),
+        with(15, &1000_u32.to_ne_bytes()),
+        set(4, 255),
+        set(7, 2),
+        default,
+        a_route(3, "0.0.0.0", 0),
+        a_route(3, "224.0.0.0", 4),
+        a_route(3, "fe80::", 64),
+        a_route(3, "ff00::", 8),
+        a_route(99, "198.51.100.0", 24),
+        a_route(3, "192.0.2.0", 24),
+    ]);
+    let networks = &world.list()[0].networks;
+    assert_eq!(networks.len(), 2, "{networks:?}");
+}
+
+#[test]
+fn an_address_says_what_it_is_good_for() {
+    let mut world = home();
+    world.addresses = vec![
+        an_address(3, "fd00::1", 64, 0x01),
+        an_address(3, "fd00::2", 64, 0x20),
+        an_address(3, "fd00::3", 64, 0x40),
+        an_address(3, "fd00::4", 64, 0x08),
+        an_address(3, "fe80::5", 64, 0x80),
+        an_address(3, "192.0.2.6", 24, 0x01),
+        an_address(9, "192.0.2.7", 24, 0),
+    ];
+    let cards = world.list();
+    let own: Vec<_> = cards[0]
+        .addresses
+        .iter()
+        .map(|own| (own.address.to_string(), own.temporary, own.deprecated))
+        .collect();
+    let want = |address: &str, temporary, deprecated| (address.to_owned(), temporary, deprecated);
+    assert_eq!(
+        own,
+        [
+            want("192.0.2.6", false, false),
+            want("fd00::1", true, false),
+            want("fd00::2", false, true),
+            want("fe80::5", false, false),
+        ]
+    );
+    // Once the kernel has checked it, it is one more.
+    world.change(NEW_ADDRESS, &an_address(3, "fd00::3", 64, 0));
+    assert!(world.reader.is_old);
+}
+
+#[test]
+fn too_much_is_no_list_but_many_containers_are_no_trouble() {
+    let mut world = home();
+    for index in 100..300 {
+        let is = Is {
+            index,
+            kind: "veth",
+            ..REAL
+        };
+        world.links.push(a_link(&is, true));
+    }
+    let cards = world.list();
+    assert_eq!(cards.len(), MOST_CARDS);
+    assert!(cards[0].local && cards[0].index == 3);
+    for index in 1000..1000 + MOST_CARDS as u32 {
+        world.links.push(a_link(&Is { index, ..REAL }, true));
+    }
+    assert!(world.answer().is_err());
+
+    let mut world = home();
+    for last in 100..100 + MOST_ADDRESSES as u8 {
+        world
+            .addresses
+            .push(an_address(3, &format!("192.0.2.{last}"), 24, 0));
+    }
+    assert!(world.answer().is_err());
+    let mut world = home();
+    for third in 0..MOST_NETWORKS as u8 {
+        world
+            .routes
+            .push(a_route(3, &format!("10.0.{third}.0"), 24));
+    }
+    assert!(world.answer().is_err());
+}
+
+#[test]
+fn wrong_messages_neither_panic_nor_go_on_for_ever() {
+    let bodies = [
+        a_link(
+            &Is {
+                kind: "vlan",
+                ..REAL
+            },
+            true,
+        ),
+        an_address(3, "fd00::1", 64, 0),
+        a_route(3, "192.0.2.0", 24),
+    ];
+    for body in &bodies {
+        for length in 0..body.len() {
+            let cut = &body[..length];
+            let _ = (link(cut), own(cut), route(cut));
+        }
+        // Each byte once with the values that lengths go wrong with.
+        for at in 0..body.len() {
+            for value in [0, 1, 3, 4, 0x7f, 0xff] {
+                let mut bad = body.clone();
+                bad[at] = value;
+                let _ = (link(&bad), own(&bad), route(&bad));
+            }
+        }
+    }
+    assert_eq!(parts(&[0; 64]).count(), 0);
+    assert_eq!(parts(&[0xff; 64]).count(), 0);
+    // A bridge tells of its ports in its own family.
+    let mut port = a_link(&REAL, true);
+    port[0] = 7;
+    assert_eq!(link(&port), None);
+    let mut world = home();
+    world.reader.ask();
+    assert!(world.say(ERROR, 0, &[0xff; 20]).is_err());
+    // An answer that broke off is no list.
+    world.reader.ask();
+    assert!(world.say(DONE, PART, &(-90_i32).to_ne_bytes()).is_err());
+}
+
+fn ip_tool(lines: &str) {
+    let mut child = Command::new("ip")
+        .args(["-batch", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(lines.as_bytes()).unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+/// Waits until the list is as wanted.
+async fn until(cards: &mut watch::Receiver<Cards>, is: impl Fn(&[Card]) -> bool) -> Arc<[Card]> {
+    let wait = cards.wait_for(|cards| cards.as_deref().is_some_and(&is));
+    let found = timeout(Duration::from_secs(8), wait).await;
+    found.expect("no such list").unwrap().clone().unwrap()
+}
+
+fn named<'a>(cards: &'a [Card], name: &str) -> Option<&'a Card> {
+    cards.iter().find(|card| card.name == name)
+}
+
+#[tokio::test]
+async fn the_first_list_is_there_at_once() {
+    let cards = watch(&tokio::runtime::Handle::current());
+    let list = cards.borrow().clone().unwrap();
+    let loopback = named(&list, "lo").unwrap();
+    assert!(!loopback.local && loopback.index == 1);
+}
+
+#[tokio::test]
+#[ignore = "needs a network namespace, and the right to change it"]
+async fn the_kernel_tells_every_change() {
+    let mut cards = watch(&tokio::runtime::Handle::current());
+    let first = cards.borrow_and_update().clone().unwrap();
+    assert_eq!(named(&first, "cards-a"), None);
+    let own: IpAddr = [198, 51, 100, 1].into();
+    ip_tool(
+        "link add name cards-a type veth peer name cards-b\n\
+         link set cards-b up\nlink set cards-a up\naddr add 198.51.100.1/24 dev cards-a\n",
+    );
+    let there = |cards: &[Card]| {
+        card_of(cards, own).is_some_and(|card| !card.networks.is_empty() && card.up > 0)
+    };
+    until(&mut cards, there).await;
+    // Let the addresses that IPv6 makes by itself come to rest.
+    sleep(Duration::from_secs(3)).await;
+    let before = cards.borrow_and_update().clone().unwrap();
+    let card = card_of(&before, own).unwrap();
+    assert_eq!((&*card.name, card.local), ("cards-a", false));
+    let up = card_of(&before, own).unwrap().addresses[0].up;
+
+    // Nothing happens, nothing is told.
+    let quiet = timeout(Duration::from_millis(1500), cards.changed()).await;
+    assert!(quiet.is_err(), "{:?}", cards.borrow());
+
+    // As when the address moves to a new bridge: something else changes first, then the address
+    // is gone for a moment (up to 35 ms were measured), then it is back. No list lacks it. One
+    // program does all, so that starting others takes no time; a slow moment does not count.
+    let mut fair = 0;
+    for round in 0..20 {
+        sleep(PAUSE).await;
+        let mut child = Command::new("ip")
+            .args(["-batch", "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let first = [("addr add 203.0.113.50/24 dev cards-a\n", 80), ("", 0)];
+        let begin = Instant::now();
+        for (line, wait) in [
+            // Every other time the address itself is the first to change.
+            first[round % 2],
+            ("addr del 198.51.100.1/24 dev cards-a\n", 40),
+            ("addr add 198.51.100.1/24 dev cards-a\n", 0),
+        ] {
+            input.write_all(line.as_bytes()).unwrap();
+            sleep(Duration::from_millis(wait)).await;
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let is_fair = begin.elapsed() < Duration::from_millis(160);
+        let told = timeout(Duration::from_secs(5), cards.changed()).await;
+        told.unwrap().unwrap();
+        let list = cards.borrow_and_update().clone().unwrap();
+        if is_fair {
+            fair += 1;
+            assert!(card_of(&list, own).is_some(), "it looked gone");
+        }
+        if round % 2 == 0 {
+            sleep(PAUSE).await;
+            ip_tool("addr del 203.0.113.50/24 dev cards-a\n");
+            sleep(PAUSE).await;
+            cards.borrow_and_update();
+        }
+        if fair == 4 {
+            break;
+        }
+    }
+    assert_eq!(fair, 4, "this computer is too busy to tell");
+    sleep(PAUSE * 2).await;
+    let after = cards.borrow_and_update().clone().unwrap();
+    let again = card_of(&after, own).unwrap();
+    assert_ne!(again.addresses[0].up, up);
+    assert_eq!(again.up, card.up);
+
+    ip_tool("link set cards-b down\nlink set cards-b up\n");
+    let old = again.up;
+    until(&mut cards, |cards| {
+        card_of(cards, own).is_some_and(|card| card.up != old)
+    })
+    .await;
+
+    let index = again.index;
+    ip_tool("link del cards-a\n");
+    until(&mut cards, |cards| named(cards, "cards-a").is_none()).await;
+    ip_tool(
+        "link add name cards-a type veth peer name cards-b\n\
+         link set cards-b up\nlink set cards-a up\naddr add 198.51.100.1/24 dev cards-a\n",
+    );
+    let back = until(&mut cards, there).await;
+    assert_ne!(card_of(&back, own).unwrap().index, index);
+
+    // More than the socket can hold. What is lost is read again.
+    let many = (0..3000).map(|n| {
+        let address = format!("10.77.{}.{}/32", n / 250, n % 250);
+        format!("addr add {address} dev lo\naddr del {address} dev lo\n")
+    });
+    ip_tool(&many.collect::<String>());
+    ip_tool("addr add 198.51.100.9/24 dev cards-a\n");
+    let last = [198, 51, 100, 9].into();
+    until(&mut cards, |cards| card_of(cards, last).is_some()).await;
+    ip_tool("link del cards-a\n");
+}
+
+#[tokio::test]
+async fn it_ends_with_the_last_receiver() {
+    let runtime = tokio::runtime::Handle::current();
+    let before = runtime.metrics().num_alive_tasks();
+    let cards = watch(&runtime);
+    let other = cards.clone();
+    drop(cards);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(runtime.metrics().num_alive_tasks(), before + 1);
+    drop(other);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(runtime.metrics().num_alive_tasks(), before);
+}

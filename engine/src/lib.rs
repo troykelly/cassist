@@ -13,6 +13,8 @@ pub mod announcement;
 pub mod artwork;
 pub mod audiobookshelf;
 pub mod broadcast_clock;
+#[cfg(target_os = "linux")]
+pub mod cards;
 pub mod cast_discovery;
 pub mod emby;
 pub mod fanout;
