@@ -2,6 +2,9 @@
 //! Multicast DNS (RFC 6762) and service discovery (RFC 6763) without sockets or a
 //! clock: messages and times come in, messages go out. Times are milliseconds.
 
+mod cache;
+
+use self::cache::Cache;
 use super::wire::{self, Data, Message, Name, Question, Record};
 use super::{Found, Service};
 use std::{
@@ -12,18 +15,20 @@ use std::{
 const HOST_TTL: u32 = 120;
 const OTHER_TTL: u32 = 4_500;
 const LEGACY_TTL: u32 = 10;
+const PROBES: u8 = 3;
 const PROBE_MS: u64 = 250;
 const SECOND: u64 = 1_000;
 const HOUR: u64 = 3_600 * SECOND;
-/// Records of others that are kept. New ones are ignored beyond that.
-const MAX_CACHE: usize = 2_048;
 /// Questions about incomplete instances that are open at once.
 const MAX_MISSING: usize = 256;
 /// How long new records are collected before anybody looks at all of them. So the work does
 /// not grow with the number of messages.
 const SETTLE_MS: u64 = 20;
-/// Answers that wait to be sent, and answers whose time of sending is remembered.
-const MAX_WAITING: usize = 256;
+/// Askers whose list of known answers is waited for.
+const MAX_WAITING: usize = 64;
+/// Answers a second for simple resolvers, on each interface. They go to one address, which
+/// can be forged, so they must never become a flood for somebody else.
+const MAX_SIMPLE: u32 = 10;
 /// Keeps one message inside an Ethernet frame.
 const MAX_MESSAGE: usize = 1_400;
 
@@ -97,8 +102,12 @@ impl Advert {
         format!("{}{suffix}", &self.service.name[..end])
     }
 
+    fn instance(&self) -> Name {
+        service_name(&self.service.kind).under(&[&self.label()])
+    }
+
     fn unique(&self, host: &Name) -> [Record; 2] {
-        let name = service_name(&self.service.kind).under(&[&self.label()]);
+        let name = self.instance();
         let record = |ttl, data| Record {
             name: name.clone(),
             flush: true,
@@ -149,29 +158,21 @@ struct Browse {
     interval: u64,
 }
 
-struct Cached {
-    interface: usize,
-    record: Record,
-    received: u64,
-    expires: u64,
-    /// Refresh queries sent, at 80, 85, 90 and 95 % of the life time.
-    refreshed: u64,
-}
-
-impl Cached {
-    fn refresh_at(&self) -> u64 {
-        let life = self.expires - self.received;
-        if self.refreshed < 4 {
-            self.received + life * (80 + 5 * self.refreshed) / 100
-        } else {
-            self.expires
-        }
-    }
-}
-
+/// Answers for the group, collected so that they go together.
 struct Waiting {
     at: u64,
-    out: Outgoing,
+    interface: usize,
+    answers: Vec<Record>,
+    additional: Vec<Record>,
+    /// Who has more known answers to tell, and how long we wait at most (section 7.2).
+    asker: Option<(SocketAddr, u64)>,
+}
+
+/// A second goodbye, since the first can get lost.
+struct Farewell {
+    at: u64,
+    instance: Name,
+    records: Vec<Record>,
 }
 
 /// A question for a record that a found instance still lacks.
@@ -189,13 +190,17 @@ pub(super) struct Core {
     host_claim: Claim,
     adverts: Vec<Advert>,
     browses: Vec<Browse>,
-    cache: Vec<Cached>,
+    cache: Cache,
     missing: Vec<Missing>,
     /// When to look at the records again.
     settle_at: Option<u64>,
     revision: u64,
     waiting: Vec<Waiting>,
+    farewells: Vec<Farewell>,
+    /// When our records went to the group.
     sent: HashMap<(usize, Vec<u8>), u64>,
+    /// The second, and the answers for simple resolvers in it.
+    simple: Vec<(u64, u32)>,
     random: u64,
     next_id: u64,
 }
@@ -211,20 +216,44 @@ fn identity(record: &Record) -> Vec<u8> {
     key
 }
 
+/// Under a name that is ours, there is nothing but these types, given in rising order
+/// (section 6.1 and RFC 4034, section 4.1).
+fn nothing_but(name: &Name, kinds: &[u16]) -> Record {
+    let mut bits = Vec::new();
+    for kind in kinds {
+        let at = usize::from(kind / 8);
+        if bits.len() <= at {
+            bits.resize(at + 1, 0);
+        }
+        bits[at] |= 0x80 >> (kind % 8);
+    }
+    let mut data = Data::Ptr(name.clone()).bytes();
+    data.extend([0, bits.len() as u8]);
+    data.extend(bits);
+    Record {
+        name: name.clone(),
+        flush: true,
+        ttl: HOST_TTL,
+        data: Data::Other(wire::NSEC, data),
+    }
+}
+
 impl Core {
     pub fn new(host: String, interfaces: Vec<Ipv4Addr>, seed: u64) -> Self {
         Self {
+            simple: vec![(0, 0); interfaces.len()],
             interfaces,
             host,
             host_number: 1,
             host_claim: Claim::new(0),
             adverts: Vec::new(),
             browses: Vec::new(),
-            cache: Vec::new(),
+            cache: Cache::default(),
             missing: Vec::new(),
             settle_at: None,
             revision: 0,
             waiting: Vec::new(),
+            farewells: Vec::new(),
             sent: HashMap::new(),
             random: seed | 1,
             next_id: 0,
@@ -270,7 +299,11 @@ impl Core {
             // Nobody has defended the host name while it was not in use.
             self.host_claim = Claim::new(now + self.random(PROBE_MS));
         }
-        let at = now + self.random(PROBE_MS);
+        // Together with others that begin, which saves messages.
+        let begins = |c: &Claim| (c.phase == Phase::Probing(0) && c.at >= now).then_some(c.at);
+        let at = begins(&self.host_claim)
+            .or_else(|| self.adverts.iter().find_map(|a| begins(&a.claim)))
+            .unwrap_or_else(|| now + self.random(PROBE_MS));
         self.adverts.push(Advert {
             id,
             service,
@@ -298,7 +331,7 @@ impl Core {
         (advert.claim.ours() && self.host_claim.ours()).then(|| advert.label())
     }
 
-    pub fn withdraw(&mut self, id: u64, out: &mut Vec<Outgoing>) {
+    pub fn withdraw(&mut self, id: u64, now: u64, out: &mut Vec<Outgoing>) {
         let Some(index) = self.adverts.iter().position(|a| a.id == id) else {
             return;
         };
@@ -314,25 +347,27 @@ impl Core {
             record.ttl = 0;
         }
         // An answer that still waits must not bring it back.
+        let stays = |r: &Record| {
+            let mut gone = records.iter();
+            !gone.any(|gone| gone.name == r.name && gone.data == r.data)
+        };
         for waiting in &mut self.waiting {
-            let message = &mut waiting.out.message;
-            for section in [&mut message.answers, &mut message.additional] {
-                section.retain(|r| {
-                    !records
-                        .iter()
-                        .any(|gone| gone.name == r.name && gone.data == r.data)
-                });
-            }
+            waiting.answers.retain(stays);
+            waiting.additional.retain(stays);
         }
-        self.waiting.retain(|w| !w.out.message.answers.is_empty());
         for interface in 0..self.interfaces.len() {
-            send(out, interface, To::Group, records.clone());
+            send(out, interface, records.clone());
         }
+        self.farewells.push(Farewell {
+            at: now + SECOND,
+            instance: records[records.len() - 1].name.clone(),
+            records,
+        });
     }
 
-    pub fn withdraw_all(&mut self, out: &mut Vec<Outgoing>) {
+    pub fn withdraw_all(&mut self, now: u64, out: &mut Vec<Outgoing>) {
         for id in self.adverts.iter().map(|a| a.id).collect::<Vec<_>>() {
-            self.withdraw(id, out);
+            self.withdraw(id, now, out);
         }
     }
 
@@ -357,9 +392,9 @@ impl Core {
 
     pub fn stop(&mut self, id: u64) {
         self.browses.retain(|b| b.id != id);
-        let wanted: Vec<_> = self.cache.iter().map(|c| self.wanted(&c.record)).collect();
-        let mut wanted = wanted.into_iter();
-        self.cache.retain(|_| wanted.next().unwrap_or(false));
+        let browses = &self.browses;
+        self.cache
+            .keep(|name| browses.iter().any(|b| b.question == *name));
         self.missing.clear();
         self.settle_at = Some(0);
     }
@@ -369,26 +404,12 @@ impl Core {
         self.revision
     }
 
-    /// All records by interface and name.
-    fn index(&self) -> HashMap<(usize, Vec<u8>), Vec<&Record>> {
-        let mut index: HashMap<_, Vec<_>> = HashMap::with_capacity(self.cache.len());
-        for cached in &self.cache {
-            let key = (cached.interface, cached.record.name.key());
-            index.entry(key).or_default().push(&cached.record);
-        }
-        index
-    }
-
     /// Everything complete that a browse has found, in a fixed order.
     pub fn found(&self, id: u64) -> Vec<Found> {
         let Some(browse) = self.browses.iter().find(|b| b.id == id) else {
             return Vec::new();
         };
-        let index = self.index();
-        let of = |at: usize, name: &Name| {
-            let records = index.get(&(at, name.key()));
-            records.map_or(&[][..], Vec::as_slice)
-        };
+        let of = |at: usize, name: &Name| self.cache.get(at, name).iter().map(|c| &c.record);
         let mut found = Vec::new();
         for (at, interface) in self.interfaces.iter().enumerate() {
             for pointer in of(at, &browse.question) {
@@ -410,7 +431,6 @@ impl Core {
                     continue;
                 };
                 let mut addresses: Vec<IpAddr> = of(at, target)
-                    .iter()
                     .filter_map(|r| match r.data {
                         Data::A(ip) => Some(ip.into()),
                         Data::Aaaa(ip) => Some(ip.into()),
@@ -444,21 +464,6 @@ impl Core {
         found
     }
 
-    /// Only what a browse can use is kept, so others cannot fill the memory.
-    fn wanted(&self, record: &Record) -> bool {
-        match &record.data {
-            Data::Ptr(_) => self.browses.iter().any(|b| b.question == record.name),
-            Data::Srv { .. } | Data::Txt(_) => self
-                .cache
-                .iter()
-                .any(|c| matches!(&c.record.data, Data::Ptr(name) if *name == record.name)),
-            Data::A(_) | Data::Aaaa(_) => self.cache.iter().any(
-                |c| matches!(&c.record.data, Data::Srv { target, .. } if *target == record.name),
-            ),
-            Data::Other(..) => false,
-        }
-    }
-
     pub fn receive(
         &mut self,
         interface: usize,
@@ -473,7 +478,7 @@ impl Core {
         if message.response {
             // Answers from another port are not multicast DNS (section 6).
             if from.port() == super::PORT {
-                self.learn(interface, message, now);
+                self.learn(interface, from.ip(), message, now);
             }
         } else {
             self.contest(&message, now);
@@ -481,75 +486,37 @@ impl Core {
         }
     }
 
-    fn learn(&mut self, interface: usize, message: Message, now: u64) {
+    fn learn(&mut self, interface: usize, from: IpAddr, message: Message, now: u64) {
         let mut records = message.answers;
         records.extend(message.additional);
         self.conflicts(&records, now);
+        if self.browses.is_empty() {
+            return;
+        }
         // First what makes the others wanted.
         records.sort_by_key(|r| match r.data {
             Data::Ptr(_) => 0,
             Data::Srv { .. } => 1,
             _ => 2,
         });
-        for record in &records {
-            if record.flush {
-                // Old values under the same name end soon (section 10.2).
-                for old in &mut self.cache {
-                    if old.interface == interface
-                        && old.record.name == record.name
-                        && old.record.data.kind() == record.data.kind()
-                        && old.received + SECOND < now
-                    {
-                        old.expires = old.expires.min(now + SECOND);
-                    }
-                }
-            }
+        for record in records.iter().filter(|r| r.flush) {
+            self.cache.replace(interface, record, now);
         }
         for record in records {
-            let known = self.cache.iter().position(|c| {
-                c.interface == interface
-                    && c.record.name == record.name
-                    && c.record.data == record.data
-            });
-            if record.ttl == 0 {
-                if let Some(old) = known.map(|i| &mut self.cache[i]) {
-                    old.expires = old.expires.min(now + SECOND);
-                    old.refreshed = 4;
-                }
-                continue;
-            }
-            // A day at most: a broken sender must not stay for years.
-            let expires = now + u64::from(record.ttl.min(86_400)) * SECOND;
-            match known {
-                Some(i) => {
-                    let old = &mut self.cache[i];
-                    (old.received, old.expires, old.refreshed) = (now, expires, 0);
-                }
-                None if self.cache.len() < MAX_CACHE && self.wanted(&record) => {
-                    self.cache.push(Cached {
-                        interface,
-                        record,
-                        received: now,
-                        expires,
-                        refreshed: 0,
-                    });
-                }
-                None => {}
-            }
+            let browsed = self.browses.iter().any(|b| b.question == record.name);
+            self.cache.learn(interface, from, record, browsed, now);
         }
         self.unsettled(now);
     }
 
     /// Ask for what a found instance still lacks.
     fn complete(&mut self, now: u64) {
-        let index = self.index();
         let has = |at: usize, name: &Name, kinds: &[u16]| {
-            let records = index.get(&(at, name.key()));
-            records.is_some_and(|all| all.iter().any(|r| kinds.contains(&r.data.kind())))
+            let mut records = self.cache.get(at, name).iter();
+            records.any(|c| kinds.contains(&c.record.data.kind()))
         };
         let mut wants = HashMap::new();
-        for cached in &self.cache {
-            let at = cached.interface;
+        for (at, cached) in self.cache.iter() {
             let mut want = |name: &Name, kind| {
                 if wants.len() < MAX_MISSING {
                     wants.insert((at, kind, name.key()), name.clone());
@@ -687,125 +654,237 @@ impl Core {
         now: u64,
         out: &mut Vec<Outgoing>,
     ) {
-        if !self.host_claim.ours() {
+        if message.questions.is_empty() {
+            self.more_known(from, &message, now);
             return;
         }
-        let host = self.host_name();
-        let mut answers: Vec<Record> = Vec::new();
-        let mut additional: Vec<Record> = Vec::new();
-        for q in &message.questions {
-            let asked =
-                |r: &Record| r.name == q.name && (q.kind == wire::ANY || q.kind == r.data.kind());
-            let address = self.address(interface);
-            for advert in self.adverts.iter().filter(|a| a.claim.ours()) {
-                let unique = advert.unique(&host);
-                let shared: Vec<_> = advert.shared().into_iter().filter(asked).collect();
-                let direct: Vec<_> = unique.iter().filter(|r| asked(r)).cloned().collect();
-                let instance = shared
-                    .iter()
-                    .any(|r| matches!(&r.data, Data::Ptr(name) if *name == unique[0].name));
-                if instance {
-                    additional.extend(unique);
-                }
-                if instance || !direct.is_empty() {
-                    additional.push(address.clone());
-                }
-                answers.extend(shared);
-                answers.extend(direct);
-            }
-            if !self.adverts.is_empty() && asked(&address) {
-                answers.push(address);
-            }
+        if self.adverts.is_empty() || !self.host_claim.ours() {
+            return;
         }
-        // What the asker knows for long enough needs no answer (section 7.1).
-        answers.retain(|r| {
-            !message
-                .answers
-                .iter()
-                .any(|k| k.name == r.name && k.data == r.data && k.ttl >= r.ttl / 2)
-        });
-        dedup(&mut answers);
+        let (mut answers, mut additional) = self.answers(interface, &message.questions);
+        forget_known(&mut answers, &message.answers);
         if answers.is_empty() {
             return;
         }
         additional.retain(|r| !answers.contains(r));
-        dedup(&mut additional);
-        let mut reply = Message {
-            response: true,
-            ..Message::default()
-        };
         if from.port() != super::PORT {
-            // A simple resolver: it wants an ordinary answer (section 6.7).
-            for record in answers.iter_mut().chain(&mut additional) {
-                record.flush = false;
-                record.ttl = record.ttl.min(LEGACY_TTL);
-            }
-            reply.id = message.id;
-            reply.questions = message.questions;
-            (reply.answers, reply.additional) = (answers, additional);
-            out.push(Outgoing {
-                interface,
-                to: To::One(from),
-                message: reply,
-            });
+            self.answer_simply(interface, from, message, answers, additional, now, out);
             return;
         }
         let probe = !message.authority.is_empty();
-        if !probe && message.questions.iter().all(|q| q.unicast) {
-            (reply.answers, reply.additional) = (answers, additional);
-            out.push(Outgoing {
-                interface,
-                to: To::One(from),
-                message: reply,
-            });
-            return;
-        }
-        if !probe {
-            // Once a second is enough for everybody (section 6).
-            answers.retain(|r| self.due(interface, r, now));
-            if answers.is_empty() {
-                return;
-            }
-        }
         let unique = answers.iter().all(|r| r.flush);
-        (reply.answers, reply.additional) = (answers, additional);
-        let outgoing = Outgoing {
-            interface,
-            to: To::Group,
-            message: reply,
-        };
-        if unique {
-            out.push(outgoing);
-        } else if self.waiting.len() < MAX_WAITING {
+        if message.truncated && !probe {
+            if self.waiting.len() < MAX_WAITING {
+                let at = now + 400 + self.random(100);
+                self.waiting.push(Waiting {
+                    at,
+                    interface,
+                    answers,
+                    additional,
+                    asker: Some((from, now + 2 * SECOND)),
+                });
+            }
+        } else if unique {
+            // Who begins with a name waits only 250 ms for the one who has it.
+            let gap = if probe { PROBE_MS } else { SECOND };
+            self.send_answers(interface, answers, additional, gap, now, out);
+        } else {
+            let waiting = self.waiting.iter().position(|w| {
+                // Who asks for a unicast answer gets it here as well: the group is heard by
+                // all, and nobody can have it sent to somebody else.
+                w.interface == interface && w.asker.is_none()
+            });
             let at = now + 20 + self.random(100);
-            self.waiting.push(Waiting { at, out: outgoing });
+            let index = waiting.unwrap_or_else(|| {
+                self.waiting.push(Waiting {
+                    at,
+                    interface,
+                    answers: Vec::new(),
+                    additional: Vec::new(),
+                    asker: None,
+                });
+                self.waiting.len() - 1
+            });
+            add(&mut self.waiting[index].answers, answers);
+            add(&mut self.waiting[index].additional, additional);
         }
     }
 
-    fn due(&mut self, interface: usize, record: &Record, now: u64) -> bool {
-        self.sent.retain(|_, at| *at + SECOND > now);
-        let key = (interface, identity(record));
-        if self.sent.contains_key(&key) || self.sent.len() >= MAX_WAITING {
-            return false;
+    /// Our records that answer the questions, and those that save the next question.
+    fn answers(&self, interface: usize, questions: &[Question]) -> (Vec<Record>, Vec<Record>) {
+        let host = self.host_name();
+        let address = self.address(interface);
+        let only_address = nothing_but(&host, &[wire::A]);
+        let (mut answers, mut additional) = (Vec::new(), Vec::new());
+        let asked = |r: &Record| {
+            questions
+                .iter()
+                .any(|q| (q.kind == wire::ANY || q.kind == r.data.kind()) && q.name == r.name)
+        };
+        // Asked for a type that a name of ours does not have.
+        let in_vain = |name: &Name, kinds: &[u16]| {
+            questions
+                .iter()
+                .any(|q| q.kind != wire::ANY && !kinds.contains(&q.kind) && q.name == *name)
+        };
+        for advert in self.adverts.iter().filter(|a| a.claim.ours()) {
+            let unique = advert.unique(&host);
+            let shared: Vec<_> = advert.shared().into_iter().filter(asked).collect();
+            let instance = shared
+                .iter()
+                .any(|r| matches!(&r.data, Data::Ptr(name) if *name == unique[0].name));
+            let direct: Vec<_> = unique.iter().filter(|r| asked(r)).cloned().collect();
+            if instance || !direct.is_empty() {
+                add(&mut additional, [address.clone(), only_address.clone()]);
+            }
+            if in_vain(&unique[0].name, &[wire::TXT, wire::SRV]) {
+                let nothing = nothing_but(&unique[0].name, &[wire::TXT, wire::SRV]);
+                add(&mut answers, [nothing]);
+            }
+            if instance {
+                add(&mut additional, unique);
+            }
+            add(&mut answers, shared);
+            add(&mut answers, direct);
         }
-        self.sent.insert(key, now);
-        true
+        if in_vain(&host, &[wire::A]) {
+            add(&mut answers, [only_address]);
+        }
+        if asked(&address) {
+            add(&mut answers, [address]);
+        }
+        (answers, additional)
+    }
+
+    /// An ordinary answer for a simple resolver (section 6.7).
+    #[allow(clippy::too_many_arguments)]
+    fn answer_simply(
+        &mut self,
+        interface: usize,
+        from: SocketAddr,
+        message: Message,
+        answers: Vec<Record>,
+        additional: Vec<Record>,
+        now: u64,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let (second, count) = &mut self.simple[interface];
+        if *second != now / SECOND {
+            (*second, *count) = (now / SECOND, 0);
+        }
+        if *count >= MAX_SIMPLE {
+            return;
+        }
+        *count += 1;
+        let mut reply = Message {
+            id: message.id,
+            response: true,
+            questions: message.questions,
+            answers,
+            additional,
+            ..Message::default()
+        };
+        // Only of use to somebody who remembers it.
+        reply.additional.retain(|r| r.data.kind() != wire::NSEC);
+        for record in reply.answers.iter_mut().chain(&mut reply.additional) {
+            record.flush = false;
+            record.ttl = record.ttl.min(LEGACY_TTL);
+        }
+        while reply.write().len() > MAX_MESSAGE {
+            // The additional ones only save a question.
+            if reply.additional.pop().is_none() && reply.answers.pop().is_none() {
+                return;
+            }
+        }
+        out.push(Outgoing {
+            interface,
+            to: To::One(from),
+            message: reply,
+        });
+    }
+
+    /// The rest of a long list of known answers (section 7.2).
+    fn more_known(&mut self, from: SocketAddr, message: &Message, now: u64) {
+        let pause = 400 + self.random(100);
+        for waiting in &mut self.waiting {
+            if let Some((_, last)) = waiting.asker.filter(|(asker, _)| *asker == from) {
+                forget_known(&mut waiting.answers, &message.answers);
+                if message.truncated {
+                    waiting.at = (now + pause).min(last);
+                }
+            }
+        }
+    }
+
+    /// To the group, but no record again within `gap` (section 6).
+    fn send_answers(
+        &mut self,
+        interface: usize,
+        mut answers: Vec<Record>,
+        mut additional: Vec<Record>,
+        gap: u64,
+        now: u64,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let sent = &mut self.sent;
+        sent.retain(|_, at| *at + SECOND > now);
+        let mut due = |r: &Record| {
+            let last = sent.get(&(interface, identity(r)));
+            last.is_none_or(|at| at + gap <= now)
+        };
+        answers.retain(&mut due);
+        if answers.is_empty() {
+            return;
+        }
+        additional.retain(|r| due(r) && !answers.contains(r));
+        for record in answers.iter().chain(&additional) {
+            sent.insert((interface, identity(record)), now);
+        }
+        let reply = Message {
+            response: true,
+            answers,
+            additional,
+            ..Message::default()
+        };
+        if reply.write().len() <= MAX_MESSAGE {
+            out.push(Outgoing {
+                interface,
+                to: To::Group,
+                message: reply,
+            });
+        } else {
+            let mut records = reply.answers;
+            records.extend(reply.additional);
+            send(out, interface, records);
+        }
     }
 
     /// Do what is due. Call at [`Core::wake`] and after every change.
     pub fn poll(&mut self, now: u64, out: &mut Vec<Outgoing>) {
         self.claims(now, out);
-        let mut index = 0;
-        while index < self.waiting.len() {
-            if self.waiting[index].at <= now {
-                out.push(self.waiting.swap_remove(index).out);
-            } else {
-                index += 1;
+        for waiting in self
+            .waiting
+            .extract_if(.., |w| w.at <= now)
+            .collect::<Vec<_>>()
+        {
+            let Waiting {
+                interface,
+                answers,
+                additional,
+                ..
+            } = waiting;
+            self.send_answers(interface, answers, additional, SECOND, now, out);
+        }
+        for farewell in self.farewells.extract_if(.., |f| f.at <= now) {
+            // Unless it is back.
+            let mut names = self.adverts.iter().map(Advert::instance);
+            if !names.any(|name| name == farewell.instance) {
+                for interface in 0..self.interfaces.len() {
+                    send(out, interface, farewell.records.clone());
+                }
             }
         }
-        let before = self.cache.len();
-        self.cache.retain(|c| c.expires > now);
-        if self.cache.len() != before {
+        if self.cache.expire(now) {
             self.unsettled(now);
         }
         if self.settle_at.is_some_and(|at| at <= now) {
@@ -823,34 +902,29 @@ impl Core {
         let host = self.host_name();
         let count = self.interfaces.len();
         let addresses: Vec<_> = (0..count).map(|i| self.address(i)).collect();
-        let probe = |name: &Name, records: &[Record], interface, out: &mut Vec<Outgoing>| {
-            out.push(Outgoing {
-                interface,
-                to: To::Group,
-                message: Message {
-                    questions: vec![Question {
-                        name: name.clone(),
-                        kind: wire::ANY,
-                        // Section 8.1. The replies we need come to the group as well.
-                        unicast: false,
-                    }],
-                    authority: records.to_vec(),
-                    ..Message::default()
-                },
-            });
+        // One message for all that is due at the same moment.
+        let mut probes: Vec<Vec<(Question, Vec<Record>)>> = vec![Vec::new(); count];
+        let mut news: Vec<Vec<Record>> = vec![Vec::new(); count];
+        let question = |name: &Name| Question {
+            name: name.clone(),
+            kind: wire::ANY,
+            // Section 8.1. The replies we need come to the group as well.
+            unicast: false,
         };
         if step(&mut self.host_claim, now) {
             for (i, address) in addresses.iter().enumerate() {
-                match self.host_claim.phase {
-                    Phase::Probing(_) => probe(&host, std::slice::from_ref(address), i, out),
-                    _ => send(out, i, To::Group, vec![address.clone()]),
+                if let Phase::Probing(_) = self.host_claim.phase {
+                    probes[i].push((question(&host), vec![address.clone()]));
+                } else {
+                    news[i].push(address.clone());
                 }
             }
         }
         for advert in &mut self.adverts {
             // Nothing is announced that points to a host name we may lose.
-            if !self.host_claim.ours() {
-                advert.claim.at = advert.claim.at.max(self.host_claim.at + 1);
+            let probing = matches!(advert.claim.phase, Phase::Probing(sent) if sent < PROBES);
+            if !probing && !self.host_claim.ours() {
+                advert.claim.at = advert.claim.at.max(self.host_claim.at);
                 continue;
             }
             if !step(&mut advert.claim, now) {
@@ -859,18 +933,29 @@ impl Core {
             let unique = advert.unique(&host);
             for (i, address) in addresses.iter().enumerate() {
                 if let Phase::Probing(_) = advert.claim.phase {
-                    probe(&unique[0].name, &unique, i, out);
+                    probes[i].push((question(&unique[0].name), unique.to_vec()));
                 } else {
-                    let mut records = advert.shared();
-                    records.extend(unique.iter().cloned());
-                    records.push(address.clone());
-                    send(out, i, To::Group, records);
+                    add(&mut news[i], advert.shared());
+                    add(&mut news[i], unique.iter().cloned());
+                    add(&mut news[i], [address.clone()]);
                 }
+            }
+        }
+        for (interface, probes) in probes.into_iter().enumerate() {
+            send_probes(out, interface, probes);
+        }
+        for (interface, news) in news.into_iter().enumerate() {
+            for record in &news {
+                self.sent.insert((interface, identity(record)), now);
+            }
+            if !news.is_empty() {
+                send(out, interface, news);
             }
         }
     }
 
     fn ask(&mut self, now: u64, out: &mut Vec<Outgoing>) {
+        let refresh = self.cache.refresh(now);
         for interface in 0..self.interfaces.len() {
             let mut questions: Vec<Question> = Vec::new();
             let mut known = Vec::new();
@@ -880,11 +965,7 @@ impl Core {
                     kind: wire::PTR,
                     unicast: false,
                 });
-                for c in self
-                    .cache
-                    .iter()
-                    .filter(|c| c.interface == interface && c.record.name == browse.question)
-                {
+                for c in self.cache.get(interface, &browse.question) {
                     let left = c.expires.saturating_sub(now);
                     // Only with more than half of its life left (section 7.1).
                     if left * 2 > c.expires - c.received {
@@ -900,20 +981,11 @@ impl Core {
                     questions.push(missing.question.clone());
                 }
             }
-            for cached in &mut self.cache {
-                if cached.interface == interface
-                    && cached.refreshed < 4
-                    && cached.refresh_at() <= now
-                {
-                    cached.refreshed += 1;
-                    questions.push(Question {
-                        name: cached.record.name.clone(),
-                        kind: cached.record.data.kind(),
-                        unicast: false,
-                    });
+            for (at, question) in &refresh {
+                if *at == interface && !questions.contains(question) {
+                    questions.push(question.clone());
                 }
             }
-            questions.dedup();
             if questions.is_empty() {
                 continue;
             }
@@ -958,7 +1030,8 @@ impl Core {
             .chain(self.missing.iter().map(|m| m.at))
             .chain(self.waiting.iter().map(|w| w.at))
             .chain(self.settle_at)
-            .chain(self.cache.iter().map(|c| c.refresh_at().min(c.expires)))
+            .chain(self.farewells.iter().map(|f| f.at))
+            .chain(self.cache.next())
             .min()
     }
 }
@@ -969,36 +1042,72 @@ fn step(claim: &mut Claim, now: u64) -> bool {
         return false;
     }
     (claim.phase, claim.at) = match claim.phase {
-        Phase::Probing(sent) if sent < 3 => (Phase::Probing(sent + 1), now + PROBE_MS),
+        Phase::Probing(sent) if sent < PROBES => (Phase::Probing(sent + 1), now + PROBE_MS),
         Phase::Probing(_) | Phase::Announcing(0) => (Phase::Announcing(1), now + SECOND),
         _ => (Phase::Settled, now),
     };
     true
 }
 
-fn dedup(records: &mut Vec<Record>) {
-    let mut seen: Vec<Record> = Vec::with_capacity(records.len());
-    records.retain(|r| {
-        let new = !seen.contains(r);
-        if new {
-            seen.push(r.clone());
-        }
-        new
+/// What the asker knows for long enough needs no answer (section 7.1).
+fn forget_known(answers: &mut Vec<Record>, known: &[Record]) {
+    answers.retain(|r| {
+        !known
+            .iter()
+            .any(|k| k.name == r.name && k.data == r.data && k.ttl >= r.ttl / 2)
     });
 }
 
-fn send(out: &mut Vec<Outgoing>, interface: usize, to: To, answers: Vec<Record>) {
-    for message in split(
-        Message {
-            response: true,
-            answers,
-            ..Message::default()
-        },
-        MAX_MESSAGE,
-    ) {
+/// Each record once.
+fn add(to: &mut Vec<Record>, records: impl IntoIterator<Item = Record>) {
+    for record in records {
+        if !to.contains(&record) {
+            to.push(record);
+        }
+    }
+}
+
+/// Records for the group.
+fn send(out: &mut Vec<Outgoing>, interface: usize, answers: Vec<Record>) {
+    let message = Message {
+        response: true,
+        answers,
+        ..Message::default()
+    };
+    out.extend(
+        split(message, MAX_MESSAGE)
+            .into_iter()
+            .map(|message| Outgoing {
+                interface,
+                to: To::Group,
+                message,
+            }),
+    );
+}
+
+/// Each question stays in one message with the records that we want to use.
+fn send_probes(out: &mut Vec<Outgoing>, interface: usize, probes: Vec<(Question, Vec<Record>)>) {
+    let mut message = Message::default();
+    for (question, records) in probes {
+        let mut longer = message.clone();
+        longer.questions.push(question.clone());
+        longer.authority.extend(records.iter().cloned());
+        if !message.questions.is_empty() && longer.write().len() > MAX_MESSAGE {
+            out.push(Outgoing {
+                interface,
+                to: To::Group,
+                message: std::mem::take(&mut message),
+            });
+            message.questions.push(question);
+            message.authority = records;
+        } else {
+            message = longer;
+        }
+    }
+    if !message.questions.is_empty() {
         out.push(Outgoing {
             interface,
-            to,
+            to: To::Group,
             message,
         });
     }

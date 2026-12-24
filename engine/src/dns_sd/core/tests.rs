@@ -90,7 +90,7 @@ fn found_changed_and_gone() {
     assert_eq!(found[0].txt("rate"), Some("96000"));
 
     let mut out = Vec::new();
-    lan.cores[0].withdraw(advert, &mut out);
+    lan.cores[0].withdraw(advert, lan.now, &mut out);
     lan.deliver(0, out);
     lan.run(7_500);
     assert!(lan.cores[1].found(all).is_empty());
@@ -183,7 +183,7 @@ fn unwanted_records_are_not_kept() {
     lan.cores[0].advertise(service("x", 9), 0);
     lan.cores[1].browse("_other._tcp", None, 0);
     lan.run(5_000);
-    assert!(lan.cores[1].cache.is_empty());
+    assert_eq!(lan.cores[1].cache.len(), 0);
 }
 
 #[test]
@@ -251,10 +251,10 @@ fn hostile_messages_do_no_harm() {
         sent += out.len();
         assert!(lan.cores[0].missing.len() <= MAX_MISSING);
     }
-    assert!(lan.cores[0].cache.len() <= MAX_CACHE);
+    assert!(lan.cores[0].cache.len() <= 1_024);
     assert!(sent < 3_000, "{sent}");
     // Its own name is still there, or has a number after a conflict.
-    assert!(lan.cores[0].found(browse).len() < MAX_CACHE);
+    assert!(lan.cores[0].found(browse).len() < 1_024);
     // The same question again and again is answered once a second.
     let query = Message {
         questions: vec![Question {
@@ -270,4 +270,245 @@ fn hostile_messages_do_no_harm() {
         lan.cores[0].poll(now + 200, &mut out);
     }
     assert!(out.len() < 20, "{}", out.len());
+}
+
+fn ask(name: Name, kind: u16) -> Message {
+    Message {
+        questions: vec![Question {
+            name,
+            kind,
+            unicast: false,
+        }],
+        ..Message::default()
+    }
+}
+
+fn neighbour(last: u8, port: u16) -> SocketAddr {
+    SocketAddr::from(([192, 0, 2, last], port))
+}
+
+/// One host that offers one service and has nothing left to do.
+fn at_rest() -> Lan {
+    let mut lan = Lan::new(&["a"]);
+    lan.cores[0].advertise(service("x", 9), 0);
+    lan.run(5_000);
+    lan
+}
+
+#[test]
+fn starts_with_few_messages_and_then_sleeps() {
+    let mut lan = at_rest();
+    assert_eq!(lan.messages, 5, "three probes and two announcements");
+    assert_eq!(lan.cores[0].wake(), None);
+    // What others say to each other wakes nobody a second time.
+    let foreign = Message {
+        response: true,
+        answers: vec![Record {
+            name: service_name("_other._tcp"),
+            flush: false,
+            ttl: OTHER_TTL,
+            data: Data::Ptr(service_name("_other._tcp").under(&["y"])),
+        }],
+        ..Message::default()
+    };
+    let mut out = Vec::new();
+    lan.cores[0].receive(0, neighbour(7, 5353), foreign, 5_000, &mut out);
+    let other = ask(service_name("_other._tcp"), wire::PTR);
+    lan.cores[0].receive(0, neighbour(7, 5353), other, 5_000, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(lan.cores[0].wake(), None);
+}
+
+#[test]
+fn unicast_answers_are_few() {
+    let mut lan = at_rest();
+    let mut query = ask(service_name("_rtsp._tcp"), wire::PTR);
+    let mut out = Vec::new();
+    for i in 0..1_000 {
+        let from = neighbour(9, 10_000 + i);
+        lan.cores[0].receive(0, from, query.clone(), 5_000, &mut out);
+    }
+    assert!((1..=20).contains(&out.len()), "{}", out.len());
+    // Who only wishes for unicast is answered in the group, so nobody can forge the way.
+    let mut out = Vec::new();
+    query.questions[0].unicast = true;
+    let far = SocketAddr::from(([198, 51, 100, 1], 5353));
+    lan.cores[0].receive(0, far, query, 9_000, &mut out);
+    lan.cores[0].poll(9_200, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].to, To::Group);
+}
+
+#[test]
+fn a_storm_of_probes_gets_few_answers() {
+    let mut lan = at_rest();
+    let mut probe = ask(service_name("_rtsp._tcp"), wire::ANY);
+    probe.authority.push(Record {
+        name: service_name("_rtsp._tcp"),
+        flush: false,
+        ttl: 120,
+        data: Data::Txt(Vec::new()),
+    });
+    let mut out = Vec::new();
+    for i in 0..1_000 {
+        lan.cores[0].receive(0, neighbour(9, 5353), probe.clone(), 7_000 + i, &mut out);
+        lan.cores[0].poll(7_000 + i, &mut out);
+    }
+    assert!((1..=4).contains(&out.len()), "{}", out.len());
+}
+
+#[test]
+fn says_what_does_not_exist() {
+    let mut lan = at_rest();
+    for (name, kind, types) in [
+        // The bits of A, and of TXT and SRV (RFC 4034, section 4.1.2).
+        (Name::new(["a", "local"]), wire::AAAA, &[0, 1, 0x40][..]),
+        (
+            service_name("_rtsp._tcp").under(&["x"]),
+            wire::A,
+            &[0, 5, 0, 0, 0x80, 0, 0x40][..],
+        ),
+    ] {
+        let mut out = Vec::new();
+        let query = ask(name.clone(), kind);
+        lan.cores[0].receive(0, neighbour(9, 5353), query, 7_000, &mut out);
+        lan.cores[0].poll(7_200, &mut out);
+        assert_eq!(out.len(), 1);
+        let answer = &out[0].message.answers[0];
+        assert_eq!((answer.data.kind(), &answer.name), (47, &name));
+        assert!(answer.data.bytes().ends_with(types));
+    }
+    // Of names that are not ours, we know nothing.
+    let mut out = Vec::new();
+    let query = ask(Name::new(["b", "local"]), wire::AAAA);
+    lan.cores[0].receive(0, neighbour(9, 5353), query, 7_000, &mut out);
+    lan.cores[0].poll(7_200, &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn waits_for_all_that_the_asker_knows() {
+    let mut lan = at_rest();
+    let kind = service_name("_rtsp._tcp");
+    let mut query = ask(kind.clone(), wire::PTR);
+    query.truncated = true;
+    let known = |ttl| Message {
+        answers: vec![Record {
+            name: kind.clone(),
+            flush: false,
+            ttl,
+            data: Data::Ptr(kind.under(&["x"])),
+        }],
+        ..Message::default()
+    };
+    let from = neighbour(9, 5353);
+    // Known for long enough: no answer. Nearly expired: one.
+    for (at, ttl, answers) in [(7_000, 4_000, 0), (17_000, 100, 1)] {
+        let mut out = Vec::new();
+        lan.cores[0].receive(0, from, query.clone(), at, &mut out);
+        lan.cores[0].poll(at + 200, &mut out);
+        assert!(out.is_empty());
+        lan.cores[0].receive(0, from, known(ttl), at + 200, &mut out);
+        lan.cores[0].poll(at + 3_000, &mut out);
+        assert_eq!(out.len(), answers);
+    }
+}
+
+#[test]
+fn answers_that_come_together_go_together() {
+    let mut lan = at_rest();
+    let mut out = Vec::new();
+    for name in [
+        service_name("_rtsp._tcp"),
+        service_name("_rtsp._tcp").under(&["_ravenna_session", "_sub"]),
+        Name::new(["_services", "_dns-sd", "_udp", "local"]),
+    ] {
+        let query = ask(name, wire::PTR);
+        lan.cores[0].receive(0, neighbour(9, 5353), query, 7_000, &mut out);
+    }
+    lan.cores[0].poll(7_200, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].message.answers.len(), 3);
+}
+
+#[test]
+fn one_sender_cannot_fill_the_memory() {
+    let mut lan = Lan::new(&["a"]);
+    let browse = lan.cores[0].browse("_rtsp._tcp", None, 0);
+    let kind = service_name("_rtsp._tcp");
+    let offer = |name: &str| {
+        let instance = kind.under(&[name]);
+        let host = Name::new([name, "local"]);
+        let record = |name: &Name, data| Record {
+            name: name.clone(),
+            flush: false,
+            ttl: 4_500,
+            data,
+        };
+        let server = Data::Srv {
+            priority: 0,
+            weight: 0,
+            port: 1,
+            target: host.clone(),
+        };
+        Message {
+            response: true,
+            answers: vec![
+                record(&kind, Data::Ptr(instance.clone())),
+                record(&instance, server),
+                record(&instance, Data::Txt(vec![vec![7; 255]; 30])),
+                record(&host, Data::A(Ipv4Addr::new(192, 0, 2, 8))),
+            ],
+            ..Message::default()
+        }
+    };
+    let mut out = Vec::new();
+    for i in 0..3_000 {
+        let message = offer(&format!("n{i}"));
+        lan.cores[0].receive(0, neighbour(66, 5353), message, 100, &mut out);
+    }
+    lan.cores[0].receive(0, neighbour(8, 5353), offer("honest"), 100, &mut out);
+    lan.cores[0].poll(200, &mut out);
+    let found = lan.cores[0].found(browse);
+    assert!(found.iter().any(|f| f.name == "honest"));
+    assert!(found.len() < 200, "{}", found.len());
+}
+
+#[test]
+fn a_goodbye_is_said_twice_but_not_to_what_is_back() {
+    for back in [false, true] {
+        let mut lan = at_rest();
+        let id = lan.cores[0].adverts[0].id;
+        let mut out = Vec::new();
+        lan.cores[0].withdraw(id, 5_000, &mut out);
+        assert_eq!(out.len(), 1);
+        if back {
+            lan.cores[0].advertise(service("x", 9), 5_000);
+        }
+        let mut goodbyes = 0;
+        while let Some(at) = lan.cores[0].wake() {
+            assert!(at < 20_000);
+            let mut out = Vec::new();
+            lan.cores[0].poll(at, &mut out);
+            goodbyes += out
+                .iter()
+                .filter(|o| o.message.answers.iter().any(|r| r.ttl == 0))
+                .count();
+        }
+        assert_eq!(goodbyes, usize::from(!back));
+    }
+}
+
+#[test]
+fn many_services_stay_within_a_frame() {
+    // `deliver` checks the length of each message.
+    let mut lan = Lan::new(&["a", "b"]);
+    for i in 0..60 {
+        let name = format!("A stream with a rather long name, number {i}");
+        lan.cores[0].advertise(service(&name, 9), 0);
+    }
+    lan.run(5_000);
+    let browse = lan.cores[1].browse("_rtsp._tcp", None, 5_000);
+    lan.run(30_000);
+    assert_eq!(lan.cores[1].found(browse).len(), 60);
 }

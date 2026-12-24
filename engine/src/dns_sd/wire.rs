@@ -11,6 +11,7 @@ pub(super) const PTR: u16 = 12;
 pub(super) const TXT: u16 = 16;
 pub(super) const AAAA: u16 = 28;
 pub(super) const SRV: u16 = 33;
+pub(super) const NSEC: u16 = 47;
 pub(super) const ANY: u16 = 255;
 /// Bounds the work one datagram can cause.
 const MAX_RECORDS: usize = 512;

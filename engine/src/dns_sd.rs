@@ -22,6 +22,8 @@ use tokio::sync::{mpsc, watch};
 pub(crate) const PORT: u16 = 5353;
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const MAX_DATAGRAM: usize = 9_000;
+/// `MSG_DONTROUTE`, the same number on Linux and macOS.
+const DONT_ROUTE: i32 = 4;
 
 /// Something this computer offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,6 +277,12 @@ fn open(interface: Ipv4Addr) -> io::Result<Socket> {
     Ok(socket)
 }
 
+/// Only to somebody on the same network, never through a router: whoever forges the sender
+/// of a question must not make us send to the world (RFC 6762, section 11).
+fn send_near(socket: &tokio::net::UdpSocket, bytes: &[u8], to: SocketAddr) -> io::Result<usize> {
+    socket2::SockRef::from(socket).send_to_with_flags(bytes, &to.into(), DONT_ROUTE)
+}
+
 struct Owner {
     core: Core,
     sockets: Vec<Arc<tokio::net::UdpSocket>>,
@@ -323,7 +331,8 @@ async fn run(core: Core, sockets: Vec<Socket>, mut commands: mpsc::UnboundedRece
             command = commands.recv() => match command {
                 Some(command) => owner.command(command, &mut out),
                 None => {
-                    owner.core.withdraw_all(&mut out);
+                    let now = owner.now();
+                    owner.core.withdraw_all(now, &mut out);
                     owner.send(out).await;
                     return;
                 }
@@ -382,7 +391,7 @@ impl Owner {
             Command::Withdraw(key, sent) => {
                 self.waiting.extend(sent);
                 if let Some(at) = self.adverts.iter().position(|(_, k)| k.same_channel(&key)) {
-                    self.core.withdraw(self.adverts.swap_remove(at).0, out);
+                    self.core.withdraw(self.adverts.swap_remove(at).0, now, out);
                 }
             }
             Command::Browse(kind, subtype, key) => {
@@ -399,14 +408,16 @@ impl Owner {
 
     async fn send(&self, out: Vec<Outgoing>) {
         for outgoing in out {
-            let to = match outgoing.to {
-                To::Group => SocketAddrV4::new(GROUP, PORT).into(),
-                To::One(address) => address,
-            };
+            let socket = &self.sockets[outgoing.interface];
+            let bytes = outgoing.message.write();
             // Lost is lost: everything here is repeated.
-            let _ = self.sockets[outgoing.interface]
-                .send_to(&outgoing.message.write(), to)
-                .await;
+            let _ = match outgoing.to {
+                To::Group => {
+                    let group = SocketAddrV4::new(GROUP, PORT);
+                    socket.send_to(&bytes, group).await
+                }
+                To::One(address) => send_near(socket, &bytes, address),
+            };
         }
     }
 
@@ -435,5 +446,19 @@ impl Owner {
                 new
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sends_nothing_through_a_router() {
+        let near = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        assert!(send_near(&socket, b"x", near.local_addr().unwrap()).is_ok());
+        // Reserved for documentation (RFC 5737), so on no network of this computer.
+        assert!(send_near(&socket, b"x", "192.0.2.1:9".parse().unwrap()).is_err());
     }
 }
