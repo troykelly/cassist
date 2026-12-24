@@ -276,7 +276,7 @@ fn hostile_messages_do_no_harm() {
         lan.cores[0].poll(now, &mut out);
         sent += out.len();
         // Two or three for each pointer of one sender.
-        assert!(lan.cores[0].missing.len() <= 3 * 1_024);
+        assert!(lan.cores[0].missing.len() <= 3 * 256);
     }
     assert!(lan.cores[0].cache.len() <= 1_024);
     assert!(sent < 3_000, "{sent}");
@@ -1281,12 +1281,13 @@ fn names_without_details_do_not_stop_the_questions_for_others() {
     let asks = |o: &Outgoing| o.message.questions.iter().any(|q| q.name == honest);
     assert!(out.iter().any(asks));
     // What never gets an answer is not asked for without end.
-    assert_eq!(core.missing.len(), 802);
+    // 256 names of the false one, and the honest one, each without two records.
+    assert_eq!(core.missing.len(), 2 * 257);
     // Then slowly, and only as long as somebody says that they exist.
     let mut count = 0;
     for minute in 1..80 {
         let slow = drain(&mut core, minute * 60_000);
-        // One message a second, and now and then the question for the list, with the 401
+        // One message a second, and now and then the question for the list, with the 257
         // names that are known in eight more.
         assert!(slow.len() <= 70, "{}", slow.len());
         count += slow
@@ -1294,7 +1295,7 @@ fn names_without_details_do_not_stop_the_questions_for_others() {
             .map(|o| o.message.questions.len())
             .sum::<usize>();
     }
-    assert!(count <= 802 * 80, "{count}");
+    assert!(count <= 514 * 80, "{count}");
     let quiet = drain(&mut core, 9_000_000);
     let mut questions = quiet.iter().flat_map(|o| &o.message.questions);
     assert!(questions.all(|q| q.kind == wire::PTR));
@@ -1634,28 +1635,301 @@ fn everything_is_told_after_a_change_of_card_or_name() {
     }
 }
 
-/// A switch restarts and no card notices: when the network is back, so are the services,
-/// within a minute or so.
+/// A switch restarts and no card notices. How long after its return a service is found
+/// again, in seconds: with nothing else on the network, with somebody else who says
+/// something three seconds later, and if a person opens the list.
+fn back_after(away: u64, others: bool, person: bool) -> u64 {
+    let mut lan = Lan::new(&["a", "b"]);
+    lan.cores[0].advertise(service("x", 9), 0);
+    let browse = lan.cores[1].browse("_rtsp._tcp", None, 0);
+    lan.run(10_000);
+    assert_eq!(lan.cores[1].found(browse).len(), 1);
+    // Meanwhile nothing arrives anywhere.
+    let back = 10_000 + away * SECOND;
+    for core in &mut lan.cores {
+        drain(core, back);
+    }
+    lan.now = back;
+    if person {
+        lan.cores[1].search_again(back);
+    }
+    let mut waited = 0;
+    while lan.cores[1].found(browse).is_empty() {
+        waited += 1;
+        assert!(waited < 8_000, "away {away} s");
+        if others && waited % 60 == 3 {
+            let query = ask(service_name("_other._tcp"), wire::PTR);
+            let core = &mut lan.cores[1];
+            core.receive(LINK, neighbour(9, 5353), query, lan.now, &mut Vec::new());
+        }
+        lan.run(back + waited * SECOND);
+    }
+    waited
+}
+
 #[test]
 fn services_come_back_after_the_network_was_away() {
-    for away in [60, 200, 300, 900, 3_000] {
-        let mut lan = Lan::new(&["a", "b"]);
-        lan.cores[0].advertise(service("x", 9), 0);
-        let browse = lan.cores[1].browse("_rtsp._tcp", None, 0);
-        lan.run(10_000);
-        assert_eq!(lan.cores[1].found(browse).len(), 1);
-        // Meanwhile nothing arrives anywhere.
-        let back = 10_000 + away * SECOND;
-        for core in &mut lan.cores {
-            drain(core, back);
+    let mut worst = [(0, 0); 3];
+    let mut away = 60;
+    while away < 20_000 {
+        let found = [
+            back_after(away, false, false),
+            back_after(away, true, false),
+            back_after(away, false, true),
+        ];
+        println!(
+            "away {away} s: alone {}, others {}, person {}",
+            found[0], found[1], found[2]
+        );
+        for (worst, found) in worst.iter_mut().zip(found) {
+            *worst = (*worst).max((found, away));
         }
-        lan.now = back;
-        let mut waited = 0;
-        while lan.cores[1].found(browse).is_empty() {
-            waited += 1;
-            assert!(waited <= 65, "away {away} s");
-            lan.run(back + waited * SECOND);
-        }
-        println!("away {away} s, back after {waited} s");
+        // Without any help, about as long again as it was away, and an hour at most.
+        assert!(
+            found[0] <= (away + 70).min(3_700),
+            "alone: {found:?} after {away}"
+        );
+        // Somebody else is a sign only after five minutes of silence.
+        assert!(
+            away < 300 || found[1] <= 10,
+            "others: {found:?} after {away}"
+        );
+        assert!(found[2] <= 2, "person: {found:?} after {away}");
+        away += away / 4;
     }
+    println!(
+        "WORST (seconds, away): alone {:?}, others {:?}, person {:?}",
+        worst[0], worst[1], worst[2]
+    );
+}
+
+fn times_asked(
+    core: &mut Core,
+    name: &Name,
+    until: u64,
+    mut each: impl FnMut(&mut Core, u64),
+) -> Vec<u64> {
+    let mut times = Vec::new();
+    let mut now = 0;
+    while now < until {
+        each(core, now);
+        while let Some(at) = core.wake().filter(|at| *at < now + SECOND) {
+            let mut out = Vec::new();
+            core.poll(at, &mut out);
+            if out
+                .iter()
+                .any(|o| o.message.questions.iter().any(|q| q.name == *name))
+            {
+                times.push(at);
+            }
+        }
+        now += SECOND;
+    }
+    times
+}
+
+/// Section 5.2. Somebody repeats a name without its details, so it never ends.
+#[test]
+fn pauses_double_up_to_an_hour() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let name = service_name("_rtsp._tcp").under(&["x"]);
+    let times = times_asked(&mut core, &name, 8 * HOUR, |core, now| {
+        if now % (200 * SECOND) == 0 {
+            let mut message = offer("x", false, 4_500);
+            message.answers.truncate(1);
+            core.receive(LINK, neighbour(8, 5353), message, now, &mut Vec::new());
+        }
+    });
+    let pauses: Vec<_> = times.windows(2).map(|t| t[1] - t[0]).collect();
+    println!("pauses {pauses:?}");
+    assert!(pauses.len() > 12 && pauses[0] >= SECOND);
+    for pair in pauses.windows(2) {
+        assert!(pair[1] >= 2 * pair[0] || pair[1] >= HOUR, "{pauses:?}");
+    }
+}
+
+/// Details that live for a second and are told again and again, and a search that others stop.
+#[test]
+fn details_that_come_and_go_do_not_begin_the_question_anew() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let name = service_name("_rtsp._tcp").under(&["x"]);
+    let times = times_asked(&mut core, &name, 1_200 * SECOND, |core, now| {
+        if now % (3 * SECOND) == 0 {
+            let mut message = offer("x", false, 1);
+            message.answers[0].ttl = 4_500;
+            core.receive(LINK, neighbour(66, 5353), message, now, &mut Vec::new());
+        }
+        if now % (10 * SECOND) == 0 {
+            let id = core.browse("_other._tcp", None, now);
+            core.stop(id);
+        }
+    });
+    println!("{} questions in 20 minutes", times.len());
+    // At most a new beginning each minute, with its few short pauses.
+    assert!(times.len() <= 20 * 8, "{}", times.len());
+}
+
+/// In a network where all is well, others never make us search anew.
+#[test]
+fn a_new_search_needs_a_reason() {
+    let kind = service_name("_rtsp._tcp");
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let times = times_asked(&mut core, &kind, 6 * HOUR, |core, now| {
+        // Every six minutes somebody says something, after a silence.
+        if now % (360 * SECOND) == 0 {
+            let message = offer("x", false, 4_500);
+            core.receive(LINK, neighbour(8, 5353), message, now, &mut Vec::new());
+        }
+    });
+    println!("asked {} times in six hours", times.len());
+    // One search at the start, one after the first silence, and then hourly.
+    assert!(times.len() <= 40, "{times:?}");
+
+    // A person who opens the list again and again: one search a minute.
+    let mut core = core_again();
+    let mut began = 0;
+    for i in 0..600_u64 {
+        let now = 100_000 + i * SECOND;
+        let before = core.began;
+        core.search_again(now);
+        core.poll(now, &mut Vec::new());
+        began += usize::from(core.began != before);
+    }
+    assert!((9..=11).contains(&began), "{began}");
+}
+
+fn core_again() -> Core {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    core
+}
+
+/// A loose cable: out and in again every second, for two minutes.
+#[test]
+fn a_card_that_flaps_does_not_get_round_the_limit() {
+    let kind = service_name("_rtsp._tcp");
+    let mut core = core_again();
+    drain(&mut core, 200_000);
+    let (mut searches, mut questions, mut last_change) = (Vec::new(), 0, 0);
+    for i in 0..300_u64 {
+        let now = 200_000 + i * SECOND;
+        let before = core.began;
+        if i < 120 {
+            let places = if i % 2 == 0 {
+                Vec::new()
+            } else {
+                vec![place(1, 1)]
+            };
+            last_change = now;
+            core.set_places(places, now, &mut Vec::new());
+        }
+        let mut out = Vec::new();
+        while let Some(at) = core.wake().filter(|at| *at < now + SECOND) {
+            core.poll(at.max(now), &mut out);
+        }
+        let asks = |o: &Outgoing| o.message.questions.iter().any(|q| q.name == kind);
+        questions += out.iter().filter(|o| asks(o)).count();
+        if core.began != before {
+            searches.extend(core.began);
+        }
+    }
+    println!("flapping: searches at {searches:?}, {questions} questions");
+    // The cable is in again after one second, and that search begins at once.
+    assert_eq!(searches[0], 201_000);
+    assert!(
+        searches.windows(2).all(|s| s[1] - s[0] >= AGAIN_MS),
+        "{searches:?}"
+    );
+    assert!(searches.len() <= 4 && questions <= 4 * 8, "{questions}");
+    let after = searches.last().unwrap();
+    assert!(
+        (last_change..=last_change + AGAIN_MS).contains(after),
+        "{searches:?}"
+    );
+}
+
+/// An address that comes a moment after the start does not have to wait.
+#[test]
+fn the_first_change_after_the_start_begins_at_once() {
+    let mut core = core_again();
+    drain(&mut core, 2_000);
+    core.set_places(vec![place(1, 1), place(2, 2)], 2_000, &mut Vec::new());
+    assert_eq!(core.began, Some(2_000));
+    core.set_places(vec![place(1, 1), place(2, 3)], 3_000, &mut Vec::new());
+    assert_eq!((core.began, core.again_at), (Some(2_000), Some(62_000)));
+    // A card that only goes is no reason.
+    core.set_places(vec![place(1, 1)], 200_000, &mut Vec::new());
+    assert_eq!(core.began, Some(2_000));
+}
+
+/// Two minutes of the flood below, for every run of the tests.
+#[test]
+fn a_flood_makes_us_send_only_so_much() {
+    flood(120, false, 3);
+}
+
+/// The whole ten minutes take about a minute of computing.
+#[test]
+#[ignore = "takes a minute"]
+fn a_flood_for_ten_minutes_makes_us_send_only_so_much() {
+    for (whole, kinds) in [(true, 1), (false, 1), (false, 3)] {
+        flood(600, whole, kinds);
+    }
+}
+
+/// Somebody forges false services, 50 a second, each from another address, so that the memory
+/// is full all the time. That decides when we search anew, not how often, and all that we send
+/// has a limit.
+fn flood(seconds: u64, whole: bool, kinds: usize) {
+    let mut core = core("a", 1, 5);
+    for kind in ["_rtsp._tcp", "_one._tcp", "_two._tcp"].iter().take(kinds) {
+        core.browse(kind, None, 0);
+    }
+    let (mut packets, mut bytes, mut questions, mut heard) = (0, 0, 0, 0);
+    let (mut searches, mut busiest) = (Vec::new(), 0);
+    for second in 0..seconds {
+        let mut out = Vec::new();
+        for i in 0..50_u64 {
+            let (n, now) = (second * 50 + i, second * SECOND + i * 20);
+            let from = SocketAddr::from(([10, (n >> 16) as u8, (n >> 8) as u8, n as u8], 5353));
+            let mut message = offer(&format!("false{n}"), false, 4_500);
+            if !whole {
+                message.answers.truncate(1);
+            }
+            heard += message.write().len();
+            let before = core.began;
+            core.receive(LINK, from, message, now, &mut out);
+            while let Some(at) = core.wake().filter(|at| *at <= now) {
+                core.poll(at.max(now), &mut out);
+            }
+            if core.began != before {
+                searches.extend(core.began);
+            }
+        }
+        busiest = busiest.max(out.len());
+        packets += out.len();
+        bytes += out.iter().map(|o| o.message.write().len()).sum::<usize>();
+        questions += out.iter().map(|o| o.message.questions.len()).sum::<usize>();
+    }
+    println!(
+            "FLOOD whole {whole}, {kinds} searches, {seconds} s: heard {} packets, {heard} bytes; sent \
+             {packets} packets, {bytes} bytes, {questions} questions, at most {busiest} packets \
+             in a second; new searches {}",
+            seconds * 50, searches.len());
+    let minutes = seconds as usize / 60;
+    // All reasons and all services together: one a minute.
+    assert!(searches.len() <= minutes + 1, "{searches:?}");
+    assert!(
+        searches.windows(2).all(|s| s[1] - s[0] >= AGAIN_MS),
+        "{searches:?}"
+    );
+    // At most 100 about records soon over and 100 about missing ones a second.
+    let most = seconds as usize * 2 * MAX_ASKED + (minutes + 1) * 8 * kinds;
+    assert!(questions <= most, "{questions}");
+    assert!(core.cache.len() <= 4_096);
+    // Not more than we hear, whether all details come along or none.
+    assert!(bytes <= heard * 2, "{bytes} for {heard}");
 }

@@ -10,6 +10,10 @@ const MAX_BYTES: usize = 2 << 20;
 /// One sender cannot hide the others by filling everything.
 const MAX_RECORDS_EACH: usize = MAX_RECORDS / 4;
 const MAX_BYTES_EACH: usize = MAX_BYTES / 8;
+/// Services, of which each has about four records. With each question for the list goes all
+/// that is known of it (section 7.1), so false services would make our questions long.
+const MAX_SERVICES: usize = MAX_RECORDS / 4;
+const MAX_SERVICES_EACH: usize = MAX_RECORDS_EACH / 4;
 /// Refresh queries at 80, 85, 90 and 95 % of the life time (RFC 6762, section 5.2).
 const REFRESHES: u64 = 4;
 /// Records with a shorter life are not asked for again. The RFC recommends 120 seconds,
@@ -92,6 +96,7 @@ impl Ways {
 #[derive(Clone, Copy, Default)]
 struct Use {
     records: usize,
+    services: usize,
     bytes: usize,
 }
 
@@ -204,10 +209,18 @@ impl Cache {
         };
         let size = new.size();
         let each = self.each.get(&from).copied().unwrap_or_default();
-        if each.records >= MAX_RECORDS_EACH || each.bytes + size > MAX_BYTES_EACH {
+        let service = usize::from(matches!(new.record.data, Data::Ptr(_)));
+        if each.records >= MAX_RECORDS_EACH
+            || each.bytes + size > MAX_BYTES_EACH
+            || each.services + service > MAX_SERVICES_EACH
+        {
             return Learnt::Nothing;
         }
-        let full = |all: Use| all.records >= MAX_RECORDS || all.bytes + size > MAX_BYTES;
+        let full = |all: Use| {
+            all.records >= MAX_RECORDS
+                || all.bytes + size > MAX_BYTES
+                || all.services + service > MAX_SERVICES
+        };
         let made_room = full(self.all);
         if made_room {
             // An eighth, by chance: whoever fills it cannot choose who has to go.
@@ -228,6 +241,7 @@ impl Cache {
         }
         for used in [&mut self.all, self.each.entry(from).or_default()] {
             used.records += 1;
+            used.services += service;
             used.bytes += size;
         }
         if let Some(target) = new.target() {
@@ -254,10 +268,13 @@ impl Cache {
         let changed = !removed.is_empty();
         while let Some((card, old)) = removed.pop() {
             let size = old.size();
+            let service = usize::from(matches!(old.record.data, Data::Ptr(_)));
             self.all.records -= 1;
+            self.all.services -= service;
             self.all.bytes -= size;
             if let Some(each) = self.each.get_mut(&old.from) {
                 each.records -= 1;
+                each.services -= service;
                 each.bytes -= size;
                 if each.records == 0 {
                     self.each.remove(&old.from);

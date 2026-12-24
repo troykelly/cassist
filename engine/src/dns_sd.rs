@@ -98,6 +98,7 @@ enum Command {
     ),
     Browse(String, Option<String>, watch::Sender<Arc<Vec<Found>>>),
     Unbrowse(watch::Sender<Arc<Vec<Found>>>),
+    Again,
     Cards(Vec<Card>, std::sync::mpsc::Sender<()>),
 }
 
@@ -336,6 +337,13 @@ impl Browser {
     /// All that is there now, in a fixed order.
     pub fn list(&self) -> Arc<Vec<Found>> {
         self.found.borrow().clone()
+    }
+
+    /// For a person who opens the list, or uses something that is missing in it: ask anew at
+    /// once, at most once a minute. Never call it by a timer: the pauses between questions
+    /// must grow (RFC 6762, section 5.2).
+    pub fn search_again(&self) {
+        let _ = self.commands.send(Command::Again);
     }
 
     /// Waits until the list has changed since the last call.
@@ -647,6 +655,7 @@ impl Owner {
                 self.core.set_places(places, now, out);
                 self.waiting.push(done);
             }
+            Command::Again => self.core.search_again(now),
             Command::Unbrowse(key) => {
                 if let Some(at) = self.browses.iter().position(|(_, k)| k.same_channel(&key)) {
                     self.core.stop(self.browses.swap_remove(at).0);

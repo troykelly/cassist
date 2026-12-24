@@ -19,9 +19,6 @@ const PROBES: u8 = 3;
 const PROBE_MS: u64 = 250;
 const SECOND: u64 = 1_000;
 const HOUR: u64 = 3_600 * SECOND;
-/// The pauses between questions for what an instance lacks double up to 64 s. The network
-/// can have been away without anybody noticing, so we ask as long as it is known.
-const TRIES: u8 = 6;
 /// How long new records are collected before anybody looks at all of them. So the work does
 /// not grow with the number of messages.
 const SETTLE_MS: u64 = 20;
@@ -32,8 +29,10 @@ const REST_MS: u64 = 200;
 const MAX_ASKED: usize = 100;
 /// As many of these for each sender.
 const MAX_ASKED_EACH: usize = 20;
-/// After making room we ask everybody again, but not more often than this.
+/// A new search begins only for a reason, and not more often than this, whatever is heard.
 const AGAIN_MS: u64 = 60 * SECOND;
+/// If we hear somebody again after so long, the network was perhaps away.
+const SILENCE_MS: u64 = 300 * SECOND;
 /// So many rivals in a row, and we say that the name does not get free.
 const MANY_RIVALS: u32 = 5;
 /// Networks can bring our own messages back so much later.
@@ -281,6 +280,10 @@ struct Missing {
     question: Question,
     at: u64,
     tries: u8,
+    asked: u64,
+    /// It is kept for a while after the answer. So details that come and go do not begin the
+    /// question anew each time.
+    open: bool,
 }
 
 pub(super) struct Core {
@@ -306,8 +309,16 @@ pub(super) struct Core {
     asked: (u64, usize, usize),
     /// The same second, for each sender.
     asked_each: HashMap<IpAddr, usize>,
-    /// When everybody was last asked again after making room.
-    again: u64,
+    /// When the present search began, and when the next one may, if there is a reason.
+    began: Option<u64>,
+    again_at: Option<u64>,
+    /// When a card last came or changed.
+    changed: Option<u64>,
+    /// Something ended without a new answer, or nothing is known yet. Only then is it a
+    /// reason for a new search that somebody is heard again.
+    unsure: bool,
+    /// When others were last heard on each card.
+    heard: Vec<(u32, u64)>,
     revision: u64,
     waiting: Vec<Waiting>,
     farewells: Vec<Farewell>,
@@ -368,7 +379,11 @@ impl Core {
             places: Vec::new(),
             own: Vec::new(),
             kinds: Name::new(["_services", "_dns-sd", "_udp", "local"]),
-            again: 0,
+            began: None,
+            again_at: None,
+            changed: None,
+            unsure: true,
+            heard: Vec::new(),
             direct: (0, Vec::new()),
             counts: Direct::default(),
             host_name: Name::new([host.as_str(), "local"]),
@@ -539,7 +554,6 @@ impl Core {
         let links = self.links();
         self.waiting.retain(|w| links.contains(&w.link));
         self.sent.retain(|(link, _), _| links.contains(link));
-        self.missing.clear();
         self.unsettled(now);
         // Section 8: on a new network, everything begins again.
         let at = now + self.random(PROBE_MS);
@@ -547,11 +561,76 @@ impl Core {
             (claim.phase, claim.at) = (Phase::Probing(0), at);
         }
         (self.host_claim.phase, self.host_claim.at) = (Phase::Probing(0), at);
+        let before = std::mem::take(&mut self.heard);
+        let last = |card| {
+            before
+                .iter()
+                .find(|(of, _)| *of == card)
+                .map_or(now, |h| h.1)
+        };
+        self.heard = self.places.iter().map(|p| (p.card, last(p.card))).collect();
+        // Where a card only went, there is nobody new to ask.
+        let only_gone =
+            self.places.len() < old.len() && self.places.iter().all(|p| old.contains(p));
+        if !only_gone {
+            self.cards_changed(now);
+        }
+    }
+
+    /// The first change begins a search at once. A card that comes and goes all the time (a
+    /// loose cable, bad Wi-Fi) shares the limit of all other reasons, and the last change is
+    /// followed by a search within a minute.
+    fn cards_changed(&mut self, now: u64) {
+        let quiet = self.changed.is_none_or(|at| at + AGAIN_MS <= now);
+        // The cards at the start are no change.
+        if self.began.is_some() {
+            self.changed = Some(now);
+        }
+        if quiet {
+            self.begin_search(now);
+        } else {
+            self.search_again(now);
+        }
+        self.unsure = true;
+    }
+
+    /// Ask everything anew, with short pauses at first (section 5.2: within one search they
+    /// double, up to an hour). Only for a reason: a card, a person, a network that is back, or
+    /// records that had to go. A second reason within a minute waits.
+    pub fn search_again(&mut self, now: u64) {
+        if self.browses.is_empty() {
+            return;
+        }
+        let may = self.began.map_or(now, |at| at + AGAIN_MS);
+        if may > now {
+            self.again_at = Some(may);
+            return;
+        }
+        self.begin_search(now);
+    }
+
+    fn begin_search(&mut self, now: u64) {
+        (self.began, self.again_at, self.unsure) = (Some(now), None, false);
         let at = now + 20 + self.random(100);
         for browse in &mut self.browses {
             (browse.at, browse.interval) = (at, SECOND);
             browse.heard.clear();
             browse.spared.clear();
+        }
+        for lack in &mut self.missing {
+            (lack.at, lack.tries) = (at, 0);
+        }
+    }
+
+    /// Somebody else is there. After a long silence, what was lost can be back.
+    fn heard_somebody(&mut self, card: u32, now: u64) {
+        let Some((_, last)) = self.heard.iter_mut().find(|(of, _)| *of == card) else {
+            return;
+        };
+        let silence = now.saturating_sub(std::mem::replace(last, now));
+        let lost = self.unsure || self.missing.iter().any(|m| m.open);
+        if silence >= SILENCE_MS && lost && !self.browses.is_empty() {
+            self.search_again(now);
         }
     }
 
@@ -682,6 +761,9 @@ impl Core {
             at,
             interval: SECOND,
         });
+        if self.missing.iter().any(|m| m.open) {
+            self.search_again(now);
+        }
         id
     }
 
@@ -690,7 +772,9 @@ impl Core {
         let browses = &self.browses;
         self.cache
             .keep(|name| browses.iter().any(|b| b.question == *name));
-        self.missing.clear();
+        if self.browses.is_empty() {
+            self.again_at = None;
+        }
         self.settle_at = Some(0);
     }
 
@@ -802,6 +886,10 @@ impl Core {
         if message.code != 0 || !self.uses(link) {
             return;
         }
+        // Another program on this computer is heard also without a network.
+        if !self.is_us(from.ip()) {
+            self.heard_somebody(link.card, now);
+        }
         if message.response {
             // Answers from another port are not multicast DNS (section 6).
             if from.port() == super::PORT {
@@ -910,12 +998,10 @@ impl Core {
                 .cache
                 .learn(link.card, from, record, (browsed, chance), now);
             new |= learnt != Learnt::Nothing;
-            if learnt == Learnt::MadeRoom && self.again + AGAIN_MS <= now {
-                // Whoever had to go for false ones answers again.
-                self.again = now;
-                for browse in &mut self.browses {
-                    (browse.at, browse.interval) = (now + SECOND, SECOND);
-                }
+            if learnt == Learnt::MadeRoom {
+                // Whoever had to go for false ones answers again. Others decide when this
+                // happens, so it has no limit of its own but shares the one for everything.
+                self.search_again(now);
             }
         }
         if new {
@@ -956,9 +1042,10 @@ impl Core {
                 _ => {}
             }
         }
-        self.missing.retain(|m| {
+        self.missing.retain_mut(|m| {
             let key = (m.card, m.question.kind, m.question.name.key());
-            wants.remove(&key).is_some()
+            m.open = wants.remove(&key).is_some();
+            m.open || (m.tries > 0 && m.asked + AGAIN_MS > now)
         });
         for ((card, kind, _), (name, from)) in wants {
             self.missing.push(Missing {
@@ -971,6 +1058,8 @@ impl Core {
                 },
                 at: now,
                 tries: 0,
+                asked: 0,
+                open: true,
             });
         }
     }
@@ -1362,6 +1451,7 @@ impl Core {
             }
         }
         if self.cache.expire(now) {
+            self.unsure = true;
             self.unsettled(now);
         }
         if self.settle_at.is_some_and(|at| at <= now) {
@@ -1369,6 +1459,9 @@ impl Core {
             self.settled = Some(now);
             self.revision += 1;
             self.complete(now);
+        }
+        if self.again_at.is_some_and(|at| at <= now) {
+            self.search_again(now);
         }
         self.ask(now, out);
     }
@@ -1492,11 +1585,13 @@ impl Core {
             .into_iter()
             .map(|(card, _, q)| (card, q))
             .collect();
-        for lack in self.missing.iter_mut().filter(|m| m.at <= now) {
+        for lack in self.missing.iter_mut().filter(|m| m.open && m.at <= now) {
             if may(missing, lack.from) {
                 due.push((lack.card, lack.question.clone()));
-                lack.at = now + (SECOND << lack.tries);
-                lack.tries = (lack.tries + 1).min(TRIES);
+                lack.asked = now;
+                lack.at = now + (SECOND << lack.tries).min(HOUR);
+                // 4,096 s are more than an hour.
+                lack.tries = (lack.tries + 1).min(12);
             } else {
                 lack.at = next;
             }
@@ -1578,7 +1673,8 @@ impl Core {
             .into_iter()
             .flatten()
             .chain(self.browses.iter().map(|b| b.at))
-            .chain(self.missing.iter().map(|m| m.at))
+            .chain(self.missing.iter().filter(|m| m.open).map(|m| m.at))
+            .chain(self.again_at)
             .chain(self.waiting.iter().map(|w| w.at))
             .chain(self.settle_at)
             .chain(self.farewells.iter().map(|f| f.at))
