@@ -19,9 +19,9 @@ printf '%s\n' "${version%%$'\n'*}"
 cd "$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/.."
 
 run() {
-  local target=$1 name=$2 output rc=0
+  local name=${*: -1} output rc=0
   output=$(timeout --kill-after=10s 5m cargo test --locked --package cassist-engine \
-    --test "$target" -- --exact "$name" --ignored --test-threads=1 2>&1) || rc=$?
+    "${@:1:$#-1}" -- --exact "$name" --ignored --test-threads=1 2>&1) || rc=$?
   printf '%s\n' "$output"
   [[ $rc == 0 ]] || fail "$name exited with status $rc"
   # A test that was renamed or removed must not look like a pass.
@@ -45,9 +45,11 @@ refuses() {
   ((BASH_REMATCH[1] >= 13)) || fail "only ${BASH_REMATCH[1]} tests of the limits ran"
 }
 
-cargo test --locked --package cassist-engine --test confined_helper --test local_player --no-run
+cargo test --locked --package cassist-engine --lib --test confined_helper --test local_player --no-run
 refuses
-run confined_helper real_ffmpeg_decodes_the_same_when_confined
-run local_player network::a_device_controls_real_ffmpeg
-run local_player speakers::real_ffmpeg_reaches_the_network_unchanged
+run --test confined_helper real_ffmpeg_decodes_the_same_when_confined
+# A place in an MP3 is found without decoding up to it. Another ffmpeg could land elsewhere.
+run --lib local_player::audio::tests::real_ffmpeg_decodes_and_seeks_each_format
+run --test local_player network::a_device_controls_real_ffmpeg
+run --test local_player speakers::real_ffmpeg_reaches_the_network_unchanged
 printf 'Limits and confined ffmpeg check passed on %s\n' "$(uname -m)"
