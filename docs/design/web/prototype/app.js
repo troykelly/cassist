@@ -25,7 +25,7 @@ export const round = (ic, label, a, cls = '') => `<button class="round ${cls}" a
 export const state = (kind, ic, text) => `<span class="state ${kind}">${icon(ic)}<span>${text}</span></span>`;
 export const list = (a) => (a.length < 2 ? a.join('') : `${a.slice(0, -1).join(', ')} and ${a.at(-1)}`);
 export const spoken = (t) => `${Math.floor(t / 60)} ${Math.floor(t / 60) === 1 ? 'minute' : 'minutes'} ${t % 60}`;
-export const at = (p) => `${Math.floor(p.pos / 60)} min`;
+export const at = (p) => `${Math.floor(p.pos / 60)}\u00a0min`;
 export const color = (id) => `var(--l${Math.max(0, [...S.inputs, ...S.buses].findIndex((x) => x.id === id)) % 6})`;
 
 // ---- words for what there is. The same words as in the Android app
@@ -43,10 +43,10 @@ export function soundLine(x) {
   return ui.tab === 'board' ? `${kindName(x)}, live` : 'Live';
 }
 export const syncLine = (o, short) => (ui.lost ? state('', 'sound', 'Was playing') : !o.available ? gone(o) : o.stuck ? state('warn', 'warn', short ? 'Still silent' : 'Still silent. It could not get in sync.') : {
-  in_sync: state('good', 'check', 'In sync'), joining: state('warn', 'wait', short ? 'Joining. Silent' : 'Silent until in sync. At most 1 min'),
+  in_sync: state('good', 'check', 'In sync'), joining: state('warn', 'wait', short ? 'Joining. Silent' : 'Silent until in sync. At most 1\u00a0min'),
   adjusting: state('warn', 'wait', short ? 'Playing, not in sync yet' : 'Playing, still getting in sync'),
 }[o.sync] || state('warn', 'warn', short ? 'Not known if in sync' : 'Playing. Not known if in sync'));
-export const gone = (o) => (o.reason === 'in_use' ? state('warn', 'warn', 'Used by another app') : o.reason === 'not_taken' ? state('warn', 'warn', 'Silent since Cassist restarted') : state('err', 'off', `Not found for ${o.forMin} min`));
+export const gone = (o) => (o.reason === 'in_use' ? state('warn', 'warn', 'Used by another app') : o.reason === 'not_taken' ? state('warn', 'warn', 'Silent since Cassist restarted') : state('err', 'off', `Not found for ${o.forMin}\u00a0min`));
 export const helpFor = (o) => (o.reason === 'in_use' ? 'Stop the sound in the other app, then try again.' : 'Check that the speaker has power and Wi-Fi.');
 export const roomsOf = (x) => S.outputs.filter((o) => E.find(x.id, o.id));   // always in the same order, also after Undo
 export const names = (os) => (os.length > 2 ? `${os[0].name} and ${os.length - 1} more ${ui.tab === 'board' ? 'places' : 'rooms'}` : list(os.map((o) => o.name)));
@@ -155,6 +155,7 @@ const DO = {
   },
   only: () => { ui.only = !ui.only; }, filter: (k) => { ui.filter = ui.filter === k ? '' : k; }, side: (k) => { ui.side = k; },
   tick: (g) => { for (const id of S.groups.find((x) => x.id === g).outputs) { const b = $(`dialog input[value="${id}"]`); if (b && !b.disabled) b.checked = true; } tell($('dialog form')); },
+  step: (id, by) => { const p = E.source(id).player; run([{ do: 'transport', input: id, op: 'seek', pos: Math.max(0, Math.min(p.len, p.pos + by)) }]); },   // in a book nobody loses the place with one tap
   previous: (id) => run([{ do: 'transport', input: id, op: 'previous' }]),
   toggle: (id) => {
     const x = E.source(id), os = roomsOf(x), miss = os.length && os.every((o) => !o.available);
@@ -232,14 +233,14 @@ function tell(f) {
   const ids = new FormData(f).getAll('out'); if (f.dataset.form === 'members') { $('#result').innerHTML = SHEETS.memberResult(f.dataset.id, ids); $('#go').disabled = !ids.length; return; }
   $('#result').innerHTML = result(ids, f.dataset.but); $('#go').disabled = !ids.length; if (f.dataset.form === 'where') $('#go span').textContent = goText(ids.length); else if (ids.length) $('#go span').textContent = `Move to ${names(ids.map(E.output))}`;
 }
-document.addEventListener('change', (e) => { const i = e.target, f = i.form; if (i.dataset.in === 'seek') run([{ do: 'transport', input: i.dataset.id, op: 'seek', pos: +i.value }]); if (['where', 'move', 'members'].includes(f?.dataset.form)) tell(f); });
+document.addEventListener('change', (e) => { const i = e.target, f = i.form; if (i.dataset.in === 'seek') { const x = E.source(i.dataset.id), was = x.player.pos, go = (pos) => ({ do: 'transport', input: x.id, op: 'seek', pos }); run([go(+i.value)], () => { if (x.player.kind === 'book') toast(`${bdi(soundName(x))} is now at ${at(x.player)}.`, () => run([go(was)], () => toast(`Back at ${at(x.player)}.`))); }); } if (['where', 'move', 'members'].includes(f?.dataset.form)) tell(f); });
 // A finger on a slider: only a clear sideways movement changes it, from the value it has, so that nothing ever jumps. A scroll or a tap changes nothing.
 let drag = null, quietUntil = 0;
 const put = (i, v) => { const n = Math.round(v / (i.step || 1)) * (i.step || 1); if (+i.value !== n) { i.value = n; i.dispatchEvent(new Event('input', { bubbles: true })); } };
 addEventListener('pointerdown', (e) => { const i = e.target; if (e.pointerType !== 'touch' || i.type !== 'range' || drag) return; e.preventDefault(); drag = { i, id: e.pointerId, x: e.clientX, y: e.clientY, was: +i.value, on: false }; }, true);
 addEventListener('pointermove', (e) => {
   if (e.pointerId !== drag?.id) return; const { i } = drag, dx = e.clientX - drag.x;
-  if (!drag.on) { if (Math.abs(dx) < 8 || Math.abs(dx) < 1.5 * Math.abs(e.clientY - drag.y)) return; drag.on = true; drag.x = e.clientX; return; }
+  if (!drag.on) { if (Math.abs(dx) < 8 || Math.abs(dx) < 1.5 * Math.abs(e.clientY - drag.y)) return; drag.on = true; }
   put(i, Math.max(+i.min, Math.min(+i.max, drag.was + ((e.clientX - drag.x) / (i.clientWidth - 24)) * (i.max - i.min) * (getComputedStyle(i).direction === 'rtl' ? -1 : 1))));
 }, true);
 for (const n of ['pointerup', 'pointercancel']) addEventListener(n, (e) => {

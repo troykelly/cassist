@@ -11,7 +11,9 @@ const I = {
   round: 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16z', trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13', undo: 'M9 5 4 10l5 5M4 10h10a5 5 0 0 1 0 10h-3',
   work: 'M12 3a9 9 0 1 0 9 9', sound: 'M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4',
 };
-export const icon = (n) => `<svg class="i${['go', 'back', 'move', 'mix', 'undo'].includes(n) ? ' flip' : ''}" viewBox="0 0 24 24" aria-hidden="true"${['play', 'stop', 'pause', 'next', 'prev'].includes(n) ? ' style="fill:currentColor"' : ''}><path d="${I[n]}"/></svg>`;
+// 30 seconds back or forward: a round arrow with the number in it
+const turn = (d) => `<svg class="i turn" viewBox="0 0 24 24" aria-hidden="true"><path${d < 0 ? '' : ' transform="matrix(-1 0 0 1 24 0)"'} d="M5.200 7.500A9 9 0 1 1 3 13M5 3v4.700h4.700"/><text x="12" y="16.200">30</text></svg>`;
+export const icon = (n) => n === 'back30' ? turn(-1) : n === 'on30' ? turn(1) : `<svg class="i${['go', 'back', 'move', 'mix', 'undo'].includes(n) ? ' flip' : ''}" viewBox="0 0 24 24" aria-hidden="true"${['play', 'stop', 'pause', 'next', 'prev'].includes(n) ? ' style="fill:currentColor"' : ''}><path d="${I[n]}"/></svg>`;
 
 export const mark = `<svg viewBox="0 0 100 100" aria-hidden="true"><defs><clipPath id="mk"><circle cx="50" cy="50" r="50"/></clipPath></defs><g clip-path="url(#mk)"><path fill="#141b1f" d="M0 0h100v100H0z"/><circle cx="65.500" cy="25.500" r="10" fill="#f5bf80"/><g fill="none" stroke-width="5.300"><path stroke="#e0a45e" d="M-2 49c18 7 33 5 49-3s34-7 55 1"/><path stroke="#b5e3de" d="M0 66c22-4 40-3 58 0s28 3 44 0"/><path stroke="#80b3ae" d="M4 80c22-4 38-3 54 0s26 3 42 0"/></g></g></svg>`;
 
