@@ -60,7 +60,6 @@ class StoredPairing:
     credentials: client.Credentials
     expires: int  # Unix seconds, as the engine said when pairing; nothing is decided by it
     watched: bool  # had a live watch: reconnecting is allowed
-    settled: bool  # last run ended without an open command
     silent_since: int | None = None  # Unix seconds; an outage worth remembering
 
     @property
@@ -158,7 +157,6 @@ class PairingFile:
         handle: str,
         *,
         watched: bool | None = None,
-        settled: bool | None = None,
         silent_since: int | None = None,
     ) -> None:
         """Change what is given; a ``silent_since`` of 0 clears it."""
@@ -168,41 +166,24 @@ class PairingFile:
             if not isinstance(record, dict):
                 return False
             before = dict(record)
-            changed = False
             if watched is not None:
                 record["watched"] = watched
-            if settled is not None:
-                record["settled"] = settled
-                record["inherits"] = False
-                # If Core is killed before it has saved the entry, the next
-                # start uses the token before this one. The last run is the
-                # same for both, so both must say how it ended.
-                for old in _lineage(data["pairings"], handle)[1:]:
-                    if data["pairings"][old].get("settled") is not settled:
-                        data["pairings"][old]["settled"] = settled
-                        changed = True
             if silent_since:
                 record["silent_since"] = silent_since
             elif silent_since is not None:
                 record.pop("silent_since", None)
-            return changed or record != before
+            return record != before
 
         await self._change(change, may_wait=True)
 
     async def adopt(self, attempt: str, handle: str, current: str | None) -> None:
-        """Prepare a tested token to replace the one an entry uses now.
-
-        Whatever the last run left open must still block the first run with
-        the new token, also if the old one is deleted before that run.
-        """
+        """Prepare a tested token to replace the one an entry uses now."""
 
         def change(data: dict[str, Any]) -> bool:
             pairings = data["pairings"]
             if attempt not in self._open or handle not in pairings:
                 raise StorageFailed
-            pairings[handle].update(
-                replaces=current, inherits=True, settled=_settled(pairings, current)
-            )
+            pairings[handle]["replaces"] = current
             return True
 
         await self._change(change)
@@ -773,20 +754,6 @@ def _lineage(pairings: dict[str, Any], handle: str | None) -> list[str]:
     return found
 
 
-def _settled(pairings: dict[str, Any], handle: str | None) -> bool:
-    """Whether the last run is known to have left nothing open.
-
-    Until its own first run, a token has the state of the one it replaces. If
-    that one is gone, the copy made at the change counts.
-    """
-    settled = False
-    for one in _lineage(pairings, handle):
-        settled = pairings[one].get("settled") is True
-        if pairings[one].get("inherits") is not True:
-            break
-    return settled
-
-
 def _record(credentials: client.Credentials) -> dict[str, Any]:
     return {
         "address": f"https://{credentials._origin.authority}",
@@ -795,9 +762,7 @@ def _record(credentials: client.Credentials) -> dict[str, Any]:
         "instance": credentials._instance,
         "expires": credentials._expires,
         "watched": False,
-        "settled": True,
         "replaces": None,
-        "inherits": False,
     }
 
 
@@ -813,7 +778,7 @@ def _pairing(pairings: dict[str, Any], handle: str) -> StoredPairing | None:
         silent = record.get("silent_since")
         return StoredPairing(
             credentials, credentials._expires, record["watched"] is True,
-            _settled(pairings, handle), silent if type(silent) is int and silent > 0 else None,
+            silent if type(silent) is int and silent > 0 else None,
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         return None

@@ -241,7 +241,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.data.keys(), {CONF_PAIRING})
         ((seen, pairing, connections),) = self.setups
         self.assertIs(seen, entry)
-        self.assertEqual((pairing.watched, pairing.settled, connections), (True, True, 0))
+        self.assertEqual((pairing.watched, connections), (True, 0))
         self.assertEqual((self.engine.pairings, self.engine.upgrades, self.engine.commands), (1, 1, []))
         self.issues.leftover.assert_not_called()
         # After a crash now, the entry proves that the attempt worked.
@@ -898,16 +898,15 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         flow = await self.start(entry)
         await self.submit(flow)
         self.engine.upgrade = "accept"
-        # The entry gets another token in the meantime, and leaves a command open.
+        # The entry gets another token in the meantime.
         attempt = await self.file.begin_attempt(TITLE)
         middle = await self.file.save(self.engine.credentials(), attempt=attempt)
         await self.file.adopt(attempt, middle, entry.data[CONF_PAIRING])
-        await self.file.set_flags(middle, settled=False)
         self.hass.config_entries.async_update_entry(entry, data={CONF_PAIRING: middle})
         self.assert_abort(await self.flows.async_configure(flow["flow_id"], {}), "reconfigure_successful")
         await self.hass.async_block_till_done()
         new = entry.data[CONF_PAIRING]
-        self.assertFalse((await self.file.pairing(new)).settled)
+        self.assertIsNotNone(await self.file.pairing(new))
         self.assertEqual(await PairingFile(self.hass).leftovers({new}), [])
         await self.tidy({new})
         self.assertEqual((self.disk()["pairings"].keys(), self.disk()["attempts"]), ({new}, {}))

@@ -258,7 +258,7 @@ class ConnectionTest(RouterCase):
     async def test_the_first_live_watch_permits_reconnecting(self):
         await self.live(watched=False)
         await self.idle()
-        self.assertEqual(await self.flags(), (True, False))
+        self.assertTrue(await self.watched())
         await self.engine.drop()
         self.assertEqual(await self.retry_delay(), 2)
 
@@ -519,7 +519,7 @@ class ConnectionTest(RouterCase):
             gate.set()
             self.assertTrue(await unload)
         self.assertEqual((player._tasks, self.time.timers), (set(), []))
-        self.assertEqual(await self.flags(), (True, True))
+        self.assertTrue(await self.watched())
 
     async def test_an_end_that_gives_up_does_not_free_the_next_one(self):
         player = await self.live()
@@ -541,7 +541,7 @@ class ConnectionTest(RouterCase):
             gate.set()
             await second
         self.assertEqual((player._tasks, self.time.timers), (set(), []))
-        self.assertEqual(await self.flags(), (True, True))
+        self.assertTrue(await self.watched())
 
     async def test_core_really_stops(self):
         """Core cancels background tasks first, and only then tells anybody."""
@@ -587,7 +587,7 @@ class ConnectionTest(RouterCase):
         self.assertTrue(await unload)
         self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
         await self.until(lambda: self.engine.connections == 0)
-        self.assertEqual(await self.flags(), (True, True))
+        self.assertTrue(await self.watched())
 
     async def test_no_connection_starts_while_home_assistant_stops(self):
         gate, setup = await self.slow_setup()
@@ -597,21 +597,17 @@ class ConnectionTest(RouterCase):
         player = await setup
         await self.idle()
         self.assertEqual((self.links, player._tasks, self.time.timers), (0, set(), []))
-        self.assertEqual(await self.flags(), (True, True))
+        self.assertTrue(await self.watched())
 
-    async def test_a_setup_that_meets_the_end_of_home_assistant_changes_nothing(self):
+    async def test_a_setup_that_meets_the_end_of_home_assistant_connects_no_more(self):
         async def stopping(_hass):
             self.hass.set_state(CoreState.stopping)
 
-        for settled in (True, False):
-            with self.subTest(settled=settled):
-                self.hass.set_state(CoreState.running)
-                self.entry = await self.add_entry(settled=settled)
-                with patch.object(issues, "raise_leftovers", stopping):
-                    await self.set_up(self.entry)
-                await self.idle()
-                self.assertEqual((self.links, self.time.timers), (0, []))
-                self.assertEqual(await self.flags(), (True, settled))
+        self.entry = await self.add_entry()
+        with patch.object(issues, "raise_leftovers", stopping):
+            await self.set_up(self.entry)
+        await self.idle()
+        self.assertEqual((self.links, self.time.timers), (0, []))
 
     async def test_platforms_that_fail_to_load_leave_nothing_behind(self):
         self.forward.side_effect = ValueError("synthetic")
@@ -622,7 +618,7 @@ class ConnectionTest(RouterCase):
         self.hass.config_entries.async_unload_platforms.assert_awaited_once_with(self.entry, runtime.PLATFORMS)
         self.assertEqual((self.links, self.time.timers), (0, []))
         self.assertEqual(self.count_stop_listeners(), self.stop_listeners)
-        self.assertEqual(await self.flags(), (True, True))
+        self.assertTrue(await self.watched())
 
     async def entries_on_disk(self):
         """What Core would load if it started now."""
@@ -850,7 +846,7 @@ class ConnectionTest(RouterCase):
         self.assertEqual((len(done), cut_off), (1, [True]))
         self.assertTrue(setup.cancelled())
         self.assertEqual((self.links, self.time.timers), (0, []))
-        self.assertEqual(await self.flags(), (True, True))
+        self.assertTrue(await self.watched())
 
     async def failed_unload(self, **options):
         player = await self.live(**options)
@@ -899,6 +895,20 @@ class ConnectionTest(RouterCase):
         ):
             await self.remove()
         self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
+
+    async def test_an_unexpected_error_shows_only_its_type(self):
+        async def broken(*_):
+            raise ValueError("synthetic-sensitive-detail")
+
+        self.entry = await self.add_entry()
+        with (
+            patch.object(self, "around", replace(self.around, open_link=broken)),
+            self.assertLogs("custom_components.cassist") as logs,
+        ):
+            player = await self.set_up(self.entry)
+            await self.until(lambda: player.access is Access.WAITING)
+        self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
+        self.assertIn("ValueError", "".join(logs.output))
 
     async def test_an_entry_without_data_keeps_the_older_path(self):
         self.assertIs(client.ClientError, client.Unavailable.__mro__[1])

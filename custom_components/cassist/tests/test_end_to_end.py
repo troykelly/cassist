@@ -34,7 +34,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
-from custom_components.cassist import client, runtime
+from custom_components.cassist import _router_runtime, client, runtime
 from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.tests.fake_engine import HOLD
 from custom_components.cassist.tests.fake_router import (
@@ -574,11 +574,11 @@ class VolumeTest(WholeCase):
         await self.pair()
         self.assertEqual((self.state(), self.level()), ("idle", 0.4))
         await self.call("volume_set", volume_level=0.3)
-        self.time.advance(runtime.VOLUME_SECONDS)
+        self.time.advance(_router_runtime.VOLUME_SECONDS)
         # Two quick steps, before the player has told of anything.
         for _ in range(2):
             await self.call("volume_down", person=False)
-            self.time.advance(runtime.VOLUME_SECONDS)
+            self.time.advance(_router_runtime.VOLUME_SECONDS)
         self.assertEqual([body["percent"] for _, body in self.engine.requests], [30, 20, 10])
         await self.engine.show(outputs=[self.engine.lists["outputs"]["out-kitchen"] | {"volume": 10}])
         await self.until(lambda: self.level() == 0.1)

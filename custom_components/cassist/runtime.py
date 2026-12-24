@@ -1,8 +1,8 @@
-"""One player per entry: connection, commands, browsing and their limits.
+"""The way to one engine: attempts, delays, repairs and the end.
 
-Nothing here polls. Each timer runs once: the next connection attempt, the
-live minute, the quiet minute and the next volume. The rules are
-those of api/app-wire/local-player.md and player-volume.md.
+Nothing here polls. Each timer runs once. The rules are those of
+api/app-wire/local-player.md. What the engine shows, and what people do with
+it, is in _router_runtime.py.
 """
 
 from __future__ import annotations
@@ -21,27 +21,16 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers import device_registry as dr
 
-from . import _player_link, client, finish, issues
+from . import client, finish, issues
 from ._entry import ENTRY_SUCCESS
-from ._guard import Guard
 from ._local_transport import IdentityMismatch
-from ._player_types import (
-    Command,
-    Item,
-    NotNegotiated,
-    Page,
-    Refused,
-    Reply,
-    RequestFailed,
-    Snapshot,
-)
+from ._player_types import NotNegotiated, RequestFailed
 from ._router_link import open_router
 from .const import (
     CONF_PAIRING,
     DOMAIN,
     LIVE_SECONDS,
     RECONNECT_SECONDS,
-    REQUEST_SECONDS,
     UPDATE_RETRY_SECONDS,
     WATCH_RETRY_CODES,
     WINDOW_SECONDS,
@@ -62,18 +51,6 @@ STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400
 _UNSURE = -1
 SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
-BROWSE_SECONDS = 20
-BROWSE_PAGES = 16
-BROWSE_WAITING = 4
-# A slider or a mouse wheel can ask for a new volume many times a second. A change
-# is heard after about 0.3 seconds, so more would only use up the messages that the
-# contract allows: 10 volumes in any second. The pause also lets a button that waited go first.
-VOLUME_SECONDS = 0.25
-# The player tells of a change within about a second. Until then, a step up or down
-# counts from the value that was asked for.
-VOLUME_SHOWN_SECONDS = 2
-# Any other error says that the engine does not follow the contract.
-_COMMAND_ERRORS = {"unavailable", "rate_limited", "deadline_exceeded", "cancelled", "forbidden"}
 
 type Attempt = Literal["ok", "not_confirmed", "no_answer"]
 
@@ -113,8 +90,6 @@ class _Events:
 
     def __init__(self, runtime: Any) -> None:
         self._runtime = runtime
-        # What arrived before watch() could return to its caller.
-        self.latest: Snapshot | None = None
         self.ended: str | None = None
         self.dead = False
         self.more = False
@@ -123,30 +98,11 @@ class _Events:
     def part(self, part: Any) -> None:
         self._runtime._on_part(self, part)
 
-    def snapshot(self, snapshot: Snapshot) -> None:
-        self._runtime._on_snapshot(self, snapshot)
-
     def watch_ended(self, code: str) -> None:
         self._runtime._on_watch_ended(self, code)
 
     def lost(self) -> None:
         self._runtime._on_lost(self)
-
-
-@dataclass(slots=True)
-class _BrowseRun:
-    id: str | None
-    wanted: bool = True
-
-
-@dataclass(slots=True)
-class _VolumeRun:
-    """A volume that was asked for and not sent yet; a newer value replaces it."""
-
-    percent: int
-    link: _player_link.PlayerLink
-    epoch: int
-    task: asyncio.Task[Reply] | None = None
 
 
 class Connection:
@@ -208,10 +164,6 @@ class Connection:
         """What the entities show, to tell whether something is new."""
         raise NotImplementedError
 
-    def _settled(self) -> bool:
-        """Whether the end leaves no command open."""
-        return True
-
     def _again(self) -> bool:
         """Whether the watch began too early, so that another one is needed."""
         return False
@@ -264,7 +216,6 @@ class Connection:
         await asyncio.shield(self._stopping)
 
     async def _stop(self) -> None:
-        settled = self._settled()
         self._stopped = True
         if self._remove_stop_listener is not None:
             self._remove_stop_listener()
@@ -283,8 +234,6 @@ class Connection:
         self._drop_link()
         if self._closing is not None:
             await asyncio.wait([self._closing])
-        if settled:
-            await self._set_flags(settled=True)
 
     def remove_issues(self) -> None:
         """The repairs speak of a loaded entry; a reload raises them again."""
@@ -320,7 +269,7 @@ class Connection:
             self.instance = self._link.instance
             self._set_issue(issues.NOT_CONFIRMED, False)
         link, events = self._link, self._events
-        events.latest = events.ended = None
+        events.ended = None
         if events.dead:
             raise RequestFailed("lost")
         self._live(await self._follow(link, events))
@@ -505,7 +454,7 @@ class Connection:
             else:
                 self._wait(None)
 
-    def _gone(self, link: _player_link.PlayerLink | None) -> bool:
+    def _gone(self, link: Any) -> bool:
         return self._stopped or link is None or link is not self._link or self.access is not Access.LIVE
 
     def _check_silence(self) -> None:
@@ -556,7 +505,7 @@ class Connection:
         try:
             await self._pairings.set_flags(self._handle, **flags)
         except StorageFailed:
-            # `watched` and `settled` then keep the careful value.
+            # `watched` then keeps the careful value.
             _LOGGER.warning("Could not save the state of %s", self._entry.title)
             return False
         return True
@@ -604,386 +553,6 @@ class Connection:
                 _LOGGER.error("Unexpected %s while showing the player", type(error).__name__)
 
 
-class PlayerRuntime(Connection):
-    """The state of one paired player, for its entities and repairs."""
-
-    def __init__(
-        self, hass: HomeAssistant, entry: ConfigEntry, pairings: PairingFile,
-        stored: StoredPairing, around: Surroundings | None = None,
-    ) -> None:
-        super().__init__(hass, entry, pairings, stored, around)
-        self.snapshot: Snapshot | None = None
-        self.copy_failed_last = False  # after the player itself failed, if that did too
-        self._guard = Guard(self._around.now, blocked=not stored.settled)
-        self._commands: dict[Literal["stop", "other"], asyncio.Task[Reply]] = {}
-        self._stops = 0  # a Stop drops what was asked for before it and still waits
-        self._volume_run: _VolumeRun | None = None
-        self._volume_task: asyncio.Task[Reply] | None = None  # sent, without a reply
-        self._other = ""  # the kind of the open command that is no Stop
-        self._last_stop: asyncio.Task[Reply] | None = None
-        self._pauses = 0  # pauses that wait for their turn; nothing but a Stop may go before them
-        self._volume_sent: int | None = None  # the last value that was accepted
-        self._volume_over = float("-inf")  # when the last reply came
-        self._volume_aim: int | None = None
-        self._browse_lock = asyncio.Lock()
-        self._browse_runs = 0
-
-    async def _follow(self, link: _player_link.PlayerLink, events: _Events) -> Snapshot:
-        epoch = self._guard.epoch
-        snapshot = await link.watch()
-        if events.dead:
-            raise client.ProtocolFailure if link.malformed else RequestFailed("lost")
-        if events.ended is not None:
-            raise RequestFailed(events.ended)
-        if events.latest is not None and events.latest.received >= snapshot.received:
-            snapshot = events.latest
-        self._guard.snapshot(epoch)
-        return snapshot
-
-    def _state(self) -> tuple[object, ...]:
-        return self.snapshot, self.unconfirmed
-
-    def _settled(self) -> bool:
-        self._guard.tick()
-        return not self._guard.blocked and not self._commands
-
-    def _again(self) -> bool:
-        # A command can have become unknown while the watch was being
-        # registered. Then its snapshot is too old to count.
-        return self._guard.needs_snapshot
-
-    def _went_live(self) -> None:
-        self._arm_quiet()
-
-    def _forget_state(self) -> None:
-        super()._forget_state()
-        self.snapshot = None
-        self._volume_aim = self._volume_sent = None
-        self._guard.lost()
-        self._cancel("quiet")
-
-    @property
-    def unconfirmed(self) -> bool:
-        """The quiet minute has not ended."""
-        return self._guard.blocked
-
-    @property
-    def copies_first(self) -> bool:
-        """The player copies an item of a music server and then starts it by itself."""
-        return self._link is not None and "preparing" in self._link.extras
-
-    async def command(self, command: Command, *, person: bool) -> Reply:
-        """Send a command at most once, or raise Refused without sending it."""
-        link = self._link
-        stop = command.kind == "stop"
-        # A person's Stop needs a connection, but no watch.
-        if self._stopped or link is None or not (self.access is Access.LIVE or (stop and person)):
-            return Reply("not_sent")
-        self._quiet_over()
-        if (key := self._guard.refusal(command.kind, person=person)) is not None:
-            raise Refused(key)
-        if stop:
-            self._stops += 1
-        else:
-            pause = command.kind == "pause"
-            self._pauses += pause
-            try:
-                ended = await self._wait_turn(link, command.kind, person)
-            finally:
-                # From here to the sending nothing else can run.
-                self._pauses -= pause
-            if ended is not None:
-                return ended
-        # Nothing can have been sent after an open Stop, so its answer serves a
-        # second one as well. The same is true of a pause, as far as our own
-        # commands go: another device could have resumed in that short time.
-        task = self._commands.get("stop") if stop else self._open("pause") if command.kind == "pause" else None
-        if task is None:
-            if not stop and (self._commands or (self._pauses and command.kind != "pause")):
-                return Reply("error", "rate_limited")  # as the engine would say
-            task = self._launch(link, command)
-        if stop:
-            self._last_stop = task
-        # A cancelled script must not lose the outcome.
-        return await asyncio.shield(task)
-
-    async def _wait_turn(self, link: _player_link.PlayerLink, kind: str, person: bool) -> Reply | None:
-        """Wait for what must not get in the way; return a reply if this may not be sent any more.
-
-        Whoever presses a button knows nothing of a volume under way. And a pause
-        must not be lost behind any other command, least of all while the player
-        still looks for a book: it would start in the middle of a phone call.
-        """
-        epoch, stops = self._guard.epoch, self._stops
-        while (before := self._volume_task or (self._in_the_way() if kind == "pause" else None)) is not None:
-            await asyncio.wait([before])
-            if stops != self._stops:
-                # Only a Stop that worked makes this needless.
-                stops = self._stops
-                if await asyncio.shield(self._last_stop) == Reply("accepted"):
-                    return Reply("error", "cancelled")  # as the engine does with a play
-            if self._gone(link):
-                return Reply("not_sent")
-            if epoch != self._guard.epoch:
-                raise self._undecided(person)
-        return None
-
-    def _in_the_way(self) -> asyncio.Task[Reply] | None:
-        """What a pause waits for: everything but a pause, whose answer it shares."""
-        return None if self._other == "pause" else self._commands.get("other")
-
-    def _open(self, kind: str) -> asyncio.Task[Reply] | None:
-        """The command of this kind that has no reply yet."""
-        return self._commands.get("other") if self._other == kind else None
-
-    @property
-    def volume(self) -> int | None:
-        """The volume that a step up or down starts from."""
-        if self._volume_aim is not None and (
-            self._volume_run is not None or self._volume_task is not None
-            or self._around.now() < self._volume_over + VOLUME_SHOWN_SECONDS
-        ):
-            return self._volume_aim
-        return None if self.snapshot is None else self.snapshot.volume
-
-    async def set_volume(self, percent: int, *, person: bool) -> Reply:
-        """Send this volume, or a newer one that comes while this one waits.
-
-        Everybody who waited gets the reply to the value that was sent.
-        """
-        link = self._link
-        if self._gone(link) or "volume" not in link.extras:
-            return Reply("not_sent")
-        self._quiet_over()
-        if (key := self._guard.refusal("volume", person=person)) is not None:
-            raise Refused(key)
-        self._volume_aim = percent
-        run = self._volume_run
-        # One that belongs to an earlier connection or block is about to be dropped.
-        if run is not None and run.link is link and run.epoch == self._guard.epoch:
-            run.percent = percent
-        else:
-            run = self._volume_run = _VolumeRun(percent, link, self._guard.epoch)
-            run.task = self._spawn(self._send_volume(run), "volume")
-        try:
-            return await asyncio.shield(run.task)
-        except Refused:
-            # Several people and automations can wait for one value.
-            raise self._undecided(person) from None
-
-    async def browse_folder(self, id: str | None) -> tuple[Page, tuple[Item, ...]]:
-        """Fetch all pages of a folder; one folder at a time."""
-        if self._browse_runs > BROWSE_WAITING:
-            raise Refused("browse_busy")
-        run = _BrowseRun(id)
-        self._browse_runs += 1
-        task = self._spawn(self._browse(run), "browse")
-        task.add_done_callback(self._browse_done)
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            # The page under way is awaited, because the link has one place
-            # for browsing. No other page follows.
-            run.wanted = False
-            if task.cancelled():
-                raise RequestFailed("lost") from None
-            raise
-
-    def _on_snapshot(self, events: _Events, snapshot: Snapshot) -> None:
-        if events is not self._events or self._stopped:
-            return
-        if self._trying:
-            events.latest = snapshot
-        elif self.access is Access.LIVE:
-            self._take(snapshot)
-            self._notify()
-
-    def _take(self, snapshot: Snapshot) -> None:
-        """Keep it, and note which of two failures came last: it does not say."""
-        old, self.snapshot = self.snapshot, snapshot
-        copy = snapshot.preparing
-        if copy is None or copy.state != "failed" or old is None:
-            self.copy_failed_last = False
-        elif copy != old.preparing:
-            self.copy_failed_last = True
-        elif (snapshot.state, snapshot.error) != (old.state, old.error):
-            self.copy_failed_last = False
-
-    @staticmethod
-    def _undecided(person: bool) -> Refused:
-        """For what was asked for before a command became unknown.
-
-        It needs a new decision, even if a new one would be allowed by now.
-        """
-        return Refused("still_checking" if person else "automation_refused")
-
-    def _launch(self, link: _player_link.PlayerLink, command: Command) -> asyncio.Task[Reply]:
-        """Send now, and hold the place of this kind until the reply."""
-        slot = "stop" if command.kind == "stop" else "other"
-        task = self._spawn(self._send(link, command), "command")
-        if task.done():  # the link answered by itself
-            return task
-        self._commands[slot] = task
-        if slot == "other":
-            self._other = command.kind
-        if command.kind == "volume":
-            self._volume_task = task
-
-        def over(_: asyncio.Task[Reply]) -> None:
-            del self._commands[slot]
-            if self._volume_task is task:
-                self._volume_task = None
-                self._volume_over = self._around.now()
-
-        # The first callback, so that whoever waits for the task finds this done.
-        task.add_done_callback(over)
-        return task
-
-    async def _send_volume(self, run: _VolumeRun) -> Reply:
-        reply = Reply("not_sent")
-        try:
-            reply = await self._volume_in_turn(run)
-        except asyncio.CancelledError:
-            # Only stop() and Core's shutdown cancel this task. If the value was
-            # sent, its own task has noted that it may take effect.
-            if self._volume_run is not run:
-                reply = Reply("unknown")
-        finally:
-            if self._volume_run is run:
-                self._volume_run = None
-            if reply.outcome != "accepted" and self._volume_run is None:
-                self._volume_aim = None
-        return reply
-
-    async def _volume_in_turn(self, run: _VolumeRun) -> Reply:
-        waited = False
-        while True:
-            if self._gone(run.link):
-                return Reply("not_sent")
-            if run.epoch != self._guard.epoch:
-                raise self._undecided(True)  # set_volume() finds the words for each caller
-            if self._commands:
-                await asyncio.wait(tuple(self._commands.values()))
-            elif self._pauses:
-                await asyncio.sleep(0)  # what it waited for is over, so it goes now
-            elif (left := max(
-                self._volume_over + VOLUME_SECONDS - self._around.now(),
-                # Browsing can use up the messages of a second. The last value must not be lost.
-                run.link.command_delay(),
-            )) > 0:
-                turn = asyncio.Event()
-                # Of its own: after an unknown outcome, two can wait at once.
-                self._set_timer(f"volume {id(run)}", left, turn.set)
-                await turn.wait()
-            else:
-                break
-            waited = True
-        self._volume_run = None  # a newer value begins a run of its own
-        percent = run.percent
-        # A slider can send its last value twice. After a longer wait, somebody
-        # else can have changed it.
-        if waited and percent == self._volume_sent and self._around.now() < self._volume_over + 1:
-            return Reply("accepted")
-        self._volume_sent = None
-        reply = await asyncio.shield(self._launch(run.link, Command("volume", percent=percent)))
-        if reply.outcome == "accepted":
-            self._volume_sent = percent
-        return reply
-
-    async def _send(self, link: _player_link.PlayerLink, command: Command) -> Reply:
-        epoch = self._guard.sent()
-        self._arm_quiet()
-        ending = False
-        try:
-            reply = await link.command(command)
-        except asyncio.CancelledError:
-            # Only stop() and Core's shutdown cancel this task. Whoever waits
-            # must still hear that the command may take effect.
-            ending = True
-            reply = Reply("unknown")
-        except Exception as error:  # noqa: BLE001
-            _LOGGER.error("Unexpected %s while sending a command", type(error).__name__)
-            reply = Reply("unknown")
-        if reply.outcome == "unknown":
-            self._guard.unknown()
-            self._arm_quiet()
-            # The link may have called lost() just before; then the usual delay
-            # applies, and access is not LIVE any more.
-            if self.access is Access.LIVE and self._link is link and not self._trying and not ending:
-                # Once and at once, on this connection. The old snapshot stays
-                # until then, so that Stop stays within reach.
-                self._start_attempt()
-        elif reply.outcome == "accepted":
-            self._guard.accepted(epoch)
-            self._arm_quiet()
-        elif reply.outcome == "error" and reply.code not in _COMMAND_ERRORS and self._link is link:
-            if reply.code == "not_found":
-                if self._trying:
-                    self._attempt.cancel()  # or it would plan another one
-                self._end(Access.REMOVED)
-            elif self._trying:
-                self._events.dead = True
-                await link.close()
-            else:
-                self._drop_link()
-                self._wait(None)
-        self._notify()
-        return reply
-
-    def _arm_quiet(self) -> None:
-        if (due := self._guard.due) is None:
-            self._cancel("quiet")
-        else:
-            self._set_timer("quiet", max(0, due - self._around.now()), self._quiet_over)
-
-    def _quiet_over(self) -> None:
-        if not self._guard.blocked:
-            return
-        self._guard.tick()
-        self._arm_quiet()
-        if not self._guard.blocked:
-            self._notify()
-
-    async def _browse(self, run: _BrowseRun) -> tuple[Page, tuple[Item, ...]]:
-        async with self._browse_lock:
-            link = self._link
-            begin = self._around.now()
-            first: Page | None = None
-            items: list[Item] = []
-            cursor: str | None = None
-            for _ in range(BROWSE_PAGES):
-                if not run.wanted or link is None or link is not self._link or self.access is not Access.LIVE:
-                    raise RequestFailed("lost")
-                # A page takes at most REQUEST_SECONDS, so the run ends in time.
-                if self._around.now() - begin > BROWSE_SECONDS - REQUEST_SECONDS:
-                    raise Refused("browse_slow")
-                # Later pages need the folder's own identifier, also for the root.
-                page = await link.browse(run.id if first is None else first.id, cursor)
-                if first is None:
-                    first = page
-                elif (page.id, page.title, page.truncated) != (first.id, first.title, first.truncated):
-                    break
-                items.extend(page.items)
-                if (cursor := page.next_cursor) is None:
-                    if len({item.id for item in items}) != len(items):
-                        break
-                    return first, tuple(items)
-            # The pages do not belong together, or do not end.
-            if link is self._link:
-                if self._trying:
-                    self._events.dead = True
-                    await link.close()
-                else:
-                    self._drop_link()
-                    self._wait(None)
-            raise RequestFailed("lost")
-
-    def _browse_done(self, task: asyncio.Task[Any]) -> None:
-        self._browse_runs -= 1
-        if not task.cancelled():
-            task.exception()  # seen, even if the caller has gone
-
-
 def _make(*arguments: Any) -> Connection:
     from ._router_runtime import RouterRuntime  # it builds on this module
 
@@ -1002,11 +571,6 @@ async def async_setup_player(
         pass  # the next step meets the same file, and says so
     try:
         stored = await pairings.pairing(handle) if isinstance(handle, str) else None
-        if stored is not None:
-            # Until a clean end, a restart must assume an open command. If this
-            # cannot be saved, no command may be sent at all. A new token has
-            # the flag of the old one until this first write.
-            await pairings.set_flags(handle, settled=False)
     except StorageFailed:
         # Not ConfigEntryNotReady: Core would plan attempts of its own.
         raise ConfigEntryError(translation_domain=DOMAIN, translation_key="pairing_unreadable") from None
@@ -1016,13 +580,6 @@ async def async_setup_player(
         await issues.raise_leftovers(hass)
     except StorageFailed:
         _LOGGER.warning("Could not look for unfinished pairings of Cassist")
-    if hass.is_stopping:
-        # Nothing was sent, so this must not cost the next start a quiet minute.
-        # The entities may still load; start() then does nothing.
-        try:
-            await pairings.set_flags(handle, settled=stored.settled)
-        except StorageFailed:
-            _LOGGER.warning("Could not save the state of %s", entry.title)
     runtime = entry.runtime_data = _make(hass, entry, pairings, stored, around)
     # The rooms hang on this device, so it must be there before them. Its link leads to the
     # web page of the engine, at the address that the pinned key has proven.

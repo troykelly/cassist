@@ -23,7 +23,7 @@ from homeassistant.helpers import frame
 from homeassistant.helpers import issue_registry as ir
 
 from custom_components import cassist
-from custom_components.cassist import _player_link, runtime
+from custom_components.cassist import _router_link, _router_runtime, runtime
 from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.storage import PairingFile
 from custom_components.cassist.tests.fake_engine import FakeEngine
@@ -120,14 +120,14 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def make_runtime(*arguments):
-        return runtime.PlayerRuntime(*arguments)
+        return _router_runtime.RouterRuntime(*arguments)
 
     def count_stop_listeners(self):
         return self.hass.bus.async_listeners().get(EVENT_HOMEASSISTANT_STOP, 0)
 
     async def open_link(self, credentials, events):
         self.links += 1
-        return await _player_link.open_link(credentials, events)
+        return await _router_link.open_router(credentials, events)
 
     async def add_entry(self, *, days=30, **flags):
         """Store a pairing and add its entry, but do not set it up."""
@@ -184,11 +184,6 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         for _ in range(50):
             await asyncio.sleep(0)
 
-    def expire(self, *slots):
-        """Pass the 5 seconds that a command may take, for the oldest one."""
-        link = self.player._link
-        link._expire(next(n for n, r in link._requests.items() if r.slot in (slots or ("command", "stop"))))
-
     def issues(self):
         return {issue.translation_key for issue in ir.async_get(self.hass).issues.values()}
 
@@ -196,6 +191,5 @@ class RuntimeCase(unittest.IsolatedAsyncioTestCase):
         """Seconds until each timer that is set."""
         return sorted(round(timer.when - self.time.now, 3) for timer in self.time.timers)
 
-    async def flags(self):
-        stored = await self.pairings.pairing(self.entry.data["pairing"])
-        return stored.watched, stored.settled
+    async def watched(self):
+        return (await self.pairings.pairing(self.entry.data["pairing"])).watched
