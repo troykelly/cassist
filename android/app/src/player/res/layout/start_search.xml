@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Boards 85 to 89 and 94. The boxes that do not fit the moment are gone. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:id="@+id/no_wifi"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="0dp"
+        android:background="@drawable/card_alert"
+        android:orientation="horizontal"
+        android:padding="14dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_marginEnd="12dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_no_wifi"
+            android:tint="@color/ink" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body.Strong"
+                android:accessibilityHeading="true"
+                android:accessibilityLiveRegion="polite"
+                android:text="@string/start_no_wifi" />
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/start_no_wifi_text"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/wifi"
+                style="@style/Pill.Primary"
+                android:text="@string/start_wifi_settings" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/brand"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:id="@+id/brand_mark"
+            android:layout_width="72dp"
+            android:layout_height="72dp"
+            android:layout_marginEnd="14dp"
+            android:background="@drawable/circle_primary"
+            android:importantForAccessibility="no"
+            android:padding="16dp"
+            android:src="@drawable/ic_wave"
+            android:tint="@color/on_primary" />
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/start_brand"
+            android:textColor="@color/ink"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <TextView
+        style="@style/Body"
+        android:layout_marginTop="20dp"
+        android:text="@string/start_how" />
+
+    <Button
+        android:id="@+id/scan"
+        style="@style/Pill.Primary"
+        android:layout_marginTop="20dp"
+        android:text="@string/start_scan" />
+
+    <TextView
+        android:id="@+id/near_title"
+        style="@style/Section"
+        android:accessibilityLiveRegion="polite" />
+
+    <LinearLayout
+        android:id="@+id/looking"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:minHeight="56dp"
+        android:orientation="horizontal">
+
+        <ProgressBar
+            style="@android:style/Widget.Material.ProgressBar.Small"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_marginEnd="14dp"
+            android:importantForAccessibility="no" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body.Strong"
+                android:text="@string/start_looking" />
+
+            <TextView
+                style="@style/Body.Small"
+                android:text="@string/start_looking_text" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/offers"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical" />
+
+    <LinearLayout
+        android:id="@+id/none"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:background="@drawable/card_tint"
+        android:orientation="horizontal"
+        android:padding="14dp"
+        android:visibility="gone">
+
+        <ImageView
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:layout_marginEnd="12dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_info"
+            android:tint="@color/ink" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body.Strong"
+                android:accessibilityHeading="true"
+                android:accessibilityLiveRegion="polite"
+                android:text="@string/start_none" />
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/start_none_text"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/again"
+                style="@style/Pill"
+                android:text="@string/start_look_again" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/type"
+        style="@style/Pill.Quiet"
+        android:layout_marginTop="16dp"
+        android:text="@string/start_type" />
+
+    <Button
+        android:id="@+id/fresh"
+        style="@style/Pill.Quiet"
+        android:layout_marginTop="0dp"
+        android:text="@string/start_new" />
+</LinearLayout>

@@ -2,8 +2,6 @@
 <resources>
     <string name="app_name">Cassist</string>
     <string name="local_only">LAN ONLY</string>
-    <string name="connection_title">Connection</string>
-    <string name="connection_text">Control the Cassist player on your local network. No account needed.</string>
     <string name="playing_title">Now playing</string>
     <string name="queue_place">Track %1$d of %2$d in this folder</string>
     <string name="queue_place_cut">Track %1$d of %2$d. The folder holds more.</string>
@@ -33,7 +31,6 @@
         <item quantity="other">%1$d files were skipped. The last one was “%2$s”.</item>
     </plurals>
     <string name="loading">Opening…</string>
-    <string name="pair_open">Pair with a player</string>
     <string name="try_again">Try again</string>
     <string name="cancel">Cancel</string>
     <string name="done">Done</string>
@@ -43,24 +40,6 @@
     <string name="back_to_player">Back to the player</string>
     <string name="pair_again">Pair again</string>
     <string name="library">Music on this player</string>
-    <string name="pair_title">Pair with your player</string>
-    <string name="pair_text">On the computer that plays the music, run this command. It shows an address and a code. The code works once, for 5 minutes.</string>
-    <string name="pair_address">Address</string>
-    <string name="pair_code">One-time code</string>
-    <string name="pair_safety">Copy the whole code. Cassist uses it to check that this is your player.</string>
-    <string name="pair_submit">Check and pair</string>
-    <string name="pair_progress">Checking the player, then pairing…</string>
-    <string name="pair_invalid_address">This address is not valid. Copy it from the player. It looks like https://192.0.2.10:8443.</string>
-    <string name="pair_invalid_code">This code is not complete. Copy all of it and paste it again.</string>
-    <string name="pair_mismatch">This address does not belong to the code. The code was not used. Copy both from the player again.</string>
-    <string name="pair_other_player">This code is from a different player. The code was not used. To change the player, remove the old one first.</string>
-    <string name="pair_no_network">This phone is not on the player\'s network. Turn on Wi-Fi and connect to that network. The code was not used.</string>
-    <string name="pair_cannot_reach">No answer from this address. Check that the music computer is on and the player is running. The code was not used, so you can try again.</string>
-    <string name="pair_not_confirmed">Could not confirm that this is your player, so nothing was sent to it. Check the address, and the date and time on both devices.</string>
-    <string name="pair_cancelled">Cancelled. The code was not used.</string>
-    <string name="pair_code_refused">The player did not accept this code. It is wrong, too old or already used. Get a new one.</string>
-    <string name="pair_uncertain">The answer of the player was lost. Pairing may have worked or not.</string>
-    <string name="pair_not_saved">This phone could not save the pairing, so nothing was sent. Check its free storage, then try again.</string>
     <string name="unreadable_title">Cannot read the pairing</string>
     <string name="unreadable_text">This phone cannot read its saved pairing. Try again first. If that does not help, remove everything and pair again. The old pairing may still be on the player. Run this on the music computer to see the pairings, newest first:\ncassist-engine player paired\n\nIf it is in the list, remove it with its ID:\ncassist-engine player unpair ID\n\nIf you are not sure which one it is, leave it. It ends by itself.</string>
     <string name="remove_all">Remove everything</string>
@@ -122,8 +101,6 @@
     <string name="failed_unexpected">Unexpected problem. Choose music again.</string>
     <string name="track_last">LAST KNOWN TRACK</string>
     <string name="offline">OFFLINE</string>
-    <string name="pair_command">cassist-engine player pair</string>
-    <string name="pair_sent_before">This phone has sent this code before, so it cannot be used again. Get a new one.</string>
     <string name="store_unavailable_text">This phone cannot open its secure storage now. Try again, or restart the phone. If that never helps, clear the storage of Cassist in the settings of Android. That removes the pairing from this phone. It may still be on the player. Run this on the music computer to see the pairings, newest first:\ncassist-engine player paired\n\nIf it is in the list, remove it with its ID:\ncassist-engine player unpair ID\n\nIf you are not sure which one it is, leave it. It ends by itself.</string>
     <string name="paired_again_title">Paired again</string>
     <string name="paired_again_text">An older pairing of this phone may still be on the player. Run this on the music computer to see the pairings, newest first:\ncassist-engine player paired\n\nKeep the newest one. If there is an older one of this phone, remove it with its ID:\ncassist-engine player unpair ID</string>
@@ -145,4 +122,89 @@
     <string name="simulation_reset">Restart the simulation</string>
     <string name="simulation_exit">Leave the simulation</string>
     <string name="back">Back</string>
+
+    <!-- The way to a paired Cassist. The words are those of the web page too. -->
+    <string name="start_brand">Your sound, in every room of your home.</string>
+    <string name="start_how">On a computer or tablet that already uses Cassist, open Cassist’s web page and choose <b>Add a phone</b>. Then scan the code with this phone.</string>
+    <string name="start_scan">Scan the code</string>
+    <string name="start_paste">Paste the code</string>
+    <string name="start_type">Type the address</string>
+    <string name="start_new">New to Cassist? Start here</string>
+    <string name="start_near">In your network</string>
+    <string name="start_found">Found in your network</string>
+    <string name="start_looking">Looking for Cassist…</string>
+    <string name="start_looking_text">That takes a few seconds.</string>
+    <string name="start_same_name">Same name as another one. Choose it to see its address.</string>
+    <string name="start_pair">Pair</string>
+    <string name="start_pair_with">Pair with %1$s</string>
+    <string name="start_none">No Cassist found in your network</string>
+    <string name="start_none_text">Is the computer with Cassist switched on, and is this phone on the same Wi‑Fi? Scanning the code can still work.</string>
+    <string name="start_look_again">Look again</string>
+    <string name="start_no_wifi">This phone is not on Wi‑Fi</string>
+    <string name="start_no_wifi_text">Pairing works only in your home network. Turn on Wi‑Fi and connect to it.</string>
+    <string name="start_wifi_settings">Open Wi‑Fi settings</string>
+    <string name="step_1" translatable="false">1</string>
+    <string name="step_2" translatable="false">2</string>
+    <string name="step_3" translatable="false">3</string>
+    <string name="step_4" translatable="false">4</string>
+    <string name="steps_title">Pair with %1$s</string>
+    <string name="steps_open">On a computer or tablet that already uses Cassist, open Cassist’s web page:</string>
+    <string name="steps_checking">Looking for its address…</string>
+    <string name="steps_silent">This Cassist did not answer. You can scan its code all the same, or type its address.</string>
+    <string name="steps_dates">The date and time of this phone or of the computer with Cassist may be wrong. Check both, then try again.</string>
+    <string name="steps_add">Choose <b>Add a phone</b> there.</string>
+    <string name="steps_scan">Scan the code with this phone.</string>
+    <string name="browser_if">If your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly this one.</string>
+    <string name="browser_if_new">If your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly the one shown at the end of the installation.</string>
+    <string name="browser_why">Why, and how to go on?</string>
+    <string name="browser_title">Why, and how to go on?</string>
+    <string name="browser_text">Your browser will probably warn you, because it cannot check that this is really your Cassist. Continue only if you are at home, trust the people in your network, and the address is exactly\n%1$s\nIf not, do not continue: ask the person who installed Cassist.\n\nTo continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”.</string>
+    <string name="browser_text_new">Your browser will probably warn you, because it cannot check that this is really your Cassist. Continue only if you are at home, trust the people in your network, and the address is exactly the one shown at the end of the installation. If not, do not continue: ask the person who installed Cassist.\n\nTo continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”.</string>
+    <string name="close">Close</string>
+    <string name="new_title">New to Cassist?</string>
+    <string name="new_install"><b>Cassist must already be installed on a computer in your home.</b> If nobody has done that yet, get it here:</string>
+    <string name="new_get" translatable="false">https://get.example.invalid</string>
+    <string name="new_code">At the end of the installation, Cassist shows an address and a short code. In Home Assistant, open Cassist and choose “Make a code”.</string>
+    <string name="new_code_once">The code works once, for 5 minutes.</string>
+    <string name="new_open">Open the address shown there, and type the short code. If this phone is your first device, use its browser.</string>
+    <string name="new_add">Choose <b>Add a phone</b> there. Then come back here and scan the code shown there. Is it on this phone? Then copy and paste it.</string>
+    <string name="new_owner">For the person who set up Cassist</string>
+    <string name="new_owner_text">For a new code, open a terminal on the computer Cassist runs on and type:</string>
+    <string name="new_command" translatable="false">cassist-engine player pair --browser --setup</string>
+    <string name="new_more">Before you begin</string>
+    <string name="address_title">Type the address</string>
+    <string name="address_text">It is the address of Cassist’s web page. Cassist showed it at the end of the installation.</string>
+    <string name="address_label">Address, for example https://192.0.2.10:8443</string>
+    <string name="address_wrong">This is not an address in your home network. It looks like https://192.0.2.10:8443.</string>
+    <string name="paste_title">Paste the code</string>
+    <string name="paste_text">This is for a browser on this phone: choose <b>Add a phone</b> there, then <b>Copy the code</b>.</string>
+    <string name="paste_label">Code</string>
+    <string name="paste_hint">Paste the whole code</string>
+    <string name="paste_now">Paste</string>
+    <string name="paste_only_own">Type a code only if you have just made one yourself.</string>
+    <string name="paste_check">Check the code</string>
+    <string name="paste_wrong">This code is not complete. Copy it again.</string>
+    <string name="confirm_title">Pair this phone</string>
+    <string name="confirm_from">The code is from this Cassist.</string>
+    <string name="confirm_name">Name of this phone</string>
+    <string name="confirm_name_seen">Everybody who may use Cassist sees this name.</string>
+    <string name="confirm_progress">Checking Cassist, then pairing…</string>
+    <string name="another_title">This code belongs to another Cassist</string>
+    <string name="another_text">You chose %1$s. The code is from %2$s. It was not used.</string>
+    <string name="another_named">%1$s, %2$s</string>
+    <string name="another_scan">Scan another code</string>
+    <string name="another_pair">Pair with %1$s</string>
+    <string name="refused_title">This code does not work</string>
+    <string name="refused_text">Perhaps it was used already or is too old: a code works once, for 5 minutes. Choose <b>Add a phone</b> again on the web page, then scan the new one.</string>
+    <string name="refused_scan">Scan the new code</string>
+    <string name="unreached_title">Cannot reach %1$s</string>
+    <string name="unreached_text">Nothing answers at %1$s. Is that computer switched on, and is this phone on the same Wi‑Fi? A guest Wi‑Fi is often a network of its own.</string>
+    <string name="unproven_title">This is not the right Cassist</string>
+    <string name="unproven_text">What answers at %1$s could not prove that it is the Cassist of this code, so nothing was sent to it. Check the date and time on this phone and on the computer Cassist runs on.</string>
+    <string name="old_title">Update Cassist on the computer it runs on</string>
+    <string name="old_text">This app needs a newer Cassist there. The code was not used. On the computer Cassist runs on, install the updates as usual. In Home Assistant: Settings, Updates. Or ask the person who set up Cassist.</string>
+    <string name="other_title">This phone is paired already</string>
+    <string name="other_text">This code is from another Cassist than the one this phone is paired with. It was not used. To change, remove the old one from this phone first.</string>
+    <string name="unsaved_title">This phone could not save that</string>
+    <string name="unsaved_text">Nothing was sent. Check the free storage of this phone, then try again.</string>
 </resources>

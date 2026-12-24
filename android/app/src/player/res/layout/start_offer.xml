@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One Cassist that was found. It is not trusted yet. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginBottom="12dp"
+    android:background="@drawable/card_now"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:padding="14dp">
+
+    <LinearLayout
+        android:id="@+id/offer_words"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/offer_name"
+            style="@style/Body.Strong"
+            android:textSize="17sp" />
+
+        <TextView
+            android:id="@+id/offer_twice"
+            style="@style/Body"
+            android:layout_marginTop="4dp"
+            android:drawablePadding="8dp"
+            android:drawableStart="@drawable/ic_warning"
+            android:drawableTint="@color/warning"
+            android:text="@string/start_same_name"
+            android:textColor="@color/warning"
+            android:textSize="14sp"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/offer_pair"
+        style="@style/Pill"
+        android:layout_width="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="0dp"
+        android:text="@string/start_pair" />
+</LinearLayout>

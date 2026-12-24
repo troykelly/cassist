@@ -13,8 +13,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import javax.net.SocketFactory;
 import org.junit.Test;
 
 /** From the search to the code, without a network and without screens. What is found is FED IN. All values are made up. */
@@ -22,11 +25,20 @@ public final class StartTest {
     private static final String HOUSE = "192.168.1.20", STUDIO = "192.168.1.30";
     private Nearby.Heard heard;
     private int searches, stops, changes;
-    private final List<String> paired = new ArrayList<>();
+    private final List<PairingCode> paired = new ArrayList<>();
+    private final List<Runnable> knocks = new ArrayList<>();
+    private Knock.Answer answers = Knock.Answer.PASSED;
     private final Start start = new Start(new Nearby.Ears() {
         @Override public void start(Nearby.Heard next) { heard = next; searches++; }
         @Override public void stop() { stops++; }
-    }, (delay, work) -> () -> { }, paired::add, () -> changes++);
+        @Override public Nearby.Ways ways() {
+            return places -> {
+                var ways = new HashMap<LocalOrigin, DirectLocalSession.Binding>();
+                for (var one : places) ways.put(one, DirectLocalSession.Binding.revocable(SocketFactory.getDefault(), one.literal()));
+                return ways;
+            };
+        }
+    }, new Knock((place, id, way) -> answers, knocks::add, Runnable::run, new Random(1)), (delay, work) -> () -> { }, paired::add, () -> changes++);
 
     private static String secret(char value) {
         byte[] bytes = new byte[32];
@@ -54,6 +66,9 @@ public final class StartTest {
     @Test public void fromTheFoundOneToTheTapThatPairs() throws Exception {
         chooseHouse();
         assertEquals(Page.STEPS, start.page());
+        assertNull("nobody knows yet", start.chosen().origin());
+        assertNull(start.chosen().answer());
+        knocks.remove(0).run();
         assertEquals("https://192.168.1.20:8443", start.chosen().origin().uri().toString());
         start.open(Page.PASTE);
         start.code(code(HOUSE, 'h'));
@@ -61,7 +76,8 @@ public final class StartTest {
         assertEquals("Synthetic house", start.name());
         assertTrue("nothing before the tap", paired.isEmpty());
         start.confirm();
-        assertEquals(List.of(code(HOUSE, 'h')), paired);
+        assertEquals(1, paired.size());
+        assertEquals(secret('h'), paired.get(0).pin);
     }
 
     @Test public void aCodeOfAnotherOneIsStoppedBeforeAnythingIsSent() throws Exception {
@@ -76,7 +92,8 @@ public final class StartTest {
         assertEquals(Page.CONFIRM, start.page());
         assertNull(start.problem());
         start.confirm();
-        assertEquals(List.of(code(STUDIO, 's')), paired);
+        assertEquals(1, paired.size());
+        assertEquals(secret('s'), paired.get(0).pin);
     }
 
     @Test public void theKeyDecidesAndNotTheAddress() throws Exception {
@@ -90,6 +107,46 @@ public final class StartTest {
         assertEquals("closed is closed", Page.STEPS, start.page());
         start.code(code("192.168.1.99", 'h')); // The same Cassist, at another of its addresses.
         assertEquals(Page.CONFIRM, start.page());
+    }
+
+    @Test public void theAddressIsLookedForOnlyWhileItsPageIsSeen() throws Exception {
+        chooseHouse();
+        start.visible(false);
+        knocks.remove(0).run();
+        assertNull(start.chosen().answer());
+        start.visible(true);
+        start.open(Page.NEW);
+        knocks.remove(0).run();
+        start.back();
+        answers = Knock.Answer.NONE;
+        knocks.remove(0).run();
+        assertEquals(Knock.Answer.NONE, start.chosen().answer());
+        assertNull(start.chosen().origin());
+        start.visible(false);
+        start.visible(true);
+        assertTrue("one choice, one search", knocks.isEmpty());
+        start.askAgain();
+        answers = Knock.Answer.PASSED;
+        knocks.remove(0).run();
+        assertEquals(Knock.Answer.PASSED, start.chosen().answer());
+        start.back();
+        start.askAgain();
+        assertTrue(knocks.isEmpty());
+    }
+
+    @Test public void theCameraIsNotOnTheWayBack() throws Exception {
+        chooseHouse();
+        start.open(Page.SCAN);
+        start.code(code(HOUSE, 'h'));
+        assertEquals(Page.CONFIRM, start.page());
+        start.back();
+        assertEquals(Page.STEPS, start.page());
+        start.open(Page.SCAN);
+        start.code("AAAA");
+        assertEquals("it goes on looking", Page.SCAN, start.page());
+        start.code(code(STUDIO, 's'));
+        assertEquals(Problem.ANOTHER, start.problem());
+        assertEquals(Page.STEPS, start.page());
     }
 
     @Test public void aTypedAddressMustBeThatOfTheCode() {

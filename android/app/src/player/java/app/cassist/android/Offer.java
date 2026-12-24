@@ -7,33 +7,36 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * A Cassist that says it is in this network. <b>Found, not trusted:</b> anybody at home can announce anything.
- * Nothing is sent to it. Only a code whose key is {@link #id} proves which one it is.
+ * Only a code whose key is {@link #id} proves which one it is. "An address found before pairing" in api/v1/README.md.
  *
- * @param service the name in the network, which is unique there
- * @param name    the same, to show
+ * @param at where it says that it answers. Nobody has tried that yet, so no screen shows it.
  */
-record Offer(String service, String name, String id, LocalOrigin origin) {
+record Offer(String id, String name, Set<LocalOrigin> at) {
     private static final int NAME_LIMIT = 63; // Of a service name (RFC 6763, 4.1.1).
 
-    /** Null if it is none that this app can use. The order of the addresses means nothing. */
+    /** Null if it is none that this app can use. */
     static Offer of(String service, Collection<InetAddress> addresses, int port, Map<String, byte[]> text) {
         String id = value(text, "id");
         if (service == null || port < 1 || port > 65535 || !"1".equals(value(text, "txtvers"))
                 || id == null || !id.matches(PairingClient.SECRET)
                 || !Arrays.asList(String.valueOf(value(text, "protovers")).split(",")).contains("1")) return null;
-        return addresses.stream().filter(Offer::home)
-                // IPv4 first. Then always the same one, so that the number on the screen does not jump.
-                .min(Comparator.<InetAddress>comparingInt(one -> one.getAddress().length).thenComparing(InetAddress::getAddress, Arrays::compareUnsigned))
-                .map(address -> new Offer(service, shown(service), id, origin(address, port))).orElse(null);
+        var at = addresses.stream().filter(Offer::home).map(address -> origin(address, port)).collect(Collectors.toCollection(LinkedHashSet::new));
+        return at.isEmpty() ? null : new Offer(id, shown(service), at);
     }
 
-    /** What stands below the name. */
-    String number() { return origin.host(); }
+    /** The same Cassist, announced twice: on another card, or by a repeater. */
+    Offer and(Offer other) {
+        var both = new LinkedHashSet<>(at);
+        both.addAll(other.at);
+        return new Offer(id, name, both);
+    }
 
     /** Two Cassists cannot have one name in one network, so the second one gets a number: "Cassist (2)". */
     boolean sameName(Offer other) { return plain(name).equalsIgnoreCase(plain(other.name)); }

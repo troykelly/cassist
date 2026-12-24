@@ -81,6 +81,11 @@ public class MainActivity extends Activity {
         if (screen instanceof PlayingScreen playing) playing.visible(true);
     }
 
+    @Override protected void onDestroy() {
+        if (screen instanceof StartScreen starting) starting.leave();
+        super.onDestroy();
+    }
+
     @Override protected void onStop() {
         if (screen instanceof PlayingScreen playing) playing.visible(false);
         // A rotation must not cost the connection.
@@ -111,8 +116,8 @@ public class MainActivity extends Activity {
         handleBack();
         var stored = home.stored();
         var view = home.view();
-        if (stored == null) { message("loading", R.string.connection_title, R.string.loading); return; }
-        if (home.pairing() || home.page == Home.Page.PAIR && home.problem != PairingFlow.Outcome.UNCERTAIN) { pair(); return; }
+        if (stored == null) { message("loading", R.string.app_name, R.string.loading); return; }
+        if (home.pairing() || home.page == Home.Page.PAIR && home.starting()) { start(); return; }
         if (stored.state() == PairingFile.State.UNAVAILABLE) {
             var screen = message("unavailable", R.string.unreadable_title, R.string.store_unavailable_text);
             if (screen != null) screen.primary(R.string.try_again, home::reload);
@@ -160,10 +165,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (view == null) {
-            var screen = message("start", R.string.connection_title, R.string.connection_text);
-            if (screen != null) screen.primary(R.string.pair_open, () -> home.go(Home.Page.PAIR))
-                    .other(R.string.simulation_open, () -> home.go(Home.Page.SIMULATION))
-                    .other(R.string.privacy_title, () -> home.go(Home.Page.PRIVACY));
+            start();
             return;
         }
         switch (home.page) {
@@ -212,9 +214,9 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void pair() {
-        if (fresh("pair", R.layout.pair, R.string.pair_title)) screen = new PairScreen(findViewById(android.R.id.content), home);
-        ((PairScreen) screen).show();
+    private void start() {
+        if (fresh("starting", R.layout.start, R.string.app_name)) screen = new StartScreen(this, home, secret());
+        ((StartScreen) screen).show();
     }
 
     void options(PairingFile.Pairing pairing) {
@@ -240,6 +242,7 @@ public class MainActivity extends Activity {
     private boolean fresh(String name, int layout, int title) {
         if (name.equals(shown)) return false;
         if (screen instanceof PlayingScreen playing) playing.visible(false);
+        if (screen instanceof StartScreen starting) starting.leave();
         shown = name;
         place(layout);
         this.<ViewGroup>findViewById(android.R.id.content).getChildAt(0).setAccessibilityPaneTitle(getString(title));

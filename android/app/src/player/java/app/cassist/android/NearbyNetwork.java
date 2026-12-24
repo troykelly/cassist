@@ -16,6 +16,7 @@ import java.net.InetAddress;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -51,6 +52,23 @@ final class NearbyNetwork implements Nearby.Ears {
         var old = search;
         search = null;
         if (old != null) old.end();
+    }
+
+    @Override public Nearby.Ways ways() {
+        var own = new LinkedHashMap<Network, List<Subnet>>();
+        if (search != null) for (var network : search.networks) {
+            var link = connectivity.getLinkProperties(network);
+            if (link != null) own.put(network, link.getLinkAddresses().stream().map(one -> new Subnet(one.getAddress(), one.getPrefixLength())).toList());
+        }
+        return places -> {
+            var ways = new LinkedHashMap<LocalOrigin, DirectLocalSession.Binding>();
+            for (var place : places) own.forEach((network, subnets) -> {
+                var address = place.literal();
+                if (address != null && !ways.containsKey(place) && subnets.stream().anyMatch(one -> one.holds(address)))
+                    ways.put(place, DirectLocalSession.Binding.revocable(network.getSocketFactory(), address));
+            });
+            return ways;
+        };
     }
 
     private static NetworkRequest home() {

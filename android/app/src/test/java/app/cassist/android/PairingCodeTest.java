@@ -36,14 +36,14 @@ public final class PairingCodeTest {
     private static String code() { return encode(envelope("1", ORIGIN, PIN, GRANT)); }
 
     private static void refused(Problem problem, String address, String code) {
-        var error = assertThrows(PairingCode.Invalid.class, () -> PairingCode.read(address, code));
+        var error = assertThrows(PairingCode.Invalid.class, () -> { PairingCode.address(address); PairingCode.code(code); });
         assertEquals(problem, error.problem);
         assertNull("a cause can quote the input", error.getCause());
         assertEquals("Invalid pairing input: " + problem, error.getMessage());
     }
 
     @Test public void readsWhatThePlayerPrints() throws Exception {
-        var read = PairingCode.read(ORIGIN, code());
+        var read = PairingCode.code(code());
         assertEquals("192.168.1.20", read.origin.host());
         assertEquals(8443, read.origin.port());
         assertEquals(PIN, read.pin);
@@ -52,14 +52,14 @@ public final class PairingCodeTest {
 
     @Test public void acceptsHowPeopleTypeAnAddress() throws Exception {
         for (String typed : new String[]{"192.168.1.20:8443", ORIGIN + "/", "  " + ORIGIN + "\n", "Https://192.168.1.20:8443"})
-            assertEquals(ORIGIN, PairingCode.read(typed, code()).origin.uri().toString());
+            assertEquals(ORIGIN, PairingCode.address(typed).uri().toString());
         assertEquals("https://music.example:8443", PairingCode.address("Music.example:8443").uri().toString());
     }
 
     @Test public void joinsACodeThatFillsSeveralLines() throws Exception {
         String code = code();
         String pasted = " " + code.substring(0, 80) + "\r\n" + code.substring(80, 160) + "\u00a0\n  " + code.substring(160) + "\n";
-        assertEquals(PIN, PairingCode.read(ORIGIN, pasted).pin);
+        assertEquals(PIN, PairingCode.code(pasted).pin);
     }
 
     @Test public void refusesOtherAddresses() {
@@ -99,14 +99,8 @@ public final class PairingCodeTest {
         refused(Problem.CODE, ORIGIN, Base64.getUrlEncoder().withoutPadding().encodeToString(invalidUtf8));
     }
 
-    @Test public void refusesTheAddressOfAnotherPlayer() {
-        refused(Problem.MISMATCH, "https://192.168.1.21:8443", code());
-        refused(Problem.MISMATCH, "https://192.168.1.20:8444", code());
-        refused(Problem.MISMATCH, "https://192.168.1.20", code());
-    }
-
     @Test public void showsNoSecretAsText() throws Exception {
-        String text = PairingCode.read(ORIGIN, code()).toString();
+        String text = PairingCode.code(code()).toString();
         assertFalse(text.contains(GRANT) || text.contains(PIN) || text.contains("192.168"));
     }
 }

@@ -16,7 +16,7 @@ final class Start {
         SEARCH,
         /** How to get a code from the chosen Cassist. */
         STEPS,
-        ADDRESS, PASTE,
+        ADDRESS, SCAN, PASTE,
         /** Which Cassist the code is from. The button there pairs. */
         CONFIRM,
         NEW
@@ -28,13 +28,20 @@ final class Start {
         ANOTHER
     }
 
-    /** @param id the key that it announced, or null for a typed address */
-    record Chosen(String name, LocalOrigin origin, String id) {
+    /**
+     * @param id     the key that it announced, or null for a typed address
+     * @param origin where it answered, or what was typed. Null: not known, or not yet
+     * @param answer null while it is being tried
+     */
+    record Chosen(String name, String id, LocalOrigin origin, Knock.Answer answer) {
         boolean fits(PairingCode code) { return id != null ? id.equals(code.pin) : origin.uri().equals(code.origin.uri()); }
     }
 
     private final Nearby nearby;
-    private final Consumer<String> pair;
+    private final Knock knock;
+    private Offer offer;
+    private Nearby.Ways ways;
+    private final Consumer<PairingCode> pair;
     private final Runnable changed;
     private final ArrayDeque<Page> before = new ArrayDeque<>();
     /** Names of those that were found, by their key: only words, no proof. */
@@ -43,11 +50,12 @@ final class Start {
     private boolean visible, looking;
     private Chosen chosen;
     private PairingCode read;
-    private String text = "";
     private Problem problem;
+    private boolean why;
 
-    /** <code>pair</code> gets the whole code, once for each tap. */
-    Start(Nearby.Ears ears, PlayerRuntime.Later later, Consumer<String> pair, Runnable changed) {
+    /** <code>pair</code> gets the code, once for each tap. */
+    Start(Nearby.Ears ears, Knock knock, PlayerRuntime.Later later, Consumer<PairingCode> pair, Runnable changed) {
+        this.knock = knock;
         this.pair = pair;
         this.changed = changed;
         nearby = new Nearby(ears, later, () -> {
@@ -68,8 +76,29 @@ final class Start {
 
     /** The search costs power and speaks in the network, so it runs only while its page is seen. */
     void visible(boolean now) {
+        if (now == visible) return;
         visible = now;
         look();
+        ask();
+    }
+
+    /** Finds out where the chosen one answers, only while its page is seen. */
+    private void ask() {
+        if (!visible || page != Page.STEPS || chosen == null || chosen.answer() != null) { knock.stop(); return; }
+        var asked = chosen;
+        knock.start(asked.id(), offer.at(), ways, ended -> {
+            if (chosen != asked) return;
+            chosen = new Chosen(asked.name(), asked.id(), ended.place(), ended.answer());
+            changed.run();
+        });
+    }
+
+    /** After it did not answer. */
+    void askAgain() {
+        if (page != Page.STEPS || chosen == null || chosen.id() == null) return;
+        chosen = new Chosen(chosen.name(), chosen.id(), null, null);
+        ask();
+        changed.run();
     }
 
     private void look() {
@@ -87,9 +116,11 @@ final class Start {
 
     private void to(Page next) {
         problem = null;
+        why = false;
         if (next != page) before.push(page);
         page = next;
         look();
+        ask();
         changed.run();
     }
 
@@ -101,14 +132,16 @@ final class Start {
     }
 
     void choose(Offer offer) {
-        chosen = new Chosen(offer.name(), offer.origin(), offer.id());
+        this.offer = offer;
+        ways = nearby.ways(); // Before the search ends with its page.
+        chosen = new Chosen(offer.name(), offer.id(), null, null);
         to(Page.STEPS);
     }
 
     void typed(String address) {
         try {
             var origin = PairingCode.address(address);
-            chosen = new Chosen(origin.host(), origin, null);
+            chosen = new Chosen(origin.host(), null, origin, Knock.Answer.NONE);
             to(Page.STEPS);
         } catch (PairingCode.Invalid invalid) { wrong(Problem.ADDRESS); }
     }
@@ -118,8 +151,8 @@ final class Start {
         PairingCode code;
         try { code = PairingCode.code(next); }
         catch (PairingCode.Invalid invalid) { forget(); wrong(Problem.CODE); return; }
+        if (page == Page.SCAN) back(); // The camera is not needed any more, also not for the way back.
         read = code;
-        text = next;
         if (chosen == null || chosen.fits(code)) to(Page.CONFIRM);
         else wrong(Problem.ANOTHER);
     }
@@ -137,7 +170,7 @@ final class Start {
         wrong(null);
     }
 
-    void confirm() { if (page == Page.CONFIRM && read != null) pair.accept(text); }
+    void confirm() { if (page == Page.CONFIRM && read != null) pair.accept(read); }
 
     /** After an attempt that can never work again with this code. Back to where a new one is asked for. */
     void codeIsGone() {
@@ -145,7 +178,11 @@ final class Start {
     }
 
     private void wrong(Problem next) { problem = next; changed.run(); }
-    private void forget() { read = null; text = ""; }
+    private void forget() { read = null; }
+
+    /** Whether the long text about the warning of the browser is open. */
+    boolean why() { return why; }
+    void why(boolean open) { why = open; changed.run(); }
 
     boolean canGoBack() { return !before.isEmpty(); }
 
@@ -154,8 +191,10 @@ final class Start {
         if (page == Page.CONFIRM) forget();
         page = before.pop();
         problem = null;
+        why = false;
         if (page == Page.SEARCH) chosen = null;
         look();
+        ask();
         changed.run();
     }
 
@@ -165,9 +204,11 @@ final class Start {
         names.clear();
         page = Page.SEARCH;
         problem = null;
+        why = false;
         chosen = null;
         forget();
         look();
+        ask();
         changed.run();
     }
 

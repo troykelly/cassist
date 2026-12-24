@@ -1,6 +1,8 @@
 package app.cassist.android;
 
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -16,7 +18,12 @@ final class Nearby {
         void start(Heard heard);
         /** Nothing is heard any more after this. */
         void stop();
+        /** How to reach the networks in which it hears now. Asked before {@link #stop}. */
+        Ways ways();
     }
+
+    /** One way to each of these that lies in a network of this phone itself, and none to any other. */
+    interface Ways { Map<LocalOrigin, DirectLocalSession.Binding> to(Collection<LocalOrigin> places); }
 
     interface Heard {
         /** Whether the phone is in a Wi-Fi or Ethernet network. The answer comes at once, and with each change. */
@@ -89,10 +96,14 @@ final class Nearby {
         return !network ? State.NO_NETWORK : !offers.isEmpty() ? State.FOUND : waited ? State.NONE : State.LOOKING;
     }
 
-    /** By name, so that a row keeps its place while others come. */
+    /** One for each Cassist, by name, so that a row keeps its place while others come. */
     List<Offer> offers() {
-        return offers.values().stream().sorted(Comparator.comparing(Offer::name, String.CASE_INSENSITIVE_ORDER).thenComparing(Offer::service)).toList();
+        var each = new HashMap<String, Offer>();
+        for (var one : offers.values()) each.merge(one.id(), one, Offer::and);
+        return each.values().stream().sorted(Comparator.comparing(Offer::name, String.CASE_INSENSITIVE_ORDER).thenComparing(Offer::id)).toList();
     }
 
-    boolean nameTwice(Offer offer) { return offers.values().stream().filter(offer::sameName).count() > 1; }
+    boolean nameTwice(Offer offer) { return offers().stream().filter(offer::sameName).count() > 1; }
+
+    Ways ways() { return ears.ways(); }
 }

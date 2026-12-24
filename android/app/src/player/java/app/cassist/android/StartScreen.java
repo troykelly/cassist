@@ -1,0 +1,298 @@
+package app.cassist.android;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.provider.Settings;
+import android.text.Editable;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.TextWatcher;
+import android.text.style.ImageSpan;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/** The pages from the search to the pairing. {@link Start} says which one, and what is true; nothing is decided here. */
+final class StartScreen {
+    private final Activity activity;
+    private final Home home;
+    private final Start start;
+    private final boolean secret;
+    private final ScrollView form;
+    private final ViewGroup content;
+    private Start.Page shown;
+    private List<Object> rows;
+    private Sheet sheet;
+    private Object sheetFor;
+    private View tapped;
+
+    StartScreen(Activity activity, Home home, boolean secret) {
+        this.activity = activity;
+        this.home = home;
+        this.secret = secret;
+        start = home.start();
+        form = activity.findViewById(R.id.form);
+        content = activity.findViewById(R.id.content);
+        activity.findViewById(R.id.back).setOnClickListener(v -> home.back());
+    }
+
+    /** The window is going, or another screen comes. */
+    void leave() {
+        if (sheet != null) sheet.close();
+        sheet = null;
+    }
+
+    void show() {
+        if (shown != start.page()) open();
+        switch (start.page()) {
+            case SEARCH -> search();
+            case STEPS -> steps();
+            case ADDRESS -> error(start.problem() == Start.Problem.ADDRESS ? R.string.address_wrong : 0, R.id.address);
+            case PASTE -> error(start.problem() == Start.Problem.CODE ? R.string.paste_wrong : 0, R.id.code);
+            case CONFIRM -> confirm();
+            case SCAN, NEW -> { }
+        }
+        sheet();
+    }
+
+    private void open() {
+        shown = start.page();
+        rows = null;
+        content.removeAllViews();
+        LayoutInflater.from(activity).inflate(switch (shown) {
+            case SEARCH -> R.layout.start_search;
+            case STEPS, SCAN -> R.layout.start_steps;
+            case ADDRESS -> R.layout.start_address;
+            case PASTE -> R.layout.start_paste;
+            case CONFIRM -> R.layout.start_confirm;
+            case NEW -> R.layout.start_new;
+        }, content, true);
+        form.scrollTo(0, 0);
+        activity.findViewById(R.id.back).setVisibility(home.canGoBack() ? View.VISIBLE : View.GONE);
+        String title = switch (shown) {
+            case SEARCH, SCAN -> activity.getString(R.string.app_name);
+            case STEPS -> activity.getString(R.string.steps_title, start.chosen() == null ? activity.getString(R.string.app_name) : start.chosen().name());
+            case ADDRESS -> activity.getString(R.string.address_title);
+            case PASTE -> activity.getString(R.string.paste_title);
+            case CONFIRM -> activity.getString(R.string.confirm_title);
+            case NEW -> activity.getString(R.string.new_title);
+        };
+        activity.<TextView>findViewById(R.id.title).setText(title);
+        form.setAccessibilityPaneTitle(title);
+        click(R.id.fresh, () -> start.open(Start.Page.NEW));
+        click(R.id.paste, () -> start.open(Start.Page.PASTE));
+        click(R.id.why, () -> start.why(true));
+        click(R.id.scan, () -> start.open(Start.Page.PASTE)); // Until the camera is there, the page shows no such button.
+        if (activity.findViewById(R.id.scan) != null) activity.findViewById(R.id.scan).setVisibility(View.GONE);
+        switch (shown) {
+            case SEARCH -> {
+                activity.findViewById(R.id.brand_mark).setVisibility(activity.getResources().getConfiguration().fontScale > 1.5f ? View.GONE : View.VISIBLE);
+                icon(R.id.type, R.drawable.ic_edit);
+                click(R.id.type, () -> start.open(Start.Page.ADDRESS));
+                click(R.id.again, start::lookAgain);
+                click(R.id.wifi, this::wifi);
+            }
+            case NEW -> {
+                click(R.id.simulation, () -> home.go(Home.Page.SIMULATION));
+                click(R.id.privacy, () -> home.go(Home.Page.PRIVACY));
+            }
+            case ADDRESS -> field(R.id.address, () -> start.typed(text(R.id.address)));
+            case PASTE -> {
+                field(R.id.code, () -> start.code(text(R.id.code)));
+                click(R.id.from_clipboard, this::paste);
+            }
+            case CONFIRM -> {
+                activity.<TextView>findViewById(R.id.offer_name).setText(start.name());
+                activity.<TextView>findViewById(R.id.offer_number).setText(start.read().origin.host());
+                activity.<EditText>findViewById(R.id.phone_name).setText(home.phone);
+                watch(R.id.phone_name, () -> home.phone = text(R.id.phone_name));
+                click(R.id.submit, start::confirm);
+                click(R.id.cancel, home::back);
+            }
+            case STEPS, SCAN -> { }
+        }
+    }
+
+    private void click(int id, Runnable action) {
+        View view = activity.findViewById(id);
+        if (view != null) view.setOnClickListener(v -> { tapped = v; action.run(); });
+    }
+
+    private String text(int field) { return activity.<EditText>findViewById(field).getText().toString(); }
+
+    private void watch(int field, Runnable changed) {
+        activity.<EditText>findViewById(field).addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable text) { changed.run(); }
+        });
+    }
+
+    private void field(int id, Runnable submit) {
+        var button = activity.findViewById(R.id.submit);
+        Runnable filled = () -> button.setEnabled(!text(id).isBlank());
+        filled.run();
+        watch(id, filled);
+        click(R.id.submit, submit);
+        activity.<EditText>findViewById(id).setOnEditorActionListener((v, action, event) -> { if (button.isEnabled()) submit.run(); return true; });
+    }
+
+    /** Only after a tap, so that Android's own note about the clipboard surprises nobody. */
+    private void paste() {
+        var clip = activity.getSystemService(ClipboardManager.class).getPrimaryClip();
+        if (clip != null && clip.getItemCount() > 0) activity.<EditText>findViewById(R.id.code).setText(clip.getItemAt(0).coerceToText(activity));
+    }
+
+    private void wifi() {
+        try { activity.startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); }
+        catch (ActivityNotFoundException none) { activity.startActivity(new Intent(Settings.ACTION_SETTINGS)); }
+    }
+
+    /** An icon in the line of the words, so that both stand in the middle together. */
+    private void icon(int id, int drawable) {
+        Button button = activity.findViewById(id);
+        var image = Objects.requireNonNull(activity.getDrawable(drawable)).mutate();
+        int size = (int) (button.getTextSize() * 1.3f);
+        image.setBounds(0, 0, size, size);
+        image.setTint(button.getCurrentTextColor());
+        var words = new SpannableString("\u2060  " + button.getText());
+        words.setSpan(new ImageSpan(image, ImageSpan.ALIGN_CENTER), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        button.setContentDescription(button.getText());
+        button.setText(words);
+    }
+
+    private void visible(int id, boolean now) { activity.findViewById(id).setVisibility(now ? View.VISIBLE : View.GONE); }
+
+    private void search() {
+        var nearby = start.nearby();
+        var state = nearby.state();
+        visible(R.id.no_wifi, state == Nearby.State.NO_NETWORK);
+        visible(R.id.none, state == Nearby.State.NONE);
+        visible(R.id.looking, state == Nearby.State.LOOKING);
+        TextView title = activity.findViewById(R.id.near_title);
+        boolean titled = state == Nearby.State.LOOKING || state == Nearby.State.FOUND;
+        visible(R.id.near_title, titled);
+        int words = state == Nearby.State.FOUND ? R.string.start_found : R.string.start_near;
+        if (titled && !activity.getString(words).contentEquals(title.getText())) title.setText(words);
+        var next = new ArrayList<Object>();
+        for (var offer : nearby.offers()) next.add(List.of(offer.id(), offer.name(), nearby.nameTwice(offer)));
+        if (next.equals(rows)) return; // Nothing moves under a finger without a reason.
+        rows = next;
+        ViewGroup list = activity.findViewById(R.id.offers);
+        list.removeAllViews();
+        boolean big = activity.getResources().getConfiguration().fontScale > 1.5f;
+        for (var offer : nearby.offers()) {
+            LinearLayout row = (LinearLayout) LayoutInflater.from(activity).inflate(R.layout.start_offer, list, false);
+            row.<TextView>findViewById(R.id.offer_name).setText(offer.name());
+            row.findViewById(R.id.offer_twice).setVisibility(nearby.nameTwice(offer) ? View.VISIBLE : View.GONE);
+            var pair = row.<Button>findViewById(R.id.offer_pair);
+            pair.setContentDescription(activity.getString(R.string.start_pair_with, offer.name()));
+            pair.setOnClickListener(v -> start.choose(offer));
+            if (big) { // The button below the words, over the whole width.
+                row.setOrientation(LinearLayout.VERTICAL);
+                full(row.findViewById(R.id.offer_words), 0);
+                full(pair, (int) (10 * activity.getResources().getDisplayMetrics().density));
+            }
+            list.addView(row);
+        }
+    }
+
+    private static void full(View view, int top) {
+        var place = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        place.topMargin = top;
+        view.setLayoutParams(place);
+    }
+
+    private void steps() {
+        var chosen = start.chosen();
+        if (chosen == null) return;
+        boolean known = chosen.origin() != null;
+        visible(R.id.steps_known, known);
+        visible(R.id.steps_checking, !known && chosen.answer() == null);
+        visible(R.id.steps_silent, !known && chosen.answer() != null);
+        if (known) activity.<TextView>findViewById(R.id.page_address).setText(chosen.origin().uri().toString());
+        if (!known && chosen.answer() != null) {
+            TextView words = activity.findViewById(R.id.steps_silent_text);
+            int text = chosen.answer() == Knock.Answer.DATES ? R.string.steps_dates : R.string.steps_silent;
+            if (!activity.getString(text).contentEquals(words.getText())) words.setText(text);
+            click(R.id.steps_again, start::askAgain);
+            click(R.id.steps_type, () -> start.open(Start.Page.ADDRESS));
+        }
+    }
+
+    private void error(int text, int field) {
+        TextView view = activity.findViewById(R.id.field_error);
+        view.setVisibility(text == 0 ? View.GONE : View.VISIBLE);
+        view.setText(text == 0 ? null : activity.getString(text)); // The same words after another try are spoken again.
+        if (text != 0) activity.findViewById(field).requestFocus();
+    }
+
+    private void confirm() {
+        boolean busy = home.pairing();
+        activity.findViewById(R.id.submit).setEnabled(!busy);
+        activity.findViewById(R.id.phone_name).setEnabled(!busy);
+        visible(R.id.progress, busy);
+    }
+
+    // What rises from below
+
+    private void sheet() {
+        Object wanted = start.why() ? "why" : start.problem() == Start.Problem.ANOTHER ? start.read() : !home.pairing() && home.problem != null
+                && home.problem != PairingFlow.Outcome.CANCELLED ? home.problem : null;
+        if (Objects.equals(wanted, sheetFor)) return;
+        if (sheet != null) sheet.close();
+        sheet = null;
+        sheetFor = wanted;
+        if (wanted == null) return;
+        sheet = start.why() ? why() : wanted instanceof PairingCode ? another() : problem(home.problem);
+        sheet.show(secret);
+    }
+
+    private CharSequence words(int id, Object... values) { return values.length == 0 ? activity.getText(id) : activity.getString(id, values); }
+
+    private Sheet why() {
+        var chosen = start.chosen();
+        return new Sheet(activity, tapped, words(R.string.browser_title), chosen == null || chosen.origin() == null ? words(R.string.browser_text_new)
+                : words(R.string.browser_text, chosen.origin().uri()), () -> start.why(false)).out(words(R.string.close));
+    }
+
+    private Sheet another() {
+        var chosen = start.chosen();
+        String mine = chosen.origin() == null || chosen.name().equals(chosen.origin().host()) ? chosen.name()
+                : activity.getString(R.string.another_named, chosen.name(), chosen.origin().host());
+        String host = start.read().origin.host();
+        String its = start.name().equals(host) ? host : activity.getString(R.string.another_named, start.name(), host);
+        return new Sheet(activity, tapped, words(R.string.another_title), words(R.string.another_text, mine, its), start::understood)
+                .primary(words(R.string.another_scan), start::understood)
+                .other(words(R.string.another_pair, start.name()), start::takeAnother).out(words(R.string.cancel));
+    }
+
+    private Sheet problem(PairingFlow.Outcome outcome) {
+        var code = start.read();
+        String name = code == null ? "" : start.name(), host = code == null ? "" : code.origin.host();
+        return switch (outcome) {
+            case CODE_REFUSED, SENT_BEFORE -> sheet(R.string.refused_title, words(R.string.refused_text)).out(words(R.string.close));
+            case CANNOT_REACH, NO_LOCAL_NETWORK -> new Sheet(activity, tapped, words(R.string.unreached_title, name), words(R.string.unreached_text, host), home::understood)
+                    .primary(words(R.string.try_again), start::confirm).other(words(R.string.start_wifi_settings), this::wifi).out(words(R.string.cancel));
+            case NOT_CONFIRMED -> sheet(R.string.unproven_title, words(R.string.unproven_text, host)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
+            case UPDATE_NEEDED -> sheet(R.string.old_title, words(R.string.old_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
+            case OTHER_PLAYER -> sheet(R.string.other_title, words(R.string.other_text)).out(words(R.string.close));
+            case NOT_SAVED -> sheet(R.string.unsaved_title, words(R.string.unsaved_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
+            case STORE_UNAVAILABLE -> sheet(R.string.unreadable_title, words(R.string.store_unavailable_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
+            case UNREADABLE -> sheet(R.string.unreadable_title, words(R.string.unreadable_text)).out(words(R.string.close));
+            case PAIRED, PAIRED_AGAIN, CANCELLED, UNCERTAIN -> throw new IllegalArgumentException("Not a sheet");
+        };
+    }
+
+    private Sheet sheet(int title, CharSequence text) { return new Sheet(activity, tapped, words(title), text, home::understood); }
+}

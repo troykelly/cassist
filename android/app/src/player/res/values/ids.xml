@@ -2,4 +2,5 @@
 <resources>
     <item name="address" type="id" />
     <item name="code" type="id" />
+    <item name="phone_name" type="id" />
 </resources>

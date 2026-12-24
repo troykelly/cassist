@@ -24,6 +24,7 @@ public final class NearbyTest {
         int stops;
         @Override public void start(Nearby.Heard next) { heard = next; }
         @Override public void stop() { stops++; }
+        @Override public Nearby.Ways ways() { return places -> Map.of(); }
     }
 
     private final Fed ears = new Fed();
@@ -67,16 +68,48 @@ public final class NearbyTest {
             int wanted = expected.startsWith("offer both") ? 2 : expected.startsWith("offer") || expected.startsWith("no token") ? 1 : 0;
             assertEquals(what, wanted, offers.size());
             if (expected.startsWith("remove")) assertEquals(what, 1, seen);
-            if (expected.contains("192.168.77.20")) assertEquals(what, "https://192.168.77.20:8443", offers.get(0).origin().uri().toString());
+            if (expected.contains("192.168.77.20")) assertTrue(what, places(offers.get(0)).contains("https://192.168.77.20:8443"));
         }
     }
 
-    @Test public void theAddressIsAlwaysTheSameOne() throws Exception {
-        for (var order : List.of(new String[]{"192.168.7.9", "10.0.0.3", "fd00::1"}, new String[]{"fd00::1", "10.0.0.3", "192.168.7.9"}))
-            assertEquals("10.0.0.3", offer("a", order).number());
-        assertEquals("https://[fd00::1:0:0:9]:8443", offer("a", "fd00::1:0:0:9").origin().uri().toString());
-        assertEquals("https://10.0.0.3", Offer.of("a", List.of(InetAddress.getByName("10.0.0.3")), 443,
-                Map.of("txtvers", bytes("1"), "ID", bytes(ID), "protovers", bytes("1"))).origin().uri().toString());
+    private static List<String> places(Offer offer) { return offer.at().stream().map(one -> one.uri().toString()).toList(); }
+
+    @Test public void onlyAddressesOfHomesAreKept() throws Exception {
+        assertEquals(List.of("https://192.168.7.9:8443", "https://[fd00::1:0:0:9]:8443", "https://10.0.0.3:8443"),
+                places(offer("a", "192.168.7.9", "fe80::1", "fd00::1:0:0:9", "1.1.1.1", "10.0.0.3")));
+        assertEquals(List.of("https://10.0.0.3"), places(Offer.of("a", List.of(InetAddress.getByName("10.0.0.3")), 443,
+                Map.of("txtvers", bytes("1"), "ID", bytes(ID), "protovers", bytes("1")))));
+    }
+
+    /** <code>lists</code> of api/app-wire/found-address.examples.json. */
+    @Test public void theSharedLists() throws Exception {
+        var shared = WatchJson.parse(Files.readString(Paths.get("../../api/app-wire/found-address.examples.json")));
+        var keys = WatchJson.obj(shared.get("keys"));
+        var lists = WatchJson.list(shared.get("lists"), 100);
+        assertTrue(lists.size() >= 2);
+        for (Object one : lists) {
+            var example = WatchJson.obj(one);
+            nearby.start();
+            int number = 0;
+            for (Object said : WatchJson.list(example.get("announcements"), 10)) {
+                var announcement = WatchJson.obj(said);
+                var addresses = new ArrayList<InetAddress>();
+                for (Object address : WatchJson.list(announcement.get("addresses"), 50)) addresses.add(InetAddress.getByName((String) address));
+                String name = (String) announcement.get("name");
+                // In a network, a second one gets a number behind its name.
+                ears.heard.says(name + " (" + ++number + ")", new Offer((String) keys.get(announcement.get("id")), name, offer(name, addresses.stream()
+                        .map(InetAddress::getHostAddress).toArray(String[]::new)).at()));
+            }
+            var expected = WatchJson.list(example.get("expected"), 10);
+            assertEquals(expected.size(), nearby.offers().size());
+            for (int i = 0; i < expected.size(); i++) {
+                var row = WatchJson.obj(expected.get(i));
+                var offer = nearby.offers().get(i);
+                assertEquals(keys.get(row.get("id")), offer.id());
+                assertEquals(row.get("name"), offer.name());
+                assertEquals(row.get("sameName"), nearby.nameTwice(offer));
+            }
+        }
     }
 
     @Test public void aNameFromOutsideCannotPlayTricks() throws Exception {
@@ -91,9 +124,11 @@ public final class NearbyTest {
 
     @Test public void twoWithOneNameAreMarked() throws Exception {
         nearby.start();
-        ears.heard.says("Synthetic house", offer("Synthetic house", "10.0.0.1"));
-        ears.heard.says("Synthetic studio", offer("Synthetic studio", "10.0.0.2"));
-        ears.heard.says("synthetic house (2)", offer("synthetic house (2)", "10.0.0.3"));
+        String[] names = {"Synthetic house", "Synthetic studio", "synthetic house (2)"};
+        for (int i = 0; i < 3; i++) {
+            var one = offer(names[i], "10.0.0." + (i + 1));
+            ears.heard.says(names[i], new Offer("" + i, one.name(), one.at()));
+        }
         assertEquals(List.of("Synthetic house", "synthetic house (2)", "Synthetic studio"), nearby.offers().stream().map(Offer::name).toList());
         assertEquals(List.of(true, true, false), nearby.offers().stream().map(nearby::nameTwice).toList());
     }
@@ -151,10 +186,10 @@ public final class NearbyTest {
 
     @Test public void oneDeviceCannotFillThePhone() throws Exception {
         nearby.start();
-        for (int i = 0; i < 100; i++) ears.heard.says("n" + i, offer("n" + i, "10.0.0.1"));
+        for (int i = 0; i < 100; i++) ears.heard.says("n" + i, new Offer("" + i, "n" + i, offer("a", "10.0.0.1").at()));
         assertEquals(Nearby.MOST, nearby.offers().size());
-        ears.heard.says("n0", offer("n0", "10.0.0.9"));
-        assertEquals("a known one can still change", "10.0.0.9", nearby.offers().get(0).number());
-        assertFalse(nearby.offers().stream().anyMatch(one -> one.service().equals("n99")));
+        ears.heard.says("n0", new Offer("0", "n0", offer("a", "10.0.0.9").at()));
+        assertEquals("a known one can still change", List.of("https://10.0.0.9:8443"), places(nearby.offers().get(0)));
+        assertFalse(nearby.offers().stream().anyMatch(one -> one.name().equals("n99")));
     }
 }

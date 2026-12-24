@@ -15,6 +15,8 @@ final class LocalOrigin {
 
     URI uri() { return uri; }
     String host() { return uri.getHost(); }
+    /** Null if the host is a name. */
+    InetAddress literal() { return literal; }
     String authority() { return uri.getRawAuthority(); }
     int port() { return uri.getPort() == -1 ? 443 : uri.getPort(); }
 

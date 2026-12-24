@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Board 100, and below it what must be reachable without a Cassist. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/circle_tint"
+            android:gravity="center"
+            android:text="@string/step_1"
+            android:textColor="@color/accent"
+            android:textSize="14dp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/new_install" />
+
+            <TextView
+                android:id="@+id/get"
+                style="@style/Body.Strong"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/card_tint"
+                android:padding="12dp"
+                android:textDirection="ltr"
+                android:text="@string/new_get"
+                android:minHeight="48dp"
+                android:textIsSelectable="true" />
+
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/circle_tint"
+            android:gravity="center"
+            android:text="@string/step_2"
+            android:textColor="@color/accent"
+            android:textSize="14dp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/new_code" />
+
+            <TextView
+                style="@style/Body.Small"
+                android:text="@string/new_code_once" />
+
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/circle_tint"
+            android:gravity="center"
+            android:text="@string/step_3"
+            android:textColor="@color/accent"
+            android:textSize="14dp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/new_open" />
+
+            <TextView
+                style="@style/Body"
+                android:layout_marginTop="10dp"
+                android:text="@string/browser_if_new" />
+
+            <Button
+                android:id="@+id/why"
+                style="@style/Pill.Quiet"
+                android:layout_width="wrap_content"
+                android:layout_marginStart="-16dp"
+                android:layout_marginTop="0dp"
+                android:text="@string/browser_why" />
+
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/circle_tint"
+            android:gravity="center"
+            android:text="@string/step_4"
+            android:textColor="@color/accent"
+            android:textSize="14dp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/new_add" />
+
+        </LinearLayout>
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/scan"
+        style="@style/Pill.Primary"
+        android:layout_marginTop="20dp"
+        android:text="@string/start_scan" />
+
+    <Button
+        android:id="@+id/paste"
+        style="@style/Pill"
+        android:text="@string/start_paste" />
+
+    <TextView
+        style="@style/Section"
+        android:text="@string/new_owner" />
+
+    <TextView
+        style="@style/Body"
+        android:text="@string/new_owner_text" />
+
+    <TextView
+        style="@style/Body"
+        android:layout_marginTop="10dp"
+        android:background="@drawable/card_tint"
+        android:fontFamily="monospace"
+        android:padding="12dp"
+        android:text="@string/new_command"
+        android:textDirection="ltr"
+        android:minHeight="48dp"
+        android:textIsSelectable="true" />
+
+    <TextView
+        style="@style/Section"
+        android:text="@string/new_more" />
+
+    <Button
+        android:id="@+id/simulation"
+        style="@style/Pill"
+        android:layout_marginTop="0dp"
+        android:text="@string/simulation_open" />
+
+    <Button
+        android:id="@+id/privacy"
+        style="@style/Pill"
+        android:text="@string/privacy_title" />
+</LinearLayout>

@@ -14,7 +14,7 @@ import java.util.Locale;
  * the input, because the code is a secret for as long as it works.
  */
 final class PairingCode {
-    enum Problem { ADDRESS, CODE, MISMATCH }
+    enum Problem { ADDRESS, CODE }
 
     static final class Invalid extends Exception {
         private static final long serialVersionUID = 1L;
@@ -41,14 +41,6 @@ final class PairingCode {
         this.origin = origin;
         this.pin = pin;
         this.mark = mark;
-    }
-
-    /** The address must be the one in the code, so that a mistake in either is found here. */
-    static PairingCode read(String address, String code) throws Invalid {
-        LocalOrigin typed = address(address);
-        PairingCode result = code(code);
-        if (!typed.uri().equals(result.origin.uri())) throw new Invalid(Problem.MISMATCH);
-        return result;
     }
 
     /** Accepts what the player prints, also without the scheme or with a capital letter. */

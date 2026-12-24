@@ -15,4 +15,8 @@
     <color name="warning">#7A4A00</color>
     <color name="ripple">#334E8178</color>
     <color name="error">#902A24</color>
+    <!-- Of the boards for the router (design gate 1). -->
+    <color name="now">#D6EAE3</color>
+    <color name="alert">#FBE9CC</color>
+    <color name="dead">#ECEFEB</color>
 </resources>

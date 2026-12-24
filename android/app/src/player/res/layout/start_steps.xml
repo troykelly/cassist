@@ -1,0 +1,180 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Board 91. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/circle_tint"
+            android:gravity="center"
+            android:text="@string/step_1"
+            android:textColor="@color/accent"
+            android:textSize="14dp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/steps_open" />
+
+            <TextView
+                android:id="@+id/steps_checking"
+                style="@style/Body.Strong"
+                android:layout_marginTop="10dp"
+                android:accessibilityLiveRegion="polite"
+                android:background="@drawable/card_tint"
+                android:padding="12dp"
+                android:text="@string/steps_checking"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:id="@+id/steps_silent"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/card_alert"
+                android:orientation="vertical"
+                android:padding="12dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/steps_silent_text"
+                    style="@style/Body"
+                    android:accessibilityLiveRegion="polite" />
+
+                <Button
+                    android:id="@+id/steps_again"
+                    style="@style/Pill"
+                    android:text="@string/try_again" />
+
+                <Button
+                    android:id="@+id/steps_type"
+                    style="@style/Pill.Quiet"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/start_type" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/steps_known"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/page_address"
+                    style="@style/Body.Strong"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/card_tint"
+                    android:padding="12dp"
+                    android:textDirection="ltr"
+                    android:minHeight="48dp"
+                    android:textIsSelectable="true" />
+
+                <TextView
+                    style="@style/Body"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/browser_if" />
+
+                <Button
+                    android:id="@+id/why"
+                    style="@style/Pill.Quiet"
+                    android:layout_width="wrap_content"
+                    android:layout_marginStart="-16dp"
+                    android:layout_marginTop="0dp"
+                    android:text="@string/browser_why" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/circle_tint"
+            android:gravity="center"
+            android:text="@string/step_2"
+            android:textColor="@color/accent"
+            android:textSize="14dp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/steps_add" />
+
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_marginEnd="12dp"
+            android:background="@drawable/circle_tint"
+            android:gravity="center"
+            android:text="@string/step_3"
+            android:textColor="@color/accent"
+            android:textSize="14dp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Body"
+                android:text="@string/steps_scan" />
+
+        </LinearLayout>
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/scan"
+        style="@style/Pill.Primary"
+        android:layout_marginTop="20dp"
+        android:text="@string/start_scan" />
+
+    <Button
+        android:id="@+id/paste"
+        style="@style/Pill"
+        android:text="@string/start_paste" />
+
+    <Button
+        android:id="@+id/fresh"
+        style="@style/Pill.Quiet"
+        android:layout_marginTop="16dp"
+        android:text="@string/start_new" />
+</LinearLayout>
