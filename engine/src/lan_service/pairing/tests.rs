@@ -21,7 +21,7 @@ use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 /// the same when the service restarts.
 pub(in crate::lan_service) struct Fixture {
     path: PathBuf,
-    listener: TcpListener,
+    pub(in crate::lan_service) listener: TcpListener,
     leaf: CertificateDer<'static>,
     key: Vec<u8>,
 }
@@ -1374,7 +1374,7 @@ const HEALTHY: PairingHealth = PairingHealth {
 };
 
 /// The health once no save runs any more.
-fn settled(service: &LocalService) -> PairingHealth {
+pub(in crate::lan_service) fn settled(service: &LocalService) -> PairingHealth {
     wait_for("all saves", || {
         service.pairing_health().unwrap().waiting == 0
     });

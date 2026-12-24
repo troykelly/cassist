@@ -2301,3 +2301,19 @@ fn a_removed_device_stays_removed_at_another_address() {
         .await;
     });
 }
+
+/// The id of the user comes from outside, and must not write a line of its own.
+#[test]
+fn the_log_names_a_user_only_in_the_form_that_an_id_has() {
+    let known = "0123456789abcdef0123456789abcdef";
+    let home = Home::new();
+    let log = Log::start(home.said.clone());
+    let long = "a".repeat(65);
+    for user in [known, "", "a\nlan_failed", "name", &long] {
+        log.setup_code(AccessReason::Lost, user);
+    }
+    block_on(log.flush());
+    let line = |user| format!("setup_code_made: home_assistant, lost, user {user}");
+    let expected = [known, "unknown", "unknown", "unknown", "unknown"].map(line);
+    assert_eq!(home.said.lines(), expected);
+}

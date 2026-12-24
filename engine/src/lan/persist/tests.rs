@@ -153,8 +153,8 @@ const FAULTS: [Fault; 6] = [
 /// Splits every file here into several reads and writes.
 const SHORT: usize = 300;
 const GOLDEN: &str = concat!(
-    r#"{"version":3,"checksum":"7d3dbf37b875e0739c1b016a68eae9fb"#,
-    r#"327badbf57af090a5d2683ef2fdbc138","#,
+    r#"{"version":3,"checksum":"2197ba10ae48c26c3c27201bfc020f3b"#,
+    r#"8d19d8927a4da48405436a0816be5850","#,
     r#""body":{"origin":"https://engine.example:8443","#,
     r#""pin":"0707070707070707070707070707070707070707070707070707070707070707","#,
     r#""wallHighWater":10,"nextNumber":100,"everPaired":true,"records":["#,
@@ -162,7 +162,7 @@ const GOLDEN: &str = concat!(
     r#""controllerId":"AQEBAQEBAQEBAQEBAQEBAQ","grantId":"ZWVlZWVlZWVlZWVlZWVlZQ","#,
     r#""tokenDigest":"ababababababababababababababababababababababababababababababab01","#,
     r#""right":"control","outputs":"all","browserAt":null,"claims":"home_assistant","#,
-    r#""codeFrom":"engine","used":true,"pairedAt":501,"expiresAt":1001}]}}"#,
+    r#""codeFrom":"engine","used":true,"movedAt":null,"pairedAt":501,"expiresAt":1001}]}}"#,
     "\n"
 );
 /// A complete file of version 2. Only our own trials ever wrote one.
@@ -919,6 +919,25 @@ fn a_refused_file_is_reported_and_left_alone() {
         (
             "nothing about claims",
             body(r#""claims":"home_assistant","#, ""),
+            Error::Damaged,
+        ),
+        (
+            "a move, which this version does not know",
+            body(r#""movedAt":null"#, r#""movedAt":600"#),
+            Error::Damaged,
+        ),
+        (
+            "nothing about a move",
+            body(r#""movedAt":null,"#, ""),
+            Error::Damaged,
+        ),
+        (
+            "somebody was paired, but no number was given out",
+            sealed(
+                &golden_body()
+                    .replace(entry, "")
+                    .replace(r#""nextNumber":100"#, r#""nextNumber":1"#),
+            ),
             Error::Damaged,
         ),
         (

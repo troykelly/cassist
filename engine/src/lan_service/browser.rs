@@ -3,7 +3,8 @@
 //! A browser cannot check our pinned key, and cannot set `Authorization` everywhere. So
 //! it has paths, a parser and a kind of pairing of its own, and nothing here loosens the
 //! way in for apps. Its token is a cookie that scripts cannot read. It counts only under
-//! `/v1/browser/`, and only at the address at which the browser was paired.
+//! `/v1/browser/`, and only at the host at which the browser was paired. Its port may
+//! change. `Host` and `Origin` of each request must have the one that we have now.
 //!
 //! Nothing here touches the socket. `http` reads, writes and closes.
 

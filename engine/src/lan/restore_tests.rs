@@ -1862,8 +1862,9 @@ fn a_token_counts_only_the_way_it_was_made_for_also_after_a_restart() {
     for player in [&player, &restarted] {
         for wrong in [
             Kind::Client,
-            at("https://192.0.2.1"),
             at("https://192.0.2.2:8443"),
+            at("https://192.0.2.1.example:8443"),
+            at("https://cassist.example:8443"),
         ] {
             assert!(!player.knows(&cookie, &wrong));
         }
@@ -2175,4 +2176,81 @@ fn somebody_was_paired_here_also_when_every_pairing_has_ended() {
         let made = authority.issue_browser_code(now, Permission::Setup, CodeFrom::Engine, true);
         assert_eq!(made.err(), Some(CodeRefused::NotFirst));
     }
+}
+
+/// The owner changes the port, for example from 8443 to 443. No browser is locked out.
+#[test]
+fn a_browser_stays_paired_when_only_the_port_changes() {
+    assert_eq!(host_of("https://[fd00::1]:8443"), "https://[fd00::1]");
+    assert_eq!(host_of("https://[fd00::1]"), "https://[fd00::1]");
+    assert_eq!(
+        host_of("https://cassist.example"),
+        "https://cassist.example"
+    );
+    // The whole host counts, not how it begins, and a number is not a name.
+    for (one, other) in [
+        ("https://192.168.1.2:8443", "https://192.168.1.20:8443"),
+        ("https://cassist.example", "https://cassist.example.org"),
+        ("https://[fd00::1]:8443", "https://[fd00::1:8443]"),
+        ("https://192.168.1.2:8443", "https://cassist.example:8443"),
+    ] {
+        assert!(!at(one).takes(&at(other)) && !at(other).takes(&at(one)));
+    }
+    assert!(!at(PLACE).takes(&Kind::Client) && !Kind::Client.takes(&at(PLACE)));
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = player.code(Permission::Setup);
+    let first = player.enter(&code, 1, None).unwrap();
+    let restarted = disk.start(START + 1).unwrap();
+    for player in [&player, &restarted] {
+        for place in [PLACE, "https://192.0.2.1", "https://192.0.2.1:9443"] {
+            assert!(player.knows(&first.access_token, &at(place)), "{place}");
+        }
+    }
+}
+
+/// The kind of a code decides how its token has to come later.
+#[test]
+fn a_code_makes_only_the_kind_of_pairing_that_it_is_for() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let clock = || Ok(player.now());
+    let nonce = Secret::from_raw(&[1; 32]);
+    let redeem = |grant: &Secret, browser: Option<&BrowserAt>| {
+        let (store, says) = (&player.store, Introduction::default());
+        store.redeem(&player.authority, clock, grant, &nonce, &says, browser)
+    };
+    let browser = BrowserAt {
+        at: PLACE.into(),
+        replaces: None,
+    };
+    let app = player.issue(Permission::Control);
+    assert_eq!(redeem(&app.secret, Some(&browser)).unwrap_err(), NOT_VALID);
+    let code = player.code(Permission::Control);
+    let grant = {
+        let mut authority = player.authority.lock().unwrap();
+        let now = player.now();
+        authority
+            .try_browser_code(now, Typist::Here, &code)
+            .unwrap()
+    };
+    assert_eq!(redeem(&grant, None).unwrap_err(), NOT_VALID);
+    assert!(player.numbers().is_empty());
+    redeem(&app.secret, None).unwrap();
+    redeem(&grant, Some(&browser)).unwrap();
+
+    // A lost answer is given again only where the browser was paired.
+    let authority = player.authority.lock().unwrap();
+    let again = |place| {
+        authority
+            .repeated(&grant, &nonce, &at(place))
+            .map(|r| r.is_some())
+    };
+    for place in [PLACE, "https://192.0.2.1"] {
+        assert_eq!(again(place), Ok(true));
+    }
+    assert_eq!(
+        again("https://cassist.example:8443"),
+        Err(PairingError::InvalidGrant)
+    );
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::lan_service::pairing::tests::{exchange, Fixture};
+use crate::lan_service::pairing::tests::{exchange, settled, Fixture};
 use crate::lan_service::LocalService;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
@@ -346,6 +346,8 @@ fn a_full_list_is_said_as_it_is() {
         let lines = format!("Host: {}\r\nContent-Type: application/json\r\n", page.host);
         let answer = page.raw("POST", "/v1/pairing", &lines, &request);
         assert_eq!(status(&answer), 201, "{number}");
+        // Its place at the disk is free only a moment after the answer.
+        settled(&service);
     }
     let code = page.code(Permission::Control);
     // Nobody learns that without a code.
@@ -358,4 +360,89 @@ fn a_full_list_is_said_as_it_is() {
     let id = service.paired_controllers().unwrap()[0].grant_id;
     assert!(service.revoke_grant(id).unwrap());
     assert_eq!(status(&page.pair(&code, 1, "")), 200);
+}
+
+/// The head can arrive in any two parts, also in the middle of its end.
+#[test]
+fn a_head_that_comes_in_two_parts_is_understood() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let host = Page::new(&service).host;
+    let request = format!(
+        "POST /v1/browser/session HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+         Content-Length: 2\r\n\r\n{{}}"
+    );
+    let end = request.find("\r\n\r\n").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for part in [1, 5, 18, end, end + 1, end + 2, end + 3, end + 4, end + 5] {
+        let answer = runtime.block_on(async {
+            let (mut client, mut server) = tokio::io::duplex(4 * 1024);
+            let talk = async {
+                client.write_all(&request.as_bytes()[..part]).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                client.write_all(&request.as_bytes()[part..]).await.unwrap();
+                let mut answer = String::new();
+                client.read_to_string(&mut answer).await.unwrap();
+                answer
+            };
+            let serve = async {
+                crate::lan_service::http::serve(&mut server, &service.state)
+                    .await
+                    .unwrap();
+                drop(server);
+            };
+            let limit = std::time::Duration::from_secs(20);
+            let both = async { tokio::join!(talk, serve).0 };
+            tokio::time::timeout(limit, both).await.unwrap()
+        });
+        assert_eq!(status(&answer), 200, "{part}");
+    }
+}
+
+/// The owner changes the port. The browser keeps its pairing, but `Origin` must follow.
+#[test]
+fn a_browser_stays_paired_after_a_start_on_another_port() {
+    let mut fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let code = page.code(Permission::Setup);
+    let value = cookie(&page.pair(&code, 1, ""));
+    let before = page.host.clone();
+    service.shutdown().unwrap();
+
+    fixture.listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    assert_ne!(page.host, before);
+    let session = page.session(&with(&value));
+    assert_eq!(session, json!({"paired": true, "right": "setup"}));
+    let host = &page.host;
+    for lines in [
+        format!("Host: {host}\r\nOrigin: https://{before}\r\n"),
+        format!("Host: {before}\r\nOrigin: https://{before}\r\n"),
+    ] {
+        let lines = format!("{lines}{}", with(&value));
+        let answer = page.raw("POST", "/v1/browser/session", &lines, "{}");
+        assert_eq!(status(&answer), 403);
+    }
+}
+
+/// Tries from the network are not counted as those of this computer.
+#[test]
+fn a_connection_that_is_not_from_here_uses_up_only_the_tries_of_the_network() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    // A connection in memory counts as one from the network.
+    let full = |_: &u32| status(&page.pair("2222-2222", 1, "")) == 429;
+    assert!((0..200).find(full).is_some());
+    let mut authority = service.state.authority().unwrap();
+    let now = ClockSample::now().unwrap();
+    assert!(authority
+        .try_browser_code(now, Typist::Here, "2222-2222")
+        .is_ok());
 }

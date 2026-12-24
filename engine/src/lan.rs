@@ -466,6 +466,27 @@ pub enum Kind {
     Browser { at: String },
 }
 
+impl Kind {
+    /// Whether a token that was made for this may come in that way. Of a browser's address
+    /// only the host counts: a cookie belongs to all ports of one, and the owner can move
+    /// this engine from 8443 to 443.
+    fn takes(&self, way: &Self) -> bool {
+        match (self, way) {
+            (Self::Client, Self::Client) => true,
+            (Self::Browser { at }, Self::Browser { at: way }) => host_of(at) == host_of(way),
+            _ => false,
+        }
+    }
+}
+
+/// `https://HOST` of `https://HOST:PORT`. The colons in an IPv6 address stand in brackets.
+fn host_of(origin: &str) -> &str {
+    match origin.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => origin,
+    }
+}
+
 /// Who made the code that a client was paired with.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum CodeFrom {
@@ -1290,7 +1311,7 @@ impl LanAuthority {
     ) -> Result<Authenticated<'_>, AccessError> {
         self.maintain(now).map_err(|_| AccessError::Unavailable)?;
         let index = find_digest(self.controllers.iter().map(|c| &c.digest), &token.digest())
-            .filter(|index| self.controllers[*index].kind() == kind)
+            .filter(|index| self.controllers[*index].kind().takes(kind))
             .ok_or(AccessError::Unauthenticated)?;
         self.renew(index);
         Ok(Authenticated(&self.controllers[index], &self.outputs))
@@ -1640,9 +1661,10 @@ mod durable {
     /// 32 characters that are hard to confuse: no 0, 1, I and O.
     const CODE_LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     const CODE_LENGTH: usize = 8;
-    /// Over all connections from the network, and as many again from this computer. With 40 random bits and five minutes, somebody who tries
-    /// all the time finds a code once in about 114 million of them. So wrong tries do
-    /// not end a code, or any device at home could stop every pairing.
+    /// Over all connections from the network, and as many again from this computer. With
+    /// 40 random bits and five minutes, somebody who tries all the time finds a code once
+    /// in about 114 million of them, or 57 million with both. So wrong tries do not end a
+    /// code, or any device at home could stop every pairing.
     pub const CODE_TRIES_PER_SECOND: u32 = 32;
 
     impl LanAuthority {
@@ -1805,7 +1827,7 @@ mod durable {
             };
             let mut controllers = self.controllers.iter();
             let made = controllers.find(|controller| controller.id == receipt.controller_id);
-            if made.is_none_or(|made| made.kind() != kind) {
+            if made.is_none_or(|made| !made.kind().takes(kind)) {
                 return Err(PairingError::InvalidGrant);
             }
             Ok(Some(receipt))

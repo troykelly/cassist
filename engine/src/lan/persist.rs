@@ -646,6 +646,9 @@ struct Entry<'a> {
     #[serde(borrow)]
     code_from: Cow<'a, str>,
     used: bool,
+    /// When a browser moved to its present address. This version cannot move one, so it
+    /// writes null, and takes anything else for damage.
+    moved_at: (),
     paired_at: u64,
     expires_at: u64,
 }
@@ -745,6 +748,7 @@ fn encode(
                     CodeFrom::Client(id) => id.wire().into(),
                 },
                 used: record.used,
+                moved_at: (),
                 paired_at: record.paired_at,
                 expires_at: record.expires_at,
             })

@@ -100,3 +100,16 @@ pub(super) fn configured(socket: &TcpStream) -> Option<bool> {
         .unwrap()
         .then_some(probes == expected && timeout)
 }
+
+/// Decides only whose tries are counted together.
+#[tokio::test]
+async fn only_a_connection_from_this_computer_counts_as_one() {
+    let (near, far) = tokio::io::duplex(1);
+    assert!(!near.is_from_here() && !far.is_from_here());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address);
+    let (client, accepted) = tokio::join!(client, listener.accept());
+    let (_client, accepted) = (client.unwrap(), accepted.unwrap().0);
+    assert!(accepted.is_from_here());
+}
