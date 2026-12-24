@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import schema
-from model import API, LISTS, RIGHTS, Engine, Refused, call
+from model import API, LISTS, RIGHTS, Delay, Engine, Refused, call
 
 PROTOCOL = 'cassist.app.v1'
 LIMIT, PART = 8 * 1024, 16 * 1024
@@ -204,6 +204,7 @@ class Stream(Watch):
     def __init__(self, handler, client, body):
         super().__init__(handler.engine, handler, None, body)
         self.server, self.connection, self.client, self.tab = handler.server, handler.connection, client, body['tab']
+        self.delay = Delay()
         self.started, self.reached, self.ending, self.silent = time.monotonic(), 0, None, False
 
     def next(self):
@@ -446,16 +447,28 @@ class Handler(BaseHTTPRequestHandler):
     def forget(self, client):
         if client:
             with self.engine.lock:
+                self.server.leaving |= {key for key, one in self.server.sessions.items() if one == client}
                 self.server.sessions = {key: one for key, one in self.server.sessions.items() if one != client}
                 self.server.end_streams('removed', client)
+            self.save()
+
+    def save(self):
+        """Then nobody has to remember any more who has left."""
+        if self.server.disk:
+            self.server.leaving.clear()
 
     def page_leave(self, client, _):
+        """The cookie goes only once the removal is saved: by it the engine knows who asks again."""
+        known = client or self.session() in self.server.leaving
         self.forget(client)
-        self.reply(200, {'saved': 'saved', **({} if client else {'changed': False})}, cookie=self.cookie('', 0))
+        self.save()
+        saved = self.session() not in self.server.leaving
+        self.reply(200, {'saved': 'saved' if saved else 'not_on_disk', **({} if known else {'changed': False})}, cookie=self.cookie('', 0) if saved else None)
 
     def page_session(self, client, _):
         again = self.cookie(self.session(), 7776000) if client and self.server.pairing else None
-        self.reply(200, {'paired': True, 'right': self.engine.right} if client else {'paired': False}, cookie=again)
+        leaving = {'leaving': True} if self.session() in self.server.leaving else {}
+        self.reply(200, {'paired': True, 'right': self.engine.right} if client else {'paired': False, **leaving}, cookie=again)
 
     def page_watch(self, client, body):
         server = self.server
@@ -495,7 +508,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error('not_paired')  # Removed a moment ago.
             self.engine.tick()
             before = self.engine.count
-            good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'))
+            stream = next((one for one in self.server.streams() if one.client == client and one.tab == body.get('tab')), None)
+            late = stream.delay.of(body['sentMs']) if stream else 0
+            good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'), late)
             change = {'change': self.engine.count - self.engine.start} if self.engine.count != before or good and answer.get('repeated') else {}
         self.reply(200, {'body': answer, **change}) if good else self.problem(answer)
 
@@ -528,8 +543,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/fake/disconnect':
                 self.server.disconnect()
             elif self.path == '/fake/remove-sessions':
-                self.server.sessions.clear()
-                self.server.end_streams('removed')
+                for client in set(self.server.sessions.values()):
+                    self.forget(client)
             elif self.path == '/fake/resync':
                 for watch in list(self.server.watches):
                     watch.end('resync_required')
@@ -540,6 +555,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/fake/silent':
                 for stream in self.server.streams():
                     stream.silent = True
+            elif self.path == '/fake/disk':
+                self.server.disk = body['works'] is True
             elif self.path == '/fake/lose':
                 times = body.get('times', 1)
                 if body['what'] not in ('request', 'answer') or type(times) is not int or not 0 <= times <= 100:
@@ -584,9 +601,11 @@ class Handler(BaseHTTPRequestHandler):
         socket.send({'type': 'hello', 'version': 1, 'engineInstance': self.engine.instance, 'connectionId': secrets.token_urlsafe(16), 'binding': 'direct_tls', 'maxInFlight': 4})
         self.server.sockets.add(socket)
 
-        def work(message):
+        delay = Delay()
+
+        def work(message, late):
             with self.engine.lock:  # Answers and events come in the order of the changes.
-                good, answer = call(self.engine, message['op'].removeprefix('router.') if message['op'].startswith('router.') else '', message['body'], client)
+                good, answer = call(self.engine, message['op'].removeprefix('router.') if message['op'].startswith('router.') else '', message['body'], client, late=late)
                 open_ones.discard(message['id'])
                 try:
                     socket.send({'type': 'result', 'id': message['id'], 'body': answer} if good else {'type': 'error', 'id': message['id'], 'error': answer})
@@ -605,6 +624,7 @@ class Handler(BaseHTTPRequestHandler):
                     last = message['id']
                     socket.send({'type': 'error', 'id': last, 'error': Refused(fault[0], fault[1] or None).answer()})
                     continue
+                late = delay.of(message['sentMs']) if 'sentMs' in message else 0  # In the order in which they come.
                 if watch and 'seen' in message:
                     watch.acknowledge(message['seen'])
                 if kind == 'watchAck' and watch:
@@ -635,7 +655,10 @@ class Handler(BaseHTTPRequestHandler):
                         socket.send({'type': 'error', 'id': id, 'error': Refused('rate_limited').answer()})
                         continue
                     open_ones.add(id)
-                    threading.Thread(target=work, args=({**message, 'body': body},), daemon=True).start()
+                    if message['op'] in ('router.apply', 'router.transport', 'router.output'):
+                        work({**message, 'body': body}, late)  # In the order in which they were sent.
+                    else:
+                        threading.Thread(target=work, args=({**message, 'body': body}, late), daemon=True).start()
                 elif kind not in ('watchAck', 'watchClose', 'cancel'):
                     raise Gone
         except (Gone, OSError, ValueError):
@@ -690,6 +713,7 @@ def serve(engine=None, port=0, page=None, origins=(), pairing=False, certificate
     server.engine, server.page, server.origins = engine or Engine(), page and Path(page).resolve(), set(origins)
     server.sockets, server.watches, server.sessions, server.tls = set(), set(), {}, bool(certificate)
     server.pairing, server.code, server.cookie = pairing, None, '__Host-cassist' if certificate else 'cassist'
+    server.leaving, server.disk = set(), True
     server.repeats, server.times, server.names, server.lose, server.alive = {}, {}, {}, [], 15
     if certificate:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

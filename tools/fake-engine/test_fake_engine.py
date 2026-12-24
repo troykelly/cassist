@@ -20,7 +20,7 @@ from unittest import mock
 
 import schema
 import server as fake
-from model import API, CHAPTER_MS, LISTS, Engine, call, reader
+from model import API, CHAPTER_MS, LISTS, Delay, Engine, call, reader
 
 EXAMPLES = json.loads((Path(__file__).parents[2] / 'api/router/examples.json').read_text())
 
@@ -34,8 +34,8 @@ class Rules(unittest.TestCase):
         self.now = 1000.0
         self.engine = Engine(clock=lambda: self.now)
 
-    def ask(self, operation, body, client='client-1'):
-        good, answer = call(self.engine, operation, body, client)
+    def ask(self, operation, body, client='client-1', late=0):
+        good, answer = call(self.engine, operation, body, client, late=late)
         part = API['operations'][operation]['answer'] if good else {'$ref': '#/defs/error'}
         self.assertIsNone(schema.problem(part, answer, API['defs']))
         return answer
@@ -122,15 +122,20 @@ class Rules(unittest.TestCase):
                 track = self.state()['inputs']['in-1']['player']['track']
                 self.engine.slow = 6 if case['begins'] == 'slow' else 0
                 fill = {'@player': 'in-1', '@kitchen': 'out-kitchen', '@engine': self.engine.instance, '@track': track and track['trackInstance'], '@album': 'tide', '@other': 'out-garden'}
+                if '"@all"' in json.dumps(case):
+                    self.apply({'kind': 'createGroup', 'name': 'All', 'outputs': ['out-kitchen', 'out-garden']})
+                    fill['@all'], = self.state()['groups']
                 begin = self.now
                 for step in case['steps']:
                     self.now = begin + step['atMs'] / 1000
                     body = json.loads(re.sub('"(@[a-z]+)"', lambda found: json.dumps(fill[found[1]]), json.dumps(step['body'])))
-                    answer = self.ask(step['op'], body, step['client'])
+                    answer = self.ask(step['op'], body, step['client'], step.get('lateMs', 0))
                     gives = answer.get('code') or ('repeated' if answer.get('repeated') else 'done' if answer.get('changed', True) else 'unchanged')
                     self.assertEqual(gives, step['gives'], step)
                 one = self.state()['inputs']['in-1']
                 self.assertEqual(one['state'], case['then']['state'])
+                if 'volume' in case['then']:
+                    self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], case['then']['volume'])
                 if 'rooms' in case['then']:
                     self.assertEqual([route['to'] for route in self.state()['routes'].values() if route['from'] == 'in-1'], [fill[room] for room in case['then']['rooms']])
                 if 'sameTrack' in case['then']:
@@ -138,6 +143,29 @@ class Rules(unittest.TestCase):
                     self.assertGreaterEqual(one['player']['track']['positionMs'], 100_000)  # It played so long before the steps.
                 if 'position' in case['then']:
                     self.assertEqual(one['player']['queue']['position'], case['then']['position'])
+
+    def test_how_much_later_than_usual(self):
+        def delays(*pairs):
+            delay = Delay(clock=lambda: self.now)
+            result, begin = [], self.now
+            for at, sent in pairs:
+                self.now = begin + at
+                result.append(round(delay.of(int(sent * 1000)) / 1000, 1))
+            return result
+        self.assertEqual(delays((0.1, 0), (10.1, 10), (20.1, 15), (21.9, 20), (30.1, 30)), [0, 0, 5, 0, 0])
+        self.assertEqual(delays((5.1, 0), (6.1, 6), (15.1, 10)), [0, 0, 5])  # The first one had been under way for long.
+        self.assertEqual(delays((0.1, 0), (100_020, 100_000), (100_030, 100_009)), [0, 0, 0])  # A clock that runs 0.02 % slower is no delay.
+        self.assertEqual(delays((0.1, 0), (100_025, 100_000)), [0, 4.9])  # After a day of silence it is only guessed.
+        self.assertEqual(delays((0.1, 0), (3600.1, 0.5), (3601.1, 1.5)), [0, 3599.5, 3599.5])  # A clock that slept: in doubt old.
+        delay = Delay(clock=lambda: self.now)
+        for number in range(5000):
+            self.now += 1
+            delay.of(int(self.now * 1000) + number % 7)
+        self.assertLess(len(delay.seen), 20)
+
+    def test_a_search_that_is_ended_is_quiet_but_newer(self):
+        kinds = {action: self.engine._wishes([{'kind': 'transport', 'input': 'in-1', 'action': action}])[0][0] for action in ('play', 'stop', 'cancel_preparing')}
+        self.assertEqual(kinds, {'play': 'loud', 'stop': 'quiet', 'cancel_preparing': 'quiet'})
 
     def test_a_newer_command_counts_through_a_group_and_a_bus(self):
         old = {'requestId': 'req-1', 'engineInstance': self.engine.instance, 'ageMs': 3000}
@@ -1381,6 +1409,38 @@ class Wire(unittest.TestCase):
         self.assertEqual(self.send('pair', body)[1], 'code_not_valid')
         self.assertTrue(self.send('session')[1]['paired'])
 
+    def test_leaving_while_the_disk_does_not_work(self):
+        self.begin_page(pairing=True)
+        self.pair()
+        self.line(stream := self.stream())
+        self.http('POST', '/fake/disk', {'works': False})
+        for _ in range(2):
+            response, answer = self.send('leave')
+            self.assertEqual((answer, response.getheader('Set-Cookie')), ({'saved': 'not_on_disk'}, None))
+            self.assertEqual(self.send('session')[1], {'paired': False, 'leaving': True})
+            self.assertEqual(self.ask('state')[1], 'not_paired')
+        self.assertEqual(self.ends(stream), 'removed')
+        self.http('POST', '/fake/disk', {'works': True})
+        response, answer = self.send('leave')
+        self.assertEqual((answer, response.getheader('Set-Cookie').startswith('cassist=;')), ({'saved': 'saved'}, True))
+        self.assertEqual(self.send('session')[1], {'paired': False})
+        response, answer = self.send('leave')
+        self.assertEqual((answer, response.getheader('Set-Cookie').startswith('cassist=;')), ({'changed': False, 'saved': 'saved'}, True))
+
+    def test_a_page_whose_request_was_stuck(self):
+        self.begin_page()
+        self.line(stream := self.stream('a'))
+        self.server.streams()[0].delay.greeted -= 60  # A minute ago.
+        self.ask('apply', changes=[play()])
+        self.ask('transport', output='out-kitchen', action='pause')
+        ids = {'requestId': 'r1', 'engineInstance': self.server.engine.instance}
+        body = {'output': 'out-kitchen', 'percent': 90, 'id': 'out-kitchen', **ids}
+        del body['output']
+        self.assertEqual(self.send('request', {'op': 'router.output', 'tab': 'a', 'sentMs': 60_000, 'body': {**body, 'percent': 5}})[0].status, 200)
+        self.assertEqual(self.send('request', {'op': 'router.output', 'tab': 'a', 'sentMs': 55_000, 'body': {**body, 'requestId': 'r2'}})[1], 'newer_command')
+        self.assertEqual(self.send('request', {'op': 'router.output', 'tab': 'a', 'sentMs': 60_000, 'body': {**body, 'requestId': 'r3'}})[0].status, 200)
+        stream.close()
+
     def test_pairing_again_ends_the_old_pairing(self):
         self.begin_page(pairing=True)
         self.pair()
@@ -1453,6 +1513,24 @@ class Wire(unittest.TestCase):
         port = self.begin()
         headers = {'Host': f'evil.example.invalid:{port}', 'Origin': f'http://evil.example.invalid:{port}'}
         self.assertEqual(self.http('POST', '/v1/router/apply', {'changes': [play()]}, headers)[0].status, 403)
+
+    def test_commands_of_one_connection_keep_their_order(self):
+        self.begin()
+        client = self.connect()
+        for round in range(20):
+            for number, percent in enumerate((90, 10)):
+                client.request('output', {'id': 'out-kitchen', 'percent': percent})
+            self.assertEqual([client.read()['type'] for _ in range(2)], ['result', 'result'])
+            self.assertEqual(self.server.engine.data['outputs']['out-kitchen']['volume'], 10)
+
+    def test_a_command_that_was_stuck(self):
+        self.begin()
+        client = self.connect()
+        ids = {'engineInstance': self.server.engine.instance}
+        time.sleep(0.1)
+        for number, (percent, sent, code) in enumerate(((5, 60_000, None), (90, 55_000, 'newer_command'), (80, 60_000, None)), 1):
+            client.send({'type': 'request', 'id': number, 'op': 'router.output', 'sentMs': sent, 'body': {'id': 'out-kitchen', 'percent': percent, 'requestId': f'r{number}', **ids}})
+            self.assertEqual(client.read().get('error', {}).get('code'), code)
 
     def test_a_wrong_message_ends_the_connection(self):
         self.begin()

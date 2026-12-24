@@ -36,6 +36,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/right` | `{"right": "view"}` | From now on, clients may only look. Every WebSocket is cut, streams end with `right_changed`, and a client learns its `right` when it begins again. |
 | `/fake/code` | `{}` | Gives a new code for a browser. |
 | `/fake/remove-sessions` | `{}` | Every paired browser is removed, and its streams end with `removed`. |
+| `/fake/disk` | `{"works": false}` | A removal cannot be saved: `leave` answers `not_on_disk` and keeps the cookie, and `session` says `leaving`. |
 | `/fake/end` | `{"code": "moved"}` | Every stream of a browser ends with this word, for example `taken_over`, `moved` or `removed`. The pairing stays. |
 | `/fake/silent` | `{}` | The streams that are open now stay open, but nothing comes any more, not even `alive`. |
 | `/fake/lose` | `{"what": "answer", "times": 1}` | The next requests under `/v1/browser/`, also `pair` and `session` but not `watch`, are carried out, but their answer is lost and the connection ends. With `request`, they are not carried out. A browser may send such a request again by itself: `times` says how many are lost. |

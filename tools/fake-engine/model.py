@@ -113,6 +113,22 @@ class Refused(Exception):
         return {'code': self.code, 'message': texts['message'], 'next': texts['next'], **{name: value for name, value in more.items() if value is not None}}
 
 
+class Delay:
+    """How much longer than usual the messages of one connection were under way. `sentMs` counts from the greeting, by the clock of the client."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.greeted, self.seen = clock, clock(), []
+
+    def of(self, sent):
+        """In milliseconds; what is within two seconds is none."""
+        now = (self.clock() - self.greeted) * 1000
+        difference = now - sent
+        # Two clocks never run alike, so an old least difference proves less and less. Only what can still be the least is kept.
+        self.seen = [(when, one) for when, one in self.seen if one < difference] + [(now, difference)]
+        least = min(one + (now - when) * 0.0002 for when, one in self.seen)
+        return max(0, int(difference - least)) if difference - least > 2000 else 0
+
+
 def world(name):
     """Outputs of a made-up home, as (id, name, kind, volume, available)."""
     rooms = [('out-kitchen', 'Synthetic kitchen', 'cast_device', 40, True), ('out-living', 'Synthetic living room', 'cast_device', 25, True),
@@ -376,7 +392,7 @@ class Engine:
     def _settle(self, data, end=True):
         """What follows from the routes, and from the time. Within a list of changes, not whether anybody hears a player."""
         self._follow(data, end)
-        while self._fades(data):
+        while end and self._fades(data):
             self._follow(data, end)
 
     def _follow(self, data, end):
@@ -596,15 +612,16 @@ class Engine:
 
     # Changing
 
-    def write(self, operation, body, client='client-1', name='Synthetic client'):
-        """apply, transport and output, with the rules for a requestId."""
+    def write(self, operation, body, client='client-1', name='Synthetic client', late=0):
+        """apply, transport and output, with the rules for a requestId. `late`: so many milliseconds longer under way than usual."""
         with self.lock:
             self.tick()
             for key in [key for key, (when, *_) in self.requests.items() if self.clock() - when > KEEP_SECONDS]:
                 del self.requests[key]
             asked = {name: body.get(name) for name in ('requestId', 'engineInstance', 'ask', 'ageMs')}
             body = {name: value for name, value in body.items() if name not in asked}
-            age, key = asked['ageMs'] or 0, (client, asked['requestId'])
+            told, key = asked['ageMs'] or 0, (client, asked['requestId'])
+            age = told + late
             changes = body.get('changes', [{'kind': operation, **body}])
             wishes = self._wishes(changes)
             ask, keep = asked['ask'] or age > AGE_MS and any(kind != 'quiet' for kind, _ in wishes), asked['requestId'] and not body.get('check')
@@ -617,7 +634,7 @@ class Engine:
                     _, before, answer, ready = self.requests[key]
                     if before != content:
                         raise Refused('request_id_reused', 'requestId')
-                    if answer is None and not ask and age <= ready:  # Sent before somebody was told that it had not arrived.
+                    if answer is None and not ask and told <= ready:  # Sent before somebody was told that it had not arrived.
                         raise Refused('cancelled')
                     if answer is not None and now < ready:
                         raise Refused('still_working')
@@ -626,7 +643,7 @@ class Engine:
                     if answer is not None:
                         return {**answer, 'repeated': True}
                 if ask:
-                    self.requests[key] = now, content, None, max(age, self.requests[key][3] if key in self.requests else 0)
+                    self.requests[key] = now, content, None, max(told, self.requests[key][3] if key in self.requests else 0)
                     raise Refused('not_received')
             try:
                 if age and any(when > wished - (WAY_SECONDS if kind == 'loud' and who != client else 0)
@@ -972,6 +989,8 @@ class Batch:
             raise Refused('not_removable', 'id', id)
         if any(route['from'] == id and route['state'] == 'playing' for route in self.data['routes'].values()) and change.get('ifBusy', 'refuse') != 'replace':
             raise Refused('in_use', 'ifBusy', id)
+        if one.get('_book') and one.get('_jumped') and one['player']['track']:
+            self.engine._keep(one, self.engine._position(one))
         self.drop(id)
         return id
 
@@ -1340,7 +1359,7 @@ class Batch:
         return one['id']
 
 
-def call(engine, operation, body, client='client-1', name='Synthetic client'):
+def call(engine, operation, body, client='client-1', name='Synthetic client', late=0):
     """Checks the request as the engine must, and answers (True, answer) or (False, error)."""
     try:
         if engine.fail:
@@ -1352,7 +1371,7 @@ def call(engine, operation, body, client='client-1', name='Synthetic client'):
         if fault := schema.problem(API['operations'][operation]['request'], body, API['defs']):
             raise Refused(fault[0], fault[1] or None)
         if operation in ('apply', 'transport', 'output'):
-            return True, engine.write(operation, body, client, name)
+            return True, engine.write(operation, body, client, name, late)
         if operation in ('addresses', 'allow_address', 'remove_address'):
             with engine.lock:
                 return True, getattr(engine, 'addresses_' if operation == 'addresses' else operation)(body, client, name)
