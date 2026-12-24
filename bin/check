@@ -51,8 +51,8 @@ else
   for name in RUSTUP_HOME RUSTUP_TOOLCHAIN TMPDIR; do [[ -z ${!name:-} ]] || clean+=("$name=${!name}"); done
   env -i "${clean[@]}" python3 -B -m release.rights.engine --commit "$(git rev-parse HEAD)" \
     --target x86_64-unknown-linux-gnu --output "$rights/evidence" || {
-      echo 'Checkout not clean? `git status --ignored engine` shows ignored files that must go.' >&2
-      echo 'Packages missing? Run the `cargo fetch` with four targets that is in scaffold.yml.' >&2
+      echo 'Checkout not clean? git status --ignored engine shows ignored files that must go.' >&2
+      echo 'Packages missing? Run the cargo fetch with four targets that is in scaffold.yml.' >&2
       exit 1
     }
 fi
