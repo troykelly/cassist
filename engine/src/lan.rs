@@ -1538,9 +1538,8 @@ mod durable {
         NoPlace,
         /// The clock is over 83 days behind our time, so that a new pairing
         /// would last less than 7 days. Correct the clock. If it is right,
-        /// reset. In 1970, after a start without a clock battery, a reset does
-        /// not help: some clients, such as Home Assistant, refuse an expiry
-        /// long past.
+        /// reset. In 1970, after a start without a clock battery, a reset does not
+        /// help: the new pairings end as soon as the clock is corrected.
         ClockBehind,
     }
     impl RedeemError {
