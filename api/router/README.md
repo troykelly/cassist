@@ -258,15 +258,16 @@ state before the list.
   that room.
   - **`pause` and `stop` by room:** they take `output` (an output or a group) in place of `input`,
     for an automation or a remote that means a room. The engine finds out what is heard there when
-    it carries the request out, also through a created bus. So a request never reaches a player that
-    has been replaced a moment ago.
+    it carries the request out, also through any number of created buses. A muted route counts too,
+    so that a pause never depends on a volume; one that is just fading out does not. So a request
+    never reaches a player that has been replaced a moment ago.
   - `pause`: every player that is heard there pauses, **in all its rooms.** If live sound is heard
     there too, that goes on, with the warning `live_goes_on`. If only live sound is heard there:
     `unsupported`, so that nobody believes the room is silent.
   - `stop`: every player that is heard there stops, in all its rooms. Live sound and created buses
     are not stopped, but lose their routes to **this** output, or to every output of the group;
-    elsewhere they go on. An announcement that sounds there ends too: whoever presses Stop wants
-    silence.
+    elsewhere they go on. An announcement that sounds there ends there too, because whoever presses
+    Stop wants silence, and goes on in other rooms.
   - If nothing is heard there, or only a stopped player with nothing in `preparing`: a success with
     `changed: false`, so a doorbell never fails in a silent room.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
