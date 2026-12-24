@@ -1041,63 +1041,67 @@ fn a_new_certificate_keeps_the_pairing_store() {
     assert_ne!(leaves[0], leaves[1]);
 }
 
+/// What `/proc` would show of a program, made of links in a folder of the test. Real
+/// programs of this kind would disturb every other player on the computer that looks at
+/// all processes at that moment, such as those of other tests.
+struct Shown(PathBuf);
+
+impl Shown {
+    fn new(state: &Synthetic, name: &str) -> Self {
+        let process = state.path(name);
+        fs::create_dir_all(process.join("task/1/fd")).unwrap();
+        fs::write(process.join("mountinfo"), "").unwrap();
+        fs::write(process.join("comm"), format!("{name}\n")).unwrap();
+        for link in ["cwd", "root"] {
+            symlink("/", process.join("task/1").join(link)).unwrap();
+        }
+        Self(process)
+    }
+
+    fn file(&self, number: u32) -> PathBuf {
+        self.0.join(format!("task/1/fd/{number}"))
+    }
+
+    fn opens(self, number: u32, place: &Path) -> Self {
+        symlink(place, self.file(number)).unwrap();
+        self
+    }
+}
+
 /// Any program that walks through folders does this. It must not look like a fault of
 /// the state folder, and must not hide somebody who is really inside.
 #[test]
 fn a_program_that_reuses_its_descriptors_is_neither_a_fault_nor_a_cover() {
-    const REUSE: &str = r#"
-import os, sys
-folder = os.open("/usr", os.O_RDONLY | os.O_DIRECTORY)
-file = os.open("/proc/self/exe", os.O_RDONLY)
-number = os.dup(folder)
-# After the one that changes, so that it is also looked at later.
-held = os.open(sys.argv[1], os.O_RDONLY) if len(sys.argv) > 1 else None
-print("ready", flush=True)
-while True:
-    os.dup2(file, number)
-    os.dup2(folder, number)
-"#;
     let state = Synthetic::new();
     let folder = state.path("place");
     fs::create_dir(&folder).unwrap();
     let inside = places(&folder);
     for (holds, looks) in [(false, 10_000), (true, 1_000)] {
-        let held = holds.then_some(folder.as_path());
-        let program = Program::start(REUSE, held.as_slice());
-        let seen = (0..looks).find_map(|look| {
-            let answer = process_is_in(&program.process(), &inside, soon());
-            (answer != Ok(holds)).then_some((look, answer))
+        let name = if holds { "holds" } else { "walks" };
+        let mut program = Shown::new(&state, name);
+        if holds {
+            // After the one that changes, whatever the order of the list is.
+            program = program.opens(1, &folder).opens(9, &folder);
+        }
+        let (next, changing) = (state.path("next"), program.file(5));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let seen = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for place in ["/usr", "/proc/self/exe"] {
+                        symlink(place, &next).unwrap();
+                        fs::rename(&next, &changing).unwrap();
+                    }
+                }
+            });
+            let seen = (0..looks).find_map(|look| {
+                let answer = process_is_in(&program.0, &inside, soon());
+                (answer != Ok(holds)).then_some((look, answer))
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            seen
         });
         assert_eq!(seen, None, "holds: {holds}");
-    }
-}
-
-/// Another program, which ends with this.
-struct Program(std::process::Child);
-
-impl Program {
-    /// It says something once it is ready.
-    fn start(script: &str, places: &[&Path]) -> Self {
-        let mut program = std::process::Command::new("/usr/bin/python3");
-        program.args(["-ISB", "-c", script]).args(places);
-        let mut program = program
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut ready = [0];
-        std::io::Read::read_exact(program.stdout.as_mut().unwrap(), &mut ready).unwrap();
-        Self(program)
-    }
-
-    fn process(&self) -> PathBuf {
-        format!("/proc/{}", self.0.id()).into()
-    }
-}
-
-impl Drop for Program {
-    fn drop(&mut self) {
-        self.0.kill().unwrap();
-        self.0.wait().unwrap();
     }
 }
 
@@ -1176,55 +1180,34 @@ fn a_place_that_changes_between_two_looks_is_looked_at_again() {
     assert_eq!(found, Ok(true));
 }
 
-/// It works so far below removed folders that the kernel refuses the way back. Nobody
-/// can say where that is, but it must not hide what else can be seen.
+/// Such as one so far below removed folders that the kernel refuses the way back.
+/// Nobody can say where that is, but it must not hide what else can be seen.
 #[test]
 fn a_program_that_cannot_be_looked_at_is_a_failure_and_hides_nobody() {
-    const DEEP: &str = r#"
-import os, sys, time
-os.chdir(sys.argv[1])
-for _ in range(1500):
-    os.mkdir("d")
-    os.chdir("d")
-bottom = os.open(".", os.O_RDONLY)
-for _ in range(1500):
-    os.chdir("..")
-    os.rmdir("d")
-os.chdir("/")
-held = [os.open(place, os.O_RDONLY) for place in sys.argv[2:]]
-print("ready", flush=True)
-time.sleep(60)
-"#;
-    const HOLDS: &str = r#"
-import os, sys, time
-held = os.open(sys.argv[1], os.O_RDONLY)
-print("ready", flush=True)
-time.sleep(60)
-"#;
     let state = Synthetic::new();
-    let (folder, other) = (state.path("place"), state.path("other"));
+    let folder = state.path("place");
     fs::create_dir(&folder).unwrap();
-    fs::create_dir(&other).unwrap();
     let inside = places(&folder);
-    let deep = Program::start(DEEP, &[&other]);
-    let alone = someone_is_in(&[deep.process()], &inside, soon());
+    let refused = PathBuf::from("x".repeat(300));
+    let deep = Shown::new(&state, "deep").opens(3, &refused);
+    let alone = someone_is_in(std::slice::from_ref(&deep.0), &inside, soon());
     let Err(Error::Unseen(program, Errno::ENAMETOOLONG)) = alone else {
         panic!("{alone:?}");
     };
-    assert!(program.to_string().starts_with("python3"), "{program}");
-    // In the same program, under a later number.
-    let both = Program::start(DEEP, &[&other, &folder]);
-    assert_eq!(process_is_in(&both.process(), &inside, soon()), Ok(true));
+    assert_eq!(program.to_string(), "deep");
+    // In the same program, whatever is listed first.
+    for (bad, held) in [(3, 4), (4, 3)] {
+        let both = Shown::new(&state, &format!("both{bad}"));
+        let both = both.opens(bad, &refused).opens(held, &folder);
+        assert_eq!(process_is_in(&both.0, &inside, soon()), Ok(true));
+    }
     // In a program after it.
-    let holder = Program::start(HOLDS, &[&folder]);
-    let all = [deep.process(), holder.process()];
+    let holder = Shown::new(&state, "holder").opens(3, &folder);
+    let all = [deep.0, holder.0];
     assert_eq!(someone_is_in(&all, &inside, soon()), Ok(true));
-    // Out of time, nobody knows either.
+    // Out of time, nobody knows either, and nobody is to blame.
     let late = someone_is_in(&all, &inside, std::time::Instant::now());
-    assert!(
-        matches!(late, Err(Error::Unseen(_, Errno::ETIMEDOUT))),
-        "{late:?}"
-    );
+    assert_eq!(late, Err(Error::Unseen(Program::NONE, Errno::ETIMEDOUT)));
 }
 
 #[test]
@@ -1251,7 +1234,7 @@ fn the_name_of_a_program_cannot_do_harm() {
         ("a_very_long_name_of_a_program", "a_very_long_nam"),
     ] {
         fs::write(state.path("comm"), name).unwrap();
-        assert_eq!(super::Program::of(&state.path("")).to_string(), shown);
+        assert_eq!(Program::of(&state.path("")).to_string(), shown);
     }
 }
 
