@@ -3,17 +3,19 @@
 use crate::{get, set};
 use std::{ffi::c_int, io, os::fd::AsFd};
 
-/// From now on this IPv4 UDP socket goes round the ordinary way over a router: it reaches the
-/// networks that its computer is directly connected to, and multicast groups. The kernel ignores
-/// the option for IPv6, so that is refused.
+/// From now on this IPv4 UDP socket normally uses no router: it reaches the networks that its
+/// computer is directly connected to, and multicast groups. The kernel ignores the option for
+/// IPv6, so that is refused.
 ///
 /// **Set the interface for multicast** (`IP_MULTICAST_IF`), or bind it to an address of ours.
 /// Otherwise the group is no longer reached where only the default route leads to it.
 ///
 /// "Directly" is what the routing table says. A route without a router counts too: the default
 /// one of a link between two computers, and that of a VPN, which can lead to the whole Internet.
-/// So does one that an administrator has marked as direct although it has a router. With an
-/// interface set, any address is asked for in its network, and a router there may answer for it.
+/// So does one that an administrator has marked as direct although it has a router. If the socket
+/// or a packet has an interface set for all it sends (`SO_BINDTODEVICE`, `IP_UNICAST_IF`,
+/// `IP_PKTINFO`; not `IP_MULTICAST_IF`), any address is asked for in its network, and a router
+/// there may answer for it.
 ///
 /// By itself this only prevents mistakes. It is a limit for a process that can call neither
 /// `setsockopt`, which takes it back, nor `sendmsg`, `sendmmsg` or `io_uring`, which can name a
