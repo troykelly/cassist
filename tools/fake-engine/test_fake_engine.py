@@ -131,6 +131,11 @@ class Rules(unittest.TestCase):
                     self.assertEqual(gives, step['gives'], step)
                 one = self.state()['inputs']['in-1']
                 self.assertEqual(one['state'], case['then']['state'])
+                if 'rooms' in case['then']:
+                    self.assertEqual([route['to'] for route in self.state()['routes'].values() if route['from'] == 'in-1'], [fill[room] for room in case['then']['rooms']])
+                if 'sameTrack' in case['then']:
+                    self.assertEqual(one['player']['track']['trackInstance'], track['trackInstance'])
+                    self.assertGreaterEqual(one['player']['track']['positionMs'], 100_000)  # It played so long before the steps.
                 if 'position' in case['then']:
                     self.assertEqual(one['player']['queue']['position'], case['then']['position'])
 
