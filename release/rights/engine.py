@@ -25,6 +25,7 @@ TARGETS = {
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 ROOT = "cassist-engine"
 # The other packages of our own that the engine may use, and their folders. They are under its licence.
+# Folders must be below engine/: require_clean looks for ignored files only there.
 OWN = {"cassist-raw-ethernet": "engine/raw-ethernet"}
 PRODUCTION_TARGETS = {
     "lib": ("cassist_engine", "engine/src/lib.rs"),
