@@ -24,6 +24,8 @@ TARGETS = {
 }
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 ROOT = "cassist-engine"
+# The other packages of our own that the engine may use, and their folders. They are under its licence.
+OWN = {"cassist-raw-ethernet": "engine/raw-ethernet"}
 PRODUCTION_TARGETS = {
     "lib": ("cassist_engine", "engine/src/lib.rs"),
     "bin": (ROOT, "engine/src/main.rs"),
@@ -680,6 +682,27 @@ def production_targets(root, package):
             for kind, (name, source) in PRODUCTION_TARGETS.items()]
 
 
+def own_packages(root, packages, members):
+    """The engine, and the workspace's other packages with their folders. Refuses any that OWN does not name."""
+    names = {key: package["name"] for key, package in packages.items() if package["id"] in members}
+    require(len(names) == len(members) == len(set(names.values())) and ROOT in names.values() and
+            set(names.values()) <= {ROOT, *OWN}, "unexpected workspace membership")
+    folders = {}
+    for key, name in names.items():
+        package, folder = packages[key], OWN.get(name, "engine")
+        require(package["source"] is None and package["license"] == "Apache-2.0" and
+                Path(package["manifest_path"]) == root / folder / "Cargo.toml", f"unexpected licence or source: {key}")
+        if name == ROOT:
+            root_key = key
+            continue
+        # No build script and nothing else that runs while building; tests do not ship.
+        targets = [item for item in package["targets"] if item["kind"] != ["test"]]
+        require([(item["kind"], item["crate_types"], item["src_path"]) for item in targets] ==
+                [(["lib"], ["lib"], str(root / folder / "src/lib.rs"))], f"unexpected targets: {key}")
+        folders[key] = folder
+    return root_key, folders
+
+
 def generate(root, commit, target, cargo_home):
     """The source evidence: its SBOM, and the notices of every package."""
     sbom, own_license, texts = collect(root, commit, target, cargo_home)
@@ -722,13 +745,8 @@ def collect(root, commit, target, cargo_home):
     require(metadata["version"] == 1, "unexpected Cargo metadata version")
     packages = {identity(p): p for p in metadata["packages"]}
     require(len(packages) == len(metadata["packages"]), "ambiguous package identity")
-    roots = [identity(p) for p in packages.values() if p["id"] in metadata["workspace_members"]]
-    require(len(roots) == 1 and packages[roots[0]]["name"] == ROOT, "unexpected workspace membership")
-    root_key = roots[0]
-    own = packages[root_key]
-    require(own["source"] is None and Path(own["manifest_path"]) == root / "engine/Cargo.toml"
-            and own["license"] == "Apache-2.0", "unexpected engine license or source")
-    artifacts = production_targets(root, own)
+    root_key, own = own_packages(root, packages, metadata["workspace_members"])
+    artifacts = production_targets(root, packages[root_key])
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     reviewed = set()
     for platform in sorted(TARGETS):
@@ -736,7 +754,7 @@ def collect(root, commit, target, cargo_home):
                    "--charset", "ascii", "--color", "never", "--no-dedupe", "--format", "{p}|{f}")
         platform_units, platform_edges = parse_tree(tree, packages, root_key)
         corroborate_edges(platform_edges, packages, nodes, platform, host, cfgs)
-        reviewed.update(u[0] for u in platform_units if u[0] != root_key)
+        reviewed.update(u[0] for u in platform_units if u[0] != root_key and u[0] not in own)
         if platform == target:
             units, edges = platform_units, platform_edges
     lock_bytes = committed_input(root, commit, "Cargo.lock")
@@ -754,13 +772,15 @@ def collect(root, commit, target, cargo_home):
                 policy["crates"][key]["sha256"] == locked[key]["checksum"], f"unlocked or changed union crate: {key}")
     components, texts = [], {}
     own_license = committed_input(root, commit, "LICENSES/Apache-2.0.txt")
-    for name in ("Cargo.toml", "engine/Cargo.toml"):
+    for name in ("Cargo.toml", "engine/Cargo.toml", *(f"{folder}/{name}" for folder in own.values()
+                                                     for name in ("Cargo.toml", "src/lib.rs"))):
         committed_input(root, commit, name)
     for artifact in artifacts:
         committed_input(root, commit, artifact["path"])
     for key in sorted({u[0] for u in units}):
         require(key in locked, f"package not in lock: {key}")
-        if key == root_key:
+        if key == root_key or key in own:
+            require(not {"source", "checksum"} & set(locked[key]), f"not our own package: {key}")
             continue
         component, notices = verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry",
                                          lambda name: committed_input(root, commit, name))
@@ -776,6 +796,8 @@ def collect(root, commit, target, cargo_home):
                      "build": ["cargo", "build", *flags, "--workspace", "--release", "--target", target],
                      "artifact_kind": "library-and-foreground-binary", "production_targets": artifacts,
                      "release_rights": "blocked", "root": root_key, "root_license": "Apache-2.0",
+                     "own_packages": [{"id": key, "path": folder, "license": "Apache-2.0"} for key, folder in sorted(own.items())
+                                      if any(u[0] == key for u in units)],
                      "components": components, "units": [unit(u) for u in units],
                      "edges": [{"from": unit(a), "to": unit(b), "kind": k} for a, b, k in edges],
                      "limits": ["No linked executable, native/system libraries, toolchain runtime, container or other packaging clearance.",

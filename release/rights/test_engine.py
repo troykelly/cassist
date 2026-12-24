@@ -64,6 +64,37 @@ class ProductionTargetsTests(unittest.TestCase):
             with self.subTest(targets=targets), self.assertRaises(Invalid):
                 validate(*targets)
 
+    def test_only_the_named_packages_of_our_own_are_accepted(self):
+        root = Path("/repository")
+
+        def package(name, folder, **changes):
+            lib = {"kind": ["lib"], "crate_types": ["lib"], "src_path": f"{root}/{folder}/src/lib.rs"}
+            return dict({"name": name, "version": "0.0.0", "id": name, "source": None, "license": "Apache-2.0",
+                         "manifest_path": f"{root}/{folder}/Cargo.toml", "targets": [lib]}, **changes)
+
+        def own(*packages):
+            return engine.own_packages(root, {p["name"] + "@0.0.0": p for p in packages}, [p["id"] for p in packages])
+
+        main = package("cassist-engine", "engine")
+        name, folder = "cassist-raw-ethernet", "engine/raw-ethernet"
+        raw = package(name, folder)
+        lib = raw["targets"][0]
+        test = {"kind": ["test"], "crate_types": ["bin"], "src_path": f"{root}/{folder}/tests/real.rs"}
+        self.assertEqual(own(main), ("cassist-engine@0.0.0", {}))
+        self.assertEqual(own(main, raw), ("cassist-engine@0.0.0", {f"{name}@0.0.0": folder}))
+        self.assertEqual(own(main, dict(raw, targets=[lib, test])), own(main, raw))
+        for packages in ((), (raw,), (main, package("another", "engine/another")), (main, raw, package("third", "third")),
+                         (dict(main, license="MIT"),), (dict(main, manifest_path="/other/engine/Cargo.toml"),),
+                         (main, dict(raw, license="MIT")), (main, dict(raw, source=engine.SOURCE)),
+                         (main, package(name, "engine/elsewhere")), (main, dict(raw, targets=[])),
+                         (main, dict(raw, targets=[lib, dict(lib, kind=["custom-build"], crate_types=["bin"])])),
+                         (main, dict(raw, targets=[dict(lib, kind=["proc-macro"], crate_types=["proc-macro"])])),
+                         (main, dict(raw, targets=[dict(lib, src_path=f"{root}/{folder}/src/other.rs")]))):
+            with self.subTest(packages=packages), self.assertRaises(Invalid):
+                own(*packages)
+        with self.assertRaises(Invalid):  # a member that the metadata does not describe
+            engine.own_packages(root, {"cassist-engine@0.0.0": main}, ["cassist-engine", name])
+
 
 class TreeTests(unittest.TestCase):
     def test_target_and_build_feature_context_and_proc_macro(self):
