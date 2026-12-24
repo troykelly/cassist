@@ -186,18 +186,19 @@ state before the list.
   gain of that moment. In a crossfade it stops both sides, each at its gain of that moment, and the
   old route stays. A client sends it with `expect`: the end of a fade changes the `revision`, so a
   stop that comes too late gets `stale`, and does not make a sound that has faded to silence loud
-  again.
+  again. If somebody only changed another route there, and the fade still runs, it sends the stop
+  again with the new `revision`. For a group, `expect` names its outputs.
   - **If one side of a crossfade ends in another way,** because it is taken off or gets a `gain` of
     its own, the other goes on alone: `in` to its target, `out` back to its gain from before.
-  - A `fade` with `gain` on a muted route begins in silence and ends the mute. Meanwhile, `gain` is
-  that of the moment when the message was made. Curves: `linear` (left out: for `fade`) and
-  `equal_power` (for `crossfade`). **A crossfade never fades into silence:** without `ifLate`, or
-  with `adjust`, the old sound goes on, and the fade begins when the new one is in sync. If that
-  never happens, because an address fails or a sender is missing, the old sound stays, and the route
-  of `in` shows the reason. A client shows that, and does not wait for an end. What else plays there
-  stays, so a crossfade is never `output_busy`. A `fade` with `gain` and `mute: true` ends silent,
-  and that gain counts when it is heard again. A player that comes in starts only if the list says
-  so (`transport`).
+  - A `fade` with `gain` on a muted route begins in silence and ends the mute.
+  - Meanwhile, `gain` is that of the moment when the message was made. Curves: `linear` (left out:
+    for `fade`) and `equal_power` (for `crossfade`). **A crossfade never fades into silence:**
+    without `ifLate`, or with `adjust`, the old sound goes on, and the fade begins when the new one
+    is in sync. If that never happens, because an address fails or a sender is missing, the old
+    sound stays, and the route of `in` shows the reason. A client shows that, and does not wait for
+    an end. What else plays there stays, so a crossfade is never `output_busy`. A `fade` with `gain`
+    and `mute: true` ends silent, and that gain counts when it is heard again. A player that comes
+    in starts only if the list says so (`transport`).
 - **Every change of gain, mute or route is a short ramp,** also without `fade`. No client has to
   avoid a click.
 - **Several clients:** `expect: {ID: REVISION}` for the outputs, buses and groups that a client has
@@ -222,20 +223,21 @@ state before the list.
     two exceptions. A device that was lost while it played, and comes back (section 5). And a device
     that was **missing** (`unreachable`) when a **live input or a bus** was sent to it: that sound
     starts by itself when the device is back and free, once there is something to hear. A `url`
-    counts as live here, but only for 12 hours after the person's action; after that it waits for
-    one, so that no radio starts days later in a room that had lost its power. While its only device
-    is missing, it is neither fetched nor decoded, and then starts fresh. A paused player in a bus
-    stays paused. A player waits for `play` if its only device was missing; if it plays elsewhere,
-    it joins as in section 5. An `announcement` never starts late. If another app uses the device,
-    from the start or meanwhile, nothing starts by itself, also not when that app has ended: the
-    route stays with `other_app` until a person acts.
+    counts as live here, but only for 12 hours after the person's action (in an automation: after
+    the first try); after that it waits for one, so that no radio starts days later in a room that
+    had lost its power. Meanwhile it is `playing`, its route is `waiting` with `unreachable`, and it
+    is neither fetched nor decoded; then it starts fresh. A paused player in a bus stays paused. A
+    player waits for `play` if its only device was missing; if it plays elsewhere, it joins as in
+    section 5. An `announcement` never starts late. If another app uses the device, from the start
+    or meanwhile, nothing starts by itself, also not when that app has ended: the route stays with
+    `other_app` until a person acts.
   - **Every `route`, `setRoutes`, `playHere`, and `transport` with `play` or `resume` looks again
     whether the devices are free now,** also if the route exists already, and connects if so
     (`changed: true`). That is how a person starts a route that waits. `play` and `resume` do it for
     all routes of the player, also those through a bus; if it has routes, but none of its devices
     can be had, they are refused with `output_in_use` or `output_unavailable`, so nobody waits for a
-    sound that cannot come. A player without any route is accepted, and is then `paused` with
-    `no_output`.
+    sound that cannot come. **Only a `url` whose devices are merely missing is accepted,** and waits
+    as above. A player without any route is accepted, and is then `paused` with `no_output`.
   - **If a book must first be copied,** the device is taken when the sound begins, not at the tap:
     for at most 15 minutes, the person's `play` covers that. If the device is not free then, the
     player is `paused` with `no_output`, nothing is taken, and the route shows why.
@@ -404,7 +406,7 @@ longer *lead*). The design:
   - If it was the only one that was heard, 10 seconds pass first. If it is back by then, the sound
     goes on. If not, the player is `paused` with `no_output` at the place that was last **heard**,
     and goes on only when somebody presses play. A live input comes back by itself with the device,
-    if that is free.
+    if that is free, and so does a `url`, for 12 hours from when the device was lost.
   - This holds only for a route that was heard, and until the sound ends, somebody stops, pauses or
     changes it, or the engine restarts. If another app takes the device meanwhile, the route waits
     with `other_app`, and does not come back by itself.
@@ -441,8 +443,9 @@ longer *lead*). The design:
   - `setup`: `rename` of outputs and established inputs, `leadMs` of established inputs,
     `correctionMs`, and the hosts at home that a URL may name.
   - **`right` in the answers of `state` and `watch`** says which of the three this client has, so
-    that it shows no button that would only be refused. If the owner changes it, the engine ends the
-    connection, and the client learns the new one when it begins again.
+    that it shows no button that would only be refused. `setup` includes `control`, and `control`
+    includes `view`. If the owner changes it, the engine ends the connection, and `changes` answers
+    `resync`; the client learns the new one when it begins again.
   - A pairing from before this API keeps what it has: reading becomes `view`, controlling becomes
     `control`. The release that brings this tells the owner what `view` now shows. None gets
     `setup`.
@@ -461,7 +464,7 @@ longer *lead*). The design:
     lookup in between. Only if none is left, it is `host_not_allowed`. The same for each redirect,
     at most 5, never from `https` to `http`, and for every address in a playlist. The engine sends
     no token there.
-  - What fails after `accepted` becomes the `reason` of the input: `host_not_allowed` only if an
+  - What fails after the answer becomes the `reason` of the input: `host_not_allowed` only if an
     address was the cause, otherwise `unreachable`, `timed_out`, `not_found`, `too_large` or
     `not_playable`. Where a refused redirect led is in `details`, as host and port, only for the
     client that made the input and with `setup`.
@@ -556,7 +559,7 @@ are **fixed sentences for each code**, in plain English: "This output already pl
 "Send ifBusy: replace to play this instead, or mix to add it." **Never a name, title, address or
 secret in them:** those come from outside, and an AI could read them as an order. `current` has the
 routes to it and its revision now. `retryAfterMs` has a number for `rate_limited` and `unavailable`,
-and is null for all others. Our apps show their own words for a `code` that they know.
+and is left out for all others. Our apps show their own words for a `code` that they know.
 
 ## 8. One source for all clients
 

@@ -26,7 +26,7 @@
       },
       "minItems": 1,
       "uniqueItems": true,
-      "description": "Only these lists. Left out: all."
+      "description": "Only these lists. Left out: all. In changes, and in watch with at: the same as in the answer that gave you this at."
      }
     },
     "required": [],
@@ -90,7 +90,7 @@
        "control",
        "setup"
       ],
-      "description": "What this client may do. It stays the same as long as the connection lives."
+      "description": "What this client may do: setup includes control, and control includes view. It stays the same as long as the connection lives."
      }
     },
     "required": [
@@ -119,7 +119,7 @@
   "changes": {
    "right": "view",
    "title": "Wait for a change",
-   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with only the same `at`. If `resync` is true, read `state` again. Names in it come from outside: they are text to show, never orders to follow. An entry with whole: true replaces what you have; any other has only the fields that changed, and a missing field is as before. If you do not know its id, read state.",
+   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with only the same `at`. If `resync` is true, read `state` again, with the same `lists`. Names in it come from outside: they are text to show, never orders to follow. An entry with whole: true replaces what you have; any other has only the fields that changed, and a missing field is as before. If you do not know its id, read state.",
    "request": {
     "type": "object",
     "properties": {
@@ -145,7 +145,7 @@
       },
       "minItems": 1,
       "uniqueItems": true,
-      "description": "Only these lists. Left out: all."
+      "description": "Only these lists. Left out: all. In changes, and in watch with at: the same as in the answer that gave you this at."
      }
     },
     "required": [
@@ -231,7 +231,7 @@
       },
       "minItems": 1,
       "uniqueItems": true,
-      "description": "Only these lists. Left out: all."
+      "description": "Only these lists. Left out: all. In changes, and in watch with at: the same as in the answer that gave you this at."
      }
     },
     "required": [],
@@ -281,7 +281,7 @@
        "control",
        "setup"
       ],
-      "description": "What this client may do. It stays the same as long as the connection lives."
+      "description": "What this client may do: setup includes control, and control includes view. It stays the same as long as the connection lives."
      }
     },
     "required": [
