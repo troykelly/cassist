@@ -2684,14 +2684,43 @@ os.{0} = broken
         tool.uninstall(delete_pairings=True)
         self.assertEqual(sorted(str(path.relative_to(folder)) for path in folder.rglob('*')),
                          ['identity', 'identity/holiday', 'identity/holiday/key.der', 'identity/new.tmp'])
-        self.assertIn(f'    {folder}/identity', '\n'.join(tool.output))
+        said = '\n'.join(tool.output)
+        self.assertIn(f'    {folder}/identity/holiday/key.der\n    {folder}/identity/new.tmp\n', said + '\n')
+        self.assertIn('may still be there', said)  # A file of the player's name is left.
+        self.assertNotIn('Deleted the key', said)
+        self.assertNotIn('Kept', said)
+
+    def test_what_is_said_after_deleting_the_pairings_is_true(self):
+        folder, _ = self.with_lan()
+
+        def words():
+            tool = self.installer()
+            tool.uninstall(delete_pairings=True)
+            said = '\n'.join(tool.output)
+            self.assertNotIn('Kept', said)
+            self.load_world('with lan')
+            return said, 'Deleted the key' in said, 'may still be there' in said
+        self.assertEqual(words()[1:], (True, False))
+        for number in range(25):
+            (folder / f'identity/photo{number:02}').write_text('mine')
+        said, *truth = words()
+        self.assertEqual(truth, [True, False])
+        self.assertIn(f'    {folder}/identity/photo00', said)
+        self.assertIn('    and 5 more', said)
+        self.assertNotIn('photo20', said)
+        (folder / 'identity/key.der').rename(folder / 'identity/old')
+        (folder / 'identity/key.der').symlink_to('old')
+        said, *truth = words()
+        self.assertEqual(truth, [False, True])
+        self.assertIn(f'    {folder}/identity/key.der\n    {folder}/identity/old', said)
 
     def test_every_file_of_the_player_is_known(self):
         engine = Path(private_install.__file__).resolve().parents[2] / 'engine/src'
-        known = {name for names in private_install.LAN_FILES.values() for name in names}
-        found = {name for path in ('local_player/identity.rs', 'local_player/identity/restore.rs', 'acme/store.rs')
-                 for name in re.findall(r'(?m)^const \w+: &str = "([a-z][a-z.-]*)";', (engine / path).read_text())}
-        self.assertEqual(found, known)
+        for folder, sources in (('identity', ('local_player/identity.rs', 'acme/store.rs')),
+                                ('pairings', ('local_player/identity/restore.rs',))):
+            found = {name for path in sources for name in
+                     re.findall(r'(?m)^const \w+: &str = "([a-z][a-z.-]*)";', (engine / path).read_text())}
+            self.assertEqual(found, set(private_install.LAN_FILES[folder]), folder)
 
     def test_nothing_is_deleted_where_something_is_mounted(self):
         """With the kernel's own mounts, also a folder of the same disk that is mounted at another place."""

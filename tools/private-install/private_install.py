@@ -3873,13 +3873,24 @@ class Installer:
             left = os.listdir(fd)
         finally:
             os.close(fd)
-        if left:
-            self.say(f'Left {shown(str(folder))}: it holds files that are not from the player.')
-            for name in left:
-                self.say(f'    {shown(str(folder / name))}')
-        else:
+        if not left:
             os.rmdir(folder)
-        self.say('Deleted the key and the paired devices of network control.')
+            self.say('Deleted the key and the paired devices of network control.')
+            return
+        # Links are not followed, and nothing is mounted here.
+        found = [Path(above, name) for above, folders, files in os.walk(folder)
+                 for name in (*files, *(one for one in folders if os.path.islink(Path(above, one))
+                                        or not os.listdir(Path(above, one))))]
+        if any(os.path.lexists(folder / name / file) for name, files in LAN_FILES.items() for file in files):
+            self.say(f'Not all is deleted in {shown(str(folder))}: the key or the paired devices of network control '
+                     'may still be there. What is left is not as the player makes it:')
+        else:
+            self.say('Deleted the key and the paired devices of network control.\n'
+                     f'Left {shown(str(folder))}: it holds files that are not from the player:')
+        for path in sorted(found)[:20]:
+            self.say(f'    {shown(str(path))}')
+        if len(found) > 20:
+            self.say(f'    and {len(found) - 20} more')
 
     def delete_named(self, above, folder, names):
         """Delete these files in this folder of an open one, and then the folder, if nothing else is in it."""
@@ -4135,7 +4146,8 @@ class Installer:
         for path in (self.root.iterdir() if self.root.is_dir() else ()):
             if path != self.versions:  # Already reported.
                 self.say(f'Left {shown(str(path))}: this tool did not create it.')
-        self.say_kept(kept)
+        if not delete_pairings:  # Otherwise it is said already what was deleted and what was left.
+            self.say_kept(kept)
         self.say('The player was removed. Your music folder was not touched.')
 
     def say_kept(self, folders):
