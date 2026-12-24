@@ -338,6 +338,7 @@ class Router(unittest.TestCase):
                     schema(DOC['operations'][step['op']]['request'], body)
                     self.assertIn(step['gives'], outcomes | set(DOC['operations'][step['op']]['errors']))
                 self.assertIn(case['then']['state'], DOC['words']['input.state'])
+                self.assertLessEqual(set(case['then']), {'state', 'position', 'sameTrack', 'rooms'})
         for case in EXAMPLES['repeats']['client']:
             with self.subTest(case['note']):
                 self.assertEqual([step for step in case['steps'] if 'says' in step], case['steps'][-1:])

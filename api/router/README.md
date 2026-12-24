@@ -843,7 +843,8 @@ player in the kitchen with an album of three tracks, `playing` or `paused` in th
 the `third` from its beginning, `stopped`, or `slow`: stopped, and the next change takes 6 seconds.
 That was a minute ago, except for `third`. A step with `timeoutMs` waits only so long. What begins
 with `@` is filled in: the ids (`@other` is another room, free), `@track` the `trackInstance` then,
-and `@album` the same album again.
+and `@album` the same album again. In `then`, `sameTrack` means the same `trackInstance`, and a
+place that did not go back; `rooms` are all rooms that the player is routed to.
 
 - **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
   every new one, all in the first messages of a watch, and all after going on. `state` has only
