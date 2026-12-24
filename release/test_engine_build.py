@@ -148,9 +148,9 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(copyright_lines([b"\0" + text, text + b"\xff"]), b"")
 
     def test_builds_only_what_is_locked_and_fetched(self):
-        self.assertIn("link-arg=-Bs", build_command(ARM64, "d", "m", "s"))
-        command = build_command("t", "d", "m", "s")
-        self.assertEqual(command[:4], ["cargo", "rustc", "--locked", "--offline"])
+        self.assertIn("link-arg=-Bs", build_command(ARM64, "d", "m", "s", 5))
+        command = build_command("t", "d", "m", "s", 5)
+        self.assertEqual(command[:6], ["env", "CASSIST_BUILT=5", "cargo", "rustc", "--locked", "--offline"])
         self.assertEqual(command[-3:], ["--", "-C", "link-arg=-Wl,-Map=m"])
 
     def test_refuses_other_notices_of_the_standard_library(self):
@@ -184,6 +184,7 @@ class BuildTests(unittest.TestCase):
             def run(command, **_):
                 if command[0] == "readelf":
                     return subprocess.CompletedProcess(command, 0, stdout=glibc)
+                self.assertEqual(command[:2], ["env", "CASSIST_BUILT=1798000000"])  # the time of the commit
                 program = Path(command[command.index("--target-dir") + 1], target, "release/cassist-engine")
                 program.parent.mkdir(parents=True)
                 program.write_bytes(engine)
@@ -195,7 +196,8 @@ class BuildTests(unittest.TestCase):
                     patch.object(engine_build, "committed_input", lambda root, commit, name: f"{name} of {commit}".encode()), \
                     patch.object(engine_build, "std_notices", return_value=b"std"), \
                     patch.object(engine_build.subprocess, "run", run), patch("builtins.print"), \
-                    patch.object(engine_build.subprocess, "check_output", lambda command, **_: libc if "dpkg" in command[0] else "/"), \
+                    patch.object(engine_build.subprocess, "check_output", lambda command, **_:
+                                 libc if "dpkg" in command[0] else "1798000000\n" if command[0] == "git" else "/"), \
                     patch.object(sys, "argv", ["x", "--commit", "c", "--target", target, "--output", f"{scratch}/out"]), \
                     patch.object(sys, "stderr"):
                 try:
