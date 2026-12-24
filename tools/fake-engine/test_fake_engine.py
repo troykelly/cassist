@@ -203,10 +203,10 @@ class Rules(unittest.TestCase):
     def test_only_what_can_start_sound_has_a_margin(self):
         self.apply(play())
         route, = self.state()['routes']
-        for place, (change, held) in enumerate((({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 90}, False), ({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-1']}, True),
+        for place, (change, held) in enumerate((({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 90}, False), ({'kind': 'setRoutes', 'to': 'out-living', 'from': ['in-1']}, True), ({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-1']}, False),
                                                ({'kind': 'unroute', 'route': route}, False), ({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': []}, False))):
             self.now += 100
-            self.apply({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 50}, {'kind': 'route', 'from': 'in-1', 'to': 'out-kitchen'}, client='other')
+            self.apply({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 50}, {'kind': 'route', 'from': 'in-1', 'to': 'out-kitchen'}, {'kind': 'unroute', 'from': 'in-1', 'to': 'out-living'}, client='other')
             self.now += 4  # A second before the wish.
             self.assertEqual(self.apply(change, **self.old(f'r{place}')).get('code'), 'newer_command' if held else None, change)
 
@@ -234,6 +234,26 @@ class Rules(unittest.TestCase):
         self.ask('transport', {'input': player, 'action': 'repeat', 'mode': 'off'}, 'other')
         self.assertEqual(self.ask('transport', {'input': player, 'action': 'repeat', 'mode': 'all', **self.old('m1')})['code'], 'newer_command')
         self.assertNotIn('code', self.ask('transport', {'input': player, 'action': 'shuffle', 'on': True, **self.old('m2')}))
+
+    def test_wishes_can_arrive_in_another_order(self):
+        self.apply(play())
+        self.now += 100
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'}, 'other')
+        self.ask('output', {'id': 'out-kitchen', 'percent': 30}, 'other')
+        self.now += 2
+        late = {'engineInstance': self.engine.instance, 'ageMs': 9000}
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'pause', 'requestId': 'a', **late}, 'other')
+        self.ask('output', {'id': 'out-kitchen', 'percent': 10, 'requestId': 'b', **late}, 'other')
+        self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'play', **self.old('c')})['code'], 'newer_command')
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 80, **self.old('d')})['code'], 'newer_command')
+
+    def test_a_group_that_is_turned_down_is_never_held_up(self):
+        self.apply({'kind': 'createGroup', 'name': 'Up', 'outputs': ['out-kitchen', 'out-living']})  # 40 and 25.
+        group, = self.state()['groups']
+        self.ask('output', {'id': 'out-living', 'percent': 26}, 'other')
+        self.assertNotIn('code', self.ask('output', {'id': group, 'percent': 30, **self.old('a')}))
+        self.now += 100
+        self.assertNotIn('code', self.ask('output', {'id': group, 'percent': 29, **{**self.old('b'), 'ageMs': 12000}}))
 
     def test_a_question_that_was_overtaken_lowers_nothing(self):
         for age, ask, code in ((5000, True, 'not_received'), (2000, True, 'not_received'), (4000, None, 'cancelled'), (5000, None, 'cancelled')):
@@ -309,6 +329,13 @@ class Rules(unittest.TestCase):
         self.assertEqual(kept(), 90_000)
         self.now += 2
         self.assertEqual(kept(), 2 * CHAPTER_MS + 4000)
+        self.ask('transport', {'input': 'in-1', 'action': 'pause'})
+        self.jump(placeMs=500_000)
+        self.ask('transport', {'input': 'in-1', 'action': 'stop'})
+        self.assertEqual(kept(), 500_000)  # A person jumped there.
+        self.ask('transport', {'input': 'in-1', 'action': 'play', 'source': {'id': 'novel', 'begin': 'start'}})
+        self.ask('transport', {'input': 'in-1', 'action': 'stop'})
+        self.assertEqual(kept(), 500_000)
 
     def test_next_in_a_book_is_a_far_jump(self):
         self.apply(play(source='novel'))

@@ -33,7 +33,7 @@ MINUTE = 60_000
 KEEP_SECONDS = 600
 WAY_SECONDS, AGE_MS = 5, 10_000  # So long a request may be on its way, and so old a wish may still be carried out.
 COUNTED = {'play', 'pause', 'resume', 'stop', 'next', 'previous', 'seek', 'cancel_preparing', 'playHere', 'crossfade', 'route', 'unroute', 'setRoutes', 'setGroup', 'remove'}
-QUIET = {'pause', 'stop', 'unroute', 'remove'}
+QUIET = {'pause', 'stop', 'cancel_preparing', 'unroute', 'remove'}
 PAGE, PAGE_SECONDS = 48 * 1024, 30
 SNAPSHOTS = 50  # So far back, only changed fields are sent.
 WAIT_SECONDS = 12 * 3600  # So long the address of a stream waits for a speaker that is missing.
@@ -259,16 +259,19 @@ class Engine:
 
     def _hear(self, one, now):
         """Notes where a book is. A book heard to its last 30 seconds is finished."""
-        if not (book := one.get('_book')):
+        if not one.get('_book'):
             return
-        file = one['player']['queue']['position']
         if self._whole(one) - one['_run'] >= 3000:
-            self.places[book] = file, min(now, CHAPTER_MS), self.clock()
-        if file == len(one['_songs']) and now > CHAPTER_MS - 30_000:
-            del self.places[book]
+            self._keep(one, now)
         if one.get('_back') is not None and self._whole(one) - one['_run'] >= 5 * MINUTE:
             one['_back'] = one['_anchor'] = None  # Whoever listens on so long is at the right place.
             self._show_back(one)
+
+    def _keep(self, one, now):
+        file = one['player']['queue']['position']
+        self.places[one['_book']] = file, min(now, CHAPTER_MS), self.clock()
+        if file == len(one['_songs']) and now > CHAPTER_MS - 30_000:
+            del self.places[one['_book']]
 
     def _go(self, one, whole):
         """A jump in a book."""
@@ -283,6 +286,7 @@ class Engine:
         if before - one['_run'] >= MINUTE:
             one['_anchor'] = before
         now = one['_run'] = self._whole(one)
+        one['_jumped'] = True
         if one.get('_anchor') is not None and abs(now - one['_anchor']) > MINUTE:
             one['_back'] = one['_anchor']
         self._show_back(one)
@@ -631,7 +635,8 @@ class Engine:
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
                     for thing in {thing for _, things in wishes for thing in things}:
-                        self.last.setdefault(thing, {})[client] = wished
+                        mine = self.last.setdefault(thing, {})
+                        mine[client] = max(wished, mine.get(client, wished))  # They can arrive in another order.
             except Refused as refused:
                 answer = refused
             if keep:
@@ -655,7 +660,7 @@ class Engine:
             values, louder = set(), False
             if action in ('output', 'setVolume') and 'percent' in change:
                 values = {('volume', id) for id in rooms(change.get('id') or change.get('output'))}
-                louder = any((outputs[id]['volume'] or 0) < change['percent'] for _, id in values if id in outputs)
+                louder = change['percent'] > max((outputs[id]['volume'] or 0 for _, id in values if id in outputs), default=0)
             elif action in ('repeat', 'shuffle'):
                 values, louder = {(action, change.get('input'))}, True
             elif action in ('setRoute', 'fade', 'route'):
@@ -676,7 +681,8 @@ class Engine:
                         open_ones += outputs[id]['members']
             for id in found & set(outputs):
                 found.update(one['id'] for one in Batch(self, self.data, {}, '', '').sources_of(id) if one['player'])
-            wishes.append(('quiet' if action in QUIET or change.get('from') == [] else 'loud', found))
+            begins = action != 'setRoutes' or any(not any(route['from'] == source and route['to'] == to for route in routes.values()) for source in change['from'] for to in rooms(change['to']))
+            wishes.append(('quiet' if action in QUIET or not begins else 'loud', found))
         return wishes
 
     def _transport(self, body, client, name):
@@ -1104,7 +1110,7 @@ class Batch:
             ms = max(0, ms - 5000)  # After a break, a little of what was heard before.
         self.engine._begin(one, file - 1, ms)
         if book:
-            one['_run'] = self.engine._whole(one)
+            one['_run'], one['_jumped'] = self.engine._whole(one), False
 
     def take(self, one):
         """Somebody wants to hear it now: look again whether its speakers are free."""
@@ -1234,6 +1240,8 @@ class Batch:
                 player['track']['positionMs'] = self.engine._position(one)
                 one['state'] = 'paused'
         elif action == 'stop':
+            if one.get('_book') and one.get('_jumped') and player['track']:
+                self.engine._keep(one, self.engine._position(one))
             self.engine._stop(one)
             if one['temporary']:
                 self.drop(one['id'])  # It has ended.
