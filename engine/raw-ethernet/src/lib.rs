@@ -24,11 +24,10 @@ pub type Mac = [u8; 6];
 
 /// Destination, source and protocol.
 const HEADER: usize = 14;
-/// Not in `libc` 0.2.191 by this name. Linux 4.20 and later.
-const IGNORE_OUTGOING: c_int = 23;
 
 pub struct Socket {
     fd: OwnedFd,
+    frames: Frames,
     index: c_int,
     mac: Mac,
 }
@@ -101,7 +100,18 @@ impl From<u16> for Frames {
 }
 
 impl Frames {
+    /// The same again, on what was received: whoever made the socket could have put other
+    /// frames into its queue before the filter was there.
+    fn matches(&self, header: &[u8; HEADER], payload: &[u8]) -> bool {
+        header[12..] == self.protocol.to_be_bytes()
+            && self.destination.is_none_or(|to| header[..6] == to)
+            && self.first.is_none_or(|(bits, value)| {
+                payload.first().is_some_and(|byte| byte & bits == value)
+            })
+    }
+
     /// The tag is out of the frame by the time it runs, so the protocol is always at byte 12.
+    /// A frame with two tags keeps the inner one there, and is dropped.
     fn filter(&self) -> Vec<libc::sock_filter> {
         const LOAD_16: u32 = libc::BPF_LD | libc::BPF_H | libc::BPF_ABS;
         const LOAD_32: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
@@ -147,8 +157,8 @@ fn only(fd: &OwnedFd, frames: &Frames) -> io::Result<()> {
 }
 
 /// Fills `into`, and gives the size that the kernel names. For a filter it counts steps.
-fn get<T: Plain>(fd: &OwnedFd, name: c_int, into: &mut [T]) -> io::Result<usize> {
-    let mut size = if name == libc::SO_GET_FILTER {
+fn get<T: Plain>(fd: &OwnedFd, level: c_int, name: c_int, into: &mut [T]) -> io::Result<usize> {
+    let mut size = if (level, name) == (libc::SOL_SOCKET, libc::SO_GET_FILTER) {
         into.len()
     } else {
         size_of_val(into)
@@ -158,7 +168,7 @@ fn get<T: Plain>(fd: &OwnedFd, name: c_int, into: &mut [T]) -> io::Result<usize>
     check(unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),
-            libc::SOL_SOCKET,
+            level,
             name,
             into.as_mut_ptr().cast(),
             &raw mut size,
@@ -169,14 +179,26 @@ fn get<T: Plain>(fd: &OwnedFd, name: c_int, into: &mut [T]) -> io::Result<usize>
 
 /// Whether it is as `open` leaves it.
 fn is_ours(fd: &OwnedFd, frames: &Frames) -> io::Result<bool> {
-    let number = |name| {
+    let number = |level, name| {
         let mut value = [0 as c_int];
-        get(fd, name, &mut value).map(|_| value[0])
+        get(fd, level, name, &mut value).map(|_| value[0])
     };
-    if number(libc::SO_DOMAIN)? != libc::AF_PACKET
-        || number(libc::SO_TYPE)? != libc::SOCK_RAW
-        || number(libc::SO_LOCK_FILTER)? != 1
-    {
+    for (level, name, wanted) in [
+        (libc::SOL_SOCKET, libc::SO_DOMAIN, libc::AF_PACKET),
+        (libc::SOL_SOCKET, libc::SO_TYPE, libc::SOCK_RAW),
+        (libc::SOL_SOCKET, libc::SO_LOCK_FILTER, 1),
+        (libc::SOL_PACKET, libc::PACKET_IGNORE_OUTGOING, 1),
+        (libc::SOL_PACKET, libc::PACKET_AUXDATA, 1),
+        // It would put something else before each frame.
+        (libc::SOL_PACKET, libc::PACKET_VNET_HDR, 0),
+    ] {
+        if number(level, name)? != wanted {
+            return Ok(false);
+        }
+    }
+    // SAFETY: only asks for the flags of an open descriptor.
+    let flags = check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) })?;
+    if flags & libc::O_NONBLOCK != 0 {
         return Ok(false);
     }
     let wanted = frames.filter();
@@ -188,7 +210,7 @@ fn is_ours(fd: &OwnedFd, frames: &Frames) -> io::Result<bool> {
     };
     // The kernel refuses this if its program is longer.
     let mut found = vec![nothing; wanted.len()];
-    let steps = get(fd, libc::SO_GET_FILTER, &mut found)?;
+    let steps = get(fd, libc::SOL_SOCKET, libc::SO_GET_FILTER, &mut found)?;
     let same = |(a, b): (&libc::sock_filter, &libc::sock_filter)| {
         (a.code, a.jt, a.jf, a.k) == (b.code, b.jt, b.jf, b.k)
     };
@@ -216,7 +238,7 @@ impl Socket {
         only(&fd, &frames)?;
         // Nobody can change the filter any more, also not whoever gets the socket later.
         set(&fd, libc::SOL_SOCKET, libc::SO_LOCK_FILTER, &1)?;
-        set(&fd, libc::SOL_PACKET, IGNORE_OUTGOING, &1)?;
+        set(&fd, libc::SOL_PACKET, libc::PACKET_IGNORE_OUTGOING, &1)?;
         // Linux takes the tag out of the frame. This gives it back beside the frame.
         set(&fd, libc::SOL_PACKET, libc::PACKET_AUXDATA, &1)?;
         // SAFETY: a plain C struct of integers, for which all zeroes is a value.
@@ -234,14 +256,19 @@ impl Socket {
 
     /// Goes on with a socket that `open` made, perhaps in another process. That needs no
     /// right. Refuses everything that is not a raw packet socket on this interface, with
-    /// the locked filter for these frames. The time limit, the groups and the priority
-    /// belong to the socket and are as they were.
+    /// the locked filter for these frames and the options that `open` sets, or that does not
+    /// wait. The time limit, the groups and the priority belong to the socket and are as they
+    /// were.
     ///
-    /// **The check holds for this moment only.** Linux lets whoever holds the socket bind it
-    /// to another interface, send there, and send any protocol, without any right. A process
-    /// that must not be able to do that needs a limit on its system calls.
+    /// **It is no protection against whoever made the socket or holds a copy.** Without any
+    /// right, he can later bind it to another interface, send there, send any protocol, and
+    /// change every option but the filter. A receive ring, which makes `receive` silent,
+    /// does not show here at all. And `interface` is a number in the network namespace of the
+    /// socket, which can be another one than ours. A process that must not be able to do such
+    /// things with it needs a limit on its system calls.
     pub fn from_open(fd: OwnedFd, interface: u32, frames: impl Into<Frames>) -> io::Result<Self> {
-        if !is_ours(&fd, &frames.into())? {
+        let frames = frames.into();
+        if !is_ours(&fd, &frames)? {
             return Err(io::ErrorKind::Unsupported.into());
         }
         // SAFETY: a plain C struct of integers, for which all zeroes is a value.
@@ -252,12 +279,14 @@ impl Socket {
             libc::getsockname(fd.as_raw_fd(), (&raw mut address).cast(), &raw mut size)
         })?;
         let there = interface != 0 && u32::try_from(address.sll_ifindex) == Ok(interface);
-        if !there || address.sll_halen != 6 {
+        let all = address.sll_protocol == (libc::ETH_P_ALL as u16).to_be();
+        if !there || !all || address.sll_halen != 6 {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let [a, b, c, d, e, f, ..] = address.sll_addr;
         Ok(Self {
             fd,
+            frames,
             index: address.sll_ifindex,
             mac: [a, b, c, d, e, f],
         })
@@ -303,6 +332,8 @@ impl Socket {
 
     /// How long `receive` waits. Zero means for ever.
     pub fn set_timeout(&self, wait: Duration) -> io::Result<()> {
+        // Rounded up: a very short time must not become the endless one.
+        let wait = wait.saturating_add(Duration::from_nanos(999));
         let value = libc::timeval {
             tv_sec: wait.as_secs().try_into().unwrap_or(libc::time_t::MAX),
             tv_usec: wait.subsec_micros().into(),
@@ -310,11 +341,18 @@ impl Socket {
         set(&self.fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &value)
     }
 
-    /// Sends a whole frame that begins with its Ethernet header.
+    /// Sends a whole frame that begins with its Ethernet header. Never waits: `WouldBlock` if
+    /// too much is on its way already, and then this frame is not sent.
     pub fn send(&self, frame: &[u8]) -> io::Result<()> {
         // SAFETY: the pointer and the length describe `frame`, which outlives the call.
-        let sent =
-            unsafe { libc::send(self.fd.as_raw_fd(), frame.as_ptr().cast(), frame.len(), 0) };
+        let sent = unsafe {
+            libc::send(
+                self.fd.as_raw_fd(),
+                frame.as_ptr().cast(),
+                frame.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
         if sent < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -340,18 +378,23 @@ impl Socket {
     }
 
     /// Puts the payload of the next frame into `into`. `None` if the time ran out, a signal
-    /// came, or the frame was longer than `into` and is lost.
+    /// came, or the frame was longer than `into` or not one of ours, and is lost.
     ///
-    /// If the interface goes down or away, Linux gives **one** error, and after that only
-    /// silence. `send` fails each time.
+    /// If the interface goes down or away, Linux gives **one** error to one of all who hold
+    /// the socket, from this or from `send`, and after that only silence. If it only went
+    /// down, frames come again once it is up.
     pub fn receive(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
         let mut header = [0u8; HEADER];
         let message = self.take(&mut header, into, 0)?;
         let Some(message) = message.filter(|message| !message.cut) else {
             return Ok(None);
         };
+        let payload = message.length.checked_sub(HEADER);
+        let Some(length) = payload.filter(|n| self.frames.matches(&header, &into[..*n])) else {
+            return Ok(None);
+        };
         let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = header;
-        Ok(message.length.checked_sub(HEADER).map(|length| Received {
+        Ok(Some(Received {
             destination: [a, b, c, d, e, f],
             source: [g, h, i, j, k, l],
             length,
@@ -361,9 +404,10 @@ impl Socket {
     }
 
     /// The next frame that was sent, and when. `None` if none is known by now; it can come
-    /// late or never. Puts the whole frame into `into`, as it was given to `send`, so that
-    /// the caller can tell which one it was. If `into` is too short, that time is lost, and
-    /// it is an error. Never waits.
+    /// late or never. Puts the whole frame into `into`, so that the caller can tell which one
+    /// it was. Some network cards make it longer first, up to 60 bytes and 4 more, so compare
+    /// only the beginning, and leave room. If `into` is too short, that time is lost, and it
+    /// is an error. Never waits.
     pub fn sent(&self, into: &mut [u8]) -> io::Result<Option<(usize, Stamp)>> {
         let flags = libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT;
         while let Some(message) = self.take(&mut [], into, flags)? {
@@ -408,7 +452,8 @@ impl Socket {
                 _ => Err(error),
             };
         };
-        let (vlan, stamp) = extras(&message);
+        // SAFETY: nothing has changed it since `recvmsg`, and `control` is still there.
+        let (vlan, stamp) = unsafe { extras(&message) };
         Ok(Some(Message {
             length,
             cut: message.msg_flags & libc::MSG_TRUNC != 0,
@@ -426,9 +471,11 @@ struct Message {
     stamp: Option<Stamp>,
 }
 
-/// What came beside the frame. `message` must be as `recvmsg` left it, with its control
-/// buffer still there.
-fn extras(message: &libc::msghdr) -> (Option<u16>, Option<Stamp>) {
+/// What came beside the frame.
+///
+/// # Safety
+/// `message` is as `recvmsg` left it, with its control buffer still there.
+unsafe fn extras(message: &libc::msghdr) -> (Option<u16>, Option<Stamp>) {
     let (mut vlan, mut stamp) = (None, None);
     // SAFETY: the kernel has set the control buffer and its length.
     let mut item = unsafe { libc::CMSG_FIRSTHDR(message) };
@@ -502,14 +549,23 @@ impl AsFd for Socket {
     }
 }
 
-/// Plain C values that a socket option can have.
-trait Plain {}
-impl Plain for c_int {}
-impl Plain for libc::c_uint {}
-impl Plain for libc::timeval {}
-impl Plain for libc::packet_mreq {}
-impl Plain for libc::sock_fprog {}
-impl Plain for libc::sock_filter {}
+/// C values that a socket option can have.
+///
+/// # Safety
+/// Any bytes are a value, and it owns nothing.
+unsafe trait Plain {}
+// SAFETY: integers only.
+unsafe impl Plain for c_int {}
+// SAFETY: integers only.
+unsafe impl Plain for libc::c_uint {}
+// SAFETY: integers only.
+unsafe impl Plain for libc::timeval {}
+// SAFETY: integers only.
+unsafe impl Plain for libc::packet_mreq {}
+// SAFETY: integers and a raw pointer only.
+unsafe impl Plain for libc::sock_fprog {}
+// SAFETY: integers only.
+unsafe impl Plain for libc::sock_filter {}
 
 #[cfg(test)]
 mod tests;

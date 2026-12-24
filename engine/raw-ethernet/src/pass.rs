@@ -13,6 +13,9 @@ use std::{
 const ROOM: usize = 136;
 /// Goes with the descriptor, because a stream carries none without a byte.
 const MARK: u8 = 0xfd;
+/// Not in `libc` 0.2.191: a descriptor of the sender's process, if somebody has asked for it
+/// at our end.
+const SCM_PIDFD: c_int = 4;
 
 /// The other side gets a copy, together with one byte of the stream. Its next step must be
 /// [`receive_descriptor`].
@@ -21,8 +24,8 @@ pub fn send_descriptor(to: impl AsFd, descriptor: BorrowedFd<'_>) -> io::Result<
 }
 
 /// Exactly one descriptor, which no program that is started later inherits. Everything else
-/// is an error, and whatever came with it is closed. The byte is used up in any case, so
-/// after an error other than a time limit, close the connection.
+/// is an error, and whatever came with it is closed. After an
+/// error other than a time limit or a signal, close the connection: the byte is used up.
 pub fn receive_descriptor(from: impl AsFd) -> io::Result<OwnedFd> {
     receive(from.as_fd(), &mut [0; ROOM])
 }
@@ -93,7 +96,9 @@ fn receive(from: BorrowedFd<'_>, control: &mut [u64]) -> io::Result<OwnedFd> {
         // SAFETY: `CMSG_FIRSTHDR` and `CMSG_NXTHDR` give null or a whole header inside the
         // buffer, which is aligned for it.
         let head = unsafe { &*item };
-        if (head.cmsg_level, head.cmsg_type) == (libc::SOL_SOCKET, libc::SCM_RIGHTS) {
+        let kind = (head.cmsg_level, head.cmsg_type);
+        strange |= kind != (libc::SOL_SOCKET, libc::SCM_RIGHTS);
+        if [libc::SCM_RIGHTS, SCM_PIDFD].contains(&kind.1) && kind.0 == libc::SOL_SOCKET {
             // SAFETY: no access, only a computed length.
             let empty = unsafe { libc::CMSG_LEN(0) } as usize;
             #[allow(clippy::unnecessary_cast, reason = "with musl it is a u32")]
@@ -104,13 +109,15 @@ fn receive(from: BorrowedFd<'_>, control: &mut [u64]) -> io::Result<OwnedFd> {
                     let data = libc::CMSG_DATA(item).cast::<c_int>();
                     data.add(index).read_unaligned()
                 };
+                // Instead of the descriptor of a process, there can be an error.
+                if number < 0 {
+                    continue;
+                }
                 // SAFETY: the kernel has just opened it for us, and nobody else knows it.
                 let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
                 strange |= first.is_some();
                 first.get_or_insert(descriptor);
             }
-        } else {
-            strange = true;
         }
         // SAFETY: `item` came from the same message.
         item = unsafe { libc::CMSG_NXTHDR(&raw const message, item) };
@@ -215,6 +222,32 @@ mod tests {
                 drop(near);
             }
         }
+    }
+
+    #[test]
+    fn the_descriptor_of_a_process_is_refused_and_closed() {
+        let open = || {
+            let all = std::fs::read_dir("/proc/self/fd").unwrap();
+            let target =
+                |entry: io::Result<std::fs::DirEntry>| std::fs::read_link(entry.ok()?.path()).ok();
+            all.filter_map(target)
+                .filter(|to| to.to_string_lossy().contains("pidfd"))
+                .count()
+        };
+        let before = open();
+        let (near, far) = UnixStream::pair().unwrap();
+        let on: c_int = 1;
+        // SAFETY: the pointer and the size describe `on`.
+        let set = unsafe {
+            let size = size_of::<c_int>() as libc::socklen_t;
+            let (level, name) = (libc::SOL_SOCKET, libc::SO_PASSPIDFD);
+            libc::setsockopt(far.as_raw_fd(), level, name, (&raw const on).cast(), size)
+        };
+        check(set).unwrap();
+        send_descriptor(&near, near.as_fd()).unwrap();
+        let kind = receive_descriptor(&far).unwrap_err().kind();
+        assert_eq!(kind, io::ErrorKind::InvalidData);
+        assert_eq!(open(), before);
     }
 
     #[test]

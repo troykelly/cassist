@@ -229,8 +229,19 @@ fn a_socket_gets_only_its_stream_or_only_control() {
         let next = || socket.receive(&mut into).unwrap().map(|_| into[0]);
         std::iter::from_fn(next).collect::<Vec<_>>()
     };
-    assert_eq!(hear(&one), [2, 0xfc]);
-    assert_eq!(hear(&two), [0xfa, 0xfc]);
+    let both = Frames {
+        destination: Some(GROUP),
+        ..control
+    };
+    let three = Socket::open("raw-b", both).unwrap();
+    three.set_timeout(Duration::from_millis(100)).unwrap();
+    for (to, first) in [(GROUP, 2), (OTHER, 0xfa), (GROUP, 0xfb)] {
+        let whole = frame(to, sender.mac(), &[0x88, 0xba], &[first; 50]);
+        sender.send(&whole).unwrap();
+    }
+    assert_eq!(hear(&three), [0xfb]);
+    assert_eq!(hear(&one), [2, 0xfc, 2, 0xfb]);
+    assert_eq!(hear(&two), [0xfa, 0xfc, 0xfa, 0xfb]);
     // The check tells them apart too.
     let interface = one.interface();
     let copy = || one.as_fd().try_clone_to_owned().unwrap();
@@ -245,6 +256,72 @@ fn a_socket_gets_only_its_stream_or_only_control() {
     ] {
         assert!(Socket::from_open(copy(), interface, wrong).is_err());
     }
+}
+
+/// Whoever makes the socket can prepare it, so that it only looks like one of ours.
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn a_prepared_socket_is_refused_or_harmless() {
+    let sender = Socket::open("raw-a", 0x88bb).unwrap();
+    let make = || Socket::open("raw-b", 0x88bb).unwrap();
+    let interface = make().interface();
+    let again = |socket: Socket| Socket::from_open(socket.into(), interface, 0x88bb);
+    assert!(again(make()).is_ok());
+    for (name, value) in [
+        (libc::PACKET_VNET_HDR, 1),
+        (libc::PACKET_AUXDATA, 0),
+        (libc::PACKET_IGNORE_OUTGOING, 0),
+    ] {
+        let socket = make();
+        set(&socket.fd, libc::SOL_PACKET, name, &(value as c_int)).unwrap();
+        assert!(again(socket).is_err(), "{name}");
+    }
+    let socket = make();
+    // SAFETY: only sets a flag of an open descriptor.
+    check(unsafe { libc::fcntl(socket.fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }).unwrap();
+    assert!(again(socket).is_err());
+
+    // Frames that came before the filter: the kernel leaves them in the queue.
+    let index = c_int::try_from(interface).unwrap();
+    // SAFETY: no pointers; the new descriptor is owned by nobody else.
+    let fd = unsafe {
+        let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC;
+        let all = c_int::from((libc::ETH_P_ALL as u16).to_be());
+        OwnedFd::from_raw_fd(check(libc::socket(libc::AF_PACKET, kind, all)).unwrap())
+    };
+    // SAFETY: a plain C struct of integers, for which all zeroes is a value.
+    let mut address: libc::sockaddr_ll = unsafe { zeroed() };
+    address.sll_family = libc::AF_PACKET as u16;
+    address.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
+    address.sll_ifindex = index;
+    let size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+    // SAFETY: the pointer and the size describe `address`.
+    check(unsafe { libc::bind(fd.as_raw_fd(), (&raw const address).cast(), size) }).unwrap();
+    let foreign = frame([0xff; 6], sender.mac(), &[0x88, 0xbc], &[1; 50]);
+    let ours = frame([0xff; 6], sender.mac(), &[0x88, 0xbb], &[2; 50]);
+    sender.send(&foreign).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    only(&fd, &0x88bb.into()).unwrap();
+    set(&fd, libc::SOL_SOCKET, libc::SO_LOCK_FILTER, &1).unwrap();
+    set(&fd, libc::SOL_PACKET, libc::PACKET_IGNORE_OUTGOING, &1).unwrap();
+    set(&fd, libc::SOL_PACKET, libc::PACKET_AUXDATA, &1).unwrap();
+    let socket = Socket::from_open(fd, interface, 0x88bb).unwrap();
+    socket.set_timeout(Duration::from_millis(20)).unwrap();
+    sender.send(&ours).unwrap();
+    let mut into = [0; 100];
+    let heard: Vec<_> = (0..200)
+        .filter_map(|_| socket.receive(&mut into).unwrap().map(|_| into[0]))
+        .take(1)
+        .collect();
+    assert_eq!(heard, [2]);
+}
+
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn the_shortest_time_limit_ends() {
+    let socket = Socket::open("raw-b", 0x88bd).unwrap();
+    socket.set_timeout(Duration::from_nanos(1)).unwrap();
+    assert_eq!(socket.receive(&mut [0; 100]).unwrap(), None);
 }
 
 /// Opens a socket with its right, hands it over standard input, and ends.
