@@ -853,6 +853,12 @@ raw ADTS files is approximate. Seeking in MP3 reads the file from its start to f
 the right audio, without decoding it, so far seeks in very long files start after a
 silence on slow storage.
 
+Compared sample by sample with a decoder of the whole file, `ffmpeg` 6.1 and 7.1 give the same
+sound after such a seek, or begin at most one sample apart, in synthetic files with tags, false
+frame headers, joined parts and changing bit rates. Where the sample rate changes within a file,
+the place was right to within a tenth of a millisecond with 7.1. An MP3 without a stated bit rate
+("free format") from its start on hardly plays at all, with or without a seek.
+
 Raw `hw:` devices are refused with `unsupported_device`: they do not convert, and
 may play at the wrong speed. Use `default` or `plughw:`. Other names that bypass
 conversion, such as an alias for a raw device, cannot be detected.
