@@ -1,5 +1,5 @@
 {
-  "about": "What a client shows when a person chooses an engine that mDNS found and that is not paired (api/v1/README.md, An address found before pairing). Synthetic. Keys A and B stand for the values in 'keys'. An address that is not in 'network' does not answer. 1.1.1.1 only stands for a public address: a test never connects to it. 'applicationBytesSent' is before the handoff. 'lists' says what is listed before a person chooses. 'warning': the client says that anybody in the network can have announced this address, and to open it only if it is exactly the one that Cassist showed after the installation. Announcements stand in the order in which they were heard. 'pairedKeys': this client holds pairings with these keys. 'own': listed as its own engine, not as a found one.",
+  "about": "What a client shows when a person chooses an engine that mDNS found and that is not paired (api/v1/README.md, An address found before pairing). Synthetic. Keys A and B stand for the values in 'keys'. An address that is not in 'network' does not answer. 1.1.1.1 only stands for a public address: a test never connects to it. 'applicationBytesSent' is before the handoff. 'lists' says what is listed before a person chooses. 'warning': the client says that anybody in the network can have announced this address, and to open it only if it is exactly the one that Cassist showed after the installation. Announcements stand in the order in which they were heard. 'pairedKeys': this client holds pairings with these keys. 'own': listed as its own engine, not as a found one. 'pairedNames': the names kept for them. 'ignoredKeys': only dismissed by a person. 'link': the address may be a link.",
   "keys": {
     "A": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
     "B": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBI"
@@ -32,7 +32,8 @@
         "shown": "192.168.77.20:8443",
         "applicationBytesSent": 0,
         "stored": false,
-        "warning": true
+        "warning": true,
+        "link": false
       }
     },
     {
@@ -67,7 +68,8 @@
         "shown": "192.168.77.21:8443",
         "applicationBytesSent": 0,
         "warning": true,
-        "stored": false
+        "stored": false,
+        "link": false
       }
     },
     {
@@ -109,7 +111,8 @@
         "shown": "192.168.77.21:8443",
         "applicationBytesSent": 0,
         "warning": true,
-        "stored": false
+        "stored": false,
+        "link": false
       }
     },
     {
@@ -176,7 +179,8 @@
         "shown": "192.168.77.21:8443",
         "applicationBytesSent": 0,
         "warning": true,
-        "stored": false
+        "stored": false,
+        "link": false
       }
     },
     {
@@ -332,7 +336,8 @@
         "applicationBytesSent": 0,
         "grantSentTo": "192.168.77.20:8443",
         "warning": true,
-        "stored": false
+        "stored": false,
+        "link": false
       }
     },
     {
@@ -368,7 +373,8 @@
         "grantSentTo": null,
         "says": "this code belongs to another Cassist",
         "warning": true,
-        "stored": false
+        "stored": false,
+        "link": false
       }
     },
     {
@@ -409,7 +415,8 @@
         "applicationBytesSent": 0,
         "grantSentTo": "192.168.77.21:8443",
         "warning": true,
-        "stored": false
+        "stored": false,
+        "link": false
       }
     },
     {
@@ -501,7 +508,8 @@
         "applicationBytesSent": 0,
         "stored": false,
         "shown": "192.168.77.66:8443",
-        "warning": true
+        "warning": true,
+        "link": false
       }
     },
     {
@@ -543,7 +551,8 @@
         "shown": "192.168.77.66:8443",
         "warning": true,
         "grantSentTo": null,
-        "says": "this code belongs to another Cassist"
+        "says": "this code belongs to another Cassist",
+        "link": false
       }
     },
     {
@@ -913,7 +922,8 @@
         "applicationBytesSent": 0,
         "stored": false,
         "shown": "192.168.77.20:8443",
-        "warning": false
+        "warning": false,
+        "link": true
       }
     },
     {
@@ -985,8 +995,110 @@
         "applicationBytesSent": 0,
         "stored": false,
         "shown": "192.168.77.66:8443",
-        "warning": true
+        "warning": true,
+        "link": false
       }
+    },
+    {
+      "name": "a limit: a copy that has the key of the pairing passes without the warning",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "pairedKeys": [
+        "A"
+      ],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.66"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.66:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.66"
+        }
+      ],
+      "expected": {
+        "applicationBytesSent": 0,
+        "stored": false,
+        "shown": "192.168.77.66:8443",
+        "warning": false,
+        "link": true
+      }
+    },
+    {
+      "name": "the pairing was removed, so the warning is back",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "pairedKeys": [],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "A",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.20"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.20:8443",
+          "answers": "handshake",
+          "key": "A",
+          "certificateFor": "192.168.77.20"
+        }
+      ],
+      "expected": {
+        "applicationBytesSent": 0,
+        "stored": false,
+        "shown": "192.168.77.20:8443",
+        "warning": true,
+        "link": false
+      }
+    },
+    {
+      "name": "ignored before, never paired: the warning stands",
+      "subnets": [
+        "192.168.77.0/24"
+      ],
+      "pairedKeys": [],
+      "announcements": [
+        {
+          "name": "Cassist",
+          "id": "B",
+          "port": 8443,
+          "addresses": [
+            "192.168.77.66"
+          ]
+        }
+      ],
+      "network": [
+        {
+          "address": "192.168.77.66:8443",
+          "answers": "handshake",
+          "key": "B",
+          "certificateFor": "192.168.77.66"
+        }
+      ],
+      "expected": {
+        "applicationBytesSent": 0,
+        "stored": false,
+        "shown": "192.168.77.66:8443",
+        "warning": true,
+        "link": false
+      },
+      "ignoredKeys": [
+        "B"
+      ]
     }
   ],
   "lists": [
@@ -1117,7 +1229,7 @@
       "expected": []
     },
     {
-      "name": "the paired engine and a false one with its name",
+      "name": "the paired engine keeps the name from its pairing beside a false one",
       "pairedKeys": [
         "A"
       ],
@@ -1141,20 +1253,23 @@
       ],
       "expected": [
         {
-          "name": "Cassist",
-          "sameName": true,
+          "name": "Living room",
+          "sameName": false,
           "address": null,
           "id": "A",
           "own": true
         },
         {
           "name": "Cassist",
-          "sameName": true,
+          "sameName": false,
           "address": null,
           "id": "B",
           "own": false
         }
-      ]
+      ],
+      "pairedNames": {
+        "A": "Living room"
+      }
     }
   ]
 }

@@ -60,6 +60,8 @@ class FoundAddress(unittest.TestCase):
         for example in data["lists"]:
             with self.subTest(example["name"]):
                 names = {told["id"]: told["name"] for told in example["announcements"] if told["id"] in data["keys"]}
+                kept = example.get("pairedNames", {})
+                names = {key: kept.get(key, name) for key, name in names.items()}
                 listed = [
                     {
                         "id": key,
@@ -91,7 +93,8 @@ class FoundAddress(unittest.TestCase):
             "stored": False,
         }
         if good:
-            wanted["warning"] = key not in example.get("pairedKeys", [])
+            wanted["link"] = key in example.get("pairedKeys", [])
+            wanted["warning"] = not wanted["link"]
         else:
             silent = NO_ANSWER if tried else NOT_ALLOWED
             wanted["says"] = CLOCK if fits else silent
