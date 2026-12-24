@@ -59,7 +59,7 @@ WIDE = range(-600 * RATE // 1000, 200 * RATE // 1000)
 QUIET_AGAIN = 400 * RATE // 1000
 # The power of the first speaker at each of these frequencies, compared with what it is without
 # the second one. Two chirps at nearly the same time always make some of them stronger or weaker,
-# wherever both lie. By measurement, 1.5 finds a second one down to a fifth of the loudness.
+# wherever both lie. By measurement, 1.5 finds a second one down to about a third of the loudness.
 SAME = 1.5
 TONES = range(3000, 7000, 130)
 # One chirp alone is less exact: it may be further off, and at so many frequencies.

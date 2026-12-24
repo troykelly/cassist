@@ -228,10 +228,11 @@ loosened after one:**
   600 ms before the first one. In each minute, and roughly in each chirp, the first one must sound as it
   does alone. A chirp of the second one that is twice as loud or half as loud as just before its stop
   counts as not heard.
-- **Wrong cases that can stay hidden:** something more than 600 ms before the first speaker; and a
-  missing correction, if the second speaker is also less than a fifth as loud as the first one, and has
-  an echo after just 100 ms. Listening as in step 2 shows the second one. Set both to about the same
-  volume.
+- **Wrong cases that can stay hidden:** something more than 600 ms before the first speaker; a missing
+  correction, if the second speaker is also less than about a third as loud as the first one, and has an
+  echo after just 100 ms; and a few single chirps at which the second one loses its correction, if its
+  echo after 100 ms is about as loud as itself. Listening as in step 2 shows a missing correction. Set
+  both to about the same volume.
 - **A good run can fail too,** and then it must be repeated: walk about as little as possible, switch off
   fans, and after the stop let the first speaker play on until the result appears.
 - **A chirp that was not heard from both counts as failed,** and then `never` cannot be `kept`: nobody
