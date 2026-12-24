@@ -1,5 +1,34 @@
 # ADR 0001 · Continuous local broadcast (accepted)
 
+The [binding scope](README.md#binding-scope) says what Cassist is for: audio in
+perfect sync across disparate devices, through Google Cast, multicast and the
+other listed protocols, each as input and output. Local sound-card playback is
+not one of its outputs. The [local player](local-player.md) is a development tool.
+
+## Router: inputs, outputs and routes
+
+Cassist is a router. Inputs, outputs and routes are separate, each with its own
+identity, lifetime and state.
+
+- An **input** exists whether or not it is routed. We create it (a player for files,
+  a library or a URL, an announcement), or it is an established stream from outside.
+  Routed to nowhere is a normal state.
+- An **output** is a device, a group or a stream that we send. It exists without an
+  input too, and is then silent or stopped as its protocol wants.
+- A **route** connects one input to one output, with its gain, channels and delay. One
+  input can have many routes. Adding or removing one never restarts the input or
+  disturbs its other routes. Outputs that belong together share one timeline.
+
+Say for each kind of input what happens while it has no route: an outside stream goes
+on without us, and a player either goes on or waits, as its owner chose. Do not decode
+or encode what nobody hears unless the input must keep its time.
+
+The API and the MCP server are the front door. Home Assistant, the Cassist app and AI
+agents use the same operations under the same authority. An MCP tool is a thin call of
+the API, never a second way to change state. Today's session, which ties a queue to its
+targets, and the local player, which ties a player to one device, are older forms. New
+work follows this model.
+
 ## One timeline, shared work
 
 The engine owns a monotonic sample timeline per synchronisation domain. Its
@@ -27,6 +56,9 @@ Share immutable buffers and encoded payloads, not independent transport state.
 A fade is a time-varying envelope on one node, not a bus per sample. Reclaim
 unused nodes after readers drain. Test fan-out, concurrent fades, late joins,
 slow sinks, source stalls, device loss, cancellation and repeated reconfiguration.
+Many programmes run at once. Admit each by measured resources, never by a fixed
+number of programmes, sources, nodes or outputs; bound every queue and message all
+the same. Where the code still has a fixed number, that is a defect to remove.
 Keep media descriptors extensible for audio/video tracks, time bases, A/V sync,
 codec initialization, keyframes, container headers and negotiated transcoding.
 Keep source request headers private and separate from receiver response headers.
@@ -37,6 +69,7 @@ track. Video execution and device qualification remain outside the Audio MVP.
 
 ## Synchronisation is a release requirement
 
+This is the purpose of Cassist, across devices of different kinds and protocols.
 Target sample accuracy. Estimate each sink's presentation offset and drift against
 the engine clock. Schedule common starts, compensate measured latency plus user
 trim and correct drift continuously. Do not infer audible sync from send time.
@@ -58,7 +91,12 @@ measurable timing guarantee is not a verified synchronised endpoint.
 Apply the [broadcast MVP gates](broadcast-mvp.md) in both directions. AES67,
 RAVENNA and ST 2110-30/-31 need profile-specific RTP, session control and
 PTP timing. AVB/TSN and Milan need Ethernet AVTP, gPTP and admission control,
-not UDP encapsulation. Keep discovery, clock discipline, network I/O and
+not UDP encapsulation. Google Cast, WebRTC, VBAN and JACK each bring their own clock
+or none: measure it, adapt the rate within bounds, and call an output synchronised
+only with evidence of its presentation time. NMOS and OSC carry control, not media,
+and pass the same local authority as every other control route.
+
+Keep discovery, clock discipline, network I/O and
 reservation off the renderer. Validate capabilities before publishing a route;
 bind it to an authorised interface, peer, format and clock generation.
 

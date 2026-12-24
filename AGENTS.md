@@ -1,5 +1,13 @@
 # Working on cassist
 
+**Every task, branch and pull request names the item of the [binding
+scope](docs/README.md#binding-scope) that it serves,** or the part of the product
+that several items need (control, sources, timing, build, safety). If it brings
+none of them closer, do not start it. The [hosted services](docs/README.md#hosted-scope)
+rest until the MVP protocols work. The scope decides WHAT is built and wins there
+over every other text. It does not decide whether the rules on safety, licences,
+privacy and publishing apply: they always do.
+
 Read the [requirements](docs/README.md), [architecture](docs/architecture.md)
 and the nearest component instructions before editing. More specific instructions
 add local checks; they cannot relax safety, licensing or broadcast invariants.

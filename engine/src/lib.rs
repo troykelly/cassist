@@ -16,6 +16,7 @@ pub mod emby;
 pub mod fanout;
 pub mod file_source;
 pub mod graph;
+pub mod io;
 pub mod lan;
 pub mod lan_service;
 #[cfg(target_os = "linux")]

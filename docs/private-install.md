@@ -1,5 +1,9 @@
 # Private installer
 
+> **A development tool, not the product.** Cassist is for [playing in sync across Google Cast,
+> multicast and other network devices](README.md#binding-scope). This page is for people who
+> work on it.
+
 It runs the local player as a service for one ordinary user of one computer. It uploads
 nothing and needs no account. It opens a port in your home network only if you turn on
 [network control](#network-control). It never uses `sudo` and never writes to the music
