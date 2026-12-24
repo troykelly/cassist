@@ -373,20 +373,20 @@ class Engine:
                 return True
         return False
 
-    def _settle(self, data):
-        """What follows from the routes, and from the time."""
-        self._follow(data)
+    def _settle(self, data, end=True):
+        """What follows from the routes, and from the time. Within a list of changes, not whether anybody hears a player."""
+        self._follow(data, end)
         while self._fades(data):
-            self._follow(data)
+            self._follow(data, end)
 
-    def _follow(self, data):
+    def _follow(self, data, end):
         for route in data['routes'].values():
             out = data['outputs'].get(route['to'])
             route['reason'] = out['reason'] if out and not out['available'] else 'other_app' if out and out.get('_other') else None
             if out and out['kind'] == 'cast_device':  # One that another app has used is taken only by a person. One that was missing comes back by itself.
                 route['_lost'] = bool(out.get('_other') or route.get('_lost'))
                 route['reason'] = route['reason'] or ('not_taken' if route['_lost'] else None)
-        for one in list(data['inputs'].values()):
+        for one in list(data['inputs'].values()) if end else ():
             if one['kind'] == 'url' and one['state'] == 'playing' and not any(True for _ in self._reaches(data, one['id'])):
                 # Its speaker is missing. It waits, from the tap or from the loss on, and nothing is fetched meanwhile.
                 if self._misses(data, one['id']):
@@ -722,7 +722,7 @@ class Engine:
                 except Refused as refused:
                     refused.change = place
                     raise
-                self._settle(new)
+                self._settle(new, place == len(changes) - 1)
                 results.append({'changed': new != before, 'id': id, 'warning': warning})
                 ends = change.get('from'), change.get('to') or change.get('output')
                 seen += batch.touched or [{'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}}]

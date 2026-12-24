@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import ssl
@@ -120,11 +121,11 @@ class Rules(unittest.TestCase):
                 self.now += 0 if case['begins'] == 'third' else 100
                 track = self.state()['inputs']['in-1']['player']['track']
                 self.engine.slow = 6 if case['begins'] == 'slow' else 0
-                fill = {'@player': 'in-1', '@kitchen': 'out-kitchen', '@engine': self.engine.instance, '@track': track and track['trackInstance'], '@album': 'tide'}
+                fill = {'@player': 'in-1', '@kitchen': 'out-kitchen', '@engine': self.engine.instance, '@track': track and track['trackInstance'], '@album': 'tide', '@other': 'out-garden'}
                 begin = self.now
                 for step in case['steps']:
                     self.now = begin + step['atMs'] / 1000
-                    body = {name: {'id': fill[value['id']]} if isinstance(value, dict) else fill.get(value, value) for name, value in step['body'].items()}
+                    body = json.loads(re.sub('"(@[a-z]+)"', lambda found: json.dumps(fill[found[1]]), json.dumps(step['body'])))
                     answer = self.ask(step['op'], body, step['client'])
                     gives = answer.get('code') or ('repeated' if answer.get('repeated') else 'done' if answer.get('changed', True) else 'unchanged')
                     self.assertEqual(gives, step['gives'], step)
