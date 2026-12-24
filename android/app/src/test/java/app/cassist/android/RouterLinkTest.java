@@ -268,6 +268,7 @@ public final class RouterLinkTest {
         var stop = pair.ask("transport", Map.of("action", "stop", "input", "i1"));
         pair.answer(pair.asked("router.transport"), "{}");
         assertEquals(RouterLink.Outcome.DONE, outcome(stop));
+        assertEquals("rate_limited", pair.volume(17).getNow(null).refusal().code()); // The stop counts too.
         pair.ahead += TimeUnit.SECONDS.toNanos(1);
         pair.volume(18);
         pair.asked("router.output");
