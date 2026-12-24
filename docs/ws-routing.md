@@ -111,11 +111,12 @@ the first message after idle. Never use keepalive as evidence of entitlement.
 
 ## Cloud idle cost gate
 
-Across cloud services use change events, webhooks and hibernating WSS instead
-of polling wherever appropriate. For independent one-way non-app consumers,
-SSE can deliver events if it does not pin a Durable Object in memory. Never
-use SSE as an app WSS substitute or put a polling loop behind a push facade.
-Require an explicit cost justification and limits for unavoidable polling.
+Never poll. Across cloud services use change events, webhooks and hibernating
+WSS. For independent one-way non-app consumers, SSE can deliver events if it does
+not pin a Durable Object in memory. Never use SSE as an app WSS substitute or put
+a polling loop behind a push facade. HTTP clients of the local router API wait for
+news: the engine holds the request until something changes, or sends events. That
+is not polling.
 
 Idle sockets generate no periodic application wakes, database rereads, lease
 refresh loops or gratuitous heartbeats. Use event-triggered revocation and
