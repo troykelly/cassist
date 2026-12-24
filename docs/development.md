@@ -58,8 +58,9 @@ The API runner may download locked public Python dependencies on a cold cache.
 It compiles the local TLS fixture offline with Cargo and starts only a synthetic
 loopback listener. It needs no external service, credentials or generated files
 in the checkout.
-CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
-before enabling their checks on `main`.
+`bin/check-shell` runs ShellCheck on every shell script, in `bin/check` and in CI.
+Missing checks are errors; merge prerequisite features before enabling their checks
+on `main`.
 
 `bin/check-confined-ffmpeg` runs what depends on the processor. First come the tests in
 `engine/tests/confined_helper.rs`: attacks that the player's limits must refuse. Then come the two
