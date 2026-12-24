@@ -23,6 +23,7 @@ mod account;
 pub(super) mod cache;
 mod fetch;
 pub(super) mod place;
+mod removal;
 pub(super) mod service;
 pub(super) mod shelf;
 

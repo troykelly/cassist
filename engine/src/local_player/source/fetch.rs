@@ -4,7 +4,7 @@
 //! Everything goes into a folder with another name first. The folder gets its own
 //! name only once all of it is there and on the disk.
 
-use super::{explain, plain, Problem};
+use super::{explain, plain, removal, Problem};
 use crate::{
     audiobookshelf::{Client, Error, Originals, Target},
     local_player::{library::MAX_NAME, owner::is_plain},
@@ -78,8 +78,10 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = std::fs::remove_dir_all(path);
+        let Some(path) = &self.0 else { return };
+        let name = path.file_name().and_then(|name| name.to_str());
+        if let Some((parent, name)) = path.parent().zip(name) {
+            removal::remove(parent, name);
         }
     }
 }

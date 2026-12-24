@@ -6,7 +6,7 @@
 //! folder, and nothing here removes a folder without the exclusive one.
 
 pub(in crate::local_player) use super::fetch::LABEL;
-use super::{fetch, service::UNREACHABLE, shelf, Problem};
+use super::{fetch, removal, service::UNREACHABLE, shelf, Problem};
 use crate::{
     audiobookshelf::{Id, Originals, Target, Track},
     local_player::{audio::Origin, library::MAX_NAME},
@@ -26,6 +26,9 @@ use std::{
 const UNUSABLE: Problem = "\
 The folder after --cache cannot be used. It must exist, and you must be allowed to
 write there.";
+const NOT_EMPTY: Problem = "\
+The folder after --cache has other things in it. The service removes old copies there
+by itself, so give it a new folder of its own, not one with your music.";
 const IN_USE: Problem = "Another source service uses this cache folder.";
 const NO_ROOM: Problem = "\
 There is no room for this in the cache. Nothing was kept. Start the source service
@@ -127,6 +130,16 @@ impl Cache {
         }
         let lock = File::open(&folder).map_err(|_| UNUSABLE)?;
         lock.try_lock().map_err(|_| IN_USE)?;
+        // Copies come and go, so this must not be a folder in which somebody keeps music. Hidden
+        // files, and what a disk has of its own, are no reason.
+        for entry in std::fs::read_dir(&folder).map_err(|_| UNUSABLE)? {
+            let name = entry.map_err(|_| UNUSABLE)?.file_name();
+            let is_known =
+                |name: &str| is_name(name) || name.starts_with('.') || name == "lost+found";
+            if !name.to_str().is_some_and(is_known) {
+                return Err(NOT_EMPTY);
+            }
+        }
         let cache = Self {
             folder,
             limit,
@@ -134,8 +147,11 @@ impl Cache {
             _lock: lock,
         };
         // Left by a service that was killed.
-        for path in cache.folders(|name| name.starts_with(fetch::INCOMPLETE))? {
-            std::fs::remove_dir_all(path).map_err(|_| UNUSABLE)?;
+        for path in cache.folders(removal::is_incomplete)? {
+            // If one cannot be removed, all others can still be used.
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                removal::remove(&cache.folder, name);
+            }
         }
         Ok(cache)
     }
@@ -373,8 +389,11 @@ fn remove(path: &Path, folder: &Path) -> bool {
     };
     // Nobody finds half of it, also if this is killed now.
     let name = path.file_name().and_then(|name| name.to_str());
-    let gone = folder.join(format!("{}{}", fetch::INCOMPLETE, name.unwrap_or_default()));
-    std::fs::rename(path, &gone).is_ok() && std::fs::remove_dir_all(&gone).is_ok()
+    let Some(name) = name.filter(|name| removal::is_ours(folder, name)) else {
+        return false;
+    };
+    let gone = format!("{}{name}", fetch::INCOMPLETE);
+    std::fs::rename(path, folder.join(&gone)).is_ok() && removal::remove(folder, &gone)
 }
 
 #[cfg(test)]
@@ -401,9 +420,9 @@ mod tests {
     #[test]
     fn a_start_removes_only_what_is_incomplete() {
         let scratch = Scratch::new();
-        let half = format!("{}0", fetch::INCOMPLETE);
+        let half = format!("{}0123456789abcdef", fetch::INCOMPLETE);
         let (old, new) = ("a".repeat(NAME), "b".repeat(NAME));
-        for name in [&half, &new, &old, "music"] {
+        for name in [&half, &new, &old] {
             fs::create_dir(scratch.0.join(name)).unwrap();
             fs::write(scratch.0.join(name).join("1.flac"), "xyz").unwrap();
         }
@@ -412,12 +431,18 @@ mod tests {
         folder.set_modified(before).unwrap();
         let cache = Cache::open(&scratch.0, 1).unwrap();
         assert!(!scratch.0.join(&half).exists());
-        assert!(scratch.0.join("music/1.flac").exists());
         let copies = cache.copies().unwrap();
         let found: Vec<_> = copies.iter().map(|copy| (&copy.path, copy.bytes)).collect();
         let path = |name: &str| cache.folder.join(name);
         assert_eq!(found, [(&path(&new), 3), (&path(&old), 3)]);
         assert_eq!(Cache::open(&scratch.0, 1).err(), Some(IN_USE));
+        drop(cache);
+        // A folder of the owner is not taken, and nothing in it is touched.
+        fs::create_dir(scratch.0.join("Music")).unwrap();
+        let half = scratch.0.join(&half);
+        fs::create_dir(&half).unwrap();
+        assert_eq!(Cache::open(&scratch.0, 1).err(), Some(NOT_EMPTY));
+        assert!(half.exists());
     }
 
     #[test]
