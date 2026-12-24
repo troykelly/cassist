@@ -1572,36 +1572,39 @@ fn a_pairing_in_use_does_not_end_while_the_player_runs_on() {
 }
 
 #[test]
-fn many_devices_in_use_need_no_more_saves_than_none() {
-    let saves_of = |devices: u64| {
+fn devices_used_every_few_days_need_no_more_saves_than_none() {
+    const DAYS: u64 = 84;
+    // Each device at another time of the day, and every so many days.
+    let saves_of = |devices: u64, every: u64| {
         let disk = Fake::default();
         let player = disk.start(START).unwrap();
         let mut tokens = Vec::new();
         for _ in 0..devices {
-            // Each at another time of the day.
             tokens.push(player.pair(Permission::Control).1.access_token);
-            player.advance(3_600);
-            player.maintain().unwrap();
         }
         let before = disk.saves();
-        for hour in 0..30 * 24 {
-            if let Some(token) = tokens.get(hour % 24) {
-                assert!(player.accepts(token));
+        for hour in 0..DAYS * 24 {
+            for (device, token) in tokens.iter().enumerate() {
+                if (hour + device as u64) % (every * 24) == 0 {
+                    assert!(player.accepts(token));
+                }
             }
             player.maintain().unwrap();
             player.advance(3_600);
         }
         disk.saves() - before
     };
-    let idle = saves_of(0);
-    assert!((29..=31).contains(&idle), "{idle}");
-    for devices in [1, 10] {
-        let used = saves_of(devices);
+    let idle = saves_of(0, 1);
+    assert!(idle.abs_diff(DAYS as usize) <= 1, "{idle}");
+    for (devices, every) in [(1, 1), (10, 1), (10, 2), (10, 3), (30, 3)] {
+        let used = saves_of(devices, every);
         assert!(
             used.abs_diff(idle) <= 1,
-            "{devices} devices: {used}, none: {idle}"
+            "{devices} devices, every {every} days: {used}, none: {idle}"
         );
     }
+    // At most one for each use, where the daily save comes too late.
+    assert!(saves_of(10, 7) <= idle + 10 * 12);
 }
 
 /// Such a player never gets to its daily save, and never stops in order.

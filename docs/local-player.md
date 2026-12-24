@@ -193,7 +193,8 @@ cassist-engine player unpair 12
 ```
 
 **A pairing stays valid while the device uses it.** It ends 90 days after the last use, or at
-once when you remove it. A device that stays connected uses it all the time. If the music
+once when you remove it. A device that stays connected uses it all the time. After a power cut,
+`Last used` can be up to about a week too early. If the music
 computer is off for more than 90 days, every pairing has ended: run
 `cassist-engine player pair` and pair each device again.
 

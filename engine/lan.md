@@ -37,11 +37,11 @@ To reset, drop the running store and its authority, correct the clock, then call
 
 A controller ends 90 days after its last use. A use is a bearer that `authenticate` has accepted, or an open connection: the service counts those once an hour, for a client that watches and says nothing. A refused bearer, a replayed receipt and the owner's list are no use.
 
-A use moves the wall expiry and the monotonic deadline to 90 days from the authority's own time, in memory. The save that runs once a day anyway takes all of them along, so devices in use cause no more writes than none. Only if the stored end of a controller is two days behind, a use makes a save due by itself: a player that loses its power every evening never gets to the daily one. There is no write for each request and no new field in the file. A controller stored by an earlier version, with 30 days, is extended in the same way.
+A use moves the wall expiry and the monotonic deadline to 90 days from the authority's own time, in memory. The save that runs once a day anyway takes all of them along, so devices that are used at least every few days cause no more writes than none. Only if the stored end of a controller is seven days behind, a use makes a save due by itself, so a device that is used once a week or less often costs up to one save for each use. That is for a player that loses its power every evening, which never gets to the daily one. There is no write for each request and no new field in the file. A controller stored by an earlier version, with 30 days, is extended in the same way.
 
 - A use is counted in the same step that found the bearer valid, under the same lock as a revocation. So a use never brings back a removed or expired controller.
-- A use that was not saved before a power cut is forgotten: up to about two days of them. The controller then ends earlier, never later.
-- `last_used` is the expiry less 90 days, and at least the time of pairing. While the player runs it is right to about an hour; after a power cut it can be about two days too early. It is no evidence of who used the bearer.
+- A use that was not saved before a power cut is forgotten: up to about a week of them. The controller then ends earlier, never later.
+- `last_used` is the expiry less 90 days, and at least the time of pairing. While the player runs it is right to about an hour; after a power cut it can be about a week too early. It is no evidence of who used the bearer.
 - A stolen bearer stays valid for as long as somebody uses it. Only removal ends it.
 - An app socket keeps the deadline that it had when it opened, so it closes after at most 90 days. The client connects again.
 

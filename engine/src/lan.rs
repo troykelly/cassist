@@ -39,8 +39,9 @@ const RECOVERY_SECS: u64 = 60;
 const CREDENTIAL_SECS: u64 = 90 * 24 * 60 * 60;
 /// The daily save takes all uses along. Only if the stored end of a pairing is this
 /// far behind, a use makes a save due by itself: a player that loses its power every
-/// evening never gets to the daily one.
-pub(crate) const USE_UNSAVED_SECS: u64 = 2 * 24 * 60 * 60;
+/// evening never gets to the daily one. With less, each use of a device that is used
+/// every few days would be a save of its own.
+pub(crate) const USE_UNSAVED_SECS: u64 = 7 * 24 * 60 * 60;
 /// A stored authority refuses a new pairing that would live for less than this.
 /// Its time never goes back, so a clock behind it shortens new pairings.
 const MIN_CREDENTIAL_SECS: u64 = 7 * 24 * 60 * 60;
@@ -2081,7 +2082,7 @@ pub use durable::{
     PairedController, PairingStore, RedeemError, Revocation, StoreError, MAX_PAIRINGS,
 };
 
-/// When a pairing was last used. After a power cut the real time can be about two days
+/// When a pairing was last used. After a power cut the real time can be about a week
 /// later. A pairing from before uses counted has a shorter life, and gives the time
 /// of pairing until it is used.
 pub(crate) fn last_used(paired_at: u64, expires_at: u64) -> u64 {
