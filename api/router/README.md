@@ -846,10 +846,11 @@ above. `messages` in operations.json has the form of each message, and the examp
   sleep (`elapsedRealtime` on Android, `CLOCK_BOOTTIME` on Linux). The engine compares that with its
   own time since it sent `hello`. The least difference that it has seen on this connection is no
   delay; each one seen counts 0.02 % of its age more, because two clocks never run alike. What is
-  more than 2 seconds above that is the delay, and is added to `ageMs`. So after four hours without
-  a message on a connection, only a delay of more than about 5 seconds is noticed; the next message
-  makes it exact again. A client that gets `not_received` for a command that it has just sent opens
-  its connection anew. Programs over HTTP have no greeting and leave it out.
+  more than 2 seconds above that is the delay, and is added to `ageMs`; a command without a
+  `requestId`, such as a step of a slider, is then treated as if it had that `ageMs`. So after four
+  hours without a message on a connection, only a delay of more than about 5 seconds is noticed; the
+  next message makes it exact again. A client that gets `not_received` for a command that it has
+  just sent opens its connection anew. Programs over HTTP have no greeting and leave it out.
 - What this section does not name stays as in the app protocol: rising ids, `cancel`, text frames
   only, no compression, limits for the whole computer.
 
