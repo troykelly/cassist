@@ -632,8 +632,7 @@ class Engine:
                     made = {change['ref']: one.get('id') for change, one in zip(changes, answer.get('results', [])) if 'ref' in change}
                     for things, change in zip(before, changes):
                         for thing in things | self._wishes(change, made)[1]:
-                            mine = self.last.setdefault(thing, {})
-                            mine[client] = max(wished, mine.get(client, wished))
+                            self.last.setdefault(thing, {})[client] = wished
             except Refused as refused:
                 answer = refused
             if keep:
@@ -656,12 +655,11 @@ class Engine:
             return False, set()
         found, ends = set(), [routes[change['route']]['to']] if change.get('route') in routes else [named.get(name) for name in ('input', 'output', 'to', 'id', 'from', 'group')]
         ends = [id for id in ends if isinstance(id, str)] + change.get('add', [])
-        groups = {id: one['members'] for id, one in self.data['outputs'].items() if isinstance(one['members'], list)}
         while ends:
             if (id := ends.pop()) not in found:
                 found.add(id)
                 ends += self.data['groups'][id]['outputs'] if id in self.data['groups'] else [route['to'] for route in routes.values() if route['from'] == id]
-                ends += groups.get(id, []) + [group for group, inside in groups.items() if id in inside]
+                ends += self.data['outputs'][id]['members'] if id in self.data['outputs'] and isinstance(self.data['outputs'][id]['members'], list) else []
         for id in [id for id in found if id in self.data['outputs']]:
             found.update(one['id'] for one in Batch(self, self.data, {}, '', '').sources_of(id) if one['player'])
         return action not in ('pause', 'stop', 'unroute') and change.get('from') != [], found

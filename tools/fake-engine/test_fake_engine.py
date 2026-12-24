@@ -39,8 +39,8 @@ class Rules(unittest.TestCase):
         self.assertIsNone(schema.problem(part, answer, API['defs']))
         return answer
 
-    def apply(self, *changes, **more):
-        return self.ask('apply', {'changes': list(changes), **more})
+    def apply(self, *changes, client='client-1', **more):
+        return self.ask('apply', {'changes': list(changes), **more}, client)
 
     def state(self):
         client = reader.Reader()
@@ -167,6 +167,39 @@ class Rules(unittest.TestCase):
             self.now += 100
             self.ask('transport', {'output': stopped, 'action': 'stop'}, 'other')
             self.assertEqual(self.apply(play(asked), requestId=f'r-{asked}', engineInstance=self.engine.instance, ageMs=3000)['code'], 'newer_command')
+        self.now += 100
+        self.ask('transport', {'output': 'out-living', 'action': 'stop'}, 'other')
+        self.assertNotIn('code', self.apply(play('out-kitchen'), requestId='r', engineInstance=self.engine.instance, ageMs=3000))  # Two members are two rooms.
+
+    def test_a_player_without_its_room_is_still_the_same_player(self):
+        old = {'input': 'in-1', 'action': 'play', 'engineInstance': self.engine.instance, 'ageMs': 3000}
+        for number in range(2):
+            self.apply(play())
+            self.now += 100
+            route, = self.state()['routes']
+            if number:
+                self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'}, 'other')
+                self.apply({'kind': 'unroute', 'route': route})
+            else:
+                self.apply({'kind': 'unroute', 'route': route}, client='other')
+            self.assertEqual(self.ask('transport', {**old, 'requestId': f'r{number}'})['code'], 'newer_command')
+            self.now += 100
+
+    def test_only_what_can_start_sound_has_a_margin(self):
+        old = {'engineInstance': self.engine.instance, 'ageMs': 3000}
+        self.apply(play())
+        route, = self.state()['routes']
+        for place, (change, held) in enumerate((({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 5}, False), ({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-1']}, True),
+                                               ({'kind': 'unroute', 'route': route}, False), ({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': []}, False))):
+            self.now += 100
+            self.apply({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 50}, {'kind': 'route', 'from': 'in-1', 'to': 'out-kitchen'}, client='other')
+            self.now += 4  # A second before the wish.
+            self.assertEqual(self.apply(change, requestId=f'r{place}', **old).get('code'), 'newer_command' if held else None, change)
+        self.apply({'kind': 'createGroup', 'name': 'Up', 'outputs': ['out-garden']})
+        group, = self.state()['groups']
+        self.now += 100
+        self.ask('transport', {'output': 'out-living', 'action': 'stop'}, 'other')
+        self.assertEqual(self.apply({'kind': 'setGroup', 'group': group, 'add': ['out-living']}, requestId='g', **old)['code'], 'newer_command')
 
     def test_a_newer_value_wins(self):
         self.apply(play())
