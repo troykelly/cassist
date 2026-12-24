@@ -136,6 +136,99 @@ class RouterOrderTest(RouterCase):
         self.assertEqual(await pause, Refusal("not_received"))
         self.assertEqual(len(self.engine.done), 1)
 
+    async def test_only_new_sound_takes_back_a_pause(self):
+        """Refused for now, and then somebody presses something else. The room must still fall silent."""
+        def pressed(action, **more):
+            return Change("transport", {"input": "in-player-1", "action": action, **more})
+
+        others = (
+            (pressed("shuffle", on=True), True), (pressed("seek", positionMs=1, trackInstance=1), True), (pressed("next"), True),
+            (pressed("cancel_preparing"), True), (Change("setRoutes", {"to": KITCHEN, "from": []}), True),
+            (pressed("resume"), False), (pressed("play", source={"id": "x"}), False),
+            (Change("setRoutes", {"to": KITCHEN, "from": ["in-player-1"]}), False))
+        for change, stays in others:
+            with self.subTest(change=change.fields):
+                player = await self.live()
+                self.engine.answer("unavailable")
+                pause = asyncio.create_task(player.do(player.router.pause(KITCHEN)))
+                await self.engine.until(lambda: self.engine.requests)
+                self.engine._first.clear()
+                await player.do([change])
+                self.assertEqual(await pause, Done(True) if stays else Refusal("not_received"))
+                await self.again()
+
+    async def pass_time(self, seconds):
+        for _ in range(round(seconds * 20)):
+            await self.idle()
+            self.time.advance(0.05)
+        await self.idle()
+
+    async def three_volumes(self, player, group):
+        """The first two are on their way, and the third has to wait."""
+        asked = []
+        for one in ((group, 50), (KITCHEN, 40), (group, 30)):
+            asked.append(asyncio.create_task(player.set_volume(*one)))
+            await self.pass_time(1.1)
+        return asked
+
+    async def test_two_sliders_in_turn_make_no_queue(self):
+        group = next(iter(self.engine.lists["groups"].values()))["id"]
+        player = await self.live()
+        asked = []
+        # The limit for messages looks at the real clock, and here 2 seconds pass at once.
+        with patch.object(type(player._link._messages.pace), "delay", lambda *_: 0):
+            for value in range(40):  # 2 seconds
+                asked.append(asyncio.create_task(player.set_volume((group, KITCHEN)[value % 2], value)))
+                await self.idle()
+                self.assertLessEqual(len(player._open_levels), 4)
+                self.time.advance(0.05)
+            await self.pass_time(0.6)
+        self.assertTrue(all(one.done() for one in asked))
+        done = [(body["id"], body["percent"]) for body in self.engine.done]
+        self.assertEqual(done[-2:], [(group, 38), (KITCHEN, 39)])
+        self.assertLess(len(done), 20)
+        self.assertEqual((player._open_levels, player._timers.keys() & {f"answer {group}", f"answer {KITCHEN}"}), ([], set()))
+
+    async def test_a_volume_without_an_answer_holds_a_newer_one_for_a_second(self):
+        group = next(iter(self.engine.lists["groups"].values()))["id"]
+        player = await self.live()
+        self.engine.answer(HOLD)
+        loud = asyncio.create_task(player.set_volume(group, 90))
+        await self.engine.until(lambda: self.engine.requests)
+        quiet = asyncio.create_task(player.set_volume(KITCHEN, 10))
+        await self.pass_time(0.9)
+        self.assertEqual(len(self.engine.requests), 1)
+        await self.pass_time(0.2)
+        self.assertEqual(await quiet, Done(True))
+        self.assertEqual([body["percent"] for body in self.engine.done], [90, 10])
+        await self.engine.release()
+        self.assertEqual(await loud, Done(True))
+
+        # Two without an answer. The third waits, so that a pause still finds a place.
+        self.engine.requests.clear()
+        self.engine.answer(HOLD, HOLD)
+        asked = await self.three_volumes(player, group)
+        await self.pass_time(4)
+        self.assertEqual(len(self.engine.requests), 2)
+        self.assertEqual(await player.do(player.router.pause(KITCHEN)), Done(True))
+        await self.engine.release()
+        await self.engine.release()
+        await self.pass_time(1)
+        await asyncio.gather(*asked)
+        self.assertEqual([body.get("percent") for body in self.engine.done], [90, 10, 50, 40, None, 30])
+
+    async def test_a_volume_that_waited_too_long_is_not_sent(self):
+        group = next(iter(self.engine.lists["groups"].values()))["id"]
+        player = await self.live()
+        self.engine.answer(HOLD, HOLD)
+        asked = await self.three_volumes(player, group)
+        await self.pass_time(11)
+        await self.engine.release()
+        await self.engine.release()
+        await self.pass_time(1)
+        self.assertEqual(await asked[2], Refusal("not_sent"))
+        self.assertEqual([body["percent"] for _, body in self.engine.requests], [50, 40])
+
     async def test_not_available_and_too_late_mean_that_nobody_knows(self):
         """It may have been done after all, so the engine is asked, and nobody hears "not done"."""
         for code in ("unavailable", "deadline_exceeded"):
@@ -208,6 +301,22 @@ class RouterOrderTest(RouterCase):
         await self.engine.end_watch("resync_required")
         await self.until(lambda: player.access is Access.WAITING)
         self.assertGreaterEqual(min(self.waits()), _router_runtime.AGAIN_SECONDS)
+
+    async def test_one_gap_after_another_makes_the_watches_rare(self):
+        """The contract wants longer and longer pauses, up to 30 seconds. A quiet minute ends that."""
+        player = await self.live()
+        for expected in (0, 5, 10, 20, 30, 30):
+            await self.engine.end_watch("resync_required")
+            if expected:
+                await self.until(lambda: player.access is Access.WAITING)
+                wait = min(self.waits())
+                self.assertTrue(expected <= wait <= expected * 1.5, (expected, wait))
+                self.time.advance(wait)
+            await self.until(lambda: self.engine.watching and not player._trying and player.access is Access.LIVE)
+        self.time.advance(2 * 60)
+        await self.engine.end_watch("resync_required")
+        await self.until(lambda: player._trying or player.access is not Access.LIVE)
+        self.assertIs(player.access, Access.LIVE)
 
     async def gap(self, *, answers=True):
         """A message is missing, and the answer with all of the state takes a while."""

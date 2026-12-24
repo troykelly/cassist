@@ -133,6 +133,13 @@ class Change:
             return self.fields["action"] in ("stop", "pause")
         return self.kind == "setRoutes" and not self.fields["from"]
 
+    @property
+    def sounds(self) -> bool:
+        """Whether somebody wants to hear something here now. Nothing else takes back a wish for silence."""
+        if self.kind == "transport":
+            return self.fields["action"] in ("play", "resume")
+        return self.kind == "playHere" or (self.kind == "setRoutes" and bool(self.fields["from"]))
+
 
 @dataclass(frozen=True, slots=True)
 class Room:
