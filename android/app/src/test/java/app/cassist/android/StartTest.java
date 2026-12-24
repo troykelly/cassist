@@ -1,0 +1,191 @@
+package app.cassist.android;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import app.cassist.android.Start.Page;
+import app.cassist.android.Start.Problem;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import org.junit.Test;
+
+/** From the search to the code, without a network and without screens. What is found is FED IN. All values are made up. */
+public final class StartTest {
+    private static final String HOUSE = "192.168.1.20", STUDIO = "192.168.1.30";
+    private Nearby.Heard heard;
+    private int searches, stops, changes;
+    private final List<String> paired = new ArrayList<>();
+    private final Start start = new Start(new Nearby.Ears() {
+        @Override public void start(Nearby.Heard next) { heard = next; searches++; }
+        @Override public void stop() { stops++; }
+    }, (delay, work) -> () -> { }, paired::add, () -> changes++);
+
+    private static String secret(char value) {
+        byte[] bytes = new byte[32];
+        Arrays.fill(bytes, (byte) value);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    private static String code(String address, char pin) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(("{\"version\":1,\"origin\":\"https://" + address + ":8443\",\"spkiSha256\":\""
+                + secret(pin) + "\",\"grant\":\"" + secret('g') + "\"}").getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Offer offer(String name, String address, char pin) throws Exception {
+        return Offer.of(name, List.of(InetAddress.getByName(address)), 8443, Map.of("txtvers", "1".getBytes(StandardCharsets.UTF_8),
+                "id", secret(pin).getBytes(StandardCharsets.UTF_8), "protovers", "1".getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private void chooseHouse() throws Exception {
+        start.visible(true);
+        heard.says("Synthetic house", offer("Synthetic house", HOUSE, 'h'));
+        heard.says("Synthetic studio", offer("Synthetic studio", STUDIO, 's'));
+        start.choose(start.nearby().offers().get(0));
+    }
+
+    @Test public void fromTheFoundOneToTheTapThatPairs() throws Exception {
+        chooseHouse();
+        assertEquals(Page.STEPS, start.page());
+        assertEquals("https://192.168.1.20:8443", start.chosen().origin().uri().toString());
+        start.open(Page.PASTE);
+        start.code(code(HOUSE, 'h'));
+        assertEquals(Page.CONFIRM, start.page());
+        assertEquals("Synthetic house", start.name());
+        assertTrue("nothing before the tap", paired.isEmpty());
+        start.confirm();
+        assertEquals(List.of(code(HOUSE, 'h')), paired);
+    }
+
+    @Test public void aCodeOfAnotherOneIsStoppedBeforeAnythingIsSent() throws Exception {
+        chooseHouse();
+        start.code(code(STUDIO, 's'));
+        assertEquals(Problem.ANOTHER, start.problem());
+        assertEquals(Page.STEPS, start.page());
+        assertEquals("Synthetic studio", start.name());
+        start.confirm();
+        assertTrue(paired.isEmpty());
+        start.takeAnother();
+        assertEquals(Page.CONFIRM, start.page());
+        assertNull(start.problem());
+        start.confirm();
+        assertEquals(List.of(code(STUDIO, 's')), paired);
+    }
+
+    @Test public void theKeyDecidesAndNotTheAddress() throws Exception {
+        chooseHouse();
+        start.code(code(HOUSE, 'x')); // A false one at the same address, or a false announcement.
+        assertEquals(Problem.ANOTHER, start.problem());
+        assertEquals("nobody has told a name for this key", HOUSE, start.name());
+        start.understood();
+        assertNull(start.read());
+        start.takeAnother();
+        assertEquals("closed is closed", Page.STEPS, start.page());
+        start.code(code("192.168.1.99", 'h')); // The same Cassist, at another of its addresses.
+        assertEquals(Page.CONFIRM, start.page());
+    }
+
+    @Test public void aTypedAddressMustBeThatOfTheCode() {
+        start.visible(true);
+        start.open(Page.ADDRESS);
+        start.typed("no_address!");
+        assertEquals(Problem.ADDRESS, start.problem());
+        assertEquals(Page.ADDRESS, start.page());
+        start.typed("1.2.3.4");
+        assertEquals("not at home", Problem.ADDRESS, start.problem());
+        start.typed(" HTTPS://192.168.1.20:8443/ ");
+        assertEquals(Page.STEPS, start.page());
+        assertEquals(HOUSE, start.chosen().name());
+        start.code(code(STUDIO, 'h'));
+        assertEquals(Problem.ANOTHER, start.problem());
+        start.code(code(HOUSE, 'h'));
+        assertEquals(Page.CONFIRM, start.page());
+    }
+
+    @Test public void theCodeAloneIsEnough() {
+        start.visible(true);
+        start.open(Page.PASTE);
+        start.code("AAAA");
+        assertEquals(Problem.CODE, start.problem());
+        assertEquals(Page.PASTE, start.page());
+        start.confirm();
+        start.code(code(HOUSE, 'h'));
+        assertEquals(Page.CONFIRM, start.page());
+        assertEquals(HOUSE, start.name());
+        start.confirm();
+        assertEquals(1, paired.size());
+    }
+
+    @Test public void itLooksOnlyWhileTheSearchIsSeen() throws Exception {
+        assertEquals(0, searches);
+        start.visible(true);
+        start.visible(true);
+        assertEquals(1, searches);
+        start.open(Page.NEW);
+        assertEquals(1, stops);
+        start.lookAgain();
+        start.visible(false);
+        start.visible(true);
+        assertEquals("not on another page", 1, searches);
+        start.back();
+        assertEquals(2, searches);
+        start.lookAgain();
+        assertEquals(3, searches);
+        start.visible(false);
+        assertEquals(3, stops);
+    }
+
+    @Test public void backGoesTheSameWay() throws Exception {
+        assertFalse(start.canGoBack());
+        chooseHouse();
+        start.open(Page.NEW);
+        start.open(Page.PASTE);
+        start.code(code(HOUSE, 'h'));
+        start.back();
+        assertEquals(Page.PASTE, start.page());
+        assertNull("the code is not kept", start.read());
+        start.confirm();
+        assertTrue(paired.isEmpty());
+        start.back();
+        start.back();
+        assertEquals(Page.STEPS, start.page());
+        assertEquals("Synthetic house", start.chosen().name());
+        start.back();
+        assertEquals(Page.SEARCH, start.page());
+        assertNull(start.chosen());
+        assertFalse(start.canGoBack());
+        start.back();
+        start.open(Page.PASTE);
+        start.code(code(STUDIO, 's'));
+        assertEquals("the choice of before does not count", Page.CONFIRM, start.page());
+    }
+
+    @Test public void aUsedCodeGoesBackToWhereANewOneIsAskedFor() throws Exception {
+        chooseHouse();
+        start.code(code(HOUSE, 'h'));
+        start.codeIsGone();
+        assertEquals(Page.STEPS, start.page());
+        assertNull(start.read());
+        start.code(code(HOUSE, 'h'));
+        start.reset();
+        assertEquals(Page.SEARCH, start.page());
+        assertFalse(start.canGoBack());
+        assertNull(start.read());
+        assertNull(start.chosen());
+    }
+
+    @Test public void onlyACodeOpensTheLastPage() {
+        assertThrows(IllegalArgumentException.class, () -> start.open(Page.CONFIRM));
+        start.open(Page.PASTE);
+        start.code(code(HOUSE, 'h'));
+        assertEquals("Start CONFIRM", start.toString());
+        assertTrue(changes > 0);
+    }
+}
