@@ -423,8 +423,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 
     | | |
     | --- | --- |
-    | Newer | Accepted within the last `ageMs`, and 5 seconds more for the way. For `pause` and `stop` without the 5 seconds: in doubt it is silent |
-    | Commands that count | `play`, `playHere`, `pause`, `resume`, `stop`, `next`, `previous`, `seek`, `crossfade`, and what begins or ends a route; also with `changed: false`. Not volume, `gain`, `mute` or a name |
+    | Newer | Accepted within the last `ageMs`, and 5 seconds more for the way. For `pause`, `stop` and `unroute` without the 5 seconds: in doubt it is silent |
+    | Commands that count | `play`, `playHere`, `pause`, `resume`, `stop`, `next`, `previous`, `seek`, `crossfade`, and what begins or ends a route; also with `changed: false`. Not volume, `gain`, `mute` or a name, and a request that only sets those is never held up |
     | Rooms | Those that the request reaches when the engine accepts it, through all buses; for a group, each of its rooms |
     | Above 10,000 | The engine only asks, as with `ask: true` |
 

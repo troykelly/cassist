@@ -1626,7 +1626,7 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If another client has done something there since, nothing is done: newer_command. Above 10000 it only asks."
+      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. Above 10000 it only asks."
      },
      "ask": {
       "const": true,
@@ -1693,8 +1693,7 @@
     "request_id_reused",
     "outcome_unknown",
     "not_received",
-    "still_working",
-    "newer_command"
+    "still_working"
    ],
    "agents": true
   },
