@@ -167,7 +167,7 @@ or binary redistribution. Source checksum evidence does not waive this gate.
 
 The `asn1-rs-impl@0.2.0` registry package is a host proc macro. Its manifest declares legacy `MIT/Apache-2.0` but its archive omits both license files. The locked archive identifies upstream [revision `a20e5f7`, path `impl`](https://github.com/rusticata/asn1-rs/tree/a20e5f7319c896737ad0f2557037817b91ad854f/impl). We verified the exact upstream Git tree and raw blobs: its complete `impl` file set (`Cargo.toml`, `src/lib.rs`, `tests/test_oid.rs`) matched the registry archive's original manifest and source/test bytes. This revision's repository root contains `LICENSE-MIT` and `LICENSE-APACHE`, with no `impl`-specific replacement. Both exact upstream texts are tracked under `upstream/asn1-rs-impl-0.2.0`; the SBOM distinguishes these texts from registry archive notices and records their revision and SHA-256 digests. The generator checks the archive checksum, VCS metadata, source correspondence, and both verbatim license files offline from the candidate commit. It selects MIT. This is not a waiver or general fallback for missing notices.
 
-For `memchr@2.8.4`, only its exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
+For `memchr@2.8.4`, `jiff@1.1.1` and `jiff-core@1.1.1`, only the exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
 
 ## Linux helper limits: seccompiler
 
@@ -220,6 +220,8 @@ the notices, each bound to the exact archive, its source revision and the SHA-25
 | `crypto-primes` | The MIT text of [uutils](https://github.com/uutils/coreutils), the licence of libm and Sun's lines from its `log2.rs` | `gcd.rs` comes from uutils, `libm.rs` from libm |
 | `crypto-bigint` | The BSD text of [jedi-pairing](https://github.com/ucbrise/jedi-pairing) | Its squaring is a translation from there. The author allowed MIT and Apache-2.0; the text removes any doubt |
 | `der` | The MIT text of [humantime](https://github.com/tailhook/humantime) | `datetime.rs` comes from there |
+| `jiff` | The licence of libm and the MIT text of [temporal-polyfill](https://github.com/fullcalendar/temporal-polyfill) | `util/libm.rs` comes from libm; rounding in `span.rs` follows temporal-polyfill |
+| `jiff-core` | The MIT text and the holders' lines of [Neri and Schneider](https://github.com/cassioneri/eaf/tree/684d3cc32d14eee371d0abe4f683d6d6a49ed5c1) | Two functions in `civil/date.rs` are theirs. The package names the file, but not its terms |
 
 **Selections.** `bytemuck`, `safe_arch` and `zerocopy` offer Zlib or BSD-2-Clause too; exact pins
 select MIT. `wide` offers three licences, but has only the text of Zlib, so Zlib is selected there
@@ -235,3 +237,10 @@ decrypt with `rsa`. All offer MIT or Apache-2.0 and carry both texts. MIT is sel
 of `rsa` have a known timing fault
 ([RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)): never go below 0.10.0.
 `base16ct` and `serdect` are in the lock file too, but no target builds them, so they have no row.
+
+## Certificates by ACME: DNS answers
+
+Only Linux builds `domain@0.13.1` (without features), which reads the answers of DNS servers. It brings
+`octseq@0.6.1`, `jiff@1.1.1` and `jiff-core@1.1.1`. `domain` and `octseq`
+have BSD-3-Clause and carry its text. `jiff` and `jiff-core` offer the Unlicense or MIT; exact pins
+select MIT.
