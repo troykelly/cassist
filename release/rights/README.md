@@ -216,6 +216,10 @@ the notices, each bound to the exact archive, its source revision and the SHA-25
 | `ropus` | Three file headers of [Opus](https://github.com/xiph/opus/tree/788cc89ce4f2c42025d8c70ec1b4457dc89cd50f): Google Inc., Koen Vos, Arm Limited | It is a port of Opus. Neither its `LICENSE` nor that of Opus names them |
 | `str0m` | `LICENSE` and `PATENTS` of [Google's WebRTC](https://webrtc.googlesource.com/src/+/bd3d2d31501d3acabd9bd54a7bb1f615f6e1345b), and the MIT texts of webrtc-rs and Pion | `src/bwe` is a port from WebRTC, and `src/packet` has code of webrtc-rs, a rewrite of Pion |
 | `sctp-proto` | The MIT text of Pion | It comes from webrtc-rs |
+| `rsa` | The BSD text of [Go](https://github.com/golang/go) | Parts are a port of Go's `crypto/rsa`. The package does not say so |
+| `crypto-primes` | The MIT text of [uutils](https://github.com/uutils/coreutils), the licence of libm and Sun's lines from its `log2.rs` | `gcd.rs` comes from uutils, `libm.rs` from libm |
+| `crypto-bigint` | The BSD text of [jedi-pairing](https://github.com/ucbrise/jedi-pairing) | Its squaring is a translation from there. The author allowed MIT and Apache-2.0; the text removes any doubt |
+| `der` | The MIT text of [humantime](https://github.com/tailhook/humantime) | `datetime.rs` comes from there |
 
 **Selections.** `bytemuck`, `safe_arch` and `zerocopy` offer Zlib or BSD-2-Clause too; exact pins
 select MIT. `wide` offers three licences, but has only the text of Zlib, so Zlib is selected there
@@ -224,3 +228,10 @@ and nowhere else.
 **Opus and patents.** The three patent licences that `ropus` names hold for an implementation that
 conforms to the specification. So the official test vectors have to pass in our build. DRED is
 newer than the specification: keep it off. `ropus` carries no neural weights into our build.
+
+**Making an RSA key.** `rsa` 0.10.0 and 13 more packages, all of RustCrypto or close to it, are only
+there to make one key for Google Cast. `ring` is to sign with it, but cannot make one: do not sign or
+decrypt with `rsa`. All offer MIT or Apache-2.0 and carry both texts. MIT is selected. Older versions
+of `rsa` have a known timing fault
+([RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)): never go below 0.10.0.
+`base16ct` and `serdect` are in the lock file too, but no target builds them, so they have no row.
