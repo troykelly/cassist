@@ -10,7 +10,7 @@ python3 -B -m release.rights.engine --commit "$(git rev-parse HEAD)" \
   --target aarch64-unknown-linux-gnu --output /trusted-staging/engine-linux-arm64-rights
 ```
 
-The current selectors are `cargo build --locked --offline --workspace --release --target <triple>` with default features and the sole first-party package `cassist-engine`. Its production targets must be exactly one `lib` named `cassist_engine` at `engine/src/lib.rs` and one `bin` named `cassist-engine` at `engine/src/main.rs`, with matching crate types and no feature-gated targets. Cargo resolves normal/build dependencies at the package level, so both production targets use the same pinned package graph; no new dependency or license selection is required. Tests and benches remain outside that release selector. The verifier refuses absent, duplicate or altered production targets, extra binaries, examples, build scripts, alternative crate types, other workspace members, sources and configuration/compiler overrides. All four CI triples are accepted. Per-target linker overrides are tolerated only because no linker runs and no linked-byte claim is made. Use an isolated, trusted checkout, toolchain and cache, with no concurrent writers to those inputs. The verifier compares Cargo's extracted file bytes and membership to the locked archives; it is not a sandbox or a guarantee against concurrent mutation during a later build.
+The current selectors are `cargo build --locked --offline --workspace --release --target <triple>` with default features and the first-party package `cassist-engine`. The workspace may also hold the packages of our own that `OWN` in [`engine.py`](engine.py) names, today `cassist-raw-ethernet` (Linux only): Apache-2.0, a library without a build script. The SBOM lists them under `own_packages` once the engine uses them; any other member is refused. Packages of this workspace that only tests, benches, examples or an unused member need are checked too and need a row, but appear in neither the SBOM nor the notices, because they do not ship. The fixture in `tools/phc-association-fixture` is a workspace of its own and is not checked here. The engine's production targets must be exactly one `lib` named `cassist_engine` at `engine/src/lib.rs` and one `bin` named `cassist-engine` at `engine/src/main.rs`, with matching crate types and no feature-gated targets. Cargo resolves normal/build dependencies at the package level, so both production targets use the same pinned package graph; no new dependency or license selection is required. Tests, benches and examples remain outside that release selector. The verifier refuses absent, duplicate or altered production targets, extra binaries, build scripts, alternative crate types, other workspace members, sources and configuration/compiler overrides. All four CI triples are accepted. Per-target linker overrides are tolerated only because no linker runs and no linked-byte claim is made. Use an isolated, trusted checkout, toolchain and cache, with no concurrent writers to those inputs. The verifier compares Cargo's extracted file bytes and membership to the locked archives; it is not a sandbox or a guarantee against concurrent mutation during a later build.
 
 The [scaffold workflow](../../.github/workflows/scaffold.yml) checks source evidence before the corresponding release-mode builds: the Linux build job runs the two GNU targets and the macOS build job runs the two Darwin targets. These are build hosts, not four native target executions. One locked fetch per host seeds the four supported triples needed for same-host union validation, without fetching for unrelated target platforms. The verifier itself stays offline and checks the exact clean checkout commit (including a pull request's checked-out merge commit). Refusal fails the job; successful reports stay in private temporary runner storage. No uploads, manifest binding or publication. The root `bin/check` also runs the offline unit tests. A local four-target source run is not a substitute for the macOS build-host check.
 
@@ -167,7 +167,7 @@ or binary redistribution. Source checksum evidence does not waive this gate.
 
 The `asn1-rs-impl@0.2.0` registry package is a host proc macro. Its manifest declares legacy `MIT/Apache-2.0` but its archive omits both license files. The locked archive identifies upstream [revision `a20e5f7`, path `impl`](https://github.com/rusticata/asn1-rs/tree/a20e5f7319c896737ad0f2557037817b91ad854f/impl). We verified the exact upstream Git tree and raw blobs: its complete `impl` file set (`Cargo.toml`, `src/lib.rs`, `tests/test_oid.rs`) matched the registry archive's original manifest and source/test bytes. This revision's repository root contains `LICENSE-MIT` and `LICENSE-APACHE`, with no `impl`-specific replacement. Both exact upstream texts are tracked under `upstream/asn1-rs-impl-0.2.0`; the SBOM distinguishes these texts from registry archive notices and records their revision and SHA-256 digests. The generator checks the archive checksum, VCS metadata, source correspondence, and both verbatim license files offline from the candidate commit. It selects MIT. This is not a waiver or general fallback for missing notices.
 
-For `memchr@2.8.4`, only its exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
+For `memchr@2.8.4`, `jiff@1.1.1` and `jiff-core@1.1.1`, only the exact pinned `Unlicense OR MIT` declaration with `LICENSE-MIT` selected is recognised; `COPYING` and `UNLICENSE` are still retained. Unlicense is not a generally supported selection. The other legacy slash declarations for `minimal-lexical` and `rusticata-macros` include both texts in their archives. These are source obligations, not release approval.
 
 ## Linux helper limits: seccompiler
 
@@ -198,3 +198,49 @@ exception, runtime device access or redistribution approval follows.
 ## Artwork closure: narrowly pinned MIT selections
 
 The [engine artwork increment](../../engine/artwork.md) adds nine active registry packages to the LAN source closure. Only the exact pinned `adler2@2.0.1` declaration `0BSD OR MIT OR Apache-2.0`, and `miniz_oxide@0.8.9` and `miniz_oxide@0.9.1` declarations `MIT OR Zlib OR Apache-2.0`, receive the explicit MIT-only selection rule. All packaged alternative notices remain mandatory. Neither 0BSD nor Zlib becomes a generally selectable licence. The lock-only `zlib-rs` is inactive for these default-feature builds. The policy covers the exact 115-crate source union on the development host; final binary evidence and provider artwork rights remain separate.
+
+## WebRTC and Opus closure
+
+`str0m` (WebRTC), `ropus` (Opus) and what they need bring 29 packages. `zerocopy-derive` is only
+locked and has no row. On 23 December 2026, an independent review agent read the licence files of
+all 29, searched their sources for notes of others, and compared single parts with their origin.
+It did not read the packages completely. That is an engineering review, not legal advice, and not
+a release approval.
+
+**Texts that the packages do not carry.** `ADDED_TEXTS` in [`engine.py`](engine.py) adds them to
+the notices, each bound to the exact archive, its source revision and the SHA-256 of the text:
+
+| Package | Added | Why |
+| --- | --- | --- |
+| `is`, `str0m-proto` | MIT text of their [repository](https://github.com/algesten/str0m) | They have no licence file |
+| `ropus` | Three file headers of [Opus](https://github.com/xiph/opus/tree/788cc89ce4f2c42025d8c70ec1b4457dc89cd50f): Google Inc., Koen Vos, Arm Limited | It is a port of Opus. Neither its `LICENSE` nor that of Opus names them |
+| `str0m` | `LICENSE` and `PATENTS` of [Google's WebRTC](https://webrtc.googlesource.com/src/+/bd3d2d31501d3acabd9bd54a7bb1f615f6e1345b), and the MIT texts of webrtc-rs and Pion | `src/bwe` is a port from WebRTC, and `src/packet` has code of webrtc-rs, a rewrite of Pion |
+| `sctp-proto` | The MIT text of Pion | It comes from webrtc-rs |
+| `rsa` | The BSD text of [Go](https://github.com/golang/go) | Parts are a port of Go's `crypto/rsa`. The package does not say so |
+| `crypto-primes` | The MIT text of [uutils](https://github.com/uutils/coreutils), the licence of libm and Sun's lines from its `log2.rs` | `gcd.rs` comes from uutils, `libm.rs` from libm |
+| `crypto-bigint` | The BSD text of [jedi-pairing](https://github.com/ucbrise/jedi-pairing) | Its squaring is a translation from there. The author allowed MIT and Apache-2.0; the text removes any doubt |
+| `der` | The MIT text of [humantime](https://github.com/tailhook/humantime) | `datetime.rs` comes from there |
+| `jiff` | The licence of libm and the MIT text of [temporal-polyfill](https://github.com/fullcalendar/temporal-polyfill) | `util/libm.rs` comes from libm; rounding in `span.rs` follows temporal-polyfill |
+| `jiff-core` | The MIT text and the holders' lines of [Neri and Schneider](https://github.com/cassioneri/eaf/tree/684d3cc32d14eee371d0abe4f683d6d6a49ed5c1) | Two functions in `civil/date.rs` are theirs. The package names the file, but not its terms |
+
+**Selections.** `bytemuck`, `safe_arch` and `zerocopy` offer Zlib or BSD-2-Clause too; exact pins
+select MIT. `wide` offers three licences, but has only the text of Zlib, so Zlib is selected there
+and nowhere else.
+
+**Opus and patents.** The three patent licences that `ropus` names hold for an implementation that
+conforms to the specification. So the official test vectors have to pass in our build. DRED is
+newer than the specification: keep it off. `ropus` carries no neural weights into our build.
+
+**Making an RSA key.** `rsa` 0.10.0 and 13 more packages, all of RustCrypto or close to it, are only
+there to make one key for Google Cast. `ring` is to sign with it, but cannot make one: do not sign or
+decrypt with `rsa`. All offer MIT or Apache-2.0 and carry both texts. MIT is selected. Older versions
+of `rsa` have a known timing fault
+([RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)): never go below 0.10.0.
+`base16ct` and `serdect` are in the lock file too, but no target builds them, so they have no row.
+
+## Certificates by ACME: DNS answers
+
+Only Linux builds `domain@0.13.1` (without features), which reads the answers of DNS servers. It brings
+`octseq@0.6.1`, `jiff@1.1.1` and `jiff-core@1.1.1`. `domain` and `octseq`
+have BSD-3-Clause and carry its text. `jiff` and `jiff-core` offer the Unlicense or MIT; exact pins
+select MIT.

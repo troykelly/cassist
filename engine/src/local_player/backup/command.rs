@@ -56,8 +56,8 @@ fn back_up(args: impl Iterator<Item = OsString>) -> Result<String, String> {
     Ok(made(&path, &archive))
 }
 
-/// 1 January 2026. A clock before this was never set.
-pub(super) const EARLIEST_CLOCK: u64 = 1_767_225_600;
+/// A clock before this was never set.
+pub(super) const EARLIEST_CLOCK: u64 = crate::BUILT;
 
 pub(super) fn is_name(file: &OsString) -> bool {
     !file.is_empty() && !file.as_encoded_bytes().starts_with(b"-")
@@ -319,6 +319,11 @@ Free some space in the folder that XDG_RUNTIME_DIR names, such as
 Another program of yours is inside the state folder. Close that program, or
 leave the folder in it (in a terminal, run: cd). Then run this again."
             .into(),
+        "state_directory_unclear" => "\
+It cannot be seen whether another program of yours is inside the state folder.
+Log out and in again, or restart the computer. If the player starts by itself
+then, stop it again. Then run this again."
+            .into(),
         "state_directory_not_ready" | "identity_in_use" => "\
 A program of an earlier player still runs. Restart this computer, which ends it.
 If the player starts by itself then, stop it again. Then run this again."
@@ -355,6 +360,7 @@ mod tests {
             "restore_unfinished",
             "state_directory_missing",
             "state_directory_entered",
+            "state_directory_unclear",
             "state_directory_not_ready",
             "state_directory_not_closed",
             "runtime_directory_missing",

@@ -26,27 +26,6 @@ export const recoveryBurnSql = `INSERT INTO login_replay(retire_at, tag)
  AND NOT EXISTS(SELECT 1 FROM portal_session WHERE digest=? AND browser=? AND expires_at>?)
   ON CONFLICT(retire_at, tag) DO NOTHING RETURNING 1 AS burned`;
 
-// Dedicated virgin local cohort. These statements never target legacy rows.
-// The local owner executes the selected pair in one immediate transaction.
-export const leasedReplaySchema = `CREATE TABLE portal_leased_replay (
-  retire_at INTEGER NOT NULL CHECK(retire_at > 0),
-  tag BLOB NOT NULL CHECK(length(tag) = 32),
-  PRIMARY KEY(retire_at, tag)
-) STRICT, WITHOUT ROWID`;
-export const leasedReplayReclaim = `DELETE FROM portal_leased_replay WHERE (retire_at, tag) IN (
-  SELECT retire_at, tag FROM portal_leased_replay WHERE retire_at <= ${primaryNow}
-  AND ${primaryNow} >= ? AND ${primaryNow} < ? ORDER BY retire_at, tag LIMIT 4
-) RETURNING 1 AS retired`;
-const leasedBurn = `INSERT INTO portal_leased_replay(retire_at,tag)
-  SELECT ?,? WHERE ${primaryNow} >= ? AND ${primaryNow} < ?
-  AND EXISTS(SELECT 1 FROM portal_session_profile WHERE singleton=1 AND pin=?)
-  AND EXISTS(SELECT 1 FROM portal_binding_lease WHERE digest=? AND expires_at=?)`;
-const leasedBurnEnd = 'ON CONFLICT(retire_at,tag) DO NOTHING RETURNING 1 AS burned';
-export const leasedReplayBurn = `${leasedBurn} ${leasedBurnEnd}`;
-export const leasedRecoveryReplayBurn = `${leasedBurn}
-  AND NOT EXISTS(SELECT 1 FROM portal_session WHERE digest=? AND browser=? AND expires_at>?)
-  ${leasedBurnEnd}`;
-
 const integer = (value, min = 0, max = Number.MAX_SAFE_INTEGER) =>
   Number.isSafeInteger(value) && value >= min && value <= max;
 const epochLabel = value => typeof value === 'string' && value.length >= 1 && value.length <= 32 &&
@@ -118,6 +97,8 @@ function bindReplay(db, profile, {clock, reserve}, recovery) {
             !(session instanceof Uint8Array) || session.length!==32 || !(binding instanceof Uint8Array) || binding.length!==32) return false;
         recoveryArgs=[retireAt,bytes,lower,upper,expiresAt,low,high,pin,session,binding,low];
       }
+      // Before anything is written: a full database must not cost the sign-in its marker.
+      if (typeof db.size==='function' && !integer(db.size(), 0, maxBytes - 65_536)) return false;
       // Precharge even if the query fails/commits ambiguously. The trusted
       // external owner must account for storage headroom and all attempts.
       if (reserve(Object.freeze({epoch, batches: 1, statements: 2, rowsRead: maxRowsRead + burnReads,

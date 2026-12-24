@@ -11,6 +11,7 @@ use nix::{
     unistd::{mkfifo, Pid},
 };
 use serde_json::{json, Value};
+use sha2::Digest as _;
 use std::{
     cell::Cell,
     ffi::{OsStr, OsString},
@@ -417,6 +418,27 @@ impl Fixture {
         serde_json::from_str(&stdout).unwrap()
     }
 
+    /// The report about network control, and apart from it the fingerprint of the
+    /// certificate, which nobody can know before.
+    fn network_control(&self) -> (Value, String) {
+        let mut report = self.status()["lan"].take();
+        let fingerprint = report
+            .as_object_mut()
+            .and_then(|lan| lan.remove("fingerprint"));
+        let fingerprint = fingerprint.unwrap_or_default();
+        (report, fingerprint.as_str().unwrap_or_default().to_owned())
+    }
+
+    /// The same from the file. The player must have ended.
+    fn fingerprint_on_disk(&self) -> String {
+        let state = self.path("state");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let leaf = fs::read(state.join("identity/certificate.der")).unwrap();
+        let digest = sha2::Sha256::digest(leaf);
+        let pairs: Vec<_> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
+        pairs.join(":")
+    }
+
     fn position(&self) -> u64 {
         self.status()["renderedPositionMs"].as_u64().unwrap()
     }
@@ -683,6 +705,7 @@ fn lists_one_directory_safely() {
         "c.m4a",
         "d.aac",
         "e.wav",
+        "f.m4b",
         "notes.txt",
         "new\nline.flac",
         "escape\u{1b}[2J.flac",
@@ -705,7 +728,7 @@ fn lists_one_directory_safely() {
         fixture.client(&["list"]),
         (
             true,
-            "a.flac\nalbums/\nb.MP3\nc.m4a\nd.aac\ne.wav\n".to_owned(),
+            "a.flac\nalbums/\nb.MP3\nc.m4a\nd.aac\ne.wav\nf.m4b\n".to_owned(),
             "unsupported_names 7: left out, because a name is not UTF-8, is longer than 255 \
              bytes, or contains control or text-direction characters\n"
                 .to_owned()
@@ -836,6 +859,7 @@ fn ends_and_fails_tracks() {
         ("c.m4a", "mov"),
         ("d.AAC", "aac"),
         ("e.wav", "wav"),
+        ("f.M4B", "mov"),
     ] {
         fixture.track(name, "24000");
         let before = fixture.heard_frames();
@@ -1240,7 +1264,7 @@ fn answers_the_owner_while_music_plays() {
     });
     // The look at the disk is left out if that takes too long.
     fixture.wait("the whole report", |fixture| {
-        fixture.status()["lan"] == expected
+        fixture.network_control().0 == expected
     });
 
     let mut codes = Vec::new();
@@ -1265,8 +1289,10 @@ fn answers_the_owner_while_music_plays() {
     // Nobody is paired, so there is nothing to remove.
     assert!(!fixture.client(&["unpair", "1"]).0);
     fixture.assert_undisturbed();
+    let (_, shown) = fixture.network_control();
     let (status, log) = fixture.signal_server(Signal::SIGTERM);
     assert!(status.success());
+    assert_eq!(shown, fixture.fingerprint_on_disk());
     assert_eq!(log, "identity_key_created\n");
 }
 
@@ -1860,7 +1886,7 @@ fn a_stopped_player_is_backed_up_and_restored() {
         "lastBackup": {"time": null, "pairingsChanged": false},
     });
     fixture.wait("network control again", |fixture| {
-        fixture.status()["lan"] == expected
+        fixture.network_control().0 == expected
     });
     let (_, log) = fixture.signal_server(Signal::SIGTERM);
     assert_eq!(log, "", "no new key");

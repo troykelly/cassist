@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createPortalHttp,bindPortalEffectiveEdge,bindPortalRawPairActions,bindPortalRawBrowserBinding,bindPortalRawRecovery} from './portal-http.mjs';
+import {ownPage,createPortalHttp,bindPortalEffectiveEdge,bindPortalRawPairActions,bindPortalRawBrowserBinding,bindPortalRawRecovery} from './portal-http.mjs';
+
+// A browser adds Sec-Fetch-Site to each request with an Origin. Tests that need another value set it.
+class Request extends globalThis.Request {
+  constructor(url,init={}) {
+    const headers=new Headers(init.headers);
+    // The way back from Identity is a navigation from another site.
+    if (new URL(url).pathname==='/_auth/callback') headers.set('sec-fetch-site','cross-site');
+    else if (headers.has('origin') && !headers.has('sec-fetch-site')) headers.set('sec-fetch-site','same-origin');
+    super(url,{...init,headers});
+  }
+}
 
 const origin='https://portal.invalid', start='/_auth/login', callback='/_auth/callback', authorization='https://issuer.invalid/authorize';
 const config={registered:true,origin,redirect:origin+callback,authorization,sessionTtlMs:60_000,requestTimeoutMs:10_000};
@@ -17,6 +28,7 @@ function setup({grant=true,advance=0,effective=false,bootstrap=false,query='?cod
       return {begin(value) {assert.equal(value.length,43);assert.equal(read(),null);assert.ok(stage(envelope));return authorization+'?synthetic=1';},
         complete(url,value) {assert.equal(url,origin+callback+query);assert.equal(value,browser);assert.equal(read(),envelope);return identity;}};
     },
+    discard:async()=>false,
     async issueSession(proposal) {
       grants++;
       assert.deepEqual(Object.keys(proposal),['identity','browser','sessionId','expiresAt']);
@@ -49,7 +61,7 @@ test('explicit recovery is local opt-in; cookie presence selects only one privat
   bindPortalRawRecovery({...config,localQualification:true},{clock:()=>1_800_000_000_000,elapsed:()=>0,
     recoveryStatus(pair){calls.push('status');assert.deepEqual(pair,{browser,sessionId:session});return status;},
     bind(){calls.push('ordinary');return {complete(){return null;}};},
-    issueSession(){assert.fail('ordinary issue');},
+    issueSession(){assert.fail('ordinary issue');},discard:async()=>false,
     bindRecovery(scope,context,prior){calls.push('recovery');assert.equal(prior,session);return {
       begin(b){assert.equal(b,browser);assert.ok(scope.stage(envelope));return authorization+'?synthetic=1';},
       complete(url,b){assert.equal(url,origin+target);assert.equal(b,browser);assert.equal(scope.read(),envelope);return identity;}};},
@@ -92,7 +104,7 @@ function pairSetup(options={}) {
   };
   const install=options.unified?bindPortalRawRecovery:bindPortalRawPairActions;
   const recovery=options.unified?{localQualification:true,pairActions:true}:{};
-  const auth=options.unified?Object.fromEntries(['bind','issueSession','bindRecovery','recoveryStatus','issueRecovery']
+  const auth=options.unified?Object.fromEntries(['bind','issueSession','discard','bindRecovery','recoveryStatus','issueRecovery']
     .map(name=>[name,()=>{authCalls.push(name);throw Error('unexpected authentication port');}])):{};
   assert.equal(install({...config,...recovery,...options.config},{clock:()=>now,elapsed:()=>now-1_800_000_000_000,
     ...auth,status:port('status'),logout:port('logout')},fn=>{assert.equal(handle,undefined);handle=fn;return fn;}),undefined);
@@ -146,19 +158,6 @@ test('qualified recovery can own both exact pair routes without registering a se
   await cleanPairResponse(await late.handle(request('/_auth/status','POST',headers),'/_auth/status'));
   assert.deepEqual(late.calls,['status']);assert.deepEqual(late.outcomes,[['status','unavailable']]);
   assert.deepEqual([...disabled.authCalls,...f.authCalls,...late.authCalls],[]);
-});
-
-test('leased mode is not a route or a caller-supplied port selection',async()=>{
-  const port=new Proxy({},{get(){assert.fail('unbranded leased port read');}});
-  for (const leaseOwner of [null,{},Object.freeze(Object.create(null))]) {
-    const attempt={...config,localQualification:true,pairActions:true,leaseOwner};
-    assert.throws(()=>bindPortalRawRecovery(attempt,port,()=>assert.fail('installed fake owner')),TypeError);
-    assert.equal(bindPortalRawRecovery({...attempt,localQualification:false},port,()=>assert.fail('installed')),undefined);
-  }
-  for (const f of [setup(),setup({effective:true}),setup({bootstrap:true}),pairSetup({unified:true})]) {
-    const path='/_auth/bootstrap';
-    assert.equal((await f.handle(request(path,'POST',{origin}),path)).status,404);
-  }
 });
 
 test('raw pair actions reject aliases, absent or malformed pair and nonempty form before ports',async()=>{
@@ -228,7 +227,7 @@ test('private observers belong to each request despite reversed completion',asyn
 test('missing registration is inert and OIDC callback registration is exact',async()=>{
   const disabled=createPortalHttp({},new Proxy({},{get(){throw Error('unexpected port read');}}));
   assert.equal((await disabled(request(start),start)).status,404);
-  const ports={bind(){},clock(){},elapsed(){},issueSession(){}};
+  const ports={bind(){},clock(){},elapsed(){},issueSession(){},discard(){}};
   for (const extra of [{redirect:origin+'/callback'},{origin:origin+'/'},{origin:'http://portal.invalid'},
     {authorization:authorization+'?new=1'},{sessionTtlMs:undefined},{requestTimeoutMs:undefined},{requestTimeoutMs:15_001}])
     assert.throws(()=>createPortalHttp({...config,...extra},ports),TypeError);
@@ -238,7 +237,7 @@ test('effective-edge installer is separate and does not expose a route or defaul
   const inert=new Proxy({},{get(){throw Error('unexpected port read');}});
   assert.equal(bindPortalEffectiveEdge(config,inert),undefined);
   assert.equal(bindPortalEffectiveEdge({},inert,()=>assert.fail('unexpected installation')),undefined);
-  const ports={bind(){},clock(){},elapsed(){},issueSession(){}};
+  const ports={bind(){},clock(){},elapsed(){},issueSession(){},discard(){}};
   assert.throws(()=>bindPortalEffectiveEdge({...config,redirect:origin+'/callback'},ports,()=>assert.fail('unexpected installation')),TypeError);
   const raw=setup();
   assert.equal((await raw.handle(request(start,'POST',{origin}))).status,404);
@@ -399,7 +398,7 @@ test('private ordinary bootstrap and bound stage refuse abort, late or invalid i
         if(mode==='elapsed') tick+=20;
         if(mode==='late') return pending;
         return mode==='invalid'?origin+'/':authorization+'?synthetic=1';
-      }};},issueSession(){assert.fail('unexpected issue');}},fn=>{handle=fn;});
+      }};},issueSession(){assert.fail('unexpected issue');},discard(){assert.fail('unexpected discard');}},fn=>{handle=fn;});
     if(mode==='abort') abort.abort();
     const headers={origin,...(mode==='abort'?{}:{cookie:`__Host-cassist-browser=${browser}`})};
     const response=await handle(new Request(origin+start,{method:'POST',headers,signal:abort.signal}),start);
@@ -413,7 +412,7 @@ test('private ordinary bootstrap and bound stage refuse abort, late or invalid i
     bindPortalRawBrowserBinding({...config,requestTimeoutMs:20},{
       clock:()=>now-(mode==='wall'&&reads>0?1:0),
       elapsed:()=>{reads++;return mode==='elapsed'&&reads>1?20:0;},
-      bind(){assert.fail('unexpected bind');},issueSession(){assert.fail('unexpected issue');},
+      bind(){assert.fail('unexpected bind');},issueSession(){assert.fail('unexpected issue');},discard(){assert.fail('unexpected discard');},
     },fn=>{handle=fn;});
     await cleanPairResponse(await handle(request(start,'POST',{origin}),start));
   }
@@ -444,7 +443,7 @@ test('late, canceled or nonmonotonic ports never emit a cookie or retry issuance
         assert.deepEqual([context.deadline,context.elapsedDeadline],[now+25,25]);
         return kind==='late-bind'?pending:adapter;
       },
-      issueSession(_proposal,context) {
+      discard:async()=>false,issueSession(_proposal,context) {
         attempts++;assert.equal(context,seen);
         if (kind==='late-issue') return pending;
         if (kind==='elapsed') tick=25;
@@ -462,4 +461,100 @@ test('late, canceled or nonmonotonic ports never emit a cookie or retry issuance
     assert.equal(attempts,kind==='late-bind'?0:1);
     assert.equal(r.headers.getSetCookie().length,0);
   }
+});
+
+test('every changing request must come from the portal\'s own pages: exact Origin and same-origin fetch site',async()=>{
+  const foreign=[{origin,'sec-fetch-site':''},{origin,'sec-fetch-site':'same-site'},{origin,'sec-fetch-site':'cross-site'},{origin,'sec-fetch-site':'none'},
+    {origin,'sec-fetch-site':'Same-Origin'},{origin,'sec-fetch-site':'same-origin, same-origin'},
+    {'sec-fetch-site':'same-origin'},{origin:'null','sec-fetch-site':'same-origin'},{origin:'https://cast.portal.invalid','sec-fetch-site':'same-origin'}];
+  // Built without the test default, exactly as listed.
+  const raw=(path,headers)=>new globalThis.Request(origin+path,{method:'POST',headers});
+  let work=0;
+  const touch=()=>{work++;return 'unavailable';};
+  const time={clock:()=>1_800_000_000_000,elapsed:()=>0};
+  const portal=createPortalHttp(config,{...time,bind:touch,issueSession:touch,discard:touch});
+  let pair;bindPortalRawPairActions(config,{...time,status:touch,logout:touch},handler=>{pair=handler;});
+  for (const headers of foreign) {
+    assert.equal((await portal(raw(start,headers),start)).status,403,JSON.stringify(headers));
+    for (const path of ['/_auth/status','/_auth/logout'])
+      await cleanPairResponse(await pair(raw(path,{...headers,cookie:pairJar}),path,()=>assert.fail('foreign request reported')));
+  }
+  // The other installers: first binding, recovery, and one handler for all.
+  let first,all;
+  bindPortalRawBrowserBinding(config,{...time,bind:touch,issueSession:touch,discard:touch},handler=>{first=handler;});
+  bindPortalRawRecovery({...config,localQualification:true,pairActions:true},{...time,bind:touch,issueSession:touch,discard:touch,
+    bindRecovery:touch,recoveryStatus:touch,issueRecovery:touch,status:touch,logout:touch},handler=>{all=handler;});
+  for (const headers of foreign) {
+    const refused=await first(raw(start,headers),start);
+    assert.equal(refused.status,403);assert.equal(refused.headers.getSetCookie().length,0);
+    assert.equal((await all(raw(start,{...headers,cookie:pairJar}),start)).status,403);
+    for (const path of ['/_auth/recover','/_auth/status','/_auth/logout'])
+      await cleanPairResponse(await all(raw(path,{...headers,cookie:pairJar}),path,()=>assert.fail('foreign request reported')));
+  }
+  // An old browser sends no Sec-Fetch-Site: refused too, with a page that says so.
+  for (const [handle,path,title] of [[portal,start,'This browser is too old'],[first,start,'This browser is too old'],
+    [all,'/_auth/recover','This browser is too old'],[all,'/_auth/status','This browser is too old'],
+    [pair,'/_auth/logout','You have not been signed out'],[all,'/_auth/logout','You have not been signed out']]) {
+    const texts=[];
+    for (const cookie of [pairJar,undefined]) {
+      const page=await handle(raw(path,{origin,...(cookie?{cookie}:{})}),path,()=>assert.fail('refused request reported'));
+      assert.equal(page.status,403);assert.equal(page.headers.getSetCookie().length,0);
+      assert.equal(page.headers.get('cache-control'),'no-store');assert.match(page.headers.get('content-security-policy'),/^default-src 'none'/);
+      texts.push(await page.text());
+    }
+    assert.ok(texts[0].includes(`<h1>${title}</h1>`));assert.equal(texts[0],texts[1],'the same with and without cookies');
+    assert.ok(!texts[0].includes(session) && !/<script|<style| on[a-z]+=/i.test(texts[0]));
+  }
+  assert.equal(work,0);
+  const own={origin,'sec-fetch-site':'same-origin'};
+  await portal(raw(start,own),start);assert.equal(work,1);
+  await pair(raw('/_auth/logout',{...own,cookie:pairJar}),'/_auth/logout',()=>{});assert.equal(work,2);
+});
+
+test('a session is either sent as a cookie or discarded, never both and never neither',async()=>{
+  const url=callback+'?code=fixture', t0=1_800_000_000_000;
+  const cases={sent:true,refused:false,unclear:Error('lost answer'),late:true,elapsed:true,backwards:true,cancelled:true,short:true};
+  for (const mode of ['ordinary','recovery']) for (const [kind,result] of Object.entries(cases)) {
+    let now=t0,tick=0,proposed,handle;const discarded=[],control=new AbortController();
+    const issue=proposal=>{
+      proposed=proposal.sessionId;
+      if (kind==='late') now+=10_000;
+      if (kind==='elapsed') tick+=10_000;
+      if (kind==='backwards') now--;
+      if (kind==='cancelled') control.abort();
+      if (kind==='short') now+=9_999; // still in time, but less than a second of the session is left
+      if (result instanceof Error) throw result;
+      return result;
+    };
+    const ports={clock:()=>now,elapsed:()=>tick,bind:()=>({complete:()=>identity}),bindRecovery:()=>({complete:()=>identity}),
+      recoveryStatus(){},issueSession:issue,issueRecovery:(_identity,proposal)=>issue(proposal),
+      async discard(sessionId){discarded.push(sessionId);if (kind==='refused') throw Error('storage');return true;}};
+    const own={...config,...(kind==='short'?{sessionTtlMs:10_500}:{})};
+    if (mode==='recovery') bindPortalRawRecovery({...own,localQualification:true},ports,fn=>{handle=fn;});
+    else handle=createPortalHttp(own,ports);
+    const response=await handle(new Request(origin+url,{headers:{cookie:mode==='recovery'?pairJar:jar},signal:control.signal}),url);
+    const sent=response.headers.getSetCookie().map(x=>x.split(';')[0].split('=')[1]);
+    assert.equal(response.status,303);assert.match(proposed,/^[A-Za-z0-9_-]{43}$/);
+    assert.deepEqual([sent,discarded],kind==='sent'?[[proposed],[]]:[[],[proposed]],`${mode} ${kind}`);
+  }
+});
+
+test('the same-page check stands alone: only the exact Origin with same-origin passes',()=>{
+  const own=headers=>ownPage(new globalThis.Request(origin+'/billing',{method:'POST',headers}),origin);
+  assert.equal(own({origin,'sec-fetch-site':'same-origin'}),true);
+  for (const headers of [{},{origin},{'sec-fetch-site':'same-origin'},{origin:'null','sec-fetch-site':'same-origin'},
+    {origin:'https://other.invalid','sec-fetch-site':'same-origin'},...['','none','same-site','cross-site','Same-Origin'].map(site=>({origin,'sec-fetch-site':site}))])
+    assert.equal(own(headers),false,JSON.stringify(headers));
+});
+
+test('a revocation that does not answer holds the response back for one second, not longer',async()=>{
+  const url=callback+'?code=fixture';let asked=0;
+  const handle=createPortalHttp(config,{clock:()=>1_800_000_000_000,elapsed:()=>0,bind:()=>({complete:()=>identity}),
+    issueSession:()=>false,discard(){asked++;return new Promise(()=>{});}});
+  // Instead of waiting: the limit is asked for once and then let go at once.
+  const real=globalThis.setTimeout, limits=[];globalThis.setTimeout=(act,ms)=>{limits.push(ms);return real(act,ms===1000?0:ms);};
+  let response;
+  try {response=await handle(request(url,'GET',{cookie:jar}),url);} finally {globalThis.setTimeout=real;}
+  assert.equal(asked,1);assert.equal(response.status,303);assert.equal(response.headers.getSetCookie().length,0);
+  assert.deepEqual(limits,[config.requestTimeoutMs,1000]);
 });
