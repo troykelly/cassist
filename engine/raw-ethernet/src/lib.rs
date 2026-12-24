@@ -191,6 +191,8 @@ fn is_ours(fd: &OwnedFd, frames: &Frames) -> io::Result<bool> {
         (libc::SOL_PACKET, libc::PACKET_AUXDATA, 1),
         // It would put something else before each frame.
         (libc::SOL_PACKET, libc::PACKET_VNET_HDR, 0),
+        // Others would get some of the frames.
+        (libc::SOL_PACKET, libc::PACKET_FANOUT, 0),
     ] {
         if number(level, name)? != wanted {
             return Ok(false);
@@ -262,8 +264,10 @@ impl Socket {
     ///
     /// **It is no protection against whoever made the socket or holds a copy.** Without any
     /// right, he can later bind it to another interface, send there, send any protocol, and
-    /// change every option but the filter. A receive ring, which makes `receive` silent,
-    /// does not show here at all. And `interface` is a number in the network namespace of the
+    /// change every option but the filter. A receive ring, which makes `receive` silent, is
+    /// not noticed here: that would take a call that changes the socket, and the process that
+    /// goes on with it may not be allowed any. Frames that came from another interface before
+    /// can still be in its queue. And `interface` is a number in the network namespace of the
     /// socket, which can be another one than ours. A process that must not be able to do such
     /// things with it needs a limit on its system calls.
     pub fn from_open(fd: OwnedFd, interface: u32, frames: impl Into<Frames>) -> io::Result<Self> {
@@ -341,8 +345,9 @@ impl Socket {
         set(&self.fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &value)
     }
 
-    /// Sends a whole frame that begins with its Ethernet header. Never waits: `WouldBlock` if
-    /// too much is on its way already, and then this frame is not sent.
+    /// Sends a whole frame that begins with its Ethernet header. Does not wait for room:
+    /// `WouldBlock` if too much is on its way already, here or at the interface, and then
+    /// this frame is not sent.
     pub fn send(&self, frame: &[u8]) -> io::Result<()> {
         // SAFETY: the pointer and the length describe `frame`, which outlives the call.
         let sent = unsafe {
@@ -354,12 +359,17 @@ impl Socket {
             )
         };
         if sent < 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(match error.raw_os_error() {
+                Some(libc::ENOBUFS) => io::ErrorKind::WouldBlock.into(),
+                _ => error,
+            });
         }
         Ok(())
     }
 
-    /// Asks the kernel for the time of each frame, received and sent. `card` also asks for
+    /// Asks the kernel for the time of each frame, received and sent. Not for sound: each sent
+    /// frame is copied for it, and has to be fetched with a call of its own. `card` also asks for
     /// the times of the network card, which come only if somebody has turned them on there.
     ///
     /// Linux begins with it in the background: the first frames after this can have none.
@@ -384,8 +394,17 @@ impl Socket {
     /// the socket, from this or from `send`, and after that only silence. If it only went
     /// down, frames come again once it is up.
     pub fn receive(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
+        self.next(into, 0)
+    }
+
+    /// The same, but never waits. To take all that is there after one wake-up.
+    pub fn receive_now(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
+        self.next(into, libc::MSG_DONTWAIT)
+    }
+
+    fn next(&self, into: &mut [u8], flags: c_int) -> io::Result<Option<Received>> {
         let mut header = [0u8; HEADER];
-        let message = self.take(&mut header, into, 0)?;
+        let message = self.take(&mut header, into, flags)?;
         let Some(message) = message.filter(|message| !message.cut) else {
             return Ok(None);
         };

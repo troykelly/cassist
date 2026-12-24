@@ -281,6 +281,24 @@ fn a_prepared_socket_is_refused_or_harmless() {
     check(unsafe { libc::fcntl(socket.fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }).unwrap();
     assert!(again(socket).is_err());
 
+    // Bound to one protocol: it would lose the tags.
+    let socket = make();
+    let index = c_int::try_from(interface).unwrap();
+    // SAFETY: a plain C struct of integers, for which all zeroes is a value.
+    let mut narrow: libc::sockaddr_ll = unsafe { zeroed() };
+    narrow.sll_family = libc::AF_PACKET as u16;
+    narrow.sll_protocol = 0x88bb_u16.to_be();
+    narrow.sll_ifindex = index;
+    let size = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+    // SAFETY: the pointer and the size describe `narrow`.
+    let bound = unsafe { libc::bind(socket.fd.as_raw_fd(), (&raw const narrow).cast(), size) };
+    check(bound).unwrap();
+    assert!(again(socket).is_err());
+    // In a group that shares the frames.
+    let socket = make();
+    set(&socket.fd, libc::SOL_PACKET, libc::PACKET_FANOUT, &7).unwrap();
+    assert!(again(socket).is_err());
+
     // Frames that came before the filter: the kernel leaves them in the queue.
     let index = c_int::try_from(interface).unwrap();
     // SAFETY: no pointers; the new descriptor is owned by nobody else.
@@ -320,6 +338,9 @@ fn a_prepared_socket_is_refused_or_harmless() {
 #[ignore = "needs a network namespace with raw-a and raw-b"]
 fn the_shortest_time_limit_ends() {
     let socket = Socket::open("raw-b", 0x88bd).unwrap();
+    // Would wait for ever.
+    socket.set_timeout(Duration::ZERO).unwrap();
+    assert_eq!(socket.receive_now(&mut [0; 100]).unwrap(), None);
     socket.set_timeout(Duration::from_nanos(1)).unwrap();
     assert_eq!(socket.receive(&mut [0; 100]).unwrap(), None);
 }
