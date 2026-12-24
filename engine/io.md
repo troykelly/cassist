@@ -23,8 +23,15 @@ pub(super) fn register(registry: &mut Registry) {
 1. **Nothing waits.** `read` and `write` are called by the renderer. Sockets, handshakes and buffers are
    on a thread or task of yours, behind a bounded queue. What is not there is `Empty`; what has no room
    is lost for you alone.
-2. **One local time:** nanoseconds of `CLOCK_MONOTONIC`, not of the raw one. Convert PTP, RTP and device
-   times before you pass them on, with their possible error.
+2. **One local time:** nanoseconds of `RawTime`, which is `CLOCK_MONOTONIC_RAW`. Time services bend
+   `CLOCK_MONOTONIC`, and so `Instant`, by up to 10 % while they correct the time of day. Never use those
+   where the sound is.
+   - **Waiting:** Linux cannot sleep on this clock. Sleep for the time that is left, and look again:
+     `RawTime::wait`. A `poll` or a timer gets a relative time too.
+   - **Other clocks:** convert PTP, RTP and device times before you pass them on, with their possible
+     error. For JACK, ALSA and WebRTC, which use `CLOCK_MONOTONIC`: `RawTime::of_monotonic`, once, right
+     after reading. Never for a time that lies far away: a second can become a tenth of a second wrong.
+   - Outside of Linux there is no such clock here yet.
 3. **An input runs whether or not it is routed.** It says what it has, with the time in its packets and
    the frames that it lost. It makes up no silence, and does not change the rate: the core does both. If
    the format is not known at first, or changes, say `NewFormat`.
@@ -53,7 +60,9 @@ pub(super) fn register(registry: &mut Registry) {
     connection with its reason, so that clients can tell the user. Keep at most `MAX_EVENTS`, and count what
     you drop. Keeping them must not hold up the renderer. If you notice nothing, return `false`: that is
     "unknown", not "well".
-11. Words for reasons and kinds are open: `[a-z][a-z0-9_]{0,63}`. No names, addresses or secrets in
+11. **Who sends to an input** is told by `Control::senders`, for clients with the right to change the setup. Their
+    addresses appear nowhere else.
+12. Words for reasons and kinds are open: `[a-z][a-z0-9_]{0,63}`. No names, addresses or secrets in
     them.
 
 ## What the core will do
@@ -85,7 +94,7 @@ pub(super) fn register(registry: &mut Registry) {
   same frames, bit for bit, and `first` says which belong together. They can share one encoded stream.
 - **What somebody does at a device or a sender** is told by `Control::command`, and decided in one place. At an
   output, pause and stop act on its route. At a sender, they act on that input.
-- **The owner's correction** for one output glides by at most 1 ms a second within `due_ns`. For more,
+- **The owner's correction** for one output glides by at most 0.9 ms a second within `due_ns`. For more,
   or with `reference_ns`, that output alone gets a new line.
 - **One API** for the app, Home Assistant, OSC, NMOS and agents, with lasting ids. Enabling, disabling,
   and staged changes are its matter, not that of a kind.

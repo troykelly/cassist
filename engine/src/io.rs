@@ -4,8 +4,8 @@
 //! The engine is a router. Inputs and outputs exist on their own, and routes lead from any
 //! input to any outputs, or nowhere. Each input and each output counts its own frames, in
 //! its own format and at its own speed; the core keeps how they belong together. All times
-//! here are nanoseconds of `CLOCK_MONOTONIC` on this computer, as in
-//! [`crate::broadcast_clock`]. Whoever has another clock converts it.
+//! here are nanoseconds of [`RawTime`]: `CLOCK_MONOTONIC_RAW` of this computer, which no time
+//! service bends. Whoever has another clock converts it.
 //!
 //! Each has two sides. [`Input`] and [`Output`] belong to the renderer alone. **There,
 //! nothing waits,** and nothing takes a lock that any other thread takes: network, files and
@@ -14,12 +14,17 @@
 
 mod kinds;
 mod registry;
+#[cfg(target_os = "linux")]
+mod time;
 
 pub use registry::{InputKind, Opened, OutputKind, Registry};
+#[cfg(target_os = "linux")]
+pub use time::RawTime;
 
 use crate::broadcast_clock::Domain;
 use serde_json::Value;
 use std::{
+    net::IpAddr,
     num::{NonZeroU16, NonZeroU32},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -316,6 +321,18 @@ pub enum Fact {
 /// counts as `events_dropped`.
 pub const MAX_EVENTS: usize = 64;
 
+/// Somebody who sends to an input, or tries to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sender {
+    pub address: IpAddr,
+    /// This one is heard now.
+    pub is_heard: bool,
+    /// The owner has allowed it, or the settings name it.
+    pub is_known: bool,
+    /// How long ago it last sent something.
+    pub last_ms: u64,
+}
+
 /// The side for everybody but the renderer: the API, and whatever shows a state. May take a
 /// lock for a moment, but only `apply` may wait.
 pub trait Control: Send + Sync {
@@ -337,6 +354,9 @@ pub trait Control: Send + Sync {
     fn report(&self, _each: &mut dyn FnMut(Fact)) -> bool {
         false
     }
+    /// For an input that takes sound from the network: at most 4 that have sent to it lately.
+    /// Only for clients that may change the setup, and never in reports or logs.
+    fn senders(&self, _each: &mut dyn FnMut(Sender)) {}
     /// The next thing that somebody did at the other end, once. Only the core calls this.
     fn command(&self) -> Option<Command> {
         None
