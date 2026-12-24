@@ -7,15 +7,20 @@ import copy
 import json
 import math
 import secrets
+import sys
 import threading
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import schema
 
+sys.path.insert(0, str(Path(__file__).parents[2] / 'api/router'))
+import reader  # noqa: E402
+
 API = json.loads((Path(__file__).parents[2] / 'api/router/operations.json').read_text())
-LISTS = ('inputs', 'buses', 'outputs', 'groups', 'routes')
+LISTS = reader.LISTS
 OK = {'state': 'ok', 'forMs': None, 'message': None}
 UNKNOWN = {'state': 'unknown', 'forMs': None, 'message': None}
 LIBRARY = {'root': (None, [('tide', 'folder', 'Early tide'), ('night', 'folder', 'Night signals')]),
@@ -24,7 +29,70 @@ LIBRARY = {'root': (None, [('tide', 'folder', 'Early tide'), ('night', 'folder',
 LENGTH_MS = 180_000
 KEEP_SECONDS = 600
 PAGE, PAGE_SECONDS = 48 * 1024, 30
+SNAPSHOTS = 50  # So far back, only changed fields are sent.
+GRACE_SECONDS = 10  # So long a lost speaker pauses nothing.
+DIGITS = '0123456789abcdefghijklmnopqrstuvwxyz'
 RIGHTS = ('view', 'control', 'setup')
+
+
+def short(result):
+    """One result of `apply`: true and null are left out."""
+    return {name: value for name, value in result.items() if value is not None and not (name == 'changed' and value)}
+
+
+def done(changed):
+    """That something has changed is the usual case, and is left out."""
+    return {} if changed else {'changed': False}
+
+
+def base36(number):
+    text = ''
+    while True:
+        number, digit = divmod(number, 36)
+        text = DIGITS[digit] + text
+        if not number:
+            return text
+
+
+def inside(name, value):
+    """An object inside an entry, without what is usual in it."""
+    if name not in reader.INSIDE or value is None:
+        return value
+    return {key: one for key, one in value.items() if key not in reader.INSIDE[name] or one != reader.INSIDE[name][key]}
+
+
+def small(kind, shown):
+    """A whole entry, without what is usual."""
+    usual = reader.USUAL[kind]
+    entry = {name: inside(name, value) for name, value in shown.items() if name not in usual or value != usual[name]}
+    if entry.get('player'):
+        entry['player'] = {name: inside(name, value) for name, value in entry['player'].items() if value is not None}
+    return entry
+
+
+def visible(one):
+    """What others can see of a thing. `_since` is here because a jump to the same place is news too."""
+    return {name: value for name, value in one.items() if not name.startswith('_') or name == '_since'}
+
+
+def difference(kind, old, new, shown):
+    """Only the fields that changed, with their real values."""
+    names = {name for name in shown if old[name] != new[name]}
+    if names & {'state', 'reason'} and 'forMs' in shown:
+        names.add('forMs')
+    if 'sync' in names:
+        names.add('syncInSeconds')
+    if 'fade' in names:
+        names.add('gain')
+    change = {name: inside(name, shown[name]) for name in shown if name in names}
+    if kind == 'inputs' and new['player'] and old['player']:
+        parts = {name for name in new['player'] if old['player'][name] != new['player'][name]}
+        if new['player']['track'] and ('state' in names or old['_since'] != new['_since']):
+            parts.add('track')
+        change.pop('player', None)
+        if parts:
+            change['player'] = {name: inside(name, shown['player'][name]) for name in new['player'] if name in parts}
+    return {'id': new['id'], **change} if change else None
 
 
 class Refused(Exception):
@@ -34,8 +102,8 @@ class Refused(Exception):
 
     def answer(self):
         texts = API['errors'][self.code]
-        return {'code': self.code, 'message': texts['message'], 'next': texts['next'], 'change': self.change, 'field': self.field, 'id': self.id, 'current': self.current,
-                'retryAfterMs': 1000 if self.code in ('rate_limited', 'unavailable') else None}
+        more = {'change': self.change, 'field': self.field, 'id': self.id, 'current': self.current, 'retryAfterMs': 1000 if self.code in ('rate_limited', 'unavailable') else None}
+        return {'code': self.code, 'message': texts['message'], 'next': texts['next'], **{name: value for name, value in more.items() if value is not None}}
 
 
 def world(name):
@@ -60,7 +128,9 @@ class Engine:
         self.instance, self.count, self.number, self.tracks = secrets.token_urlsafe(16), 0, 0, 0
         self.data = {name: {} for name in LISTS}
         self.made_for, self.changed_at, self.gone_at, self.requests, self.history = {}, {}, {}, {}, []
-        self.right, self.pages = 'setup', {}
+        self.right, self.pages, self.snapshots = 'setup', {}, {}
+        self.start = 0  # The count at the start of this engine.
+        self.addresses, self.refused, self.setup = {}, [], (0, 1)  # The count and the number of the last change of the setup.
         self.fail = None  # An error that the next request gets, for tests.
         for id, name, kind, volume, there in world(home):
             self.data['outputs'][id] = {'id': id, 'name': name, 'kind': kind, 'media': ['audio'], 'channels': 2, 'available': there,
@@ -77,29 +147,50 @@ class Engine:
     def _input(self, id, name, kind, **more):
         return {'id': id, 'name': name, 'kind': kind, 'media': ['audio'], 'channels': 2, 'created': False, 'createdBy': None, 'removable': False,
                 'temporary': False, 'state': 'stopped', 'reason': None, 'forMs': None, 'can': [], 'whenUnheard': None, 'lead': None, 'health': UNKNOWN,
-                'player': None, **more}
+                'duck': None, 'player': None, **more}
 
     def _new(self, prefix):
         self.number += 1
         return f'{prefix}-{self.number}'
 
-    def _at(self):
-        return f'{self.instance}.{self.count}'
+    def at(self, lists=LISTS):
+        """Which start of the engine, the count of the last change in these lists, and which lists: at most 12 characters."""
+        last = max([self.setup[0], *(count for where in (self.changed_at, self.gone_at) for (name, _), count in where.items() if name in lists), self.start], default=0)
+        return f"{self.instance[:4]}.{base36(last)}.{DIGITS[sum(1 << place for place, name in enumerate(LISTS) if name in lists)]}"
+
+    def count_of(self, at, lists):
+        """The count of an `at`, or None if it is not of this start or of other lists."""
+        start, _, rest = at.partition('.')
+        count, _, mask = rest.partition('.')
+        if start != self.instance[:4] or mask != self.at(lists)[-1] or not count or set(count) - set(DIGITS) or int(count, 36) > self.count:
+            return None
+        return int(count, 36)
+
+    def setup_at(self):
+        return f's{self.setup[1]}'
+
+    def _new_setup(self):
+        self.count += 1
+        self.snapshots[self.count] = self.data
+        self.setup = self.count, self.setup[1] + 1
+        self.lock.notify_all()
 
     def _commit(self, new, old):
         """Note what is different. Only this makes news."""
-        changed = [(name, id) for name in LISTS for id, one in new[name].items() if old[name].get(id) != one]
+        changed = [(name, id) for name in LISTS for id, one in new[name].items() if id not in old[name] or visible(old[name][id]) != visible(one)]
         gone = [(name, id) for name in LISTS for id in old[name] if id not in new[name]]
+        self.data = new
         if not changed and not gone:
             return False
         self.count += 1
+        self.snapshots[self.count] = new
+        self.snapshots.pop(self.count - SNAPSHOTS, None)
         for key in changed:
             self.changed_at[key] = self.count
             self.gone_at.pop(key, None)
         for key in gone:
             self.gone_at[key] = self.count
             self.changed_at.pop(key, None)
-        self.data = new
         self.lock.notify_all()
         return True
 
@@ -199,6 +290,7 @@ class Engine:
                 self._begin_fade(route, *cross['in'])
                 if old := data['routes'].get(cross['out']):
                     self._begin_fade(old, None, *cross['in'][1:3], end=True)
+                    route['_fade']['pair'] = old['_fade']['pair'] = route['id']
                 return True
         return False
 
@@ -212,18 +304,25 @@ class Engine:
         for route in data['routes'].values():
             out = data['outputs'].get(route['to'])
             route['reason'] = out['reason'] if out and not out['available'] else 'other_app' if out and out.get('_other') else None
-            if out and out['kind'] == 'cast_device':  # Such a device has to be taken, and only a person does that.
-                route['_lost'] = bool(route['reason'] or route.get('_lost'))
+            if out and out['kind'] == 'cast_device':  # One that another app has used is taken only by a person. One that was missing comes back by itself.
+                route['_lost'] = bool(out.get('_other') or route.get('_lost'))
                 route['reason'] = route['reason'] or ('not_taken' if route['_lost'] else None)
         for one in data['inputs'].values():
-            if one['state'] == 'playing' and one['whenUnheard'] == 'pause' and not any(True for _ in self._reaches(data, one['id'])):
-                one['player']['track']['positionMs'] = self._position(one)
-                one['state'], one['reason'] = 'paused', 'no_output'
+            if one['state'] != 'playing' or one['whenUnheard'] != 'pause' or any(True for _ in self._reaches(data, one['id'])):
+                one.pop('_silent', None)
+                continue
+            lost = any(route['from'] == one['id'] and route['reason'] == 'unreachable' and route.get('_heard') for route in data['routes'].values())
+            since, place = one.setdefault('_silent', (self.clock(), self._position(one)))
+            if lost and self.clock() - since < GRACE_SECONDS:
+                continue
+            one['player']['track']['positionMs'] = place  # The last one that was heard.
+            one['state'], one['reason'] = 'paused', 'no_output'
         for _ in range(len(data['buses']) + 1):
             for bus in data['buses'].values():
                 bus['state'] = 'playing' if any(self._sounds(data, route) for route in data['routes'].values() if route['to'] == bus['id']) else 'stopped'
         for route in data['routes'].values():
             route['state'] = 'playing' if self._sounds(data, route) else 'waiting' if route['reason'] else 'stopped'
+            route['_heard'] = route['state'] == 'playing' or route.get('_heard', False) and route['reason'] == 'unreachable'
         for out in data['outputs'].values():
             busy = any(route['to'] == out['id'] and route['state'] == 'playing' for route in data['routes'].values())
             if out['available'] and not out.get('_other'):
@@ -253,45 +352,69 @@ class Engine:
     def state(self, body=None):
         self.tick()
         with self.lock:
-            now, cursor = self.clock(), (body or {}).get('cursor')
+            now, cursor, lists = self.clock(), (body or {}).get('cursor'), (body or {}).get('lists', LISTS)
             self.pages = {key: kept for key, kept in self.pages.items() if kept[0] > now}
             if not cursor:
-                head, pages, size = {'engineInstance': self.instance, 'at': self._at()}, [], PAGE
-                for name in LISTS:
+                pages, size = [{}], 0
+                for name in lists:
                     for one in self.data[name].values():
-                        shown = self._show(name, one)
-                        size += len(json.dumps(shown)) + 2
+                        entry = small(name, self._show(name, one))
+                        size += len(json.dumps(entry)) + 2
                         if size > PAGE:
-                            pages.append({name: [] for name in LISTS})
-                            size = len(json.dumps(shown)) + 2
-                        pages[-1][name].append(shown)
-                cursor = f'{self._new("page")}.0'
-                self.pages[cursor.split('.')[0]] = now + PAGE_SECONDS, head, pages or [{name: [] for name in LISTS}]
+                            pages.append({})
+                            size = len(json.dumps(entry)) + 2
+                        pages[-1].setdefault(name, []).append(entry)
+                cursor = f'{secrets.token_hex(4)}.0'
+                self.pages[cursor.split('.')[0]] = now + PAGE_SECONDS, {'engineInstance': self.instance, 'at': self.at(lists), 'setupAt': self.setup_at()}, pages
             key, _, place = cursor.partition('.')
             if key not in self.pages or not place.isdigit() or int(place) >= len(self.pages[key][2]):
                 raise Refused('cursor_expired', 'cursor')
             _, head, pages = self.pages[key]
             self.pages[key] = now + PAGE_SECONDS, head, pages
-            return {**head, **pages[int(place)], 'nextCursor': f'{key}.{int(place) + 1}' if int(place) + 1 < len(pages) else None}
+            return {**head, **pages[int(place)], **({'nextCursor': f'{key}.{int(place) + 1}'} if int(place) + 1 < len(pages) else {})}
 
-    def since(self, count):
+    def whole_since(self, count, lists=LISTS):
+        """Whole entries of what changed since then. For a new client, or one that was away or slow."""
         with self.lock:
-            return ({name: [self._show(name, one) for id, one in self.data[name].items() if self.changed_at[name, id] > count] for name in LISTS},
-                    {name: [id for (where, id), when in self.gone_at.items() if where == name and when > count] for name in LISTS})
+            changed = {name: [{**small(name, self._show(name, one)), 'whole': True} for id, one in self.data[name].items() if self.changed_at[name, id] > count] for name in lists}
+            removed = {name: [id for (where, id), when in self.gone_at.items() if where == name and when > count] for name in lists}
+            return self._news(changed, removed if count >= 0 else {}, count)
+
+    def changed_since(self, count, lists=LISTS):
+        """Only the fields that changed since then, or None if that is too long ago."""
+        with self.lock:
+            if count not in self.snapshots:
+                return None
+            old, changed, removed = self.snapshots[count], {}, {}
+            for name in lists:
+                changed[name] = []
+                for id, one in self.data[name].items():
+                    if id not in old[name]:
+                        changed[name].append({**small(name, self._show(name, one)), 'whole': True})
+                    elif visible(old[name][id]) != visible(one) and (change := difference(name, old[name][id], one, self._show(name, one))):
+                        changed[name].append(change)
+                removed[name] = [id for id in old[name] if id not in self.data[name]]
+            return self._news(changed, removed, count)
+
+    def _news(self, changed, removed, count):
+        """Without what is empty."""
+        news = {'changed': {name: entries for name, entries in changed.items() if entries}, 'removed': {name: ids for name, ids in removed.items() if ids}}
+        return {**{name: part for name, part in news.items() if part}, **({'setupAt': self.setup_at()} if self.setup[0] > count else {})}
 
     def changes(self, body):
-        end = time.monotonic() + body.get('timeoutMs', 25000) / 1000
-        instance, _, count = body['at'].rpartition('.')
+        end, lists = time.monotonic() + body.get('timeoutMs', 25000) / 1000, body.get('lists', LISTS)
         with self.lock:
-            if instance != self.instance or not count.isdigit() or int(count) > self.count:
-                return {'at': self._at(), 'changed': {name: [] for name in LISTS}, 'removed': {name: [] for name in LISTS}, 'resync': True}
-            while self.count == int(count) and (left := end - time.monotonic()) > 0:
-                self.lock.wait(min(left, 0.5))
+            while True:
                 self.tick()
-            changed, removed = self.since(int(count))
-            if len(json.dumps(changed)) > PAGE:
-                return {'at': self._at(), 'changed': {name: [] for name in LISTS}, 'removed': {name: [] for name in LISTS}, 'resync': True}
-            return {'at': self._at(), 'changed': changed, 'removed': removed, 'resync': False}
+                count = self.count_of(body['at'], lists)
+                news = None if count is None else self.changed_since(count, lists)
+                if news is None or len(json.dumps(news)) > PAGE:
+                    return {'at': self.at(lists), 'resync': True}
+                if news:
+                    return {'from': body['at'], 'at': self.at(lists), **news}
+                if (left := end - time.monotonic()) <= 0:
+                    return {'at': body['at']}
+                self.lock.wait(min(left, 0.5))
 
     def browse(self, body):
         id = body.get('id', 'root')
@@ -305,10 +428,57 @@ class Engine:
         one = self.data['inputs'].get(body['id']) or self.data['outputs'].get(body['id'])
         if not one:
             raise Refused('not_found', 'id', body['id'])
-        return {'id': one['id'], 'health': one['health'], 'events': [], 'counters': [{'key': 'frames_lost', 'label': 'Lost frames', 'value': 0}]}
+        return {'id': one['id'], 'health': one['health'], 'events': [], 'counters': [{'key': 'frames_lost', 'label': 'Lost frames', 'value': 0}], 'refused': None}
 
     def log(self, body=None):
         return {'entries': self.history[::-1][:500], 'nextCursor': None}
+
+    # Allowed addresses at home. The fake looks no name up.
+
+    def addresses_(self, body, client, name):
+        return {'addresses': list(self.addresses.values()), 'refused': self.refused[::-1]}
+
+    def allow_address(self, body, client, name):
+        host, port = body['host'].lower().rstrip('.'), body.get('port')
+        parts = host.split('.')
+        if ':' in host and not host.startswith('[') or '..' in host or not host:
+            raise Refused('not_an_address', 'host')
+        if host in ('localhost', '[::1]', '[::]') or parts[0] in ('127', '0') or parts[:2] == ['169', '254']:
+            raise Refused('address_never_allowed', 'host')
+        if all(part.isdigit() for part in parts) and not host.startswith(('10.', '192.168.', *(f'172.{n}.' for n in range(16, 32)))):
+            raise Refused('address_not_needed', 'host')
+        for one in self.addresses.values():
+            if (one['host'], one['port']) == (host, port):
+                return {**done(False), 'id': one['id']}
+        if len(self.addresses) >= 64:
+            raise Refused('no_capacity')
+        id = self._new('adr')
+        self.addresses[id] = {'id': id, 'host': host, 'port': port, 'addedBy': name, 'time': int(time.time() * 1000)}
+        self._new_setup()
+        return {**done(True), 'id': id}
+
+    def remove_address(self, body, client, name):
+        one = self.addresses.get(body['id'])
+        if not one:
+            raise Refused('not_found', 'id', body['id'])
+        plays = [id for id, thing in self.data['inputs'].items() if thing['state'] in ('playing', 'paused') and self.allowed(thing.get('_source') or {}) == one['id']]
+        if not body.get('check'):
+            del self.addresses[one['id']]
+            new = copy.deepcopy(self.data)
+            for id in plays:
+                self._stop(new['inputs'][id])
+                new['inputs'][id].update(state='failed', reason='host_not_allowed')
+            self._settle(new)
+            self._commit(new, self.data)
+            self._new_setup()
+        return {**done(not body.get('check', False)), 'interrupted': plays}
+
+    def allowed(self, source):
+        """The id of the entry that allows this URL, or None."""
+        url = urlsplit(source.get('url', ''))
+        for one in self.addresses.values():
+            if url.hostname == one['host'].strip('[]') and (one['port'] or {'http': 80, 'https': 443}.get(url.scheme)) == (url.port or {'http': 80, 'https': 443}.get(url.scheme)):
+                return one['id']
 
     # Changing
 
@@ -345,14 +515,14 @@ class Engine:
     def _transport(self, body, client, name):
         change = {'kind': 'transport', **{k: v for k, v in body.items() if k not in ('requestId', 'engineInstance', 'ask')}}
         answer = self._run([change], client, name, 'transport')
-        return {'accepted': True, 'changed': answer['changed']}
+        return done(answer.get('changed', True))
 
     def _output(self, body, client, name):
         if 'correctionMs' in body:
             self.needs('setup')
             raise Refused('unsupported', 'correctionMs', body['id'])
         answer = self._run([{'kind': 'setVolume', 'output': body['id'], 'percent': body['percent']}], client, name, 'output')
-        return {'accepted': True, 'changed': answer['changed']}
+        return done(answer.get('changed', True))
 
     def needs(self, right):
         if RIGHTS.index(right) > RIGHTS.index(self.right):
@@ -390,7 +560,7 @@ class Engine:
         if check:
             self.number, self.tracks, self.made_for = keep
             known = {id for name in LISTS for id in self.data[name]}
-            return {'accepted': True, 'at': self._at(), 'changed': False, 'results': [{**one, 'id': one['id'] if one['id'] in known else None} for one in results],
+            return {'changed': False, 'results': [short({**one, 'id': one['id'] if one['id'] in known else None}) for one in results],
                     'wouldEnd': ended, 'wouldInterrupt': [id for id, one in self.data['inputs'].items() if self._ends(one, new['inputs'].get(id))]}
         self._revise(new)
         for id, one in new['groups'].items():
@@ -399,8 +569,8 @@ class Engine:
                 one['revision'] = f'r{self.count + 1}'
         changed = self._commit(new, self.data)
         if changed:
-            self.history.append({'at': self._at(), 'time': int(time.time() * 1000), 'client': client, 'clientName': name, 'operation': operation, 'changes': seen})
-        return {'accepted': True, 'at': self._at(), 'changed': changed, 'results': results}
+            self.history.append({'at': self.at(), 'time': int(time.time() * 1000), 'client': client, 'clientName': name, 'operation': operation, 'changes': seen})
+        return {**done(changed), 'results': [short(one) for one in results]}
 
     def _revise(self, new):
         for where in ('outputs', 'buses'):
@@ -462,6 +632,7 @@ class Engine:
             self._settle(new)
             self._commit(new, self.data)
             self.instance = secrets.token_urlsafe(16)  # 128 random bits, as in api/app-wire.
+            self.snapshots, self.gone_at, self.start = {self.count: self.data}, {}, self.count
             self.requests.clear()
             self.lock.notify_all()
 
@@ -566,6 +737,9 @@ class Batch:
         one['kind'] = change['inputKind']
         one['whenUnheard'] = change.get('whenUnheard', 'pause' if change['inputKind'] == 'player' else 'continue')
         one['_source'] = change.get('source')
+        if 'duck' in change:
+            one['duck'] = {'downMs': 300, 'upMs': 1000, **change['duck']}
+        self.able(one)
         return one['id']
 
     def createBus(self, change):
@@ -646,9 +820,12 @@ class Batch:
         return [route for one in (to['outputs'] if to['id'] in self.data['groups'] else [to['id']]) if (route := self.between(source['id'], one))]
 
     def still(self, route):
-        """Setting a route ends its fade, at the gain of this moment."""
-        if route['fade']:
-            route.update(gain=self.engine._gain(route), fade=None)
+        """Setting a route ends its fade, at the gain of this moment. Of a crossfade it ends both sides, and both routes stay."""
+        route.pop('_cross', None)
+        pair = route['fade'] and route['_fade'].get('pair')
+        for one in self.data['routes'].values():
+            if one['fade'] and (one is route or pair and one['_fade'].get('pair') == pair):
+                one.update(gain=self.engine._gain(one), fade=None)
 
     def setRoute(self, change):
         routes = self.named(change)
@@ -686,18 +863,23 @@ class Batch:
                 raise Refused('output_unavailable', 'output', one)
         sources = [{route['from'] for route in self.lasting(one)} for one in rooms]
         first, players = next(iter(sources[0]), None), self.data['inputs']
-        if all(one == sources[0] for one in sources) and len(sources[0]) == 1 and players.get(first, {}).get('player'):
+        idle = lambda one: one['state'] in ('stopped', 'failed') and (one['player']['preparing'] or {}).get('state') not in ('copying', 'held')
+        if all(one == sources[0] for one in sources) and len(sources[0]) == 1 and players.get(first, {}).get('kind') == 'player':
             own = players[first]  # Rule 1: joined rooms stay together.
         else:
             own = players.get(self.engine.made_for.get(to['id']))
             if own and any(route['from'] == own['id'] and route['to'] not in rooms for route in self.data['routes'].values()):
                 own = None  # It plays elsewhere now.
+            if own and 'source' in change and not idle(own) and not any(route['from'] == own['id'] for route in self.data['routes'].values()):
+                own = None  # A paused one is left alone, so a place in a book is not lost without a question.
         id = own and own['id']
         others = [room for room, there in zip(rooms, sources) if there - {id}]
         ready = own and all(id in there for there in sources)
         if others and mode == 'refuse' and not (ready and 'source' not in change):
             raise Refused('output_busy', 'ifBusy', others[0], self.engine._now_there(self.data, others[0]))
-        if 'source' in change and own and own['state'] in ('playing', 'paused') and mode != 'replace':
+        if 'source' in change and own and not idle(own) and mode == 'mix':
+            raise Refused('unsupported', 'ifBusy', own['id'])  # One player plays one thing.
+        if 'source' in change and own and not idle(own) and mode != 'replace':
             raise Refused('output_busy', 'ifBusy', to['id'], self.engine._now_there(self.data, rooms[0]))
         if mode == 'replace':
             self.end([route for room in rooms for route in self.lasting(room) if route['from'] != id])
@@ -717,7 +899,10 @@ class Batch:
                 raise Refused('credentials_in_address', 'source')
             if not source['url'].startswith(('http://', 'https://')):
                 raise Refused('not_playable', 'source')
-            if host.startswith(('10.', '192.168.', '127.', 'localhost', '[')) or '.' not in host:
+            if (host.startswith(('10.', '192.168.', '127.', 'localhost', '[')) or '.' not in host) and not self.engine.allowed(source):
+                url = urlsplit(source['url'])
+                self.engine.refused = [*self.engine.refused, {'host': url.hostname or host, 'port': url.port or (443 if url.scheme == 'https' else 80), 'time': int(time.time() * 1000),
+                                                              'client': self.client, 'clientName': self.name}][-8:]
                 raise Refused('host_not_allowed', 'source')
             return [('url', 'track', 'Synthetic stream')]
         if source['id'] in LIBRARY:
@@ -737,11 +922,17 @@ class Batch:
 
     def take(self, one):
         """Somebody wants to hear it now: look again whether its speakers are free."""
-        for route in self.data['routes'].values():
-            if route['from'] == one['id']:
-                route['_lost'] = False
+        routes = [route for route in self.data['routes'].values() if route['from'] == one['id']]
+        for route in routes:
+            route['_lost'] = False
+        ends = [self.data['outputs'].get(route['to']) for route in routes]
+        if ends and all(end and (end.get('_other') or not end['available']) for end in ends):
+            raise Refused('output_in_use' if any(end.get('_other') for end in ends) else 'output_unavailable', 'input', ends[0]['id'])
 
     def able(self, one):
+        if one['kind'] == 'announcement':
+            one['can'] = ['stop'] if one['state'] == 'playing' else ['play']
+            return
         one['can'] = (['play'] if one['_source'] else []) + {'playing': ['pause', 'stop', 'next', 'previous', 'seek'], 'paused': ['resume', 'stop', 'next', 'previous', 'seek']}.get(one['state'], []) + ['repeat', 'shuffle']
 
     def fade(self, change):
@@ -770,6 +961,8 @@ class Batch:
     def transport(self, change):
         one, action = self.find(change, 'input', 'inputs'), change['action']
         if not one['player']:
+            raise Refused('unsupported', 'action', one['id'])
+        if one['kind'] == 'announcement' and action not in ('play', 'stop'):
             raise Refused('unsupported', 'action', one['id'])
         player = one['player']
         if action == 'play' and (change.get('source') or one['state'] in ('stopped', 'failed')):
@@ -853,12 +1046,15 @@ def call(engine, operation, body, client='client-1', name='Synthetic client'):
             code, engine.fail = engine.fail, None
             raise Refused(code)
         if operation not in API['operations']:
-            raise Refused('invalid_request')
+            raise Refused('unsupported_operation')
         engine.needs(API['operations'][operation]['right'])
         if fault := schema.problem(API['operations'][operation]['request'], body, API['defs']):
             raise Refused(fault[0], fault[1] or None)
         if operation in ('apply', 'transport', 'output'):
             return True, engine.write(operation, body, client, name)
+        if operation in ('addresses', 'allow_address', 'remove_address'):
+            with engine.lock:
+                return True, getattr(engine, 'addresses_' if operation == 'addresses' else operation)(body, client, name)
         return True, getattr(engine, operation)(body)
     except Refused as refused:
         return False, refused.answer()

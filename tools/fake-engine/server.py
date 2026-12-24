@@ -18,10 +18,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+import schema
 from model import API, LISTS, RIGHTS, Engine, Refused, call
 
 PROTOCOL = 'cassist.app.v1'
+SOCKETS = ('/v1/app', '/v1/browser/app')
 LIMIT, PART = 8 * 1024, 16 * 1024
+JOIN_SECONDS, ACK_SECONDS = 0.1, 10
+MESSAGES, BYTES = 8, 64 * 1024  # So much may be on the way without a confirmation.
 LETTERS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 CODE_SECONDS, CODE_TRIES = 300, 5
 PATHS = {(one['http']['method'].upper(), one['http']['path']): name for name, one in API['operations'].items() if one['http']}
@@ -80,60 +84,97 @@ class Socket:
 
 
 class Watch:
-    """One part without acknowledgement at a time. The rest is only known as: newer than this."""
+    """What one client gets. Of the client itself it keeps only where it stands."""
 
-    def __init__(self, engine, socket, id, request):
-        self.engine, self.socket, self.id, self.request = engine, socket, id, request
-        self.count, self.sequence, self.free, self.open = -1, -1, True, True
-        self.waiting = []  # Parts of the present news.
+    def __init__(self, engine, socket, request, body):
+        self.engine, self.socket, self.request, self.lists = engine, socket, request, tuple(name for name in LISTS if name in body.get('lists', LISTS))
+        count = engine.count_of(body['at'], self.lists) if body.get('engineInstance') == engine.instance else None
+        self.began, self.resumed, self.count = body.get('at'), count is not None, -1 if count is None else count
+        self.sequence, self.open, self.behind, self.last = -1, True, False, 0
+        self.unread, self.waiting = [], []  # (sequence, bytes, time) without a confirmation, and parts of the present news.
 
-    def parts(self, changed, removed, at):
-        """Cuts news into messages. Both ends of a route come before or with it."""
-        rest = [('removed', name, id) for name in LISTS[::-1] for id in removed[name]] + [('changed', name, one) for name in LISTS for one in changed[name]]
+    def parts(self, news, head, begin):
+        """Cuts news into messages. Things come before the routes that need them, and removed routes before removed things."""
+        rest = [('removed', name, id) for name in LISTS[::-1] for id in news.get('removed', {}).get(name, [])]
+        rest += [('changed', name, one) for name in LISTS for one in news.get('changed', {}).get(name, [])]
         while True:
-            part = {'at': at, 'changed': {name: [] for name in LISTS}, 'removed': {name: [] for name in LISTS}, 'more': False}
-            size = 400
-            while rest and (size := size + len(json.dumps(rest[0][2])) + 2) < PART:
+            part, size = {**head}, 400
+            head.pop('resumed', None)
+            while rest and (size := size + len(json.dumps(rest[0][2])) + 20) < PART:
                 where, name, one = rest.pop(0)
-                part[where][name].append(one)
-            part['more'] = bool(rest)
+                part.setdefault(where, {}).setdefault(name, []).append(one)
+            if 'setupAt' in news:
+                part['setupAt'] = news.pop('setupAt')
+            if rest:
+                part['more'] = True
             yield part
             if not rest:
                 return
+            head['from'] = head['at']  # The next part goes on where this one ends.
+
+    def full(self):
+        return len(self.unread) >= MESSAGES or sum(size for _, size, _ in self.unread) >= BYTES
+
+    def next(self):
+        """The next message, or None. Called with the lock of the engine."""
+        engine = self.engine
+        if not self.waiting:
+            if self.sequence >= 0 and (self.count == engine.count or time.monotonic() - self.last < JOIN_SECONDS):
+                return None
+            head = {'at': engine.at(self.lists)}
+            if self.sequence < 0:
+                news = engine.whole_since(self.count, self.lists)
+                news.setdefault('setupAt', engine.setup_at())
+                if self.resumed:
+                    head.update({'from': self.began, 'resumed': True})
+            else:
+                head = {'from': self.stands, **head}
+                news = None if self.behind else engine.changed_since(self.count, self.lists)
+                if news is None:
+                    news = engine.whole_since(self.count, self.lists)
+            self.count, self.behind = engine.count, False
+            if not news:
+                return None  # Nothing in the lists of this client. `stands` stays.
+            self.stands = head['at']
+            self.waiting = list(self.parts(news, head, self.sequence < 0))
+        self.sequence += 1
+        body = {'sequence': self.sequence, **self.waiting.pop(0)}
+        return {'type': 'result', 'id': self.request, 'body': {'engineInstance': engine.instance, **body}} if not self.sequence else {'type': 'watchEvent', **body}
 
     def run(self):
         engine = self.engine
         try:
             while self.open:
-                with engine.lock:
+                with engine.lock:  # Also while it sends: so answers and events have the order of the changes.
                     engine.tick()
-                    if not self.free or not self.waiting and self.count == engine.count:
-                        engine.lock.wait(0.25)
+                    if self.unread and time.monotonic() - self.unread[0][2] > ACK_SECONDS:
+                        return self.end('resync_required')
+                    if self.full():
+                        self.behind = self.behind or self.count != engine.count
+                        message = None
+                    else:
+                        message = self.next()
+                    if not self.open:
+                        return
+                    if not message:
+                        engine.lock.wait(0.05 if self.count != engine.count else 0.25)
                         continue
-                    if not self.waiting:
-                        changed, removed = engine.since(self.count)
-                        if self.count < 0:
-                            removed = {name: [] for name in LISTS}
-                        self.count = engine.count
-                        self.waiting = list(self.parts(changed, removed, engine._at()))
-                    part, self.free, self.sequence = self.waiting.pop(0), False, self.sequence + 1
-                body = {'watchId': self.id, 'sequence': self.sequence, **part}
-                if self.sequence == 0:
-                    self.socket.send({'type': 'result', 'id': self.request, 'body': {'engineInstance': engine.instance, **body}})
-                else:
-                    self.socket.send({'type': 'watchEvent', **body})
+                    self.last = time.monotonic()
+                    self.unread.append((self.sequence, len(json.dumps(message)), self.last))
+                    self.socket.send(message)
         except (OSError, ValueError):
             pass  # The connection has ended.
 
     def acknowledge(self, sequence):
+        """Confirms everything up to this sequence."""
         with self.engine.lock:
-            if sequence == self.sequence:
-                self.free = True
+            if type(sequence) is int:
+                self.unread = [one for one in self.unread if one[0] > sequence]
                 self.engine.lock.notify_all()
 
     def end(self, code):
         self.close()
-        self.socket.send({'type': 'watchEnd', 'watchId': self.id, 'code': code})
+        self.socket.send({'type': 'watchEnd', 'code': code})
 
     def close(self):
         with self.engine.lock:
@@ -208,11 +249,13 @@ class Handler(BaseHTTPRequestHandler):
             cookies = dict(one.strip().partition('=')[::2] for one in self.headers.get('Cookie', '').split(';'))
             again = self.cookie(cookies[self.server.cookie], 7776000) if paired and self.server.cookie in cookies else None
             return self.reply(200, {'paired': paired, 'rights': list(RIGHTS[:RIGHTS.index(self.engine.right) + 1]) if paired else []}, cookie=again)
-        if path.path == '/v1/app' and not self.allowed(needed=True):
+        if path.path in SOCKETS and not self.allowed(needed=True):
             return self.error('forbidden')
-        if path.path == '/v1/app' and not self.client() or path.path.startswith('/v1/router/') and not self.program():
+        if path.path == '/v1/app' and self.server.pairing and 'Authorization' not in self.headers:
+            return self.reply(401, {})  # A browser has its own way in.
+        if path.path in SOCKETS and not self.client() or path.path.startswith('/v1/router/') and not self.program():
             return self.reply(401, {})
-        if path.path == '/v1/app' and self.headers.get('Upgrade', '').lower() == 'websocket':
+        if path.path in SOCKETS and self.headers.get('Upgrade', '').lower() == 'websocket':
             return self.talk()
         if name := PATHS.get(('GET', path.path)):
             body = dict(parse_qsl(path.query, keep_blank_values=True))
@@ -220,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
             for key, value in body.items():
                 if known.get(key, {}).get('type') == 'integer' and value.isdigit():
                     body[key] = int(value)
+                elif known.get(key, {}).get('type') == 'array':
+                    body[key] = value.split(',')
             return self.answer(name, body)
         self.page(path.path)
 
@@ -337,20 +382,23 @@ class Handler(BaseHTTPRequestHandler):
         self.server.sockets.add(socket)
 
         def work(message):
-            good, answer = call(self.engine, message['op'].removeprefix('router.'), message['body'], client)
-            open_ones.discard(message['id'])
-            try:
-                socket.send({'type': 'result', 'id': message['id'], 'body': answer} if good else {'type': 'error', 'id': message['id'], 'error': answer})
-            except (OSError, ValueError):
-                pass
+            with self.engine.lock:  # Answers and events come in the order of the changes.
+                good, answer = call(self.engine, message['op'].removeprefix('router.'), message['body'], client)
+                open_ones.discard(message['id'])
+                try:
+                    socket.send({'type': 'result', 'id': message['id'], 'body': answer} if good else {'type': 'error', 'id': message['id'], 'error': answer})
+                except (OSError, ValueError):
+                    pass
 
         try:
             while True:
                 message = json.loads(socket.receive())
                 kind = message.get('type') if isinstance(message, dict) else None
-                if kind == 'watchAck' and watch and message.get('watchId') == watch.id:
+                if watch and 'seen' in message:
+                    watch.acknowledge(message['seen'])
+                if kind == 'watchAck' and watch:
                     watch.acknowledge(message.get('sequence'))
-                elif kind == 'watchClose' and watch and message.get('watchId') == watch.id:
+                elif kind == 'watchClose' and watch:
                     watch.close()
                     watch = None
                 elif kind == 'request':
@@ -358,11 +406,15 @@ class Handler(BaseHTTPRequestHandler):
                     if type(id) is not int or id <= last or not isinstance(message.get('op'), str):
                         raise Gone
                     last = id
-                    if message['op'] == 'router.watch' and message.get('body') == {}:
+                    if message['op'] == 'router.watch':
+                        if fault := schema.problem(API['operations']['watch']['request'], message.get('body'), API['defs']):
+                            socket.send({'type': 'error', 'id': id, 'error': Refused(fault[0], fault[1] or None).answer()})
+                            continue
                         if watch:
                             watch.close()
                             self.server.watches.discard(watch)
-                        watch = Watch(self.engine, socket, f'watch-{id}', id)
+                        with self.engine.lock:
+                            watch = Watch(self.engine, socket, id, message['body'])
                         self.server.watches.add(watch)
                         threading.Thread(target=watch.run, daemon=True).start()
                         continue
