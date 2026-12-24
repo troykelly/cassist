@@ -680,8 +680,8 @@ had a live watch is not retried.
   60 seconds. The number of attempts has no limit, but their rate does.
 - A round under the [v1 contract](../v1/README.md#following-a-new-address) counts as one
   attempt here. One with a new address may begin during a delay and does not change the
-  sequence. In such a client, a `Retry-After` holds only for the address that gave it,
-  and for ten minutes at most.
+  sequence. In such a client, a `Retry-After` or `retryAfterMs` holds only for the
+  address that gave it, and for ten minutes at most.
 - Use only the same pin and credential, at the trusted or followed origin of the v1
   contract, or at an announced address as that contract allows. Never fall back to cloud
   or HTTP.

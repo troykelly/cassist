@@ -1,5 +1,5 @@
 {
-  "about": "What a client does that follows a new address (api/v1/README.md, Following a new address). Synthetic. Times are seconds. 'counted' are connections to new addresses that count towards four in ten minutes.",
+  "about": "What a client does that follows a new address (api/v1/README.md, Following a new address). Synthetic. Each client had a live player watch with this pairing. Times are seconds. 'countedAtMost' is for connections to new addresses that count towards four in ten minutes.",
   "examples": [
     {
       "name": "a copy that is always busy does not hide the real engine",
@@ -17,7 +17,7 @@
           "address": "192.168.77.20:8443",
           "announced": true,
           "key": "provisioned",
-          "certificateFor": "192.168.77.20:8443",
+          "certificateFor": "192.168.77.20",
           "answers": 503,
           "retryAfter": 1,
           "always": true
@@ -26,7 +26,7 @@
           "address": "192.168.77.30:8443",
           "announced": true,
           "key": "provisioned",
-          "certificateFor": "192.168.77.30:8443",
+          "certificateFor": "192.168.77.30",
           "answers": "valid hello"
         }
       ],
@@ -58,7 +58,7 @@
           "address": "192.168.77.20:8443",
           "announced": true,
           "key": "provisioned",
-          "certificateFor": "192.168.77.20:8443",
+          "certificateFor": "192.168.77.20",
           "answers": 503,
           "retryAfter": 86400,
           "always": true
@@ -67,7 +67,7 @@
           "address": "192.168.77.30:8443",
           "announced": true,
           "key": "provisioned",
-          "certificateFor": "192.168.77.30:8443",
+          "certificateFor": "192.168.77.30",
           "answers": "valid hello"
         }
       ],
@@ -94,7 +94,7 @@
         {
           "address": "192.168.77.10:8443",
           "key": "provisioned",
-          "certificateFor": "192.168.77.10:8443",
+          "certificateFor": "192.168.77.10",
           "answers": 503,
           "retryAfter": 1,
           "always": false,
@@ -108,6 +108,41 @@
         "after": {
           "trusted": "192.168.77.10:8443",
           "followed": null
+        },
+        "pairingKept": true
+      }
+    },
+    {
+      "name": "a known address that stays busy does not hide the real engine",
+      "before": {
+        "trusted": "192.168.77.10:8443",
+        "followed": null,
+        "subnet": "192.168.77.0/24"
+      },
+      "network": [
+        {
+          "address": "192.168.77.10:8443",
+          "key": "provisioned",
+          "certificateFor": "192.168.77.10",
+          "answers": 503,
+          "retryAfter": 1,
+          "always": true
+        },
+        {
+          "address": "192.168.77.30:8443",
+          "announced": true,
+          "key": "provisioned",
+          "certificateFor": "192.168.77.30",
+          "answers": "valid hello"
+        }
+      ],
+      "expected": {
+        "connectedTo": "192.168.77.30:8443",
+        "countedAtMost": 1,
+        "busyAnswersAtTrustedBeforeFirstNewAddress": 2,
+        "after": {
+          "trusted": "192.168.77.10:8443",
+          "followed": "192.168.77.30:8443"
         },
         "pairingKept": true
       }
