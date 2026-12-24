@@ -77,8 +77,8 @@ one written row each time, and one for the latest time. No sign-in pays for it e
 first. The object's `alarm()` must wait for `fired()`. If deleting fails, the next try comes
 in an hour, and so on until it works. If setting the alarm fails, Cloudflare tries a few
 times itself. Only if it gives up there, the rows wait for the next sign-in, which sets a
-new alarm. An object without `alarm()` does not start. An alarm that
-was set while the clock was ahead is set again. Cloudflare's own copies for recovery reach
+new alarm. An alarm that was set while the clock was ahead is set again. All this is made
+for sessions of a day. An object without `alarm()` does not start. Cloudflare's own copies for recovery reach
 back 30 days, and these are not deleted by it. The scope tuple is pinned separately; it does not link accounts
 across RP groups, issuers or environments or infer a tenant or role.
 
@@ -169,10 +169,10 @@ nothing worse. The count is part of the seal of the login cookie (`transactionEp
 before the step is refused, even if its replay marker is gone. Both the ordinary and the
 recovery cookie must be sealed with it. Whoever was just signing in starts again, and so
 does whoever had signed in just before the step: a new session of full length looks as if
-it lasted too long. Two limits: a new owner knows the time of the last sign-in or clean-up,
-not that of the last page view, so a session that ended after it could live again for as
-long as the step. And
-if the clock runs ahead by mistake, sessions made before may end too early.
+it lasted too long. Two limits: an owner knows only the times that it has seen, and a new
+one only that of the last sign-in or clean-up. So a session that ended after that, with no
+page view in between, could live again for as long as the step. And if the clock runs
+ahead by mistake, sessions made before may end too early.
 
 Billing uses one clock already: it never asks the database for the time.
 

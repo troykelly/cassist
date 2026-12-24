@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { bindLoginRecoveryReplay,bindLoginReplay,replaySchema } from './login-replay.mjs';
-import { bindLocalPortalSessions,eraseExpired,provisionLocalPortalSessions } from './portal-session.mjs';
+import { bindLocalPortalSessions,provisionLocalPortalSessions } from './portal-session.mjs';
 import { sessionEraser } from './portal-storage.mjs';
 
 const baseline=1_800_000_000_000;
@@ -676,7 +676,7 @@ function alarms(t,options={}) {
   s.signIn=async(n,at=s.now)=>{s.move(at);const m={tag:id(n),expiresAt:baseline+at+1000,retireAt:baseline+at+1100};f.burn(m);
     const c=f.complete(m,{binding:id(n+50),authority:s.own,ctx:s.context()});return s.own.issue(await c.run(),{browser:id(n+50),sessionId:id(n+80),expiresAt:baseline+at+day},c.ctx);};
   s.people=()=>f.db.prepare('SELECT count(*) AS n FROM portal_session').get().n;
-  s.fire=async erase=>{const at=s.alarm;s.alarm=null;s.move(at-baseline);await s.eraser.fired(erase??(()=>eraseExpired(f.db)));};
+  s.fire=async erase=>{const at=s.alarm;s.alarm=null;s.move(at-baseline);await s.eraser.fired(erase??(()=>s.own.eraseExpired()));};
   s.start();return s;
 }
 
@@ -709,7 +709,7 @@ test('an alarm that could not be set is set by the next sign-in, and a failed on
   }
   // It fires while a sign-in is asking whether one is set.
   const s=alarms(t), gate=Promise.withResolvers();s.alarm=baseline+500;s.hold=gate.promise;
-  const waiting=s.signIn(1,1000);await new Promise(setImmediate);s.alarm=null;await s.eraser.fired(()=>eraseExpired(s.f.db));
+  const waiting=s.signIn(1,1000);await new Promise(setImmediate);s.alarm=null;await s.eraser.fired(()=>s.own.eraseExpired());
   gate.resolve();assert.ok(await waiting);assert.notEqual(s.alarm,null);
 });
 
@@ -726,4 +726,20 @@ test('an alarm that was set while the clock was ahead does not stay a year away'
   s.move(100_000);assert.equal(await s.own.localStatusOutcome(credentials,s.context()),'invalid');
   await s.eraser.ready();s.move(10_000);await s.own.localStatusOutcome(credentials,s.context());s.move(40_000);await s.own.localStatusOutcome(credentials,s.context());
   assert.equal(s.alarm,baseline+s.day+20*3_600_000);
+});
+
+test('the alarm removes the markers of used login cookies, and both the running and a new owner know the time',async t=>{
+  for (const fresh of [false,true]) {
+    const s=alarms(t);assert.ok(await s.signIn(1,0));
+    s.move(400_000);s.own.eraseExpired();assert.equal(s.f.db.prepare('SELECT count(*) AS n FROM login_replay').get().n,0);
+    s.move(100_000);if (fresh) s.start();
+    assert.equal(s.own.transactionEpoch(s.context()),null,'a step back, although nobody had asked for anything');
+    s.move(130_000);assert.equal(s.own.transactionEpoch(s.context()),scope.epoch+'-1',`${fresh}`);
+  }
+});
+
+test('an alarm is set again if it is more than 48 hours away, not before',async t=>{
+  for (const [away,sets] of [[48*3_600_000,0],[48*3_600_000+1,1]]) {
+    const s=alarms(t);s.alarm=baseline+1000+away;assert.ok(await s.signIn(1,1000));assert.equal(s.sets,sets,`${away}`);
+  }
 });

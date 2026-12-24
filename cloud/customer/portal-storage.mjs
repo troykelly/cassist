@@ -43,7 +43,7 @@ export function durableReplayStorage(storage) {
 // and nothing would ever be deleted, so that stops the start.
 export function sessionEraser(object,storage,now=Date.now) {
   if (typeof object?.alarm!=='function') throw TypeError('the object needs an alarm()');
-  const hour=3_600_000, wait=20*hour, longest=48*hour; // A session lasts a day at most.
+  const hour=3_600_000, wait=20*hour, longest=48*hour; // For sessions of a day, the longest allowed.
   let due=null, turn=0; // due: when it fires, 0 for not at all, null for not known.
   async function set(time) {
     const mine=++turn;due=time;

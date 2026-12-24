@@ -2,7 +2,7 @@
 // Synthetic. Runs inside a Durable Object with its real SQLite and clock.
 import {billingSchema,createBilling} from './billing.mjs';
 import {bindLoginReplay,replaySchema} from './login-replay.mjs';
-import {bindLocalPortalSessions,eraseExpired,provisionLocalPortalSessions} from './portal-session.mjs';
+import {bindLocalPortalSessions,provisionLocalPortalSessions} from './portal-session.mjs';
 import {databaseClock,durableReplayStorage,durableStorage,objectBytes,sessionEraser} from './portal-storage.mjs';
 
 function check(ok,what) { if (!ok) throw Error('portal storage: '+what); }
@@ -70,7 +70,7 @@ export async function exercisePortalStorage(storage,object) {
 
   // The alarm: all that is over goes, it is set for the next one, and rests after the last.
   for (let i=1;i<=6;i++) db.all(row,bytes(i+40),bytes(i+50),'synthetic',at()-9000,bytes(i+60),at()-i*1000,at()-i*1000);
-  const next=eraseExpired(db);
+  const next=owner.eraseExpired();
   check(next>at() && expired()===0,'all expired sessions erased');
   await eraser.fired(()=>next);check(await storage.getAlarm()===next+20*3_600_000,'alarm for the next one');
   await storage.deleteAlarm();await eraser.fired(()=>null);check(await storage.getAlarm()===null,'no alarm without sessions');

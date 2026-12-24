@@ -63,19 +63,6 @@ function transaction(db, action) {
   }
 }
 
-// Nobody's data stays longer than a day after the session has ended, also if nobody
-// signs in any more. Deletes everything that is over; returns when the next one will be,
-// or null. For the alarm of the storage.
-export function eraseExpired(db) {
-  return transaction(db,()=>{
-    // Without its markers a new owner must know this time, see bindLocalPortalSessions.
-    query(db,`UPDATE portal_session_profile SET seen=max(seen,${primary})`);
-    query(db,`DELETE FROM portal_session WHERE purge_at<=${primary}`);
-    query(db,`DELETE FROM login_replay WHERE retire_at<=${primary}`);
-    return query(db,'SELECT min(purge_at) AS next FROM portal_session')[0].next;
-  });
-}
-
 // Explicit virgin setup only; not an application migration or a refill.
 export function provisionLocalPortalSessions(db, input) {
   try {
@@ -356,13 +343,27 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
       return after?outcome:'unavailable';
     } catch { return 'unavailable'; }
   }
+  // Nobody's data stays longer than a day after the session has ended, also if nobody
+  // signs in any more. Deletes everything that is over; returns when the next one will be,
+  // or null. For the alarm of the storage. The markers of used login cookies go as well,
+  // so this owner and a new one must both know the time.
+  function eraseExpired() {
+    const {next,seen}=transact(()=>{
+      const [{seen}]=query(db,`UPDATE portal_session_profile SET seen=max(seen,${primary}) RETURNING seen`);
+      query(db,`DELETE FROM portal_session WHERE purge_at<=${primary}`);
+      query(db,`DELETE FROM login_replay WHERE retire_at<=${primary}`);
+      return {seen,next:query(db,'SELECT min(purge_at) AS next FROM portal_session')[0].next};
+    });
+    if (last!==null && last.wall<seen) last={...last,wall:seen};
+    return next;
+  }
   // The epoch for sealing and opening the login cookie. After a step back, time alone
   // cannot tell an old cookie from a new one; the generation in its seal can.
   function transactionEpoch(context) {
     const guard=deadline(context);
     return guard && sample(guard)?generation===0?p.epoch:`${p.epoch}-${generation}`:null;
   }
-  return Object.freeze({bindCompletion,transactionEpoch,discard:sessionId=>discardSession(db,p.pin,sessionId),issue:(witness,proposal,context)=>issue(witness,proposal,context),
+  return Object.freeze({bindCompletion,transactionEpoch,eraseExpired,discard:sessionId=>discardSession(db,p.pin,sessionId),issue:(witness,proposal,context)=>issue(witness,proposal,context),
     ...(typeof prepareRecovery==='function'?{recoveryDigest,bindRecoveryCompletion,
       issueRecovery:(witness,proposal,context)=>issue(witness,proposal,context,true)}:{}),
     localStatusOutcome:(input,context)=>local('status',input,context),
