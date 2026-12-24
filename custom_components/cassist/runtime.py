@@ -20,6 +20,7 @@ from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_RECONFIGURE
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from . import client, finish, issues
 from ._entry import ENTRY_SUCCESS
@@ -587,6 +588,7 @@ async def async_setup_player(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, entry.unique_id)}, manufacturer="Cassist",
         name=entry.title, configuration_url=stored.address,
     ).id
+    _drop_old_entities(hass, entry)
     # If the browser goes away, Core cancels the setup of a new entry. Loading
     # must not be cut off then: Core remembers a component whose own loading
     # was cancelled as broken, for all integrations, until it restarts. So both
@@ -604,6 +606,20 @@ async def async_setup_player(
         raise
     runtime.start()
     return ENTRY_SUCCESS
+
+
+def _drop_old_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the entities of the one player that Cassist had before it had rooms.
+
+    Nothing would ever give them a state again. Only these three, and only of this entry.
+    """
+    registry = er.async_get(hass)
+    for platform, key in (
+        (Platform.MEDIA_PLAYER, "player"), (Platform.BUTTON, "cancel_copy"), (Platform.SENSOR, "approval_ends"),
+    ):
+        entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{entry.unique_id}_{key}")
+        if entity_id is not None and registry.async_get(entity_id).config_entry_id == entry.entry_id:
+            registry.async_remove(entity_id)
 
 
 async def _undo(

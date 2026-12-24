@@ -21,7 +21,7 @@
       },
       "reauth_removed": {
         "title": "Access no longer works",
-        "description": "Home Assistant can no longer use its pairing with {name}. It was removed, or not used for 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
+        "description": "Home Assistant can no longer use its pairing with {name}. It was removed or lost, or not used for 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
         "data": {
           "address": "[%key:component::cassist::config::step::user::data::address%]",
           "code": "[%key:component::cassist::config::step::user::data::code%]"
@@ -244,7 +244,14 @@
           "copy_failed_disk": "Copy failed. Check the music computer's disk",
           "copy_failed_item": "Copy failed. Choose something else",
           "too_much": "Too much at once. Stop another room",
-          "unexpected": "Unexpected problem. Try again"
+          "unexpected": "Unexpected problem. Try again",
+          "not_checked": "No problem known, but not checked",
+          "unclear": "Something is unclear. Update Cassist",
+          "waiting": "Waiting to play here",
+          "not_playing_here": "Not playing here. Choose music again",
+          "computer_late": "The computer that plays is too slow now",
+          "clock_unsteady": "The timing of this speaker is unsteady",
+          "no_network": "The computer that plays is not connected"
         }
       }
     },
@@ -335,6 +342,24 @@
     },
     "changed_meanwhile": {
       "message": "Not done. Somebody changed this room at the same moment. Try again."
+    },
+    "not_arrived": {
+      "message": "Not done. The connection was lost before this arrived. Try again."
+    },
+    "address_not_allowed": {
+      "message": "Not done. Cassist may not play from this address. Allow it on Cassist's web page, under Settings, Allowed addresses at home."
+    },
+    "address_with_password": {
+      "message": "Not done. This address has a user name or password in it, and Cassist does not accept that."
+    },
+    "too_early_for_source": {
+      "message": "Not done. This speaker cannot play this source. Choose another speaker or source."
+    },
+    "speaker_twice": {
+      "message": "Not done. A speaker group and one of its own speakers cannot play together here."
+    },
+    "not_possible_here": {
+      "message": "Not done. Cassist cannot do this here."
     },
     "live_has_no_pause": {
       "message": "This is live sound and cannot be paused. Use Stop to silence this room."

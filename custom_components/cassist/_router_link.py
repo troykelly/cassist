@@ -11,7 +11,7 @@ import asyncio
 import logging
 import secrets
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -37,6 +37,8 @@ REPEAT_SECONDS = 10  # after what a person did; later nothing may start by itsel
 ASK_SECONDS = 9 * 60
 _UNKNOWN = Refusal("outcome_unknown")
 _LOST = Refusal("lost")  # a word of ours: no answer came, so nobody knows whether it was done
+SUPERSEDED = Refusal("superseded")  # ours too: not sent, because something newer came first
+MAX_PARTS = 512  # of one change; at 16 KiB each, more than any home has
 
 
 def _clock() -> float:
@@ -100,6 +102,7 @@ class _Watch:
     reader: Reader
     accepted: bool = False
     more: bool = False
+    parts: int = 0  # of the change that is coming
     sequence: int = 0  # of the last message that was read
     unconfirmed: int = 1  # messages; the answer is the first one
     ended: str | None = None
@@ -124,6 +127,7 @@ class RouterLink:
         self._reader = Reader()
         self._asked = False  # there was a watch, so something of it can still come
         self._unasked = stream.Quota(stream.MAX_UNASKED, stream.UNASKED_SECONDS)
+        self._line = asyncio.Lock()  # actions reach the engine in the order of the wishes
         self._over = False
         self.malformed = False  # it ended because the engine broke the contract
         self._ended = self._loop.create_future()
@@ -155,32 +159,40 @@ class RouterLink:
             return Refusal(watch.ended)
         return found
 
-    async def send(self, action: Action) -> Done | Refusal:
-        """Send it for the first time."""
-        return await self._act(action, {})
+    async def send(self, action: Action, wanted: Callable[[], bool] | None = None) -> Done | Refusal:
+        """Send it for the first time, if it is still wanted when a place is free."""
+        return await self._act(action, {}, wanted=wanted)
 
-    async def settle(self, action: Action) -> Done | Refusal:
+    async def settle(self, action: Action, wanted: Callable[[], bool] | None = None) -> Done | Refusal:
         """Find out what became of an action whose answer was lost.
 
         Soon after the person's wish it is sent again, which does it at most once.
-        Later this only asks, so that no music starts out of nowhere. The result is
+        Later, or once it is not ``wanted`` any more, this only asks, so that no
+        music starts out of nowhere or after a Stop. The result is
         that of the first time, ``not_received`` if it was not done, ``lost`` if
-        there was no answer once more, or ``outcome_unknown`` if nobody can know.
+        there was no answer once more, ``superseded`` if this must only ask now, or
+        ``outcome_unknown`` if nobody can know.
         """
         age = _clock() - action.begun
         if action.way != self.way or action.instance != self.instance or not 0 <= age < ASK_SECONDS:
             return _UNKNOWN
         left = REPEAT_SECONDS - age
-        found = await (self._act(action, {}, left) if left > 0 else self._act(action, {"ask": True}))
+        if left > 0 and (wanted is None or wanted()):
+            found = await self._act(action, {}, left, wanted)
+        else:
+            found = await self._act(action, {"ask": True})
         # These are about this second try, and say nothing about the first.
         return _LOST if isinstance(found, Refusal) and found.code in _NOT_NOW else found
 
-    async def _act(self, action: Action, more: dict, seconds: float = REQUEST_SECONDS) -> Done | Refusal:
+    async def _act(
+        self, action: Action, more: dict, seconds: float = REQUEST_SECONDS, wanted: Callable[[], bool] | None = None,
+    ) -> Done | Refusal:
         body = {**action.body, "requestId": action.id, "engineInstance": action.instance, **more}
         changes = action.body.get("changes")
-        return await self._ask(
-            action.operation, body, urgent=action.stops, results=None if changes is None else len(changes),
-            seconds=min(seconds, REQUEST_SECONDS))
+        seconds, results = min(seconds, REQUEST_SECONDS), None if changes is None else len(changes)
+        if action.stops or more:  # a stop waits for nobody, and a question changes nothing
+            return await self._ask(action.operation, body, urgent=action.stops, results=results, seconds=seconds)
+        return await self._ask(action.operation, body, results=results, seconds=seconds, wanted=wanted, line=self._line)
 
     async def browse(self, id: str | None = None, cursor: str | None = None) -> Page | Refusal:
         """Fetch one page of a folder; without ``id`` that is the root."""
@@ -207,25 +219,39 @@ class RouterLink:
 
     async def _ask(
         self, operation: str, body: dict, *, urgent: bool = False, results: int | None = None,
-        folder: str | None = None, seconds: float = REQUEST_SECONDS,
+        folder: str | None = None, seconds: float = REQUEST_SECONDS, wanted: Callable[[], bool] | None = None,
+        line: asyncio.Lock | None = None,
     ):
         """Wait for a place, send once and return the checked answer."""
         due = self._loop.time() + seconds
-        if not await self._room(urgent, due, browse=operation == "browse"):
-            return _LOST if self._over else Refusal("rate_limited")
-        number, left = self._next, due - self._loop.time()
-        text = self._request(number, operation, body, left)
-        if len(text.encode("utf-8")) > router_wire.REQUEST_LIMIT:
-            return Refusal("too_large")  # ours: too many rooms at once
-        if number >= 2**32 or not self._send(text):
-            return Refusal("not_sent")  # ours
-        if self._watch is not None and operation != "watch":
-            self._watch.unconfirmed = 0  # the request said how far we have read
-        self._next += 1
-        if operation == "browse":
-            self._messages.pace.browsed()
-        request = self._requests[number] = _Request(
-            operation, self._loop.create_future(), self._loop.call_at(due, self._expire, number), results, folder)
+        if line is not None:
+            try:
+                async with asyncio.timeout_at(due):
+                    await line.acquire()
+            except TimeoutError:
+                return _LOST if self._over else Refusal("rate_limited")
+        try:
+            if not await self._room(urgent, due, browse=operation == "browse"):
+                return _LOST if self._over else Refusal("rate_limited")
+            # No await from here until it is sent.
+            if wanted is not None and not wanted():
+                return SUPERSEDED
+            number, left = self._next, due - self._loop.time()
+            text = self._request(number, operation, body, left)
+            if len(text.encode("utf-8")) > router_wire.REQUEST_LIMIT:
+                return Refusal("too_large")  # ours: too many rooms at once
+            if number >= 2**32 or not self._send(text):
+                return Refusal("not_sent")  # ours
+            if self._watch is not None and operation != "watch":
+                self._watch.unconfirmed = 0  # the request said how far we have read
+            self._next += 1
+            if operation == "browse":
+                self._messages.pace.browsed()
+            request = self._requests[number] = _Request(
+                operation, self._loop.create_future(), self._loop.call_at(due, self._expire, number), results, folder)
+        finally:
+            if line is not None:
+                line.release()
         # A caller that is cancelled must not take the answer away from the connection.
         return await asyncio.shield(request.done)
 
@@ -325,6 +351,9 @@ class RouterLink:
             self._end_watch(watch, "resync_required")
             return
         watch.sequence, watch.more = message.sequence, part.more
+        watch.parts = watch.parts + 1 if part.more else 0
+        if watch.parts > MAX_PARTS:
+            raise client.ProtocolFailure
         watch.unconfirmed += 1
         self._events.part(part)
         self._confirm(watch)

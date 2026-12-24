@@ -99,8 +99,9 @@ decoder and the sound output. It gives two codes from `player pair` to
 `tools/ha-client/player_link_driver.py` over a pipe. The driver uses the
 integration's own `client` and `handoff` modules to pair, and the test client beside it
 (`_player_*.py`) for the old player protocol, in the Python environment prepared above.
-The integration no longer speaks that protocol. So the run does not prove Home Assistant's
-connection to the player: `ha-real-player.yml` does. It pairs, browses folders
+The integration no longer speaks that protocol, so the run does not prove Home Assistant's
+connection to the player. `ha-real-player.yml` is there for that; its tests need an engine
+that speaks the router API, and have not run yet. The driver pairs, browses folders
 of many pages without a pause, controls the player, watches it for more than a minute
 of silence, and notices a restart and a removal. The test requires every step in order,
 and the checker requires its fixed line. So this run cannot be skipped unnoticed. If the

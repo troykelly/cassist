@@ -59,8 +59,21 @@ class RoomStatusTest(PlayerCase):
         self.assertIsNone(self.state("sensor.synthetic_downstairs_status"))
         waits = replace(STUDIO, state="waiting")
         seen = set()
-        for source, room, status in (
-            (FILES, {}, "working"), (MIX, {}, "working"), (None, {}, "nothing_chosen"),
+        for source, room, status, *route in (
+            (FILES, {"health": "ok"}, "working"), (MIX, {"health": "ok"}, "working"), (None, {}, "nothing_chosen"),
+            (None, {"health": "ok"}, "nothing_chosen"), (None, {"health": "gaps"}, "loses_sound"),
+            # Nobody has measured it, or nobody here knows the word: never "Working".
+            (FILES, {}, "not_checked"), (FILES, {"health": "a_new_word"}, "unclear"),
+            (FILES, {"health": "ok", "sync": "a_new_word"}, "unclear"),
+            (FILES, {"health": "ok", "reason": "a_new_word"}, "unexpected"),
+            (FILES, {"health": "engine_late"}, "computer_late"), (FILES, {"health": "clock_unsteady"}, "clock_unsteady"),
+            (FILES, {"health": "ok", "reason": "network_unavailable"}, "no_network"),
+            # It plays in other rooms, but not here.
+            (FILES, {"health": "ok"}, "other_app", {"state": "waiting", "reason": "other_app"}),
+            (FILES, {"health": "ok"}, "speaker_gone", {"state": "waiting", "reason": "unreachable"}),
+            (FILES, {"health": "ok"}, "speaker_silent", {"state": "waiting", "reason": "not_taken"}),
+            (FILES, {"health": "ok"}, "waiting", {"state": "waiting"}),
+            (FILES, {"health": "ok"}, "not_playing_here", {"state": "stopped"}),
             (FILES, {"available": False, "reason": "unreachable"}, "speaker_gone"),
             (FILES, {"connection": "failed", "reason": "other_app"}, "other_app"),
             (FILES, {"connection": "failed", "reason": "a_new_word"}, "speaker_silent"),
@@ -70,11 +83,11 @@ class RoomStatusTest(PlayerCase):
             (FILES, {"sync": "joining", "sync_in_seconds": 60}, "joining_5"),
             (FILES, {"sync": "joining", "sync_in_seconds": 720}, "joining_12"),
             (FILES, {"sync": "joining", "sync_in_seconds": 721}, "joining"),
-            (FILES, {"sync": "out_of_sync"}, "not_in_sync"), (FILES, {"sync": "unknown"}, "working"),
-            (FILES, {"sync": "adjusting"}, "working"), (waits, {}, "waiting_for_source"),
-            (FILES, {"health": "gaps"}, "loses_sound"), (FILES, {"health": "a_new_word"}, "working"),
+            (FILES, {"sync": "out_of_sync"}, "not_in_sync"), (FILES, {"sync": "unknown", "health": "ok"}, "working"),
+            (FILES, {"sync": "adjusting", "health": "ok"}, "working"), (waits, {}, "waiting_for_source"),
+            (FILES, {"health": "gaps"}, "loses_sound"), (FILES, {"health": "unreachable"}, "speaker_gone"),
             (book("copying"), {}, "copying"), (book("held"), {}, "copy_held"), (book("ready"), {}, "copy_ready"),
-            (book("finding"), {}, "finding"), (book("a_new_word"), {}, "working"),
+            (book("finding"), {}, "finding"),
             (book("failed", error="source_unavailable"), {}, "copy_failed_server"),
             (book("failed", error="source_no_space"), {}, "copy_failed_space"),
             (book("failed", error="library_io"), {}, "copy_failed_disk"),
@@ -84,10 +97,12 @@ class RoomStatusTest(PlayerCase):
         ):
             with self.subTest(status=status, room=room, source=source and source.state):
                 routes = [(source, "out-kitchen")] if source else []
+                self.runtime.route = route[0] if route else {}
                 self.runtime.show(*routes, sources=(source,) if source else (), outputs=(replace(KITCHEN, **room), LIVING))
                 self.assertEqual(self.state(STATUS).state, status)
                 seen.add(status)
         self.assertEqual(seen, set(_room_status.ROOM_STATUSES))
+        self.runtime.route = {}
         self.runtime.access = Access.WAITING
         self.runtime.show()
         self.assertEqual(self.state(STATUS).state, "unavailable")
@@ -161,6 +176,10 @@ class RoomStatusTest(PlayerCase):
         self.runtime.reply = Refusal("forbidden")
         with self.assertRaises(HomeAssistantError):
             await press()
+        self.runtime.view_only = True  # the runtime tells every room of that
+        for changed in self.runtime.rooms["out-kitchen"]:
+            changed()
+        self.assertEqual(self.state(CANCEL).state, "unavailable")
 
 
 if __name__ == "__main__":

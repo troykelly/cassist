@@ -126,6 +126,13 @@ class Change:
     def body(self) -> dict[str, object]:
         return {"kind": self.kind, **self.fields}
 
+    @property
+    def silences(self) -> bool:
+        """Whether somebody wants it quiet: a stop, a pause, or no source at all."""
+        if self.kind == "transport":
+            return self.fields["action"] in ("stop", "pause")
+        return self.kind == "setRoutes" and not self.fields["from"]
+
 
 @dataclass(frozen=True, slots=True)
 class Room:
@@ -136,6 +143,7 @@ class Room:
     playing: bool  # one of the sources sounds here
     player: Input | None  # the one that the title and the buttons belong to
     together: tuple[str, ...] = field(repr=False)  # outputs with the same sources, or only this one
+    held: Route | None = None  # its source plays, but is not heard here
 
     @property
     def joining(self) -> bool:
@@ -270,11 +278,17 @@ class Router:
         routes = self._to.get(output, ())
         sources = tuple(self._source(route.source) for route in routes)
         players = [source for source in sources if isinstance(source, Input) and source.player is not None]
+        # A source can play in other rooms and not here, for example if another app has this speaker.
+        held = [
+            route for route, source in zip(routes, sources, strict=True) if source.sounds and route.state != "playing"]
         return Room(
             found, sources,
             found.sync != "joining"
-            and any(not route.mute and source.sounds for route, source in zip(routes, sources, strict=True)),
+            and any(
+                route.state == "playing" and not route.mute and source.sounds
+                for route, source in zip(routes, sources, strict=True)),
             players[0] if len(players) == 1 else None, self._together(output),
+            held[0] if held else None,
         )
 
     def _group(self, id: str) -> Room | None:
@@ -308,6 +322,20 @@ class Router:
         return tuple(self._joined.get(self._sets.get(output), ())) or (output,)
 
     # What a person or an automation does in a room
+
+    def places(self, changes: Iterable[Change]) -> frozenset[str] | None:
+        """The outputs that these changes can be heard in; None if that is not known."""
+        found: set[str] = set()
+        for change in changes:
+            for name in ("output", "to"):
+                if isinstance(id := change.fields.get(name), str):
+                    group = self._shown.groups.get(id)
+                    found.update((id,) if group is None else group.outputs)
+            sources = change.fields.get("from", ())
+            for id in [change.fields.get("input"), *((sources,) if isinstance(sources, str) else sources)]:
+                found |= self._heard_in.get(id, set())
+        found |= {other for output in found for other in self._together(output)}
+        return frozenset(found) or None
 
     def play(self, output: str, what: Mapping[str, str]) -> list[Change]:
         """Play an entry of the library or a URL. The engine finds or makes the player."""

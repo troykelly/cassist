@@ -76,7 +76,7 @@ class Rooms:
         self.access, self.instance, self.view_only = Access.LIVE, "start-1", False
         self.device, self.unsure = None, False
         self.router, self.listeners, self.rooms = Router(), [], {}
-        self.told = []
+        self.told, self.keys, self.route = [], [], {}
         self.done, self.volumes, self.asked = [], [], []
         self.reply, self.listing, self.wait = Done(True), None, None
 
@@ -93,7 +93,8 @@ class Rooms:
         self.router.take(Lists(
             by_id(*(one for one in sources if isinstance(one, Input))), by_id(*(one for one in sources if isinstance(one, Bus))),
             by_id(*outputs), by_id(*groups),
-            {f"{source.id}-{to}": Route(f"{source.id}-{to}", source.id, to) for source, to in routes}), {}, more=False)
+            {f"{source.id}-{to}": Route(f"{source.id}-{to}", source.id, to, **self.route) for source, to in routes},
+        ), {}, more=False)
         touched = self.router.taken()
         self.told = sorted(touched)
         if self.access is not Access.LIVE:
@@ -107,7 +108,8 @@ class Rooms:
             await self.wait.wait()
         return self.reply
 
-    async def do_once(self, key, changes):
+    async def do_once(self, key, room, changes):
+        self.keys.append((key, room))
         if key != getattr(self, "key", None):
             self.key = key
             return await self.do(changes)
@@ -198,6 +200,17 @@ class RoomPlayerTest(PlayerCase):
         self.assertEqual((shown.state, shown.attributes["source"], shown.attributes["media_title"]),
                          ("playing", "Several sources", "Synthetic song"))
 
+    async def test_a_source_that_plays_elsewhere_is_not_called_playing_here(self):
+        await self.rooms()
+        for route, state in (
+            ({"state": "waiting", "reason": "other_app"}, "buffering"), ({"state": "waiting"}, "buffering"),
+            ({"state": "stopped"}, "idle"), ({"state": "a_new_word"}, "idle"), ({}, "playing"),
+        ):
+            with self.subTest(route=route):
+                self.runtime.route = route
+                self.runtime.show(self.here)
+                self.assertEqual(self.state(ROOM).state, state)
+
     async def test_two_sources_with_one_name(self):
         twin = replace(STUDIO, id="in-3")
         shown = await self.rooms((twin, "out-kitchen"), sources=(STUDIO, twin))
@@ -267,6 +280,8 @@ class RoomPlayerTest(PlayerCase):
         await self.rooms(self.here, (FILES, "out-living"))
         self.assertEqual(self.state(ROOM).attributes["group_members"], [ROOM, OTHER])
         self.assertEqual(len(await self.ask("media_next_track", [ROOM, OTHER])), 1)
+        (key, room), (other_key, other_room) = self.runtime.keys
+        self.assertEqual((key, {room, other_room}), (other_key, {"out-kitchen", "out-living"}))
         self.assertEqual(len(await self.ask("media_next_track", ROOM)), 1)
 
     async def test_positions(self):
@@ -547,6 +562,10 @@ class RoomPlayerTest(PlayerCase):
 
     async def test_only_what_changed_is_written(self):
         await self.rooms()
+        entity = self.hass.data[component.DATA_COMPONENT].get_entity(ROOM)
+        self.assertFalse(entity.should_poll)
+        # What somebody listens to does not go into the history of the home.
+        self.assertLessEqual({"copy_title", "copy_percent", "last_skipped_title"}, entity._unrecorded_attributes)
         before = {id: self.state(id).last_reported for id in (ROOM, OTHER)}
         self.runtime.show(self.here)
         self.assertEqual({id: self.state(id).last_reported for id in (ROOM, OTHER)}, before)

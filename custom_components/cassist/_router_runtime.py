@@ -15,7 +15,7 @@ from typing import Any
 from . import client
 from ._player_types import Item, Page, RequestFailed
 from ._router import Change, Router
-from ._router_link import REPEAT_SECONDS, Action, RouterLink
+from ._router_link import REPEAT_SECONDS, SUPERSEDED, Action, RouterLink
 from ._router_reader import Reader
 from ._router_wire import Done, Part, Refusal
 from .const import REQUEST_SECONDS
@@ -34,6 +34,17 @@ VOLUME_SECONDS = 0.25
 # Until the lists show it, a step up or down counts from the value that was asked for.
 VOLUME_SHOWN_SECONDS = 2
 _LOST = "lost"
+# After these, nobody knows whether it was done. So ask.
+_OPEN = frozenset({_LOST, "unavailable", "deadline_exceeded", SUPERSEDED.code})
+
+
+@dataclass(slots=True, eq=False)
+class _Run:
+    """An action that is on its way."""
+
+    places: frozenset[str] | None  # the outputs that it concerns; None if nobody knows
+    asks_only: bool = False  # something newer was asked for: never send this again
+    dropped: bool = False  # somebody wanted silence there: do not send it at all
 
 
 @dataclass(slots=True)
@@ -60,7 +71,8 @@ class RouterRuntime(Connection):
         self._browsers = 0
         self._rooms: dict[str, list[Callable[[], None]]] = {}
         self._told: tuple[object, ...] = ()
-        self._last: tuple[object, asyncio.Task[Done | Refusal]] | None = None
+        self._runs: list[_Run] = []
+        self._shared: dict[object, tuple[set[str], asyncio.Task[Done | Refusal]]] = {}
         self._turn = asyncio.Event()  # the state of the connection has changed
 
     @property
@@ -98,16 +110,39 @@ class RouterRuntime(Connection):
         link = self._live_link()
         if link is None:
             return Refusal("not_sent")
-        return await self._outcome(Action.of(changes, link), link)
+        run = _Run(self.router.places(changes))
+        self._goes_before(run, silences=any(change.silences for change in changes))
+        self._runs.append(run)
+        task = self._spawn(self._settled_action(Action.of(changes, link), link, run), "action")
+        task.add_done_callback(lambda _task: self._runs.remove(run))
+        return await self._shielded(task)
 
-    async def do_once(self, key: object, changes: Iterable[Change]) -> Done | Refusal:
+    def _goes_before(self, run: _Run, *, silences: bool) -> None:
+        """What somebody wants now comes before what is still open from earlier.
+
+        An older action is never sent again after this one, whatever becomes of it. If this
+        one wants silence, an older one for the same place that still waits is not sent.
+        """
+        for older in self._runs:
+            older.asks_only = True
+            if silences and (older.places is None or run.places is None or not older.places.isdisjoint(run.places)):
+                older.dropped = True
+
+    async def do_once(self, key: object, room: str, changes: Iterable[Change]) -> Done | Refusal:
         """Do it once for a call that reaches several rooms with the same player.
 
         "Next" for a whole area would otherwise skip as many tracks as rooms are joined.
+        Those calls all begin before the first one ends. The same room again, or a call
+        after the end, is a wish of its own.
         """
-        if self._last is None or self._last[0] != key:
-            self._last = key, self._spawn(self.do(changes), "action for joined rooms")
-        return await self._shielded(self._last[1])
+        rooms, task = self._shared.get(key, (set(), None))
+        if task is None or task.done() or room in rooms:
+            rooms, task = set(), self._spawn(self.do(changes), "action for joined rooms")
+            shared = self._shared[key] = rooms, task
+            task.add_done_callback(
+                lambda _task: self._shared.pop(key) if self._shared.get(key) is shared else None)
+        rooms.add(room)
+        return await self._shielded(task)
 
     async def set_volume(self, id: str, percent: int) -> Done | Refusal:
         """Set the volume of a room or a group, or a newer one that comes while this one waits."""
@@ -186,9 +221,6 @@ class RouterRuntime(Connection):
     def _live_link(self) -> RouterLink | None:
         return self._link if self.access is Access.LIVE and not self._stopped else None
 
-    async def _outcome(self, action: Action, link: RouterLink) -> Done | Refusal:
-        return await self._shielded(self._spawn(self._settled_action(action, link), "action"))
-
     @staticmethod
     async def _shielded(task: asyncio.Task[Done | Refusal]) -> Done | Refusal:
         try:
@@ -198,16 +230,18 @@ class RouterRuntime(Connection):
                 return Refusal("outcome_unknown")
             raise
 
-    async def _settled_action(self, action: Action, link: RouterLink) -> Done | Refusal:
+    async def _settled_action(self, action: Action, link: RouterLink, run: _Run | None = None) -> Done | Refusal:
         """Send it; if the answer is lost, find out for as long as a person waits."""
-        found = await link.send(action)
+        found = await link.send(action, None if run is None else lambda: not run.dropped)
+        if found is SUPERSEDED:
+            return Refusal("cancelled")
         try:
             async with asyncio.timeout(REPEAT_SECONDS):
-                while isinstance(found, Refusal) and found.code == _LOST:
+                while isinstance(found, Refusal) and found.code in _OPEN:
                     while (now := self._live_link()) is None:
                         self._turn.clear()
                         await self._turn.wait()
-                    found = await now.settle(action)
+                    found = await now.settle(action, None if run is None else lambda: not run.asks_only)
                     if isinstance(found, Refusal) and found.code == _LOST and now is self._live_link():
                         await asyncio.sleep(SETTLE_SECONDS)
         except TimeoutError:
@@ -229,7 +263,7 @@ class RouterRuntime(Connection):
         for action in tuple(self._unsure):
             if (link := self._live_link()) is None:
                 return  # the next live watch asks again
-            found = await link.settle(action)
+            found = await link.settle(action, lambda: False)
             if (not isinstance(found, Refusal) or found.code != _LOST) and action in self._unsure:
                 self._unsure.remove(action)
         if self._unsure:

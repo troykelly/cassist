@@ -31,10 +31,17 @@ class TextsTest(unittest.TestCase):
             with self.subTest(code=code):
                 self.assert_error(errors.refusal_error(code), errors.refusal_error(code).translation_key)
         # What may have happened after all is never called "not done".
-        for code in ("lost", "outcome_unknown", "deadline_exceeded"):
+        for code in ("lost", "outcome_unknown", "deadline_exceeded", "unavailable"):
             failure = errors.refusal_error(code)
             self.assert_error(failure, "not_sure")
             self.assertNotIn("Not done", MESSAGES[failure.translation_key])
+
+    def test_what_somebody_can_meet_at_home_has_words_of_its_own(self):
+        """Only faults of ours, and words from the future, may ask for an update."""
+        ours = {"invalid_request", "unknown_field", "request_id_reused", "cursor_expired", "unsupported_operation",
+                "not_an_address", "address_never_allowed", "address_not_needed"}  # we never ask for the last three
+        vague = {code for code in ROUTER["errors"] if errors.refusal_error(code).translation_key == "refused_unknown"}
+        self.assertEqual(vague, ours)
 
     def test_no_text_is_without_a_use(self):
         """A key of an error is written somewhere in the program, and the other way round."""

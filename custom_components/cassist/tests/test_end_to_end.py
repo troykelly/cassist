@@ -306,6 +306,37 @@ class EndToEndTest(WholeCase):
         room = ["binary_sensor", "button", "media_player", "sensor"]
         self.assertEqual(kinds, {"Synthetic kitchen": room, "Synthetic bath": room, "Synthetic downstairs": ["media_player"]})
 
+    async def test_the_entities_from_before_there_were_rooms_go_and_nothing_else(self):
+        """Nothing would ever give them a state again."""
+        entry = await self.pair()
+        registry = er.async_get(self.hass)
+        kept = {one.entity_id for one in er.async_entries_for_config_entry(registry, entry.entry_id)}
+        for platform, key in (("media_player", "player"), ("button", "cancel_copy"), ("sensor", "approval_ends")):
+            registry.async_get_or_create(platform, DOMAIN, f"{entry.unique_id}_{key}", config_entry=entry)
+        # The same name at another Cassist, which is not set up now.
+        other = registry.async_get_or_create("media_player", DOMAIN, "another_player").entity_id
+        self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))
+        await self.shows("working")
+        self.assertEqual({one.entity_id for one in er.async_entries_for_config_entry(registry, entry.entry_id)}, kept)
+        self.assertIsNotNone(registry.async_get(other))
+
+    async def test_the_first_end_date_passes_and_nothing_happens(self):
+        """The engine moves the end while the pairing is used, and tells nobody."""
+        entry = await self.pair()
+        await self.core_saves()
+        first = self.stored()["pairings"][entry.data["pairing"]]["expires"]
+        self.time.wall = first + DAY
+        self.time.advance(DAY)
+        await self.hass.async_block_till_done()
+        self.assertEqual((self.state(STATUS), self.issues(), self.hass.config_entries.flow.async_progress()), ("working", {}, []))
+        # Neither does it keep anybody from connecting again, now that it is long over.
+        await self.engine.drop()
+        await self.shows("reconnecting")
+        self.time.advance(3)
+        await self.shows("working")
+        await self.call("media_stop")
+        self.assertEqual((self.issues(), self.hass.config_entries.flow.async_progress()), ({}, []))
+
     async def test_view_only(self):
         self.engine.right = "read"
         form = await self.start_flow()
@@ -614,7 +645,7 @@ class PreparingTest(WholeCase):
         self.assertEqual((sent["input"], sent["action"], sent["source"]), (INPUT, "play", {"id": "b-1"}))
         await self.copy(None)
         await self.play()
-        await self.says("working")
+        await self.says("not_checked")  # nobody has measured this speaker
         for secret in ("Synthetic book", "b-1"):
             self.assertNotIn(secret, "\n".join(self.logged))
 

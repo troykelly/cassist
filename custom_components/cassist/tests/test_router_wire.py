@@ -224,6 +224,8 @@ class RouterWireTest(unittest.TestCase):
         self.refuse(lambda value: router_wire.applied(value, 1), {"changed": True})
 
     def test_our_buttons_fit_the_schema(self):
+        self.assertEqual(
+            router_wire.done({"warning": {"code": "live_goes_on", "message": "x"}}).warnings, ("live_goes_on",))
         """The fields of every change that we make, against the one description of all operations."""
         kinds = {one["properties"]["kind"]["const"]: one for one in OPERATIONS["defs"]["change"]["oneOf"]}
         found = Router()

@@ -147,7 +147,15 @@ def page(body: object, asked: str | None) -> Page:
 def done(body: object) -> Done:
     """Check the answer to ``transport`` or ``output``. ``changed`` is left out if it is true."""
     _need(isinstance(body, dict) and type(body.get("changed", True)) is bool)
-    return Done(body.get("changed", True))
+    return Done(body.get("changed", True), warnings=_warning(body))
+
+
+def _warning(body: dict) -> tuple[str, ...]:
+    """It was done, but not all is as somebody may think."""
+    if (warning := body.get("warning")) is None:
+        return ()
+    _fields(warning, "code")
+    return (_word(warning["code"]),)
 
 
 def applied(body: object, count: int) -> Done:
@@ -157,12 +165,10 @@ def applied(body: object, count: int) -> Done:
     _need(isinstance(body["results"], list) and len(body["results"]) == count)
     ids, warnings = [], []
     for result in body["results"]:
-        id, warning = done(result) and result.get("id"), result.get("warning")
+        found, id = done(result), result.get("id")
         _need(id is None or _is_id(id))
         ids.append(id)
-        if warning is not None:
-            _fields(warning, "code")
-            warnings.append(_word(warning["code"]))
+        warnings.extend(found.warnings)
     return Done(changed, tuple(ids), tuple(warnings))
 
 

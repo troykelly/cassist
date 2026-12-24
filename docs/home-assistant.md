@@ -228,6 +228,11 @@ Give the music computer a fixed address, for example with a reservation in your 
 
 ## What you see
 
+> **From an earlier version?** Cassist now shows every room and every group as a player of its own.
+> The old single player, its "Cancel copy" and "Approval ends" are removed when Cassist starts.
+> Your pairing stays. An automation, a dashboard or a voice assistant that used the old player has
+> to be set to the player of a room. The rest of this page still describes the single player.
+
 To open the player, go to **Settings > Devices & services > Cassist**, select **1 device**, and then select the player under **Controls**. You can also add it to a dashboard. After Stop there is no Play button: select Browse media, the icon with a triangle, and choose music.
 
 The volume slider sets the volume of the player, not of the sound card. 100% leaves the music as it is. If there is no slider, the player is unavailable or too old, or the pairing is view only. There is no button to mute.

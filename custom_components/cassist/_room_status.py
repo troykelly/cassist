@@ -21,21 +21,33 @@ from .errors import copy_failure
 ROOM_STATUSES = [
     "working", "nothing_chosen", "joining", "joining_1", "joining_5", "joining_12", "not_in_sync", "waiting_for_source", "other_app",
     "speaker_gone", "speaker_silent", "loses_sound", "finding", "copying", "copy_held", "copy_ready", "copy_failed_server",
-    "copy_failed_space", "copy_failed_disk", "copy_failed_item", "too_much", "unexpected",
+    "copy_failed_space", "copy_failed_disk", "copy_failed_item", "too_much", "unexpected", "not_checked", "unclear",
+    "waiting", "not_playing_here", "computer_late", "clock_unsteady", "no_network",
 ]
 _REASONS = {
     "other_app": "other_app", "unreachable": "speaker_gone", "not_taken": "speaker_silent", "no_capacity": "too_much",
+    "network_unavailable": "no_network", "clock_unsteady": "clock_unsteady",
 }
-_HEALTH = {"gaps": "loses_sound", "unreachable": "speaker_gone"}
+_HEALTH = {
+    "ok": "working", "unknown": "not_checked", "gaps": "loses_sound", "unreachable": "speaker_gone",
+    "engine_late": "computer_late", "clock_unsteady": "clock_unsteady",
+}
+_SYNC = frozenset({None, "joining", "adjusting", "in_sync", "unknown"})  # what needs no word of its own
 
 
 def room_status(room: Room) -> str:
-    """Return the most important thing to know, and only that. Nothing is called good that nobody knows."""
+    """Return the most important thing to know, and only that.
+
+    "Working" is said only if the engine says that all is well. Whatever nobody
+    knows, and every word that this version does not know, has a text of its own.
+    """
     place = room.place
     if not place.available:
         return "speaker_gone"
-    if place.connection == "failed" or place.reason in ("other_app", "no_capacity"):
+    if place.connection == "failed":
         return _REASONS.get(place.reason, "speaker_silent")
+    if place.reason is not None:
+        return _REASONS.get(place.reason, "unexpected")
     if room.joining:
         # The text of a state cannot hold a number, and a wrong one would be worse than none.
         left = place.sync_in_seconds
@@ -47,11 +59,15 @@ def room_status(room: Room) -> str:
         return _REASONS.get(room.player.reason, "unexpected")
     if room.waiting:
         return "waiting_for_source"
+    if (held := room.held) is not None:
+        return _REASONS.get(held.reason, "waiting" if held.state == "waiting" else "not_playing_here")
     if place.sync == "out_of_sync":
         return "not_in_sync"
-    if place.health in _HEALTH:
-        return _HEALTH[place.health]
-    return "working" if room.sources else "nothing_chosen"
+    if place.sync not in _SYNC or place.health not in _HEALTH:
+        return "unclear"
+    if not room.sources and place.health in ("ok", "unknown"):  # nobody measures a speaker that is not used
+        return "nothing_chosen"
+    return _HEALTH[place.health]
 
 
 def _copy(room: Room) -> str | None:

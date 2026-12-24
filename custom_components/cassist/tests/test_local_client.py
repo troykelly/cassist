@@ -287,6 +287,15 @@ class LocalClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.store.record)
         self.assertNotIn(TOKEN, repr(self.store.record))
 
+    async def test_the_date_in_the_receipt_is_kept_and_never_compared_with_the_clock(self):
+        """The clock of this computer may be years ahead, and the engine moves the end anyway."""
+        origin = await self.serve(lambda reader, writer: self.exchange(reader, writer, raw_payload=client._encode({
+            "controllerId": "fixture", "tokenType": "Bearer", "accessToken": TOKEN,
+            "permission": "read", "engineInstance": INSTANCE, "expiresAtUnixSeconds": 1,
+        })))
+        await client.pair(self.envelope(origin), self.store)
+        self.assertEqual(self.store.record._expires, 1)
+
     async def test_signed_alternate_spki_uses_original_der_on_verified_socket(self):
         self.context, self.pin = self.certificate(alternate=True)
         origin, expect_mismatch, _ = await self.observe_application_bytes()

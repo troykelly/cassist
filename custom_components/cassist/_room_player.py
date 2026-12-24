@@ -230,7 +230,8 @@ class RoomPlayer(RoomEntity, MediaPlayerEntity):
     async def _skip(self, action: str) -> None:
         player = self._player().id
         key = self._context.id if self._context else object(), player, action
-        checked(await self._runtime.do_once(key, [Change("transport", {"input": player, "action": action})]))
+        checked(await self._runtime.do_once(
+            key, self._id, [Change("transport", {"input": player, "action": action})]))
 
     async def async_set_repeat(self, repeat: RepeatMode) -> None:
         await self._press("repeat", mode=repeat.value)
@@ -373,7 +374,7 @@ def _coming(player: Input | None) -> bool:
 def _state(room: Room, coming: bool) -> MediaPlayerState:
     if room.playing:
         return MediaPlayerState.PLAYING
-    if room.joining or coming or room.waiting:
+    if room.joining or coming or room.waiting or (room.held is not None and room.held.state == "waiting"):
         return MediaPlayerState.BUFFERING
     if room.player is not None and room.player.state == "paused":
         return MediaPlayerState.PAUSED

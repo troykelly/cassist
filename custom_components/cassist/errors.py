@@ -60,7 +60,18 @@ _REFUSED = {
     "lost": "not_sure",
     "outcome_unknown": "not_sure",
     "not_sent": "player_closed",
-    "unavailable": "player_closed",
+    "unavailable": "not_sure",
+    "not_received": "not_arrived",
+    "host_not_allowed": "address_not_allowed",
+    "credentials_in_address": "address_with_password",
+    "lead_too_long": "too_early_for_source",
+    "group_member": "speaker_twice",
+    "overlap": "speaker_twice",
+    "unsupported": "not_possible_here",
+    "loop": "not_possible_here",
+    "not_removable": "not_possible_here",
+    "in_use": "changed_meanwhile",
+    "too_large": "too_much_at_once",
 }
 
 

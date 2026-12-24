@@ -876,6 +876,29 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
 
     # Closing
 
+    async def test_a_stop_does_not_wait_for_the_pace(self):
+        """Other actions keep to 16 messages in a second. A stop may use what is left up to 24."""
+        link = await self.link()
+        for _ in range(module.PACE_MESSAGES):
+            link._messages.pace.sent()
+        begun = time.monotonic()
+        self.assertEqual(await link.send(act(link, "stop")), ACCEPTED)
+        self.assertLess(time.monotonic() - begun, 0.5)
+        self.assertEqual(await link.send(act(link, "next")), ACCEPTED)
+        self.assertGreater(time.monotonic() - begun, 0.8)
+
+    async def test_a_change_without_an_end_is_a_fault(self):
+        link = await self.link(watching=True)
+        with patch("custom_components.cassist._router_link.MAX_PARTS", 3):
+            place = link._watch.reader._at
+            for number in range(1, 6):
+                await self.engine.send_raw({
+                    "type": "watchEvent", "sequence": number, "from": place, "at": f"x-{number}", "more": True})
+                place = f"x-{number}"
+            await self.events.until(lambda: self.events.losses)
+        self.assertTrue(link.malformed)
+        self.engine.faults.clear()
+
     async def test_close(self):
         link = await self.link(watching=True)
         self.engine.answer(HOLD)

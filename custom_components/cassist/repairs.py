@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
-_OPENING = "cassist.opening_pairing"
 
 
 class _Flow(RepairsFlow):
