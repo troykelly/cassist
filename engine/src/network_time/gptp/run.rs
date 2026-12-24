@@ -2,16 +2,13 @@
 //! The thread of a gPTP follower on a raw Ethernet socket.
 
 use super::{
-    super::{run::End, Clock, REACH_NS},
+    super::{date, run::End, Clock, REACH_NS},
     follower::{Arrival, Follower, Settings, Status},
     message::{GROUP, PEER_BYTES, PROTOCOL},
 };
 use crate::io::RawTime;
 use cassist_raw_ethernet::{Socket, Stamp};
-use nix::{
-    sys::eventfd::{EfdFlags, EventFd},
-    time::{clock_gettime, ClockId},
-};
+use nix::sys::eventfd::{EfdFlags, EventFd};
 use std::{
     io,
     sync::{Arc, Mutex, PoisonError},
@@ -28,8 +25,6 @@ const TURN: Duration = Duration::from_millis(250);
 const FETCH: Duration = Duration::from_millis(1);
 /// Then it is given up, and the exchange is worth nothing.
 const FETCH_MOST_NS: u64 = 50_000_000;
-/// The time of a frame that is older than this is not believed: the time of day was set.
-const OLDEST_NS: u64 = 1_000_000_000;
 const RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
@@ -110,20 +105,12 @@ struct Runner {
     wait: Duration,
 }
 
-/// The local time of a time stamp of the kernel, which is in the time of day. That can be set at
-/// any moment, so only the age counts, and only if it is a possible one.
+/// `None` for a time stamp of the card, whose clock is not followed yet.
 fn local(stamp: Stamp) -> io::Result<Option<u64>> {
-    if stamp.card {
-        // The clock of the card. It is not followed yet.
-        return Ok(None);
+    match stamp.card {
+        true => Ok(None),
+        false => date::local_of(stamp.ns),
     }
-    let day = |at: nix::sys::time::TimeSpec| Duration::from(at).as_nanos() as u64;
-    let before = RawTime::now().ns();
-    let now = day(clock_gettime(ClockId::CLOCK_REALTIME)?);
-    let after = RawTime::now().ns();
-    let middle = before + (after - before) / 2;
-    let age = now.checked_sub(stamp.ns).filter(|age| *age < OLDEST_NS);
-    Ok(age.map(|age| middle - age))
 }
 
 impl Runner {

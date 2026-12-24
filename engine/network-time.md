@@ -160,7 +160,7 @@ neighbour over virtual network cards.
 | At most off, with a made-up neighbour | |
 | --- | --- |
 | Simulated, time stamps up to 40 ns off, 2 minutes | 33 ns |
-| Over virtual network cards with the kernel's time stamps, busy ARM64 machine, 3 runs of 15 s | 1.4, 2.1 and 84 us |
+| Over virtual network cards with the kernel's time stamps, busy ARM64 machine, 11 runs of 15 s | 1.0 to 2.1 us in ten, 84 us in one |
 
 It needs a raw Ethernet socket. Whoever opens that needs a right, and the follower does not. It wakes about
 20 times a second, and once a millisecond for a moment after each frame that it sends.
