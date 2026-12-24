@@ -27,6 +27,8 @@ const GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 const MAX_DATAGRAM: usize = 9_000;
 /// `MSG_DONTROUTE`, the same number on Linux and macOS.
 const DONT_ROUTE: i32 = 4;
+/// After an error of a socket. It gets longer while errors go on.
+const SHORT_PAUSE: Duration = Duration::from_millis(100);
 
 /// Something this computer offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +75,7 @@ impl Found {
 }
 
 enum Command {
-    Advertise(Service, watch::Sender<Option<String>>),
+    Advertise(Service, watch::Sender<Option<String>>, watch::Sender<bool>),
     Txt(watch::Sender<Option<String>>, Vec<(String, String)>),
     /// The other side of `mpsc` ends once the goodbye is on its way.
     Withdraw(
@@ -121,6 +123,7 @@ pub struct DnsSd {
 pub struct Advert {
     commands: mpsc::UnboundedSender<Command>,
     key: watch::Sender<Option<String>>,
+    disputed: watch::Receiver<bool>,
 }
 
 /// Looks until dropped.
@@ -248,10 +251,12 @@ impl DnsSd {
             return Err(invalid("invalid service"));
         }
         let key = watch::channel(None).0;
-        self.send(Command::Advertise(service, key.clone()))?;
+        let (says, disputed) = watch::channel(false);
+        self.send(Command::Advertise(service, key.clone(), says))?;
         Ok(Advert {
             commands: self.commands.clone(),
             key,
+            disputed,
         })
     }
 
@@ -284,6 +289,12 @@ impl Advert {
     /// somebody turns up with it later.
     pub fn name(&self) -> watch::Receiver<Option<String>> {
         self.key.subscribe()
+    }
+
+    /// Others claim the name again and again, so there is no [`Advert::name`]. A faulty
+    /// device does that, or somebody who wants to hide this one.
+    pub fn is_disputed(&self) -> bool {
+        *self.disputed.borrow()
     }
 
     /// Like dropping it, for a program that ends soon: `recv_timeout` on what this returns
@@ -452,7 +463,7 @@ fn send_near(socket: &tokio::net::UdpSocket, bytes: &[u8], to: SocketAddr) -> io
 struct Line {
     link: Link,
     send: tokio::net::UdpSocket,
-    reader: tokio::task::AbortHandle,
+    reader: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Line {
@@ -464,11 +475,17 @@ impl Drop for Line {
 /// As it came: read one by one, so that many large ones never lie in memory together.
 type Heard = (Link, SocketAddr, Vec<u8>);
 
+struct Told {
+    id: u64,
+    name: watch::Sender<Option<String>>,
+    disputed: watch::Sender<bool>,
+}
+
 struct Owner {
     core: Core,
     lines: Vec<Line>,
     heard: mpsc::Sender<Heard>,
-    adverts: Vec<(u64, watch::Sender<Option<String>>)>,
+    adverts: Vec<Told>,
     browses: Vec<(u64, watch::Sender<Arc<Vec<Found>>>)>,
     counts: watch::Sender<Direct>,
     /// Lines that are used once more, for goodbyes.
@@ -534,7 +551,11 @@ async fn run(
             owner.core.poll(now, &mut out);
         }
         owner.send(out);
-        owner.old_lines.clear();
+        for mut line in std::mem::take(&mut owner.old_lines) {
+            // Until the socket is really closed.
+            line.reader.abort();
+            let _ = (&mut line.reader).await;
+        }
         owner.waiting.clear();
         owner.publish();
     }
@@ -542,16 +563,21 @@ async fn run(
 
 async fn read(link: Link, socket: tokio::net::UdpSocket, heard: mpsc::Sender<Heard>) {
     let mut bytes = vec![0; MAX_DATAGRAM];
+    let mut pause = SHORT_PAUSE;
     loop {
         match socket.recv_from(&mut bytes).await {
             Ok((len, from)) => {
+                pause = SHORT_PAUSE;
                 let bytes = bytes[..len].to_vec();
                 if heard.send((link, from, bytes)).await.is_err() {
                     return;
                 }
             }
             // An error of an earlier send, or a card that is down for now.
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(_) => {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(100 * SHORT_PAUSE);
+            }
         }
     }
 }
@@ -564,18 +590,21 @@ impl Owner {
     fn command(&mut self, command: Command, out: &mut Vec<Outgoing>) {
         let now = self.now();
         match command {
-            Command::Advertise(service, key) => {
-                self.adverts.push((self.core.advertise(service, now), key));
+            Command::Advertise(service, name, disputed) => {
+                let id = self.core.advertise(service, now);
+                self.adverts.push(Told { id, name, disputed });
             }
             Command::Txt(key, txt) => {
-                if let Some((id, _)) = self.adverts.iter().find(|(_, k)| k.same_channel(&key)) {
-                    self.core.set_txt(*id, txt, now);
+                if let Some(told) = self.adverts.iter().find(|a| a.name.same_channel(&key)) {
+                    self.core.set_txt(told.id, txt, now);
                 }
             }
             Command::Withdraw(key, sent) => {
                 self.waiting.extend(sent);
-                if let Some(at) = self.adverts.iter().position(|(_, k)| k.same_channel(&key)) {
-                    self.core.withdraw(self.adverts.swap_remove(at).0, now, out);
+                let mut all = self.adverts.iter();
+                if let Some(at) = all.position(|a| a.name.same_channel(&key)) {
+                    self.core
+                        .withdraw(self.adverts.swap_remove(at).id, now, out);
                 }
             }
             Command::Browse(kind, subtype, key) => {
@@ -586,7 +615,10 @@ impl Owner {
                 let mut lines = Vec::new();
                 let mut places = Vec::new();
                 for card in cards {
+                    let mut sources = Vec::new();
                     let mut line = |pair: Option<Pair>, v6| {
+                        let from = pair.as_ref().and_then(|p| p.send.local_addr().ok());
+                        sources.extend(from.map(|a| a.ip()));
                         let link = Link {
                             card: card.index,
                             v6,
@@ -596,11 +628,13 @@ impl Owner {
                         lines.extend(line);
                         works
                     };
+                    let (v4, v6) = (line(card.v4, false), line(card.v6, true));
                     places.push(Place {
                         card: card.index,
-                        v4: line(card.v4, false),
-                        v6: line(card.v6, true),
+                        v4,
+                        v6,
                         addresses: card.addresses,
+                        sources,
                     });
                 }
                 self.old_lines = std::mem::replace(&mut self.lines, lines);
@@ -618,7 +652,7 @@ impl Owner {
     fn line(&self, link: Link, pair: Pair) -> io::Result<Line> {
         let receive = tokio::net::UdpSocket::from_std(pair.receive)?;
         let send = tokio::net::UdpSocket::from_std(pair.send)?;
-        let reader = tokio::spawn(read(link, receive, self.heard.clone())).abort_handle();
+        let reader = tokio::spawn(read(link, receive, self.heard.clone()));
         Ok(Line { link, send, reader })
     }
 
@@ -649,9 +683,12 @@ impl Owner {
             *old = counts;
             new
         });
-        for (id, key) in &self.adverts {
-            let name = self.core.advertised(*id);
-            key.send_if_modified(|old| {
+        for told in &self.adverts {
+            let disputed = self.core.disputed(told.id);
+            told.disputed
+                .send_if_modified(|old| std::mem::replace(old, disputed) != disputed);
+            let name = self.core.advertised(told.id);
+            told.name.send_if_modified(|old| {
                 let new = *old != name;
                 if new {
                     old.clone_from(&name);

@@ -4,7 +4,7 @@
 
 mod cache;
 
-use self::cache::Cache;
+use self::cache::{Cache, Learnt};
 use super::wire::{self, Data, Message, Name, Question, Record};
 use super::{Found, Service};
 use std::{
@@ -19,16 +19,21 @@ const PROBES: u8 = 3;
 const PROBE_MS: u64 = 250;
 const SECOND: u64 = 1_000;
 const HOUR: u64 = 3_600 * SECOND;
-/// Questions about incomplete instances that are open at once.
-const MAX_MISSING: usize = 256;
+/// So often we ask for what an instance lacks, in about a minute. Then only again when it
+/// is told anew.
+const TRIES: u8 = 7;
 /// How long new records are collected before anybody looks at all of them. So the work does
 /// not grow with the number of messages.
 const SETTLE_MS: u64 = 20;
 /// At least between two such looks, if much is going on.
 const REST_MS: u64 = 200;
-/// Questions a second about records that are missing or soon over. Enough for hundreds of
-/// services, and an end to what false records can make us ask.
-const MAX_ASKED: usize = 150;
+/// Questions a second about records that are soon over, and as many about missing ones.
+/// Enough for hundreds of services, and an end to what false records can make us ask.
+const MAX_ASKED: usize = 100;
+/// After making room we ask everybody again, but not more often than this.
+const AGAIN_MS: u64 = 60 * SECOND;
+/// So many rivals in a row, and we say that the name does not get free.
+const MANY_RIVALS: u32 = 5;
 /// Networks can bring our own messages back so much later.
 const ECHO_MS: u64 = 10 * SECOND;
 /// Askers whose list of known answers is waited for.
@@ -63,6 +68,8 @@ pub(super) struct Place {
     pub v4: bool,
     pub v6: bool,
     pub addresses: Vec<(IpAddr, u8)>,
+    /// Where our own messages come from, if not from one of the addresses.
+    pub sources: Vec<IpAddr>,
 }
 
 impl Place {
@@ -117,7 +124,9 @@ enum Phase {
 struct Claim {
     phase: Phase,
     at: u64,
+    /// Since it was settled the last time: names lost, and rivals of any kind.
     conflicts: u32,
+    rivals: u32,
 }
 
 impl Claim {
@@ -126,6 +135,7 @@ impl Claim {
             phase: Phase::Probing(0),
             at,
             conflicts: 0,
+            rivals: 0,
         }
     }
     fn ours(&self) -> bool {
@@ -137,6 +147,7 @@ impl Claim {
     /// Another name after a conflict. Slower after many of them (section 8.1).
     fn retry(&mut self, now: u64) {
         self.conflicts += 1;
+        self.rivals += 1;
         self.phase = Phase::Probing(0);
         self.at = now + if self.conflicts > 14 { 5 * SECOND } else { 0 };
     }
@@ -153,6 +164,11 @@ struct Advert {
     /// When it was last announced, and when the last change of its details was due.
     told: Option<u64>,
     changed: Option<u64>,
+    /// Only the details changed since everything was told.
+    only_txt: bool,
+    /// Its finished records: those that others can have too, and those of its name.
+    shared: Vec<Record>,
+    unique: Vec<Record>,
 }
 
 impl Advert {
@@ -170,13 +186,20 @@ impl Advert {
     }
 
     /// The next name. Nobody has heard of it yet.
-    fn next_number(&mut self) {
+    fn next_number(&mut self, host: &Name) {
         self.number += 1;
         self.instance = self.kind.under(&[&self.label()]);
         self.told = None;
+        self.build(host);
     }
 
-    fn unique(&self, host: &Name) -> [Record; 2] {
+    /// Whenever the name, the details or the host has changed.
+    fn build(&mut self, host: &Name) {
+        self.shared = self.make_shared();
+        self.unique = self.make_unique(host);
+    }
+
+    fn make_unique(&self, host: &Name) -> Vec<Record> {
         let name = &self.instance;
         let record = |ttl, data| Record {
             name: name.clone(),
@@ -184,7 +207,7 @@ impl Advert {
             ttl,
             data,
         };
-        [
+        vec![
             record(
                 HOST_TTL,
                 Data::Srv {
@@ -198,7 +221,7 @@ impl Advert {
         ]
     }
 
-    fn shared(&self) -> Vec<Record> {
+    fn make_shared(&self) -> Vec<Record> {
         let (kind, instance) = (&self.kind, &self.instance);
         let pointer = |name, target| Record {
             name,
@@ -222,6 +245,8 @@ struct Browse {
     id: u64,
     /// Where somebody else asked the same, and when.
     heard: Vec<(Link, u64)>,
+    /// Where that saved our last question. It never saves two in a row.
+    spared: Vec<Link>,
     /// What is asked for, with a subtype in front if there is one.
     question: Name,
     kind: Name,
@@ -251,11 +276,15 @@ struct Missing {
     card: u32,
     question: Question,
     at: u64,
-    interval: u64,
+    tries: u8,
 }
 
 pub(super) struct Core {
     places: Vec<Place>,
+    /// The address records of each card.
+    own: Vec<(u32, Vec<Record>)>,
+    /// The name of the list of all kinds of services.
+    kinds: Name,
     host: String,
     host_number: u32,
     host_claim: Claim,
@@ -269,8 +298,10 @@ pub(super) struct Core {
     /// When to look at the records again.
     settle_at: Option<u64>,
     settled: Option<u64>,
-    /// A second, and the questions in it that count for the limit.
-    asked: (u64, usize),
+    /// A second, and the questions in it: about records soon over, and missing ones.
+    asked: (u64, usize, usize),
+    /// When everybody was last asked again after making room.
+    again: u64,
     revision: u64,
     waiting: Vec<Waiting>,
     farewells: Vec<Farewell>,
@@ -327,6 +358,9 @@ impl Core {
     pub fn new(host: String, seed: u64) -> Self {
         Self {
             places: Vec::new(),
+            own: Vec::new(),
+            kinds: Name::new(["_services", "_dns-sd", "_udp", "local"]),
+            again: 0,
             direct: (0, Vec::new()),
             counts: Direct::default(),
             host_name: Name::new([host.as_str(), "local"]),
@@ -340,7 +374,7 @@ impl Core {
             missing: Vec::new(),
             settle_at: None,
             settled: None,
-            asked: (0, 0),
+            asked: (0, 0, 0),
             revision: 0,
             waiting: Vec::new(),
             farewells: Vec::new(),
@@ -373,6 +407,7 @@ impl Core {
 
     fn remember<'a>(&mut self, records: impl IntoIterator<Item = &'a Record>, now: u64) {
         self.said.retain(|_, at| *at + ECHO_MS > now);
+        self.sent.retain(|_, (at, matters)| *at + *matters > now);
         for record in records {
             self.said.insert(identity(record), now);
         }
@@ -391,13 +426,12 @@ impl Core {
         };
         if record.name == self.host_name {
             let addresses = self.addresses(card);
-            return self.host_claim.ours() && known(&addresses, &kinds_of(&addresses));
+            return self.host_claim.ours() && known(addresses, &kinds_of(addresses));
         }
         let mut ours = self.adverts.iter().filter(|a| a.claim.ours());
         ours.any(|a| {
-            a.shared().contains(record)
-                || (a.instance == record.name
-                    && known(&a.unique(&self.host_name), &[wire::TXT, wire::SRV]))
+            a.shared.contains(record)
+                || (a.instance == record.name && known(&a.unique, &[wire::TXT, wire::SRV]))
         })
     }
 
@@ -406,14 +440,29 @@ impl Core {
     }
 
     /// All that is valid on this card, and nothing else (section 6.2).
-    fn addresses(&self, card: u32) -> Vec<Record> {
-        let name = self.host_name.clone();
-        let place = self.places.iter().find(|p| p.card == card);
-        let addresses = place.map_or(&[][..], |p| &p.addresses);
-        addresses
+    fn addresses(&self, card: u32) -> &[Record] {
+        let own = self.own.iter().find(|(of, _)| *of == card);
+        own.map_or(&[], |(_, records)| records)
+    }
+
+    /// Whenever a card or the name of this computer has changed.
+    fn build(&mut self) {
+        let name = &self.host_name;
+        let records = |p: &Place| {
+            let all = p.addresses.iter().map(|(ip, _)| address_record(name, *ip));
+            (p.card, all.collect())
+        };
+        self.own = self.places.iter().map(records).collect();
+        for advert in &mut self.adverts {
+            advert.build(&self.host_name);
+        }
+    }
+
+    /// Whether a message comes from this computer.
+    fn is_us(&self, ip: IpAddr) -> bool {
+        self.places
             .iter()
-            .map(|(ip, _)| address_record(&name, *ip))
-            .collect()
+            .any(|p| p.sources.contains(&ip) || p.addresses.iter().any(|(a, _)| *a == ip))
     }
 
     fn is_our_address(&self, data: &Data) -> bool {
@@ -432,7 +481,9 @@ impl Core {
 
     /// The cards to use from now on. Also call it if one of them was without its network
     /// for a time. What goes out must still go through the cards of before.
-    pub fn set_places(&mut self, places: Vec<Place>, now: u64, out: &mut Vec<Outgoing>) {
+    pub fn set_places(&mut self, mut places: Vec<Place>, now: u64, out: &mut Vec<Outgoing>) {
+        // Nothing can be told where there is no socket or no address.
+        places.retain(|p| (p.v4 || p.v6) && !p.addresses.is_empty());
         let old = std::mem::take(&mut self.places);
         for before in &old {
             let after = places.iter().find(|p| p.card == before.card);
@@ -450,8 +501,8 @@ impl Core {
             if after.is_none() {
                 self.cache.forget(before.card);
                 for advert in self.adverts.iter().filter(|a| a.told.is_some()) {
-                    add(&mut last, advert.shared());
-                    add(&mut last, advert.unique(&self.host_name));
+                    add(&mut last, &advert.shared);
+                    add(&mut last, &advert.unique);
                 }
                 for record in &mut last {
                     record.ttl = 0;
@@ -464,6 +515,7 @@ impl Core {
             }
         }
         self.places = places;
+        self.build();
         let links = self.links();
         self.waiting.retain(|w| links.contains(&w.link));
         self.sent.retain(|(link, _), _| links.contains(link));
@@ -479,6 +531,7 @@ impl Core {
         for browse in &mut self.browses {
             (browse.at, browse.interval) = (at, SECOND);
             browse.heard.clear();
+            browse.spared.clear();
         }
     }
 
@@ -505,9 +558,12 @@ impl Core {
             claim: Claim::new(at),
             told: None,
             changed: None,
+            only_txt: false,
+            shared: Vec::new(),
+            unique: Vec::new(),
         });
         let index = self.adverts.len() - 1;
-        self.adverts[index].next_number();
+        self.adverts[index].next_number(&self.host_name);
         self.number_apart(index);
         id
     }
@@ -517,7 +573,7 @@ impl Core {
         while (self.adverts.iter().enumerate())
             .any(|(at, a)| at != index && a.instance == self.adverts[index].instance)
         {
-            self.adverts[index].next_number();
+            self.adverts[index].next_number(&self.host_name);
         }
     }
 
@@ -525,12 +581,14 @@ impl Core {
         if let Some(advert) = self.adverts.iter_mut().find(|a| a.id == id) {
             if advert.service.txt != txt {
                 advert.service.txt = txt;
+                advert.build(&self.host_name);
                 let waits = advert.claim.phase == Phase::Announcing(0);
                 if advert.claim.ours() && !waits {
                     let last = advert.changed.map(|at| at + CHANGE_MS);
                     let told = advert.told.map(|at| at + SECOND);
                     let at = now.max(last.unwrap_or(0)).max(told.unwrap_or(0));
                     advert.changed = Some(at);
+                    advert.only_txt = advert.claim.phase == Phase::Settled || advert.only_txt;
                     advert.claim.phase = Phase::Announcing(0);
                     advert.claim.at = at;
                 }
@@ -545,6 +603,15 @@ impl Core {
         (ours && !self.places.is_empty()).then(|| advert.label())
     }
 
+    /// Others claim the name again and again, so it does not get free.
+    pub fn disputed(&self, id: u64) -> bool {
+        let advert = self.adverts.iter().find(|a| a.id == id);
+        advert.is_some_and(|a| {
+            let mut claims = [&a.claim, &self.host_claim].into_iter();
+            claims.any(|c| !c.ours() && c.rivals >= MANY_RIVALS)
+        })
+    }
+
     pub fn withdraw(&mut self, id: u64, now: u64, out: &mut Vec<Outgoing>) {
         let Some(index) = self.adverts.iter().position(|a| a.id == id) else {
             return;
@@ -555,9 +622,9 @@ impl Core {
             return;
         }
         // Others may still offer the same kind.
-        let mut records: Vec<_> = advert.shared();
+        let mut records = advert.shared;
         records.pop();
-        records.extend(advert.unique(&self.host_name.clone()));
+        records.extend(advert.unique);
         for record in &mut records {
             record.ttl = 0;
         }
@@ -589,6 +656,7 @@ impl Core {
         self.browses.push(Browse {
             id,
             heard: Vec::new(),
+            spared: Vec::new(),
             question,
             kind,
             at,
@@ -720,7 +788,7 @@ impl Core {
                 self.learn(link, from.ip(), message, now);
             }
         } else {
-            self.contest(&message, now);
+            self.contest(link.card, &message, now);
             // Answers to a simple resolver go to him alone.
             if from.port() == super::PORT {
                 self.hear(link, from.ip(), &message, now);
@@ -732,8 +800,9 @@ impl Core {
     /// Somebody else asks what we want to ask, and knows no more: the answers come to us
     /// as well (section 7.3).
     fn hear(&mut self, link: Link, from: IpAddr, message: &Message, now: u64) {
-        let mut ours = self.places.iter().flat_map(|p| &p.addresses);
-        if self.browses.is_empty() || message.truncated || ours.any(|(ip, _)| *ip == from) {
+        let mut places = self.places.iter();
+        let near = places.any(|p| p.card == link.card && p.is_near(from));
+        if self.browses.is_empty() || message.truncated || !near || self.is_us(from) {
             return;
         }
         for browse in &mut self.browses {
@@ -769,18 +838,17 @@ impl Core {
             return;
         }
         let own = self.addresses(link.card);
-        let mut all = own.clone();
-        for advert in self.adverts.iter().filter(|a| a.claim.ours()) {
-            all.extend(advert.shared());
-            all.extend(advert.unique(host));
-        }
         let mut ours = Vec::new();
         for told in records {
             if short(told) {
                 let same = |r: &&Record| r.name == told.name && r.data == told.data;
-                add(&mut ours, all.iter().filter(same).cloned());
+                add(&mut ours, own.iter().filter(same));
+                for advert in self.adverts.iter().filter(|a| a.claim.ours()) {
+                    let all = advert.shared.iter().chain(&advert.unique);
+                    add(&mut ours, all.filter(same));
+                }
             } else if from_other_card(told) && !own.iter().any(|o| o.data == told.data) {
-                add(&mut ours, own.iter().cloned());
+                add(&mut ours, own);
             }
         }
         if !ours.is_empty() {
@@ -817,10 +885,18 @@ impl Core {
         let mut new = false;
         for record in records {
             let browsed = self.browses.iter().any(|b| b.question == record.name);
-            let later = self.random(21);
-            new |= self
+            let chance = self.random(u64::MAX);
+            let learnt = self
                 .cache
-                .learn(link.card, from, record, (browsed, later), now);
+                .learn(link.card, from, record, (browsed, chance), now);
+            new |= learnt != Learnt::Nothing;
+            if learnt == Learnt::MadeRoom && self.again + AGAIN_MS <= now {
+                // Whoever had to go for false ones answers again.
+                self.again = now;
+                for browse in &mut self.browses {
+                    (browse.at, browse.interval) = (now + SECOND, SECOND);
+                }
+            }
         }
         if new {
             self.unsettled(now);
@@ -841,7 +917,7 @@ impl Core {
         let mut wants = HashMap::new();
         for (at, cached) in self.cache.iter() {
             let mut want = |name: &Name, kind| {
-                if wants.len() < MAX_MISSING && !lacks(at, name, kind) {
+                if !lacks(at, name, kind) {
                     wants.insert((at, kind, name.key()), name.clone());
                 }
             };
@@ -873,7 +949,7 @@ impl Core {
                     unicast: false,
                 },
                 at: now,
-                interval: SECOND,
+                tries: 0,
             });
         }
     }
@@ -903,15 +979,11 @@ impl Core {
         let ours = |data: &Data| self.is_our_address(data);
         let addresses = [wire::A, wire::AAAA];
         let host_lost = against(self.host_claim.phase, &self.host_name, &ours, &addresses);
-        let host = &self.host_name;
         let lost: Vec<_> = (self.adverts.iter().enumerate())
             .filter(|(_, advert)| {
                 let phase = advert.claim.phase;
-                phase != Phase::Probing(0) && records.iter().any(|r| r.name == advert.instance) && {
-                    let unique = advert.unique(host);
-                    let ours = |data: &Data| unique.iter().any(|r| r.data == *data);
-                    against(phase, &advert.instance, &ours, &[wire::SRV, wire::TXT])
-                }
+                let ours = |data: &Data| advert.unique.iter().any(|r| r.data == *data);
+                against(phase, &advert.instance, &ours, &[wire::SRV, wire::TXT])
             })
             .map(|(index, _)| index)
             .collect();
@@ -929,7 +1001,7 @@ impl Core {
                 advert.claim.phase = Phase::Probing(0);
                 advert.claim.at = now;
             } else if advert.claim.phase != Phase::Probing(0) {
-                advert.next_number();
+                advert.next_number(&self.host_name);
                 advert.claim.retry(now);
                 self.number_apart(index);
             }
@@ -941,6 +1013,7 @@ impl Core {
         let host = format!("{}-{}", self.host, self.host_number);
         self.host_name = Name::new([host.as_str(), "local"]);
         self.host_told = false;
+        self.build();
         self.host_claim.retry(now);
         for advert in &mut self.adverts {
             advert.claim.phase = Phase::Probing(0);
@@ -950,7 +1023,7 @@ impl Core {
 
     /// Two hosts probe for one name at once: the greater data wins, the other waits
     /// and then sees the winner (section 8.2).
-    fn contest(&mut self, message: &Message, now: u64) {
+    fn contest(&mut self, card: u32, message: &Message, now: u64) {
         if message.authority.is_empty() {
             return;
         }
@@ -978,22 +1051,21 @@ impl Core {
                 .authority
                 .iter()
                 .any(|r| self.is_our_address(&r.data));
-            let mut all = self.places.iter().map(|p| self.addresses(p.card));
-            if !own && all.all(|ours| !ours.is_empty() && compare(&ours)) {
-                host_lost = true;
-            }
+            host_lost = !own && compare(self.addresses(card));
         }
         let asked = |a: &Advert| message.authority.iter().any(|r| r.name == a.instance);
         let lost: Vec<_> = (self.adverts.iter())
-            .map(|a| !a.claim.ours() && asked(a) && compare(&a.unique(&self.host_name)))
+            .map(|a| !a.claim.ours() && asked(a) && compare(&a.unique))
             .collect();
         if host_lost {
             self.host_claim.phase = Phase::Probing(0);
             self.host_claim.at = now + SECOND;
+            self.host_claim.rivals += 1;
         }
         for (advert, _) in self.adverts.iter_mut().zip(lost).filter(|(_, lost)| *lost) {
             advert.claim.phase = Phase::Probing(0);
             advert.claim.at = now + SECOND;
+            advert.claim.rivals += 1;
         }
     }
 
@@ -1047,8 +1119,13 @@ impl Core {
         }
         let unique = answers.iter().all(|r| r.flush);
         if message.truncated && !probe {
-            if self.waiting.len() < MAX_WAITING {
-                let at = now + 400 + self.random(100);
+            let at = now + 400 + self.random(100);
+            let mut all = self.waiting.iter_mut();
+            let same = |w: &&mut Waiting| w.link == link && w.asker.is_some_and(|a| a.0 == from);
+            if let Some(waiting) = all.find(same) {
+                add(&mut waiting.answers, &answers);
+                add(&mut waiting.additional, &additional);
+            } else if self.waiting.len() < MAX_WAITING {
                 self.waiting.push(Waiting {
                     at,
                     link,
@@ -1056,6 +1133,9 @@ impl Core {
                     additional,
                     asker: Some((from, now + 2 * SECOND)),
                 });
+            } else {
+                // Too many at once: then without waiting for what they know.
+                self.answer_later(link, answers, additional, now);
             }
         } else if probe || (unique && message.questions.len() == 1) {
             // Who begins with a name waits only 250 ms for the one who has it.
@@ -1088,8 +1168,8 @@ impl Core {
                 });
                 self.waiting.len() - 1
             });
-        add(&mut self.waiting[index].answers, answers);
-        add(&mut self.waiting[index].additional, additional);
+        add(&mut self.waiting[index].answers, &answers);
+        add(&mut self.waiting[index].additional, &additional);
     }
 
     /// Everybody has heard it within a quarter of its life time.
@@ -1118,9 +1198,18 @@ impl Core {
 
     /// Our records that answer the questions, and those that save the next question.
     fn answers(&self, card: u32, questions: &[Question]) -> (Vec<Record>, Vec<Record>) {
-        let host = self.host_name.clone();
+        let host = &self.host_name;
+        let concerned = |a: &&Advert| {
+            let mut names = questions.iter().map(|q| &q.name);
+            a.claim.ours() && names.any(|n| n.ends_like(&a.kind) || *n == self.kinds)
+        };
+        // Most questions at home are for others.
+        if !questions.iter().any(|q| q.name == *host) && !self.adverts.iter().any(|a| concerned(&a))
+        {
+            return (Vec::new(), Vec::new());
+        }
         let addresses = self.addresses(card);
-        let kinds = kinds_of(&addresses);
+        let kinds = kinds_of(addresses);
         let (mut answers, mut additional) = (Vec::new(), Vec::new());
         let asked = |r: &Record| {
             questions
@@ -1134,40 +1223,32 @@ impl Core {
                 .any(|q| q.kind != wire::ANY && !kinds.contains(&q.kind) && q.name == *name)
         };
         let mut with_addresses = false;
-        let all_kinds = Name::new(["_services", "_dns-sd", "_udp", "local"]);
-        let concerned = |a: &&Advert| {
-            let mut names = questions.iter().map(|q| &q.name);
-            a.claim.ours() && names.any(|n| n.ends_like(&a.kind) || *n == all_kinds)
-        };
         for advert in self.adverts.iter().filter(concerned) {
-            let unique = advert.unique(&host);
-            let shared: Vec<_> = advert.shared().into_iter().filter(asked).collect();
-            let instance = shared
-                .iter()
-                .any(|r| matches!(&r.data, Data::Ptr(name) if *name == unique[0].name));
-            let direct: Vec<_> = unique.iter().filter(|r| asked(r)).cloned().collect();
-            with_addresses |= instance || !direct.is_empty();
-            if in_vain(&unique[0].name, &[wire::TXT, wire::SRV]) {
-                let nothing = nothing_but(&unique[0].name, &[wire::TXT, wire::SRV]);
-                add(&mut answers, [nothing]);
+            let unique = &advert.unique;
+            let shared = || advert.shared.iter().filter(|r| asked(r));
+            let instance =
+                shared().any(|r| matches!(&r.data, Data::Ptr(name) if *name == advert.instance));
+            with_addresses |= instance || unique.iter().any(&asked);
+            if in_vain(&advert.instance, &[wire::TXT, wire::SRV]) {
+                let nothing = nothing_but(&advert.instance, &[wire::TXT, wire::SRV]);
+                add(&mut answers, &[nothing]);
             }
             if instance {
                 add(&mut additional, unique);
             }
-            add(&mut answers, shared);
-            add(&mut answers, direct);
+            add(&mut answers, shared());
+            add(&mut answers, unique.iter().filter(|r| asked(r)));
         }
-        if in_vain(&host, &kinds) {
-            add(&mut answers, [nothing_but(&host, &kinds)]);
+        if in_vain(host, &kinds) {
+            add(&mut answers, &[nothing_but(host, &kinds)]);
         }
-        let given = addresses.iter().filter(|r| asked(r)).cloned();
         let before = answers.len();
-        add(&mut answers, given);
+        add(&mut answers, addresses.iter().filter(|r| asked(r)));
         // Who learns one address learns all, and what there is not (section 6.2).
         if with_addresses || answers.len() > before {
             add(&mut additional, addresses);
             if kinds.len() == 1 {
-                add(&mut additional, [nothing_but(&host, &kinds)]);
+                add(&mut additional, &[nothing_but(host, &kinds)]);
             }
         }
         (answers, additional)
@@ -1186,6 +1267,14 @@ impl Core {
         }
     }
 
+    /// Without what the group heard less than `gap` ago.
+    fn keep_due(&self, link: Link, records: &mut Vec<Record>, gap: u64, now: u64) {
+        keep(records, |r| {
+            let last = self.sent.get(&(link, identity(r)));
+            last.is_none_or(|(at, _)| at + gap <= now)
+        });
+    }
+
     /// To the group, but no record again within `gap` (section 6).
     fn send_answers(
         &mut self,
@@ -1196,20 +1285,15 @@ impl Core {
         now: u64,
         out: &mut Vec<Outgoing>,
     ) {
-        let sent = &mut self.sent;
-        sent.retain(|_, (at, matters)| *at + *matters > now);
-        let due = |r: &Record| {
-            let last = sent.get(&(link, identity(r)));
-            last.is_none_or(|(at, _)| at + gap <= now)
-        };
-        keep(&mut answers, due);
+        self.keep_due(link, &mut answers, gap, now);
         if answers.is_empty() {
             return;
         }
-        keep(&mut additional, due);
+        self.keep_due(link, &mut additional, gap, now);
         additional.retain(|r| !answers.contains(r));
         for record in answers.iter().chain(&additional) {
-            sent.insert((link, identity(record)), (now, quarter(record)));
+            self.sent
+                .insert((link, identity(record)), (now, quarter(record)));
         }
         self.remember(answers.iter().chain(&additional), now);
         let reply = response(answers, additional);
@@ -1245,7 +1329,8 @@ impl Core {
             additional.retain(|r| self.is_current(link.card, r));
             self.send_answers(link, answers, additional, SECOND, now, out);
         }
-        let links = self.links();
+        let over = self.farewells.iter().any(|f| f.at <= now);
+        let links = if over { self.links() } else { Vec::new() };
         for farewell in self.farewells.extract_if(.., |f| f.at <= now) {
             // Unless it is back.
             let mut names = self.adverts.iter().map(|a| &a.instance);
@@ -1267,14 +1352,23 @@ impl Core {
         self.ask(now, out);
     }
 
+    fn is_claim_due(&self, now: u64) -> bool {
+        let claims = self.adverts.iter().map(|a| &a.claim);
+        let mut wakes = claims.chain([&self.host_claim]).filter_map(Claim::wake);
+        wakes.any(|at| at <= now)
+    }
+
     fn claims(&mut self, now: u64, out: &mut Vec<Outgoing>) {
-        if self.adverts.is_empty() || self.places.is_empty() {
+        if self.adverts.is_empty() || self.places.is_empty() || !self.is_claim_due(now) {
             return;
         }
         let host = self.host_name.clone();
         let links = self.links();
         let count = links.len();
-        let addresses: Vec<_> = links.iter().map(|l| self.addresses(l.card)).collect();
+        let addresses: Vec<_> = links
+            .iter()
+            .map(|l| self.addresses(l.card).to_vec())
+            .collect();
         // One message for all that is due at the same moment.
         let mut probes: Vec<Vec<(Question, Vec<Record>)>> = vec![Vec::new(); count];
         let mut news: Vec<Vec<Record>> = vec![Vec::new(); count];
@@ -1304,7 +1398,7 @@ impl Core {
             if !step(&mut advert.claim, now) {
                 continue;
             }
-            let unique = advert.unique(&host);
+            let unique = &advert.unique;
             if advert.claim.ours() {
                 advert.told = Some(now);
             }
@@ -1312,11 +1406,20 @@ impl Core {
                 if let Phase::Probing(_) = advert.claim.phase {
                     probes[i].push((question(&unique[0].name), unique.to_vec()));
                 } else {
-                    add(&mut news[i], advert.shared());
-                    add(&mut news[i], unique.iter().cloned());
-                    add(&mut news[i], addresses.iter().cloned());
+                    if advert.only_txt {
+                        let is_txt = |r: &&Record| matches!(r.data, Data::Txt(_));
+                        add(&mut news[i], unique.iter().filter(is_txt));
+                        continue;
+                    }
+                    add(&mut news[i], &advert.shared);
+                    add(&mut news[i], unique);
+                    add(&mut news[i], addresses);
                 }
             }
+            advert.only_txt &= advert.claim.phase != Phase::Settled;
+        }
+        for (link, news) in links.iter().zip(&mut news) {
+            self.keep_due(*link, news, SECOND, now);
         }
         let said = probes.iter().flatten().flat_map(|(_, records)| records);
         let said: Vec<_> = said.chain(news.iter().flatten()).cloned().collect();
@@ -1338,39 +1441,49 @@ impl Core {
     }
 
     fn ask(&mut self, now: u64, out: &mut Vec<Outgoing>) {
-        let (second, count) = &mut self.asked;
+        let chance = self.random(u64::MAX);
+        let (second, old, missing) = &mut self.asked;
         if *second != now / SECOND {
-            (*second, *count) = (now / SECOND, 0);
+            (*second, *old, *missing) = (now / SECOND, 0, 0);
         }
         let next = (*second + 1) * SECOND;
-        let mut may = || {
+        let may = |count: &mut usize| {
             *count += 1;
             *count <= MAX_ASKED
         };
-        // First those that were complete already. One that has no place is asked for the next
-        // time, or ends.
         let mut due = self.cache.refresh(now);
-        due.retain(|_| may());
-        for missing in self.missing.iter_mut().filter(|m| m.at <= now) {
-            if may() {
-                due.push((missing.card, missing.question.clone()));
-                missing.at = now + missing.interval;
-                missing.interval = (missing.interval * 2).min(HOUR);
+        if due.len() > MAX_ASKED {
+            // By chance, so that it is not always the same ones that have to wait.
+            let start = chance as usize % due.len();
+            due.rotate_left(start);
+        }
+        due.retain(|_| may(old));
+        for lack in self.missing.iter_mut().filter(|m| m.at <= now) {
+            if lack.tries >= TRIES {
+                lack.at = u64::MAX;
+            } else if may(missing) {
+                due.push((lack.card, lack.question.clone()));
+                lack.at = now + (SECOND << lack.tries);
+                lack.tries += 1;
             } else {
-                missing.at = next;
+                lack.at = next;
             }
+        }
+        if due.is_empty() && !self.browses.iter().any(|b| b.at <= now) {
+            return;
         }
         for link in self.links() {
             let mut questions: Vec<Question> = Vec::new();
             let mut known = Vec::new();
-            for browse in self.browses.iter().filter(|b| b.at <= now) {
-                if browse
-                    .heard
-                    .iter()
-                    .any(|(of, at)| *of == link && at + SECOND > now)
+            for browse in self.browses.iter_mut().filter(|b| b.at <= now) {
+                let mut heard = browse.heard.iter();
+                if heard.any(|(of, at)| *of == link && at + SECOND > now)
+                    && !browse.spared.contains(&link)
                 {
+                    browse.spared.push(link);
                     continue;
                 }
+                browse.spared.retain(|of| *of != link);
                 questions.push(Question {
                     name: browse.question.clone(),
                     kind: wire::PTR,
@@ -1433,7 +1546,12 @@ impl Core {
             .into_iter()
             .flatten()
             .chain(self.browses.iter().map(|b| b.at))
-            .chain(self.missing.iter().map(|m| m.at))
+            .chain(
+                self.missing
+                    .iter()
+                    .map(|m| m.at)
+                    .filter(|at| *at != u64::MAX),
+            )
             .chain(self.waiting.iter().map(|w| w.at))
             .chain(self.settle_at)
             .chain(self.farewells.iter().map(|f| f.at))
@@ -1450,7 +1568,10 @@ fn step(claim: &mut Claim, now: u64) -> bool {
     (claim.phase, claim.at) = match claim.phase {
         Phase::Probing(sent) if sent < PROBES => (Phase::Probing(sent + 1), now + PROBE_MS),
         Phase::Probing(_) | Phase::Announcing(0) => (Phase::Announcing(1), now + SECOND),
-        _ => (Phase::Settled, now),
+        _ => {
+            (claim.conflicts, claim.rivals) = (0, 0);
+            (Phase::Settled, now)
+        }
     };
     true
 }
@@ -1475,10 +1596,10 @@ fn forget_known(answers: &mut Vec<Record>, known: &[Record]) {
 }
 
 /// Each record once.
-fn add(to: &mut Vec<Record>, records: impl IntoIterator<Item = Record>) {
+fn add<'a>(to: &mut Vec<Record>, records: impl IntoIterator<Item = &'a Record>) {
     for record in records {
-        if !to.contains(&record) {
-            to.push(record);
+        if !to.contains(record) {
+            to.push(record.clone());
         }
     }
 }

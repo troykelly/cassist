@@ -54,6 +54,8 @@ pub enum Problem {
     NoInterface,
     /// Somebody else has the name, so ours got a number.
     NameTaken,
+    /// Others claim the name again and again, so nobody can see this entry.
+    NameDisputed,
 }
 
 /// One entry as others see it.
@@ -128,7 +130,9 @@ impl Visibility {
 
     /// See [`DnsSd::set_cards`].
     pub fn set_cards(&mut self, cards: Vec<Card>) -> io::Result<Receiver<()>> {
-        let seen = cards.iter().map(|c| (c.index, c.addresses.clone()));
+        let usable = |c: &&Card| (c.v4.is_some() || c.v6.is_some()) && !c.addresses.is_empty();
+        let seen = cards.iter().filter(usable);
+        let seen = seen.map(|c| (c.index, c.addresses.clone()));
         let seen = seen.collect();
         let done = self.dns.set_cards(cards)?;
         self.cards = seen;
@@ -255,7 +259,10 @@ impl Visibility {
             .filter(|gone| entry.told.is_none() && *gone < FORGOTTEN_AFTER);
         let (state, problem) = match (&entry.told, &name) {
             (Some(_), _) if self.cards.is_empty() => (State::Checking, Some(Problem::NoInterface)),
-            (Some(_), None) => (State::Checking, None),
+            (Some(told), None) => {
+                let disputed = told.advert.is_disputed();
+                (State::Checking, disputed.then_some(Problem::NameDisputed))
+            }
             (Some(_), Some(name)) => {
                 let taken = *name != crate::dns_sd::composed(&entry.service.name);
                 (State::Visible, taken.then_some(Problem::NameTaken))
@@ -283,12 +290,16 @@ impl Visibility {
 mod tests {
     use super::*;
 
-    /// A card without sockets: names become certain, and nothing goes to any network.
+    /// A card whose sockets lead nowhere: names become certain, and nothing goes to any
+    /// network.
     fn card() -> Card {
+        let socket = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (receive, send, nobody) = (socket(), socket(), socket());
+        send.connect(nobody.local_addr().unwrap()).unwrap();
         Card {
             index: 7,
             addresses: vec![(IpAddr::from([192, 0, 2, 1]), 24)],
-            v4: None,
+            v4: Some(crate::dns_sd::Pair { receive, send }),
             v6: None,
         }
     }

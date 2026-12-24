@@ -9,6 +9,7 @@ fn place(card: u32, last: u8) -> Place {
         v4: true,
         v6: false,
         addresses: vec![(IpAddr::from([192, 0, 2, last]), 24)],
+        sources: Vec::new(),
     }
 }
 
@@ -215,6 +216,9 @@ fn long_names_stay_within_a_label() {
         claim: Claim::new(0),
         told: None,
         changed: None,
+        only_txt: false,
+        shared: Vec::new(),
+        unique: Vec::new(),
     };
     assert!(advert.label().len() <= 63 && advert.label().ends_with(" (12)"));
     advert.number = 1;
@@ -271,7 +275,8 @@ fn hostile_messages_do_no_harm() {
         lan.cores[0].receive(LINK, from, message, now, &mut out);
         lan.cores[0].poll(now, &mut out);
         sent += out.len();
-        assert!(lan.cores[0].missing.len() <= MAX_MISSING);
+        // Two or three for each pointer of one sender.
+        assert!(lan.cores[0].missing.len() <= 3 * 1_024);
     }
     assert!(lan.cores[0].cache.len() <= 1_024);
     assert!(sent < 3_000, "{sent}");
@@ -1203,4 +1208,291 @@ fn asking_again_tells_what_is_known() {
     assert!(out
         .iter()
         .all(|o| o.message.questions.iter().all(|q| q.kind != wire::NSEC)));
+}
+
+/// Many forged senders fill the memory. The honest one is found again at the latest a
+/// minute after they stop, not a day later.
+#[test]
+fn forged_senders_cannot_hide_others_for_long() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    let mut out = drain(&mut core, 1_000);
+    for i in 0..6_000_u32 {
+        let name = format!("false{i}");
+        let from = SocketAddr::from(([10, 0, (i / 250) as u8, (i % 250) as u8], 5353));
+        let now = 1_000 + u64::from(i) / 2;
+        core.receive(LINK, from, offer(&name, false, 86_400), now, &mut out);
+        if core.wake().is_some_and(|at| at <= now) {
+            core.poll(now, &mut out);
+        }
+    }
+    assert!(core.cache.len() <= 4_096);
+    // The honest one answers whenever we ask for the list.
+    let kind = service_name("_rtsp._tcp");
+    let mut found_at = None;
+    let mut asked = 0;
+    while let Some(at) = core.wake().filter(|at| *at < 200_000) {
+        let mut out = Vec::new();
+        core.poll(at, &mut out);
+        let lists = |o: &Outgoing| o.message.questions.iter().any(|q| q.name == kind);
+        if out.iter().any(lists) {
+            asked += 1;
+            core.receive(
+                LINK,
+                neighbour(8, 5353),
+                offer("honest", false, 4_500),
+                at + 1,
+                &mut out,
+            );
+        }
+        if found_at.is_none() && core.found(browse).iter().any(|f| f.name == "honest") {
+            found_at = Some(at);
+        }
+    }
+    println!("found at {found_at:?} after {asked} questions");
+    assert!(found_at.is_some_and(|at| at < 65_000));
+    // Nobody stays longer than the RFC recommends.
+    let last = core.cache.iter().map(|(_, c)| c.expires).max().unwrap();
+    assert!(last <= 200_000 + 4_500_000);
+}
+
+#[test]
+fn names_without_details_do_not_stop_the_questions_for_others() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let mut out = drain(&mut core, 1_000);
+    let pointer = |name: &str| {
+        let mut message = offer(name, false, 4_500);
+        message.answers.truncate(1);
+        message
+    };
+    for i in 0..400 {
+        core.receive(
+            LINK,
+            neighbour(66, 5353),
+            pointer(&format!("n{i}")),
+            1_000,
+            &mut out,
+        );
+    }
+    core.receive(LINK, neighbour(8, 5353), pointer("honest"), 1_000, &mut out);
+    let out = drain(&mut core, 30_000);
+    let honest = service_name("_rtsp._tcp").under(&["honest"]);
+    let asks = |o: &Outgoing| o.message.questions.iter().any(|q| q.name == honest);
+    assert!(out.iter().any(asks));
+    // What never gets an answer is not asked for without end.
+    assert_eq!(core.missing.len(), 802);
+    // 802 questions, 100 a second, seven times each with growing pauses: over in minutes.
+    drain(&mut core, 600_000);
+    let quiet = drain(&mut core, 7_000_000);
+    let mut questions = quiet.iter().flat_map(|o| &o.message.questions);
+    assert!(questions.all(|q| q.kind == wire::PTR));
+}
+
+/// Somebody who always asks just before us cannot silence our search.
+#[test]
+fn others_never_spare_us_two_questions_in_a_row() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let mut ours = 0;
+    while let Some(at) = core.wake().filter(|at| *at < 600_000) {
+        let query = ask(service_name("_rtsp._tcp"), wire::PTR);
+        let mut out = Vec::new();
+        core.receive(
+            LINK,
+            neighbour(9, 5353),
+            query,
+            at.saturating_sub(5),
+            &mut out,
+        );
+        core.poll(at, &mut out);
+        ours += out.len();
+    }
+    assert!((4..=6).contains(&ours), "{ours}");
+}
+
+/// Our own question comes back from the address that we send from, which need not be one
+/// that we tell.
+#[test]
+fn our_own_question_is_not_that_of_somebody_else() {
+    let v6 = Link { card: 1, v6: true };
+    let from = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 7);
+    let mut card = place(1, 1);
+    (card.v6, card.sources) = (true, vec![from.into()]);
+    let mut core = Core::new("a".into(), 5);
+    core.set_places(vec![card], 0, &mut Vec::new());
+    core.browse("_rtsp._tcp", None, 0);
+    let mut times = Vec::new();
+    while let Some(at) = core.wake().filter(|at| *at < 10_000) {
+        let mut out = Vec::new();
+        core.poll(at, &mut out);
+        for sent in out.iter().filter(|o| o.link == v6) {
+            times.push(at);
+            let back = SocketAddr::from((from, 5353));
+            core.receive(v6, back, sent.message.clone(), at + 1, &mut Vec::new());
+        }
+    }
+    assert_eq!(times.len(), 4, "{times:?}");
+}
+
+/// Section 6: also an announcement does not repeat what was said a moment ago. A change of
+/// the details tells only those.
+#[test]
+fn announcements_do_not_repeat_what_was_just_said() {
+    let mut lan = at_rest();
+    let mut said: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut now = 10_000;
+    for i in 0..40 {
+        let mut out = Vec::new();
+        let query = ask(service_name("_rtsp._tcp"), wire::PTR);
+        lan.cores[0].receive(LINK, neighbour(9, 5353), query, now, &mut out);
+        lan.cores[0].set_txt(1, vec![("n".into(), i.to_string())], now + 30);
+        while let Some(at) = lan.cores[0].wake().filter(|at| *at < now + 450) {
+            let at = at.max(now + 30);
+            lan.cores[0].poll(at, &mut out);
+            for record in out.drain(..).flat_map(|o| records(&[o])) {
+                let key = identity(&record);
+                let last = said.iter().rev().find(|(_, k)| *k == key);
+                assert!(
+                    last.is_none_or(|(before, _)| before + SECOND <= at),
+                    "{record:?}"
+                );
+                said.push((at, key));
+            }
+        }
+        now += 450;
+    }
+    let mut lan = at_rest();
+    lan.cores[0].set_txt(1, vec![("n".into(), "1".into())], 20_000);
+    let out = drain(&mut lan.cores[0], 30_000);
+    assert_eq!(out.len(), 2);
+    assert!(records(&out).iter().all(|r| matches!(r.data, Data::Txt(_))));
+}
+
+/// One asker with many questions does not take the place of all others.
+#[test]
+fn many_long_questions_do_not_silence_us() {
+    let mut lan = at_rest();
+    let mut query = ask(service_name("_rtsp._tcp"), wire::PTR);
+    query.truncated = true;
+    let mut out = Vec::new();
+    for _ in 0..200 {
+        lan.cores[0].receive(LINK, neighbour(66, 5353), query.clone(), 7_000, &mut out);
+    }
+    assert_eq!(lan.cores[0].waiting.len(), 1);
+    for i in 0..250 {
+        lan.cores[0].receive(LINK, neighbour(i, 5353), query.clone(), 7_000, &mut out);
+    }
+    assert!(lan.cores[0].waiting.len() <= MAX_WAITING + 1);
+    lan.cores[0].poll(7_130, &mut out);
+    assert_eq!(out.len(), 1, "the others get their answer without the wait");
+}
+
+#[test]
+fn what_was_sent_is_not_remembered_for_ever() {
+    let mut lan = at_rest();
+    for i in 0..3_000_u64 {
+        let now = 10_000 + i * 6_100;
+        lan.cores[0].set_txt(1, vec![("n".into(), i.to_string())], now);
+        drain(&mut lan.cores[0], now + 6_000);
+    }
+    assert!(lan.cores[0].sent.len() < 500, "{}", lan.cores[0].sent.len());
+    assert!(lan.cores[0].said.len() < 50, "{}", lan.cores[0].said.len());
+}
+
+/// A service that points at itself must not keep itself alive.
+#[test]
+fn nothing_stays_after_the_last_search() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    let instance = service_name("_rtsp._tcp").under(&["x"]);
+    let mut message = offer("x", false, 4_500);
+    if let Data::Srv { target, .. } = &mut message.answers[1].data {
+        *target = instance.clone();
+    }
+    core.receive(LINK, neighbour(8, 5353), message, 100, &mut Vec::new());
+    drain(&mut core, 1_000);
+    core.stop(browse);
+    assert_eq!(core.cache.len(), 0);
+    assert!(drain(&mut core, 100_000_000).is_empty());
+}
+
+#[test]
+fn a_card_that_cannot_tell_anything_is_not_used() {
+    let mut silent = place(1, 1);
+    silent.v4 = false;
+    let mut empty = place(2, 1);
+    empty.addresses.clear();
+    let mut core = Core::new("a".into(), 5);
+    core.set_places(vec![silent, empty], 0, &mut Vec::new());
+    core.advertise(service("x", 9), 0);
+    assert!(drain(&mut core, 10_000).is_empty());
+    assert_eq!(core.advertised(1), None);
+}
+
+/// Section 8.1 slows down after many conflicts at once, not after many in a year. And if a
+/// name never gets free, that is said.
+#[test]
+fn rivals_are_counted_until_the_name_is_ours() {
+    let mut core = core("a", 1, 5);
+    core.advertise(service("x", 9), 0);
+    let mut now = 5_000;
+    drain(&mut core, now);
+    for _ in 0..30 {
+        let Some(name) = core.advertised(1) else {
+            panic!("no name at {now}")
+        };
+        let foreign = |name: &str| {
+            let mut message = offer(name, false, 120);
+            message.answers.remove(0);
+            message
+        };
+        core.receive(
+            LINK,
+            neighbour(66, 5353),
+            foreign(&name),
+            now,
+            &mut Vec::new(),
+        );
+        drain(&mut core, now + 10);
+        core.receive(
+            LINK,
+            neighbour(66, 5353),
+            foreign(&name),
+            now + 20,
+            &mut Vec::new(),
+        );
+        now += 3_000;
+        drain(&mut core, now);
+        assert!(!core.disputed(1));
+    }
+    // Somebody greater claims it at each of our checks.
+    let mut rival = Message::default();
+    for i in 0..40 {
+        core.set_places(vec![place(1, 1)], now, &mut Vec::new());
+        now += 260;
+        drain(&mut core, now);
+        rival.authority = core.adverts[0].unique.clone();
+        rival.authority[0].data = Data::Srv {
+            priority: 9,
+            weight: 9,
+            port: 9 + i,
+            target: Name::new(["z", "local"]),
+        };
+        rival.questions = vec![Question {
+            name: core.adverts[0].instance.clone(),
+            kind: wire::ANY,
+            unicast: false,
+        }];
+        core.receive(
+            LINK,
+            neighbour(66, 5353),
+            rival.clone(),
+            now,
+            &mut Vec::new(),
+        );
+    }
+    assert_eq!((core.advertised(1), core.disputed(1)), (None, true));
+    drain(&mut core, now + 10_000);
+    assert!(core.advertised(1).is_some() && !core.disputed(1));
 }

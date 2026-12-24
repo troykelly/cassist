@@ -15,6 +15,8 @@ const REFRESHES: u64 = 4;
 /// Records with a shorter life are not asked for again. The RFC recommends 120 seconds,
 /// and very short lives would make us ask without end.
 const SHORTEST: u64 = 30 * SECOND;
+/// The longest life that the RFC recommends. False records must not stay for a day.
+const LONGEST: u32 = 4_500;
 
 /// The card and [`Name::key`].
 type Key = (u32, Vec<u8>);
@@ -43,7 +45,8 @@ impl Cached {
         self.refresh_at().min(self.expires)
     }
 
-    /// The name that this leads to. It is kept only as long as something leads to it.
+    /// The name that this leads to. Details are kept only while a pointer leads to them, and
+    /// addresses while a server does, so nothing can keep itself.
     fn target(&self) -> Option<&Name> {
         match &self.record.data {
             Data::Ptr(name) | Data::Srv { target: name, .. } => Some(name),
@@ -61,17 +64,50 @@ impl Cached {
     }
 }
 
+/// How many pointers and how many servers lead to a name.
+#[derive(Clone, Copy, Default)]
+struct Ways {
+    pointers: usize,
+    servers: usize,
+}
+
+impl Ways {
+    fn of(&mut self, data: &Data) -> &mut usize {
+        match data {
+            Data::Ptr(_) => &mut self.pointers,
+            _ => &mut self.servers,
+        }
+    }
+
+    fn lead_to(self, data: &Data) -> bool {
+        match data {
+            Data::Srv { .. } | Data::Txt(_) => self.pointers > 0,
+            Data::A(_) | Data::Aaaa(_) => self.servers > 0,
+            Data::Nsec(..) => self.pointers + self.servers > 0,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Use {
     records: usize,
     bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Learnt {
+    /// Known already, unwanted, or no place for this sender.
+    Nothing,
+    New,
+    /// It was full, and others had to go.
+    MadeRoom,
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     names: HashMap<Key, Vec<Cached>>,
-    /// How many records lead to a name.
-    targets: HashMap<Key, usize>,
+    targets: HashMap<Key, Ways>,
     all: Use,
     each: HashMap<IpAddr, Use>,
     /// Nothing is due before this. It can be too early, never too late.
@@ -119,16 +155,15 @@ impl Cache {
         }
     }
 
-    /// `browsed`: somebody asked for exactly this name. `later`: 0 to 20, by chance.
-    /// `true` if it was not known before.
+    /// `browsed`: somebody asked for exactly this name. `chance`: any number.
     pub fn learn(
         &mut self,
         card: u32,
         from: IpAddr,
         record: Record,
-        (browsed, later): (bool, u64),
+        (browsed, chance): (bool, u64),
         now: u64,
-    ) -> bool {
+    ) -> Learnt {
         let key = (card, record.name.key());
         let known = self
             .names
@@ -140,59 +175,77 @@ impl Cache {
                 old.refreshed = REFRESHES;
                 self.soon(now + SECOND);
             }
-            return false;
+            return Learnt::Nothing;
         }
         // Nobody needs to be asked again whether something does not exist.
         let once = record.ttl < (SHORTEST / SECOND) as u32 || matches!(record.data, Data::Nsec(..));
         let refreshed = if once { REFRESHES } else { 0 };
-        // A day at most: a broken sender must not stay for years.
-        let expires = now + u64::from(record.ttl.min(86_400)) * SECOND;
+        let expires = now + u64::from(record.ttl.min(LONGEST)) * SECOND;
         if let Some(old) = known {
             (old.received, old.expires, old.refreshed) = (now, expires, refreshed);
             let due = old.due();
             self.soon(due);
-            return false;
+            return Learnt::Nothing;
         }
         let wanted = match &record.data {
             Data::Ptr(_) => browsed,
-            Data::Other(..) => false,
-            _ => self.targets.contains_key(&key),
+            data => self.targets.get(&key).is_some_and(|w| w.lead_to(data)),
         };
         if !wanted {
-            return false;
+            return Learnt::Nothing;
         }
         let new = Cached {
             record,
             received: now,
             expires,
             refreshed,
-            later,
+            later: chance % 21,
             from,
         };
         let size = new.size();
         let each = self.each.get(&from).copied().unwrap_or_default();
-        if self.all.records >= MAX_RECORDS
-            || self.all.bytes + size > MAX_BYTES
-            || each.records >= MAX_RECORDS_EACH
-            || each.bytes + size > MAX_BYTES_EACH
-        {
-            return false;
+        if each.records >= MAX_RECORDS_EACH || each.bytes + size > MAX_BYTES_EACH {
+            return Learnt::Nothing;
+        }
+        let full = |all: Use| all.records >= MAX_RECORDS || all.bytes + size > MAX_BYTES;
+        let made_room = full(self.all);
+        if made_room {
+            // An eighth, by chance: whoever fills it cannot choose who has to go.
+            let mut chance = chance | 1;
+            self.remove(|c| {
+                chance ^= chance << 13;
+                chance ^= chance >> 7;
+                chance ^= chance << 17;
+                matches!(c.record.data, Data::Ptr(_)) && chance % 8 == 0
+            });
+            let wanted = browsed || {
+                let ways = self.targets.get(&key);
+                ways.is_some_and(|w| w.lead_to(&new.record.data))
+            };
+            if full(self.all) || !wanted {
+                return Learnt::MadeRoom;
+            }
         }
         for used in [&mut self.all, self.each.entry(from).or_default()] {
             used.records += 1;
             used.bytes += size;
         }
         if let Some(target) = new.target() {
-            *self.targets.entry((card, target.key())).or_default() += 1;
+            let ways = self.targets.entry((card, target.key())).or_default();
+            *ways.of(&new.record.data) += 1;
         }
         self.soon(new.due());
         self.names.entry(key).or_default().push(new);
-        true
+        if made_room {
+            Learnt::MadeRoom
+        } else {
+            Learnt::New
+        }
     }
 
     /// Without `gone`, and without what nothing leads to any more. `true` if that changed
     /// something.
-    fn remove(&mut self, gone: impl Fn(&Cached) -> bool) -> bool {
+    fn remove(&mut self, mut gone: impl FnMut(&Cached) -> bool) -> bool {
         let mut removed = Vec::new();
         for ((card, _), list) in &mut self.names {
             let old = list.extract_if(.., |c| gone(c));
@@ -212,15 +265,18 @@ impl Cache {
             }
             let Some(target) = old.target() else { continue };
             let key = (card, target.key());
-            if let Some(count) = self.targets.get_mut(&key) {
-                *count -= 1;
-                if *count > 0 {
-                    continue;
-                }
+            let Some(ways) = self.targets.get_mut(&key) else {
+                continue;
+            };
+            *ways.of(&old.record.data) -= 1;
+            let left = *ways;
+            if left.pointers + left.servers == 0 {
                 self.targets.remove(&key);
             }
             if let Some(list) = self.names.get_mut(&key) {
-                let old = list.extract_if(.., |c| !matches!(c.record.data, Data::Ptr(_)));
+                let old = list.extract_if(.., |c| {
+                    !matches!(c.record.data, Data::Ptr(_)) && !left.lead_to(&c.record.data)
+                });
                 removed.extend(old.map(|c| (card, c)));
             }
         }
