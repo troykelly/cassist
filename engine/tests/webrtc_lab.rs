@@ -30,6 +30,20 @@ fn tone(first: u64) -> [f32; BLOCK * 2] {
     })
 }
 
+/// Every second a rising tone of 20 ms, 500 to 8000 Hz, which is found again by its shape.
+fn chirp(first: u64) -> [f32; BLOCK * 2] {
+    std::array::from_fn(|index| {
+        let frame = (first + index as u64 / 2) % 48_000;
+        if frame >= 960 {
+            return 0.0;
+        }
+        let time = frame as f64 / 48_000.0;
+        let turns = 500.0 * time + 7_500.0 / 0.02 * time * time / 2.0;
+        let edge = (std::f64::consts::PI * frame as f64 / 960.0).sin();
+        ((turns * std::f64::consts::TAU).sin() * edge * 0.5) as f32
+    })
+}
+
 fn drain(input: &mut dyn Input, sound: &mut Vec<u8>, notes: &mut Vec<serde_json::Value>) {
     let mut buffer = [0.0; 1_920];
     loop {
@@ -83,6 +97,7 @@ fn serves_the_lab() {
     let mut output = registry
         .open_output("webrtc", &settings("WEBRTC_LAB_WHEP"), format)
         .unwrap();
+    let has_chirps = env::var("WEBRTC_LAB_CHIRPS").is_ok();
     fs::write(format!("{folder}/ready"), "").unwrap();
 
     let start = now_ns() + output.stream.lead_ns();
@@ -104,6 +119,11 @@ fn serves_the_lab() {
                 reference_ns: None,
                 bus: None,
             };
+            if has_chirps {
+                let line = json!({"first": first, "due_ns": due_ns});
+                fs::write(format!("{folder}/line.new"), line.to_string()).unwrap();
+                fs::rename(format!("{folder}/line.new"), format!("{folder}/line.json")).unwrap();
+            }
             assert!(output.stream.begin(line));
         }
         ran = runs;
@@ -111,7 +131,11 @@ fn serves_the_lab() {
             let given = output.stream.write(Block {
                 first,
                 due: RawTime::from_ns(due_ns),
-                samples: Samples::Pcm(&tone(first)),
+                samples: Samples::Pcm(&if has_chirps {
+                    chirp(first)
+                } else {
+                    tone(first)
+                }),
             });
             refused += usize::from(!given);
         }

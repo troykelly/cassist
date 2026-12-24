@@ -1,0 +1,120 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Two ways to keep a browser in time: "own" plays the packets on our timeline, "buffer" asks the
+     browser for a fixed buffer. Reports where each chirp was, not a judgement. -->
+<meta charset="utf-8">
+<title>WebRTC sync lab</title>
+<script>
+'use strict';
+const settings = JSON.parse(decodeURIComponent(location.hash.slice(1)));
+const report = {agent: navigator.userAgent, ways: {}, outputs: [], clocks: [], notes: []};
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const RATE = 48000;
+
+// The engine's clock against performance.now(), in ms, with hard limits on both sides.
+const clock = {lower: -Infinity, upper: Infinity, at: 0,
+  async ask() {
+    const asked = performance.now();
+    const {received, answered} = await (await fetch('/time', {cache: 'no-store'})).json();
+    const heard = performance.now();
+    // Two clocks differ by at most 0.05 % here.
+    const loose = (heard - this.at) * 0.0005;
+    this.lower = Math.max(this.lower - loose, answered - heard);
+    this.upper = Math.min(this.upper + loose, received - asked);
+    if (this.lower > this.upper) { report.notes.push('clock contradicted'); this.lower = answered - heard; this.upper = received - asked; }
+    this.at = heard;
+    report.clocks.push([heard, this.lower, this.upper]);
+  },
+  offset() { return (this.lower + this.upper) / 2; },
+};
+
+async function connect(peer, relay) {
+  const offer = await peer.createOffer();
+  offer.sdp = offer.sdp.replace('useinbandfec=1', 'useinbandfec=1;stereo=1');
+  await peer.setLocalDescription(offer);
+  const reply = await fetch(settings.whep, {method: 'POST', body: peer.localDescription.sdp,
+    headers: {'Content-Type': 'application/sdp', Authorization: `Bearer ${settings.token}`}});
+  if (reply.status !== 201) throw new Error(`${reply.status}`);
+  let answer = await reply.text();
+  if (relay) answer = answer.replace(/(a=candidate:.* udp \d+ [\d.]+ )\d+/g, `$1${relay}`);
+  await peer.setRemoteDescription({type: 'answer', sdp: answer});
+}
+
+function listen(context, sides, way) {
+  const kept = report.ways[way] = {chirps: []};
+  const player = new AudioWorkletNode(context, 'player', {numberOfInputs: 1, outputChannelCount: [2],
+    processorOptions: {way, listens: !settings.quiet}});
+  const splitter = new ChannelSplitterNode(context, {numberOfOutputs: 2});
+  player.connect(splitter).connect(sides, 0, way === 'own' ? 0 : 1);
+  player.port.onmessage = ({data}) => {
+    if (data.chirp) kept.chirps.push(data.chirp);
+    if (data.state) kept.state = data.state;
+  };
+  const peer = new RTCPeerConnection();
+  let worker;
+  const {receiver} = peer.addTransceiver('audio', {direction: 'recvonly'});
+  if (way === 'own') {
+    worker = new Worker('/decoder.js');
+    worker.onmessage = ({data}) => { if (data.note) report.notes.push(data.note); if (data.counts) kept.decoder = data.counts; };
+    const channel = new MessageChannel();
+    worker.postMessage({port: channel.port1}, [channel.port1]);
+    player.port.postMessage({port: channel.port2}, [channel.port2]);
+    receiver.transform = new RTCRtpScriptTransform(worker, {});
+  } else {
+    receiver.jitterBufferTarget = settings.target;
+    peer.ontrack = async ({track, streams}) => {
+      const stream = streams[0] ?? new MediaStream([track]);
+      const element = new Audio();
+      element.srcObject = stream; element.muted = true;
+      await element.play();
+      context.createMediaStreamSource(stream).connect(player);
+    };
+  }
+  return {way, peer, player, worker};
+}
+
+async function main() {
+  const context = new AudioContext({sampleRate: RATE, latencyHint: settings.hint ?? 'playback'});
+  await context.audioWorklet.addModule('/worklet.js');
+  await context.resume();
+  for (let i = 0; i < 10; i++) await clock.ask();
+  // Each way has a side of its own, so both have the same computer, the same loss and the same output.
+  const ways = settings.way === 'both' ? ['own', 'buffer'] : [settings.way];
+  const sides = new ChannelMergerNode(context, {numberOfInputs: 2});
+  sides.connect(context.destination);
+  const all = ways.map(way => listen(context, sides, way));
+  for (const {way, peer} of all) await connect(peer, settings.relays?.[way]);
+  let line;
+  while (!line?.due_ns) { await wait(50); line = await (await fetch('/line')).json(); }
+  report.line = line;
+  // What the browser says about its output jumps by many ms on a busy computer, while the sound itself
+  // runs evenly. So the middle of the last 5 seconds counts, not the last word.
+  const said = [];
+  const end = performance.now() + settings.seconds * 1000;
+  for (let turn = 0; performance.now() < end; turn++) {
+    if (turn % 2 === 0) await clock.ask();
+    const {contextTime, performanceTime} = context.getOutputTimestamp();
+    // Of the frame that is heard at this moment, by what the browser says.
+    const engine = performanceTime + clock.offset();
+    report.outputs.push([contextTime * RATE, engine, context.outputLatency, performance.now() + clock.offset(), context.currentTime * RATE]);
+    // Opus gives the sound 312 frames late, and time stamp 0 is the first frame of the line.
+    if (performanceTime > 0) said.push(engine - contextTime * 1000);
+    if (said.length > 50) said.shift();
+    if (said.length >= 10) {
+      const middle = said.toSorted((a, b) => a - b)[said.length >> 1];
+      const frame = (contextTime * 1000 + middle - line.due_ns / 1e6) * RATE / 1000 + 312;
+      for (const {player} of all) player.port.postMessage({at: contextTime * RATE, frame});
+    }
+    await wait(100);
+  }
+  for (const {player, worker} of all) { player.port.postMessage({done: true}); worker?.postMessage({done: true}); }
+  await wait(300);
+  for (const {way, peer} of all) {
+    report.ways[way].rtp = [...(await peer.getStats()).values()].find(one => one.type === 'inbound-rtp');
+    peer.close();
+  }
+  report.hidden = document.hidden;
+}
+main().catch(error => { report.error = String(error.stack ?? error); })
+  .then(() => fetch('/report', {method: 'POST', body: JSON.stringify(report)}));
+</script>
