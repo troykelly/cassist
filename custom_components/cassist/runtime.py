@@ -588,7 +588,7 @@ async def async_setup_player(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, entry.unique_id)}, manufacturer="Cassist",
         name=entry.title, configuration_url=stored.address,
     ).id
-    _drop_old_entities(hass, entry)
+    _drop_old_entities(hass, entry, runtime.device)
     # If the browser goes away, Core cancels the setup of a new entry. Loading
     # must not be cut off then: Core remembers a component whose own loading
     # was cancelled as broken, for all integrations, until it restarts. So both
@@ -608,17 +608,19 @@ async def async_setup_player(
     return ENTRY_SUCCESS
 
 
-def _drop_old_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
+def _drop_old_entities(hass: HomeAssistant, entry: ConfigEntry, device: str) -> None:
     """Remove the entities of the one player that Cassist had before it had rooms.
 
-    Nothing would ever give them a state again. Only these three, and only of this entry.
+    Nothing would ever give them a state again. Only these three, only of this entry, and
+    never one that belongs to the device of a room.
     """
     registry = er.async_get(hass)
     for platform, key in (
         (Platform.MEDIA_PLAYER, "player"), (Platform.BUTTON, "cancel_copy"), (Platform.SENSOR, "approval_ends"),
     ):
         entity_id = registry.async_get_entity_id(platform, DOMAIN, f"{entry.unique_id}_{key}")
-        if entity_id is not None and registry.async_get(entity_id).config_entry_id == entry.entry_id:
+        old = registry.async_get(entity_id) if entity_id else None
+        if old is not None and old.config_entry_id == entry.entry_id and old.device_id in (None, device):
             registry.async_remove(entity_id)
 
 

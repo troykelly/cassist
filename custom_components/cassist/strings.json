@@ -253,7 +253,10 @@
           "computer_late": "The computer that plays is too slow now",
           "clock_unsteady": "The timing of this speaker is unsteady",
           "no_network": "The computer that plays is not connected",
-          "checking": "Not sure, checking"
+          "checking": "Not sure, checking",
+          "nobody_receives": "Nobody receives this sound now",
+          "check_settings": "Check this speaker on Cassist's web page",
+          "wrong_sound": "Cannot play this sound. Choose another"
         }
       }
     },

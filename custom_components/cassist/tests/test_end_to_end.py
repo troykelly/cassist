@@ -313,6 +313,13 @@ class EndToEndTest(WholeCase):
         kept = {one.entity_id for one in er.async_entries_for_config_entry(registry, entry.entry_id)}
         for platform, key in (("media_player", "player"), ("button", "cancel_copy"), ("sensor", "approval_ends")):
             registry.async_get_or_create(platform, DOMAIN, f"{entry.unique_id}_{key}", config_entry=entry)
+        # A room of the engine may have such an ID as well. It has a device of its own.
+        room = dr.async_get(self.hass).async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(DOMAIN, f"{entry.unique_id}_approval_ends")}, name="Synthetic")
+        registry.async_update_entity(registry.async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_approval_ends"), device_id=room.id)
+        kept.add(registry.async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_approval_ends"))
+        registry.async_get_or_create("sensor", DOMAIN, f"{entry.unique_id}_approval_ends_2", config_entry=entry)
+        kept.add(registry.async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_approval_ends_2"))
         # The same name at another Cassist, which is not set up now.
         other = registry.async_get_or_create("media_player", DOMAIN, "another_player").entity_id
         self.assertTrue(await self.hass.config_entries.async_reload(entry.entry_id))

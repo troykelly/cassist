@@ -68,6 +68,8 @@ class RoomStatusTest(PlayerCase):
             (FILES, {"health": "ok", "reason": "a_new_word"}, "unexpected"),
             (FILES, {"health": "engine_late"}, "computer_late"), (FILES, {"health": "clock_unsteady"}, "clock_unsteady"),
             (FILES, {"health": "ok", "reason": "network_unavailable"}, "no_network"),
+            (FILES, {"reason": "no_listener"}, "nobody_receives"), (FILES, {"reason": "format_changed"}, "wrong_sound"),
+            (FILES, {"reason": "port_in_use"}, "check_settings"), (FILES, {"reason": "settings_missing"}, "check_settings"),
             # It plays in other rooms, but not here.
             (FILES, {"health": "ok"}, "other_app", {"state": "waiting", "reason": "other_app"}),
             (FILES, {"health": "ok"}, "speaker_gone", {"state": "waiting", "reason": "unreachable"}),

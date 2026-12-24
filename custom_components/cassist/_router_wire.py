@@ -43,6 +43,8 @@ class Done:
 
     changed: bool
     ids: tuple[str | None, ...] = field(default=(), repr=False)
+    # Home Assistant has no place for a note after a button that worked, and an error would stop
+    # a script although it was done. The guide says what they mean; the states show the truth.
     warnings: tuple[str, ...] = ()
 
 

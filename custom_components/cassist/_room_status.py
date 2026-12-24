@@ -23,10 +23,13 @@ ROOM_STATUSES = [
     "speaker_gone", "speaker_silent", "loses_sound", "finding", "copying", "copy_held", "copy_ready", "copy_failed_server",
     "copy_failed_space", "copy_failed_disk", "copy_failed_item", "too_much", "unexpected", "not_checked", "unclear",
     "waiting", "not_playing_here", "computer_late", "clock_unsteady", "no_network", "checking",
+    "nobody_receives", "check_settings", "wrong_sound",
 ]
 _REASONS = {
     "other_app": "other_app", "unreachable": "speaker_gone", "not_taken": "speaker_silent", "no_capacity": "too_much",
-    "network_unavailable": "no_network", "clock_unsteady": "clock_unsteady",
+    "network_unavailable": "no_network", "clock_unsteady": "clock_unsteady", "timed_out": "speaker_silent",
+    "no_listener": "nobody_receives", "port_in_use": "check_settings", "settings_missing": "check_settings",
+    "format_changed": "wrong_sound", "format_unsupported": "wrong_sound",
 }
 _HEALTH = {
     "ok": "working", "unknown": "not_checked", "gaps": "loses_sound", "unreachable": "speaker_gone",

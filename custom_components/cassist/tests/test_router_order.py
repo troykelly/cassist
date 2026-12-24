@@ -75,6 +75,67 @@ class RouterOrderTest(RouterCase):
                 self.assertEqual("apply" in [operation for operation, _ in self.engine.requests], not here)
                 await self.again()
 
+    async def test_the_volume_that_was_asked_for_last_is_set_last(self):
+        """A group and one of its rooms. Nobody may be loud after somebody made it quiet."""
+        group = next(iter(self.engine.lists["groups"].values()))
+        self.assertIn(KITCHEN, group["outputs"])
+        player = await self.live()
+        self.engine.answer("unavailable")
+        loud = asyncio.create_task(player.set_volume(group["id"], 90))
+        await self.engine.until(lambda: self.engine.requests)
+        self.engine._first.clear()
+        quiet = asyncio.create_task(player.set_volume(KITCHEN, 10))
+        self.assertEqual((await loud, await quiet), (Refusal("not_received"), Done(True)))
+        self.assertEqual([(body["id"], body["percent"]) for body in self.engine.done], [(KITCHEN, 10)])
+
+        # While the group waits for its turn, a room is asked for, and then the group once more.
+        self.engine.done.clear()
+        wishes = ((group["id"], 50), (group["id"], 60), (KITCHEN, 20), (group["id"], 30), ("out-elsewhere", 5))
+        asked = [asyncio.create_task(player.set_volume(*wish)) for wish in wishes]
+        for _ in range(12):
+            await self.idle()
+            self.time.advance(_router_runtime.VOLUME_SECONDS)
+        await asyncio.gather(*asked)
+        done = [(body["id"], body["percent"]) for body in self.engine.done]
+        self.assertEqual([one for one in done if one[0] != "out-elsewhere"][-2:], [(KITCHEN, 20), (group["id"], 30)])
+        self.assertEqual(player._open_levels, [])
+
+    async def test_an_older_wish_for_silence_is_not_given_up_for_another_one(self):
+        """An automation pauses two rooms at once, and each pause is refused for now."""
+        player = await self.live()
+        self.engine.answer("unavailable", "unavailable")
+        both = [asyncio.create_task(player.do(player.router.pause(room))) for room in (KITCHEN, "out-bath")]
+        await self.engine.until(lambda: len(self.engine.requests) == 2)
+        self.engine._first.clear()
+        self.assertEqual(await asyncio.gather(*both), [Done(True)] * 2)
+        self.assertEqual({body["output"] for body in self.engine.done}, {KITCHEN, "out-bath"})
+        await self.again()
+
+        # "Nothing" was chosen and still waits. A pause does not take its place.
+        player = await self.live()
+        self.engine.answer(HOLD, HOLD, HOLD)
+        held = [
+            asyncio.create_task(player.do([Change("transport", {"input": f"in-{n}", "action": "next"})])) for n in range(3)]
+        await self.engine.until(lambda: len(self.engine.requests) == 3)
+        nothing = asyncio.create_task(player.do(player.router.choose(KITCHEN, None)))
+        await self.idle()
+        pause = asyncio.create_task(player.do(player.router.pause(KITCHEN)))
+        await self.idle()
+        for _ in held:
+            await self.engine.release()
+        await asyncio.gather(*held)
+        self.assertEqual((getattr(await nothing, "changed", None), await pause), (True, Done(True)))
+
+    async def test_a_play_after_a_lost_pause_makes_that_pause_ask_only(self):
+        player = await self.live()
+        self.engine.answer("unavailable")
+        pause = asyncio.create_task(player.do(player.router.pause(KITCHEN)))
+        await self.engine.until(lambda: self.engine.requests)
+        self.engine._first.clear()
+        self.assertTrue((await player.do(player.router.play(KITCHEN, {"id": "x"}))).changed)
+        self.assertEqual(await pause, Refusal("not_received"))
+        self.assertEqual(len(self.engine.done), 1)
+
     async def test_not_available_and_too_late_mean_that_nobody_knows(self):
         """It may have been done after all, so the engine is asked, and nobody hears "not done"."""
         for code in ("unavailable", "deadline_exceeded"):
@@ -195,6 +256,32 @@ class RouterOrderTest(RouterCase):
         self.time.advance(3)
         await self.until(lambda: player.access is Access.LIVE)
         self.assertEqual(player.router.lists.outputs[KITCHEN].volume, 7)
+
+    async def test_all_parts_of_the_new_state_have_five_seconds_together(self):
+        """The engine answers at once, but the rest comes slowly. Each part alone would be in time."""
+        player = await self.live()
+        self.engine.part = 1
+        # Only what changed meanwhile comes again, so several things must have changed.
+        self.engine.set(outputs=[one | {"volume": 7} for one in self.engine.lists["outputs"].values()])
+        send, parts = self.engine._send_part, []
+
+        async def slowly(connection):
+            await asyncio.sleep(0.04)
+            parts.append(1)
+            await self.engine.send_raw({
+                "type": "watchEvent", "sequence": len(parts), "from": connection.place, "at": connection.place, "more": True})
+            connection.sequence = len(parts)
+            if len(parts) < 40:
+                self.hass.async_create_task(slowly(connection))
+
+        self.engine._send_part = slowly
+        with patch.object(_router_runtime, "CHECK_SECONDS", 0.2), patch.object(_router_runtime, "PART_SECONDS", 1):
+            await self.engine.end_watch("resync_required")
+            await self.until(lambda: player.access is Access.WAITING)
+        self.assertLess(len(parts), 12)
+        parts.extend([1] * 40)
+        self.engine._send_part = send
+        self.engine.faults.clear()
 
     async def test_what_an_older_connection_still_says_is_ignored(self):
         player = await self.live()

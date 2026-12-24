@@ -45,6 +45,7 @@ class _Run:
     """An action that is on its way."""
 
     places: frozenset[str] | None  # the outputs that it concerns; None if nobody knows
+    silences: bool = False  # somebody wants it quiet there
     asks_only: bool = False  # something newer was asked for: never send this again
     dropped: bool = False  # somebody wanted silence there: do not send it at all
 
@@ -53,7 +54,10 @@ class _Run:
 class _Level:
     """The volume that was asked for last in one room."""
 
+    id: str
+    places: frozenset[str]
     percent: int
+    run: _Run
     task: asyncio.Task[Done | Refusal] | None = None
     waits: bool = True  # not sent yet, so a newer value can take its place
     over: float = float("-inf")  # when the answer came
@@ -68,6 +72,7 @@ class RouterRuntime(Connection):
         self.reader = Reader()  # it outlives a connection, so that only what is new comes again
         self._unsure: list[Action] = []
         self._levels: dict[str, _Level] = {}
+        self._open_levels: list[_Level] = []  # not answered yet, in the order of the wishes
         self._resynced = float("-inf")
         self.checking = False  # for a moment, nobody knows whether what is shown is still true
         self._browsing = asyncio.Lock()
@@ -113,23 +118,27 @@ class RouterRuntime(Connection):
         link = self._live_link()
         if link is None:
             return Refusal("not_sent")
-        run = _Run(self.router.places(changes))
-        self._goes_before(run, silences=any(change.silences for change in changes))
+        run = _Run(self.router.places(changes), all(change.silences for change in changes))
+        self._goes_before(run)
         self._runs.append(run)
         task = self._spawn(self._settled_action(Action.of(changes, link), link, run), "action")
         task.add_done_callback(lambda _task: self._runs.remove(run))
         return await self._shielded(task)
 
-    def _goes_before(self, run: _Run, *, silences: bool) -> None:
+    def _goes_before(self, run: _Run) -> None:
         """What somebody wants now comes before what is still open from earlier.
 
         An older action is never sent again after this one, whatever becomes of it. If this
         one wants silence, an older one for the same place that still waits is not sent.
+        An older wish for silence is only given up for new sound in the same place.
         """
         for older in self._runs:
-            older.asks_only = True
-            if silences and (older.places is None or run.places is None or not older.places.isdisjoint(run.places)):
-                older.dropped = True
+            here = older.places is None or run.places is None or not older.places.isdisjoint(run.places)
+            if older.silences:
+                older.asks_only |= here and not run.silences
+            else:
+                older.asks_only = True
+                older.dropped |= here and run.silences
 
     async def do_once(self, key: object, room: str, changes: Iterable[Change]) -> Done | Refusal:
         """Do it once for a call that reaches several rooms with the same player.
@@ -151,13 +160,19 @@ class RouterRuntime(Connection):
         """Set the volume of a room or a group, or a newer one that comes while this one waits."""
         if self._live_link() is None:
             return Refusal("not_sent")
-        level = self._levels.get(id)
-        if level is not None and level.waits:
+        # A room can also get its volume from a group. What was asked for last must also be done last.
+        places = self.router.members(id)
+        earlier = [level for level in self._open_levels if not level.places.isdisjoint(places)]
+        if earlier and earlier[-1].id == id and earlier[-1].waits:
+            level = earlier[-1]
             level.percent = percent
         else:
-            before, level = level, _Level(percent)
+            for level in earlier:
+                level.run.asks_only = True
+            before, level = self._levels.get(id), _Level(id, places, percent, _Run(places))
             self._levels[id] = level
-            level.task = self._spawn(self._send_level(id, level, before), "volume")
+            self._open_levels.append(level)
+            level.task = self._spawn(self._send_level(level, before, earlier), "volume")
         return await self._shielded(level.task)
 
     def volume(self, id: str) -> int | None:
@@ -240,6 +255,8 @@ class RouterRuntime(Connection):
             return Refusal("cancelled")
         try:
             async with asyncio.timeout(REPEAT_SECONDS):
+                if isinstance(found, Refusal) and found.code in _OPEN and found.retry_after:
+                    await asyncio.sleep(found.retry_after)  # the engine said when
                 while isinstance(found, Refusal) and found.code in _OPEN:
                     while (now := self._live_link()) is None:
                         self._turn.clear()
@@ -273,28 +290,29 @@ class RouterRuntime(Connection):
             self._ask_later()
         self._notify()
 
-    async def _send_level(self, id: str, level: _Level, before: _Level | None) -> Done | Refusal:
+    async def _send_level(self, level: _Level, before: _Level | None, earlier: list[_Level]) -> Done | Refusal:
         """One at a time for each room, and not more often than somebody can hear."""
+        id = level.id
         try:
-            if before is not None:
-                if not before.task.done():
-                    await asyncio.wait([before.task])
-                if (left := before.over + VOLUME_SECONDS - self._around.now()) > 0:
-                    pause = asyncio.Event()
-                    self._set_timer(f"volume {id}", left, pause.set)
-                    await pause.wait()
+            if tasks := [one.task for one in earlier if not one.task.done()]:
+                await asyncio.wait(tasks)
+            if before is not None and (left := before.over + VOLUME_SECONDS - self._around.now()) > 0:
+                pause = asyncio.Event()
+                self._set_timer(f"volume {id}", left, pause.set)
+                await pause.wait()
             link = self._live_link()
             level.waits = False
             if link is None:
                 return Refusal("not_sent")
             found = await self._settled_action(
-                Action("output", {"id": id, "percent": level.percent}, link.instance, link.way), link)
+                Action("output", {"id": id, "percent": level.percent}, link.instance, link.way), link, level.run)
             if isinstance(found, Refusal) and self._levels.get(id) is level:
                 del self._levels[id]  # so that a step counts from what is shown
             return found
         finally:
             level.waits = False
             level.over = self._around.now()
+            self._open_levels.remove(level)
 
     # The watch
 

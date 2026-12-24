@@ -210,6 +210,16 @@ class PartsTest(unittest.TestCase):
         ):
             self.assertEqual(found.take(Lists(inputs={PLAYER.id: now}), {}, more=False), new, now)
 
+    def test_a_player_concerns_all_its_rooms_also_through_a_mix(self):
+        """A stop in one of them stops it in the others, so an older play there must not come after it."""
+        found = router(
+            route(PLAYER, "kitchen"), route(PLAYER, "living"), route(STUDIO, "living"), route(STUDIO, "bath"))
+        self.assertEqual(found.places(found.stop("living")), {"kitchen", "living"})  # not the bath: that is live sound
+        self.assertEqual(found.places(found.play("kitchen", {"id": "x"})), {"kitchen", "living"})
+        mixed = router(Route("m", PLAYER.id, MIX.id), route(MIX, "bath"), route(PLAYER, "kitchen"))
+        self.assertEqual(mixed.places(mixed.pause("bath")), {"kitchen", "bath"})
+        self.assertIsNone(mixed.places([Change("transport", {"input": "unknown", "action": "next"})]))
+
     def test_a_route_can_come_before_its_source(self):
         found = router(route(PLAYER, "kitchen"), sources=())
         self.assertEqual(found.room("kitchen").sources, ())

@@ -7,7 +7,7 @@ the engine carries out as a whole or not at all.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -335,7 +335,26 @@ class Router:
             for id in [change.fields.get("input"), *((sources,) if isinstance(sources, str) else sources)]:
                 found |= self._heard_in.get(id, set())
         found |= {other for output in found for other in self._together(output)}
-        return frozenset(found) or None
+        # A stop or a pause in one room concerns a player in all its rooms, also through mixes.
+        for id in self._reach(found, lambda id: [route.source for route in self._to.get(id, ())]):
+            source = self._shown.inputs.get(id)
+            if source is not None and source.player is not None:
+                found |= self._reach({id}, lambda id: self._heard_in.get(id, ()))
+        return frozenset(found & self._shown.outputs.keys()) or None
+
+    def members(self, id: str) -> frozenset[str]:
+        """The outputs whose volume this room or group sets."""
+        group = self._shown.groups.get(id)
+        return frozenset((id,) if group is None else group.outputs)
+
+    @staticmethod
+    def _reach(begin: Iterable[str], step: Callable[[str], Iterable[str]]) -> set[str]:
+        """Everything that is reached from here, step by step. A mix can feed another one."""
+        found, todo = set(begin), list(begin)
+        while todo:
+            todo.extend(new := set(step(todo.pop())) - found)
+            found |= new
+        return found
 
     def play(self, output: str, what: Mapping[str, str]) -> list[Change]:
         """Play an entry of the library or a URL. The engine finds or makes the player."""

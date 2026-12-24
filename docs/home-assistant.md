@@ -232,6 +232,10 @@ Give the music computer a fixed address, for example with a reservation in your 
 > The old single player, its "Cancel copy" and "Approval ends" are removed when Cassist starts.
 > Your pairing stays. An automation, a dashboard or a voice assistant that used the old player has
 > to be set to the player of a room. The rest of this page still describes the single player.
+>
+> **Pause and Stop in one room.** Live sound cannot be paused: if music and live sound play in a room,
+> Pause stops only the music, and the room stays "playing". In a Google speaker group, Stop for live
+> sound in one speaker silences the whole group. Home Assistant cannot show a note about either.
 
 To open the player, go to **Settings > Devices & services > Cassist**, select **1 device**, and then select the player under **Controls**. You can also add it to a dashboard. After Stop there is no Play button: select Browse media, the icon with a triangle, and choose music.
 
