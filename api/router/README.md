@@ -257,19 +257,26 @@ state before the list.
   `cancel_preparing`. A live input cannot be stopped or paused; Stop in one room ends its route to
   that room.
   - **`pause` and `stop` by room:** they take `output` (an output or a group) in place of `input`,
-    for an automation or a remote that means a room. The engine finds out what is heard there when
-    it carries the request out, also through any number of created buses. A muted route counts too,
-    so that a pause never depends on a volume; one that is just fading out does not. So a request
-    never reaches a player that has been replaced a moment ago.
-  - `pause`: every player that is heard there pauses, **in all its rooms.** If live sound is heard
-    there too, that goes on, with the warning `live_goes_on`. If only live sound is heard there:
-    `unsupported`, so that nobody believes the room is silent.
-  - **`stop` in a room means silence in that room:** every player that is heard there stops, in all
-    its rooms. Live sound and created buses are not stopped, but lose their routes to **this**
-    output, or to every output of the group; elsewhere they go on. An announcement ends there too,
-    with its `duck`, and goes on in other rooms.
-  - If nothing is heard there, or only a stopped player with nothing in `preparing`: a success with
-    `changed: false`, so a doorbell never fails in a silent room.
+    for an automation or a remote that means a room. The engine works out what is there and carries
+    it out in one step, after the commands that it accepted before. So a request never reaches a
+    player that has been replaced a moment ago. For several players: all or none.
+
+    | Routed to the room, also through buses | `stop`: silence in that room | `pause` |
+    | --- | --- | --- |
+    | A player or a `url` | stops, in all its rooms | pauses, in all its rooms |
+    | A live input, or a created bus | loses its route to this output; elsewhere it goes on | goes on, with the warning `live_goes_on` |
+    | An announcement, also one that is still fetched | ends there, with its `duck`; it ends altogether if this was its last room | goes on, without a warning |
+    | What fades out there, also in a crossfade | that route ends at once, and nothing goes back to an earlier gain; its player is not stopped | a plain `fade`: as above; the `out` side of a crossfade: nothing |
+    | What waits, joins or has no sender yet | the same as if it were heard, so it does not start later | the same |
+    | A `play` or `playHere` for it that still waits | is dropped, also one for a group with this room; never one from the same list | becomes `held`, if it is a copy |
+    | Nothing, or only what is stopped already | `changed: false` | `changed: false` |
+
+    A muted route counts too, so a pause never depends on a volume. **`pause` is `unsupported` only
+    if a live input or a bus goes there and no player does,** also no paused one: nobody shall
+    believe that the room is silent. If the members of a Google speaker group are known, what goes
+    to the group counts for each member, and the other way round; for live sound, `stop` in one
+    member then ends the route to the group, so all its rooms are silent. If they are not known: the
+    warning `members_unknown`.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
 - `output`: `percent` (volume of an output or a group), or `correctionMs`. Outside
@@ -357,9 +364,8 @@ state before the list.
   wait in order, at most 4, then `rate_limited`. **A `stop` is always taken: it also drops every
   `play` for this input that still waits,** for example for slow storage, also one from an `apply`.
   If that one has no answer yet, it gets `cancelled`. **Commands for one input are carried out in
-  the order in which the engine accepted them,** whoever sent them. A `stop` by room drops the
-  waiting `play` of every player that is routed there, and every waiting `playHere` for that room. A
-  `stop` in an `apply` does the same when the list takes effect.
+  the order in which the engine accepted them,** whoever sent them. A `stop` in an `apply` does the
+  same when the list takes effect.
 
 ## 4. The aim for outputs
 
@@ -434,7 +440,8 @@ longer *lead*). The design:
 - A live input that stops sending is `waiting`. Its sound comes back by itself with the sender, once
   its clock is locked.
 - **Temporary inputs** go when they have ended, 60 seconds after they failed (so that their client
-  can read why), or when for 10 minutes nobody has started or heard them.
+  can read why), or when for 10 minutes nobody has started or heard them, except a `url` that waits
+  for its device (section 2).
 - **An `announcement`** is a file or URL that is always temporary; route it with `ifBusy: mix`.
   There is no speech from text in the engine. It has at most 20 MiB and 5 minutes of sound, 20
   seconds to begin, and counts as ended after 3 seconds without data from its sender; silence in it
@@ -521,7 +528,8 @@ longer *lead*). The design:
 - `outputs` at each pairing: `"all"` or a list. The field is there from the start, and always
   `"all"` for now.
 - **`log`:** `{at, time, client, clientName, operation, changes: [{kind, id, from, to}]}`, newest
-  first, about 500. Ids only. With `view`.
+  first, about 500. Ids only. A `stop` or `pause` by room has one entry for each player and each
+  route that it touched. With `view`.
 
 **Browsers do not work today.** The engine refuses every request with `Origin` or `Cookie` on
 purpose, and wants an `Authorization` header, which a browser cannot set for a WebSocket. A browser

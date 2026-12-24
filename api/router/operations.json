@@ -891,7 +891,7 @@
   "transport": {
    "right": "control",
    "title": "Play, pause, skip or seek",
-   "description": "Controls one player, in all rooms that it plays in. pause and stop also take `output` in place of `input`: then they act on what is heard in that room now. Live sound cannot be paused; stop with `output` ends it in that room only.",
+   "description": "Controls one player, in all rooms that it plays in. pause and stop also take `output` in place of `input`: stop then means silence in that room, and pause pauses every player there. Live sound cannot be paused; stop with `output` ends it in that room only.",
    "request": {
     "type": "object",
     "properties": {
@@ -901,7 +901,7 @@
      },
      "output": {
       "$ref": "#/defs/id",
-      "description": "Only for pause and stop, in place of input: an output or a group. Every player that is heard there pauses or stops, in all its rooms."
+      "description": "Only for pause and stop, in place of input: an output or a group. stop: silence in that room. pause: every player there pauses, in all its rooms; if only live sound goes there, it is unsupported."
      },
      "action": {
       "enum": [
@@ -2000,6 +2000,10 @@
    "suspended",
    "ended"
   ]
+ },
+ "health": {
+  "gaps": "This speaker loses sound again and again. Check its Wi-Fi.",
+  "engine_late": "The computer does not have the sound ready in time. Let it do less at once."
  },
  "warnings": {
   "live_goes_on": "Live sound cannot be paused, and is still heard there.",
@@ -3742,11 +3746,12 @@
        "const": "transport"
       },
       "input": {
-       "$ref": "#/defs/idOrRef"
+       "$ref": "#/defs/idOrRef",
+       "description": "The player. Needed, except for pause and stop with output."
       },
       "output": {
        "$ref": "#/defs/idOrRef",
-       "description": "Only for pause and stop, in place of input: an output or a group. Every player that is heard there pauses or stops, in all its rooms."
+       "description": "Only for pause and stop, in place of input: an output or a group. stop: silence in that room. pause: every player there pauses, in all its rooms; if only live sound goes there, it is unsupported."
       },
       "action": {
        "enum": [
@@ -3936,7 +3941,7 @@
       }
      ],
      "title": "Control a player",
-     "description": "Controls one player in all rooms that hear it."
+     "description": "Controls one player in all its rooms; needs input, or for pause and stop input or output, a room."
     },
     {
      "type": "object",

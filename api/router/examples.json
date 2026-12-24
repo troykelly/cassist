@@ -130,7 +130,7 @@
   },
   "answer": {
    "valid": [
-    {"note": "A speaker that loses sound", "body": {"id": "out-kitchen", "health": {"state": "gaps", "forMs": 60000, "message": "This speaker loses sound again and again. Check its Wi-Fi."}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 4800}], "events": [{"event": "volume", "listener": null, "reason": null, "value": 400, "time": 1000}], "refused": null}},
+    {"note": "A speaker that loses sound", "body": {"id": "out-kitchen", "health": {"state": "gaps", "forMs": 60000, "message": "This speaker loses sound again and again. Check its Wi-Fi."}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 4800}], "events": [{"event": "volume_percent", "listener": null, "reason": null, "value": 40, "time": 1000}], "refused": null}},
     {"note": "A redirect led to an address that is not allowed", "body": {"id": "in-bell", "health": {"state": "unknown", "forMs": null, "message": null}, "counters": [], "events": [], "refused": {"host": "other.example.invalid", "port": 8000}}}
    ],
    "invalid": [
@@ -176,7 +176,7 @@
     {"note": "Rather not than late", "body": {"changes": [{"kind": "crossfade", "to": "out-kitchen", "out": "in-player-1", "in": "in-aes67-1", "ms": 10000, "ifLate": "refuse"}]}},
     {"note": "End one and begin another, in order", "body": {"changes": [{"kind": "unroute", "from": "in-player-1", "to": "out-kitchen"}, {"kind": "route", "from": "in-aes67-1", "to": "out-kitchen"}]}},
     {"note": "Stop copying the book", "body": {"changes": [{"kind": "transport", "input": "in-player-1", "action": "cancel_preparing"}]}},
-    {"note": "Silence here, and then something else", "body": {"changes": [{"kind": "transport", "output": "out-kitchen", "action": "stop"}, {"kind": "route", "from": "in-aes67-1", "to": "out-kitchen"}]}}
+    {"note": "Silence here, and then something else", "body": {"changes": [{"kind": "transport", "output": "out-kitchen", "action": "stop"}, {"kind": "route", "from": "in-aes67-1", "to": "out-kitchen", "ifBusy": "replace"}]}}
    ],
    "invalid": [
     {"note": "Nothing to change", "rule": "schema", "body": {"changes": []}},
