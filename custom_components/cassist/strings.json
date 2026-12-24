@@ -21,7 +21,7 @@
       },
       "reauth_removed": {
         "title": "Access no longer works",
-        "description": "Home Assistant can no longer use its pairing with {name}. It was removed, or not used for 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
+        "description": "Home Assistant can no longer use its pairing with {name}. It was removed or lost, or not used for 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
         "data": {
           "address": "[%key:component::cassist::config::step::user::data::address%]",
           "code": "[%key:component::cassist::config::step::user::data::code%]"

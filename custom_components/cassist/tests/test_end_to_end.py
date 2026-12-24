@@ -531,9 +531,10 @@ class EndToEndTest(WholeCase):
         self.time.advance(DAY)
         await self.hass.async_block_till_done()
         self.assertEqual((self.state(STATUS), self.issues(), self.hass.config_entries.flow.async_progress()), ("working", {}, []))
-        # Neither does it keep anybody from connecting again.
-        await self.restart()
-        self.time.wall = first + 2 * DAY
+        # Neither does it keep anybody from connecting again, now that it is long over.
+        await self.engine.drop()
+        await self.shows("reconnecting")
+        self.time.advance(3)
         await self.shows("working")
         await self.call("media_stop")
         self.assertEqual((self.issues(), self.hass.config_entries.flow.async_progress()), ({}, []))
