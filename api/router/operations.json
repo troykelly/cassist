@@ -891,12 +891,17 @@
   "transport": {
    "right": "control",
    "title": "Play, pause, skip or seek",
-   "description": "Controls one player, in all rooms that it plays in. A live input cannot be stopped or paused: end its route with `apply` instead.",
+   "description": "Controls one player, in all rooms that it plays in. pause and stop also take `output` in place of `input`: then they act on what is heard in that room now. Live sound cannot be paused; stop with `output` ends it in that room only.",
    "request": {
     "type": "object",
     "properties": {
      "input": {
-      "$ref": "#/defs/id"
+      "$ref": "#/defs/id",
+      "description": "The player. Needed, except for pause and stop with output."
+     },
+     "output": {
+      "$ref": "#/defs/id",
+      "description": "Only for pause and stop, in place of input: an output or a group. Every player that is heard there pauses or stops, in all its rooms."
      },
      "action": {
       "enum": [
@@ -949,11 +954,37 @@
      }
     },
     "required": [
-     "input",
      "action"
     ],
     "additionalProperties": false,
     "allOf": [
+     {
+      "if": {
+       "required": [
+        "output"
+       ]
+      },
+      "then": {
+       "properties": {
+        "action": {
+         "enum": [
+          "pause",
+          "stop"
+         ]
+        }
+       },
+       "not": {
+        "required": [
+         "input"
+        ]
+       }
+      },
+      "else": {
+       "required": [
+        "input"
+       ]
+      }
+     },
      {
       "if": {
        "properties": {
@@ -1086,6 +1117,28 @@
     "properties": {
      "changed": {
       "type": "boolean"
+     },
+     "warning": {
+      "anyOf": [
+       {
+        "type": "object",
+        "properties": {
+         "code": {
+          "$ref": "#/defs/word"
+         },
+         "message": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "code",
+         "message"
+        ]
+       },
+       {
+        "type": "null"
+       }
+      ]
      },
      "repeated": {
       "type": "boolean"
@@ -1919,6 +1972,7 @@
   "health.state": [
    "ok",
    "unknown",
+   "engine_late",
    "gaps",
    "clock_unsteady",
    "unreachable"
@@ -1926,9 +1980,29 @@
   "lead.setBy": [
    "learned",
    "owner"
+  ],
+  "details.counter": [
+   "frames_lost",
+   "frames_late",
+   "silence_ms",
+   "stalls",
+   "connections",
+   "clock_error_ns",
+   "blocks_missed",
+   "blocks_late",
+   "blocks_refused"
+  ],
+  "details.event": [
+   "volume_percent",
+   "first_sound_ms",
+   "starting",
+   "running",
+   "suspended",
+   "ended"
   ]
  },
  "warnings": {
+  "live_goes_on": "Live sound cannot be paused, and is still heard there.",
   "members_unknown": "This speaker group may contain a speaker that already plays this."
  },
  "defs": {
@@ -3670,6 +3744,10 @@
       "input": {
        "$ref": "#/defs/idOrRef"
       },
+      "output": {
+       "$ref": "#/defs/idOrRef",
+       "description": "Only for pause and stop, in place of input: an output or a group. Every player that is heard there pauses or stops, in all its rooms."
+      },
       "action": {
        "enum": [
         "play",
@@ -3711,11 +3789,37 @@
      },
      "required": [
       "kind",
-      "input",
       "action"
      ],
      "additionalProperties": false,
      "allOf": [
+      {
+       "if": {
+        "required": [
+         "output"
+        ]
+       },
+       "then": {
+        "properties": {
+         "action": {
+          "enum": [
+           "pause",
+           "stop"
+          ]
+         }
+        },
+        "not": {
+         "required": [
+          "input"
+         ]
+        }
+       },
+       "else": {
+        "required": [
+         "input"
+        ]
+       }
+      },
       {
        "if": {
         "properties": {

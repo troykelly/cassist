@@ -166,11 +166,26 @@ class Router(unittest.TestCase):
         change = next(one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'transport')
         alone = DOC['operations']['transport']['request']
         self.assertEqual(change['allOf'], alone['allOf'])
-        for name in set(change['properties']) - {'kind', 'input'}:
+        for name in set(change['properties']) - {'kind', 'input', 'output'}:  # These two can be a ref in a list.
             self.assertEqual(change['properties'][name], alone['properties'][name], name)
         self.assertEqual(DOC['messages']['watchEvent'], DOC['operations']['watch']['event'])
         self.assertEqual(DOC['messages']['request']['properties']['op']['enum'], [f'router.{name}' for name in DOC['operations']])
         self.assertEqual(DOC['operations']['changes']['answer']['required'], ['at'])
+
+    def test_only_pause_and_stop_know_a_room(self):
+        for part, more in ((DOC['operations']['transport']['request'], {}), ({'$ref': '#/defs/change'}, {'kind': 'transport'})):
+            for action in DOC['words']['can.input']:
+                fields = {'seek': {'positionMs': 1, 'trackInstance': 1}, 'repeat': {'mode': 'all'}, 'shuffle': {'on': True}}.get(action, {})
+                with self.subTest(action, alone=not more):
+                    schema(part, {**more, 'action': action, 'input': 'i1', **fields})
+                    if action in ('pause', 'stop'):
+                        schema(part, {**more, 'action': action, 'output': 'o1'})
+                    else:
+                        with self.assertRaises(ValidationError):
+                            schema(part, {**more, 'action': action, 'output': 'o1', **fields})
+                    for ends in ({}, {'input': 'i1', 'output': 'o1'}):
+                        with self.assertRaises(ValidationError):
+                            schema(part, {**more, 'action': action, **ends, **fields})
 
     def test_a_change_has_the_fields_of_the_whole(self):
         for name in ('input', 'bus', 'output', 'group', 'route'):
