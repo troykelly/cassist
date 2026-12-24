@@ -13,8 +13,7 @@ and connects again when you come back. The music goes on.
 | `CONNECTING` | The app is connecting | The app was opened, or the user pressed "Try again" |
 | `LIVE` | What is playing, folders and buttons | The player reports each change |
 | `WAITING` | No connection. The app tries again by itself | The connection is lost and the player worked with this pairing before, or the player asked the app to wait |
-| `EXPIRED` | The pairing has ended. Pair again | The player refused, and the saved end date has passed |
-| `REMOVED` | The pairing no longer works. Pair again | The player refused before that date, or took the right away |
+| `REMOVED` | The player no longer knows this phone. Pair again | The player refused: the pairing was removed, or not used for 90 days, or its right was taken away. The app cannot tell which, and never decides by a date of its own |
 | `NOT_CONFIRMED` | This may not be your player | It could not prove that it is the paired player. The app sent it nothing private |
 | `UPDATE_NEEDED` | The app and the player do not understand each other. Update both | The player did not follow the rules when the connection opened, refused to show its state for a reason that the rules do not allow, or sent something that the app cannot read. Nobody can tell which side is older |
 | `NO_ANSWER` | The player does not answer or is busy | This pairing has never worked yet, so the app does not try again by itself |

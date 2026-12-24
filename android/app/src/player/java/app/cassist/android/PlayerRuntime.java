@@ -68,7 +68,6 @@ final class PlayerRuntime {
     private final Player.Opener opener;
     private final Around around;
     private final Memory memory;
-    private final long endsAtMillis;
     private final PlayerGuard guard;
     private final Alarm retry = new Alarm();
     private final Alarm live = new Alarm();
@@ -124,15 +123,13 @@ final class PlayerRuntime {
      * Starts blocked, because nobody knows whether an earlier run of the app left a command
      * without a reply. The first snapshot, which every command waits for anyway, is enough.
      *
-     * @param endsAtMillis the saved end of the pairing, since 1970
      * @param wasLive whether {@link Memory#wasLive} was ever called for this pairing
      */
-    PlayerRuntime(Player.Opener opener, Around around, Memory memory, long endsAtMillis,
+    PlayerRuntime(Player.Opener opener, Around around, Memory memory,
                   boolean wasLive) {
         this.opener = opener;
         this.around = around;
         this.memory = memory;
-        this.endsAtMillis = endsAtMillis;
         watched = wasLive;
         guard = new PlayerGuard(around.nanos(), true);
     }
@@ -433,8 +430,8 @@ final class PlayerRuntime {
                 case NOT_CONFIRMED -> { end(Access.NOT_CONFIRMED); return; }
                 case UPDATE_NEEDED -> { end(Access.UPDATE_NEEDED); return; }
                 case UNAUTHORIZED -> {
-                    // Nobody says why. The pairing can also end early if a clock was wrong.
-                    end(around.wallMillis().getAsLong() >= endsAtMillis ? Access.EXPIRED : Access.REMOVED);
+                    // Nobody says why: it was removed, or not used for 90 days. No date in this phone can tell.
+                    end(Access.REMOVED);
                     return;
                 }
                 case UNAVAILABLE -> retryAfter = refused.retryAfterMs;
