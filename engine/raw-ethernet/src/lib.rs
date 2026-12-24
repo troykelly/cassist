@@ -77,9 +77,9 @@ fn set<T: Plain>(fd: &OwnedFd, level: c_int, name: c_int, value: &T) -> io::Resu
     .map(|_| ())
 }
 
-/// What the kernel counts for a short frame, with its own notes about it. Measured on a virtual
-/// card (ARM64, Linux 7.0). Longer frames, or a real card, can count more.
-const ROOM_OF_FRAME: usize = 896;
+/// What the kernel counts for one frame of a real card, however short: calculated from the source
+/// of a driver, not measured. On a virtual card it is 896 for a short one (measured).
+const ROOM_OF_FRAME: usize = 2_816;
 
 /// Which frames a socket gets. The kernel drops all others before it copies them, so that many
 /// streams on one interface do not disturb each other, or the control beside them.
@@ -263,7 +263,7 @@ impl Socket {
     /// Goes on with a socket that `open` made, perhaps in another process. That needs no
     /// right. Refuses everything that is not a raw packet socket on this interface, with
     /// the locked filter for these frames and the options that `open` sets, or that does not
-    /// wait. The time limit, the groups and the priority belong to the socket and are as they
+    /// wait. The time limit, the room, the groups and the priority belong to the socket and are as they
     /// were.
     ///
     /// **It is no protection against whoever made the socket or holds a copy.** Without any
@@ -349,10 +349,13 @@ impl Socket {
         set(&self.fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &value)
     }
 
-    /// How many frames the kernel keeps while nobody reads, and says how many that are. The
-    /// default is about 240, however short they are; for 8 streams in one socket that is 4 ms.
-    /// Without a right, the kernel gives at most what `net.core.rmem_max` allows. It is no
-    /// memory until frames wait.
+    /// How many frames the kernel keeps while nobody reads. Says how many that are now: check
+    /// it, because the kernel gives at most what `net.core.rmem_max` allows. An estimate for a
+    /// real card, where even a short frame takes more than 2 KiB; a virtual one keeps more.
+    ///
+    /// The default is about 80 frames there and 240 on a virtual card. For 8 streams in one
+    /// socket that is only 1 to 4 ms. It takes no memory until frames wait. After a long wait
+    /// there are old frames in it: throw away what is too late.
     pub fn set_room(&self, frames: usize) -> io::Result<usize> {
         let bytes = c_int::try_from(frames.saturating_mul(ROOM_OF_FRAME) / 2);
         set(
@@ -368,6 +371,8 @@ impl Socket {
 
     /// Frames that the kernel has dropped since the last call, because nobody read this
     /// socket in time. All who hold the socket share this count, and asking clears it.
+    /// Whoever gets a socket from somebody else ignores the first answer: it counts from the
+    /// beginning of the socket.
     pub fn dropped(&self) -> io::Result<u32> {
         // `struct tpacket_stats`: all frames, and those of them that were dropped.
         let mut counts = [0 as libc::c_uint; 2];
