@@ -154,13 +154,8 @@ fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16,
     let mut told = joined;
     let mut planned = joined;
     loop {
-        let begins = RawTime::now().ns();
+        let begins = planned;
         let until = next_turn(&follower, begins, joined);
-        // Working for longer than planned is standing still too.
-        let gap = begins.saturating_sub(planned);
-        if gap > STALL_NS {
-            follower.stalled(gap, begins);
-        }
         planned = begins.saturating_add(until);
         let events = sockets.wait(until);
         let woken = RawTime::now().ns();

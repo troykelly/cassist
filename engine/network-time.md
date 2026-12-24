@@ -35,7 +35,8 @@ The time that is given is not simply the middle of both limits, because that mov
 message. It follows the middle within some seconds, and always stays within the limits.
 `Clock::read` and `Clock::find` give the state and the time together.
 
-`Domain::time_base` is new with another grandmaster and after a jump of the time. Then work out
+`Domain::time_base` is new with another grandmaster, after a jump of the time, and if the clock was
+gone or not exact for so long that a jump could not be seen. Then work out
 again everything that came from the old one. Another way to the same grandmaster is no change.
 
 Reading the clock never waits and takes no lock.
@@ -55,7 +56,7 @@ Reading the clock never waits and takes no lock.
   Finding it again." The sound must not jump because of it.
 - **A jump counts** only when at least three messages from both directions agree with each other
   and not with the old time. Then the time and `time_base` are new. One wrong message is no jump.
-- **If this program stood still** for more than 20 ms, the error grows at once by 0.1 % of that
+- **If this program stood still** for more than 20 ms, the error grows at once by 0.2 % of that
   time, and the master is asked. A reader does the same if the last state is over a second old.
 
 This is from simulated runs with 8 messages and one question a second, 40 to 60 for each line,
@@ -64,12 +65,27 @@ with random delays up to 0.2 ms and no lost messages. A real network can be wors
 | Change | `Locked` with a wrong error for at most | New `time_base` |
 | --- | --- | --- |
 | Jump forward by 1.5 ms or more | 0.12 s, until the next message | always |
-| Jump back by 1.5 ms or more | 0.4 s, until three late messages | always |
+| Jump back by 1.5 ms or more | 0.5 s, until messages came late for 0.3 s | always |
 | Jump back by 1 ms | until the next question that the master allows | seldom |
 | Jump by 0.3 ms | 5 s, by up to 0.3 ms | no |
 | Speed of either clock changes by 0.04 to 0.05 % | 1 s, by up to 0.4 ms; with delays up to 1 ms, 4.5 s and 1.3 ms | no |
 | Speed changes by 0.01 % | 8 s, by up to 0.3 ms; with delays up to 1 ms, 10 s or more | no |
-| One wrong message | not seen. With delays up to 1 ms, an earlier version had 10 s and 0.6 ms; not measured again | no |
+| One wrong message | normally not. One that fits what is known cannot be noticed: see below | no |
+
+**The master must send the right time.** A single wrong message that lies within the present error
+fits, and nobody can notice it. If the master allows few questions, the error is large in between,
+and then even one that is wrong by some milliseconds can fit. With one question in 64 s, the clock
+was `Locked` only about half of the time at a limit of 2 ms.
+
+What delay is usual in the network is learned over about ten seconds, and messages count as late only
+beyond twice that. So a busy network costs few locks, but a small jump back is noticed later there. If
+messages suddenly come much later than usual for 0.3 s, that looks like a jump back: the lock is lost
+for a moment and the master is asked. In simulated runs of 200 s with one question a second allowed:
+
+| Network | `Locked` | Lock lost |
+| --- | --- | --- |
+| Delays up to 2 ms, 8 or 128 messages a second | over 99 % | never |
+| Three of four messages 3.4 ms late | 97 to 98 % | 6 times and never |
 
 The speed counts as steady if it changes by at most 0.005 % in all. **The time of day of a computer is
 a bad master:** if a time service sets it, that is a jump, and if it bends it, the speed changes by far
@@ -77,11 +93,12 @@ more than this.
 
 A second simulation lets the program, the master, each message and the reader stand still at any step,
 for up to 300 ms. Its judge knows only the claims, the messages and the true time. In 400 runs of 80 s
-without a jump there was no wrong claim and no new `time_base`. In 600 runs for each of 18 jumps from
+without a jump there was no wrong claim and no jump was found. In 600 runs for each of 18 jumps from
 0.5 ms to 1 s, no wrong claim came after a message that contradicted the last one. With such stalls,
 small jumps are often taken for messages that were long on their way. Then the time is found again, but
-`time_base` stays the same: 20 % of the jumps of 1 ms were recognised, 81 % of 3 ms, 96 % of 5 ms, and
-all of 20 ms and more.
+`time_base` stays the same: 16 % of the jumps of 1 ms got a new one, 80 % of 3 ms, 98 % of 5 ms, and
+all of 20 ms and more. A reviewer's own simulation of an earlier version, with 480,000 jumps, other stalls and lost
+messages, found no wrong claim either.
 
 - A network that is always slower one way than the other makes an error that nobody can see.
   It is within `error_ns`, but it does not go away with time.

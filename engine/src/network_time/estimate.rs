@@ -33,7 +33,11 @@ const HOLD_NS: u64 = 10_000_000_000;
 /// So many messages in a row that seem to come this late make a question worth asking: the
 /// time may have gone back, which they cannot prove.
 const LATE: u8 = 3;
+/// And for so long: a short jam of the network is no reason to doubt.
+const LATE_FOR_NS: u64 = 300_000_000;
 const LATE_NS: i64 = 1_000_000;
+/// How late messages usually come is averaged over about this time.
+const USUAL_NS: i64 = 10_000_000_000;
 /// The offset that is given moves to the middle of the limits in about this time.
 const CALM_NS: u64 = 4_000_000_000;
 
@@ -160,8 +164,12 @@ pub(super) struct Estimator {
     kept: VecDeque<(u64, i64, i64)>,
     doubt: Option<Doubt>,
     late: u8,
-    /// The lower limit from when the first message came late.
-    floor: Option<Limit>,
+    /// The lower limit from when the first message came late, and when that was.
+    floor: Option<(Limit, u64)>,
+    /// By how much messages usually come later than the best ones, and when that was looked at
+    /// last. What is usual in this network is no reason to doubt.
+    usual: i64,
+    usual_at: u64,
     /// The range of speeds that is certain without `kept`.
     known_rate: (i64, i64),
     /// Added to the error because this program stood still, until there was a message each
@@ -183,6 +191,8 @@ impl Default for Estimator {
             doubt: None,
             late: 0,
             floor: None,
+            usual: 0,
+            usual_at: 0,
             known_rate: ANY,
             loose: 0,
             loose_since: 0,
@@ -235,9 +245,14 @@ impl Estimator {
                 self.late = 0;
                 self.floor = None;
             } else {
-                self.late += 1;
-                self.floor = self.floor.or(self.limits.lower);
-                if self.late == LATE {
+                self.late = self.late.saturating_add(1);
+                if self.floor.is_none() {
+                    self.floor = self.limits.lower.map(|lower| (lower, now));
+                }
+                let is_long = self
+                    .floor
+                    .is_some_and(|(_, since)| now.saturating_sub(since) >= LATE_FOR_NS);
+                if self.late >= LATE && is_long {
                     self.begin(Cause::Late, None, now);
                     return Change::Ask;
                 }
@@ -277,12 +292,20 @@ impl Estimator {
 
     /// Whether this seems to come from an earlier time than the best messages lately. That is
     /// measured from where it was when the first one came late.
-    fn is_late(&self, new: Limit, now: u64) -> bool {
+    fn is_late(&mut self, new: Limit, now: u64) -> bool {
         let middle = (self.rate.0 + self.rate.1) / 2;
-        let floor = self.floor.or(self.limits.lower);
-        floor.is_some_and(|floor| {
-            new.moved(now, middle) < floor.moved(now, middle).saturating_sub(LATE_NS)
-        })
+        let floor = self.floor.map(|(floor, _)| floor).or(self.limits.lower);
+        let lateness = floor.map_or(0, |floor| {
+            floor
+                .moved(now, middle)
+                .saturating_sub(new.moved(now, middle))
+        });
+        let passed = now.saturating_sub(self.usual_at).min(USUAL_NS as u64 / 8) as i64;
+        self.usual_at = now;
+        // A jump back moves this too, but far too slowly to hide itself.
+        let away = i128::from(lateness.clamp(0, VAGUE_NS * 8) - self.usual);
+        self.usual += (away * i128::from(passed) / i128::from(USUAL_NS)) as i64;
+        lateness > LATE_NS + 2 * self.usual
     }
 
     /// `false` if the speed was not steady.
@@ -295,7 +318,8 @@ impl Estimator {
         if self.renewed == [true; 2] {
             self.loose = 0;
         }
-        self.learn(now)
+        // Just after an answer both limits are tight, and say the most about the speed.
+        side == Side::Lower || self.learn(now)
     }
 
     /// One more message after one that does not fit.
@@ -350,6 +374,8 @@ impl Estimator {
             wide: fresh,
             rate,
             known_rate: rate,
+            usual: self.usual,
+            usual_at: self.usual_at,
             steady: self.steady.filter(|_| !is_jump),
             ..Self::default()
         };
@@ -359,9 +385,11 @@ impl Estimator {
         }
     }
 
-    /// No message contradicts what is known.
-    pub(super) fn is_known(&self) -> bool {
-        self.doubt.is_none()
+    /// A message does not fit, so the master is to be asked soon. Late ones alone may be only a
+    /// busy network.
+    pub(super) fn is_contradicted(&self) -> bool {
+        let cause = self.doubt.as_ref().map(|doubt| doubt.cause);
+        cause.is_some_and(|cause| cause != Cause::Late)
     }
 
     /// Whether the time that is given is certain. Otherwise something does not fit.
@@ -400,6 +428,8 @@ impl Estimator {
         }
         if self.kept.len() == KEPT {
             self.kept.pop_front();
+            // Everything that is kept comes from after the last doubt.
+            self.known_rate = ANY;
         }
         if slow > fast {
             return false;

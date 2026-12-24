@@ -90,6 +90,8 @@ pub(super) struct Follower {
     /// Of each side, the local time of the last measurement.
     measured: Option<[u64; 2]>,
     generation: u64,
+    #[cfg(test)]
+    jumps: u32,
     /// The clock that was locked last, while its time is of use.
     locked: Option<Source>,
     locked_at: u64,
@@ -119,6 +121,8 @@ impl Follower {
             estimator: Estimator::default(),
             measured: None,
             generation: 0,
+            #[cfg(test)]
+            jumps: 0,
             locked: None,
             locked_at: 0,
             was_found: false,
@@ -198,16 +202,22 @@ impl Follower {
         match self.estimator.submit(side, at, limit, now) {
             Change::None => {}
             Change::Doubt => self.ask_now(now),
-            Change::Ask if !self.estimator.is_known() => {
+            Change::Ask if self.estimator.is_contradicted() => {
                 self.wanted.get_or_insert(now);
             }
-            // Late messages alone may be only a busy network. So not too often.
+            // Not too often.
             Change::Ask if now >= self.late_at + LATE_EVERY || self.late_at == 0 => {
                 self.late_at = now;
                 self.wanted.get_or_insert(now);
             }
             Change::Ask => {}
-            Change::Jump => self.next_generation(),
+            Change::Jump => {
+                #[cfg(test)]
+                {
+                    self.jumps += 1;
+                }
+                self.next_generation();
+            }
         }
         self.measured.get_or_insert([now; 2])[side as usize] = now;
     }
@@ -299,7 +309,7 @@ impl Follower {
         };
         let (port, announce) = (best.port, best.announce);
         let other_port = self.parent.map(|(port, _)| port) != Some(port);
-        // Once the old time is of no more use, a jump could not be told from drift.
+        // Once the old time is of no more use, the way to this master starts again too.
         let is_new = self.source_before != Some(announce.grandmaster)
             || (other_port && self.locked.is_none());
         if is_new {
@@ -410,7 +420,8 @@ impl Follower {
             if let Some(mapping) = mapping {
                 return (State::Holding(source), Some(mapping));
             }
-            self.locked = None;
+            // From here on, a jump could not be told from drift. So whatever comes next is new.
+            self.next_generation();
         }
         let state = match self.parent {
             Some((_, source)) => State::Settling(source),
@@ -538,7 +549,7 @@ mod tests {
             assert_eq!(follower.state(1_000 * SECOND), (State::Lost, None));
             assert_eq!(follower.question(1_000 * SECOND), None);
             let state = play(&mut follower, (port(1), 9), 1_001, 5, AHEAD, two_steps);
-            assert_eq!(time_base(state), 2);
+            assert!(time_base(state) > 1);
         }
     }
 
@@ -773,9 +784,23 @@ mod tests {
         }
     }
 
-    /// Returns how many looks were locked, how often a lock claimed too much before a
-    /// message showed the jump, and how often after that, and the time base at the end.
-    fn with_stalls(seed: u64, jump: i64) -> (u32, u32, u32, u64) {
+    #[derive(Debug, Default)]
+    struct Seen {
+        /// Looks that were locked.
+        locked: u32,
+        /// How often a lock claimed too much before a message showed the jump, and after that.
+        before: u32,
+        after: u32,
+        /// Jumps that the follower found.
+        jumps: u32,
+        /// New time bases without a jump, after there was no time for a while and without that.
+        after_a_gap: u32,
+        from_nothing: u32,
+        /// Whether whoever kept something from before the jump was told, by a new time base.
+        is_told: bool,
+    }
+
+    fn with_stalls(seed: u64, jump: i64) -> Seen {
         const HALF: u64 = 40 * SECOND;
         let mut follower = follower();
         let mut stalls = Stalls(seed * 7_919);
@@ -796,7 +821,8 @@ mod tests {
             let sync = made_up::message(0, [0, 0], port(1), sequence, -3, &time);
             queue.push((sent + 50_000 + stalls.next(), None, truth(sent), sync));
         }
-        let (mut locked, mut before, mut after, mut base) = (0, 0, 0, 0);
+        let mut seen = Seen::default();
+        let (mut last, mut base_before, mut had_gap, mut jumps) = (None, None, false, 0);
         let (mut now, mut shown, mut claim) = (SECOND, false, None);
         while now < 80 * SECOND {
             queue.sort_by_key(|(arrives, ..)| *arrives);
@@ -837,34 +863,51 @@ mod tests {
             }
             let (state, mapping) = follower.state(now);
             claim = mapping.filter(|_| matches!(state, State::Locked(_)));
+            had_gap |= mapping.is_none();
             // Somebody reads it later.
             let read = now + stalls.next();
             if let (State::Locked(source), Some(mapping)) = (state, mapping) {
-                locked += 1;
-                base = source.domain.time_base;
+                seen.locked += 1;
+                let base = source.domain.time_base;
+                if last.is_some_and(|last| last != base) && follower.jumps == jumps {
+                    match had_gap {
+                        true => seen.after_a_gap += 1,
+                        false => seen.from_nothing += 1,
+                    }
+                }
+                last = Some(base);
+                jumps = follower.jumps;
+                had_gap = false;
+                if now < HALF {
+                    base_before = Some(base);
+                }
+                seen.is_told = base_before != Some(base);
                 let time =
                     super::super::network_time(&mapping, 10 * SECOND, RawTime::from_ns(read))
                         .unwrap();
                 if time.ns.abs_diff(truth(read)) > time.error_ns {
                     match shown {
-                        true => after += 1,
-                        false => before += 1,
+                        true => seen.after += 1,
+                        false => seen.before += 1,
                     }
                 }
             }
         }
-        (locked, before, after, base)
+        seen.jumps = follower.jumps;
+        seen
     }
 
     #[test]
     fn stalls_of_300_ms_never_make_a_false_claim_or_a_jump() {
-        let mut least = u32::MAX;
+        let (mut least, mut gaps) = (u32::MAX, 0);
         for seed in 1..=400 {
-            let (locked, before, after, base) = with_stalls(seed, 0);
-            assert_eq!((before, after, base), (0, 0, 1), "{seed}");
-            least = least.min(locked);
+            let seen = with_stalls(seed, 0);
+            let wrong = [seen.before, seen.after, seen.jumps, seen.from_nothing];
+            assert_eq!(wrong, [0; 4], "{seed}: {seen:?}");
+            least = least.min(seen.locked);
+            gaps += seen.after_a_gap;
         }
-        println!("locked at {least} looks at least");
+        println!("locked at {least} looks at least, {gaps} new bases after no time");
         assert!(least > 200, "{least}");
     }
 
@@ -885,12 +928,12 @@ mod tests {
         for us in sizes.into_iter().flat_map(|us| [us, -us]) {
             let (mut unnoticed, mut worst, mut wrong) = (0, 0, Vec::new());
             for seed in 1..=600 {
-                let (_, before, after, base) = with_stalls(seed, us * 1_000);
-                if after > 0 || base > 2 {
-                    wrong.push((seed, after, base));
+                let seen = with_stalls(seed, us * 1_000);
+                if seen.after + seen.from_nothing > 0 || seen.jumps > 1 {
+                    wrong.push((seed, seen.after, seen.from_nothing, seen.jumps));
                 }
-                unnoticed += u32::from(base == 1);
-                worst = worst.max(before);
+                unnoticed += u32::from(!seen.is_told);
+                worst = worst.max(seen.before);
             }
             println!("{us} us: no new time base in {unnoticed} of 600, false looks {worst}");
             println!("   wrong: {wrong:?}");
@@ -923,6 +966,114 @@ mod tests {
             }
             // One a second, and never one while another is open.
             assert!((6..=9).contains(&questions.len()), "{jump}: {questions:?}");
+        }
+    }
+
+    /// Plays 200 s with so many messages a second and random delays. The master allows one
+    /// question in `every` seconds. The time jumps after 100 s. Returns the part of the looks
+    /// that were locked, how often the lock was lost, the questions, whether the jump was told
+    /// by a new time base, and the false claims after 2 s.
+    fn long_run(
+        (syncs, every): (u64, i8),
+        delay: impl Fn(u64) -> u64,
+        jump: i64,
+        seed: u64,
+    ) -> (f64, u32, u32, bool, u32) {
+        const HALF: u64 = 100 * SECOND;
+        let mut follower = follower();
+        let mut random = Stalls(seed * 7_919);
+        let truth = |now: u64| match now < HALF {
+            true => now + AHEAD,
+            false => (now + AHEAD).saturating_add_signed(jump),
+        };
+        let mut answers: Vec<(u64, Vec<u8>)> = Vec::new();
+        let (mut looks, mut locked, mut lost, mut questions, mut wrong) = (0, 0, 0, 0, 0);
+        let (mut was_locked, mut before, mut last) = (false, None, None);
+        for turn in 0..199 * syncs {
+            let now = SECOND + turn * SECOND / syncs;
+            for (_, answer) in answers.extract_if(.., |(at, _)| *at <= now) {
+                follower.receive(&answer, now);
+            }
+            if turn % syncs == 0 {
+                follower.receive(&made_up::announce(port(1), turn as u16, 9), now);
+            }
+            random.next();
+            let time = made_up::time(truth(now - delay(random.0 >> 9)));
+            let sync = made_up::message(0, [0, 0], port(1), turn as u16, -3, &time);
+            follower.receive(&sync, now);
+            if let Some(question) = follower.question(now) {
+                questions += 1;
+                random.next();
+                let there = now + delay(random.0 >> 9);
+                let mut answer = made_up::response(port(1), &question, truth(there));
+                answer[33] = every as u8;
+                answers.push((there + delay(random.0 >> 21), answer));
+            }
+            let (state, mapping) = follower.state(now);
+            let is_locked = matches!(state, State::Locked(_));
+            looks += 1;
+            lost += u32::from(was_locked && !is_locked);
+            was_locked = is_locked;
+            if let (State::Locked(source), Some(mapping)) = (state, mapping) {
+                locked += 1;
+                let base = Some(source.domain.time_base);
+                match now < HALF {
+                    true => before = base,
+                    false => last = base,
+                }
+                let off = mapping.offset.abs_diff(truth(now) as i64 - now as i64);
+                let is_soon = (HALF..HALF + 2 * SECOND).contains(&now);
+                wrong += u32::from(off > mapping.error && !is_soon);
+            }
+        }
+        let is_told = last.is_some() && last != before;
+        (
+            f64::from(locked) / f64::from(looks),
+            lost,
+            questions,
+            is_told,
+            wrong,
+        )
+    }
+
+    #[test]
+    fn a_busy_network_costs_no_lock_and_few_questions() {
+        let normal = |random: u64| 20_000 + random % (2 * MS);
+        // Three of four come 3.4 ms late.
+        let jammed = |random: u64| match random % 4 {
+            0 => 20_000,
+            _ => 3_400_000,
+        };
+        for syncs in [8, 128] {
+            for (name, (part, lost, questions, _, wrong)) in [
+                ("normal", long_run((syncs, 0), normal, 0, 5)),
+                ("jammed", long_run((syncs, 0), jammed, 0, 5)),
+            ] {
+                println!("{syncs} {name}: locked {part:.3}, lost {lost}, {questions} questions");
+                assert_eq!(wrong, 0);
+                assert!(questions <= 450, "{questions}");
+                assert!(part > if name == "normal" { 0.97 } else { 0.8 }, "{part}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_is_told_also_if_the_master_allows_few_questions() {
+        for every in [0, 4, 6] {
+            for ms in [5, 20, -5, -20] {
+                let runs = (1..=20).map(|seed| {
+                    let delay = |random: u64| 20_000 + random % (MS / 5);
+                    long_run((8, every), delay, ms * MS as i64, seed)
+                });
+                let (mut told, mut known) = (0, 0);
+                for (_, _, _, is_told, wrong) in runs {
+                    told += u32::from(is_told);
+                    known += u32::from(wrong > 0);
+                }
+                println!("one in {} s, {ms} ms: told in {told} of 20", 1 << every);
+                assert_eq!(told, 20, "{every} {ms}");
+                assert!(every > 0 || known == 0);
+            }
         }
     }
 }

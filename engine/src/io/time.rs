@@ -196,7 +196,10 @@ mod tests {
     /// Who may still use one, and what for. Never for a time of the sound.
     const ALLOWED: &[(&str, &str)] = &[
         ("io/time.rs", "converts it"),
-        ("network_time.rs", "a date if there is no network clock"),
+        (
+            "network_time/date.rs",
+            "a date if there is no network clock",
+        ),
         ("io/kinds/webrtc/crypto.rs", "time limits of a library"),
         ("io/kinds/webrtc/endpoint.rs", "time limits of a library"),
     ];

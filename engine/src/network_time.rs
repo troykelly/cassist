@@ -5,6 +5,7 @@
 //! [`RawTime`]. Network times are nanoseconds since the start of 1970 on the
 //! scale of the grandmaster, normally TAI, which has no leap seconds. This sets no clock.
 
+mod date;
 mod estimate;
 mod filter;
 mod follower;
@@ -169,11 +170,8 @@ impl Clock {
                 from_network: true,
             });
         }
-        let since = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)?;
         Ok(Tai {
-            ns: u64::try_from(since.as_nanos()).map_err(io::Error::other)? + TAI_AHEAD_NS,
+            ns: date::utc_now()? + TAI_AHEAD_NS,
             from_network: false,
         })
     }
