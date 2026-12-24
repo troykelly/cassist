@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+// The Cast receiver page: static files only, no Worker script. See README.md.
+// There is no name and no route outside of the two environments. So a command without
+// --env stops with an error and cannot replace the live page by mistake.
+{
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": { "directory": "./page" },
+  // Routes, not custom domains: those would make DNS records behind the back of the
+  // repository that owns them.
+  "env": {
+    "staging": {
+      "name": "cassist-cast-staging",
+      "routes": [{ "pattern": "cast-staging.cassist.app/*", "zone_name": "cassist.app" }]
+    },
+    "production": {
+      "name": "cassist-cast",
+      "routes": [{ "pattern": "cast.cassist.app/*", "zone_name": "cassist.app" }]
+    }
+  }
+}

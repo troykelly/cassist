@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Follows the time that is due although the card runs a little fast or slow.
-//!
-//! The music is read slightly faster or slower than it was made, between its
-//! samples where needed. The change is far too small to be heard as another pitch.
-
-use crate::shared_time::SAMPLE_RATE;
+//! Places in the stream, between its samples too. How the time that is due is followed
+//! although the card runs a little fast or slow is in [`crate::rate`].
 
 /// A place in the stream: a timestamp, and a part of a frame from 0 up to 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -31,37 +27,13 @@ impl Place {
     }
 }
 
-/// Per second: an error loses this part of itself, if nothing else happens.
-const PULL: f64 = 0.5;
-/// Per second and second. A quarter of the square of [`PULL`], so that the
-/// correction settles without swinging.
-const LEARN: f64 = PULL * PULL / 4.0;
-/// Most by which the speed is changed: 0.1 %. Sound cards are far closer.
-const MAX_CHANGE: f64 = 0.001;
-
-/// Learns by how much the card is off, and corrects what has added up.
-#[derive(Default)]
-pub(super) struct Speed {
-    learned: f64,
-}
-
-impl Speed {
-    /// How many frames of the stream to read for each frame of the next `frames`
-    /// that are written, if the stream is `behind` by so many frames.
-    pub(super) fn next(&mut self, behind: f64, frames: usize) -> f64 {
-        let rate = f64::from(SAMPLE_RATE);
-        let change = behind * PULL / rate + self.learned;
-        if change.abs() < MAX_CHANGE {
-            let seconds = frames as f64 / rate;
-            self.learned += behind * LEARN / rate * seconds;
-        }
-        1.0 + change.clamp(-MAX_CHANGE, MAX_CHANGE)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        rate::{Speed, MAX_CHANGE},
+        shared_time::SAMPLE_RATE,
+    };
 
     #[test]
     fn places_wrap_and_keep_their_parts() {
@@ -84,7 +56,7 @@ mod tests {
 
     /// `card` is how much faster than it should the card runs.
     fn settle(card: f64, start: f64, blocks: usize) -> (f64, f64) {
-        let mut speed = Speed::default();
+        let mut speed = Speed::new(SAMPLE_RATE);
         let (mut behind, mut worst) = (start, 0.0_f64);
         for block in 0..blocks {
             let change = speed.next(behind, 1_024) - 1.0;

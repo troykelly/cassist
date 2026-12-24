@@ -62,10 +62,10 @@ CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
 before enabling their checks on `main`.
 
 `bin/check-confined-ffmpeg` runs what depends on the processor. First come the tests in
-`engine/tests/confined_helper.rs`: attacks that the player's limits must refuse. Then come the two
+`engine/tests/confined_helper.rs`: attacks that the player's limits must refuse. Then come the
 ignored tests that need a real `/usr/bin/ffmpeg`: it has to decode a FLAC, MP3, AAC and WAV file,
-and M4A files with AAC and with ALAC, with these limits, and the player has to start network
-control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64 and
+and M4A files with AAC and with ALAC, with these limits, a seek has to give the same sound as a full
+decode, and the player has to start network control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64 and
 64-bit ARM.
 
 `bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`

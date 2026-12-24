@@ -15,6 +15,7 @@ mod repair;
 mod speed;
 
 use crate::{
+    rate::Speed,
     rtp::{MulticastReceiver, Packet, MAX_DATAGRAM},
     shared_time::{Follower, Heard, RawClock, SAMPLE_RATE},
     speaker_stream::{Address, PACKET_FRAMES},
@@ -29,7 +30,7 @@ use nix::{
 };
 use output::Output;
 use repair::Repair;
-use speed::{Place, Speed};
+use speed::Place;
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -333,7 +334,7 @@ impl Speaker {
                 earlier_ns,
                 cursor: None,
                 error_ns: 0,
-                speed: Speed::default(),
+                speed: Speed::new(SAMPLE_RATE),
                 filter: Filter::new(),
                 fade: Fade::default(),
             },

@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 pub mod abs_progress;
+#[cfg(target_os = "linux")]
+pub mod acme;
 pub mod aes67_sdp;
 pub mod announcement;
 pub mod artwork;
@@ -16,13 +18,18 @@ pub mod emby;
 pub mod fanout;
 pub mod file_source;
 pub mod graph;
+pub mod io;
 pub mod lan;
 pub mod lan_service;
 #[cfg(target_os = "linux")]
 pub mod local_player;
 mod network_pcm;
+#[cfg(target_os = "linux")]
+pub mod network_time;
+pub mod osc;
 pub mod private_engine;
 pub mod processing;
+pub mod rate;
 pub mod rtp;
 pub mod session;
 mod session_control;
@@ -33,6 +40,18 @@ pub mod speaker;
 pub mod speaker_stream;
 pub mod telemetry;
 pub mod url_source;
+
+/// When this program was built, in Unix seconds. No clock before this can be right. A
+/// release passes the time of its commit, so that the same sources give the same
+/// program. Without that, it is 1 January 2026.
+pub(crate) const BUILT: u64 = match option_env!("CASSIST_BUILT") {
+    None => 1_767_225_600,
+    Some(text) => match u64::from_str_radix(text, 10) {
+        // Until 2100, so that milliseconds are refused too.
+        Ok(seconds) if seconds >= 1_767_225_600 && seconds < 4_102_444_800 => seconds,
+        _ => panic!("CASSIST_BUILT is no time in Unix seconds"),
+    },
+};
 
 use std::{
     collections::VecDeque,
