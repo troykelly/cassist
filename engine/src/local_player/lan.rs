@@ -1087,7 +1087,7 @@ impl Lan {
         let from = service.certificate_validity().0;
         let now = (self.system.now)().and_then(|now| i64::try_from(now).ok());
         if now.is_some_and(|now| now < from) {
-            return Err("clock_behind".into());
+            return Err("certificate_renewing".into());
         }
         // The same check as when a device uses the code: it would be refused.
         if service.pairing_health().map_err(refusal)?.clock_behind {

@@ -2007,7 +2007,7 @@ fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
     let timing = || Timing {
         look_at_certificate: LONG * 100,
         steady: LONG * 100,
-        settled: Duration::from_secs(1),
+        settled: Duration::from_secs(3),
         ..QUICK
     };
     for restarts in [false, true] {
@@ -2027,7 +2027,7 @@ fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
             let mut lan = start();
             let check = |lan: Arc<Lan>| async move {
                 assert!(!has_begun(&lan));
-                let refused = json!({"error": "clock_behind"});
+                let refused = json!({"error": "certificate_renewing"});
                 assert_eq!(seen(&lan.pair(false)), refused);
                 let running = service(&lan);
                 until("a certificate for now", || has_begun(&lan)).await;
@@ -2053,6 +2053,57 @@ fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
             }
         });
     }
+}
+
+/// The clock was years behind, and jumps forward to the right time. There is no wait,
+/// although a jump otherwise means one.
+#[test]
+fn the_certificate_before_a_wrong_clock_is_used_at_once() {
+    const DAY: i64 = 24 * 60 * 60;
+    let timing = || Timing {
+        settled: LONG * 100,
+        ..QUICK
+    };
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let first = home.lan(home.passed(), timing());
+        with_running(&first, until_running(&first)).await;
+        let path = home.path("identity/certificate.der");
+        let good = fs::read(&path).unwrap();
+        // What was made in between, for a time long ago.
+        let key = fs::read(home.path("identity/key.der")).unwrap();
+        let pair = rcgen::KeyPair::try_from(key.as_slice()).unwrap();
+        let now = i64::try_from((SYSTEM.now)().unwrap()).unwrap();
+        let time = |days: i64| {
+            let at = x509_parser::time::ASN1Time::from_timestamp(now + days * DAY);
+            at.unwrap().to_datetime()
+        };
+        let mut params = rcgen::CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+        params.not_before = time(-900);
+        params.not_after = time(-100);
+        let ended = params.self_signed(&pair).unwrap().der().to_vec();
+        let old = home.path("identity/certificate.old");
+        for has_earlier in [false, true] {
+            fs::write(&path, &ended).unwrap();
+            if has_earlier {
+                fs::write(&old, &good).unwrap();
+                fs::set_permissions(&old, Permissions::from_mode(0o600)).unwrap();
+            }
+            let lan = home.lan(home.passed(), timing());
+            lock(&lan.clock).has_jumped = true;
+            with_running(&lan, async {
+                if has_earlier {
+                    until_running(&lan).await;
+                    assert!(service(&lan).shows_certificate(&good.clone().into()));
+                } else {
+                    until_failed(&lan, CLOCK_WRONG).await;
+                    sleep(QUICK.longest_pause * 2).await;
+                    assert_ne!(state(&lan), "running");
+                }
+            })
+            .await;
+        }
+    });
 }
 
 /// Installed versions of Home Assistant and the app would take the key of another

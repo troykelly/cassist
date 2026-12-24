@@ -20,11 +20,15 @@ installer. Nothing calls `Acme::start` outside of tests.
   runs, the clock must have gone on for 20 hours without a jump before that. If the clock
   jumps so far that the certificate seems to have ended, the service stops, and makes
   another one only after 10 minutes without a jump.
-- **A clock before the date of the build, or before the start of the present certificate,**
-  is behind. Then the present certificate is used as it is. If there is none, it begins at
-  the date of the build, and is made again once the clock is right and has gone on without
-  a jump. Releases must set `CASSIST_BUILT` to the time of the commit, in Unix seconds.
-  Without it, the date is 1 January 2026.
+- **A clock before the date of the build** was never set. The present certificate is used as
+  it is. If there is none, it begins at the date of the build, and is made again once the
+  clock is right. Releases must set `CASSIST_BUILT` to the time of the commit, in Unix
+  seconds. Without it, the date is 1 January 2026.
+- **A certificate that begins later than now** was made while the clock was ahead, or the
+  clock is behind now. The engine cannot tell. It makes a new one after 10 minutes without a
+  jump, also after a restart, and gives no pairing code until then. The old one is kept
+  beside it. If the new one seems to have ended after a jump, and the old one is valid, the
+  old one is used at once.
 - A certificate for the name stays in use when it has expired. The browser says so. The
   clock of the engine may be the one that is wrong.
 - `LocalService::authorities` lists every `Host` that counts now. Ask for each request.
@@ -121,9 +125,10 @@ measured: memory, and the size of the program.
 
 - Removing the name and setting it again forgets a wait that the authority asked for.
 - If the clock is more than 7 days ahead when the engine's own certificate is made or
-  renewed at a start, others refuse it. Once the clock is right, it is made again after 10
-  minutes without a jump, also after a restart. Until then, there is no pairing code. Home
-  Assistant may have stopped by then, until a person acts.
+  renewed at a start, others refuse it until 10 minutes after the clock is right. Home
+  Assistant may have stopped by then, until a person acts. If the clock was more than 23 days
+  ahead, the list of pairings keeps that time, and `clock_behind` stays: see `lan.md`.
+- A clock that is corrected very slowly, without a jump, cannot be noticed.
 - While a clock was never set, a pairing that ended while the computer was off works again.
   It is refused within a second once the clock is right.
 

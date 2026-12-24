@@ -64,6 +64,8 @@ mod tests;
 /// PKCS#8 with the public key, which shows damage to either half.
 const KEY: &str = "key.der";
 const CERTIFICATE: &str = "certificate.der";
+/// The one before. If the clock was wrong when it was replaced, it can be the right one.
+const EARLIER: &str = "certificate.old";
 /// When the last backup was made. Only a help for the owner.
 const BACKED_UP: &str = "backup.time";
 /// Not `TEMPORARY`: the service can renew its certificate at the same moment.
@@ -480,25 +482,34 @@ impl Folder {
         let certificate = self.read(CERTIFICATE)?;
         let created = made || (certificate.is_none() && !self.has_pairings()?);
         // While the clock is surely or probably behind, the present one is used as it is.
-        let current = certificate.and_then(|der| {
-            let from = begins(&der)?;
-            let until = usable_until(&der, &key, address, now.max(from))?;
+        let current = certificate.as_ref().and_then(|der| {
+            let from = begins(der)?;
+            let until = usable_until(der, &key, address, now.max(from))?;
             if until < EARLIEST_CLOCK {
                 return None; // It has surely ended, whatever the clock says.
             }
             let is_behind = now < EARLIEST_CLOCK || now < from;
             let is_enough = is_behind
-                || (until - now >= RENEW_BEFORE && until != PROVISIONAL && !is_too_long(&der));
-            Some((der, is_enough))
+                || (until - now >= RENEW_BEFORE && until != PROVISIONAL && !is_too_long(der));
+            Some((der.clone(), is_enough))
         });
+        // The clock was behind when the present one was made, and is right again.
+        let earlier = match current {
+            None => self.earlier(certificate.as_ref(), &key, address, now)?,
+            Some(_) => None,
+        };
+        let current = match earlier {
+            Some(der) => {
+                self.replace(CERTIFICATE, &der)?;
+                Some((der, true))
+            }
+            None => current,
+        };
         let mut not_renewed = None;
         let leaf = match current {
             Some((der, true)) => der.to_vec(),
             current => {
-                let renewed = certify(&key, address, now).and_then(|der| {
-                    self.replace(CERTIFICATE, &der)?;
-                    Ok(der)
-                });
+                let renewed = self.certify_anew(certificate.as_ref(), &key, address, now);
                 match (renewed, current) {
                     (Ok(der), _) => der,
                     (Err(error), Some((der, _))) => {
@@ -533,24 +544,56 @@ impl Folder {
     pub(super) fn renew(&self, address: IpAddr, now: u64) -> Result<Vec<u8>, Error> {
         let now = i64::try_from(now).map_err(|_| Error::Clock)?;
         let key = Key::parse(self.read(KEY)?.ok_or(Error::KeyMissing)?)?;
-        let der = certify(&key, address, now)?;
-        self.replace(CERTIFICATE, &der)?;
-        Ok(der)
+        self.certify_anew(self.read(CERTIFICATE)?.as_ref(), &key, address, now)
     }
 
-    /// Whether `load` would replace a certificate for this address, because it seems to
-    /// have ended.
+    /// Keeps the present certificate beside the new one.
+    fn certify_anew(
+        &self,
+        present: Option<&Zeroizing<Vec<u8>>>,
+        key: &Key,
+        address: IpAddr,
+        now: i64,
+    ) -> Result<Vec<u8>, Error> {
+        let new = certify(key, address, now)?;
+        if let Some(present) = present {
+            if lifetime(present, key, address).is_some() && !is_too_long(present) {
+                self.replace(EARLIER, present)?;
+            }
+        }
+        self.replace(CERTIFICATE, &new)?;
+        Ok(new)
+    }
+
+    /// The certificate before the present one, if that has ended and this one is valid.
+    fn earlier(
+        &self,
+        present: Option<&Zeroizing<Vec<u8>>>,
+        key: &Key,
+        address: IpAddr,
+        now: i64,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
+        let present = present.and_then(|der| lifetime(der, key, address));
+        if now < EARLIEST_CLOCK || present.is_none_or(|(_, until)| now <= until) {
+            return Ok(None);
+        }
+        let earlier = self.read(EARLIER)?;
+        Ok(earlier.filter(|der| usable_until(der, key, address, now).is_some()))
+    }
+
+    /// Whether `load` would make a new certificate for this address, because the present
+    /// one seems to have ended.
     pub(super) fn has_ended(&self, address: IpAddr, now: u64) -> bool {
         let (Ok(Some(key)), Ok(Some(der)), Ok(now)) =
             (self.read(KEY), self.read(CERTIFICATE), i64::try_from(now))
         else {
             return false;
         };
-        let (Ok(key), Some(from)) = (Key::parse(key), begins(&der)) else {
+        let Ok(key) = Key::parse(key) else {
             return false;
         };
-        let until = usable_until(&der, &key, address, from);
-        until.is_some_and(|until| until < now)
+        lifetime(&der, &key, address).is_some_and(|(_, until)| until < now)
+            && !matches!(self.earlier(Some(&der), &key, address, now), Ok(Some(_)))
     }
 
     /// The directory for the pairing store. Call `load` first: once there are
@@ -1230,6 +1273,12 @@ fn certify(key: &Key, address: IpAddr, now: i64) -> Result<Vec<u8>, Error> {
 fn begins(der: &[u8]) -> Option<i64> {
     let (_, certificate) = parse_x509_certificate(der).ok()?;
     Some(certificate.validity().not_before.timestamp())
+}
+
+/// When a certificate of this key, for this address, begins and ends.
+fn lifetime(der: &[u8], key: &Key, address: IpAddr) -> Option<(i64, i64)> {
+    let from = begins(der)?;
+    Some((from, usable_until(der, key, address, from)?))
 }
 
 /// As older players made it.

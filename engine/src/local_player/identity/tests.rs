@@ -343,6 +343,35 @@ fn the_certificate_suits_devices_whose_clock_is_wrong() {
     assert!(!Folder::is_due(made, 5));
 }
 
+/// The clock is behind by years, but after the build. Then it jumps to the right time.
+#[test]
+fn a_good_certificate_survives_a_clock_that_was_far_behind() {
+    let state = Synthetic::new();
+    let right = NOW + 3 * LIFETIME;
+    let time = |now: i64| u64::try_from(now).unwrap();
+    let good = state.start(right).unwrap();
+    // Replaced only by the running service.
+    assert_eq!(state.start(NOW).unwrap().leaf, good.leaf);
+    let made = state.open().unwrap().renew(ADDRESS, time(NOW)).unwrap();
+    assert_eq!(state.start(NOW + DAY).unwrap().leaf.to_vec(), made);
+    let folder = state.open().unwrap();
+    assert!(!folder.has_ended(ADDRESS, time(right)));
+    drop(folder);
+    for _ in 0..2 {
+        assert_eq!(state.start(right + DAY).unwrap().leaf, good.leaf);
+    }
+    // Once both have ended, there is a new one.
+    let later = right + 2 * LIFETIME;
+    assert!(state.open().unwrap().has_ended(ADDRESS, time(later)));
+    let new = state.start(later).unwrap();
+    assert_eq!(validity(&new.leaf), (later - BACKDATED, later + LIFETIME));
+    // One of another key or for another address is never taken.
+    let state = Synthetic::seeded();
+    fs::write(state.path("identity/certificate.old"), &good.leaf).unwrap();
+    state.mode("identity/certificate.old", 0o600);
+    assert_ne!(state.start(right).unwrap().leaf, good.leaf);
+}
+
 #[test]
 fn replaces_the_long_certificate_of_an_older_player() {
     let state = Synthetic::seeded();

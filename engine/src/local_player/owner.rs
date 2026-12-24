@@ -539,6 +539,15 @@ Network control of this player is still starting.
 Wait a few seconds. Then run this again."
                 .into()
         }
+        "certificate_renewing" => {
+            return "\
+The clock of this computer was changed. The player is making a new certificate for
+devices, which takes about 10 minutes.
+Check that the date and time are right, and leave the player running. Then run this
+again. The pairings stay as they are.
+No code was made."
+                .into()
+        }
         "clock_behind" => {
             return format!(
                 "{}\n{CLOCK_WAS_AHEAD}\nNo code was made.",
