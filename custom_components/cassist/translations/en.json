@@ -27,7 +27,7 @@
           "code": "One-time code"
         },
         "data_description": {
-          "address": "Copy it from Cassist's web page, for example `{example_address}`.",
+          "address": "If an address is filled in, it is the last known one. Check it.",
           "code": "Paste the whole code. Use only a code that you have just made yourself. It is long because it also proves that this is your Cassist."
         },
         "submit": "Pair again"
@@ -40,7 +40,7 @@
           "code": "One-time code"
         },
         "data_description": {
-          "address": "Copy it from Cassist's web page, for example `{example_address}`.",
+          "address": "If an address is filled in, it is the last known one. Check it.",
           "code": "Paste the whole code. Use only a code that you have just made yourself. It is long because it also proves that this is your Cassist."
         },
         "submit": "Pair again"

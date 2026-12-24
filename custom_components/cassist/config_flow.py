@@ -236,6 +236,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         except client.Unavailable:
             return await self._async_ask_again(_ADDRESS, "cannot_reach", unsent=True)
         except IdentityMismatch:
+            self._note_check(handoff, False)
             return await self._async_ask_again(_ADDRESS, "not_confirmed", unsent=True)
         except client.PairingRejected:
             return await self._async_ask_again(_CODE, "code_refused", unsent=False)
@@ -248,9 +249,10 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._note_check(handoff)
         return await self._async_check()
 
-    def _note_check(self, handoff: Handoff) -> None:
-        self._known = f"https://{handoff.origin.authority}"
-        note_check(self.hass, handoff.pin, self._known, True)
+    def _note_check(self, handoff: Handoff, ours: bool = True) -> None:
+        address = f"https://{handoff.origin.authority}"
+        self._known = address if ours else None
+        note_check(self.hass, handoff.pin, address, ours)
 
     async def save(self, credentials: client.Credentials) -> str:
         """Store the token for client.pair (client.CredentialStore)."""

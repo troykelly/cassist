@@ -27,7 +27,7 @@
           "code": "[%key:component::cassist::config::step::user::data::code%]"
         },
         "data_description": {
-          "address": "[%key:component::cassist::config::step::user::data_description::address%]",
+          "address": "[%key:component::cassist::config::step::reconfigure::data_description::address%]",
           "code": "[%key:component::cassist::config::step::user::data_description::code%]"
         },
         "submit": "Pair again"
@@ -40,7 +40,7 @@
           "code": "[%key:component::cassist::config::step::user::data::code%]"
         },
         "data_description": {
-          "address": "[%key:component::cassist::config::step::user::data_description::address%]",
+          "address": "If an address is filled in, it is the last known one. Check it.",
           "code": "[%key:component::cassist::config::step::user::data_description::code%]"
         },
         "submit": "[%key:component::cassist::config::step::reauth_removed::submit%]"

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import socket
@@ -15,6 +16,7 @@ from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import AsyncMock, Mock, patch
 
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from homeassistant import loader
 from homeassistant.config_entries import (
     SOURCE_RECONFIGURE,
@@ -47,6 +49,12 @@ from custom_components.cassist.const import (
 )
 from custom_components.cassist.storage import PairingFile, StorageFailed
 from custom_components.cassist.tests.fake_router import FakeRouter
+from custom_components.cassist.tests.loopback_fixture import (
+    b64,
+    leaf,
+    server_context,
+    standard_key,
+)
 
 FORM, ABORT, CREATED = FlowResultType.FORM, FlowResultType.ABORT, FlowResultType.CREATE_ENTRY
 WRITE = "homeassistant.helpers.storage.write_utf8_file_atomic"
@@ -819,6 +827,39 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.hass.config_entries.async_entries(DOMAIN)), 1)
 
     # Pairing again
+
+    async def test_a_false_device_at_the_saved_address_gets_no_byte_of_the_code(self):
+        """The saved address is filled in unchecked. The key in the code decides, before anything is sent."""
+        entry = await self.added()
+        self.hass.data.pop("cassist_checked")  # as after a restart
+        self.engine._server.close()
+        key, received, met = standard_key(), [], []
+        context = server_context(leaf(key, "127.0.0.1", False), key)
+        context.sni_callback = lambda *_: met.append(1)  # each handshake, also one that we end at once
+
+        async def take(reader, writer):
+            with suppress(OSError):
+                received.append(await reader.read(65536))
+            writer.transport.abort()
+
+        port = int(self.engine.origin.rpartition(":")[2])
+        async with await asyncio.start_server(take, "127.0.0.1", port, ssl=context):
+            flow = await self.start(entry)
+            self.assert_form(flow, "reconfigure", {})  # filled in, but not linked or called right
+            self.assertEqual(flow["description_placeholders"]["address"], "the one that Cassist showed after the installation")
+            self.assertNotIn("127.0.0.1", flow["description_placeholders"]["page"])
+            self.assert_form(await self.submit(flow), "reconfigure", {"address": "not_confirmed"})
+            await asyncio.sleep(0.05)  # for whatever may still be on the loopback
+            self.assertEqual((len(met), b"".join(received)), (1, b""))
+            # From now on it is known that a stranger answers there.
+            self.flows.async_abort(flow["flow_id"])
+            flow = await self.start(entry)
+            self.assertEqual((flow["errors"], flow["description_placeholders"]["stranger"]), ({"base": "stranger"}, self.engine.origin))
+            # The control: with its own key in the code, the same device does get the request.
+            spki = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+            other = await self.start()
+            await self.submit(other, self.engine.code(pin=b64(hashlib.sha256(spki).digest())))
+            self.assertIn(b"grant", b"".join(received))
 
     async def test_reconfigure_keeps_the_entry(self):
         entry = await self.added()
