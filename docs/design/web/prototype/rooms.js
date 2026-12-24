@@ -15,6 +15,8 @@ export function waitWords(x, o) {
   if (x.state === 'playing' && roomsOf(x).some((y) => y !== o && y.available)) return `${n} is not found. It joins ${r?.lost ? 'again ' : ''}when it is back.`;
   return `${n} is not found. Press play when it is back.`;
 }
+// chosen and in order, but nobody hears it: the volume is 0, or the sound is muted in this room
+const hush = (x, o) => (!o.available || !sounding(x) ? '' : E.find(x.id, o.id)?.mute ? 'Silent. The sound is muted here' : o.volume === 0 ? 'Silent. The volume is 0' : '');
 function status(x) {
   if (ui.lost) return sounding(x) ? state('', 'sound', 'Was playing') : state('', 'pause', `Was paused${x.player?.kind === 'book' ? ` at ${at(x.player)}` : ''}`);
   const os = roomsOf(x), ok = os.filter((o) => o.available && o.sync === 'in_sync').length, miss = os.filter((o) => !o.available), stuck = os.find((o) => o.stuck);
@@ -23,6 +25,7 @@ function status(x) {
   if (!sounding(x)) return x.state === 'paused' ? pausedLine(x) : x.state === 'stopped' ? 'Stopped' : 'Silent';
   if (miss.length) return state('err', 'off', `${bdi(miss[0].name)} is not found`);
   if (stuck) return state('warn', 'warn', `${bdi(stuck.name)} is silent`);
+  if (os.length && os.every((o) => hush(x, o))) return state('warn', 'warn', os.length === 1 ? hush(x, os[0]) : 'Silent in all rooms');
   if (os.length === 1) return ['in_sync', 'unknown'].includes(os[0].sync) ? state('good', 'sound', 'Playing') : syncLine(os[0], true);
   if (ok === os.length) return state('good', 'check', 'Playing in sync');
   return os.every((o) => o.sync === 'unknown') ? state('warn', 'warn', 'Playing. Not known if in sync') : state('warn', 'wait', `${ok} of ${os.length} rooms in sync`);
@@ -45,9 +48,9 @@ const again = (x, o) => (['in_use', 'not_taken'].includes(o.reason) ? `<p class=
 function sound(x, sheet) {
   const os = roomsOf(x), p = x.player, rest = S.outputs.filter((o) => !os.includes(o)), n = os.length, others = (o) => E.into(o.id).map((r) => E.source(r.from)).filter((y) => y !== x);
   const on = (o) => {
-    const sub = ui.lost ? status(x) : !o.available ? gone(o) : x.state === 'paused' ? 'Paused' : x.state === 'stopped' ? 'Stopped' : !sounding(x) ? 'Silent, waiting' : syncLine(o);
+    const sub = ui.lost ? status(x) : !o.available ? gone(o) : x.state === 'paused' ? 'Paused' : x.state === 'stopped' ? 'Stopped' : !sounding(x) ? 'Silent, waiting' : hush(x, o) ? state('warn', 'warn', hush(x, o)) : syncLine(o);
     return `<li><button class="row" role="switch" aria-checked="true" ${act('link', x.id, o.id)}><span class="t"><b><span class="sr">Play in </span>${bdi(o.name)}</b><span class="sr">,</span><span>${sub}${others(o).length ? `<span class="ln">Together with ${list(others(o).map((y) => bdi(soundName(y))))}</span>` : ''}</span></span><span class="switch">${icon('check')}</span></button>
-      ${o.stuck ? `<p class="btns">${btn('Play anyway, not in sync', act('anyway', o.id), 'tone')}${btn('Take this room off', act('link', x.id, o.id), 'tone')}</p>` : ''}${!o.available && !ui.lost ? `<p class="mut">${waitWords(x, o)}</p>${again(x, o)}` : ''}${o.available ? volume(o) : ''}</li>`;
+      ${o.stuck ? `<p class="btns">${btn('Play anyway, not in sync', act('anyway', o.id), 'tone')}${btn('Take this room off', act('link', x.id, o.id), 'tone')}</p>` : ''}${!o.available && !ui.lost ? `<p class="mut">${waitWords(x, o)}</p>${again(x, o)}` : ''}${!ui.lost && hush(x, o) ? `<p class="btns">${E.find(x.id, o.id).mute ? btn('Sound on', act('mute', x.id, o.id), 'tone', 'vol') : btn('Set it to 20', act('vol20', o.id), 'tone', 'vol')}</p>` : ''}${o.available ? volume(o) : ''}</li>`;
   };
   const add = (o) => {
     if (ui.pending === `${x.id}-${o.id}`) return `<li class="row" aria-busy="true"><span class="t"><b>${bdi(o.name)}</b><span>${state('', 'work', 'Adding this room…')}</span></span></li>`;

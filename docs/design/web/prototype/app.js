@@ -1,5 +1,5 @@
 // Clickable prototype. Address options: world=none|empty|home|two|studio|crowded|names, theme=light|dark, dir=rtl, tab=home|music|board|settings,
-// open=<screen>, show=<id>, sel=<id>, fault=lost|lostact|noanswer|full|joining|late|gone|waiting|restart|unsure|pending|look, still=1, bare=1
+// open=<screen>, show=<id>, sel=<id>, fault=lost|lostact|noanswer|full|joining|late|gone|waiting|quiet|restart|unsure|pending|look, still=1, bare=1
 import { createEngine, LIBRARY } from './fake-engine.js';
 import { icon, mark, art } from './look.js';
 import { settings, pair, KINDS } from './setup.js';
@@ -204,7 +204,7 @@ const DO = {
   remove: (id) => { const x = E.source(id), n = bdi(x.name); run([{ do: 'remove', id }], () => { close(); ui.sel = null; toast(`${n} is removed.`); }); },
   delgroup: (id) => { const g = S.groups.find((x) => x.id === id), n = bdi(g.name); run([{ do: 'remove', id }], () => { close(); ui.show = null; toast(`The group ${n} is deleted. What plays goes on.`); }); },
   stopfade: (to) => run([{ do: 'stopFade', to }], () => toast('The fade is stopped. Both sounds stay as loud as they are now.')),
-  mute: (from, to) => run([{ do: 'setRoute', from, to, mute: !E.find(from, to).mute }]),
+  vol20: (id) => run([{ do: 'setVolume', output: id, volume: 20 }]), mute: (from, to) => run([{ do: 'setRoute', from, to, mute: !E.find(from, to).mute }]),
   addto: (from, to) => runU([{ do: 'route', from, to, ifBusy: 'mix' }], () => `${bdi(E.source(from).name)} now goes into ${bdi((E.source(to) || E.output(to)).name)}.`, () => ui.sheet.pop()),
   theme: (t) => { document.documentElement.dataset.theme = t; }, swap: (...s) => { ui.sheet.pop(); open(...s); }, seeboard: () => { close(); DO.tab('board'); }, seehome: () => { close(); DO.tab('home'); },
   found: (kind, name) => { E.setup('in', kind, name); ui.sheet = []; ui.tab = 'board'; ui.sel = null; DO.sel(S.inputs.at(-1).id, true); toast(`${bdi(name)} is ready. Now tap where it should go.`); },

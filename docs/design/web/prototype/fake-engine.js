@@ -216,6 +216,7 @@ export function createEngine(name = 'home', { still = false, full = false, fault
     for (const p of s.inputs) if (p.player) p.state = 'stopped';
     s.routes.push(route('i1', 'o5')); Object.assign(output('o5'), { available: false, reason: 'not_taken' });
   }
+  if (fault === 'quiet') { output('o1').volume = 0; find('p1', 'o2').mute = true; }   // two rooms, two reasons for silence
   if (fault === 'late') { Object.assign(output('o2'), { sync: 'joining', joined: Date.now() - 9000, stuck: true }); }
 
   if (!still) setInterval(() => {

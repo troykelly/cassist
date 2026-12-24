@@ -83,6 +83,8 @@ for (w of [390, 1440]) {
   await go('world=home'); const view = async (what) => assert.deepEqual(await p.evaluate(() => { const e = document.activeElement, r = e.getBoundingClientRect(), b = document.querySelector('.tabs'), low = getComputedStyle(b).position === 'fixed' && !e.closest('dialog, .tabs') ? b.getBoundingClientRect().top : innerHeight; return r.top >= -1 && r.bottom <= low + 1 ? '' : `${e.textContent.slice(0, 40)} ${Math.round(r.top)} to ${Math.round(r.bottom)}, visible until ${Math.round(low)}`; }), '', `${w}: focus out of view, ${what}`);
   for (let k = 0; k < 18; k++) { await p.keyboard.press('Tab'); await wait(30); await view(`Tab ${k}`); }
   await go(`world=home&${phone ? 'open=show,p1' : 'show=p1'}`); for (let k = 0; k < 40 && !(await p.evaluate(() => document.activeElement.matches('[data-k="link-p1-o2"]'))); k++) await p.keyboard.press('Tab'); await p.keyboard.press('Space'); await wait(200); await view('after a room was switched off');
+  // a silent room says why, and one tap helps
+  await go('world=home&fault=quiet'); await see('Silent in all rooms'); await show('p1'); await word('Set it to 20', inn); await not('The volume is 0'); await word('Sound on', inn); await not('muted here'); await see('Playing in sync'); await focus('Sound on');
   // no answer from Cassist: only what is known, and once more
   await go('world=home&fault=noanswer'); await tap('.places .round'); await see('Cassist did not answer in time. Slow Morning still plays.'); await tap('[data-act=oncemore]'); await see('Paused');
   // random taps: rooms once, the focus never lost, "now plays" only where it is true
