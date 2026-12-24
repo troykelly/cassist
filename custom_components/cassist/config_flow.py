@@ -28,7 +28,6 @@ from homeassistant.config_entries import (
 )
 from homeassistant.core import CALLBACK_TYPE, HassJob, callback
 from homeassistant.data_entry_flow import UnknownFlow
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.selector import (
     TextSelector,
@@ -37,12 +36,12 @@ from homeassistant.helpers.selector import (
 )
 
 from . import client, issues
-from ._local_transport import IdentityMismatch
+from ._local_transport import DatesOnly, IdentityMismatch
 from ._player_types import NotNegotiated, RequestFailed
 from ._router_link import open_router
 from ._router_reader import Reader
 from ._router_wire import Part, Refusal
-from ._words import ADD, PAIRED, is_ours, moment, note_check, place
+from ._words import ADD, PAIRED, engine_device, is_ours, moment, note_check, place
 from .const import (
     CONF_PAIRING,
     DOMAIN,
@@ -70,6 +69,7 @@ _ECHO_LIMIT = 64
 # A browser that disappears tells nobody. After this the flow ends by itself,
 # so that its repair appears.
 _ABANDONED_SECONDS = 1800
+_PAIRING = f"{DOMAIN}_pairing"  # in hass.data: by the lasting key, the window that pairs right now
 
 
 class _NoEvents:
@@ -102,8 +102,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         self._finishing = False
         self._removed = False
         self._begun: int | None = None  # when the code was sent
-        self._known: str | None = None  # where the paired Cassist answered in this session
         self._stranger = ""  # the saved address, if something else answered there
+        self._target = ("", "")  # the key and address of the pairing, then those that the code names
         self._cancel_abandoned: CALLBACK_TYPE | None = None
 
     # Forms
@@ -137,10 +137,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             pairing = await self._async_saved()
             self._address = (self._address_of_device() if pairing is None else pairing.address) or ""
             if self._address and (entry := self._entry()) is not None:
-                ours = is_ours(self.hass, entry.unique_id, self._address)
-                if ours:
-                    self._known = self._address
-                elif ours is False:
+                self._target = entry.unique_id, self._address
+                if is_ours(self.hass, *self._target) is False:
                     self._stranger, self._address = self._address, ""
                     self._errors["base"] = "stranger"
         return self._show_fields()
@@ -187,7 +185,21 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         elif entry.unique_id != handoff.pin:
             self._errors[_CODE] = "other_player"
             return self._show_fields()
+        # Two at once would use two codes, and one pairing would be left over.
+        busy: dict[str, CassistConfigFlow] = self.hass.data.setdefault(_PAIRING, {})
+        if handoff.pin in busy:
+            self._errors["base"] = "being_paired"
+            return self._show_fields()
+        busy[handoff.pin] = self
+        try:
+            return await self._async_begin(handoff, entry)
+        finally:
+            if self._task is None:
+                del busy[handoff.pin]
+            else:
+                self._task.add_done_callback(lambda _task: busy.pop(handoff.pin, None))
 
+    async def _async_begin(self, handoff: Handoff, entry: ConfigEntry | None) -> ConfigFlowResult:
         # A failure to save raises here: nothing is sent, and Core shows its
         # own error.
         await self._async_recover()
@@ -206,6 +218,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         # No await from here until Core has the task, so that closing the
         # window always finds the attempt and cancels the task.
         self._attempt = attempt
+        self._target = handoff.pin, self._address
         self._expect_end()
         self._task = self.hass.async_create_task(
             self._async_pair(handoff), "cassist pairing", eager_start=False
@@ -220,7 +233,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_show_progress(
                 step_id="pairing", progress_action="pairing", progress_task=self._task
             )
-        step = self._task.result()
+        # A cancelled one may have sent the code.
+        step = self._fail("pairing_uncertain") if self._task.cancelled() else self._task.result()
         if step == self._form:
             self._task = None
         return self.async_show_progress_done(next_step_id=step)
@@ -235,24 +249,23 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self._async_ask_again(_ADDRESS, "connection_closed", unsent=True)
         except client.Unavailable:
             return await self._async_ask_again(_ADDRESS, "cannot_reach", unsent=True)
-        except IdentityMismatch:
-            self._note_check(handoff, False)
+        except IdentityMismatch as error:
+            self._note_check(None if isinstance(error, DatesOnly) else False)
             return await self._async_ask_again(_ADDRESS, "not_confirmed", unsent=True)
         except client.PairingRejected:
+            self._note_check(True)
             return await self._async_ask_again(_CODE, "code_refused", unsent=False)
         except client.PairingUncertain:
-            self._note_check(handoff)  # it is raised only after the check of the key
+            self._note_check(True)  # it is raised only after the check of the key
             return self._fail("pairing_uncertain")
         except Exception as error:  # noqa: BLE001 - the code may have been sent
             _LOGGER.error("Unexpected %s while pairing", type(error).__name__)
             return self._fail("pairing_uncertain")
-        self._note_check(handoff)
+        self._note_check(True)
         return await self._async_check()
 
-    def _note_check(self, handoff: Handoff, ours: bool = True) -> None:
-        address = f"https://{handoff.origin.authority}"
-        self._known = address if ours else None
-        note_check(self.hass, handoff.pin, address, ours)
+    def _note_check(self, ours: bool | None) -> None:
+        note_check(self.hass, self._entry(), *self._target, ours)
 
     async def save(self, credentials: client.Credentials) -> str:
         """Store the token for client.pair (client.CredentialStore)."""
@@ -300,7 +313,10 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             return self._fail("update_needed")
         except (NotNegotiated, client.ProtocolFailure):
             return self._fail("update_needed")
-        except (client.ReauthenticationRequired, IdentityMismatch, StorageFailed):
+        except IdentityMismatch as error:
+            self._note_check(None if isinstance(error, DatesOnly) else False)
+            return self._fail("pairing_uncertain")
+        except (client.ReauthenticationRequired, StorageFailed):
             return self._fail("pairing_uncertain")
         except Exception as error:  # noqa: BLE001 - the player has a pairing
             _LOGGER.error("Unexpected %s while opening the player", type(error).__name__)
@@ -370,7 +386,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
         if reason != "update_needed" and self._entry() is not None:
             reason += "_again"
         return self.async_abort(reason=reason, description_placeholders={
-            **self._placeholders(), **place(self._known, PAIRED), **moment(self._begun)})
+            **self._placeholders(), **place(self.hass, *self._target, PAIRED), **moment(self._begun)})
 
     @callback
     def async_remove(self) -> None:
@@ -452,7 +468,7 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
     def _address_of_device(self) -> str | None:
         """Without the saved pairing, the link of the device still knows the address."""
         if (entry := self._entry()) is None or (
-            device := dr.async_get(self.hass).async_get_device({(DOMAIN, entry.unique_id)})
+            device := engine_device(self.hass, entry)
         ) is None or not device.configuration_url:
             return None
         try:
@@ -462,7 +478,9 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _placeholders(self, **more: str) -> dict[str, str]:
         entry = self._entry()
-        return {**place(self._known, ADD), **more, "stranger": self._stranger, "name": entry.title if entry else TITLE}
+        return {
+            **place(self.hass, *self._target, ADD), **more, "stranger": self._stranger,
+            "name": entry.title if entry else TITLE}
 
     @callback
     def _expect_end(self, expect: bool = True) -> None:

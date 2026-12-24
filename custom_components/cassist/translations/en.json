@@ -50,6 +50,7 @@
       "pairing": "Checking Cassist, then pairing. Keep this window open."
     },
     "error": {
+      "being_paired": "This Cassist is being paired in another window right now. The code was not used. Wait a moment, then try again.",
       "invalid_address": "This address is not valid. Copy it from Cassist's web page.",
       "invalid_code": "This code is not complete. Copy all of it and paste it again.",
       "code_refused": "Cassist did not accept this code. It is wrong, too old or already used. Make a new one on Cassist's web page.",

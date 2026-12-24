@@ -383,9 +383,9 @@ It also runs the tests of the [local player](home-assistant.md):
 | `test_router_order.py` | 19 | What came last counts: a Stop or a pause after a Play that was lost or still waits, each press of Next, two sliders in turn, one gap in the messages or many, and a new connection |
 | `test_router.py`, `test_router_wire.py`, `test_router_link.py`, `test_router_rules.py` | 23, 11, 24, 4 | What a room plays, what its buttons change, the messages of the router, checked with the examples that the Android app checks too, the connection against a fake router, and all of it against `tools/fake-engine`, which keeps the router's rules |
 | `test_texts.py` | 15 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
-| `test_repairs.py` | 52 | The repairs and what leads to them, with a clock that only the test moves |
-| `test_storage.py`, `test_config_flow.py` | 73, 60 | The pairing file and the pairing window |
-| `test_end_to_end.py` | 24 | All parts together on a real Core, from pairing to removal, against the fake engine |
+| `test_repairs.py` | 53 | The repairs and what leads to them, with a clock that only the test moves |
+| `test_storage.py`, `test_config_flow.py` | 73, 65 | The pairing file and the pairing window |
+| `test_end_to_end.py` | 26 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 16 | The same after a crash, and after the pairing window was closed at each step |
 | `test_pairing_again.py` | 9 | Double clicks, two pairing windows, a quick removal and a lost browser, while entities load slowly |
 | `test_unreadable_file.py` | 4 | A pairing file that cannot be read: the way out and its repair |

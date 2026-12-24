@@ -11,7 +11,7 @@ from homeassistant.config_entries import (
 from homeassistant.helpers import issue_registry as ir
 
 from . import issues
-from .const import DOMAIN, GUIDE
+from .const import DOMAIN
 
 if TYPE_CHECKING:
     from homeassistant.components.repairs import RepairsFlowResult
@@ -36,7 +36,7 @@ class _Flow(RepairsFlow):
         return self.async_show_form(
             step_id="confirm",
             errors={"base": error} if error else None,
-            description_placeholders={**((issue and issue.translation_placeholders) or {}), "guide": GUIDE},
+            description_placeholders=issue.translation_placeholders if issue else None,
         )
 
     async def _confirmed(self) -> RepairsFlowResult:

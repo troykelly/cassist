@@ -14,7 +14,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import STORAGE_DIR
 
 from ._words import moment
-from .const import CONF_PAIRING, DOMAIN
+from .const import CONF_PAIRING, DOMAIN, GUIDE
 from .storage import PairingFile, StorageFailed
 
 if TYPE_CHECKING:
@@ -107,7 +107,7 @@ def set_not_deleted(
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key="pairing_not_deleted",
-        translation_placeholders={**moment(paired), "name": entry.title},
+        translation_placeholders={**moment(paired), "name": entry.title, "guide": GUIDE},
     )
 
 
@@ -135,7 +135,7 @@ def leftover(
         translation_key=kind,
         # Fixed here and not when somebody opens it: Core shows it also without Cassist. For the
         # same reason no address is named: later, another device can answer there.
-        translation_placeholders={**moment(begun), **({} if name is None else {"name": name})},
+        translation_placeholders={**moment(begun), "guide": GUIDE, **({} if name is None else {"name": name})},
     )
     pending = _pending(hass)
     if attempt in pending:
@@ -197,7 +197,7 @@ async def recover(hass: HomeAssistant) -> None:
             is_persistent=True,
             severity=ir.IssueSeverity.WARNING,
             translation_key="pairings_unreadable",
-            translation_placeholders={"file": name},
+            translation_placeholders={"file": name, "guide": GUIDE},
         )
         _later(hass, issue_id, SAVED_SECONDS, _tell, issue_id, name)
     if recovery.again_in is not None:
@@ -232,6 +232,7 @@ def _say_orphaned(hass: HomeAssistant, note: str) -> None:
         is_persistent=True,
         severity=ir.IssueSeverity.WARNING,
         translation_key="pairing_orphaned",
+        translation_placeholders={"guide": GUIDE},
     )
     _later(hass, issue_id, SAVED_SECONDS, _tell, issue_id, note)
 

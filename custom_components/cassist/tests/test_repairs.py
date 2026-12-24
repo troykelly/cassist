@@ -3,12 +3,14 @@
 import asyncio
 import json
 import logging
+import re
 import time
 import unittest
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import AsyncMock, patch
 
+from homeassistant.components.repairs import ConfirmRepairFlow
 from homeassistant.config_entries import (
     HANDLERS,
     ConfigEntry,
@@ -56,7 +58,7 @@ class RepairsTest(RouterCase):
         flow.context = {"issue_id": issue.issue_id}
         form = await flow.async_step_init({"issue_id": issue.issue_id})
         self.assertEqual((form["type"], form["step_id"]), (FlowResultType.FORM, "confirm"))
-        self.assertEqual(form["description_placeholders"], {**(issue.translation_placeholders or {}), "guide": GUIDE})
+        self.assertEqual(form["description_placeholders"], issue.translation_placeholders)
         return flow
 
     async def not_confirmed(self, **options):
@@ -142,7 +144,7 @@ class RepairsTest(RouterCase):
             await self.remove()  # comes back, although the disk hangs
         issue, = ir.async_get(self.hass).issues.values()
         self.assertEqual((issue.translation_key, issue.is_persistent), ("pairing_not_deleted", True))
-        self.assertEqual(issue.translation_placeholders, {**moment(paired), "name": NAME})
+        self.assertEqual(issue.translation_placeholders, {**moment(paired), "name": NAME, "guide": GUIDE})
         gate.set()
         await self.until(lambda: not self.issues())
         self.assertIsNone(await self.pairings.pairing(self.entry.data["pairing"]))
@@ -470,10 +472,33 @@ class LeftoverTest(RouterCase):
         await issues.raise_leftovers(self.hass)
         found = {i.translation_key: i for i in ir.async_get(self.hass).issues.values()}
         self.assertEqual(found.keys(), {"pairing_uncertain", "pairing_uncertain_again"})
-        self.assertEqual(found["pairing_uncertain"].translation_placeholders, moment(begun))
+        self.assertEqual(found["pairing_uncertain"].translation_placeholders, {**moment(begun), "guide": GUIDE})
         self.assertEqual(found["pairing_uncertain_again"].translation_placeholders, {
-            "when": "at a time that Home Assistant does not know", "name": NAME})
+            "when": "at a time that Home Assistant does not know", "name": NAME, "guide": GUIDE})
         self.assertTrue(all(issue.is_persistent and issue.is_fixable for issue in found.values()))
+
+    async def test_every_repair_is_whole_without_cassist(self):
+        """After a restart without a player, Core opens them itself and knows only what is kept in them."""
+        texts = json.loads((Path(issues.__file__).parent / "strings.json").read_text(encoding="utf-8"))["issues"]
+        await self.attempt(begun=1_800_000_000)
+        await self.attempt(NAME)
+        await issues.raise_leftovers(self.hass)
+        issues._say_orphaned(self.hass, "synthetic")
+        with patch.object(PairingFile, "recover", AsyncMock(return_value=Recovery(untold=["synthetic"]))):
+            await issues.recover(self.hass)
+        with self.assertLogs("custom_components.cassist", "WARNING"):
+            issues.set_not_deleted(self.hass, await self.add_entry(), True)
+        found = {i.translation_key: i for i in ir.async_get(self.hass).issues.values() if i.is_persistent}
+        self.assertEqual(found.keys(), {
+            "pairing_uncertain", "pairing_uncertain_again", "pairing_orphaned", "pairings_unreadable", "pairing_not_deleted"})
+        for kind, issue in found.items():
+            with self.subTest(kind=kind):
+                flow = ConfirmRepairFlow()
+                flow.hass, flow.handler, flow.issue_id = self.hass, DOMAIN, issue.issue_id
+                flow.flow_id, flow.context = "synthetic", {"issue_id": issue.issue_id}
+                form = await flow.async_step_init()
+                needed = set(re.findall(r"{(\w+)}", texts[kind]["fix_flow"]["step"]["confirm"]["description"]))
+                self.assertLessEqual(needed, (form["description_placeholders"] or {}).keys())
 
     async def test_an_open_window_raises_nothing(self):
         await self.pairings.begin_attempt(None)
@@ -518,7 +543,7 @@ class LeftoverTest(RouterCase):
         await issues.recover(self.hass)
         issue, = ir.async_get(self.hass).issues.values()
         name = issue.translation_placeholders["file"]
-        self.assertEqual(issue.translation_placeholders, {"file": name})
+        self.assertEqual(issue.translation_placeholders, {"file": name, "guide": GUIDE})
         self.assertEqual((issue.translation_key, issue.is_persistent), ("pairings_unreadable", True))
         self.assertFalse((path.parent / name).exists())  # no entry needs it: deleted
         self.assertNotIn("/", name)
@@ -626,7 +651,7 @@ class LeftoverTest(RouterCase):
             await issues.recover(self.hass)
         self.assertEqual([await self.pairings.has(handle) for handle in handles], [False] * 3)
         issue, = ir.async_get(self.hass).issues.values()
-        self.assertEqual((issue.translation_key, issue.translation_placeholders), ("pairing_orphaned", None))
+        self.assertEqual((issue.translation_key, issue.translation_placeholders), ("pairing_orphaned", {"guide": GUIDE}))
         self.assertTrue(issue.is_persistent and issue.is_fixable)
         self.assertEqual(len(self.later), 1)
 

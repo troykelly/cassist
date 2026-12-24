@@ -24,7 +24,7 @@ from homeassistant.helpers import entity_registry as er
 
 from . import client, finish, issues
 from ._entry import ENTRY_SUCCESS
-from ._local_transport import IdentityMismatch
+from ._local_transport import DatesOnly, IdentityMismatch
 from ._player_types import NotNegotiated, RequestFailed
 from ._router_link import open_router
 from ._words import note_check
@@ -281,10 +281,11 @@ class Connection:
         """Decide between waiting and stopping for good."""
         match error:
             case IdentityMismatch():
-                self._note_check(False)
+                self._note_check(None if isinstance(error, DatesOnly) else False)
                 self._end(Access.NOT_CONFIRMED)
                 return "not_confirmed"
             case client.ReauthenticationRequired():
+                self._note_check(True)  # the refusal comes after the check of the pin
                 self._end(Access.REMOVED)  # it ended or was removed; nobody says which
             case client.ProtocolFailure() if self._link is not None:
                 self._cannot_read(live=False)
@@ -312,16 +313,14 @@ class Connection:
                     # A refusal for now comes after the check of the pin, so
                     # the player has proven itself.
                     self._set_issue(issues.NOT_CONFIRMED, False)
+                    self._note_check(True)
                 self._wait(retry_after)
         return "ok"
 
-    def _note_check(self, ours: bool) -> None:
+    def _note_check(self, ours: bool | None) -> None:
         """Lead people to this address only while the engine with our key answers there."""
-        address = f"https://{self._credentials._origin.authority}"
-        note_check(self._hass, self._entry.unique_id, address, ours)
-        devices = dr.async_get(self._hass)
-        if self.device is not None and devices.async_get(self.device) is not None:
-            devices.async_update_device(self.device, configuration_url=address if ours else None)
+        note_check(
+            self._hass, self._entry, self._entry.unique_id, f"https://{self._credentials._origin.authority}", ours)
 
     def _live(self, state: Any) -> None:
         if self.access is not Access.LIVE:
@@ -594,10 +593,11 @@ async def async_setup_player(
         _LOGGER.warning("Could not look for unfinished pairings of Cassist")
     runtime = entry.runtime_data = _make(hass, entry, pairings, stored, around)
     # The rooms hang on this device, so it must be there before them. Its link to the web page
-    # comes with the first connection, when the key is proven at that address.
+    # comes with the first connection, when the key is proven at that address. Until then the
+    # one from the last session goes: another device can have the address by now.
     runtime.device = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, entry.unique_id)}, manufacturer="Cassist",
-        name=entry.title,
+        name=entry.title, configuration_url=None,
     ).id
     _drop_old_entities(hass, entry, runtime.device)
     # If the browser goes away, Core cancels the setup of a new entry. Loading

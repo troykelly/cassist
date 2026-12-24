@@ -331,6 +331,32 @@ class EndToEndTest(WholeCase):
             self.assertIsNone(self.link_of(entry))
             stranger.close()
 
+    async def test_the_link_goes_also_when_only_the_window_meets_a_stranger(self):
+        """The pairing was removed, so Home Assistant itself does not connect any more."""
+        entry = await self.pair()
+        await self.until(lambda: self.link_of(entry) == self.engine.origin)
+        self.engine.upgrade = "401"
+        await self.engine.drop()
+        await self.until(lambda: entry.runtime_data.access is Access.WAITING)
+        self.time.advance(3)
+        await self.until(lambda: entry.runtime_data.access is Access.REMOVED)
+        self.assertEqual(self.link_of(entry), self.engine.origin)  # it refused, and proved who it is
+        flows = self.hass.config_entries.flow
+        (form,) = flows.async_progress_by_handler(DOMAIN)
+        with patch.object(client, "open_pinned", side_effect=client.IdentityMismatch):
+            await flows.async_configure(form["flow_id"], {"address": self.engine.origin, "code": self.engine.code()})
+            await self.until(lambda: self.link_of(entry) is None)
+
+    async def test_the_link_of_the_last_session_is_not_taken_over(self):
+        """After a restart, another device can have the address."""
+        entry = await self.pair()
+        await self.until(lambda: self.link_of(entry) == self.engine.origin)
+        self.engine.upgrade = "hang"
+        self.hass.data.pop("cassist_checked")
+        await self.hass.config_entries.async_reload(entry.entry_id)
+        self.assertIsNone(self.link_of(entry))
+        self.engine.upgrade = "accept"
+
     async def test_devices(self):
         entry = await self.pair()
         devices = {device.name: device for device in dr.async_entries_for_config_entry(dr.async_get(self.hass), entry.entry_id)}

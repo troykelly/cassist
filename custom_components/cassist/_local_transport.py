@@ -20,6 +20,10 @@ class IdentityMismatch(Exception):
     """The independently provisioned engine identity could not be verified."""
 
 
+class DatesOnly(IdentityMismatch):
+    """The right key and the right address, but the certificate is not valid now."""
+
+
 @dataclass(frozen=True, repr=False)
 class Origin:
     authority: str
@@ -70,12 +74,14 @@ def _verify_peer(tls: ssl.SSLObject, origin: Origin, pin: bytes) -> None:
         leaf.public_key()
         actual = hashlib.sha256(_raw_spki(der)).digest()
         valid = leaf.not_valid_before_utc <= now <= leaf.not_valid_after_utc
-        if not (matches and valid and hmac.compare_digest(pin, actual)):
+        if not (matches and hmac.compare_digest(pin, actual)):
             raise ValueError
     # Parser/backend exceptions may contain certificate data. Cancellation
     # and other BaseException subclasses must still propagate.
     except Exception:  # noqa: BLE001
         raise IdentityMismatch() from None
+    if not valid:
+        raise DatesOnly() from None
 
 
 _ALERT_NAMES = {  # alerts whose OpenSSL name does not contain "ALERT"

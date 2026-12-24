@@ -7,12 +7,13 @@ import unittest
 import zlib
 import zoneinfo
 from pathlib import Path
+from types import SimpleNamespace
 
 from homeassistant.util import dt as dt_util
 from packaging.requirements import Requirement
 
 from custom_components.cassist import errors
-from custom_components.cassist._words import ADD, PAIRED, moment, place
+from custom_components.cassist._words import ADD, PAIRED, moment, note_check, place
 from custom_components.cassist.const import GUIDE
 
 HERE = Path(__file__).parents[1]
@@ -130,10 +131,18 @@ class TextsTest(unittest.TestCase):
             self.assertEqual(moment(1_798_121_100), {"when": shown})
 
     def test_a_link_leads_only_to_the_address(self):
-        self.assertEqual(place("https://192.168.77.20:8443", ADD), {
-            "page": "[Cassist's web page](https://192.168.77.20:8443/#add-home-assistant)", "address": "https://192.168.77.20:8443"})
-        for nothing in (None, ""):
-            self.assertEqual(place(nothing, PAIRED)["page"], "Cassist's web page")
+        """And only while the lasting key was proven there last."""
+        hass, address = SimpleNamespace(data={}), "https://192.168.77.20:8443"
+        for ours, linked in ((None, False), (True, True), (False, False), (True, True), (None, False)):
+            note_check(hass, None, "pin", address, ours)
+            with self.subTest(ours=ours):
+                self.assertEqual(place(hass, "pin", address, ADD), {
+                    "page": "[Cassist's web page](https://192.168.77.20:8443/#add-home-assistant)", "address": address,
+                } if linked else {
+                    "page": "Cassist's web page", "address": "the one that Cassist showed after the installation"})
+        note_check(hass, None, "pin", address, True)
+        for pin, other in (("other", address), ("pin", "https://192.168.77.21:8443"), ("", "")):
+            self.assertEqual(place(hass, pin, other, PAIRED)["page"], "Cassist's web page")
 
     def test_english_equals_the_source(self):
         def resolve(value):

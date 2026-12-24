@@ -39,8 +39,9 @@ from homeassistant.util.file import WriteError
 
 from custom_components import cassist
 from custom_components.cassist import client, config_flow, handoff, issues
-from custom_components.cassist._local_transport import IdentityMismatch
+from custom_components.cassist._local_transport import DatesOnly, IdentityMismatch
 from custom_components.cassist._player_types import RequestFailed
+from custom_components.cassist._words import note_check
 from custom_components.cassist.const import (
     CONF_PAIRING,
     DOMAIN,
@@ -816,6 +817,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.flows.async_progress(), [])
 
     async def test_second_window_for_the_same_new_player(self):
+        """One after the other. The first one has paired, but could not connect."""
         first, second = await self.start(), await self.start()
         self.engine.upgrade = "503"
         await self.submit(first)
@@ -827,6 +829,37 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.hass.config_entries.async_entries(DOMAIN)), 1)
 
     # Pairing again
+
+    async def test_two_windows_that_pair_at_the_same_moment(self):
+        """The second one is told, and its code stays good."""
+        first, second = await self.start(), await self.start()
+        code, go_on, pair = self.engine.code(), asyncio.Event(), client.pair
+
+        async def slow(*arguments):
+            await go_on.wait()
+            return await pair(*arguments)
+
+        with patch.object(client, "pair", slow):
+            progress = await self.flows.async_configure(
+                first["flow_id"], {"address": self.engine.origin, "code": self.engine.code()})
+            self.assertIs(progress["type"], FlowResultType.SHOW_PROGRESS)
+            self.assert_form(await self.submit(second, code), "user", {"base": "being_paired"})
+            self.assertEqual(self.engine.pairings, 0)
+            # The first one leaves. Then the second one can go on with the same code.
+            self.flows.async_abort(first["flow_id"])
+            await self.hass.async_block_till_done()
+        self.assertIs((await self.submit(second, code))["type"], CREATED)
+        self.assertEqual((self.engine.pairings, self.hass.data["cassist_pairing"]), (1, {}))
+
+    async def test_wrong_dates_are_no_stranger(self):
+        entry = await self.added()
+        flow = await self.start(entry)
+        with patch.object(client, "open_pinned", side_effect=DatesOnly):
+            result = await self.submit(flow)
+        self.assert_form(result, "reconfigure", {"address": "not_confirmed"})
+        self.assertEqual(result["description_placeholders"]["page"], "Cassist's web page")  # not proven either
+        self.flows.async_abort(flow["flow_id"])
+        self.assert_form(await self.start(entry), "reconfigure", {})
 
     async def test_a_false_device_at_the_saved_address_gets_no_byte_of_the_code(self):
         """The saved address is filled in unchecked. The key in the code decides, before anything is sent."""
@@ -860,6 +893,38 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             other = await self.start()
             await self.submit(other, self.engine.code(pin=b64(hashlib.sha256(spki).digest())))
             self.assertIn(b"grant", b"".join(received))
+
+    async def test_another_key_right_after_the_code_was_accepted(self):
+        """The page about an uncertain pairing must not lead to whoever answered then."""
+        entry = await self.added()
+        flow = await self.start(entry)
+        self.assertEqual(flow["description_placeholders"]["address"], self.engine.origin)
+        with patch.object(config_flow, "open_router", side_effect=IdentityMismatch):
+            result = await self.submit(flow)
+        self.assert_abort(result, "pairing_uncertain_again")
+        shown = result["description_placeholders"]
+        self.assertEqual((shown["page"], shown["address"]), (
+            "Cassist's web page", "the one that Cassist showed after the installation"))
+        await self.hass.async_block_till_done()
+        flow = await self.start(entry)
+        self.assertEqual(flow["errors"], {"base": "stranger"})
+
+    async def test_an_answer_that_refuses_is_still_from_cassist(self):
+        """A stranger was there before. Now Cassist itself says no, so nobody may be sent away from it."""
+        entry = await self.added()
+        note_check(self.hass, entry, self.engine.pin, self.engine.origin, False)
+        flow = await self.start(entry)
+        self.assertEqual(flow["errors"], {"base": "stranger"})
+        self.engine.pairing = "refuse"
+        self.assert_form(await self.submit(flow), "reconfigure", {"code": "code_refused"})
+        self.flows.async_abort(flow["flow_id"])
+        self.assert_form(await self.start(entry), "reconfigure", {})
+
+    async def test_what_is_known_of_one_address_says_nothing_of_another(self):
+        entry = await self.added()
+        note_check(self.hass, entry, self.engine.pin, self.engine.origin, False)
+        note_check(self.hass, entry, self.engine.pin, "https://127.0.0.1:1", True)
+        self.assertEqual((await self.start(entry))["errors"], {"base": "stranger"})
 
     async def test_reconfigure_keeps_the_entry(self):
         entry = await self.added()
