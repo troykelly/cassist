@@ -77,7 +77,8 @@ final class LocalOrigin {
         return !scoped && (v6.isLoopbackAddress() || (a & 254) == 252);
     }
 
-    private static String ipv6(byte[] bytes) {
+    /** As RFC 5952 writes it. */
+    static String ipv6(byte[] bytes) {
         int[] groups = new int[8];
         int start = -1, longest = 1;
         for (int i = 0; i < groups.length; i++) groups[i] = ((bytes[2*i] & 255) << 8) | (bytes[2*i+1] & 255);

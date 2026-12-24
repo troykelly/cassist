@@ -78,7 +78,7 @@ tasks.withType<JavaCompile>().configureEach {
 
 // The unit tests read these files of other components.
 tasks.withType<Test>().configureEach {
-    inputs.files("../../api/app-wire/local-player.examples.json", "../../api/router/examples.json", "../../custom_components/cassist/tests/upgrade_denial.json")
+    inputs.files("../../api/app-wire/local-player.examples.json", "../../api/router/examples.json", "../../api/discovery/announcements.json", "../../custom_components/cassist/tests/upgrade_denial.json")
         .withPropertyName("sharedExamples").withPathSensitivity(PathSensitivity.NONE)
 }
 
