@@ -47,7 +47,8 @@
  "changes": {
   "request": {
    "valid": [
-    {"note": "Wait for news", "body": {"at": "0f3c-1", "timeoutMs": 25000}}
+    {"note": "Wait for news", "body": {"at": "0f3c-1", "timeoutMs": 25000}},
+    {"note": "Is the line still there?", "body": {"at": "0f3c-1", "timeoutMs": 0}}
    ],
    "invalid": [
     {"note": "Since when?", "rule": "schema", "body": {}},

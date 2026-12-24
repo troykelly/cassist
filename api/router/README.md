@@ -303,7 +303,9 @@ state before the list.
   55): `{from, at, changed: {inputs, buses, outputs, groups, routes}, removed: {the same}}`. Without
   news, only the same `at`. `resync: true`: read `state` again. It comes too after a restart, or if
   the news is more than 64 KiB. The engine keeps nothing for it: several calls at a time, each with
-  its own `at`, are fine.
+  its own `at`, are fine. **With `timeoutMs` 0 it answers at once,** with only `at` if there is no
+  news, also over WebSocket beside an open watch, whose place it does not move: a page can use that
+  to prove that its line still lives.
 - **`browse`:** the library in pages, with the rules of today: one root, entries `{id, kind, title,
   lasting}`. `lasting` says whether the `id` may be stored.
 - **The answer of `apply`:** `{changed, results: [{changed, id, warning}]}`, one result for each
