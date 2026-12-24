@@ -189,14 +189,20 @@ final class WatchSocket implements AutoCloseable {
         } finally { timeout.cancel(false); }
     }
 
-    /**
-     * Offers the local player's extension and no other. ProtocolException means that the proven
-     * engine does not follow that contract; any other IOException, that it could not be reached.
-     *
-     * @param silence lets the kernel notice a vanished engine, or returns false if it cannot
-     */
     void openPlayer(DirectLocalSession.Binding selected, LocalOrigin origin, String pin, String bearer,
                     java.util.function.Predicate<Socket> silence) throws IOException, GeneralSecurityException {
+        openExtended(selected, origin, pin, bearer, silence, "Cassist-Local-Player");
+    }
+
+    /**
+     * Offers one extension of the app protocol and no other. ProtocolException means that the proven
+     * engine does not follow that contract; any other IOException, that it could not be reached.
+     *
+     * @param extension its header, such as Cassist-Local-Player
+     * @param silence lets the kernel notice a vanished engine, or returns false if it cannot
+     */
+    void openExtended(DirectLocalSession.Binding selected, LocalOrigin origin, String pin, String bearer,
+                      java.util.function.Predicate<Socket> silence, String extension) throws IOException, GeneralSecurityException {
         if (!bearer.matches("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]")) throw new IllegalArgumentException("Invalid credential");
         origin.requireAddress(selected.address());
         binding = selected;
@@ -222,14 +228,14 @@ final class WatchSocket implements AutoCloseable {
             String key = Base64.getEncoder().encodeToString(nonce);
             byte[] upgrade = ("GET /v1/app HTTP/1.1\r\nHost: " + origin.authority() + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                     + "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + SUBPROTOCOL
-                    + "\r\nCassist-Local-Player: 1\r\nAuthorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+                    + "\r\n" + extension + ": 1\r\nAuthorization: Bearer " + bearer + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
             offered = true;
             try {
                 if (abandoned) throw new IOException("Socket cancelled");
                 output.write(upgrade);
             } finally { java.util.Arrays.fill(upgrade, (byte) 0); }
             output.flush();
-            acceptPlayer(key);
+            acceptExtended(key, extension.toLowerCase(Locale.ROOT));
             controlLimit = 8;
             requireLive();
         } catch (IOException | GeneralSecurityException | RuntimeException bad) {
@@ -258,7 +264,7 @@ final class WatchSocket implements AutoCloseable {
         return false;
     }
 
-    private void acceptPlayer(String key) throws IOException, GeneralSecurityException {
+    private void acceptExtended(String key, String extension) throws IOException, GeneralSecurityException {
         int[] budget = {8192};
         String status = line(budget);
         if (!status.matches("HTTP/1\\.1 [1-5][0-9]{2}( .*)?")) throw protocol();
@@ -271,7 +277,7 @@ final class WatchSocket implements AutoCloseable {
         }
         if (code == 101) {
             if (!headers.keySet().equals(java.util.Set.of("connection", "upgrade", "sec-websocket-accept", "sec-websocket-protocol",
-                    "cassist-local-player")) || !"1".equals(headers.get("cassist-local-player"))
+                    extension)) || !"1".equals(headers.get(extension))
                     || !acceptance(key).equals(headers.get("sec-websocket-accept")) || !SUBPROTOCOL.equals(headers.get("sec-websocket-protocol"))
                     || !"websocket".equalsIgnoreCase(headers.get("upgrade")) || !"upgrade".equalsIgnoreCase(headers.get("connection")))
                 throw protocol();
