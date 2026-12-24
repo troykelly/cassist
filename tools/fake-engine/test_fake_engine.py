@@ -176,6 +176,72 @@ class Rules(unittest.TestCase):
         self.engine.right = 'view'
         self.assertEqual(self.apply(play())['code'], 'forbidden')
 
+    def fading(self):
+        self.engine.real_fades = True
+        self.apply(play())
+        return next(iter(self.state()['routes']))
+
+    def route(self, id):
+        one = self.state()['routes'][id]
+        return one['gain'], one['mute'], one['fade'] and (one['fade']['to'], one['fade']['leftMs'])
+
+    def test_a_fade_takes_its_time(self):
+        id = self.fading()
+        revision = self.state()['outputs']['out-kitchen']['revision']
+        self.apply({'kind': 'fade', 'route': id, 'mute': True, 'ms': 4000})
+        self.assertEqual(self.route(id), (0, False, (None, 4000)))
+        self.assertNotEqual(self.state()['outputs']['out-kitchen']['revision'], revision)
+        count = self.engine.count
+        self.now += 2
+        self.assertEqual(self.route(id), (-60, False, (None, 2000)))  # Half as loud.
+        self.assertEqual(self.engine.count, count)  # The time alone is no news.
+        self.apply({'kind': 'fade', 'route': id, 'gain': 0, 'ms': 1000})  # A second one begins where the first one is.
+        self.assertEqual(self.route(id), (-60, False, (0, 1000)))
+        self.now += 1
+        self.assertEqual(self.route(id), (0, False, None))
+        self.assertGreater(self.engine.count, count)
+
+    def test_silence_keeps_the_gain_for_later(self):
+        id = self.fading()
+        self.apply({'kind': 'setRoute', 'route': id, 'gain': -30})
+        self.apply({'kind': 'fade', 'route': id, 'mute': True, 'ms': 1000})
+        self.now += 0.5
+        self.apply({'kind': 'fade', 'route': id, 'mute': True, 'ms': 1000})
+        self.now += 1
+        self.assertEqual(self.route(id), (-30, True, None))
+
+    def test_setting_a_gain_ends_a_fade(self):
+        id = self.fading()
+        self.apply({'kind': 'fade', 'route': id, 'gain': -200, 'ms': 1000})
+        self.apply({'kind': 'setRoute', 'route': id, 'gain': -10})
+        self.assertEqual(self.route(id), (-10, False, None))
+
+    def test_a_crossfade_takes_its_time(self):
+        old = self.fading()
+        new = self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 4000})['results'][0]['id']
+        self.now += 2
+        self.assertEqual((self.route(old), self.route(new)), ((-30, False, (None, 2000)), (-30, False, (0, 2000))))
+        self.now += 2
+        self.assertEqual((self.heard('out-kitchen'), self.route(new)), (['in-studio'], (0, False, None)))
+        self.assertEqual(self.state()['inputs']['in-1']['reason'], 'no_output')
+
+    def test_a_crossfade_begins_when_the_new_sound_is_there(self):
+        self.fading()
+        self.engine.pretend('in-studio', sending=False)
+        self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'in-studio', 'ms': 1000})
+        self.now += 60
+        self.assertEqual({one['fade'] for one in self.state()['routes'].values()}, {None})
+        self.engine.pretend('in-studio', sending=True)
+        self.assertEqual({one['fade']['leftMs'] for one in self.state()['routes'].values()}, {1000})
+        self.now += 1
+        self.assertEqual(self.heard('out-kitchen'), ['in-studio'])
+
+    def test_a_restart_ends_a_fade(self):
+        id = self.fading()
+        self.apply({'kind': 'fade', 'route': id, 'gain': -200, 'ms': 60000})
+        self.engine.restart()
+        self.assertEqual(self.route(id), (-200, False, None))
+
     def test_a_crossfade_never_ends_in_silence(self):
         self.apply(play())
         self.engine.pretend('in-studio', sending=False)

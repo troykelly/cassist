@@ -425,11 +425,12 @@ if __name__ == '__main__':
     parser.add_argument('--page', help='a folder with a web page to serve')
     parser.add_argument('--world', choices=('empty', 'home', 'studio', 'crowded'), default='home')
     parser.add_argument('--right', choices=RIGHTS, default='setup', help='what every client may do')
+    parser.add_argument('--real-fades', action='store_true', help='a fade takes its time; without it, it is at its end at once')
     parser.add_argument('--need-pairing', action='store_true', help='a browser needs a code first')
     parser.add_argument('--certificate', help='a PEM file with a certificate and its key, for HTTPS')
     parser.add_argument('--allow-origin', action='append', default=[], help='another address that a page may come from')
     options = parser.parse_args()
-    server = serve(Engine(home=options.world), options.port, options.page, options.allow_origin, options.need_pairing, options.certificate)
+    server = serve(Engine(home=options.world, real_fades=options.real_fades), options.port, options.page, options.allow_origin, options.need_pairing, options.certificate)
     server.engine.right = options.right
     print(f'Fake engine on http{"s" if server.tls else ""}://127.0.0.1:{server.server_port}. It plays nothing. Stop it with Ctrl-C.', flush=True)
     if server.pairing:

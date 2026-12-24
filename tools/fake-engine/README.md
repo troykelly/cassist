@@ -16,6 +16,7 @@ The page and the API are on the same address: WebSocket at `/v1/app`, HTTP under
 | --- | --- |
 | `--world` | `empty`, `home` (5 outputs), `studio` (12 outputs) or `crowded` (200 outputs with long and foreign names) |
 | `--right` | `view`, `control` or `setup` (left out): what every client may do |
+| `--real-fades` | A fade and a crossfade take their time, and `gain`, `leftMs` and `fade` move with it. Without it, they are at their end at once. |
 | `--need-pairing` | A browser pairs with the printed code, as in section 6 of the API text. It works once, for 5 minutes and 5 tries. Such a browser has only the WebSocket, not `/v1/router/`. |
 | `--certificate` | A PEM file with a certificate and its key, for HTTPS |
 | `--allow-origin` | Another address that a page may come from, for example a development server |
@@ -37,7 +38,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/remove-sessions` | `{}` | Every paired browser is removed and cut. |
 | `/fake/restart` | `{}` | The engine starts again: players are stopped, live lines go on. |
 
-To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. Fades and crossfades are at their end at once.
+To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. A crossfade begins when the new sound plays; until then, the old one stays.
 
 ## Tests
 

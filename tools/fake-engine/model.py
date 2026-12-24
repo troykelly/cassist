@@ -5,6 +5,7 @@ It is for tests of clients. It says nothing about the real engine: no sound, no 
 """
 import copy
 import json
+import math
 import secrets
 import threading
 import time
@@ -53,7 +54,8 @@ def world(name):
 
 
 class Engine:
-    def __init__(self, clock=time.monotonic, home='home'):
+    def __init__(self, clock=time.monotonic, home='home', real_fades=False):
+        self.real_fades = real_fades  # Without it, a fade is at its end at once.
         self.clock, self.lock = clock, threading.Condition(threading.RLock())
         self.instance, self.count, self.number, self.tracks = secrets.token_urlsafe(16), 0, 0, 0
         self.data = {name: {} for name in LISTS}
@@ -117,6 +119,7 @@ class Engine:
             for id in ended:
                 Batch(self, new, {}, '', '').drop(id)
             self._settle(new)
+            self._revise(new)
             self._commit(new, self.data)
 
     def _position(self, one):
@@ -157,8 +160,55 @@ class Engine:
             elif route['to'] not in seen:
                 yield from self._reaches(data, route['to'], (*seen, id))
 
+    # Fades
+
+    def _begin_fade(self, route, to, ms, curve, start=None, mute=False, end=False):
+        """From the gain of this moment, or from `start`. `to` is None for silence."""
+        now = self._gain(route)
+        keep = route['gain'] if route['mute'] or not route['fade'] else route['_fade']['keep']
+        route['_fade'] = {'from': (None if route['mute'] else now) if start is None else start[0], 'to': to, 'since': self.clock(),
+                          'ms': ms if self.real_fades else 0, 'mute': mute, 'end': end, 'keep': keep}
+        route['mute'], route['fade'] = False, {'to': to, 'leftMs': route['_fade']['ms'], 'curve': curve}
+
+    def _gain(self, route):
+        """The gain of this moment."""
+        if not route['fade']:
+            return route['gain']
+        fade = route['_fade']
+        part = min(1, (self.clock() - fade['since']) * 1000 / fade['ms']) if fade['ms'] else 1
+        first, last = (0 if one is None else 10 ** (one / 200) for one in (fade['from'], fade['to']))
+        power = 2 if route['fade']['curve'] == 'equal_power' else 1
+        loud = max(0, first ** power + (last ** power - first ** power) * part) ** (1 / power)
+        return max(-900, min(120, round(200 * math.log10(loud)))) if loud else -900
+
+    def _left(self, route):
+        return max(0, route['_fade']['ms'] - int((self.clock() - route['_fade']['since']) * 1000))
+
+    def _fades(self, data):
+        """Ends what is over, and begins a crossfade whose new sound is there. True, if something happened."""
+        for route in list(data['routes'].values()):
+            if route['fade'] and not self._left(route):
+                fade = route['_fade']
+                if fade['end']:
+                    del data['routes'][route['id']]
+                else:
+                    route.update(gain=fade['keep'] if fade['to'] is None else fade['to'], mute=fade['mute'], fade=None)
+                return True
+            if (cross := route.get('_cross')) and self._sounds(data, route):
+                del route['_cross']
+                self._begin_fade(route, *cross['in'])
+                if old := data['routes'].get(cross['out']):
+                    self._begin_fade(old, None, *cross['in'][1:3], end=True)
+                return True
+        return False
+
     def _settle(self, data):
-        """What follows from the routes."""
+        """What follows from the routes, and from the time."""
+        self._follow(data)
+        while self._fades(data):
+            self._follow(data)
+
+    def _follow(self, data):
         for route in data['routes'].values():
             out = data['outputs'].get(route['to'])
             route['reason'] = out['reason'] if out and not out['available'] else 'other_app' if out and out.get('_other') else None
@@ -196,6 +246,8 @@ class Engine:
         if name == 'inputs' and one['player'] and one['player']['track']:
             shown = copy.deepcopy(shown)
             shown['player']['track']['positionMs'] = self._position(one)
+        if name == 'routes' and one['fade']:
+            shown.update(gain=self._gain(one), fade={**one['fade'], 'leftMs': self._left(one)})
         return shown
 
     def state(self, body=None):
@@ -340,10 +392,7 @@ class Engine:
             known = {id for name in LISTS for id in self.data[name]}
             return {'accepted': True, 'at': self._at(), 'changed': False, 'results': [{**one, 'id': one['id'] if one['id'] in known else None} for one in results],
                     'wouldEnd': ended, 'wouldInterrupt': [id for id, one in self.data['inputs'].items() if self._ends(one, new['inputs'].get(id))]}
-        for where in ('outputs', 'buses'):
-            for id, one in new[where].items():
-                if self._heard(new, id) != self._heard(self.data, id):
-                    one['revision'] = f'r{self.count + 1}'
+        self._revise(new)
         for id, one in new['groups'].items():
             old = self.data['groups'].get(id)
             if not old or (old['name'], old['outputs']) != (one['name'], one['outputs']):
@@ -353,6 +402,12 @@ class Engine:
             self.history.append({'at': self._at(), 'time': int(time.time() * 1000), 'client': client, 'clientName': name, 'operation': operation, 'changes': seen})
         return {'accepted': True, 'at': self._at(), 'changed': changed, 'results': results}
 
+    def _revise(self, new):
+        for where in ('outputs', 'buses'):
+            for id, one in new[where].items():
+                if self._heard(new, id) != self._heard(self.data, id):
+                    one['revision'] = f'r{self.count + 1}'
+
     @staticmethod
     def _now_there(data, id):
         one = next(data[name][id] for name in ('outputs', 'buses', 'groups') if id in data[name])
@@ -360,7 +415,7 @@ class Engine:
 
     @staticmethod
     def _heard(data, id):
-        return sorted((route['id'], route['gain'], route['mute']) for route in data['routes'].values() if route['to'] == id)
+        return sorted((route['id'], route['gain'], route['mute'], json.dumps(route['fade'])) for route in data['routes'].values() if route['to'] == id)
 
     @staticmethod
     def _ends(old, new):
@@ -402,6 +457,8 @@ class Engine:
                     self._stop(one)
             for route in new['routes'].values():
                 route['_lost'] = True
+                if route['fade']:
+                    route['_fade']['ms'] = 0  # A fade that ran is at its end.
             self._settle(new)
             self._commit(new, self.data)
             self.instance = secrets.token_urlsafe(16)  # 128 random bits, as in api/app-wire.
@@ -479,6 +536,8 @@ class Batch:
             route = {'id': self.engine._new('rt'), 'from': source['id'], 'to': to['id'], 'media': ['audio'], 'gain': 0, 'mute': False, 'fade': None,
                      'state': 'stopped', 'reason': None}
             self.data['routes'][route['id']] = route
+        if settings:
+            self.still(route)
         route.update(settings, _lost=False)
         return route['id']
 
@@ -586,11 +645,17 @@ class Batch:
         source, to = self.find(change, 'from', 'inputs', 'buses'), self.find(change, 'to', 'outputs', 'buses', 'groups')
         return [route for one in (to['outputs'] if to['id'] in self.data['groups'] else [to['id']]) if (route := self.between(source['id'], one))]
 
+    def still(self, route):
+        """Setting a route ends its fade, at the gain of this moment."""
+        if route['fade']:
+            route.update(gain=self.engine._gain(route), fade=None)
+
     def setRoute(self, change):
         routes = self.named(change)
         if not routes:
             raise Refused('not_found', 'route', change.get('route'))
         for route in routes:
+            self.still(route)
             route.update({key: change[key] for key in ('gain', 'mute') if key in change})
         return self.only(change, routes)
 
@@ -683,8 +748,8 @@ class Batch:
         routes = self.named(change)
         if not routes:
             raise Refused('not_found', 'route', change.get('route'))
-        for route in routes:  # The fake is at the end at once.
-            route.update({key: change[key] for key in ('gain', 'mute') if key in change})
+        for route in routes:
+            self.engine._begin_fade(route, change.get('gain'), change['ms'], change.get('curve', 'linear'), mute=change.get('mute', False))
         return self.only(change, routes)
 
     def crossfade(self, change):
@@ -693,12 +758,13 @@ class Batch:
             raise Refused('invalid_request', 'in', new['id'])
         id = None
         for one in [to['id']] if to['id'] in self.data['buses'] else self.outputs(to):
-            old = self.between(source['id'], one)
+            old, there = self.between(source['id'], one), self.between(new['id'], one)
             if not old:
                 raise Refused('not_found', 'out', source['id'])
             id = self.connect(new, self.data['buses'].get(one) or self.data['outputs'][one])
-            if new['state'] != 'waiting':  # The old sound stays until the new one is there.
-                self.end([old])
+            route = self.data['routes'][id]
+            # It begins when the new sound is there. Until then, the old one stays.
+            route['_cross'] = {'out': old['id'], 'in': (route['gain'], change['ms'], change.get('curve', 'equal_power'), None if there else (None,))}
         return None if to['id'] in self.data['groups'] else id
 
     def transport(self, change):
