@@ -278,7 +278,7 @@ enum Command {
 pub struct Acme {
     commands: Option<mpsc::Sender<Command>>,
     view: Arc<Mutex<View>>,
-    address: Arc<Mutex<IpAddr>>,
+    address: tokio::sync::Mutex<IpAddr>,
     ended: blocking::Receiver<()>,
 }
 
@@ -308,8 +308,8 @@ impl Acme {
             .build()?;
         let (commands, waiting) = mpsc::channel(4);
         let (end, ended) = blocking::channel();
+        let address = tokio::sync::Mutex::new(parts.address);
         let worker = Worker::open(parts, world);
-        let address = Arc::clone(&worker.noted_address);
         let view = Arc::clone(&worker.view);
         std::thread::Builder::new()
             .name("cassist-acme".into())
@@ -354,11 +354,20 @@ impl Acme {
 
     /// This computer has another address now. Its record in the DNS follows.
     pub async fn set_address(&self, address: IpAddr) -> Result<View, Refused> {
+        let gone = || Refused::new("unavailable", None);
+        // Held while it is sent, so that this is always what the worker has or gets.
+        let mut noted = self.address.lock().await;
         // The same one again must not end an attempt.
-        if *lock(&self.address) == address {
+        if *noted == address {
             return Ok(self.view());
         }
-        self.ask(|answer| Command::Address(address, answer)).await
+        let (answer, answered) = oneshot::channel();
+        let commands = self.commands.as_ref().ok_or_else(gone)?;
+        let sent = commands.send(Command::Address(address, answer)).await;
+        sent.map_err(|_| gone())?;
+        *noted = address;
+        drop(noted);
+        answered.await.map_err(|_| gone())?
     }
 
     async fn ask(
@@ -424,8 +433,6 @@ struct Worker {
     web: Arc<WebName>,
     challenge: Arc<Challenge>,
     address: IpAddr,
-    /// The same as `address`, for `Acme`.
-    noted_address: Arc<Mutex<IpAddr>>,
     view: Arc<Mutex<View>>,
     world: World,
     last_provider: Mutex<Option<LastProvider>>,
@@ -445,7 +452,6 @@ impl Worker {
             web: parts.web,
             challenge: parts.challenge,
             address: parts.address,
-            noted_address: Arc::new(Mutex::new(parts.address)),
             view: Arc::default(),
             world,
             last_provider: Mutex::default(),
@@ -482,7 +488,6 @@ impl Worker {
                 Command::Dismiss(id, answer) => (self.dismiss(&id), answer),
                 Command::Address(address, answer) => {
                     self.address = address;
-                    *lock(&self.noted_address) = address;
                     self.stored.address_failures = Failures::default();
                     (Ok(()), answer)
                 }

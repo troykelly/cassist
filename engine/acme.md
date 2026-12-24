@@ -113,14 +113,18 @@ with [Pebble](https://github.com/letsencrypt/pebble), which shares no code with 
 | Writes to disk | none | none on a day without news (counted by a test) |
 | A handshake at the IP address | one lock and one comparison more | the same |
 
-The service looks at its own certificate once a day. Nothing here touches the sound. Not
+The service looks at its own certificate once a day. While the clock was never set, the
+list of pairings is saved once an hour instead of once a day. Nothing here touches the sound. Not
 measured: memory, and the size of the program.
 
 ## Known gaps
 
 - Removing the name and setting it again forgets a wait that the authority asked for.
-- If the clock is more than 7 days ahead when the service starts, and the engine's own
-  certificate then seems to have less than 200 days left, it is renewed at once, with dates
-  that others refuse until the clock is right.
+- If the clock is more than 7 days ahead when the engine's own certificate is made or
+  renewed at a start, others refuse it. Once the clock is right, it is made again after 10
+  minutes without a jump, also after a restart. Until then, there is no pairing code. Home
+  Assistant may have stopped by then, until a person acts.
+- While a clock was never set, a pairing that ended while the computer was off works again.
+  It is refused within a second once the clock is right.
 
 **Not tested:** a real authority, a real Cloudflare account, and a real router.

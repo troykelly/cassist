@@ -42,7 +42,8 @@ pub mod url_source;
 pub(crate) const BUILT: u64 = match option_env!("CASSIST_BUILT") {
     None => 1_767_225_600,
     Some(text) => match u64::from_str_radix(text, 10) {
-        Ok(seconds) if seconds >= 1_767_225_600 => seconds,
+        // Until 2100, so that milliseconds are refused too.
+        Ok(seconds) if seconds >= 1_767_225_600 && seconds < 4_102_444_800 => seconds,
         _ => panic!("CASSIST_BUILT is no time in Unix seconds"),
     },
 };

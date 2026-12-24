@@ -189,6 +189,8 @@ pub(super) struct Pairings {
     failed_pairing: Mutex<Option<RedeemError>>,
     /// Told while the certificate is not valid by the clock.
     unfit: Notify,
+    /// The certificate begins later than now, although the clock can be right.
+    early: Notify,
     /// Tests set this, as they cannot change the clock.
     #[cfg(test)]
     pretend_unfit: std::sync::atomic::AtomicBool,
@@ -201,6 +203,14 @@ pub(super) fn check_certificate(state: &State) {
     if let Some(pairings) = &state.pairings {
         if !pairings.certificate_fits(state) {
             pairings.unfit.notify_one();
+        }
+        let from = state.identity.validity().0;
+        let is_early = ClockSample::now().is_ok_and(|now| {
+            now.unix_seconds >= crate::BUILT
+                && i64::try_from(now.unix_seconds).is_ok_and(|now| now < from)
+        });
+        if is_early {
+            pairings.early.notify_one();
         }
     }
 }
@@ -532,6 +542,15 @@ impl LocalService {
         }
     }
 
+    /// Returns once the certificate begins later than now: it was made while the clock
+    /// was ahead, and devices refuse it. That can take a second to notice.
+    pub(crate) async fn certificate_early(&self) {
+        match &self.state.pairings {
+            Some(pairings) => pairings.early.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn pretend_certificate_unfit(&self) {
         let pairings = self.state.pairings.as_ref().unwrap();
@@ -762,6 +781,7 @@ fn open(
         saves: Mutex::default(),
         failed_pairing: Mutex::default(),
         unfit: Notify::new(),
+        early: Notify::new(),
         #[cfg(test)]
         pretend_unfit: false.into(),
     });

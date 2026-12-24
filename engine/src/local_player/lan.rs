@@ -908,21 +908,25 @@ impl Lan {
                 let from = service.certificate_validity().0;
                 i64::try_from(now).is_ok_and(|now| now >= from)
             };
-            // Devices refuse one that begins later, so look sooner then.
-            let pause = match begun((self.system.now)().unwrap_or(0)) {
-                true => self.timing.look_at_certificate,
-                false => self.timing.settled.min(self.timing.look_at_certificate),
+            let look = || {
+                let now = (self.system.now)().unwrap_or(0);
+                (now, lock(&self.clock).look(now, (self.system.up)()))
             };
-            sleep(pause).await;
-            let now = (self.system.now)().unwrap_or(0);
-            let (steady, has_jumped) = {
-                let mut clock = lock(&self.clock);
-                (clock.look(now, (self.system.up)()), clock.has_jumped)
+            // Devices refuse one that begins later, so that cannot wait for a day.
+            let is_early = tokio::select! {
+                () = sleep(self.timing.look_at_certificate) => false,
+                () = service.certificate_early() => true,
             };
-            // After a jump back, the clock was ahead when the certificate was made.
-            let needed = match has_jumped && !begun(now) {
-                true => self.timing.settled,
-                false => self.timing.steady,
+            if is_early {
+                look();
+                sleep(self.timing.settled).await;
+            }
+            let (now, steady) = look();
+            // If the clock is behind after all, devices still accept what is made then,
+            // unless it is behind by more than the certificate lives.
+            let needed = match begun(now) {
+                true => self.timing.steady,
+                false => self.timing.settled,
             };
             if steady < needed || !Folder::is_due(service.certificate_validity(), now) {
                 continue;
@@ -1079,6 +1083,12 @@ impl Lan {
         if (self.system.now)().is_none_or(|now| now < EARLIEST_CLOCK) {
             return Err("clock_not_set".into());
         }
+        // Devices would refuse such a certificate. It is made again within minutes.
+        let from = service.certificate_validity().0;
+        let now = (self.system.now)().and_then(|now| i64::try_from(now).ok());
+        if now.is_some_and(|now| now < from) {
+            return Err("clock_behind".into());
+        }
         // The same check as when a device uses the code: it would be refused.
         if service.pairing_health().map_err(refusal)?.clock_behind {
             return Err("clock_behind".into());
@@ -1222,7 +1232,8 @@ impl Lan {
         const NOT_MADE: &str = "backup_not_made";
         let end = Instant::now() + REMOVAL_WAIT;
         // Before the save: whatever is removed after this can be in it.
-        let time = (self.system.now)().ok_or(CLOCK_WRONG)?;
+        let time = (self.system.now)().filter(|now| *now >= EARLIEST_CLOCK);
+        let time = time.ok_or("clock_not_set")?;
         // A device that was removed must not be in it.
         let (save, folder) = self.with_service(|running| {
             let save = running.service.save_pairings(Self::reopen(running));

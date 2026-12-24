@@ -1990,6 +1990,71 @@ fn the_clock_is_steady_as_long_as_it_does_not_jump() {
     }
 }
 
+/// The clock was 30 days ahead when the certificate was made, and devices refuse it.
+/// The normal look comes far too late for this.
+#[test]
+fn a_certificate_from_the_future_is_replaced_soon_with_and_without_a_restart() {
+    const AHEAD: u64 = 30 * 24 * 60 * 60;
+    static WRONG: AtomicBool = AtomicBool::new(true);
+    let now = || {
+        let ahead = if WRONG.load(Ordering::SeqCst) {
+            AHEAD
+        } else {
+            0
+        };
+        (SYSTEM.now)().map(|now| now + ahead)
+    };
+    let timing = || Timing {
+        look_at_certificate: LONG * 100,
+        steady: LONG * 100,
+        settled: Duration::from_secs(1),
+        ..QUICK
+    };
+    for restarts in [false, true] {
+        WRONG.store(true, Ordering::SeqCst);
+        let home = Arc::new(Home::new());
+        let start = || {
+            let (folder, log) = (home.scratch.0.clone(), Log::start(home.said.clone()));
+            let system = System { now, ..FREE };
+            let lan = Lan::with(home.passed(), folder, home.owner, timing(), system, log);
+            Arc::new(lan)
+        };
+        let has_begun = |lan: &Lan| {
+            let from = service(lan).certificate_validity().0;
+            from <= i64::try_from((SYSTEM.now)().unwrap()).unwrap()
+        };
+        block_on(async {
+            let mut lan = start();
+            let check = |lan: Arc<Lan>| async move {
+                assert!(!has_begun(&lan));
+                let refused = json!({"error": "clock_behind"});
+                assert_eq!(seen(&lan.pair(false)), refused);
+                let running = service(&lan);
+                until("a certificate for now", || has_begun(&lan)).await;
+                assert!(Arc::ptr_eq(&running, &service(&lan)));
+                assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
+            };
+            with_running(&lan, async {
+                until_running(&lan).await;
+                assert!(!has_begun(&lan));
+                WRONG.store(false, Ordering::SeqCst);
+                if !restarts {
+                    check(Arc::clone(&lan)).await;
+                }
+            })
+            .await;
+            if restarts {
+                lan = start();
+                with_running(&lan, async {
+                    until_running(&lan).await;
+                    check(Arc::clone(&lan)).await;
+                })
+                .await;
+            }
+        });
+    }
+}
+
 /// Installed versions of Home Assistant and the app would take the key of another
 /// certificate for a wrong player.
 #[test]

@@ -483,6 +483,9 @@ impl Folder {
         let current = certificate.and_then(|der| {
             let from = begins(&der)?;
             let until = usable_until(&der, &key, address, now.max(from))?;
+            if until < EARLIEST_CLOCK {
+                return None; // It has surely ended, whatever the clock says.
+            }
             let is_behind = now < EARLIEST_CLOCK || now < from;
             let is_enough = is_behind
                 || (until - now >= RENEW_BEFORE && until != PROVISIONAL && !is_too_long(&der));
