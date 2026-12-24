@@ -16,7 +16,10 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
@@ -99,6 +102,10 @@ enum Command {
     Browse(String, Option<String>, watch::Sender<Arc<Vec<Found>>>),
     Unbrowse(watch::Sender<Arc<Vec<Found>>>),
     Again,
+    /// The kind and the name.
+    Need(u64, String, String),
+    Look(u64),
+    Release(u64),
     Cards(Vec<Card>, std::sync::mpsc::Sender<()>),
 }
 
@@ -132,7 +139,14 @@ pub struct Card {
 pub struct DnsSd {
     commands: mpsc::UnboundedSender<Command>,
     direct: watch::Receiver<Direct>,
+    left_out: watch::Receiver<Option<Instant>>,
 }
+
+/// For health, if [`DnsSd::left_out`] was not long ago: a word and a sentence.
+pub const TOO_MANY_SERVICES: (&str, &str) = (
+    "too_many_services",
+    "There are more services on this network than Cassist keeps, so lists can be incomplete.",
+);
 
 /// Offered until dropped.
 pub struct Advert {
@@ -143,6 +157,7 @@ pub struct Advert {
 
 /// Looks until dropped.
 pub struct Browser {
+    kind: String,
     commands: mpsc::UnboundedSender<Command>,
     key: watch::Sender<Arc<Vec<Found>>>,
     found: watch::Receiver<Arc<Vec<Found>>>,
@@ -224,10 +239,15 @@ impl DnsSd {
             .build()?;
         let (commands, receiver) = mpsc::unbounded_channel();
         let (counts, direct) = watch::channel(Direct::default());
+        let (leaves_out, left_out) = watch::channel(None);
         std::thread::Builder::new()
             .name("dns-sd".into())
-            .spawn(move || runtime.block_on(run(core, receiver, counts)))?;
-        Ok(Self { commands, direct })
+            .spawn(move || runtime.block_on(run(core, receiver, (counts, leaves_out))))?;
+        Ok(Self {
+            commands,
+            direct,
+            left_out,
+        })
     }
 
     /// The complete list of cards to use from now on. Call it again whenever a card came,
@@ -255,6 +275,13 @@ impl DnsSd {
         *self.direct.borrow()
     }
 
+    /// When services were last left out of the lists because of a limit. It moves on at most
+    /// once a minute. Whoever is left out is heard again within an hour or so, so it is over
+    /// if that was more than 75 minutes ago. See [`TOO_MANY_SERVICES`].
+    pub fn left_out(&self) -> watch::Receiver<Option<Instant>> {
+        self.left_out.clone()
+    }
+
     pub fn advertise(&self, service: Service) -> io::Result<Advert> {
         let service = service.checked()?;
         let key = watch::channel(None).0;
@@ -278,6 +305,7 @@ impl DnsSd {
             key.clone(),
         ))?;
         Ok(Browser {
+            kind: kind.to_owned(),
             commands: self.commands.clone(),
             key,
             found,
@@ -346,11 +374,50 @@ impl Browser {
         let _ = self.commands.send(Command::Again);
     }
 
+    /// A stream uses the service with this name, or the owner chose it: it never has to go
+    /// for others, whatever limit is reached.
+    pub fn need(&self, name: &str) -> io::Result<Needed> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = composed(name);
+        if !label(&name) {
+            return Err(invalid("invalid name"));
+        }
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .commands
+            .send(Command::Need(id, self.kind.clone(), name));
+        Ok(Needed {
+            commands: self.commands.clone(),
+            id,
+        })
+    }
+
     /// Waits until the list has changed since the last call.
     pub async fn changed(&mut self) -> Arc<Vec<Found>> {
         // The sender is ours, so it is never gone.
         let _ = self.found.changed().await;
         self.found.borrow_and_update().clone()
+    }
+}
+
+/// Holds until dropped.
+pub struct Needed {
+    commands: mpsc::UnboundedSender<Command>,
+    id: u64,
+}
+
+impl Needed {
+    /// Call it when the stream has lost its sound, when it hears something again, and when it
+    /// is asked to play; never by a timer. If the service is missing, or goes missing later,
+    /// that begins one new search, at most one a minute for everybody together.
+    pub fn look(&self) {
+        let _ = self.commands.send(Command::Look(self.id));
+    }
+}
+
+impl Drop for Needed {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Release(self.id));
     }
 }
 
@@ -502,6 +569,7 @@ struct Owner {
     adverts: Vec<Told>,
     browses: Vec<(u64, watch::Sender<Arc<Vec<Found>>>)>,
     counts: watch::Sender<Direct>,
+    left_out: watch::Sender<Option<Instant>>,
     /// Lines that are used once more, for goodbyes.
     old_lines: Vec<Line>,
     /// Dropped after the next messages were sent.
@@ -514,7 +582,7 @@ struct Owner {
 async fn run(
     core: Core,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    counts: watch::Sender<Direct>,
+    (counts, left_out): (watch::Sender<Direct>, watch::Sender<Option<Instant>>),
 ) {
     // Bounded: a flood is dropped by the kernel, not collected here.
     let (heard, mut datagrams) = mpsc::channel(64);
@@ -525,6 +593,7 @@ async fn run(
         adverts: Vec::new(),
         browses: Vec::new(),
         counts,
+        left_out,
         old_lines: Vec::new(),
         waiting: Vec::new(),
         revision: 0,
@@ -656,6 +725,9 @@ impl Owner {
                 self.waiting.push(done);
             }
             Command::Again => self.core.search_again(now),
+            Command::Need(id, kind, name) => self.core.need(id, &kind, &name),
+            Command::Look(id) => self.core.look_for(id, now),
+            Command::Release(id) => self.core.release(id),
             Command::Unbrowse(key) => {
                 if let Some(at) = self.browses.iter().position(|(_, k)| k.same_channel(&key)) {
                     self.core.stop(self.browses.swap_remove(at).0);
@@ -696,6 +768,16 @@ impl Owner {
         self.counts.send_if_modified(|old| {
             let new = *old != counts;
             *old = counts;
+            new
+        });
+        let last = self.core.left_out();
+        let last = last.map(|at| self.started + Duration::from_millis(at));
+        self.left_out.send_if_modified(|old| {
+            let minute = Duration::from_secs(60);
+            let new = last.is_some_and(|new| old.is_none_or(|old| new >= old + minute));
+            if new {
+                *old = last;
+            }
             new
         });
         for told in &self.adverts {
@@ -764,6 +846,16 @@ mod tests {
         let long = "u\u{308}".repeat(31);
         assert!(dns.advertise(service(format!("{long}x"))).is_ok());
         assert!(dns.advertise(service(format!("{long}xx"))).is_err());
+    }
+
+    #[test]
+    fn a_name_that_cannot_exist_is_not_needed() {
+        let dns = DnsSd::start("cassist-test").unwrap();
+        let browser = dns.browse("_rtsp._tcp", None).unwrap();
+        assert!(browser.need("").is_err());
+        assert!(browser.need(&"x".repeat(64)).is_err());
+        browser.need("Studio A").unwrap().look();
+        assert!(dns.left_out().borrow().is_none());
     }
 
     #[test]

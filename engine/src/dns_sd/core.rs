@@ -286,8 +286,17 @@ struct Missing {
     open: bool,
 }
 
+/// A service that a stream uses, or that the owner chose.
+struct Need {
+    id: u64,
+    instance: Name,
+    /// The stream looks for it: once it is missing, that begins a search.
+    looking: bool,
+}
+
 pub(super) struct Core {
     places: Vec<Place>,
+    needs: Vec<Need>,
     /// The address records of each card.
     own: Vec<(u32, Vec<Record>)>,
     /// The name of the list of all kinds of services.
@@ -377,6 +386,7 @@ impl Core {
     pub fn new(host: String, seed: u64) -> Self {
         Self {
             places: Vec::new(),
+            needs: Vec::new(),
             own: Vec::new(),
             kinds: Name::new(["_services", "_dns-sd", "_udp", "local"]),
             began: None,
@@ -620,6 +630,59 @@ impl Core {
         for lack in &mut self.missing {
             (lack.at, lack.tries) = (at, 0);
         }
+    }
+
+    /// `name` under `kind` never has to go for others, whatever limit is reached.
+    pub fn need(&mut self, id: u64, kind: &str, name: &str) {
+        let instance = service_name(kind).under(&[name]);
+        self.cache.need(&instance);
+        self.needs.push(Need {
+            id,
+            instance,
+            looking: false,
+        });
+    }
+
+    pub fn release(&mut self, id: u64) {
+        if let Some(at) = self.needs.iter().position(|n| n.id == id) {
+            self.cache.release(&self.needs.swap_remove(at).instance);
+        }
+    }
+
+    /// The stream has lost its sound, or was asked to play. If its service is missing, or as
+    /// soon as it is, that is a reason for one new search.
+    pub fn look_for(&mut self, id: u64, now: u64) {
+        if let Some(need) = self.needs.iter_mut().find(|n| n.id == id) {
+            need.looking = true;
+            self.look(now);
+        }
+    }
+
+    fn look(&mut self, now: u64) {
+        let lost: Vec<_> = (self.needs.iter().enumerate())
+            .filter(|(_, need)| need.looking && !self.is_complete(&need.instance))
+            .map(|(at, _)| at)
+            .collect();
+        for at in &lost {
+            self.needs[*at].looking = false;
+        }
+        if !lost.is_empty() {
+            self.search_again(now);
+        }
+    }
+
+    fn is_complete(&self, instance: &Name) -> bool {
+        self.places.iter().any(|p| {
+            self.server(p.card, instance).is_some_and(|(_, host)| {
+                let mut records = self.cache.get(p.card, host).iter();
+                records.any(|c| matches!(c.record.data, Data::A(_) | Data::Aaaa(_)))
+            })
+        })
+    }
+
+    /// When services were last left out, because there are more than we keep.
+    pub fn left_out(&self) -> Option<u64> {
+        self.cache.left_out()
     }
 
     /// Somebody else is there. After a long silence, what was lost can be back.
@@ -1459,6 +1522,7 @@ impl Core {
             self.settled = Some(now);
             self.revision += 1;
             self.complete(now);
+            self.look(now);
         }
         if self.again_at.is_some_and(|at| at <= now) {
             self.search_again(now);
@@ -1574,19 +1638,22 @@ impl Core {
             }
             may
         };
-        let mut soon_over = self.cache.refresh(now);
+        // What is needed comes first and has no limit: false services must not use it up.
+        let (first, mut soon_over): (Vec<_>, Vec<_>) = (self.cache.refresh(now).into_iter())
+            .partition(|(card, _, q)| self.cache.is_needed(*card, &q.name));
         if soon_over.len() > MAX_ASKED_EACH {
             // By chance, so that it is not always the same ones that have to wait.
             let start = chance as usize % soon_over.len();
             soon_over.rotate_left(start);
         }
         soon_over.retain(|(_, from, _)| may(old, *from));
-        let mut due: Vec<_> = soon_over
+        let mut due: Vec<_> = first
             .into_iter()
+            .chain(soon_over)
             .map(|(card, _, q)| (card, q))
             .collect();
         for lack in self.missing.iter_mut().filter(|m| m.open && m.at <= now) {
-            if may(missing, lack.from) {
+            if self.cache.is_needed(lack.card, &lack.question.name) || may(missing, lack.from) {
                 due.push((lack.card, lack.question.clone()));
                 lack.asked = now;
                 lack.at = now + (SECOND << lack.tries).min(HOUR);

@@ -14,6 +14,9 @@ const MAX_BYTES_EACH: usize = MAX_BYTES / 8;
 /// that is known of it (section 7.1), so false services would make our questions long.
 const MAX_SERVICES: usize = MAX_RECORDS / 4;
 const MAX_SERVICES_EACH: usize = MAX_RECORDS_EACH / 4;
+/// The limits do not hold for a service that is needed, but only for so many records under
+/// each of its names. So its name is no way for others to fill the memory.
+const MAX_NEEDED: usize = 16;
 /// Refresh queries at 80, 85, 90 and 95 % of the life time (RFC 6762, section 5.2).
 const REFRESHES: u64 = 4;
 /// Records with a shorter life are not asked for again. The RFC recommends 120 seconds,
@@ -117,6 +120,10 @@ pub(super) struct Cache {
     each: HashMap<IpAddr, Use>,
     /// Nothing is due before this. It can be too early, never too late.
     next: Option<u64>,
+    /// Services that never have to go for others, and how often each is needed.
+    needed: HashMap<Vec<u8>, usize>,
+    /// When something was last left out because of a limit.
+    left_out: Option<u64>,
 }
 
 impl Cache {
@@ -137,6 +144,50 @@ impl Cache {
 
     pub fn next(&self) -> Option<u64> {
         self.next
+    }
+
+    pub fn left_out(&self) -> Option<u64> {
+        self.left_out
+    }
+
+    pub fn need(&mut self, instance: &Name) {
+        *self.needed.entry(instance.key()).or_default() += 1;
+    }
+
+    pub fn release(&mut self, instance: &Name) {
+        let key = instance.key();
+        if let Some(count) = self.needed.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.needed.remove(&key);
+            }
+        }
+    }
+
+    /// Whether this is the name of a needed service, or of the computer that has it.
+    pub fn is_needed(&self, card: u32, name: &Name) -> bool {
+        if self.needed.is_empty() {
+            return false;
+        }
+        self.needed.contains_key(&name.key())
+            || self.needed.keys().any(|key| {
+                let list = self.names.get(&(card, key.clone()));
+                list.into_iter()
+                    .flatten()
+                    .any(|c| matches!(&c.record.data, Data::Srv { target, .. } if target == name))
+            })
+    }
+
+    /// Whether a new record belongs to a needed service, as far as that has no limit.
+    fn goes_first(&self, card: u32, record: &Record) -> bool {
+        match &record.data {
+            // Each service is only once in a list.
+            Data::Ptr(instance) => self.needed.contains_key(&instance.key()),
+            _ => {
+                self.is_needed(card, &record.name)
+                    && self.get(card, &record.name).len() < MAX_NEEDED
+            }
+        }
     }
 
     fn soon(&mut self, at: u64) {
@@ -210,10 +261,12 @@ impl Cache {
         let size = new.size();
         let each = self.each.get(&from).copied().unwrap_or_default();
         let service = usize::from(matches!(new.record.data, Data::Ptr(_)));
-        if each.records >= MAX_RECORDS_EACH
+        let first = self.goes_first(card, &new.record);
+        let too_many = each.records >= MAX_RECORDS_EACH
             || each.bytes + size > MAX_BYTES_EACH
-            || each.services + service > MAX_SERVICES_EACH
-        {
+            || each.services + service > MAX_SERVICES_EACH;
+        if too_many && !first {
+            self.left_out = Some(now);
             return Learnt::Nothing;
         }
         let full = |all: Use| {
@@ -223,19 +276,23 @@ impl Cache {
         };
         let made_room = full(self.all);
         if made_room {
+            self.left_out = Some(now);
             // An eighth, by chance: whoever fills it cannot choose who has to go.
             let mut chance = chance | 1;
+            let needed = std::mem::take(&mut self.needed);
             self.remove(|c| {
                 chance ^= chance << 13;
                 chance ^= chance >> 7;
                 chance ^= chance << 17;
-                matches!(c.record.data, Data::Ptr(_)) && chance % 8 == 0
+                chance % 8 == 0
+                    && matches!(&c.record.data, Data::Ptr(name) if !needed.contains_key(&name.key()))
             });
+            self.needed = needed;
             let wanted = browsed || {
                 let ways = self.targets.get(&key);
                 ways.is_some_and(|w| w.lead_to(&new.record.data))
             };
-            if full(self.all) || !wanted {
+            if (full(self.all) && !first) || !wanted {
                 return Learnt::MadeRoom;
             }
         }

@@ -1635,21 +1635,39 @@ fn everything_is_told_after_a_change_of_card_or_name() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Stream {
+    None,
+    /// It only lost its sound when the network went.
+    LostSound,
+    /// The same, and it is asked to play when the network is back, or hears sound again.
+    AskedToPlay,
+}
+
 /// A switch restarts and no card notices. How long after its return a service is found
 /// again, in seconds: with nothing else on the network, with somebody else who says
 /// something three seconds later, and if a person opens the list.
-fn back_after(away: u64, others: bool, person: bool) -> u64 {
+fn back_after(away: u64, others: bool, person: bool, stream: Stream) -> u64 {
     let mut lan = Lan::new(&["a", "b"]);
     lan.cores[0].advertise(service("x", 9), 0);
     let browse = lan.cores[1].browse("_rtsp._tcp", None, 0);
     lan.run(10_000);
     assert_eq!(lan.cores[1].found(browse).len(), 1);
+    if stream != Stream::None {
+        lan.cores[1].need(1, "_rtsp._tcp", "x");
+        // It loses its sound a second after the network.
+        drain(&mut lan.cores[1], 11_000);
+        lan.cores[1].look_for(1, 11_000);
+    }
     // Meanwhile nothing arrives anywhere.
     let back = 10_000 + away * SECOND;
     for core in &mut lan.cores {
         drain(core, back);
     }
     lan.now = back;
+    if stream == Stream::AskedToPlay {
+        lan.cores[1].look_for(1, back);
+    }
     if person {
         lan.cores[1].search_again(back);
     }
@@ -1669,18 +1687,17 @@ fn back_after(away: u64, others: bool, person: bool) -> u64 {
 
 #[test]
 fn services_come_back_after_the_network_was_away() {
-    let mut worst = [(0, 0); 3];
+    let mut worst = [(0, 0); 5];
     let mut away = 60;
     while away < 20_000 {
         let found = [
-            back_after(away, false, false),
-            back_after(away, true, false),
-            back_after(away, false, true),
+            back_after(away, false, false, Stream::None),
+            back_after(away, true, false, Stream::None),
+            back_after(away, false, true, Stream::None),
+            back_after(away, false, false, Stream::LostSound),
+            back_after(away, false, false, Stream::AskedToPlay),
         ];
-        println!(
-            "away {away} s: alone {}, others {}, person {}",
-            found[0], found[1], found[2]
-        );
+        println!("away {away} s: alone, others, person, lost sound, asked to play: {found:?}");
         for (worst, found) in worst.iter_mut().zip(found) {
             *worst = (*worst).max((found, away));
         }
@@ -1695,12 +1712,20 @@ fn services_come_back_after_the_network_was_away() {
             "others: {found:?} after {away}"
         );
         assert!(found[2] <= 2, "person: {found:?} after {away}");
-        away += away / 4;
+        assert!(
+            found[3] <= (away + 70).min(3_700),
+            "lost sound: {found:?} after {away}"
+        );
+        // Its loss began a search when the service went missing, about two minutes after the
+        // network. Within a minute of that, the next one has to wait.
+        let waits = (100..200).contains(&away);
+        assert!(
+            found[4] <= if waits { 60 } else { 2 },
+            "asked to play: {found:?} after {away}"
+        );
+        away += if away < 320 { 7 } else { away / 4 };
     }
-    println!(
-        "WORST (seconds, away): alone {:?}, others {:?}, person {:?}",
-        worst[0], worst[1], worst[2]
-    );
+    println!("WORST (seconds, away): alone, others, person, lost sound, asked to play: {worst:?}");
 }
 
 fn times_asked(
@@ -1932,4 +1957,125 @@ fn flood(seconds: u64, whole: bool, kinds: usize) {
     assert!(core.cache.len() <= 4_096);
     // Not more than we hear, whether all details come along or none.
     assert!(bytes <= heard * 2, "{bytes} for {heard}");
+}
+
+/// While somebody floods us, also from the address of the honest one, a service that is
+/// needed stays, is refreshed, and one that comes only now gets in. One that nobody needs may
+/// have to go. That something was left out is said.
+#[test]
+fn a_needed_service_stays_under_a_flood() {
+    for same_sender in [false, true] {
+        let mut core = core("a", 1, 5);
+        let browse = core.browse("_rtsp._tcp", None, 0);
+        core.need(1, "_rtsp._tcp", "Used");
+        core.need(2, "_rtsp._tcp", "Chosen");
+        let kind = service_name("_rtsp._tcp");
+        let honest = |name: &str| {
+            let mut message = offer(name, false, 4_500);
+            // As the RFC recommends: 120 s for the server and the address.
+            (message.answers[1].ttl, message.answers[3].ttl) = (120, 120);
+            message
+        };
+        let answers = |core: &mut Core, out: &[Outgoing], now: u64, names: &[&str]| {
+            for name in names {
+                let (instance, host) = (kind.under(&[name]), Name::new([name, "local"]));
+                let mut asked = out.iter().flat_map(|o| &o.message.questions);
+                if asked.any(|q| q.name == instance || q.name == host) {
+                    core.receive(LINK, neighbour(8, 5353), honest(name), now, &mut Vec::new());
+                }
+            }
+        };
+        core.receive(
+            LINK,
+            neighbour(8, 5353),
+            honest("Used"),
+            100,
+            &mut Vec::new(),
+        );
+        core.receive(
+            LINK,
+            neighbour(8, 5353),
+            honest("Unused"),
+            100,
+            &mut Vec::new(),
+        );
+        assert_eq!(core.left_out(), None);
+        let (mut unused_gone, mut checked) = (false, 0);
+        for n in 0..9_000_u64 {
+            let now = 1_000 + n * 20;
+            let false_one = offer(&format!("false{n}"), false, 4_500);
+            let from = if same_sender {
+                neighbour(8, 5353)
+            } else {
+                SocketAddr::from(([10, 0, (n >> 8) as u8, n as u8], 5353))
+            };
+            core.receive(LINK, from, false_one, now, &mut Vec::new());
+            if n == 4_000 {
+                core.receive(
+                    LINK,
+                    neighbour(8, 5353),
+                    honest("Chosen"),
+                    now,
+                    &mut Vec::new(),
+                );
+            }
+            while let Some(at) = core.wake().filter(|at| *at <= now) {
+                let mut out = Vec::new();
+                core.poll(at.max(now), &mut out);
+                let known: &[&str] = if n >= 4_000 {
+                    &["Used", "Chosen"]
+                } else {
+                    &["Used"]
+                };
+                answers(&mut core, &out, now, known);
+            }
+            if n % 250 == 249 {
+                let found = core.found(browse);
+                let has = |name: &str| found.iter().any(|f| f.name == name);
+                assert!(has("Used"), "{n}, same sender {same_sender}");
+                assert!(n < 4_250 || has("Chosen"), "{n}, same sender {same_sender}");
+                unused_gone |= !has("Unused");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 36);
+        assert!(core.left_out().is_some());
+        assert!(unused_gone, "the flood was too small to prove anything");
+        // Nothing stays needed for ever.
+        core.release(1);
+        core.release(2);
+        assert!(!core.cache.is_needed(1, &kind.under(&["Used"])));
+    }
+}
+
+/// The name of a needed service is no way to fill the memory.
+#[test]
+fn false_details_of_a_needed_service_have_a_limit() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "Used");
+    for i in 0..6_000_u32 {
+        let mut message = offer("Used", false, 4_500);
+        let host = Name::new([format!("host{}", i / 40).as_str(), "local"]);
+        message.answers[1].flush = false;
+        if let Data::Srv { target, .. } = &mut message.answers[1].data {
+            *target = host.clone();
+        }
+        message.answers[2].flush = false;
+        message.answers[2].data = Data::Txt(vec![i.to_string().into_bytes()]);
+        message.answers[3] = Record {
+            name: host,
+            flush: false,
+            ttl: 120,
+            data: Data::A(i.into()),
+        };
+        core.receive(LINK, neighbour(66, 5353), message, 100, &mut Vec::new());
+    }
+    println!("{} records", core.cache.len());
+    // Those of one sender, and what goes beyond for each of the names.
+    assert!(
+        core.cache.len() <= 1_024 + 16 + 16 * 16,
+        "{}",
+        core.cache.len()
+    );
 }
