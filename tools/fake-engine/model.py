@@ -1180,6 +1180,8 @@ def call(engine, operation, body, client='client-1', name='Synthetic client'):
         if operation in ('addresses', 'allow_address', 'remove_address'):
             with engine.lock:
                 return True, getattr(engine, 'addresses_' if operation == 'addresses' else operation)(body, client, name)
+        if not hasattr(engine, operation):
+            raise Refused('unsupported_operation')  # Most of the setup of Cassist is not in the fake yet.
         return True, getattr(engine, operation)(body)
     except Refused as refused:
         return False, refused.answer()
