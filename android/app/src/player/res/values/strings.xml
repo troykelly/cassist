@@ -73,7 +73,7 @@
     <string name="options_title">Player settings</string>
     <string name="options_text">Address: %1$s\nThis phone\'s approval ends 90 days after its last use.</string>
     <string name="removed_title">Cassist no longer knows this phone</string>
-    <string name="removed_text">The approval was removed, or this phone did not use Cassist for 90 days. The music does not stop. To use Cassist again, pair with a new code.</string>
+    <string name="removed_text">The approval may have been removed or reset, or this phone did not use Cassist for 90 days. The music does not stop. To use Cassist again, pair with a new code.</string>
     <string name="not_confirmed_title">Cannot confirm your player</string>
     <string name="not_confirmed_text">The device at the saved address did not prove that it is your player. Nothing was sent to it. Check the date and time on both devices. If the player has a new address, pair again.</string>
     <string name="update_title">Versions do not match</string>

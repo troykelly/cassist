@@ -23,7 +23,7 @@ record PlayerView(Access access, Player.Snapshot snapshot, Folder folder, boolea
         LIVE,
         /** Lost, or the player asked the app to wait. The app tries again by itself. */
         WAITING,
-        /** The player no longer knows this phone: the pairing was removed, or not used for 90 days. */
+        /** The player no longer knows this phone: the pairing was removed or reset, or not used for 90 days, or its right was taken away. */
         REMOVED,
         /** Something answered, but it is not proven to be the paired player. */
         NOT_CONFIRMED,
