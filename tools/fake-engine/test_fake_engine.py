@@ -172,8 +172,9 @@ class Rules(unittest.TestCase):
         self.assertNotIn('code', self.apply(play('out-kitchen'), requestId='r', engineInstance=self.engine.instance, ageMs=3000))  # Two members are two rooms.
 
     def test_a_player_without_its_room_is_still_the_same_player(self):
-        old = {'input': 'in-1', 'action': 'play', 'engineInstance': self.engine.instance, 'ageMs': 3000}
         for number in range(2):
+            self.setUp()
+            old = {'input': 'in-1', 'action': 'play', 'engineInstance': self.engine.instance, 'ageMs': 3000}
             self.apply(play())
             self.now += 100
             route, = self.state()['routes']
@@ -183,7 +184,6 @@ class Rules(unittest.TestCase):
             else:
                 self.apply({'kind': 'unroute', 'route': route}, client='other')
             self.assertEqual(self.ask('transport', {**old, 'requestId': f'r{number}'})['code'], 'newer_command')
-            self.now += 100
 
     def test_only_what_can_start_sound_has_a_margin(self):
         old = {'engineInstance': self.engine.instance, 'ageMs': 3000}
