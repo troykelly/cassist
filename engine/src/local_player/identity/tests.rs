@@ -365,11 +365,39 @@ fn a_good_certificate_survives_a_clock_that_was_far_behind() {
     assert!(state.open().unwrap().has_ended(ADDRESS, time(later)));
     let new = state.start(later).unwrap();
     assert_eq!(validity(&new.leaf), (later - BACKDATED, later + LIFETIME));
+    // With a full disk, it is used all the same. A damaged one does no harm.
+    let prepared = || {
+        let state = Synthetic::new();
+        let good = state.start(right).unwrap().leaf;
+        state.open().unwrap().renew(ADDRESS, time(NOW)).unwrap();
+        (state, good)
+    };
+    let (state, _) = prepared();
+    let folder = state.open().unwrap();
+    fault::start(None);
+    folder.load(ADDRESS, time(right)).unwrap();
+    let steps = fault::finish();
+    let write = steps.iter().position(|step| *step == Step::WriteTemporary);
+    let (state, good) = prepared();
+    let folder = state.open().unwrap();
+    fault::start(Some((write.unwrap(), Fault::Fail(Errno::ENOSPC))));
+    let found = folder.load(ADDRESS, time(right));
+    fault::finish();
+    let found = found.unwrap();
+    assert_eq!(
+        (found.leaf, found.not_renewed),
+        (good, Some(Error::NoSpace))
+    );
+    let (state, good) = prepared();
+    state.mode("identity/certificate.old", 0o644);
+    let new = state.start(right).unwrap().leaf;
+    assert_ne!(new, good);
+    assert_eq!(validity(&new), (right - BACKDATED, right + LIFETIME));
     // One of another key or for another address is never taken.
     let state = Synthetic::seeded();
-    fs::write(state.path("identity/certificate.old"), &good.leaf).unwrap();
+    fs::write(state.path("identity/certificate.old"), &good).unwrap();
     state.mode("identity/certificate.old", 0o600);
-    assert_ne!(state.start(right).unwrap().leaf, good.leaf);
+    assert_ne!(state.start(right).unwrap().leaf, good);
 }
 
 #[test]

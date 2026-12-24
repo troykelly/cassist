@@ -1101,11 +1101,64 @@ fn checks_what_the_owner_enters() {
         Some("xn--bcher-kva.example.com")
     );
     // A secret that is left out stays, for this provider.
-    let mut request = home.request();
-    request.settings.clear();
-    worker.set(request).unwrap();
+    let without_token = |name: &str| {
+        let mut request = home.request();
+        request.settings.clear();
+        request.name = name.into();
+        request
+    };
+    let name = "xn--bcher-kva.example.com";
+    worker.set(without_token(name)).unwrap();
     assert!(home.file().contains(TOKEN));
+    // Not for another name or authority, also if that is of the same owner.
+    let mut elsewhere = without_token(name);
+    elsewhere.directory = Some(AUTHORITIES[1].url.into());
+    for request in [without_token("www.example.com"), elsewhere] {
+        assert_eq!(worker.set(request).unwrap_err().code, "field_missing");
+        assert_eq!(worker.describe().name.as_deref(), Some(name));
+    }
     assert!(!format!("{:?}", home.request().settings).contains(TOKEN));
+}
+
+/// Or whoever may change the settings could have the old token sent to his own server.
+#[test]
+fn a_secret_that_is_left_out_never_goes_to_another_server() {
+    const FIELDS: [Field; 2] = [field("server", "text"), field("token", "secret")];
+    const fn field(key: &'static str, kind: &'static str) -> Field {
+        Field {
+            key,
+            kind,
+            label: "",
+            help: "",
+            required: true,
+            max_bytes: 64,
+        }
+    }
+    let kind = Provider {
+        id: "synthetic",
+        name: "",
+        warning: "",
+        fields: &FIELDS,
+        make: |_, _, _| unreachable!(),
+    };
+    let values = |pairs: &[(&str, &str)]| -> store::Values {
+        let pairs = pairs.iter();
+        pairs
+            .map(|(key, value)| ((*key).to_owned(), Hidden::from((*value).to_owned())))
+            .collect()
+    };
+    let before = values(&[("server", "one.example"), ("token", TOKEN)]);
+    let same = values(&[("server", "one.example")]);
+    assert!(chosen(&kind, same, Some(&before)) == Ok(before.clone()));
+    for changed in [&[("server", "two.example")][..], &[]] {
+        let refused = chosen(&kind, values(changed), Some(&before)).unwrap_err();
+        assert_eq!(refused.code, "field_missing");
+    }
+    let long = "x".repeat(5000);
+    let refused = chosen(&kind, values(&[("server", &long)]), None).unwrap_err();
+    assert_eq!(refused.field, Some("settings"));
+    let both = values(&[("server", "two.example"), ("token", "new")]);
+    assert!(chosen(&kind, both.clone(), Some(&before)) == Ok(both));
 }
 
 #[test]

@@ -35,9 +35,12 @@ installer. Nothing calls `Acme::start` outside of tests.
 
 `PlainHttp` answers on the port without encryption. It sends `GET` and `HEAD` on to HTTPS,
 without what follows a question mark, and refuses everything else before its body is
-read. It has a thread of its own, so that a flood there does not slow the listener for
+read. The path is not repeated either, and who asks for a name that is not ours gets no
+link. It has a thread of its own, so that a flood there does not slow the listener for
 paired devices. One device at home can block this port, but not HTTPS. There is no `Strict-Transport-Security`: it would take away the way past a warning
-in a home whose certificate has expired.
+in a home whose certificate has expired. **A parent domain that demands it for all names
+below it does the same:** then an expired certificate cannot be passed there. The address
+with the IP number still works.
 
 ## What happens without internet
 
@@ -54,6 +57,9 @@ anybody from the IP address to the name.
    count. If none can be asked, wait 45 seconds.
 3. Let the authority check it, fetch the certificate, show it, store it, and remove the
    record.
+
+A token that the owner leaves out stays only if the provider, its other fields, the name and
+the authority are the same. So nobody can use it for another name without knowing it.
 
 `_acme-challenge.NAME` can be a CNAME into another zone. The record is written there, and
 the token needs no right for the first zone.
@@ -129,6 +135,8 @@ measured: memory, and the size of the program.
   Assistant may have stopped by then, until a person acts. If the clock was more than 23 days
   ahead, the list of pairings keeps that time, and `clock_behind` stays: see `lan.md`.
 - A clock that is corrected very slowly, without a jump, cannot be noticed.
+- If a clock was years ahead once, and later jumps to that same time again, the certificate
+  from then is used at once. Devices refuse it until 10 minutes after the clock is right.
 - While a clock was never set, a pairing that ended while the computer was off works again.
   It is refused within a second once the clock is right.
 

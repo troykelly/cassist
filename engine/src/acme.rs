@@ -66,6 +66,8 @@ const MAX_ORDER_FAILURES: u32 = 3;
 const MAX_CHAIN: usize = 10;
 const MAX_NAME: usize = 230; // `_acme-challenge.` must fit in front of it.
 const MAX_ROOT: usize = 4 * 1024;
+/// Of all fields of a provider together.
+const MAX_VALUES: usize = 4 * 1024;
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// An authority to choose from. Any other one that speaks RFC 8555 can be entered.
@@ -1564,6 +1566,47 @@ fn install(web: &WebName, certificate: &Certificate) -> io::Result<()> {
     web.install(&certificate.name, chain.collect(), &key)
 }
 
+/// The values for the fields of this provider. A secret that is left out stays, but only
+/// if nothing else changes: another field may say to which server it is sent.
+fn chosen(
+    kind: &Provider,
+    mut given: store::Values,
+    before: Option<&store::Values>,
+) -> Result<store::Values, Refused> {
+    let plain = kind.fields.iter().filter(|field| !field.is_secret());
+    let before = before.filter(|before| {
+        let mut plain = plain.clone();
+        plain.all(|field| before.get(field.key) == given.get(field.key))
+    });
+    let bytes = given
+        .iter()
+        .map(|(key, value)| key.len() + value.show().len());
+    if bytes.sum::<usize>() > MAX_VALUES {
+        return Err(refused("field_invalid", "settings"));
+    }
+    let mut values = store::Values::new();
+    for field in kind.fields {
+        let kept = || {
+            before
+                .filter(|_| field.is_secret())?
+                .get(field.key)
+                .cloned()
+        };
+        match given.remove(field.key).or_else(kept) {
+            Some(value) if field.accepts(value.show()) => {
+                values.insert(field.key.to_owned(), value);
+            }
+            Some(_) => return Err(refused("field_invalid", field.key)),
+            None if field.required => return Err(refused("field_missing", field.key)),
+            None => {}
+        }
+    }
+    if !given.is_empty() {
+        return Err(refused("field_unknown", "settings"));
+    }
+    Ok(values)
+}
+
 /// Checks everything that can be checked without a network.
 fn settings(request: Request, before: Option<&Settings>) -> Result<Settings, Refused> {
     if !request.agree_terms {
@@ -1574,37 +1617,24 @@ fn settings(request: Request, before: Option<&Settings>) -> Result<Settings, Ref
     if !is_web_name(&name) || name.len() > MAX_NAME {
         return Err(refused("name_invalid", "name"));
     }
+    let directory = request.directory.unwrap_or(AUTHORITIES[0].url.to_owned());
+    if https::parse(&directory).is_none() {
+        return Err(refused("directory_invalid", "directory"));
+    }
     let needs_provider = request.method == Method::Dns || request.write_address;
     let (mut provider, mut values) = (None, store::Values::new());
     if needs_provider {
         let kind = request.provider.as_deref().and_then(provider::find);
         let kind = kind.ok_or(refused("provider_unknown", "provider"))?;
-        let is_same = |before: &&Settings| before.provider.as_deref() == Some(kind.id);
-        let before = before.filter(is_same);
-        let mut given = request.settings;
-        for field in kind.fields {
-            let kept = || {
-                let kept = before.filter(|_| field.is_secret())?;
-                kept.values.get(field.key).cloned()
-            };
-            let value = given.remove(field.key).or_else(kept);
-            match value {
-                Some(value) if field.accepts(value.show()) => {
-                    values.insert(field.key.to_owned(), value);
-                }
-                Some(_) => return Err(refused("field_invalid", field.key)),
-                None if field.required => return Err(refused("field_missing", field.key)),
-                None => {}
-            }
-        }
-        if !given.is_empty() {
-            return Err(refused("field_unknown", "settings"));
-        }
+        // Whoever may change the settings must not use a token that he does not know for
+        // another name of the owner, or have it sent elsewhere.
+        let before = before.filter(|before| {
+            before.provider.as_deref() == Some(kind.id)
+                && before.name == name
+                && before.authority.directory == directory
+        });
+        values = chosen(kind, request.settings, before.map(|before| &before.values))?;
         provider = Some(kind.id.to_owned());
-    }
-    let directory = request.directory.unwrap_or(AUTHORITIES[0].url.to_owned());
-    if https::parse(&directory).is_none() {
-        return Err(refused("directory_invalid", "directory"));
     }
     let root = request.root.filter(|root| !root.trim().is_empty());
     let root = root

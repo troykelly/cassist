@@ -494,18 +494,13 @@ impl Folder {
             Some((der.clone(), is_enough))
         });
         // The clock was behind when the present one was made, and is right again.
-        let earlier = match current {
-            None => self.earlier(certificate.as_ref(), &key, address, now)?,
-            Some(_) => None,
-        };
-        let current = match earlier {
-            Some(der) => {
-                self.replace(CERTIFICATE, &der)?;
-                Some((der, true))
-            }
-            None => current,
-        };
         let mut not_renewed = None;
+        let current = current.or_else(|| {
+            let der = self.earlier(certificate.as_ref(), &key, address, now)?;
+            // It is the right one, also if the disk cannot keep that now.
+            not_renewed = self.replace(CERTIFICATE, &der).err();
+            Some((der, true))
+        });
         let leaf = match current {
             Some((der, true)) => der.to_vec(),
             current => {
@@ -558,7 +553,8 @@ impl Folder {
         let new = certify(key, address, now)?;
         if let Some(present) = present {
             if lifetime(present, key, address).is_some() && !is_too_long(present) {
-                self.replace(EARLIER, present)?;
+                // Only a help, so a new one is made also without it.
+                let _ = self.replace(EARLIER, present);
             }
         }
         self.replace(CERTIFICATE, &new)?;
@@ -566,19 +562,21 @@ impl Folder {
     }
 
     /// The certificate before the present one, if that has ended and this one is valid.
+    /// One that cannot be read is only a help that is missing.
     fn earlier(
         &self,
         present: Option<&Zeroizing<Vec<u8>>>,
         key: &Key,
         address: IpAddr,
         now: i64,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
-        let present = present.and_then(|der| lifetime(der, key, address));
-        if now < EARLIEST_CLOCK || present.is_none_or(|(_, until)| now <= until) {
-            return Ok(None);
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        let (_, until) = lifetime(present?, key, address)?;
+        if now < EARLIEST_CLOCK || now <= until {
+            return None;
         }
-        let earlier = self.read(EARLIER)?;
-        Ok(earlier.filter(|der| usable_until(der, key, address, now).is_some()))
+        let earlier = self.read(EARLIER).ok()??;
+        usable_until(&earlier, key, address, now)?;
+        Some(earlier)
     }
 
     /// Whether `load` would make a new certificate for this address, because the present
@@ -593,7 +591,7 @@ impl Folder {
             return false;
         };
         lifetime(&der, &key, address).is_some_and(|(_, until)| until < now)
-            && !matches!(self.earlier(Some(&der), &key, address, now), Ok(Some(_)))
+            && self.earlier(Some(&der), &key, address, now).is_none()
     }
 
     /// The directory for the pairing store. Call `load` first: once there are

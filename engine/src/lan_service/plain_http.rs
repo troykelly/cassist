@@ -26,7 +26,6 @@ use tokio::{
 
 const MAX_HEAD: usize = 8 * 1024;
 const MAX_FIELDS: usize = 64;
-const MAX_PATH: usize = 1024;
 const MAX_CONNECTIONS: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(5);
 /// How much of a refused request is thrown away, so that the client sees the answer.
@@ -80,8 +79,7 @@ pub struct PlainHttp {
 }
 
 struct Site {
-    /// `https://` with the address of the engine. Whoever asks for any name but the
-    /// owner's is sent there.
+    /// `https://` with the address of the engine.
     origin: String,
     port: u16,
     web: Arc<WebName>,
@@ -254,14 +252,6 @@ impl Site {
                 _ => refuse("404 Not Found"),
             });
         }
-        // Exactly one slash first: with two, a browser would take it for a host.
-        let is_plain = path.starts_with('/')
-            && !path.starts_with("//")
-            && path.len() <= MAX_PATH
-            && path
-                .bytes()
-                .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'"' | b'<' | b'>'));
-        let path = if is_plain { path } else { "/" };
         let mut hosts = request
             .headers
             .iter()
@@ -269,15 +259,29 @@ impl Site {
         let host = hosts
             .next()
             .and_then(|host| std::str::from_utf8(host.value).ok());
-        if hosts.next().is_some() {
+        let target = host.filter(|_| hosts.next().is_none());
+        // Whoever asks for a name that is not ours gets no link at all.
+        let Some(target) = target.and_then(|host| self.target(host)) else {
             return Some(refuse(BAD));
+        };
+        // Always the first page: a path can hold a secret too. And not a permanent
+        // redirect, which a browser would keep when the name is gone.
+        let location = format!("Location: {target}/\r\n");
+        Some(respond("307 Temporary Redirect", &location, ""))
+    }
+
+    /// Where to go for one of our own names, always from our own list.
+    fn target(&self, host: &str) -> Option<String> {
+        let own = self.origin.strip_prefix("https://")?;
+        let name = |host: &str| match host.rsplit_once(':') {
+            // The colons inside the brackets of IPv6 are none before a port.
+            Some((name, port)) if !port.ends_with(']') => name.to_owned(),
+            _ => host.to_owned(),
+        };
+        if name(own) == name(host) {
+            return Some(self.origin.clone());
         }
-        let target = host.and_then(|host| self.named(host));
-        let target = target.as_deref().unwrap_or(&self.origin);
-        // Not a permanent one: a browser would keep it when the name is gone.
-        let location = format!("Location: {target}{path}\r\n");
-        let answer = respond("307 Temporary Redirect", &location, "");
-        Some(answer)
+        self.named(host)
     }
 
     /// The HTTPS origin for the owner's name. No other name is ever repeated.
@@ -326,55 +330,54 @@ mod tests {
     }
 
     #[test]
-    fn sends_a_browser_on_to_the_same_page() {
+    fn sends_a_browser_on_to_the_first_page_of_our_own_names() {
         let high = site("https://192.168.1.20:8443");
+        let own = "https://192.168.1.20:8443/";
+        let named = "https://cassist.example.com:8443/";
         for (path, host, expected) in [
-            ("/", "192.168.1.20", "https://192.168.1.20:8443/"),
-            (
-                "/rooms",
-                "192.168.1.20:80",
-                "https://192.168.1.20:8443/rooms",
-            ),
-            (
-                "/a",
-                "Cassist.example.com",
-                "https://cassist.example.com:8443/a",
-            ),
-            (
-                "/a",
-                "cassist.example.com:80",
-                "https://cassist.example.com:8443/a",
-            ),
-            // Never to a place that somebody else named.
-            ("/", "evil.example", "https://192.168.1.20:8443/"),
-            (
-                "//evil.example/x",
-                "192.168.1.20",
-                "https://192.168.1.20:8443/",
-            ),
-            (
-                "/\\evil.example",
-                "192.168.1.20",
-                "https://192.168.1.20:8443/",
-            ),
-            (
-                "http://evil.example/",
-                "evil.example",
-                "https://192.168.1.20:8443/",
-            ),
-            // Never what could be a secret.
-            (
-                "/x?token=abc",
-                "192.168.1.20",
-                "https://192.168.1.20:8443/x",
-            ),
+            ("/", "192.168.1.20", own),
+            ("/", "192.168.1.20:80", own),
+            // Neither the path nor what follows it: both could hold a secret.
+            ("/rooms/secret?token=abc", "192.168.1.20", own),
+            ("//evil.example/x", "192.168.1.20", own),
+            ("/", "Cassist.example.com", named),
+            ("/", "cassist.example.com:80", named),
         ] {
             assert_eq!(location(&high, path, host), expected, "{path} {host}");
         }
         let normal = site("https://192.168.1.20");
-        assert_eq!(location(&normal, "/", "x"), "https://192.168.1.20/");
+        assert_eq!(
+            location(&normal, "/", "192.168.1.20"),
+            "https://192.168.1.20/"
+        );
         let name = "cassist.example.com";
         assert_eq!(location(&normal, "/", name), "https://cassist.example.com/");
+        let v6 = site("https://[fd00::1]:8443");
+        for host in ["[fd00::1]", "[fd00::1]:80"] {
+            assert_eq!(location(&v6, "/", host), "https://[fd00::1]:8443/");
+        }
+    }
+
+    #[test]
+    fn a_foreign_name_gets_no_link() {
+        let site = site("https://192.168.1.20:8443");
+        for host in [
+            "evil.example",
+            "192.168.1.21",
+            "",
+            "192.168.1.20.evil.example",
+            "[fd00::1]",
+        ] {
+            let head = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let answer = site.answer(head.as_bytes()).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{host}");
+            assert!(
+                !answer.contains("https") && !answer.contains("192.168"),
+                "{host}"
+            );
+        }
+        let answer = site.answer(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        assert!(answer.starts_with("HTTP/1.1 400 "));
     }
 
     #[test]
@@ -434,8 +437,8 @@ mod tests {
             client.read_to_string(&mut answer).unwrap();
             answer
         };
-        let answer = ask(b"GET /x HTTP/1.1\r\nHost: a\r\n\r\n");
-        assert!(answer.contains("\r\nLocation: https://127.0.0.1:8443/x\r\n"));
+        let answer = ask(b"GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(answer.contains("\r\nLocation: https://127.0.0.1:8443/\r\n"));
         // The body is still on its way when the answer comes.
         let mut post = b"POST /v1/pairing HTTP/1.1\r\nContent-Length: 20000\r\n\r\n".to_vec();
         post.resize(post.len() + 20000, b'x');
