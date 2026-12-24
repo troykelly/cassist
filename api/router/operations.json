@@ -3237,21 +3237,21 @@
      "code": {
       "type": "string",
       "minLength": 1,
-      "maxLength": 16
+      "maxLength": 64,
+      "description": "As somebody typed it. A wrong one of any length is code_not_valid."
      },
      "name": {
       "$ref": "#/defs/name",
-      "description": "At most 128 bytes; a longer one is cut. Untrusted text, only to show."
+      "description": "At most 128 bytes; a longer one is cut. Untrusted text, only to show. Left out: none."
      },
      "retryNonce": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{22}(?![\\s\\S])",
-      "description": "Random. The same code and nonce give the same session for 60 seconds."
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048](?![\\s\\S])",
+      "description": "32 random bytes in base64url, as at /v1/pairing. The same code and nonce give the same session for 60 seconds."
      }
     },
     "required": [
      "code",
-     "name",
      "retryNonce"
     ],
     "additionalProperties": false

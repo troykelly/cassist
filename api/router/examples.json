@@ -697,10 +697,12 @@
   "pair": {
    "request": {
     "valid": [
-     {"note": "With a code", "body": {"code": "SYNT-HETC", "name": "Synthetic browser", "retryNonce": "SYNTHETICnonce12345678"}}
+     {"note": "With a code", "body": {"code": "SYNT-HETC", "name": "Synthetic browser", "retryNonce": "SYNTHETICnonce1234567890123456789012345678A"}},
+     {"note": "Typed wrong, and without a name: code_not_valid, not a fault of the form", "body": {"code": "synt hetc and something more", "retryNonce": "SYNTHETICnonce1234567890123456789012345678A"}}
     ],
     "invalid": [
-     {"note": "Without a nonce, a lost answer could not be repeated", "rule": "schema", "body": {"code": "SYNT-HETC", "name": "Synthetic browser"}}
+     {"note": "Without a nonce, a lost answer could not be repeated", "rule": "schema", "body": {"code": "SYNT-HETC", "name": "Synthetic browser"}},
+     {"note": "A nonce of 16 bytes is too short", "rule": "schema", "body": {"code": "SYNT-HETC", "name": "Synthetic browser", "retryNonce": "SYNTHETICnonce12345678"}}
     ]
    },
    "answer": {

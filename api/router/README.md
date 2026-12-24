@@ -556,14 +556,16 @@ the others:
    **Wrong tries do not end it,** or any device at home could block pairing; guessing is bounded: at
    most 32 tries a second, counted by itself for each of three groups: this computer, addresses
    where a paired device proved itself lately, and all others. So a guesser at home cannot use up
-   the tries of the owner's own devices. A test holds that. One more gets `rate_limited`, also with
-   the right code; nothing is done to the code, and the page tries again by itself. **Every 429
-   means that the code was not used;** after a 503 it may have been, and the same code and nonce
-   find out. The rights belong to the code: `control`, or `view` with `--view-only`, or `setup` only
-   if the owner asks for it with `--setup`. The very first set-up uses `--first-setup`: also
-   `setup`, but only if the engine has never had a pairing, otherwise `not_first_setup` and no code.
-   After a restore, `--after-restore` does the same, only while nobody has `setup`. Wrong, used and
-   ended get the same answer. It is never in an address, a log or an error.
+   the tries of the owner's known devices. A test holds that. **Said openly: a new device, and after
+   a restart also a known one, can be kept out while somebody guesses.** A browser on the computer
+   Cassist runs on has its own tries. One more gets `rate_limited`, also with the right code;
+   nothing is done to the code, and the page tries again by itself. **Every 429 means that the code
+   was not used;** after a 503 it may have been, and the same code and nonce find out. The rights
+   belong to the code: `control`, or `view` with `--view-only`, or `setup` only if the owner asks
+   for it with `--setup`. The very first set-up uses `--first-setup`: also `setup`, but only if the
+   engine has never had a pairing, otherwise `not_first_setup` and no code. After a restore,
+   `--after-restore` does the same, only while nobody has `setup`. Wrong, used and ended get the
+   same answer. It is never in an address, a log or an error.
 3. **`POST /v1/browser/pair` with `{code, name, retryNonce}`** (a name of at most 128 bytes) makes a
    session. The same code and nonce give the same session for 60 seconds, so a lost answer costs
    nothing; for that time the engine keeps the value in memory, and never gives it out again once
@@ -586,9 +588,9 @@ the others:
    - **`POST /v1/browser/session`,** with `{}` or an empty body, says whether this browser is paired
      and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
      never `paired: false`. The page calls it when it is loaded, once a day while it stays open and
-     has a stream, and after a `not_paired` or a stream that ended without a reason. So a page that
-     stays open for months does not lose the cookie, and a tab that is seen again costs no further
-     request.
+     has a stream, right after `arrive`, and after a `not_paired` or a stream that ended without a
+     reason. So a page that stays open for months does not lose the cookie, and a tab that is seen
+     again costs no further request.
    - **`POST /v1/browser/leave`** ends the own pairing, then answers as `leave` does, and always
      deletes the cookie.
 4. **The cookie is accepted only under `/v1/browser/`.** Never at `/v1/app` or under `/v1/router/`.
@@ -642,7 +644,12 @@ the others:
      shows `ownFingerprint` before it.
    - **A stolen session could be moved away from its owner,** who then has none, while the list
      still shows his entry. So every other device with `setup` gets the notice `browser_moved`, the
-     entry in `pairings` has `movedAt`, and the old tab reads `moved`, not `removed`.
+     entry in `pairings` has `movedAt`, and an old tab that still has a stream reads `moved`, not
+     `removed`. Notice and `movedAt` are saved together with the move, one notice for each pairing;
+     a device that gets `setup` later sees it too, and so does `cassist-engine player status`,
+     because the browser that moved may have been the only one. A browser that is not paired says:
+     "Was this browser paired before? Then somebody moved or removed it. If that was not you, look
+     at the paired devices."
    - `log` says `moved`, never the ticket or the address.
 7. **The page** is sent with `Content-Security-Policy: default-src 'none'; script-src 'self';
    style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'none';
@@ -877,8 +884,8 @@ keeps others out, and is checked before anything is read from the cookie or coun
   [Reconnection](../app-wire/local-player.md#reconnection): 2, 4, 8, 16, 32, then 60 seconds, each
   with up to half of it added by chance, one attempt at a time. `Retry-After` and `retryAfterMs`
   count at least. This is for a connection that failed. On one that works, a watch that ended with
-  `resync_required`, or a message that did not fit, begins again at once, but at most once in 5
-  seconds.
+  `resync_required` begins again after the pauses of section 3 (1, 2, 4 up to 30 seconds), and one
+  whose message did not fit at once, but at most once in 5 seconds.
 - After TLS, a limit is always named: `rate_limited`, `too_many_windows`, `no_capacity`, `no_place`.
   Never as a wrong code or as `not_found`.
 
@@ -886,8 +893,8 @@ keeps others out, and is checked before anything is read from the cookie or coun
 A `GET` has its fields in the query, a `POST` has JSON of at most 8 KiB. An error is
 `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)): `{type, title,
 status, error}`, with `type` `/problems/` and the code, `title` the message, `status` from
-operations.json, and `error` that of section 7. 401 is as in v1; 429 and 503 also have
-`Retry-After`.
+operations.json, and `error` that of section 7. 401 is as in v1, except `not_paired`, which has the
+form of the other errors; 429 and 503 also have `Retry-After`.
 
 ## 10. How an output joins a live input
 
@@ -1014,7 +1021,8 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   noticed as a restore.**
 - `setup_code_made`: at the computer or in Home Assistant, a code with `setup` was made.
 - `browser_moved`: a paired browser moved to another address of Cassist (section 6), with its
-  `pairing`. Whoever did not do that himself removes it. The browser that moved does not get it.
+  `pairing`. Whoever did not do that himself removes it. The browser that moved does not get it. It
+  stays until it is confirmed.
 - `flooded`: somebody opens so many connections that others were closed or refused, because places
   or the rate were used up. An address that only pushes out its own silent ones does not count.
   `address` is the one that holds the most places. It is null if they come from many, or from this
