@@ -133,7 +133,7 @@ const stopThem = (ids, but) => enders(ids, but).map((y) => ({ do: 'transport', i
 export function ends(y, ids) {
   const os = roomsOf(y), out = os.filter((o) => ids.includes(o.id)), rest = os.filter((o) => !ids.includes(o.id)), t = bdi(soundName(y)), where = out.length < os.length || os.length < 3 && out.length === 1 ? `in ${esc(names(out))}` : os.length === 2 ? 'in both rooms' : `in all ${os.length} rooms`;
   if (rest.length) return { text: `${t} stops ${where} and goes on in ${esc(names(rest))}.` };
-  if (y.player) return { loss: true, text: `${t} ends ${where}${y.player.kind === 'book' ? `, at ${at(y.player)}` : ''}. You cannot bring it back at the same place.` };
+  if (y.player) return { loss: true, text: `${t} ends ${where}${y.player.kind === 'book' ? `, at ${at(y.player)}` : ''}. You cannot go back to this point in it.` };
   return { text: `${t} ends ${where}. You can choose it again at any time.` };
 }
 export function result(ids, but) {
@@ -158,6 +158,7 @@ const DO = {
     if (x.state !== 'playing' && miss) return toast(`${bdi(os[0].name)} is still not found. ${helpFor(os[0])}`);
     run([{ do: 'transport', input: id, op: x.state === 'playing' ? 'pause' : 'resume' }]);
   },
+  replay: (id) => { const x = E.source(id), m = LIBRARY.find((y) => y.title === x.player.track); run([{ do: 'transport', input: id, op: 'play', play: { id: m.id } }], () => { ui.restart = false; toast(nowWords(x, roomsOf(x))); }); },
   next: (id) => run([{ do: 'transport', input: id, op: 'next' }]),
   playhere: (to, m) => {
     const x = LIBRARY.find((y) => y.id === m), o = E.output(to), g = S.groups.find((h) => h.id === to), cur = x.kind === 'book' && S.inputs.find((y) => y.player?.track === x.title && roomsOf(y).length);
@@ -226,7 +227,7 @@ document.addEventListener('input', (e) => {
 });
 function tell(f) {
   const ids = new FormData(f).getAll('out'); if (f.dataset.form === 'members') { $('#result').innerHTML = SHEETS.memberResult(f.dataset.id, ids); $('#go').disabled = !ids.length; return; }
-  $('#result').innerHTML = result(ids, f.dataset.but); $('#go').disabled = !ids.length; if (f.dataset.form === 'where') $('#go span').textContent = goText(ids.length);
+  $('#result').innerHTML = result(ids, f.dataset.but); $('#go').disabled = !ids.length; if (f.dataset.form === 'where') $('#go span').textContent = goText(ids.length); else if (ids.length) $('#go span').textContent = `Move to ${names(ids.map(E.output))}`; else if (ids.length) $('#go span').textContent = `Move to ${names(ids.map(E.output))}`;
 }
 document.addEventListener('change', (e) => { const i = e.target, f = i.form; if (i.dataset.in === 'seek') run([{ do: 'transport', input: i.dataset.id, op: 'seek', pos: +i.value }]); if (['where', 'move', 'members'].includes(f?.dataset.form)) tell(f); });
 document.addEventListener('pointerdown', () => { held = true; });
