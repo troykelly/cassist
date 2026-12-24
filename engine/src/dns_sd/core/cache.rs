@@ -3,7 +3,10 @@
 
 use super::super::wire::{Data, Name, Question, Record};
 use super::SECOND;
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+};
 
 const MAX_RECORDS: usize = 4_096;
 const MAX_BYTES: usize = 2 << 20;
@@ -14,9 +17,8 @@ const MAX_BYTES_EACH: usize = MAX_BYTES / 8;
 /// that is known of it (section 7.1), so false services would make our questions long.
 const MAX_SERVICES: usize = MAX_RECORDS / 4;
 const MAX_SERVICES_EACH: usize = MAX_RECORDS_EACH / 4;
-/// The limits do not hold for a service that is needed, but only for so many records under
-/// each of its names. So its name is no way for others to fill the memory.
-const MAX_NEEDED: usize = 16;
+/// Records under one name, apart from lists of services. Real ones have a handful.
+const MAX_UNDER_A_NAME: usize = 16;
 /// Refresh queries at 80, 85, 90 and 95 % of the life time (RFC 6762, section 5.2).
 const REFRESHES: u64 = 4;
 /// Records with a shorter life are not asked for again. The RFC recommends 120 seconds,
@@ -103,6 +105,16 @@ struct Use {
     bytes: usize,
 }
 
+/// The places under a name are shared: the sender with the most gives his last one, if the new
+/// one has fewer all the same afterwards. So one sender cannot keep out
+/// the others.
+fn place_of_the_greediest(list: &[Cached], new: IpAddr) -> Option<usize> {
+    let count = |of: IpAddr| list.iter().filter(|c| c.from == of).count();
+    let last = (0..list.len()).rev();
+    let goes = last.max_by_key(|at| (count(list[*at].from), *at))?;
+    (count(list[goes].from) > count(new) + 1).then_some(goes)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Learnt {
     /// Known already, unwanted, or no place for this sender.
@@ -120,8 +132,9 @@ pub(super) struct Cache {
     each: HashMap<IpAddr, Use>,
     /// Nothing is due before this. It can be too early, never too late.
     next: Option<u64>,
-    /// Services that never have to go for others, and how often each is needed.
-    needed: HashMap<Vec<u8>, usize>,
+    /// Services that a stream is connected to, by its number, with the address that answered
+    /// it. A name alone protects nothing: anybody can say it.
+    in_use: Vec<(u64, Name, SocketAddr)>,
     /// When something was last left out because of a limit.
     left_out: Option<u64>,
 }
@@ -150,44 +163,49 @@ impl Cache {
         self.left_out
     }
 
-    pub fn need(&mut self, instance: &Name) {
-        *self.needed.entry(instance.key()).or_default() += 1;
+    /// The stream `id` is connected to `address`, and got it as this service.
+    pub fn connected(&mut self, id: u64, instance: Name, address: SocketAddr) {
+        self.release(id);
+        self.in_use.push((id, instance, address));
     }
 
-    pub fn release(&mut self, instance: &Name) {
-        let key = instance.key();
-        if let Some(count) = self.needed.get_mut(&key) {
-            *count -= 1;
-            if *count == 0 {
-                self.needed.remove(&key);
+    pub fn release(&mut self, id: u64) {
+        self.in_use.retain(|(of, ..)| *of != id);
+    }
+
+    /// The server of a service that is in use, whatever else is said under its name.
+    pub fn used_server(&self, card: u32, instance: &Name) -> Option<(u16, &Name)> {
+        let mut used = self.in_use.iter().filter(|(_, name, _)| name == instance);
+        used.find_map(|(.., address)| self.server_at(card, instance, *address))
+    }
+
+    /// The server that has this port, on a computer that has this address.
+    pub fn server_at(&self, card: u32, instance: &Name, at: SocketAddr) -> Option<(u16, &Name)> {
+        let mut records = self.get(card, instance).iter();
+        records.find_map(|c| match &c.record.data {
+            Data::Srv { port, target, .. }
+                if *port == at.port() && self.has(card, target, at.ip()) =>
+            {
+                Some((*port, target))
             }
-        }
+            _ => None,
+        })
     }
 
-    /// Whether this is the name of a needed service, or of the computer that has it.
-    pub fn is_needed(&self, card: u32, name: &Name) -> bool {
-        if self.needed.is_empty() {
-            return false;
-        }
-        self.needed.contains_key(&name.key())
-            || self.needed.keys().any(|key| {
-                let list = self.names.get(&(card, key.clone()));
-                list.into_iter()
-                    .flatten()
-                    .any(|c| matches!(&c.record.data, Data::Srv { target, .. } if target == name))
-            })
+    fn has(&self, card: u32, host: &Name, address: IpAddr) -> bool {
+        self.get(card, host).iter().any(|c| match c.record.data {
+            Data::A(ip) => address == ip,
+            Data::Aaaa(ip) => address == ip,
+            _ => false,
+        })
     }
 
-    /// Whether a new record belongs to a needed service, as far as that has no limit.
-    fn goes_first(&self, card: u32, record: &Record) -> bool {
-        match &record.data {
-            // Each service is only once in a list.
-            Data::Ptr(instance) => self.needed.contains_key(&instance.key()),
-            _ => {
-                self.is_needed(card, &record.name)
-                    && self.get(card, &record.name).len() < MAX_NEEDED
-            }
-        }
+    /// Whether this is the name of a service in use, or of the computer that it is on.
+    pub fn is_in_use(&self, card: u32, name: &Name) -> bool {
+        self.in_use.iter().any(|(_, instance, _)| {
+            let server = self.used_server(card, instance);
+            server.is_some_and(|(_, host)| instance == name || host == name)
+        })
     }
 
     fn soon(&mut self, at: u64) {
@@ -261,18 +279,22 @@ impl Cache {
         let size = new.size();
         let each = self.each.get(&from).copied().unwrap_or_default();
         let service = usize::from(matches!(new.record.data, Data::Ptr(_)));
-        let first = self.goes_first(card, &new.record);
-        // Such a name never has to go, so beyond its share nothing more is taken for it.
-        if service == 0 && !first && self.is_needed(card, &new.record.name) {
-            self.left_out = Some(now);
-            return Learnt::Nothing;
-        }
         let too_many = each.records >= MAX_RECORDS_EACH
             || each.bytes + size > MAX_BYTES_EACH
             || each.services + service > MAX_SERVICES_EACH;
-        if too_many && !first {
+        if too_many {
             self.left_out = Some(now);
             return Learnt::Nothing;
+        }
+        // Also for a service in use, which never has to go: its name is public.
+        let under_name = self.names.get(&key).map_or(&[][..], Vec::as_slice);
+        if service == 0 && under_name.len() >= MAX_UNDER_A_NAME {
+            self.left_out = Some(now);
+            let Some(goes) = place_of_the_greediest(under_name, from) else {
+                return Learnt::Nothing;
+            };
+            let gone = under_name[goes].record.clone();
+            self.remove(|of, c| of == card && c.record == gone);
         }
         let full = |all: Use| {
             all.records >= MAX_RECORDS
@@ -284,20 +306,24 @@ impl Cache {
             self.left_out = Some(now);
             // An eighth, by chance: whoever fills it cannot choose who has to go.
             let mut chance = chance | 1;
-            let needed = std::mem::take(&mut self.needed);
-            self.remove(|c| {
+            let cards: HashSet<_> = self.names.keys().map(|(card, _)| *card).collect();
+            let used: HashSet<Key> = (self.in_use.iter())
+                .flat_map(|(_, name, _)| cards.iter().map(move |card| (*card, name)))
+                .filter(|(card, name)| self.used_server(*card, name).is_some())
+                .map(|(card, name)| (card, name.key()))
+                .collect();
+            self.remove(|card, c| {
                 chance ^= chance << 13;
                 chance ^= chance >> 7;
                 chance ^= chance << 17;
                 chance % 8 == 0
-                    && matches!(&c.record.data, Data::Ptr(name) if !needed.contains_key(&name.key()))
+                    && matches!(&c.record.data, Data::Ptr(name) if !used.contains(&(card, name.key())))
             });
-            self.needed = needed;
             let wanted = browsed || {
                 let ways = self.targets.get(&key);
                 ways.is_some_and(|w| w.lead_to(&new.record.data))
             };
-            if (full(self.all) && !first) || !wanted {
+            if full(self.all) || !wanted {
                 return Learnt::MadeRoom;
             }
         }
@@ -321,10 +347,10 @@ impl Cache {
 
     /// Without `gone`, and without what nothing leads to any more. `true` if that changed
     /// something.
-    fn remove(&mut self, mut gone: impl FnMut(&Cached) -> bool) -> bool {
+    fn remove(&mut self, mut gone: impl FnMut(u32, &Cached) -> bool) -> bool {
         let mut removed = Vec::new();
         for ((card, _), list) in &mut self.names {
-            let old = list.extract_if(.., |c| gone(c));
+            let old = list.extract_if(.., |c| gone(*card, c));
             removed.extend(old.map(|c| (*card, c)));
         }
         let changed = !removed.is_empty();
@@ -372,17 +398,17 @@ impl Cache {
                 cached.expires = 0;
             }
         }
-        self.remove(|c| c.expires == 0);
+        self.remove(|_, c| c.expires == 0);
     }
 
     /// Keep only what these names lead to.
     pub fn keep(&mut self, browsed: impl Fn(&Name) -> bool) {
-        self.remove(|c| matches!(c.record.data, Data::Ptr(_)) && !browsed(&c.record.name));
+        self.remove(|_, c| matches!(c.record.data, Data::Ptr(_)) && !browsed(&c.record.name));
     }
 
     /// Removes what is over. `true` if that was something.
     pub fn expire(&mut self, now: u64) -> bool {
-        self.next.is_some_and(|next| next <= now) && self.remove(|c| c.expires <= now)
+        self.next.is_some_and(|next| next <= now) && self.remove(|_, c| c.expires <= now)
     }
 
     /// Questions about what is over soon, with the card and who told it. Call after

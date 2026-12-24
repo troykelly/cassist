@@ -286,10 +286,22 @@ struct Missing {
     open: bool,
 }
 
-/// A service that a stream uses, or that the owner chose.
+/// What we know of a card from others there.
+struct Heard {
+    card: u32,
+    /// When somebody else was last heard.
+    last: u64,
+    /// Something ended without a new answer, or nothing is known yet. Only then is it a
+    /// reason for a new search that somebody is heard again.
+    unsure: bool,
+}
+
+/// A service that a stream looks for or is connected to.
 struct Need {
     id: u64,
     instance: Name,
+    /// Where it answered the stream. Only this gives it a preference, never its name.
+    address: Option<SocketAddr>,
     /// The stream looks for it: once it is missing, that begins a search.
     looking: bool,
 }
@@ -323,11 +335,7 @@ pub(super) struct Core {
     again_at: Option<u64>,
     /// When a card last came or changed.
     changed: Option<u64>,
-    /// Something ended without a new answer, or nothing is known yet. Only then is it a
-    /// reason for a new search that somebody is heard again.
-    unsure: bool,
-    /// When others were last heard on each card.
-    heard: Vec<(u32, u64)>,
+    heard: Vec<Heard>,
     revision: u64,
     waiting: Vec<Waiting>,
     farewells: Vec<Farewell>,
@@ -392,7 +400,6 @@ impl Core {
             began: None,
             again_at: None,
             changed: None,
-            unsure: true,
             heard: Vec::new(),
             direct: (0, Vec::new()),
             counts: Direct::default(),
@@ -572,13 +579,14 @@ impl Core {
         }
         (self.host_claim.phase, self.host_claim.at) = (Phase::Probing(0), at);
         let before = std::mem::take(&mut self.heard);
-        let last = |card| {
-            before
-                .iter()
-                .find(|(of, _)| *of == card)
-                .map_or(now, |h| h.1)
-        };
-        self.heard = self.places.iter().map(|p| (p.card, last(p.card))).collect();
+        let known = |card| before.iter().find(|h| h.card == card);
+        self.heard = (self.places.iter())
+            .map(|p| Heard {
+                card: p.card,
+                last: known(p.card).map_or(now, |h| h.last),
+                unsure: known(p.card).is_none_or(|h| h.unsure),
+            })
+            .collect();
         // Where a card only went, there is nobody new to ask.
         let only_gone =
             self.places.len() < old.len() && self.places.iter().all(|p| old.contains(p));
@@ -601,7 +609,13 @@ impl Core {
         } else {
             self.search_again(now);
         }
-        self.unsure = true;
+        self.all_unsure();
+    }
+
+    fn all_unsure(&mut self) {
+        for heard in &mut self.heard {
+            heard.unsure = true;
+        }
     }
 
     /// Ask everything anew, with short pauses at first (section 5.2: within one search they
@@ -621,9 +635,10 @@ impl Core {
 
     fn begin_search(&mut self, now: u64) {
         (self.began, self.again_at) = (Some(now), None);
-        // If nobody is there now, the network is perhaps away, and the reason stays.
-        let mut heard = self.heard.iter();
-        self.unsure &= !heard.any(|(_, at)| *at + SILENCE_MS > now);
+        // Where nobody is heard, the network is perhaps away, and the reason stays.
+        for heard in &mut self.heard {
+            heard.unsure &= heard.last + SILENCE_MS <= now;
+        }
         let at = now + 20 + self.random(100);
         for browse in &mut self.browses {
             (browse.at, browse.interval) = (at, SECOND);
@@ -635,21 +650,28 @@ impl Core {
         }
     }
 
-    /// `name` under `kind` never has to go for others, whatever limit is reached.
+    /// A stream is set up with `name` under `kind`.
     pub fn need(&mut self, id: u64, kind: &str, name: &str) {
-        let instance = service_name(kind).under(&[name]);
-        self.cache.need(&instance);
         self.needs.push(Need {
             id,
-            instance,
+            instance: service_name(kind).under(&[name]),
+            address: None,
             looking: false,
         });
     }
 
-    pub fn release(&mut self, id: u64) {
-        if let Some(at) = self.needs.iter().position(|n| n.id == id) {
-            self.cache.release(&self.needs.swap_remove(at).instance);
+    /// The stream got its service from this address. As long as the list agrees, that service
+    /// does not have to go for others.
+    pub fn connected(&mut self, id: u64, address: SocketAddr) {
+        if let Some(need) = self.needs.iter_mut().find(|n| n.id == id) {
+            need.address = Some(address);
+            self.cache.connected(id, need.instance.clone(), address);
         }
+    }
+
+    pub fn release(&mut self, id: u64) {
+        self.needs.retain(|n| n.id != id);
+        self.cache.release(id);
     }
 
     /// The stream has lost its sound, or was asked to play. If its service is missing, or as
@@ -663,7 +685,7 @@ impl Core {
 
     fn look(&mut self, now: u64) {
         let lost: Vec<_> = (self.needs.iter().enumerate())
-            .filter(|(_, need)| need.looking && !self.is_complete(&need.instance))
+            .filter(|(_, need)| need.looking && !self.is_there(need))
             .map(|(at, _)| at)
             .collect();
         for at in &lost {
@@ -674,16 +696,20 @@ impl Core {
         }
     }
 
-    /// As it must be to stand in the list.
-    fn is_complete(&self, instance: &Name) -> bool {
+    /// In the list, and at the address that is known if there is one. A false one under the
+    /// same name does not hide that it is lost.
+    fn is_there(&self, need: &Need) -> bool {
         self.places.iter().any(|p| {
             let has = |name: &Name, kinds: &[u16]| {
                 let mut records = self.cache.get(p.card, name).iter();
                 records.any(|c| kinds.contains(&c.record.data.kind()))
             };
-            let host = self.server(p.card, instance).map(|(_, host)| host);
-            host.is_some_and(|host| has(host, &[wire::A, wire::AAAA]))
-                && has(instance, &[wire::TXT])
+            let server = match need.address {
+                Some(address) => self.cache.server_at(p.card, &need.instance, address),
+                None => self.server(p.card, &need.instance),
+            };
+            server.is_some_and(|(_, host)| has(host, &[wire::A, wire::AAAA]))
+                && has(&need.instance, &[wire::TXT])
         })
     }
 
@@ -694,11 +720,11 @@ impl Core {
 
     /// Somebody else is there. After a long silence, what was lost can be back.
     fn heard_somebody(&mut self, card: u32, now: u64) {
-        let Some((_, last)) = self.heard.iter_mut().find(|(of, _)| *of == card) else {
+        let Some(heard) = self.heard.iter_mut().find(|h| h.card == card) else {
             return;
         };
-        let silence = now.saturating_sub(std::mem::replace(last, now));
-        let lost = self.unsure || self.missing.iter().any(|m| m.open);
+        let silence = now.saturating_sub(std::mem::replace(&mut heard.last, now));
+        let lost = heard.unsure || self.missing.iter().any(|m| m.open && m.card == card);
         if silence >= SILENCE_MS && lost && !self.browses.is_empty() {
             self.search_again(now);
         }
@@ -913,6 +939,10 @@ impl Core {
     /// The one to use, if there are several: the lowest priority, and among equals by
     /// chance after their weight, but always the same one here (RFC 6763, section 5).
     fn server(&self, card: u32, instance: &Name) -> Option<(u16, &Name)> {
+        // Where a stream is connected, nobody else gets in between by the name.
+        if let Some(used) = self.cache.used_server(card, instance) {
+            return Some(used);
+        }
         let mut servers: Vec<_> = self
             .cache
             .get(card, instance)
@@ -1529,7 +1559,8 @@ impl Core {
             }
         }
         if self.cache.expire(now) {
-            self.unsure = true;
+            // On whichever card: where others are heard, there is no silence to end.
+            self.all_unsure();
             self.unsettled(now);
         }
         if self.settle_at.is_some_and(|at| at <= now) {
@@ -1653,9 +1684,9 @@ impl Core {
             }
             may
         };
-        // What is needed comes first and has no limit: false services must not use it up.
+        // What is in use comes first and has no limit: false services must not use it up.
         let (first, mut soon_over): (Vec<_>, Vec<_>) = (self.cache.refresh(now).into_iter())
-            .partition(|(card, _, q)| self.cache.is_needed(*card, &q.name));
+            .partition(|(card, _, q)| self.cache.is_in_use(*card, &q.name));
         if soon_over.len() > MAX_ASKED_EACH {
             // By chance, so that it is not always the same ones that have to wait.
             let start = chance as usize % soon_over.len();
@@ -1668,7 +1699,7 @@ impl Core {
             .map(|(card, _, q)| (card, q))
             .collect();
         for lack in self.missing.iter_mut().filter(|m| m.open && m.at <= now) {
-            if self.cache.is_needed(lack.card, &lack.question.name) || may(missing, lack.from) {
+            if self.cache.is_in_use(lack.card, &lack.question.name) || may(missing, lack.from) {
                 due.push((lack.card, lack.question.clone()));
                 lack.asked = now;
                 lack.at = now + (SECOND << lack.tries).min(HOUR);

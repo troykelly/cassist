@@ -105,6 +105,7 @@ enum Command {
     /// The kind and the name.
     Need(u64, String, String),
     Look(u64),
+    Connected(u64, SocketAddr),
     Release(u64),
     Cards(Vec<Card>, std::sync::mpsc::Sender<()>),
 }
@@ -371,8 +372,8 @@ impl Browser {
         let _ = self.commands.send(Command::Again);
     }
 
-    /// A stream uses the service with this name, or the owner chose it: it never has to go
-    /// for others, whatever limit is reached.
+    /// A stream is set up with the service of this name. That alone gives it no preference,
+    /// since anybody can say a name; see [`Needed::connected`].
     pub fn need(&self, name: &str) -> io::Result<Needed> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = composed(name);
@@ -404,6 +405,14 @@ pub struct Needed {
 }
 
 impl Needed {
+    /// The stream is connected to this address and port, and got it as this service. Call it
+    /// only once the other side has really answered there, never with what the list says.
+    /// As long as the list agrees, the service does not have to go for others, and nobody
+    /// takes its place in the list by its name.
+    pub fn connected(&self, address: SocketAddr) {
+        let _ = self.commands.send(Command::Connected(self.id, address));
+    }
+
     /// Call it when the stream has lost its sound, when it hears something again, and when it
     /// is asked to play; never by a timer. If the service is missing, or goes missing later,
     /// that begins one new search, at most one a minute for everybody together.
@@ -724,6 +733,7 @@ impl Owner {
             Command::Again => self.core.search_again(now),
             Command::Need(id, kind, name) => self.core.need(id, &kind, &name),
             Command::Look(id) => self.core.look_for(id, now),
+            Command::Connected(id, address) => self.core.connected(id, address),
             Command::Release(id) => self.core.release(id),
             Command::Unbrowse(key) => {
                 if let Some(at) = self.browses.iter().position(|(_, k)| k.same_channel(&key)) {

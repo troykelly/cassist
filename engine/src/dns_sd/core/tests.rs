@@ -1977,15 +1977,15 @@ fn flood(seconds: u64, whole: bool, kinds: usize) {
 }
 
 /// While somebody floods us, also from the address of the honest one, a service that is
-/// needed stays, is refreshed, and one that comes only now gets in. One that nobody needs may
-/// have to go. That something was left out is said.
+/// in use stays and is refreshed. One that nobody uses may have to go. That something was left
+/// out is said.
 #[test]
 fn a_needed_service_stays_under_a_flood() {
     for same_sender in [false, true] {
         let mut core = core("a", 1, 5);
         let browse = core.browse("_rtsp._tcp", None, 0);
         core.need(1, "_rtsp._tcp", "Used");
-        core.need(2, "_rtsp._tcp", "Chosen");
+        core.connected(1, SocketAddr::from(([192, 0, 2, 8], 1)));
         let kind = service_name("_rtsp._tcp");
         let honest = |name: &str| {
             let mut message = offer(name, false, 4_500);
@@ -2027,30 +2027,16 @@ fn a_needed_service_stays_under_a_flood() {
                 SocketAddr::from(([10, 0, (n >> 8) as u8, n as u8], 5353))
             };
             core.receive(LINK, from, false_one, now, &mut Vec::new());
-            if n == 4_000 {
-                core.receive(
-                    LINK,
-                    neighbour(8, 5353),
-                    honest("Chosen"),
-                    now,
-                    &mut Vec::new(),
-                );
-            }
             while let Some(at) = core.wake().filter(|at| *at <= now) {
                 let mut out = Vec::new();
                 core.poll(at.max(now), &mut out);
-                let known: &[&str] = if n >= 4_000 {
-                    &["Used", "Chosen"]
-                } else {
-                    &["Used"]
-                };
+                let known = &["Used"];
                 answers(&mut core, &out, now, known);
             }
             if n % 250 == 249 {
                 let found = core.found(browse);
                 let has = |name: &str| found.iter().any(|f| f.name == name);
                 assert!(has("Used"), "{n}, same sender {same_sender}");
-                assert!(n < 4_250 || has("Chosen"), "{n}, same sender {same_sender}");
                 unused_gone |= !has("Unused");
                 checked += 1;
             }
@@ -2060,8 +2046,7 @@ fn a_needed_service_stays_under_a_flood() {
         assert!(unused_gone, "the flood was too small to prove anything");
         // Nothing stays needed for ever.
         core.release(1);
-        core.release(2);
-        assert!(!core.cache.is_needed(1, &kind.under(&["Used"])));
+        assert!(!core.cache.is_in_use(1, &kind.under(&["Used"])));
     }
 }
 
@@ -2124,6 +2109,7 @@ fn the_name_of_a_needed_service_does_not_hide_others() {
     let mut core = core("a", 1, 5);
     let browse = core.browse("_rtsp._tcp", None, 0);
     core.need(1, "_rtsp._tcp", "Used");
+    core.connected(1, SocketAddr::from(([192, 0, 2, 8], 1)));
     let mut out = Vec::new();
     core.receive(
         LINK,
@@ -2160,6 +2146,7 @@ fn the_name_of_a_needed_service_does_not_make_us_ask_without_limit() {
     let mut core = core("a", 1, 5);
     core.browse("_rtsp._tcp", None, 0);
     core.need(1, "_rtsp._tcp", "Used");
+    core.connected(1, SocketAddr::from(([192, 0, 2, 8], 1)));
     core.receive(
         LINK,
         neighbour(9, 5353),
@@ -2235,4 +2222,205 @@ fn missing_details_are_a_reason_to_look() {
     assert!(core.found(browse).is_empty());
     core.look_for(1, 200_000);
     assert_eq!(core.began, Some(200_000));
+}
+
+/// Anybody can say a name. Only the address that answered the stream makes a service one that
+/// stays, comes first and cannot be replaced.
+#[test]
+fn a_name_alone_protects_nothing() {
+    let used = SocketAddr::from(([192, 0, 2, 8], 1));
+    for connected in [false, true] {
+        let mut core = core("a", 1, 5);
+        let browse = core.browse("_rtsp._tcp", None, 0);
+        core.need(1, "_rtsp._tcp", "Used");
+        core.receive(
+            LINK,
+            neighbour(8, 5353),
+            offer("Used", false, 4_500),
+            100,
+            &mut Vec::new(),
+        );
+        if connected {
+            core.connected(1, used);
+        }
+        let instance = service_name("_rtsp._tcp").under(&["Used"]);
+        assert_eq!(core.cache.is_in_use(1, &instance), connected);
+        // A false one with an address of its own and a better place than the real one.
+        let mut false_one = many_servers("Used", 0, 1, 4_500);
+        for record in &mut false_one.answers {
+            if let Data::Srv { weight, port, .. } = &mut record.data {
+                (*weight, *port) = (60_000, 666);
+            }
+        }
+        false_one.answers.push(Record {
+            name: Name::new(["h0", "local"]),
+            flush: false,
+            ttl: 4_500,
+            data: Data::A(Ipv4Addr::new(192, 0, 2, 66)),
+        });
+        core.receive(LINK, neighbour(66, 5353), false_one, 200, &mut Vec::new());
+        let found = core.found(browse);
+        assert_eq!(found[0].port == 1, connected, "{found:?}");
+        // The false one is not protected by it either.
+        let host = Name::new(["h0", "local"]);
+        assert!(!core.cache.is_in_use(1, &host));
+    }
+}
+
+/// The false one must not hide that the real one is lost.
+#[test]
+fn a_false_service_does_not_hide_that_ours_is_lost() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "x");
+    core.connected(1, SocketAddr::from(([192, 0, 2, 77], 554)));
+    core.receive(
+        LINK,
+        neighbour(66, 5353),
+        offer("x", false, 4_500),
+        100,
+        &mut Vec::new(),
+    );
+    drain(&mut core, 200_000);
+    core.look_for(1, 200_000);
+    assert_eq!(core.began, Some(200_000));
+}
+
+/// One card is dead, and on the other one neighbours go on talking. A person who searches in
+/// the meantime must not use up the reason for the dead one.
+#[test]
+fn an_outage_on_one_of_two_cards_keeps_its_reason() {
+    let mut ours = Core::new("b".into(), 7);
+    ours.set_places(vec![place(1, 2), place(2, 3)], 0, &mut Vec::new());
+    let browse = ours.browse("_rtsp._tcp", None, 0);
+    let mut other = core("a", 1, 5);
+    other.advertise(service("x", 9), 0);
+    drain(&mut other, 5_000);
+    let second = Link { card: 2, v6: false };
+    let answer = |ours: &mut Core, other: &mut Core, now: u64, out: Vec<Outgoing>| {
+        for sent in out.into_iter().filter(|o| o.link.card == 1) {
+            let mut back = Vec::new();
+            other.receive(LINK, neighbour(2, 5353), sent.message, now, &mut back);
+            back.extend(drain(other, now + 200));
+            for o in back {
+                ours.receive(
+                    LINK,
+                    neighbour(1, 5353),
+                    o.message,
+                    now + 200,
+                    &mut Vec::new(),
+                );
+            }
+        }
+    };
+    let (away, back) = (10_000, 7_210_000);
+    let mut found_at = None;
+    let mut now = 0;
+    while now < back + 120_000 {
+        now += SECOND;
+        if now % 30_000 == 0 {
+            let chat = ask(service_name("_other._tcp"), wire::PTR);
+            ours.receive(
+                second,
+                neighbour(9, 5353),
+                chat.clone(),
+                now,
+                &mut Vec::new(),
+            );
+            if now > back {
+                ours.receive(LINK, neighbour(9, 5353), chat, now, &mut Vec::new());
+            }
+        }
+        if now == 6_000_000 {
+            ours.search_again(now);
+        }
+        let out = drain(&mut ours, now);
+        if !(away..back).contains(&now) {
+            answer(&mut ours, &mut other, now, out);
+        }
+        if now == away {
+            assert_eq!(ours.found(browse).len(), 1);
+        }
+        if now > back && found_at.is_none() && !ours.found(browse).is_empty() {
+            found_at = Some((now - back) / SECOND);
+        }
+    }
+    println!("one card dead, search meanwhile: found again after {found_at:?} s");
+    assert!(found_at.is_some_and(|s| s <= 65), "{found_at:?}");
+}
+
+/// The places under a name are shared: one sender cannot keep them all, neither from an honest
+/// device that changes its port, nor from the one that a stream uses.
+#[test]
+fn an_honest_change_gets_in_among_false_ones() {
+    // The honest one says it every 20 s. The false ones come each second and never stop, also
+    // with the address of the honest one as their sender.
+    for false_sender in [66, 8] {
+        let mut core = core("a", 1, 5);
+        let browse = core.browse("_rtsp._tcp", None, 0);
+        let mut old = Vec::new();
+        core.receive(
+            LINK,
+            neighbour(8, 5353),
+            offer("x", false, 4_500),
+            100,
+            &mut old,
+        );
+        let false_ones = many_servers("x", 0, 40, 120);
+        core.receive(
+            LINK,
+            neighbour(false_sender, 5353),
+            false_ones.clone(),
+            200,
+            &mut old,
+        );
+        let mut changed = offer("x", false, 4_500);
+        if let Data::Srv { port, .. } = &mut changed.answers[1].data {
+            *port = 77;
+        }
+        let mut seen = None;
+        for second in 5..300_u64 {
+            let now = second * SECOND;
+            let from = neighbour(false_sender, 5353);
+            core.receive(LINK, from, false_ones.clone(), now, &mut old);
+            if second % 20 == 0 {
+                core.receive(LINK, neighbour(8, 5353), changed.clone(), now, &mut old);
+            }
+            drain(&mut core, now + 900);
+            if seen.is_none() && core.found(browse).iter().any(|f| f.port == 77) {
+                seen = Some(second);
+            }
+        }
+        println!("false ones from .{false_sender}: the new port is in the list after {seen:?} s");
+        // Who forges the honest sender can keep his places. A stream goes on by its address.
+        assert!(
+            false_sender == 8 || seen.is_some_and(|s| s <= 40),
+            "{seen:?}"
+        );
+    }
+}
+
+/// Counts are right whatever is dropped and shared.
+#[test]
+fn a_name_keeps_only_its_places() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let mut out = Vec::new();
+    core.receive(
+        LINK,
+        neighbour(8, 5353),
+        offer("x", false, 4_500),
+        100,
+        &mut out,
+    );
+    for i in 0..60_u8 {
+        let part = many_servers("x", u32::from(i) * 7, 7, 4_500);
+        core.receive(LINK, neighbour(100 + i % 9, 5353), part, 200, &mut out);
+        let instance = service_name("_rtsp._tcp").under(&["x"]);
+        assert!(core.cache.get(1, &instance).len() <= 16);
+    }
+    assert!(core.cache.len() <= 1 + 16 + 1, "{}", core.cache.len());
+    // Everything ends, and nothing is left behind in the counts.
+    drain(&mut core, 5_000 * SECOND);
+    assert_eq!(core.cache.len(), 0);
 }
