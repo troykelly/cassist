@@ -1,5 +1,9 @@
 # Local music player
 
+> **A development tool, not the product.** Cassist is for [playing in sync across Google Cast,
+> multicast and other network devices](README.md#binding-scope). This page is for people who
+> work on it.
+
 A private command-line player for one Linux user. It plays files from one local
 directory through one ALSA device, or [sends them to speakers](#several-speakers).
 With a sound card, it needs no account, app or network. Other devices can control it only if

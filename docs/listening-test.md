@@ -1,5 +1,9 @@
 # Listening test
 
+> **A development tool, not the product.** Cassist is for [playing in sync across Google Cast,
+> multicast and other network devices](README.md#binding-scope). This page is for people who
+> work on it.
+
 15 minutes with one Linux computer and a speaker. Nobody has heard the player on a real sound
 card yet.
 
