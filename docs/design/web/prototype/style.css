@@ -179,6 +179,7 @@ html:has(.dock) { scroll-padding-block-end: 11rem; }
 #msg:empty { display: none; } #msg { position: fixed; z-index: 6; inset-inline: 1rem; inset-block-end: 1rem; margin-inline: auto; max-inline-size: 38rem; } dialog #msg { position: sticky; inset: auto; inset-block-end: 0; max-inline-size: none; padding: .6rem 1rem .8rem; background: var(--bg); border-block-start: 1px solid var(--rim); }
 body:has(> #msg:not(:empty)) main { padding-block-end: 8rem; } @media (max-width: 47.99rem) { body > #msg { inset-block-end: 5.2rem; inset-inline: .5rem; } body:has(> #msg:not(:empty)) main { padding-block-end: 12rem; } }
 
+@media (min-width: 34rem) { .now:has(.live-pic) { grid-template-columns: 7.5rem minmax(0, 1fr); } }
 /* large text and narrow screens: words stay, things go below each other */
 @container (max-width: 26rem) { .place.still:not(.no, .grp) { grid-template-columns: 2.5rem minmax(0, 1fr); } .place.still:not(.no, .grp) > .btn { grid-column: 2; justify-self: start; margin-block-start: .2rem; } }
 @container (max-width: 17rem) {
