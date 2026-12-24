@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The sockets and the thread of a follower on UDP and IPv4 multicast.
 
-use super::{filter, follower::Follower, now, shared::Shared, Clock, State};
-use crate::broadcast_clock::Profile;
+use super::{filter, follower::Follower, shared::Shared, Clock, State};
+use crate::{broadcast_clock::Profile, io::RawTime};
 use nix::{
     errno::Errno,
     sys::{
@@ -149,12 +149,12 @@ fn join(socket: &UdpSocket, interface: Ipv4Addr) -> io::Result<()> {
 
 /// Ends once nobody has the clock any more.
 fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16, shared: &Shared) {
-    let mut joined = now().unwrap_or(0);
+    let mut joined = RawTime::now().ns();
     let mut last = (State::Searching, None);
     let mut told = joined;
     let mut planned = joined;
     loop {
-        let begins = now().unwrap_or(planned);
+        let begins = RawTime::now().ns();
         let until = next_turn(&follower, begins, joined);
         // Working for longer than planned is standing still too.
         let gap = begins.saturating_sub(planned);
@@ -163,7 +163,7 @@ fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16,
         }
         planned = begins.saturating_add(until);
         let events = sockets.wait(until);
-        let woken = now().unwrap_or(begins);
+        let woken = RawTime::now().ns();
         if woken.saturating_sub(planned) > STALL_NS + until / 8 {
             follower.stalled(woken - planned, woken);
         }
@@ -176,7 +176,7 @@ fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16,
             // The network can be gone for a while.
             thread::sleep(RETRY);
         }
-        let now = now().unwrap_or(woken);
+        let now = RawTime::now().ns();
         if now.saturating_sub(woken) > STALL_NS {
             follower.stalled(now - woken, now);
         }
@@ -238,7 +238,7 @@ fn turn(follower: &mut Follower, sockets: &Sockets, events: &Events, port: u16) 
         }
         let mut bytes = [0; MAX_MESSAGE];
         match socket.recv(&mut bytes) {
-            Ok(length) => follower.receive(&bytes[..length], now()?),
+            Ok(length) => follower.receive(&bytes[..length], RawTime::now().ns()),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -250,7 +250,7 @@ fn turn(follower: &mut Follower, sockets: &Sockets, events: &Events, port: u16) 
     let Some(at) = follower.wake_at() else {
         return Ok(());
     };
-    let now = now()?;
+    let now = RawTime::now().ns();
     if now >= at {
         if let Some(question) = follower.question(now) {
             let to = SocketAddrV4::new(GROUP, port);
@@ -305,7 +305,7 @@ mod tests {
             if turn % 20 == 1 {
                 send(&master.general, &made_up::announce(from, turn, 1), PORTS[1]);
             }
-            let time = made_up::time(now().unwrap() + AHEAD);
+            let time = made_up::time(RawTime::now().ns() + AHEAD);
             let sync = made_up::message(0, [0, 0], from, turn, -6, &time);
             send(&master.event, &sync, PORTS[0]);
             // Answers at once: the time in an answer is that of its arrival, so each moment
@@ -315,7 +315,7 @@ mod tests {
                 let mut bytes = [0; MAX_MESSAGE];
                 match master.event.recv(&mut bytes) {
                     Ok(length) if length == 44 && bytes[0] == 1 => {
-                        let time = now().unwrap() + AHEAD;
+                        let time = RawTime::now().ns() + AHEAD;
                         let response = made_up::response(from, &bytes[..length], time);
                         send(&master.general, &response, PORTS[1]);
                     }
@@ -324,10 +324,10 @@ mod tests {
                 }
             }
             if let State::Locked(source) = clock.state() {
-                let local = now().unwrap();
+                let local = RawTime::now();
                 let time = clock.network_at(local).unwrap();
                 assert_eq!(source.domain.grandmaster, from.clock);
-                assert!(time.ns.abs_diff(local + AHEAD) <= time.error_ns);
+                assert!(time.ns.abs_diff(local.ns() + AHEAD) <= time.error_ns);
                 good += 1;
             }
         }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The time of a network clock (PTP) on this computer, with a limit of its error.
 //!
-//! See `engine/network-time.md`. Local times are nanoseconds of
-//! `CLOCK_MONOTONIC_RAW`, which no time service bends. Network times are nanoseconds since the start of 1970 on the
+//! See `engine/network-time.md`. Local times are
+//! [`RawTime`]. Network times are nanoseconds since the start of 1970 on the
 //! scale of the grandmaster, normally TAI, which has no leap seconds. This sets no clock.
 
 mod estimate;
@@ -12,7 +12,10 @@ mod message;
 mod run;
 mod shared;
 
-use crate::broadcast_clock::Domain;
+use crate::{
+    broadcast_clock::Domain,
+    io::{Moment, RawTime},
+};
 use estimate::Mapping;
 use shared::Shared;
 use std::{io, sync::Arc};
@@ -59,7 +62,7 @@ pub enum State {
     Lost,
 }
 
-/// The true time is at most `error_ns` away while the state is `Locked`, if the grandmaster is
+/// A network time. The true one is at most `error_ns` away while the state is `Locked`, if the grandmaster is
 /// right. While it is `Holding`, that is an expectation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Time {
@@ -130,25 +133,25 @@ impl Clock {
 
     /// The state and the network time at a local time, which belong together. If they are
     /// asked for one after the other, a jump can lie between them.
-    pub fn read(&self, local_ns: u64) -> (State, Option<Time>) {
+    pub fn read(&self, at: RawTime) -> (State, Option<Time>) {
         let (state, mapping) = self.shared.read();
-        let time = mapping.and_then(|mapping| network_time(&mapping, self.reach, local_ns));
+        let time = mapping.and_then(|mapping| network_time(&mapping, self.reach, at));
         (state, time)
     }
 
     /// Network time at a local time. `None` unless locked or held, and for a time more than ten
     /// seconds away.
-    pub fn network_at(&self, local_ns: u64) -> Option<Time> {
-        self.read(local_ns).1
+    pub fn network_at(&self, at: RawTime) -> Option<Time> {
+        self.read(at).1
     }
 
     /// Local time at a network time, for example when to send or play.
-    pub fn local_at(&self, network_ns: u64) -> Option<Time> {
+    pub fn local_at(&self, network_ns: u64) -> Option<Moment> {
         self.find(network_ns).1
     }
 
     /// The same with the state that belongs to it.
-    pub fn find(&self, network_ns: u64) -> (State, Option<Time>) {
+    pub fn find(&self, network_ns: u64) -> (State, Option<Moment>) {
         let (state, mapping) = self.shared.read();
         let time = mapping.and_then(|mapping| local_time(&mapping, self.reach, network_ns));
         (state, time)
@@ -157,7 +160,7 @@ impl Clock {
     /// Always gives a time of day, for example for a version number or a planned change.
     /// Never use it for sound.
     pub fn tai_now(&self) -> io::Result<Tai> {
-        let (state, time) = self.read(now()?);
+        let (state, time) = self.read(RawTime::now());
         let is_date =
             matches!(state, State::Locked(source) | State::Holding(source) if source.is_tai);
         if let Some(time) = time.filter(|_| is_date) {
@@ -176,18 +179,22 @@ impl Clock {
     }
 }
 
-fn network_time(mapping: &Mapping, reach: u64, local_ns: u64) -> Option<Time> {
-    let away = i128::from(local_ns) - i128::from(mapping.at);
-    let ns = i128::from(local_ns)
+fn network_time(mapping: &Mapping, reach: u64, at: RawTime) -> Option<Time> {
+    let away = i128::from(at.ns()) - i128::from(mapping.at);
+    let ns = i128::from(at.ns())
         + i128::from(mapping.offset)
         + (away * i128::from(mapping.rate)).div_euclid(BILLION);
     time(ns, mapping, away, reach)
 }
 
-fn local_time(mapping: &Mapping, reach: u64, network_ns: u64) -> Option<Time> {
+fn local_time(mapping: &Mapping, reach: u64, network_ns: u64) -> Option<Moment> {
     let passed = i128::from(network_ns) - i128::from(mapping.offset) - i128::from(mapping.at);
     let away = (passed * BILLION).div_euclid(BILLION + i128::from(mapping.rate));
-    time(i128::from(mapping.at) + away, mapping, away, reach)
+    let time = time(i128::from(mapping.at) + away, mapping, away, reach)?;
+    Some(Moment {
+        at: RawTime::from_ns(time.ns),
+        error_ns: time.error_ns,
+    })
 }
 
 fn time(ns: i128, mapping: &Mapping, away: i128, reach: u64) -> Option<Time> {
@@ -213,13 +220,6 @@ fn time(ns: i128, mapping: &Mapping, away: i128, reach: u64) -> Option<Time> {
         ns: u64::try_from(ns).ok()?,
         error_ns: u64::try_from(error).ok()?,
     })
-}
-
-/// Local time. The kernel cannot wait on this clock: wait for the span that is left, and look
-/// again.
-pub fn now() -> io::Result<u64> {
-    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC_RAW)?;
-    u64::try_from(std::time::Duration::from(time).as_nanos()).map_err(io::Error::other)
 }
 
 /// The media clock of AES67 and ST 2110: frames since the start of 1970 on the network
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn both_directions_agree_within_their_errors() {
         let clock = Clock::new(REACH_NS);
-        assert_eq!(clock.network_at(5), None);
+        assert_eq!(clock.network_at(RawTime::from_ns(5)), None);
         for rate in [0, 300_000, -300_000] {
             let mapping = Mapping {
                 at: 50_000_000_000,
@@ -289,28 +289,34 @@ mod tests {
             };
             clock.publish(State::Locked(source()), Some(mapping));
             for local in [41_000_000_000, 50_000_000_000, 59_999_999_999] {
-                let network = clock.network_at(local).unwrap();
+                let network = clock.network_at(RawTime::from_ns(local)).unwrap();
                 let back = clock.local_at(network.ns).unwrap();
-                assert!(back.ns.abs_diff(local) <= 1, "{rate} {local}");
+                assert!(back.at.ns().abs_diff(local) <= 1, "{rate} {local}");
                 assert!((20_000..18_200_000).contains(&network.error_ns));
             }
-            assert_eq!(clock.network_at(61_000_000_000), None);
+            assert_eq!(clock.network_at(RawTime::from_ns(61_000_000_000)), None);
         }
         clock.publish(State::Lost, None);
-        assert_eq!(clock.network_at(50_000_000_000), None);
+        assert_eq!(clock.network_at(RawTime::from_ns(50_000_000_000)), None);
     }
 
     #[test]
     fn a_made_up_clock_does_what_it_is_told() {
         let clock = Clock::made_up(State::Locked(source()), 1_000, 5);
         assert_eq!(
-            clock.network_at(u64::MAX / 2).unwrap().ns,
+            clock.network_at(RawTime::from_ns(u64::MAX / 2)).unwrap().ns,
             u64::MAX / 2 + 1_000
         );
-        assert!(clock.network_at(3_600_000_000_000).unwrap().error_ns <= 7);
+        assert!(
+            clock
+                .network_at(RawTime::from_ns(3_600_000_000_000))
+                .unwrap()
+                .error_ns
+                <= 7
+        );
         assert!(clock.tai_now().unwrap().from_network);
         clock.make_up(State::Lost, 0, 0);
-        assert_eq!((clock.state(), clock.network_at(1)), (State::Lost, None));
+        assert_eq!(clock.read(RawTime::from_ns(1)), (State::Lost, None));
         assert!(!clock.tai_now().unwrap().from_network);
     }
 

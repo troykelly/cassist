@@ -424,7 +424,7 @@ impl Follower {
 #[cfg(test)]
 mod tests {
     use super::{super::message::made_up, *};
-    use crate::broadcast_clock::Profile;
+    use crate::{broadcast_clock::Profile, io::RawTime};
 
     const MS: u64 = 1_000_000;
     const AHEAD: u64 = 1_800_000_000 * SECOND;
@@ -815,7 +815,7 @@ mod tests {
                 // claims, the messages and the truth, and no rule of the follower.
                 let claimed = |local| {
                     let claim = claim.as_ref()?;
-                    super::super::network_time(claim, 10 * SECOND, local)
+                    super::super::network_time(claim, 10 * SECOND, RawTime::from_ns(local))
                 };
                 shown |= now > HALF
                     && match asked {
@@ -842,7 +842,9 @@ mod tests {
             if let (State::Locked(source), Some(mapping)) = (state, mapping) {
                 locked += 1;
                 base = source.domain.time_base;
-                let time = super::super::network_time(&mapping, 10 * SECOND, read).unwrap();
+                let time =
+                    super::super::network_time(&mapping, 10 * SECOND, RawTime::from_ns(read))
+                        .unwrap();
                 if time.ns.abs_diff(truth(read)) > time.error_ns {
                     match shown {
                         true => after += 1,

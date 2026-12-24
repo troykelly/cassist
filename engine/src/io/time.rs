@@ -176,7 +176,14 @@ mod tests {
     }
 
     /// Where the sound is. Whoever moves more to this clock adds it here.
-    const SOUND: &[&str] = &["io.rs", "io"];
+    const SOUND: &[&str] = &[
+        "io.rs",
+        "io",
+        "network_time.rs",
+        "network_time",
+        "rate.rs",
+        "rate",
+    ];
     /// Clocks that a time service bends or sets.
     const BENT: &[&str] = &[
         "Instant",
@@ -189,6 +196,7 @@ mod tests {
     /// Who may still use one, and what for. Never for a time of the sound.
     const ALLOWED: &[(&str, &str)] = &[
         ("io/time.rs", "converts it"),
+        ("network_time.rs", "a date if there is no network clock"),
         ("io/kinds/webrtc/crypto.rs", "time limits of a library"),
         ("io/kinds/webrtc/endpoint.rs", "time limits of a library"),
     ];

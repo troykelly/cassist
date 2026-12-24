@@ -26,10 +26,10 @@ and the address of the network interface.
 It is `Locked` while the error is at most `max_error_ns`, and twice that once it is locked.
 Without announcements for three of their intervals, a message for 5 s, or an answer for 30 s (longer
 if the master wants few questions), it is `Holding`: the time goes on at the last speed, and the error
-grows by what is not known about that speed. This is no lock. It ends when the error is five times `max_error_ns`, and after 30 s at the latest.
+grows by what is not known about that speed. This is no lock. It ends when the error is
+five times `max_error_ns`, after 30 s at the latest, or 10 s after a message that contradicts it.
 After a short lock the speed is less well known, so it ends sooner. **While holding, `error_ns` is an
-expectation and no limit:** nobody can tell if a clock changes its speed then. If a time service
-bends the local clock by 0.05 %, that is 15 ms after 30 s.
+expectation and no limit:** nobody can tell if a clock changes its speed then.
 
 The time that is given is not simply the middle of both limits, because that moves with each
 message. It follows the middle within some seconds, and always stays within the limits.
@@ -45,7 +45,8 @@ Reading the clock never waits and takes no lock.
 - **`error_ns` trusts the master.** Everybody in the network can say that it is one. PTP
   version 2 has no protection that this follower could use.
 - Clocks of this network that correct the time on the way (transparent clocks) are believed too.
-- The difference in speed must be below 0.1 %.
+- The difference in speed must be below 0.1 %. Local time is
+  `RawTime`, which no time service of this computer bends.
 - **`error_ns` of a `Locked` clock is never too small as long as the time of the master does not
   jump. After a jump, it can be too small only until the first message that shows it.** Nobody can
   know of a jump before that. The speed of both clocks must be steady to 0.005 %, see the table.
@@ -68,13 +69,19 @@ with random delays up to 0.2 ms and no lost messages. A real network can be wors
 | Jump by 0.3 ms | 5 s, by up to 0.3 ms | no |
 | Speed of either clock changes by 0.04 to 0.05 % | 1 s, by up to 0.4 ms; with delays up to 1 ms, 4.5 s and 1.3 ms | no |
 | Speed changes by 0.01 % | 8 s, by up to 0.3 ms; with delays up to 1 ms, 10 s or more | no |
-| One wrong message | not seen with 0.2 ms; with delays up to 1 ms, 10 s and 0.6 ms | no |
+| One wrong message | not seen. With delays up to 1 ms, an earlier version had 10 s and 0.6 ms; not measured again | no |
 
-A second simulation lets the program, the master, each message and the reader stand still at any
-step, for up to 300 ms. In 400 runs of 80 s without a jump there was no wrong claim and no new
-`time_base`. In 300 runs for each of 14 jumps from 1 ms to 1 s, no wrong claim came after a message that
-showed the jump. With such stalls small jumps were often not recognised as jumps: nearly none of 1 ms,
-about half of 3 ms, 299 of 300 with 20 ms, and all with 50 ms. The time itself was found again.
+The speed counts as steady if it changes by at most 0.005 % in all. **The time of day of a computer is
+a bad master:** if a time service sets it, that is a jump, and if it bends it, the speed changes by far
+more than this.
+
+A second simulation lets the program, the master, each message and the reader stand still at any step,
+for up to 300 ms. Its judge knows only the claims, the messages and the true time. In 400 runs of 80 s
+without a jump there was no wrong claim and no new `time_base`. In 600 runs for each of 18 jumps from
+0.5 ms to 1 s, no wrong claim came after a message that contradicted the last one. With such stalls,
+small jumps are often taken for messages that were long on their way. Then the time is found again, but
+`time_base` stays the same: 20 % of the jumps of 1 ms were recognised, 81 % of 3 ms, 96 % of 5 ms, and
+all of 20 ms and more.
 
 - A network that is always slower one way than the other makes an error that nobody can see.
   It is within `error_ns`, but it does not go away with time.
