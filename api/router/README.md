@@ -318,7 +318,7 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - **One place for each book, for the whole home,** also after a restart. `play` begins there;
     after a break of more than a minute, 5 seconds earlier; `resume` goes on exactly. It is the
     place that was heard, not the one that was prepared, and moves only after 3 seconds at a new
-    place, or with a `stop` after a jump. A crash loses at most about 30 seconds. A book heard to
+    place, or when it ends after a jump. A crash loses at most about 30 seconds. A book heard to
     its last 30 seconds begins anew.
   - If somebody listened on in another app of the library, that place counts. The library is told
     nothing.
@@ -438,8 +438,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
       the group. A list counts by its strictest row.
     - Above 10,000 it only asks, except for the last row. That is no leave to repeat for longer: 10
       seconds hold for a client in every row.
-    - **What stays, until each command says when it was sent (the next step):** a request that is
-      stuck in the network does not know its delay. If it still arrives, it is carried out, also
+    - A delay in the network is added to `ageMs`, if the client says when it sent the command:
+      `sentMs`, section 9. Without it, a command that was stuck is carried out when it arrives, also
       after somebody's `stop`.
   - After a later command of its own for the same room or player, a client only asks for the older
     one, and drops one that has not left yet.
@@ -458,8 +458,12 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   `cancelled`. **A `stop` is always taken: it also drops every `play` for this input that still
   waits,** for example for slow storage, also one from an `apply`. If that one has no answer yet, it
   gets `cancelled`. **Commands for one input are carried out in the order in which the engine
-  accepted them,** whoever sent them. A `stop` in an `apply` does the same when the list takes
-  effect.
+  accepted them,** whoever sent them. **Commands that come over one connection take effect on what
+  is wanted in the order in which they were sent,** also if the first has no answer yet: volumes,
+  play, stop and routes, also for a room that is reached through a group. So all rooms to 90 and
+  then the kitchen to 10 leaves the kitchen at 10. Answers can come in another order, and what is
+  heard can follow later. Over two connections the times of the wishes decide. A `stop` in an
+  `apply` does the same when the list takes effect.
 
 ## 4. The aim for outputs
 
@@ -680,8 +684,13 @@ the others:
      has a stream, right after `arrive`, and after a `not_paired` or a stream that ended without a
      reason. So a page that stays open for months does not lose the cookie, and a tab that is seen
      again costs no further request.
-   - **`POST /v1/browser/leave`** ends the own pairing, then answers as `leave` does, and always
-     deletes the cookie.
+   - **`POST /v1/browser/leave`** ends the own pairing and all its streams at once, then answers as
+     `leave` does. **Only the answer with `saved: "saved"` deletes the cookie.** With `not_on_disk`
+     and `still_saving` it stays: it opens nothing any more, but the engine knows by it who asks
+     again, and saves again. Meanwhile `session` answers `{paired: false, leaving: true}` and does
+     not delete it; so it does if somebody else removed this browser. Without a cookie, or with one
+     that the engine does not know: `changed: false`, `saved`, and any cookie is deleted. `pair`
+     replaces such a cookie, and `arrive` treats it as unknown.
 4. **The cookie is accepted only under `/v1/browser/`.** Never at `/v1/app` or under `/v1/router/`.
    A request with both `Cookie` and `Authorization` is refused. **There is no WebSocket for
    browsers:** news comes as an answer that does not end, and everything else goes as ordinary
@@ -832,6 +841,14 @@ above. `messages` in operations.json has the form of each message, and the examp
 - **`browse`:** a client sends at most 16 in any second, one page after the other. Above 24, the
   engine answers `rate_limited`. Of all messages, a client sends at most 24 in any second, apart
   from a `stop`; more than 32 end the connection.
+- **`sentMs`: how a command that was stuck is noticed.** Each command and each `watchAck` says how
+  long after `hello` it was sent, by a clock of the client that only runs forward and also counts
+  sleep (`elapsedRealtime` on Android, `CLOCK_BOOTTIME` on Linux). The engine compares that with its
+  own time since it sent `hello`. The least difference that it has seen on this connection is no
+  delay; each one seen counts 0.02 % of its age more, because two clocks never run alike. What is
+  more than 2 seconds above that is the delay, and is added to `ageMs`. A client that gets
+  `not_received` for a command that it has just sent opens its connection anew. Programs over HTTP
+  have no greeting and leave it out.
 - What this section does not name stays as in the app protocol: rising ids, `cancel`, text frames
   only, no compression, limits for the whole computer.
 
@@ -841,10 +858,12 @@ repeated commands: `engine` what an engine answers and what then plays, `client`
 and says. Every client and every engine runs its part in its tests. `begins` for `engine`: one
 player in the kitchen with an album of three tracks, `playing` or `paused` in the first, `playing`
 the `third` from its beginning, `stopped`, or `slow`: stopped, and the next change takes 6 seconds.
-That was a minute ago, except for `third`. A step with `timeoutMs` waits only so long. What begins
-with `@` is filled in: the ids (`@other` is another room, free), `@track` the `trackInstance` then,
-and `@album` the same album again. In `then`, `sameTrack` means the same `trackInstance`, and a
-place that did not go back; `rooms` are all rooms that the player is routed to.
+That was a minute ago, except for `third`. A step with `timeoutMs` waits only so long, and one with
+`lateMs` was so much longer under way than usual. Steps with the same time come over one connection,
+in this order. What begins with `@` is filled in: the ids (`@other` is another room, free; `@all` a
+group of both), `@track` the `trackInstance` then, and `@album` the same album again. In `then`,
+`sameTrack` means the same `trackInstance`, and a place that did not go back; `rooms` are all rooms
+that the player is routed to, and `volume` is that of the kitchen.
 
 - **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
   every new one, all in the first messages of a watch, and all after going on. `state` has only
@@ -962,13 +981,17 @@ keeps others out, and is checked before anything is read from the cookie or coun
   the connection is never used again. **Right and pairing are checked again in the step that makes
   the change,** so a request that was under way does nothing after a removal.
 - **A request:** `{op, body}`, one operation, at most 8 KiB. `router.watch`, `router.changes` and
-  `router.leave` are not among them: the stream and `/v1/browser/leave` take their place. **A page
-  sends a `requestId` with every `apply`, `transport` and `output`,** because a browser may send a
-  `POST` a second time by itself if a kept connection breaks. Only the steps of a slider go without:
-  they are always absolute values, never "5 more", so a repeated one does no harm. **The limits are
-  those of WebSocket, counted for each paired browser, all its tabs together:** 4 open requests and
-  one more place for a `stop`, 16 `browse` and 24 requests in any second; a `stop` is free of the
-  last. More gets `rate_limited`. The engine works on one for at most 5 seconds, then it answers
+  `router.leave` are not among them: the stream and `/v1/browser/leave` take their place. **It says
+  `tab` and `sentMs`** as over WebSocket, counted from the first line of the stream of this tab;
+  without a living stream it leaves both out. In some browsers the running clock stands still while
+  the computer sleeps. So a page that sees its running clock and the time of day drift apart by more
+  than 2 seconds begins its stream anew before it sends. **A page sends a `requestId` with every
+  `apply`, `transport` and `output`,** because a browser may send a `POST` a second time by itself
+  if a kept connection breaks. Only the steps of a slider go without: they are always absolute
+  values, never "5 more", so a repeated one does no harm. **The limits are those of WebSocket,
+  counted for each paired browser, all its tabs together:** 4 open requests and one more place for a
+  `stop`, 16 `browse` and 24 requests in any second; a `stop` is free of the last. More gets
+  `rate_limited`. The engine works on one for at most 5 seconds, then it answers
   `deadline_exceeded`; a page waits 8 before it says that nothing came. A slider has at most one
   step on its way. A connection for requests rests at least 60 seconds before the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`

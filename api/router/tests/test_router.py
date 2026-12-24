@@ -212,7 +212,7 @@ class Router(unittest.TestCase):
             self.assertFalse(one['request']['additionalProperties'], name)
         # The exact fields: a page never says what it may do or where it goes, and no answer shows a secret beside the ticket.
         asked = {'pair': {'code', 'name', 'retryNonce'}, 'session': set(), 'leave': set(), 'move': {'to'}, 'arrive': {'ticket'},
-                 'watch': {'tab', 'at', 'engineInstance', 'lists', 'takeOver'}, 'request': {'op', 'body'}}
+                 'watch': {'tab', 'at', 'engineInstance', 'lists', 'takeOver'}, 'request': {'op', 'body', 'tab', 'sentMs'}}
         self.assertEqual({name: set(one['request']['properties']) for name, one in browser.items()}, asked)
         told = {'pair': {'paired', 'right'}, 'move': {'url', 'ticket', 'leftMs'}, 'arrive': {'moved'}, 'request': {'body', 'change'}}
         self.assertEqual({name: set(browser[name]['answer']['properties']) for name in told}, told)
@@ -312,6 +312,18 @@ class Router(unittest.TestCase):
                     with self.assertRaises(ValidationError, msg=bad):
                         schema(part, {**more, 'action': action, 'input': 'i1', **bad})
 
+    def test_when_it_was_sent(self):
+        for name in ('request', 'watchAck'):
+            self.assertIn('sentMs', DOC['messages'][name]['properties'])
+            self.assertNotIn('sentMs', DOC['messages'][name]['required'])
+        stop = {'op': 'router.transport', 'body': {'output': 'o1', 'action': 'stop'}}
+        for more, good in (({}, True), ({'tab': 'a', 'sentMs': 0}, True), ({'tab': 'a'}, False), ({'sentMs': 0}, False), ({'tab': 'a', 'sentMs': -1}, False)):
+            if good:
+                schema(DOC['browser']['request']['request'], {**stop, **more})
+            else:
+                with self.assertRaises(ValidationError, msg=more):
+                    schema(DOC['browser']['request']['request'], {**stop, **more})
+
     def test_an_age_belongs_to_an_id(self):
         id = {'requestId': 'r', 'engineInstance': 'e'}
         for operation, body in {'transport': {'input': 'i1', 'action': 'play'}, 'output': {'id': 'o1', 'percent': 1}, 'apply': {'changes': [{'kind': 'unroute', 'route': 'r1'}]}}.items():
@@ -333,12 +345,12 @@ class Router(unittest.TestCase):
                 times = [step['atMs'] for step in case['steps']]
                 self.assertEqual(times, sorted(times))
                 for step in case['steps']:
-                    fill = {'@player': 'i1', '@kitchen': 'o1', '@engine': 'engine-1', '@album': 'tide', '@track': 7, '@other': 'o2'}
+                    fill = {'@player': 'i1', '@kitchen': 'o1', '@engine': 'engine-1', '@album': 'tide', '@track': 7, '@other': 'o2', '@all': 'g1'}
                     body = json.loads(re.sub('"(@[a-z]+)"', lambda found: json.dumps(fill[found[1]]), json.dumps(step['body'])))
                     schema(DOC['operations'][step['op']]['request'], body)
                     self.assertIn(step['gives'], outcomes | set(DOC['operations'][step['op']]['errors']))
                 self.assertIn(case['then']['state'], DOC['words']['input.state'])
-                self.assertLessEqual(set(case['then']), {'state', 'position', 'sameTrack', 'rooms'})
+                self.assertLessEqual(set(case['then']), {'state', 'position', 'sameTrack', 'rooms', 'volume'})
         for case in EXAMPLES['repeats']['client']:
             with self.subTest(case['note']):
                 self.assertEqual([step for step in case['steps'] if 'says' in step], case['steps'][-1:])

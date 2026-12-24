@@ -317,7 +317,8 @@
     {"note": "Play this here", "body": {"type": "request", "id": 7, "op": "router.apply", "timeoutMs": 5000, "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "ifBusy": "replace", "source": {"id": "folder-1"}}], "requestId": "req-1", "engineInstance": "engine-1"}}},
     {"note": "Stop, which always has a place", "body": {"type": "request", "id": 8, "op": "router.transport", "timeoutMs": 5000, "body": {"input": "in-player-1", "action": "stop"}}},
     {"note": "A step of a slider, which also confirms", "body": {"type": "request", "id": 9, "op": "router.output", "timeoutMs": 5000, "seen": 4, "body": {"id": "out-kitchen", "percent": 55}}},
-    {"note": "Five seconds, if nothing is said", "body": {"type": "request", "id": 10, "op": "router.state", "body": {}}}
+    {"note": "Five seconds, if nothing is said", "body": {"type": "request", "id": 10, "op": "router.state", "body": {}}},
+    {"note": "With the time since the greeting", "body": {"type": "request", "id": 8, "op": "router.transport", "timeoutMs": 5000, "sentMs": 734120, "body": {"output": "out-kitchen", "action": "stop"}}}
    ],
    "invalid": [
     {"note": "The name of an operation begins with router.", "rule": "schema", "body": {"type": "request", "id": 7, "op": "apply", "timeoutMs": 5000, "body": {}}},
@@ -348,7 +349,8 @@
   },
   "watchAck": {
    "valid": [
-    {"note": "The first part was read", "body": {"type": "watchAck", "sequence": 0}}
+    {"note": "The first part was read", "body": {"type": "watchAck", "sequence": 0}},
+    {"note": "With the time since the greeting", "body": {"type": "watchAck", "sequence": 4, "sentMs": 734500}}
    ],
    "invalid": [
     {"note": "Which part?", "rule": "schema", "body": {"type": "watchAck"}}
@@ -746,11 +748,13 @@
     "valid": [
      {"note": "Paired", "body": {"paired": true, "right": "control"}},
      {"note": "Not paired", "body": {"paired": false}},
-     {"note": "A move that is not on the disk yet", "body": {"paired": true, "right": "setup", "saved": "still_saving"}}
+     {"note": "A move that is not on the disk yet", "body": {"paired": true, "right": "setup", "saved": "still_saving"}},
+     {"note": "Out, but not on the disk yet", "body": {"paired": false, "leaving": true}}
     ],
     "invalid": [
      {"note": "With which right?", "rule": "schema", "body": {"paired": true}},
-     {"note": "Left out means saved, so nobody says it", "rule": "schema", "body": {"paired": true, "right": "setup", "saved": "saved"}}
+     {"note": "Left out means saved, so nobody says it", "rule": "schema", "body": {"paired": true, "right": "setup", "saved": "saved"}},
+     {"note": "Who is paired is not leaving", "rule": "schema", "body": {"paired": true, "leaving": true}}
     ]
    }
   },
@@ -765,7 +769,9 @@
    },
    "answer": {
     "valid": [
-     {"note": "Out, for good", "body": {"saved": "saved"}}
+     {"note": "Out, for good", "body": {"saved": "saved"}},
+     {"note": "Out, but it could come back at a restart", "body": {"saved": "not_on_disk"}},
+     {"note": "Nobody was paired", "body": {"changed": false, "saved": "saved"}}
     ],
     "invalid": [
      {"note": "Whether it is saved is always said", "rule": "schema", "body": {}}
@@ -847,13 +853,15 @@
    "request": {
     "valid": [
      {"note": "A step of a slider", "body": {"op": "router.output", "body": {"id": "o1", "percent": 41}}},
-     {"note": "A command has an id, because a browser may send it twice", "body": {"op": "router.transport", "body": {"input": "i1", "action": "next", "requestId": "req-1", "engineInstance": "engine-1"}}}
+     {"note": "A command has an id, because a browser may send it twice", "body": {"op": "router.transport", "body": {"input": "i1", "action": "next", "requestId": "req-1", "engineInstance": "engine-1"}}},
+     {"note": "With the time since the first line of its stream", "body": {"op": "router.transport", "tab": "SYNTHETIC-TAB-1", "sentMs": 734120, "body": {"output": "o1", "action": "stop"}}}
     ],
     "invalid": [
      {"note": "Only operations of the router", "rule": "schema", "body": {"op": "localplayer.command", "body": {}}},
      {"note": "The stream has a path of its own", "rule": "schema", "body": {"op": "router.watch", "body": {}}},
      {"note": "It would hold a connection that a stop may need", "rule": "schema", "body": {"op": "router.changes", "body": {"at": "a1"}}},
-     {"note": "The cookie would stay: use /v1/browser/leave", "rule": "schema", "body": {"op": "router.leave", "body": {}}}
+     {"note": "The cookie would stay: use /v1/browser/leave", "rule": "schema", "body": {"op": "router.leave", "body": {}}},
+     {"note": "Since the first line of which stream?", "rule": "schema", "body": {"op": "router.transport", "sentMs": 1, "body": {"output": "o1", "action": "stop"}}}
     ]
    },
    "answer": {
@@ -922,7 +930,14 @@
    {"note": "Moved in one list, first away and then there: it plays on", "begins": "playing", "steps": [{"atMs": 0, "client": "a", "op": "apply", "body": {"changes": [{"kind": "unroute", "from": "@player", "to": "@kitchen"}, {"kind": "route", "from": "@player", "to": "@other"}]}, "gives": "done"}], "then": {"state": "playing", "sameTrack": true, "rooms": ["@other"]}},
    {"note": "The same in the other order", "begins": "playing", "steps": [{"atMs": 0, "client": "a", "op": "apply", "body": {"changes": [{"kind": "route", "from": "@player", "to": "@other"}, {"kind": "unroute", "from": "@player", "to": "@kitchen"}]}, "gives": "done"}], "then": {"state": "playing", "sameTrack": true, "rooms": ["@other"]}},
    {"note": "Only away: nobody hears it any more", "begins": "playing", "steps": [{"atMs": 0, "client": "a", "op": "apply", "body": {"changes": [{"kind": "unroute", "from": "@player", "to": "@kitchen"}]}, "gives": "done"}], "then": {"state": "paused", "sameTrack": true, "rooms": []}},
-   {"note": "Asked while it is still being done: it plays once", "begins": "slow", "steps": [{"atMs": 0, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play", "requestId": "req-1", "engineInstance": "@engine"}, "gives": "done"}, {"atMs": 2000, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play", "requestId": "req-1", "engineInstance": "@engine", "ask": true, "ageMs": 2000}, "gives": "still_working", "timeoutMs": 1000}, {"atMs": 7000, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play", "requestId": "req-1", "engineInstance": "@engine", "ask": true, "ageMs": 7000}, "gives": "repeated"}], "then": {"state": "playing"}}
+   {"note": "Asked while it is still being done: it plays once", "begins": "slow", "steps": [{"atMs": 0, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play", "requestId": "req-1", "engineInstance": "@engine"}, "gives": "done"}, {"atMs": 2000, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play", "requestId": "req-1", "engineInstance": "@engine", "ask": true, "ageMs": 2000}, "gives": "still_working", "timeoutMs": 1000}, {"atMs": 7000, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play", "requestId": "req-1", "engineInstance": "@engine", "ask": true, "ageMs": 7000}, "gives": "repeated"}], "then": {"state": "playing"}},
+   {"note": "Play is stuck in the network for five seconds, and somebody stops meanwhile", "begins": "paused", "steps": [{"atMs": 1000, "client": "b", "op": "transport", "body": {"output": "@kitchen", "action": "stop"}, "gives": "done"}, {"atMs": 5000, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play", "requestId": "req-1", "engineInstance": "@engine"}, "lateMs": 5000, "gives": "newer_command"}], "then": {"state": "stopped"}},
+   {"note": "The same, and nobody did anything: it is only late", "begins": "paused", "steps": [{"atMs": 5000, "client": "a", "op": "transport", "body": {"input": "@player", "action": "resume", "requestId": "req-1", "engineInstance": "@engine"}, "lateMs": 5000, "gives": "done"}], "then": {"state": "playing"}},
+   {"note": "A Play that was stuck for eleven seconds is not wanted any more", "begins": "paused", "steps": [{"atMs": 11000, "client": "a", "op": "transport", "body": {"input": "@player", "action": "resume", "requestId": "req-1", "engineInstance": "@engine"}, "lateMs": 11000, "gives": "not_received"}], "then": {"state": "paused"}},
+   {"note": "A Stop is done, however late", "begins": "playing", "steps": [{"atMs": 20000, "client": "a", "op": "transport", "body": {"output": "@kitchen", "action": "stop", "requestId": "req-1", "engineInstance": "@engine"}, "lateMs": 20000, "gives": "done"}], "then": {"state": "stopped"}},
+   {"note": "It had waited before it left, and then it was stuck: both count", "begins": "paused", "steps": [{"atMs": 2000, "client": "b", "op": "transport", "body": {"output": "@kitchen", "action": "stop"}, "gives": "done"}, {"atMs": 6000, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play", "requestId": "req-1", "engineInstance": "@engine", "ageMs": 3000}, "lateMs": 3000, "gives": "newer_command"}], "then": {"state": "stopped"}},
+   {"note": "Play and Stop at once on one connection: the Stop was sent last", "begins": "stopped", "steps": [{"atMs": 0, "client": "a", "op": "transport", "body": {"input": "@player", "action": "play"}, "gives": "done"}, {"atMs": 0, "client": "a", "op": "transport", "body": {"output": "@kitchen", "action": "stop"}, "gives": "done"}], "then": {"state": "stopped"}},
+   {"note": "All rooms louder, and then this one quieter, at once on one connection", "begins": "playing", "steps": [{"atMs": 0, "client": "a", "op": "output", "body": {"id": "@all", "percent": 90}, "gives": "done"}, {"atMs": 0, "client": "a", "op": "output", "body": {"id": "@kitchen", "percent": 10}, "gives": "done"}], "then": {"state": "playing", "volume": 10}}
   ],
   "client": [
    {"note": "The answer comes", "wish": "resume", "steps": [{"atMs": 0, "sends": {}}, {"atMs": 100, "hears": "done"}, {"says": "done"}]},
