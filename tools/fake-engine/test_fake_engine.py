@@ -170,6 +170,11 @@ class Rules(unittest.TestCase):
         self.assertEqual((self.book()['track']['title'], self.book()['track']['positionMs']), ('Chapter 2', 115_000))
         self.ask('transport', {'input': 'in-1', 'action': 'play', 'source': {'id': 'novel', 'begin': 'start'}})
         self.assertEqual(self.book()['track']['title'], 'Chapter 1')
+        self.jump(positionMs=200_000)
+        self.now += 1
+        self.ask('transport', {'input': 'in-1', 'action': 'stop'})
+        self.ask('transport', {'input': 'in-1', 'action': 'play'})
+        self.assertEqual((self.book()['track']['positionMs'], self.book()['track']['canGoBack']), (201_000, False))  # `begin` counted once.
         self.jump(placeMs=3 * CHAPTER_MS - 20_000)
         self.now += 5
         self.ask('transport', {'input': 'in-1', 'action': 'stop'})
@@ -214,6 +219,11 @@ class Rules(unittest.TestCase):
         self.now += 299
         self.assertTrue(self.book()['track']['canGoBack'])
         self.now += 2
+        self.assertFalse(self.book()['track']['canGoBack'])
+        self.jump(placeMs=0)
+        self.assertTrue(self.book()['track']['canGoBack'])
+        self.ask('transport', {'input': 'in-1', 'action': 'stop'})
+        self.ask('transport', {'input': 'in-1', 'action': 'play'})
         self.assertFalse(self.book()['track']['canGoBack'])
 
     def test_after_a_restart_players_stop_and_lines_go_on(self):

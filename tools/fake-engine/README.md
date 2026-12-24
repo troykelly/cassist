@@ -47,7 +47,9 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 
 - It checks no token: any one is a client of its own, and several connections with the same one are allowed. Without `--need-pairing`, `/v1/app` also takes a client without `Authorization` and one with `Origin`. So a forgotten token shows only at a real engine.
 - Its 401 is not the closed form of [the app protocol](../../api/app-wire/README.md).
-- Nothing is ever in `preparing`, and nothing is slow.
+- Nothing is ever in `preparing`, so there is no `finding`, and nothing is slow.
+- Two made-up books, in `books`, with chapters of 20 minutes. Their places live only in memory, also over `/fake/restart`; the way back after a jump ends with a stop, unlike at the engine.
+- A request for a room does not wait 2 seconds or 10 seconds anywhere, so `still_working` never comes over the network.
 - Browsers: one address only, so `move` is always `move_not_possible` and `arrive` `code_not_valid`. All codes give the same right. Of the limits it holds the 4 streams, 32 tries for a code, 24 requests and 16 `browse` in any second; not the 4 requests at a time and not those for each address.
 - `setupMissing` never comes.
 - The page gets the same `Content-Security-Policy` as from the engine, so inline scripts and styles do not work here either.
