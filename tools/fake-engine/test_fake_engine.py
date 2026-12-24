@@ -355,6 +355,18 @@ class Rules(unittest.TestCase):
             self.now += hours * 3600
             self.assertEqual(self.radio_is(), state)
 
+    def test_play_through_a_bus_looks_at_its_speakers(self):
+        self.apply({'kind': 'createBus', 'name': 'Synthetic mix', 'ref': 'b'}, {'kind': 'route', 'from': 'ref:b', 'to': 'out-kitchen'},
+                   {'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic player', 'ref': 'p'}, {'kind': 'route', 'from': 'ref:p', 'to': 'ref:b'})
+        player = next(id for id, one in self.state()['inputs'].items() if one['player'])
+        ask = lambda: self.ask('transport', {'input': player, 'action': 'play', 'source': {'id': 'tide'}})
+        self.engine.pretend('out-kitchen', other_app=True)
+        self.assertEqual(ask()['code'], 'output_in_use')
+        self.engine.pretend('out-kitchen', other_app=False)
+        ask()
+        bus = next(iter(self.state()['buses']))
+        self.assertEqual((self.between(bus)['state'], self.state()['inputs'][player]['state']), ('playing', 'playing'))
+
     def test_a_temporary_input_that_failed_can_be_read_for_a_minute(self):
         id = self.ask('allow_address', {'host': '192.168.1.9'})['id']
         self.radio(temporary=True, source={'url': 'http://192.168.1.9/radio'})
