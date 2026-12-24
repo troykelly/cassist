@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import secrets
+import socket as net
 import ssl
 import struct
 import sys
@@ -24,7 +25,7 @@ from model import API, LISTS, RIGHTS, Engine, Refused, call
 PROTOCOL = 'cassist.app.v1'
 SOCKETS = ('/v1/app', '/v1/browser/app')
 LIMIT, PART = 8 * 1024, 16 * 1024
-JOIN_SECONDS, ACK_SECONDS = 0.1, 10
+JOIN_SECONDS, ACK_SECONDS, SEND_SECONDS = 0.1, 10, 10
 MESSAGES, BYTES = 8, 64 * 1024  # So much may be on the way without a confirmation.
 LETTERS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 CODE_SECONDS, CODE_TRIES = 300, 5
@@ -58,6 +59,7 @@ class Socket:
             if size > 125:
                 size = int.from_bytes(self._read(2 if size == 126 else 8), 'big')
             if len(text) + size > LIMIT:
+                self._send(8, struct.pack('!H', 1009))
                 raise Gone
             mask, data = self._read(4), self._read(size)
             data = bytes(one ^ mask[place % 4] for place, one in enumerate(data))
@@ -76,8 +78,18 @@ class Socket:
         size = len(data)
         head = bytes([128 | kind]) + (bytes([size]) if size < 126 else struct.pack('!BH', 126, size) if size < 65536 else struct.pack('!BQ', 127, size))
         with self.lock:
-            self.writer.write(head + data)
-            self.writer.flush()
+            try:
+                self.writer.write(head + data)
+                self.writer.flush()
+            except OSError:  # Also a client that reads nothing for 10 seconds. A part may have left, so it is over.
+                self.end()
+                raise
+
+    def end(self):
+        try:
+            self.connection.shutdown(net.SHUT_RDWR)
+        except OSError:
+            pass
 
     def send(self, message):
         self._send(1, json.dumps(message).encode())
@@ -216,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', kind)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store')
+        if status in (429, 503):
+            self.send_header('Retry-After', '1')
         if cookie:
             self.send_header('Set-Cookie', cookie)
         if self.headers.get('Origin') in self.server.origins:
@@ -261,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
             body = dict(parse_qsl(path.query, keep_blank_values=True))
             known = API['operations'][name]['request']['properties']
             for key, value in body.items():
-                if known.get(key, {}).get('type') == 'integer' and value.isdigit():
+                if known.get(key, {}).get('type') == 'integer' and value.isascii() and value.isdigit():
                     body[key] = int(value)
                 elif known.get(key, {}).get('type') == 'array':
                     body[key] = value.split(',')
@@ -358,7 +372,8 @@ class Handler(BaseHTTPRequestHandler):
     def page(self, path):
         folder = self.server.page
         file = folder and (folder / (path.lstrip('/') or 'index.html')).resolve()
-        if not file or folder not in file.parents or not file.is_file():
+        hidden = any(part.startswith('.') for part in path.split('/')) or self.headers.get('Sec-Fetch-Site') == 'cross-site'
+        if not file or hidden or folder not in file.parents or not file.is_file():
             return self.error('not_found')
         self.reply(200, file.read_bytes(), TYPES.get(file.suffix, 'application/octet-stream'))
 
@@ -380,13 +395,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         socket, watch, last, open_ones = Socket(self.rfile, self.wfile), None, 0, set()
         socket.connection, socket.client = self.connection, self.client()
+        self.connection.setsockopt(net.SOL_SOCKET, net.SO_SNDTIMEO, struct.pack('ll', SEND_SECONDS, 0))  # So nobody holds up the others.
         socket.send({'type': 'hello', 'version': 1, 'engineInstance': self.engine.instance, 'connectionId': secrets.token_urlsafe(16), 'binding': 'direct_tls', 'maxInFlight': 4})
         socket.browser, client = 'Authorization' not in self.headers, socket.client
         self.server.sockets.add(socket)
 
         def work(message):
             with self.engine.lock:  # Answers and events come in the order of the changes.
-                good, answer = call(self.engine, message['op'].removeprefix('router.'), message['body'], client)
+                good, answer = call(self.engine, message['op'].removeprefix('router.') if message['op'].startswith('router.') else '', message['body'], client)
                 open_ones.discard(message['id'])
                 try:
                     socket.send({'type': 'result', 'id': message['id'], 'body': answer} if good else {'type': 'error', 'id': message['id'], 'error': answer})
@@ -397,6 +413,10 @@ class Handler(BaseHTTPRequestHandler):
             while True:
                 message = json.loads(socket.receive())
                 kind = message.get('type') if isinstance(message, dict) else None
+                form = API['messages'].get(kind) if isinstance(kind, str) and kind in ('request', 'watchAck', 'watchClose') else None
+                known = {**message, 'op': 'router.state'} if kind == 'request' and isinstance(message.get('op'), str) else message
+                if form and schema.problem(form, known, API['defs']):
+                    raise Gone  # The real engine ends such a connection too.
                 if watch and 'seen' in message:
                     watch.acknowledge(message['seen'])
                 if kind == 'watchAck' and watch:
@@ -444,7 +464,7 @@ class Server(ThreadingHTTPServer):
 
     def handle_error(self, request, client_address):
         """A client that goes away is no fault."""
-        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError, ssl.SSLError)):
             super().handle_error(request, client_address)
 
     def new_code(self):
@@ -470,7 +490,7 @@ def serve(engine=None, port=0, page=None, origins=(), pairing=False, certificate
     if certificate:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certificate)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)  # In the thread of each connection.
     return server
 
 

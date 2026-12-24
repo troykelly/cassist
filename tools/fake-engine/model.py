@@ -30,6 +30,7 @@ LENGTH_MS = 180_000
 KEEP_SECONDS = 600
 PAGE, PAGE_SECONDS = 48 * 1024, 30
 SNAPSHOTS = 50  # So far back, only changed fields are sent.
+WAIT_SECONDS = 12 * 3600  # So long the address of a stream waits for a speaker that is missing.
 GRACE_SECONDS = 10  # So long a lost speaker pauses nothing.
 DIGITS = '0123456789abcdefghijklmnopqrstuvwxyz'
 RIGHTS = ('view', 'control', 'setup')
@@ -207,6 +208,16 @@ class Engine:
                         self._step(one, 1, natural=True)
                         if one['temporary'] and one['state'] == 'stopped':
                             ended.append(one['id'])
+            for one in new['inputs'].values():  # A temporary input goes 60 seconds after it failed, or when for 10 minutes nobody started or heard it.
+                used = one['state'] == 'playing' and (one.get('_waits') or any(True for _ in self._reaches(new, one['id'])))
+                if not one['temporary'] or used:
+                    one.pop('_idle', None)
+                    continue
+                failed, since = one.setdefault('_idle', (one['state'] == 'failed', self.clock()))
+                if failed != (one['state'] == 'failed'):
+                    failed, since = one['_idle'] = one['state'] == 'failed', self.clock()
+                if self.clock() - since >= (60 if failed else 600):
+                    ended.append(one['id'])
             for id in ended:
                 Batch(self, new, {}, '', '').drop(id)
             self._settle(new)
@@ -215,7 +226,7 @@ class Engine:
 
     def _position(self, one):
         track = one['player']['track']
-        return track['positionMs'] + (int((self.clock() - one['_since']) * 1000) if one['state'] == 'playing' else 0)
+        return track['positionMs'] + (int((self.clock() - one['_since']) * 1000) if one['state'] == 'playing' and not one.get('_waits') else 0)
 
     def _begin(self, one, place, position=0):
         songs = one['_songs']
@@ -229,6 +240,8 @@ class Engine:
         if natural and repeat == 'one':
             return self._begin(one, place)
         place += by
+        if len(songs) == 1 and by > 0 and not natural:
+            return self._stop(one)  # `next` on a single file always stops, also if it repeats.
         if place >= len(songs):
             if repeat == 'off':
                 return self._stop(one)
@@ -278,6 +291,10 @@ class Engine:
     def _fades(self, data):
         """Ends what is over, and begins a crossfade whose new sound is there. True, if something happened."""
         for route in list(data['routes'].values()):
+            if route['fade'] and route['_fade']['end'] and self._left(route) and not any(
+                    one is not route and one['fade'] and one['_fade'].get('pair') == route['_fade'].get('pair') for one in data['routes'].values()):
+                route.update(gain=route['_fade']['keep'], fade=None)  # The new sound ended in another way: the old one goes on as before.
+                return True
             if route['fade'] and not self._left(route):
                 fade = route['_fade']
                 if fade['end']:
@@ -308,6 +325,14 @@ class Engine:
                 route['_lost'] = bool(out.get('_other') or route.get('_lost'))
                 route['reason'] = route['reason'] or ('not_taken' if route['_lost'] else None)
         for one in data['inputs'].values():
+            if one.get('_waits'):  # A stream whose speaker is missing: it plays when the speaker is back, and then from now.
+                if one['state'] != 'playing':
+                    del one['_waits']
+                elif any(True for _ in self._reaches(data, one['id'])):
+                    del one['_waits']
+                    one['player']['track']['positionMs'], one['_since'] = 0, self.clock()
+                elif self.clock() - one['_waits'] < WAIT_SECONDS:
+                    continue
             if one['state'] != 'playing' or one['whenUnheard'] != 'pause' or any(True for _ in self._reaches(data, one['id'])):
                 one.pop('_silent', None)
                 continue
@@ -455,7 +480,12 @@ class Engine:
         id = self._new('adr')
         self.addresses[id] = {'id': id, 'host': host, 'port': port, 'addedBy': name, 'time': int(time.time() * 1000)}
         self._new_setup()
+        self._note(client, name, 'allow_address', id)
         return {**done(True), 'id': id}
+
+    def _note(self, client, name, operation, id):
+        self.history.append({'at': self.at(), 'time': int(time.time() * 1000), 'client': client, 'clientName': name, 'operation': operation,
+                             'changes': [{'kind': 'address', 'id': id, 'from': None, 'to': None}]})
 
     def remove_address(self, body, client, name):
         one = self.addresses.get(body['id'])
@@ -471,6 +501,7 @@ class Engine:
             self._settle(new)
             self._commit(new, self.data)
             self._new_setup()
+            self._note(client, name, 'remove_address', one['id'])
         return {**done(not body.get('check', False)), 'interrupted': plays}
 
     def allowed(self, source):
@@ -609,7 +640,11 @@ class Engine:
                     out['available'] = change['available']
                     out['connection'], out['reason'] = ('idle', None) if out['available'] else ('failed', 'unreachable')
                 for key in ('volume', 'sync', 'syncInSeconds'):
+                    if key in change and type(change[key]) not in ((str,) if key == 'sync' else (int,)) + (type(None),):
+                        raise TypeError(key)
                     out[key] = change.get(key, out[key])
+                if 'volume' in change:
+                    out.pop('_keep', None)  # Somebody turned the speaker itself.
             else:
                 one = new['inputs'][id]
                 one['state'], one['reason'], one['forMs'] = ('playing', None, None) if change['sending'] else ('waiting', 'input_lost', 0)
@@ -623,8 +658,10 @@ class Engine:
             for one in list(new['inputs'].values()):
                 if one['temporary']:
                     Batch(self, new, {}, '', '').drop(one['id'])
-                elif one['player'] and one['state'] != 'stopped':
-                    self._stop(one)
+                elif one['player']:
+                    one['player']['modes'].update(repeat='off', shuffle=False)
+                    if one['state'] != 'stopped':
+                        self._stop(one)
             for route in new['routes'].values():
                 route['_lost'] = True
                 if route['fade']:
@@ -709,7 +746,7 @@ class Batch:
                      'state': 'stopped', 'reason': None}
             self.data['routes'][route['id']] = route
         if settings:
-            self.still(route)
+            self.still(route, both='gain' not in settings)
         route.update(settings, _lost=False)
         return route['id']
 
@@ -803,7 +840,10 @@ class Batch:
         ids, warning = [], None
         for one in [to['id']] if to['id'] in self.data['buses'] else self.outputs(to):
             target = self.data['buses'].get(one) or self.data['outputs'][one]
-            if one in self.data['outputs'] and not self.between(source['id'], one):
+            new = not self.between(source['id'], one)
+            if one in self.data['outputs'] and not source.get('temporary') and not new and change.get('ifBusy') == 'replace':
+                self.free(one, 'replace', source['id'])  # "Only this here" counts for a route that exists too.
+            if one in self.data['outputs'] and new:
                 if not source.get('temporary'):
                     self.free(one, change.get('ifBusy', 'refuse'), source['id'])
                 if target['members'] == 'unknown':
@@ -820,12 +860,13 @@ class Batch:
         source, to = self.find(change, 'from', 'inputs', 'buses'), self.find(change, 'to', 'outputs', 'buses', 'groups')
         return [route for one in (to['outputs'] if to['id'] in self.data['groups'] else [to['id']]) if (route := self.between(source['id'], one))]
 
-    def still(self, route):
-        """Setting a route ends its fade, at the gain of this moment. Of a crossfade it ends both sides, and both routes stay."""
+    def still(self, route, both=True):
+        """Setting a route ends its fade, at the gain of this moment. Of a crossfade it ends both sides, and both routes stay;
+        with a gain of its own only this one, and the other side goes on alone."""
         route.pop('_cross', None)
         pair = route['fade'] and route['_fade'].get('pair')
         for one in self.data['routes'].values():
-            if one['fade'] and (one is route or pair and one['_fade'].get('pair') == pair):
+            if one['fade'] and (one is route or both and pair and one['_fade'].get('pair') == pair):
                 one.update(gain=self.engine._gain(one), fade=None)
 
     def setRoute(self, change):
@@ -833,7 +874,7 @@ class Batch:
         if not routes:
             raise Refused('not_found', 'route', change.get('route'))
         for route in routes:
-            self.still(route)
+            self.still(route, both='gain' not in change)
             route.update({key: change[key] for key in ('gain', 'mute') if key in change})
         return self.only(change, routes)
 
@@ -927,6 +968,10 @@ class Batch:
         for route in routes:
             route['_lost'] = False
         ends = [self.data['outputs'].get(route['to']) for route in routes]
+        one.pop('_waits', None)
+        if ends and 'url' in (one['_source'] or {}) and all(end and not end['available'] and not end.get('_other') for end in ends):
+            one['_waits'] = self.engine.clock()  # Only the address of a stream may wait for a speaker that is merely missing.
+            return
         if ends and all(end and (end.get('_other') or not end['available']) for end in ends):
             raise Refused('output_in_use' if any(end.get('_other') for end in ends) else 'output_unavailable', 'input', ends[0]['id'])
 
@@ -966,12 +1011,14 @@ class Batch:
         whole = {id for id, inside in members.items() if id not in rooms and rooms & set(inside)}
         ends = rooms | whole | {one for id in rooms for one in members.get(id, ())}
         players, live, warnings = [], False, []
+        old = [route for to in sorted(ends) for route in self.to(to) if route['fade'] and route['_fade']['end']]
+        if stop:  # First the out sides of crossfades: nobody chose them any more, and ending the other side would hide which they are.
+            for route in old:
+                self.touch(route)
+            self.end(old)
         for to in sorted(ends):
             for route in self.to(to):
-                if route['fade'] and route['_fade']['end']:  # The out side of a crossfade: nobody chose it any more.
-                    if stop:
-                        self.touch(route)
-                        self.end([route])
+                if route in old:
                     continue
                 sources = self.sources(route['from'])
                 live = live or any(not one['player'] for one in sources)
@@ -989,7 +1036,7 @@ class Batch:
                     if to in whole:
                         warnings.append('whole_group')
                     for one in sources:
-                        if one['kind'] == 'announcement' and not any(other['from'] == one['id'] for other in self.data['routes'].values()):
+                        if one['kind'] == 'announcement' and not self.ends_in_a_room(one['id']):
                             self.drop(one['id'])
         players = [one for one in players if one['state'] != 'stopped']
         if not stop and live:
@@ -1003,6 +1050,9 @@ class Batch:
         if any(one['members'] == 'unknown' and id not in rooms and any(self.engine._sounds(self.data, route) for route in self.to(id)) for id, one in self.data['outputs'].items()):
             warnings.insert(0, 'may_still_play')
         return None, {'code': warnings[0], 'message': API['warnings'][warnings[0]]} if warnings else None
+
+    def ends_in_a_room(self, id):
+        return any(route['to'] in self.data['outputs'] or self.ends_in_a_room(route['to']) for route in self.data['routes'].values() if route['from'] == id)
 
     def touch(self, route):
         self.touched.append({'kind': 'route', **{key: route[key] for key in ('id', 'from', 'to')}})
@@ -1038,6 +1088,8 @@ class Batch:
                 one['state'] = 'paused'
         elif action == 'stop':
             self.engine._stop(one)
+            if one['temporary']:
+                self.drop(one['id'])  # It has ended.
         elif action == 'repeat':
             player['modes']['repeat'] = change['mode']
         elif action == 'shuffle':
@@ -1061,18 +1113,16 @@ class Batch:
         if to['id'] in self.data['outputs']:
             if 'volume' not in to['can']:
                 raise Refused('unsupported', 'output', to['id'])
-            to['volume'] = change['percent']
-            to.pop('_share', None)
+            to['volume'] = to['_keep'] = change['percent']
             return to['id']
         known = [one for one in rooms if one['volume'] is not None and 'volume' in one['can']]
         if not known:
             raise Refused('unsupported', 'output', to['id'])
-        loudest = max((one['volume'] for one in known), default=0)
-        turned = any(one['volume'] != one.get('_set') for one in known)  # Somebody turned one alone.
-        for one in known:  # The proportion is kept, also at 0.
-            if loudest and turned:
-                one['_share'] = one['volume'] / loudest
-            one['volume'] = one['_set'] = round(change['percent'] * one.get('_share', 1))
+        loudest = max(one.get('_keep', one['volume']) for one in known)
+        for one in known:  # Each has one remembered value, without rounding. 0 does not replace it, so the proportion comes back.
+            wanted = change['percent'] * (one.get('_keep', one['volume']) / loudest if loudest else 1)
+            one['_keep'] = wanted if change['percent'] else one.get('_keep', one['volume'])
+            one['volume'] = round(wanted)
         return to['id']
 
     def rename(self, change):

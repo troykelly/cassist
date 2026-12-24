@@ -6,7 +6,10 @@ import json
 import os
 import random
 import socket
+import ssl
 import struct
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -203,6 +206,120 @@ class Rules(unittest.TestCase):
         self.room('stop', 'out-kitchen')
         self.assertEqual(self.state()['inputs'][new]['state'], 'stopped')
         self.assertEqual(self.heard('out-kitchen'), [new])
+
+    def mixed(self, **fade):
+        """Two players in the kitchen, mixed; the older one comes in, in a crossfade."""
+        self.engine.real_fades = True
+        for ref in ('a', 'b'):
+            self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': f'Synthetic {ref}', 'ref': ref}, {'kind': 'route', 'from': f'ref:{ref}', 'to': 'out-kitchen', 'ifBusy': 'mix'},
+                       {'kind': 'transport', 'input': f'ref:{ref}', 'action': 'play', 'source': {'id': 'tide'}})
+        new, old = (next(id for id, one in self.state()['inputs'].items() if one['name'] == f'Synthetic {ref}') for ref in 'ab')
+        self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': old, 'in': new, 'ms': 60000})
+        self.now += 30
+        return new, old
+
+    def between(self, source, to='out-kitchen'):
+        return next(one for one in self.state()['routes'].values() if (one['from'], one['to']) == (source, to))
+
+    def test_stop_in_a_crossfade_does_not_depend_on_the_order(self):
+        new, old = self.mixed()
+        self.room('stop', 'out-kitchen')
+        self.assertEqual(self.heard('out-kitchen'), [new])
+        self.assertEqual([self.state()['inputs'][one]['state'] for one in (new, old)], ['stopped', 'paused'])  # Nobody stopped the old one; it only lost its room.
+
+    def test_the_old_sound_comes_back_if_the_new_one_ends(self):
+        for change in ({'kind': 'unroute'}, {'kind': 'setRoute', 'gain': -100}):
+            with self.subTest(change['kind']):
+                self.setUp()
+                new, old = self.mixed()
+                self.apply({**change, 'route': self.between(new)['id']})
+                self.assertEqual((self.between(old)['gain'], self.between(old)['fade'], self.state()['inputs'][old]['state']), (0, None, 'playing'))
+
+    def bell(self, *routes):
+        self.apply({'kind': 'createBus', 'name': 'Synthetic mix', 'ref': 'b'}, {'kind': 'route', 'from': 'ref:b', 'to': 'out-kitchen'},
+                   {'kind': 'createInput', 'inputKind': 'announcement', 'name': 'Synthetic bell', 'source': {'id': 't1'}, 'ref': 'n'},
+                   *({'kind': 'route', 'from': 'ref:n', 'to': to, 'ifBusy': 'mix'} for to in routes),
+                   {'kind': 'transport', 'input': 'ref:n', 'action': 'play'})
+
+    def bells(self):
+        return [one['state'] for one in self.state()['inputs'].values() if one['kind'] == 'announcement']
+
+    def test_a_bell_ends_with_its_last_room(self):
+        self.bell('ref:b')
+        self.assertEqual(self.room('pause', 'out-kitchen'), {'changed': False})
+        self.assertEqual(self.bells(), ['playing'])
+        self.room('stop', 'out-kitchen')
+        self.assertEqual(self.bells(), [])
+        self.setUp()
+        self.bell('out-kitchen', 'out-living')
+        self.room('stop', 'out-kitchen')
+        self.assertEqual(self.bells(), ['playing'])
+        self.ask('transport', {'input': next(id for id, one in self.state()['inputs'].items() if one['kind'] == 'announcement'), 'action': 'stop'})
+        self.assertEqual(self.bells(), [])
+
+    def test_a_bell_that_nobody_starts_goes_after_ten_minutes(self):
+        self.apply({'kind': 'createInput', 'inputKind': 'announcement', 'name': 'Synthetic bell', 'source': {'id': 't1'}})
+        self.state()
+        self.now += 599
+        self.assertEqual(self.bells(), ['stopped'])
+        self.now += 2
+        self.assertEqual(self.bells(), [])
+
+    def test_stop_for_a_google_group_reaches_its_members(self):
+        self.engine.data['outputs']['out-garden']['members'] = ['out-kitchen']
+        line = next(id for id, one in self.state()['inputs'].items() if not one['player'])
+        self.apply({'kind': 'route', 'from': line, 'to': 'out-kitchen'})
+        self.assertEqual(self.room('stop', 'out-garden'), {})
+        self.assertEqual(self.heard('out-kitchen'), [])
+
+    def test_only_this_here_counts_for_a_route_that_exists(self):
+        new, old = self.mixed()
+        self.now += 60
+        self.apply({'kind': 'route', 'from': old, 'to': 'out-kitchen', 'ifBusy': 'mix'})
+        self.apply({'kind': 'route', 'from': new, 'to': 'out-kitchen', 'ifBusy': 'mix'})
+        self.assertEqual(self.heard('out-kitchen'), sorted([new, old]))
+        self.apply({'kind': 'route', 'from': new, 'to': 'out-kitchen', 'ifBusy': 'replace'})
+        self.assertEqual(self.heard('out-kitchen'), [new])
+
+    def test_a_stream_waits_for_a_missing_speaker(self):
+        url = {'url': 'https://sound.example.invalid/radio'}
+        self.engine.pretend('out-kitchen', available=False)
+        self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic radio', 'ref': 'r'}, {'kind': 'route', 'from': 'ref:r', 'to': 'out-kitchen'},
+                   {'kind': 'transport', 'input': 'ref:r', 'action': 'play', 'source': url})
+        radio = next(id for id, one in self.state()['inputs'].items() if one['name'] == 'Synthetic radio')
+        for hours, state in ((11, 'playing'), (2, 'paused')):
+            self.now += hours * 3600
+            self.assertEqual(self.state()['inputs'][radio]['state'], state)
+        self.assertEqual((self.between(radio)['state'], self.between(radio)['reason']), ('waiting', 'unreachable'))
+        self.ask('transport', {'input': radio, 'action': 'play'})
+        self.now += 5
+        self.engine.pretend('out-kitchen', available=True)
+        self.assertEqual((self.state()['inputs'][radio]['state'], self.between(radio)['state']), ('playing', 'playing'))
+        self.assertLess(self.state()['inputs'][radio]['player']['track']['positionMs'], 1000)  # From now, not from the tap.
+        self.engine.pretend('out-kitchen', other_app=True)
+        self.assertEqual(self.ask('transport', {'input': radio, 'action': 'play', 'source': url})['code'], 'output_in_use')
+
+    def test_each_volume_is_remembered(self):
+        self.apply({'kind': 'createGroup', 'name': 'Synthetic floor', 'outputs': ['out-kitchen', 'out-living']})
+        group = next(iter(self.state()['groups']))
+        volumes = lambda: [self.state()['outputs'][one]['volume'] for one in ('out-kitchen', 'out-living')]
+        for id, percent, expected in (('out-kitchen', 40, [40, 25]), ('out-living', 20, [40, 20]), (group, 60, [60, 30]), (group, 0, [0, 0]), ('out-kitchen', 10, [10, 0]), (group, 45, [15, 45]), (group, 0, [0, 0]), (group, 45, [15, 45])):
+            self.ask('output', {'id': id, 'percent': percent})
+            self.assertEqual(volumes(), expected, (id, percent))
+
+    def test_a_single_file_and_a_restart(self):
+        self.apply(play(source='t1'))
+        player = next(id for id, one in self.state()['inputs'].items() if one['player'])
+        self.ask('transport', {'input': player, 'action': 'repeat', 'mode': 'all'})
+        self.ask('transport', {'input': player, 'action': 'next'})
+        self.assertEqual(self.state()['inputs'][player]['state'], 'stopped')
+        self.engine.restart()
+        self.assertEqual(self.state()['inputs'][player]['player']['modes']['repeat'], 'off')
+
+    def test_addresses_are_in_the_log(self):
+        id = self.ask('allow_address', {'host': 'nas.example.invalid'})['id']
+        self.ask('remove_address', {'id': id})
+        self.assertEqual([(one['operation'], one['changes'][0]['id']) for one in self.ask('log', {})['entries'][:2]], [('remove_address', id), ('allow_address', id)])
 
     def test_a_google_group(self):
         line = next(id for id, one in self.state()['inputs'].items() if not one['player'])
@@ -670,6 +787,57 @@ class Wire(unittest.TestCase):
         port = self.begin()
         headers = {'Host': f'evil.example.invalid:{port}', 'Origin': f'http://evil.example.invalid:{port}'}
         self.assertEqual(self.http('POST', '/v1/router/apply', {'changes': [play()]}, headers)[0].status, 403)
+
+    def test_a_wrong_message_ends_the_connection(self):
+        self.begin()
+        good = {'type': 'request', 'id': 1, 'op': 'router.state', 'body': {}}
+        for bad in ({**good, 'extra': 1}, {**good, 'timeoutMs': 0}, {'type': 'watchAck'}, {'type': 'watchAck', 'sequence': 1, 'x': 1}, {'type': 'later'}):
+            client = self.connect()
+            client.send(bad)
+            with self.assertRaises((EOFError, OSError, AssertionError), msg=bad):
+                client.read()
+        client = self.connect()
+        for id, op in enumerate(('state', 'localplayer.watch', 'router.later'), 1):
+            client.send({**good, 'id': id, 'op': op})
+            self.assertEqual(client.read()['error']['code'], 'unsupported_operation')
+
+    def test_a_long_message_is_named(self):
+        self.begin()
+        client = self.connect()
+        client.send({'type': 'request', 'id': 1, 'op': 'router.apply', 'body': {'changes': [], 'x': 'x' * 9000}})
+        self.assertEqual(client.file.read(4), b'\x88\x02' + struct.pack('!H', 1009))
+
+    def test_a_silent_connection_holds_up_nobody(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pem = Path(folder) / 'synthetic.pem'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2', '-subj', '/CN=synthetic',
+                            '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', folder + '/key', '-out', folder + '/cert'], check=True, capture_output=True)
+            pem.write_text((Path(folder) / 'cert').read_text() + (Path(folder) / 'key').read_text())
+            port = self.begin(certificate=str(pem))
+            silent = socket.create_connection(('127.0.0.1', port), timeout=5)
+            self.addCleanup(silent.close)
+            context = ssl.create_default_context(cafile=str(pem))
+            connection = http.client.HTTPSConnection('127.0.0.1', port, timeout=5, context=context)
+            self.addCleanup(connection.close)
+            connection.request('GET', '/v1/router/state')
+            self.assertEqual(connection.getresponse().status, 200)
+
+    def test_hidden_files_stay_hidden(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ('index.html', '.env', '.git/config'):
+                (Path(folder) / name).parent.mkdir(exist_ok=True)
+                (Path(folder) / name).write_text('{}')
+            self.begin(page=folder)
+            for path, status in (('/', 200), ('/.env', 404), ('/.git/config', 404)):
+                self.assertEqual(self.http('GET', path)[0].status, status, path)
+            self.assertEqual(self.http('GET', '/', headers={'Sec-Fetch-Site': 'cross-site'})[0].status, 404)
+
+    def test_a_refusal_for_now_says_when_to_come_again(self):
+        self.begin()
+        for code in ('rate_limited', 'unavailable'):
+            self.http('POST', '/fake/fail', {'code': code})
+            self.assertEqual(self.http('GET', '/v1/router/state')[0].getheader('Retry-After'), '1')
+        self.assertEqual(self.http('POST', '/fake/pretend', {'id': 'out-kitchen', 'volume': 'loud'})[0].status, 400)
 
     def test_state_comes_in_pages(self):
         self.begin('crowded')

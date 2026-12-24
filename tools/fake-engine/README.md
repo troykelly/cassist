@@ -40,6 +40,15 @@ Send these with `POST` and a JSON body. They are not part of the API.
 
 To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. A crossfade begins when the new sound plays; until then, the old one stays. Pause and Stop by room follow the table in section 3 of the API text; nothing is slow here, so there is never a waiting `play`.
 
+## Where it is not like the engine
+
+- It checks no token: any one is a client of its own, and several connections with the same one are allowed. Without `--need-pairing`, `/v1/app` also takes a client without `Authorization` and one with `Origin`. So a forgotten token shows only at a real engine.
+- Its 401 is not the closed form of [the app protocol](../../api/app-wire/README.md).
+- Nothing is ever in `preparing`, and nothing is slow.
+- Not there yet: the setup of Cassist (section 12) and the way for browsers that is being decided.
+
+A wrong message ends the connection, as at the engine; a message of more than 8 KiB does it with 1009. It serves no file or folder whose name begins with a dot.
+
 ## Tests
 
 ```sh
