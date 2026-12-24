@@ -521,3 +521,124 @@ async fn only_a_paired_browser_may_go_on_with_its_connection() {
         assert!(!ask(path, &cookie, body).await.may_stay, "{path} {body}");
     }
 }
+
+/// The text of the API and this code can not drift apart unnoticed.
+mod contract {
+    use super::*;
+
+    fn text(json: &str) -> Value {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn operations() -> Value {
+        text(include_str!("../../../../api/router/operations.json"))
+    }
+
+    fn examples() -> Value {
+        text(include_str!("../../../../api/router/examples.json"))
+    }
+
+    #[test]
+    fn every_refusal_has_the_status_and_the_sentences_of_the_text() {
+        let errors = &operations()["errors"];
+        let refusals = [
+            (Refusal::Invalid, "invalid_request"),
+            (Refusal::UnknownField(None), "unknown_field"),
+            (Refusal::Forbidden, "forbidden"),
+            (Refusal::CodeNotValid, "code_not_valid"),
+            (Refusal::WouldShrink, "right_would_shrink"),
+            (Refusal::NoPlace, "no_place"),
+            (Refusal::NotSaved, "not_saved"),
+            (Refusal::NotFound, "not_found"),
+            (Refusal::TooLarge, "too_large"),
+            (Refusal::TooMany, "rate_limited"),
+            (Refusal::Unavailable, "unavailable"),
+        ];
+        for (refusal, code) in refusals {
+            let answer = Answer::from(refusal);
+            let body: Value = serde_json::from_slice(&answer.body).unwrap();
+            let said = &errors[code];
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["status"], said["status"], "{code}");
+            assert!(answer.status.starts_with(&said["status"].to_string()));
+            assert_eq!(body["error"]["message"], said["message"], "{code}");
+            assert_eq!(body["error"]["next"], said["next"], "{code}");
+        }
+    }
+
+    #[test]
+    fn the_examples_of_the_text_mean_here_what_it_says() {
+        let fixture = Fixture::new();
+        let service = fixture.start().unwrap();
+        let page = Page::new(&service);
+        let examples = examples();
+        let mut seen = 0;
+        for name in ["pair", "session", "leave"] {
+            let path = format!("/v1/browser/{name}");
+            let requests = &examples["browser"][name]["request"];
+            for example in requests["valid"].as_array().unwrap() {
+                let answer = page.send(&path, "", &example["body"].to_string());
+                // Well formed. No code waits, so none can be valid.
+                let expected = if name == "pair" { 403 } else { 200 };
+                assert_eq!(status(&answer), expected, "{example}");
+                if name == "pair" {
+                    assert_eq!(body(&answer)["error"]["code"], "code_not_valid");
+                }
+                seen += 1;
+            }
+            for example in requests["invalid"].as_array().unwrap() {
+                assert_eq!(example["rule"], "schema", "a new kind of example");
+                let answer = page.send(&path, "", &example["body"].to_string());
+                assert_eq!(status(&answer), 400, "{example}");
+                seen += 1;
+            }
+        }
+        assert!(seen >= 8, "{seen}");
+    }
+
+    #[test]
+    fn the_lengths_of_the_text_are_those_of_the_code() {
+        let fixture = Fixture::new();
+        let service = fixture.start().unwrap();
+        let page = Page::new(&service);
+        let fields = &operations()["browser"]["pair"]["request"]["properties"];
+        // 42 letters and one of those that leave no bit over, and nothing behind it.
+        let pattern = fields["retryNonce"]["pattern"].as_str().unwrap();
+        let rest = pattern.strip_prefix("^[A-Za-z0-9_-]{42}[").unwrap();
+        let last = rest.strip_suffix(r"](?![\s\S])").unwrap();
+        let status_of = |nonce: &str| {
+            let request = json!({"code": "2222-2222", "retryNonce": nonce});
+            let answer = page.send("/v1/browser/pair", "", &request.to_string());
+            status(&answer)
+        };
+        let start = "A".repeat(42);
+        // The authority counts tries, so each of these is only sent once.
+        for byte in b' '..=b'~' {
+            let end = char::from(byte);
+            let taken = Secret::parse(&format!("{start}{end}")).is_ok();
+            assert_eq!(taken, last.contains(end), "{end:?}");
+        }
+        for count in 0..=255 {
+            let nonce = URL_SAFE_NO_PAD.encode([count; 32]);
+            assert!(nonce.len() == 43 && last.contains(&nonce[42..]));
+        }
+        assert_eq!(status_of(&format!("{start}A")), 403);
+        for wrong in [start.clone(), format!("{start}AA"), format!("{start}B")] {
+            assert_eq!(status_of(&wrong), 400, "{wrong}");
+        }
+
+        // As much as a client may send, and more: a wrong code, never a wrong request.
+        let most = fields["code"]["maxLength"].as_u64().unwrap() as usize;
+        for length in [most, most + 1, 1_000] {
+            let answer = page.pair(&"2".repeat(length), 1, "");
+            assert_eq!(body(&answer)["error"]["code"], "code_not_valid");
+        }
+
+        // These stand only in sentences. Once they are fields there, read them.
+        assert_eq!(crate::lan::CODE_TRIES_PER_SECOND, 32);
+        assert_eq!(crate::lan::CODE_TRIES_PER_ADDRESS, 4);
+        assert_eq!(crate::lan::GRANT_SECS, 300);
+        let long = Introduction::new(&"n".repeat(500), None);
+        assert_eq!(long.name().len(), 128);
+    }
+}

@@ -181,7 +181,8 @@ impl From<Refusal> for Answer {
                 "409 Conflict",
                 "no_place",
                 "No more devices can be paired.",
-                "Remove one that is not used any more, then try the same code again.",
+                "Remove one that is not used any more, in the settings or at the computer Cassist \
+                 runs on. Then try the same code again, within its 5 minutes.",
             ),
             Refusal::NotSaved => (
                 "507 Insufficient Storage",
@@ -192,14 +193,14 @@ impl From<Refusal> for Answer {
             Refusal::NotFound => (
                 "404 Not Found",
                 "not_found",
-                "There is nothing at this path.",
-                "Compare it with the description of the API.",
+                "There is nothing with this id.",
+                "Read state again and use an id from there.",
             ),
             Refusal::TooLarge => (
                 "413 Content Too Large",
                 "too_large",
                 "This request is too large.",
-                "Send less at a time.",
+                "Send fewer changes at a time.",
             ),
             Refusal::TooMany => (
                 "429 Too Many Requests",

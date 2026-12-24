@@ -93,6 +93,12 @@ A browser that is paired already and enters a new code gets a new pairing, and i
 
 The page for administrators in Home Assistant uses `access` and `issue_access_code`. It never ends a code that was made at this computer or by that page, only one that a device made.
 
+A device with the right to set up can make a code too (`issue_device_code`), for a browser or for a client. That is checked in the step that makes it. The code never gives that right on, and ends with its maker: when it is removed, or its pairing ends. Only one code waits then. A new one of the same device ends its own; if somebody else's waits, there is none; and a code that is made at this computer, or by the page in Home Assistant, always goes first and ends it. So a stolen device can not keep the owner out. No network path offers this yet.
+
+### Removed, but not saved
+
+A removed controller has no access from that moment. If its removal is not on the disk, a restart would bring it back, so `removed_controllers` lists it until a save without it is complete. It is kept only in memory. A browser that leaves (`POST /v1/browser/leave`) is told `saved` only if the directory was also found again by its path; asked again, it saves again.
+
 ### Locks and slow disks
 
 Lock order: the store lock, then the authority lock. Each snapshot is taken with both held, and only the store lock is held during disk I/O, so an older snapshot is never saved after a newer one. The store's methods block, so call them from a thread that may wait, never from an async, render or output thread. If the disk hangs, authentication, expiry, replay of a receipt, other grants and playback continue. New player pairings wait. A revocation takes effect and closes sockets at once, but its result waits. Limit how many calls may wait.

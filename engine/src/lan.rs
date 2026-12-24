@@ -533,6 +533,11 @@ pub struct Introduction {
 }
 
 impl Introduction {
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Never refuses a name, because that could use up a code: it takes out what could
     /// break a line or reorder what the owner sees, and cuts it at a whole character.
     pub fn new(name: &str, claims: Option<Claim>) -> Self {
