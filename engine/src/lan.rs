@@ -1866,7 +1866,7 @@ mod durable {
             return Err(StoreError(Failure::ClockAhead));
         }
         if stored > latest
-            || (now >= CLOCK_WAS_SET && stored > now.saturating_add(MAX_CLOCK_BEHIND_SECS))
+            || (now >= crate::BUILT && stored > now.saturating_add(MAX_CLOCK_BEHIND_SECS))
         {
             return Err(StoreError(Failure::StoredClockAhead));
         }

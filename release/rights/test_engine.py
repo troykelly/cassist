@@ -47,9 +47,10 @@ class ProductionTargetsTests(unittest.TestCase):
             {"kind": "lib", "name": "cassist_engine", "path": "engine/src/lib.rs"},
             {"kind": "bin", "name": "cassist-engine", "path": "engine/src/main.rs"},
         ])
-        for targets in ([], [lib], [foreground], [lib, foreground, foreground], [lib, foreground, lib],
+        example = dict(foreground, kind=["example"], name="osc", src_path=str(root / "engine/examples/osc.rs"))
+        self.assertEqual(validate(foreground, example, lib), validate(foreground, lib))
+        for targets in ([], [lib], [foreground], [lib, example], [lib, foreground, foreground], [lib, foreground, lib],
                         [lib, foreground, dict(foreground, name="helper")],
-                        [lib, foreground, dict(foreground, kind=["example"])],
                         [lib, foreground, dict(foreground, kind=["custom-build"])],
                         [lib, foreground, dict(lib, kind=["proc-macro"])],
                         [lib, dict(foreground, name="unreviewed")],
@@ -64,8 +65,47 @@ class ProductionTargetsTests(unittest.TestCase):
             with self.subTest(targets=targets), self.assertRaises(Invalid):
                 validate(*targets)
 
+    def test_only_the_named_packages_of_our_own_are_accepted(self):
+        root = Path("/repository")
+
+        def package(name, folder, **changes):
+            lib = {"kind": ["lib"], "crate_types": ["lib"], "src_path": f"{root}/{folder}/src/lib.rs"}
+            return dict({"name": name, "version": "0.0.0", "id": name, "source": None, "license": "Apache-2.0",
+                         "manifest_path": f"{root}/{folder}/Cargo.toml", "targets": [lib]}, **changes)
+
+        def own(*packages):
+            return engine.own_packages(root, {p["name"] + "@0.0.0": p for p in packages}, [p["id"] for p in packages])
+
+        main = package("cassist-engine", "engine")
+        name, folder = "cassist-raw-ethernet", "engine/raw-ethernet"
+        raw = package(name, folder)
+        lib = raw["targets"][0]
+        test = {"kind": ["test"], "crate_types": ["bin"], "src_path": f"{root}/{folder}/tests/real.rs"}
+        self.assertEqual(own(main), ("cassist-engine@0.0.0", {}))
+        self.assertEqual(own(main, raw), ("cassist-engine@0.0.0", {f"{name}@0.0.0": folder}))
+        self.assertEqual(own(main, dict(raw, targets=[lib, test])), own(main, raw))
+        for packages in ((), (raw,), (main, package("another", "engine/another")), (main, raw, package("third", "third")),
+                         (dict(main, license="MIT"),), (dict(main, manifest_path="/other/engine/Cargo.toml"),),
+                         (main, dict(raw, license="MIT")), (main, dict(raw, source=engine.SOURCE)),
+                         (main, package(name, "engine/elsewhere")), (main, dict(raw, targets=[])),
+                         (main, dict(raw, targets=[lib, dict(lib, kind=["custom-build"], crate_types=["bin"])])),
+                         (main, dict(raw, targets=[dict(lib, kind=["proc-macro"], crate_types=["proc-macro"])])),
+                         (main, dict(raw, targets=[dict(lib, src_path=f"{root}/{folder}/src/other.rs")]))):
+            with self.subTest(packages=packages), self.assertRaises(Invalid):
+                own(*packages)
+        with self.assertRaises(Invalid):  # a member that the metadata does not describe
+            engine.own_packages(root, {"cassist-engine@0.0.0": main}, ["cassist-engine", name])
+
 
 class TreeTests(unittest.TestCase):
+    def test_lists_every_package_of_a_plain_tree_and_refuses_what_it_does_not_know(self):
+        packages = {"cassist-engine@0.0.0": {}, "derive@1.0.0": {}, "tool@2.0.0": {}}
+        text = "cassist-engine v0.0.0 (/repository/engine)\nderive v1.0.0 (proc-macro)\n\ntool v2.0.0\ntool v2.0.0 (*)\n"
+        self.assertEqual(engine.listed_packages(text, packages), packages.keys())
+        for wrong in ("", "\n", "other v1.0.0\n", "tool v3.0.0\n", "tool 2.0.0\n", "[dev-dependencies]\n", "tool v2.0.0 extra\n"):
+            with self.subTest(text=wrong), self.assertRaises(Invalid):
+                engine.listed_packages(wrong, packages)
+
     def test_target_and_build_feature_context_and_proc_macro(self):
         packages = {name + "@1.0.0": {"targets": [{"kind": ["lib"]}]}
                     for name in ("root", "a", "b", "derive", "helper")}
@@ -271,6 +311,8 @@ class ArchiveTests(unittest.TestCase):
                 "ropus@0.14.0": (b"2017 Google Inc.", b"2013, Koen Vos", b"2024 Arm Limited"),
                 "str0m@0.26.0": (b"The WebRTC project authors", b"2021 WebRTC.rs", b"Additional IP Rights Grant"),
                 "crypto-bigint@0.7.12": b"University of California", "der@0.8.3": b"The humantime Developers", "rsa@0.10.0": b"The Go Authors",
+                "jiff@1.1.1": (b"Rich Felker", b"2024 Adam Shaw"),
+                "jiff-core@1.1.1": (b"2022 Cassio Neri", b"2022 Lorenz Schneider", b"Permission is hereby granted"),
                 "crypto-primes@0.7.2": (b"uutils developers", b"Rich Felker", b"Sun Microsystems")}
         self.assertEqual(set(engine.ADDED_TEXTS), set(said))
         for key, entry in engine.ADDED_TEXTS.items():
@@ -290,25 +332,26 @@ class ArchiveTests(unittest.TestCase):
                     with self.assertRaises(Invalid):
                         engine.added_texts(key, checksum, notices, vcs, reader)
 
-    def test_lan_alternative_is_scoped_to_exact_memchr_mit_text(self):
-        key, digest, expression = engine.MEMCHR_MIT
-        notices = {name: b"synthetic notice" for name in ("COPYING", "LICENSE-MIT", "UNLICENSE")}
-        row = {"sha256": digest, "declared": expression, "notices": sorted(notices),
-               "selected_texts": {"MIT": "LICENSE-MIT"}}
+    def test_unlicense_alternative_is_scoped_to_exact_pins_and_mit_text(self):
+        expression = "Unlicense OR MIT"
+        for key, digest in engine.UNLICENSE_MIT.items():
+            notices = {name: b"synthetic notice" for name in ("COPYING", "LICENSE-MIT", "UNLICENSE")}
+            row = {"sha256": digest, "declared": expression, "notices": sorted(notices),
+                   "selected_texts": {"MIT": "LICENSE-MIT"}}
 
-        def select(k, d, r, n):
-            package = {"license": r["declared"]}
-            return selected_notices(k, package, d, package, n, n, {k: r})
+            def select(k, d, r, n):
+                package = {"license": r["declared"]}
+                return selected_notices(k, package, d, package, n, n, {k: r})
 
-        self.assertIs(select(key, digest, row, notices), row)
-        for k, d, r, n in (("another@2.8.4", digest, row, notices),
-                           (key, "0" * 64, dict(row, sha256="0" * 64), notices),
-                           (key, digest, dict(row, declared="MIT OR Unlicense"), notices),
-                           (key, digest, dict(row, selected_texts={"Unlicense": "UNLICENSE"}), notices),
-                           (key, digest, dict(row, selected_texts={"MIT": "UNLICENSE"}), notices),
-                           (key, digest, dict(row, notices=["LICENSE-MIT"]), {"LICENSE-MIT": b"fixture"})):
-            with self.subTest(key=k, row=r), self.assertRaises(Invalid):
-                select(k, d, r, n)
+            self.assertIs(select(key, digest, row, notices), row)
+            for k, d, r, n in (("another@1.0.0", digest, row, notices),
+                               (key, "0" * 64, dict(row, sha256="0" * 64), notices),
+                               (key, digest, dict(row, declared="MIT OR Unlicense"), notices),
+                               (key, digest, dict(row, selected_texts={"Unlicense": "UNLICENSE"}), notices),
+                               (key, digest, dict(row, selected_texts={"MIT": "UNLICENSE"}), notices),
+                               (key, digest, dict(row, notices=["LICENSE-MIT"]), {"LICENSE-MIT": b"fixture"})):
+                with self.subTest(key=k, row=r), self.assertRaises(Invalid):
+                    select(k, d, r, n)
 
     def test_asn_upstream_requires_exact_source_vcs_and_both_texts(self):
         manifest = {"repository": engine.ASN_IMPL_REPO, "license": "MIT/Apache-2.0"}

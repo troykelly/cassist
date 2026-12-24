@@ -64,5 +64,8 @@ another device, from a media service, or from a billing system.
 The public policy must explain the retention periods or criteria for each kind
 of information Aperim Pty Ltd keeps, how users can request access, correction or
 deletion where applicable, and which records may have to be retained and why.
+For the planned sign-in to the customer portal the design is: the record of a sign-in
+holds an identifier of the account and no name or e-mail address. It ends after one day at
+most, or at once when the person signs out, and is deleted within one more day.
 It must identify the verified request channel and the applicable deletion paths.
 This draft does not provide those paths or state that deletion is available.

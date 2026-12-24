@@ -24,6 +24,9 @@ TARGETS = {
 }
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 ROOT = "cassist-engine"
+# The other packages of our own that the engine may use, and their folders. They are under its licence.
+# Folders must be below engine/: require_clean looks for ignored files only there.
+OWN = {"cassist-raw-ethernet": "engine/raw-ethernet"}
 PRODUCTION_TARGETS = {
     "lib": ("cassist_engine", "engine/src/lib.rs"),
     "bin": (ROOT, "engine/src/main.rs"),
@@ -70,8 +73,11 @@ COMPOUND_SELECTIONS = {
     "Apache-2.0 AND ISC": {("Apache-2.0", "ISC")},
     "(MIT OR Apache-2.0) AND Unicode-3.0": {("MIT", "Unicode-3.0"), ("Apache-2.0", "Unicode-3.0")},
 }
-MEMCHR_MIT = ("memchr@2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
-              "Unlicense OR MIT")
+UNLICENSE_MIT = {  # exact archives that declare "Unlicense OR MIT"
+    "jiff@1.1.1": "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec",
+    "jiff-core@1.1.1": "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c",
+    "memchr@2.8.4": "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
+}
 ASN_IMPL = "asn1-rs-impl@0.2.0"
 ASN_IMPL_SHA256 = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
 ASN_IMPL_VCS = "a20e5f7319c896737ad0f2557037817b91ad854f"
@@ -144,6 +150,30 @@ ADDED_TEXTS = {
             "opus.c-lines-1-27": ("ropus-0.14.0/opus.c-lines-1-27",
                 "397d7a719277d56e00afda22aa73fb0f96b1a6ca77b79359ceed89b99f5a0879",
                 "https://github.com/xiph/opus", "788cc89ce4f2c42025d8c70ec1b4457dc89cd50f", "src/opus.c"),
+        }},
+    "jiff@1.1.1": {
+        "archive": "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec",
+        "vcs": {"git": {"sha1": "eaac039b8afb99d2a774661e63bc4ffac53f27a4"}, "path_in_vcs": "crates/jiff"},
+        "reason": "src/util/libm.rs comes from libm. Rounding in src/span.rs follows temporal-polyfill.",
+        "texts": {
+            "LICENSE-libm": ("rust-std-1.100.0/libm",
+                "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7",
+                "https://github.com/rust-lang/compiler-builtins", "a4c748f72a1dce652cc3e41c3a8425731bd1519a", "libm/LICENSE.txt"),
+            "LICENSE-temporal-polyfill": ("temporal-polyfill/LICENSE",
+                "cfc9b4163a202ffe37c834e7d63bd455f78809868549457da5f0db75f3f2c98e",
+                "https://github.com/fullcalendar/temporal-polyfill", "bc1baf3875392ecd8522d40e7eecb55fa582808c", "LICENSE"),
+        }},
+    "jiff-core@1.1.1": {
+        "archive": "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c",
+        "vcs": {"git": {"sha1": "eaac039b8afb99d2a774661e63bc4ffac53f27a4"}, "path_in_vcs": "crates/jiff-core"},
+        "reason": "src/civil/date.rs has two functions of Neri and Schneider. The package names their file, not its terms.",
+        "texts": {
+            "LICENSE-Neri-Schneider": ("neri-schneider/MIT.txt",
+                "da21aa64600bb02dc0f44871042cc5c0f6855dba659997dea98edfe266697553",
+                "https://github.com/cassioneri/eaf", "684d3cc32d14eee371d0abe4f683d6d6a49ed5c1", "LICENSES/MIT.txt"),
+            "neri_schneider.hpp-lines-1-3": ("neri-schneider/neri_schneider.hpp-lines-1-3",
+                "5c41979b95b0faaf6e11224319b2069bb9aae46fafb4e802f38526cf104949f0",
+                "https://github.com/cassioneri/eaf", "684d3cc32d14eee371d0abe4f683d6d6a49ed5c1", "algorithms/neri_schneider.hpp"),
         }},
     "rsa@0.10.0": {
         "archive": "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699",
@@ -281,6 +311,17 @@ def parse_tree(text, packages, root_key):
         stack.append(unit)
     require(bool(units), "empty Cargo tree")
     return sorted(units), sorted(edges)
+
+
+def listed_packages(text, packages):
+    """The packages in a Cargo tree without branches, one on each line."""
+    found = set()
+    for line in filter(None, text.splitlines()):
+        row = re.fullmatch(r"(\S+) v(\S+)(?: \([^\n]*\))*", line)
+        require(row is not None and f"{row[1]}@{row[2]}" in packages, "unexpected Cargo tree row")
+        found.add(f"{row[1]}@{row[2]}")
+    require(bool(found), "empty Cargo tree")
+    return found
 
 
 def active_platform(predicate, triple, cfg):
@@ -521,10 +562,10 @@ def selected_notices(key, package, checksum, manifest, notices, files, policy):
         require((key, checksum, declared, row["selected_texts"]) == (*WIDE_ZLIB[:3], {"Zlib": WIDE_ZLIB[3]}),
                 "wide requires the exact Zlib selection, the only text that it has")
         valid = {("Zlib",)}
-    elif (key, checksum, declared) == MEMCHR_MIT:
+    elif declared == "Unlicense OR MIT" and UNLICENSE_MIT.get(key) == checksum:
         require(row["selected_texts"] == {"MIT": "LICENSE-MIT"} and
                 {"COPYING", "LICENSE-MIT", "UNLICENSE"} <= notices.keys(),
-                "memchr requires the exact MIT selection and packaged alternatives")
+                f"the exact MIT selection and the packaged alternatives are required: {key}")
         valid = {("MIT",)}
     if valid is None:
         require(all(a in SELECTABLE for a in alternatives), f"unsupported license expression: {key}")
@@ -666,7 +707,7 @@ def production_targets(root, package):
     seen = set()
     for item in package["targets"]:
         kind = tuple(item["kind"])
-        if kind in (("test",), ("bench",)):
+        if kind in (("test",), ("bench",), ("example",)):  # `cargo build` leaves these out
             continue
         require(len(kind) == 1 and kind[0] in PRODUCTION_TARGETS and kind[0] not in seen,
                 "unsupported engine artifact kind or duplicate production target")
@@ -678,6 +719,27 @@ def production_targets(root, package):
     require(seen == PRODUCTION_TARGETS.keys(), "missing required engine production target")
     return [{"kind": kind, "name": name, "path": source}
             for kind, (name, source) in PRODUCTION_TARGETS.items()]
+
+
+def own_packages(root, packages, members):
+    """The engine, and the workspace's other packages with their folders. Refuses any that OWN does not name."""
+    names = {key: package["name"] for key, package in packages.items() if package["id"] in members}
+    require(len(names) == len(members) == len(set(names.values())) and ROOT in names.values() and
+            set(names.values()) <= {ROOT, *OWN}, "unexpected workspace membership")
+    folders = {}
+    for key, name in names.items():
+        package, folder = packages[key], OWN.get(name, "engine")
+        require(package["source"] is None and package["license"] == "Apache-2.0" and
+                Path(package["manifest_path"]) == root / folder / "Cargo.toml", f"unexpected licence or source: {key}")
+        if name == ROOT:
+            root_key = key
+            continue
+        # No build script and nothing else that runs while building; tests do not ship.
+        targets = [item for item in package["targets"] if item["kind"] != ["test"]]
+        require([(item["kind"], item["crate_types"], item["src_path"]) for item in targets] ==
+                [(["lib"], ["lib"], str(root / folder / "src/lib.rs"))], f"unexpected targets: {key}")
+        folders[key] = folder
+    return root_key, folders
 
 
 def generate(root, commit, target, cargo_home):
@@ -722,23 +784,24 @@ def collect(root, commit, target, cargo_home):
     require(metadata["version"] == 1, "unexpected Cargo metadata version")
     packages = {identity(p): p for p in metadata["packages"]}
     require(len(packages) == len(metadata["packages"]), "ambiguous package identity")
-    roots = [identity(p) for p in packages.values() if p["id"] in metadata["workspace_members"]]
-    require(len(roots) == 1 and packages[roots[0]]["name"] == ROOT, "unexpected workspace membership")
-    root_key = roots[0]
-    own = packages[root_key]
-    require(own["source"] is None and Path(own["manifest_path"]) == root / "engine/Cargo.toml"
-            and own["license"] == "Apache-2.0", "unexpected engine license or source")
-    artifacts = production_targets(root, own)
+    root_key, own = own_packages(root, packages, metadata["workspace_members"])
+    artifacts = production_targets(root, packages[root_key])
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    reviewed = set()
+    reviewed, every = set(), set()
     for platform in sorted(TARGETS):
         tree = run(root, "cargo", "tree", *flags, "-p", ROOT, "--target", platform, "-e", "normal,build",
                    "--charset", "ascii", "--color", "never", "--no-dedupe", "--format", "{p}|{f}")
         platform_units, platform_edges = parse_tree(tree, packages, root_key)
         corroborate_edges(platform_edges, packages, nodes, platform, host, cfgs)
-        reviewed.update(u[0] for u in platform_units if u[0] != root_key)
+        reviewed.update(u[0] for u in platform_units if u[0] != root_key and u[0] not in own)
         if platform == target:
             units, edges = platform_units, platform_edges
+        every |= listed_packages(run(root, "cargo", "tree", *flags, "--workspace", "--target", platform, "-e", "normal,build,dev",
+                                     "--color", "never", "--prefix", "none", "--format", "{p}"), packages)
+    # Only tests, benches, examples or a package of our own that is not used yet need these. They are
+    # checked like the others, but are in neither the SBOM nor the notices, because they do not ship.
+    unshipped = every - reviewed - own.keys() - {root_key}
+    reviewed |= unshipped
     lock_bytes = committed_input(root, commit, "Cargo.lock")
     lock = tomllib.loads(lock_bytes.decode())
     require(lock["version"] == 4, "unsupported Cargo lock format")
@@ -754,18 +817,23 @@ def collect(root, commit, target, cargo_home):
                 policy["crates"][key]["sha256"] == locked[key]["checksum"], f"unlocked or changed union crate: {key}")
     components, texts = [], {}
     own_license = committed_input(root, commit, "LICENSES/Apache-2.0.txt")
-    for name in ("Cargo.toml", "engine/Cargo.toml"):
+    for name in ("Cargo.toml", "engine/Cargo.toml", *(f"{folder}/{name}" for folder in own.values()
+                                                     for name in ("Cargo.toml", "src/lib.rs"))):
         committed_input(root, commit, name)
     for artifact in artifacts:
         committed_input(root, commit, artifact["path"])
     for key in sorted({u[0] for u in units}):
         require(key in locked, f"package not in lock: {key}")
-        if key == root_key:
+        if key == root_key or key in own:
+            require(not {"source", "checksum"} & set(locked[key]), f"not our own package: {key}")
             continue
         component, notices = verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry",
                                          lambda name: committed_input(root, commit, name))
         components.append(component)
         texts[key] = notices
+    for key in sorted(unshipped):
+        verify_crate(packages[key], locked[key], policy["crates"], cargo_home / "registry",
+                     lambda name: committed_input(root, commit, name))
     def unit(u):
         return {"package": u[0], "role": u[1], "features": list(u[2])}
     sbom = {"schema": 3, "scope": "rust-library-and-foreground-source-closure", "commit": commit,
@@ -776,6 +844,8 @@ def collect(root, commit, target, cargo_home):
                      "build": ["cargo", "build", *flags, "--workspace", "--release", "--target", target],
                      "artifact_kind": "library-and-foreground-binary", "production_targets": artifacts,
                      "release_rights": "blocked", "root": root_key, "root_license": "Apache-2.0",
+                     "own_packages": [{"id": key, "path": folder, "license": "Apache-2.0"} for key, folder in sorted(own.items())
+                                      if any(u[0] == key for u in units)],
                      "components": components, "units": [unit(u) for u in units],
                      "edges": [{"from": unit(a), "to": unit(b), "kind": k} for a, b, k in edges],
                      "limits": ["No linked executable, native/system libraries, toolchain runtime, container or other packaging clearance.",
