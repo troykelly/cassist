@@ -14,6 +14,8 @@ hmac = "=0.12.1"
 httparse = "=1.10.1"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+# Names on the network must be composed Unicode (RFC 6762, section 16). `idna` has it already.
+icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 idna = "=1.1.0"
 # The WebSocket codec can trace application payloads. Compile that out.
 log = { version = "=0.4.35", default-features = false, features = ["max_level_off"] }

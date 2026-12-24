@@ -11,6 +11,7 @@ mod wire;
 
 pub use self::core::Direct;
 use self::core::{Core, Link, Outgoing, Place, To};
+use icu_normalizer::ComposingNormalizerBorrowed;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
@@ -30,7 +31,7 @@ const DONT_ROUTE: i32 = 4;
 /// Something this computer offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Service {
-    /// For people, 1 to 63 bytes. If somebody else has it, a number is added.
+    /// For people, 1 to 63 bytes as composed Unicode. If somebody else has it, a number is added.
     pub name: String,
     /// Such as `_rtsp._tcp`.
     pub kind: String,
@@ -133,6 +134,14 @@ fn invalid(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, text)
 }
 
+/// The one form that the network knows for equal text, such as `ü` in place of `u` and two
+/// dots (RFC 6762, section 16).
+fn composed(text: &str) -> String {
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(text)
+        .into_owned()
+}
+
 fn label(text: &str) -> bool {
     (1..=63).contains(&text.len()) && !text.chars().any(char::is_control)
 }
@@ -228,7 +237,8 @@ impl DnsSd {
         *self.direct.borrow()
     }
 
-    pub fn advertise(&self, service: Service) -> io::Result<Advert> {
+    pub fn advertise(&self, mut service: Service) -> io::Result<Advert> {
+        service.name = composed(&service.name);
         if !label(&service.name)
             || !kind_is_valid(&service.kind)
             || !service.subtypes.iter().all(|s| label(s))
@@ -679,6 +689,26 @@ mod tests {
         assert_eq!(find(9), Some(("eth1".into(), 25)));
         assert_eq!(find(200), Some(("eth0".into(), 24)));
         assert_eq!(find_route(table, Ipv4Addr::new(198, 51, 100, 1)), None);
+    }
+
+    #[test]
+    fn equal_text_gets_one_form() {
+        assert_eq!(composed("Ku\u{308}che"), "K\u{fc}che");
+        assert_eq!(composed("\u{1112}\u{1161}\u{11ab}"), "\u{d55c}");
+        // These only look alike, so they stay as they are.
+        assert_eq!(composed("\u{fb01}x 2\u{b2}"), "\u{fb01}x 2\u{b2}");
+        // The length counts afterwards: 63 bytes here, and 93 before.
+        let service = |name: String| Service {
+            name,
+            kind: "_x._tcp".into(),
+            subtypes: Vec::new(),
+            port: 1,
+            txt: Vec::new(),
+        };
+        let dns = DnsSd::start("cassist-test").unwrap();
+        let long = "u\u{308}".repeat(31);
+        assert!(dns.advertise(service(format!("{long}x"))).is_ok());
+        assert!(dns.advertise(service(format!("{long}xx"))).is_err());
     }
 
     #[test]
