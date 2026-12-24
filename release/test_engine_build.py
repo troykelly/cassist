@@ -148,9 +148,9 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(copyright_lines([b"\0" + text, text + b"\xff"]), b"")
 
     def test_builds_only_what_is_locked_and_fetched(self):
-        self.assertIn("link-arg=-Bs", build_command(ARM64, "d", "m", "s"))
-        command = build_command("t", "d", "m", "s")
-        self.assertEqual(command[:4], ["cargo", "rustc", "--locked", "--offline"])
+        self.assertIn("link-arg=-Bs", build_command(ARM64, "d", "m", "s", 5))
+        command = build_command("t", "d", "m", "s", 5)
+        self.assertEqual(command[:6], ["env", "CASSIST_BUILT=5", "cargo", "rustc", "--locked", "--offline"])
         self.assertEqual(command[-3:], ["--", "-C", "link-arg=-Wl,-Map=m"])
 
     def test_refuses_other_notices_of_the_standard_library(self):
@@ -178,12 +178,13 @@ class BuildTests(unittest.TestCase):
         keys = ["adler2@2.0.1", "miniz_oxide@0.9.1", "zune-core@0.5.5", "zune-jpeg@0.5.17"]
         target = "x86_64-unknown-linux-gnu"
 
-        def build(libc="2.36-9+deb12u14", engine=b"\0_start\0", glibc="Name: GLIBC_2.34", text=None):
+        def build(libc="2.36-9+deb12u14", engine=b"\0_start\0", glibc="Name: GLIBC_2.34", text=None, committed="1798000000"):
             sbom = {"target": target, "components": [{"id": key, "license_selected": "MIT"} for key in keys]}
 
             def run(command, **_):
                 if command[0] == "readelf":
                     return subprocess.CompletedProcess(command, 0, stdout=glibc)
+                self.assertEqual(command[:2], ["env", "CASSIST_BUILT=1798000000"])  # the time of the commit
                 program = Path(command[command.index("--target-dir") + 1], target, "release/cassist-engine")
                 program.parent.mkdir(parents=True)
                 program.write_bytes(engine)
@@ -195,7 +196,8 @@ class BuildTests(unittest.TestCase):
                     patch.object(engine_build, "committed_input", lambda root, commit, name: f"{name} of {commit}".encode()), \
                     patch.object(engine_build, "std_notices", return_value=b"std"), \
                     patch.object(engine_build.subprocess, "run", run), patch("builtins.print"), \
-                    patch.object(engine_build.subprocess, "check_output", lambda command, **_: libc if "dpkg" in command[0] else "/"), \
+                    patch.object(engine_build.subprocess, "check_output", lambda command, **_:
+                                 libc if "dpkg" in command[0] else committed if command[0] == "git" else "/"), \
                     patch.object(sys, "argv", ["x", "--commit", "c", "--target", target, "--output", f"{scratch}/out"]), \
                     patch.object(sys, "stderr"):
                 try:
@@ -208,7 +210,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(built.keys(), {"cassist-engine", "install", "LICENSE", "THIRD-PARTY-NOTICES.txt", "rust-sbom.json"})
         self.assertEqual(built["install"], b"tools/private-install/private_install.py of c")
         for change in ({"libc": "2.36-9+deb12u99"}, {"engine": b"\0_start\0zune"}, {"glibc": "Name: GLIBC_2.37"},
-                       {"text": lld_map()[:-9]}):
+                       {"text": lld_map()[:-9]}, {"committed": "99999999999"}):
             with self.subTest(change=str(change)[:60]):
                 self.assertEqual(build(**change), {})
 

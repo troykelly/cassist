@@ -263,6 +263,10 @@ There is no free place for another device: 32 are paired.
 Remove one first. To see them, run: cassist-engine player paired
 ```
 
+While network control runs, `status` also prints the SHA-256 fingerprint of the player's
+certificate, as browsers show it. The player makes a new certificate about every 600 days, and
+the fingerprint changes then. The key stays the same, so paired devices notice nothing.
+
 Keep this computer's address the same, for example with a reservation in your router. If
 it changes, start the player with the new one; with the installer, run
 `lan on --address NEW`. All pairings stay valid, because they belong to the player's key and
