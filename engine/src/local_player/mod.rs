@@ -3,6 +3,7 @@
 //!
 //! See `docs/local-player.md`. Output is not synchronised with any broadcast.
 
+mod announce;
 mod audio;
 mod backup;
 mod capabilities;
@@ -156,6 +157,8 @@ struct LanOptions {
     /// Where the key, the certificate and the pairings are kept.
     state: PathBuf,
     listener: LanListener,
+    /// Tell the network that this player is here. A first step for tests.
+    announce: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -173,6 +176,7 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
     let mut speakers = None;
     let mut copies = None;
     let (mut state, mut lan_address, mut lan_listener) = (None, None, None);
+    let mut announce = false;
     while let Some(name) = args.next() {
         let slot = match name.to_str() {
             Some("--library") => &mut library,
@@ -184,6 +188,10 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             Some("--state") => &mut state,
             Some("--lan-address") => &mut lan_address,
             Some("--lan-listener") => &mut lan_listener,
+            Some("--announce") if !announce => {
+                announce = true;
+                continue;
+            }
             _ => return Err(USAGE),
         };
         let value = args.next().ok_or(USAGE)?;
@@ -216,7 +224,7 @@ fn serve_options(mut args: impl Iterator<Item = OsString>) -> Result<ServeOption
             sink,
             helpers: audio::Helpers::default(),
         },
-        lan: lan_options(state, lan_address, lan_listener)?,
+        lan: lan_options(state, lan_address, lan_listener, announce)?,
     })
 }
 
@@ -242,7 +250,11 @@ fn lan_options(
     state: Option<OsString>,
     address: Option<OsString>,
     listener: Option<OsString>,
+    announce: bool,
 ) -> Result<Option<LanOptions>, &'static str> {
+    if announce && address.is_none() {
+        return Err(announce::Refused::NeedsAddress.category());
+    }
     let listener = match (address, listener) {
         (None, None) if state.is_none() => return Ok(None),
         (None, None) => return Err("lan_listener_missing"),
@@ -256,7 +268,14 @@ fn lan_options(
     if !state.is_absolute() {
         return Err("state_directory_refused");
     }
-    Ok(Some(LanOptions { state, listener }))
+    if let (true, LanListener::Address(address)) = (announce, &listener) {
+        announce::check(address.ip()).map_err(announce::Refused::category)?;
+    }
+    Ok(Some(LanOptions {
+        state,
+        listener,
+        announce,
+    }))
 }
 
 fn lan_address(value: &OsStr) -> Result<SocketAddr, &'static str> {
@@ -392,6 +411,7 @@ mod tests {
                 Ok(Some(LanOptions {
                     state: "/state".into(),
                     listener: LanListener::Address(address.parse().unwrap()),
+                    announce: false,
                 })),
                 "{address}"
             );
@@ -401,6 +421,7 @@ mod tests {
             Ok(Some(LanOptions {
                 state: "/state".into(),
                 listener: LanListener::Systemd,
+                announce: false,
             }))
         );
         assert_eq!(
@@ -408,8 +429,34 @@ mod tests {
             Ok(Some(LanOptions {
                 state: "/state".into(),
                 listener: LanListener::None,
+                announce: false,
             }))
         );
+    }
+
+    /// A first step for tests: only with an own address, and only if it is the only one of
+    /// its card.
+    #[test]
+    fn announces_only_when_told_and_where_it_can() {
+        let with = |more: &[&str]| lan(&[&["--state", "/state", "--announce"], more].concat());
+        // Not an address of this computer: the player waits for it, as without this.
+        let away = ["--lan-address", "192.0.2.1:8443"];
+        assert_eq!(with(&away), Err("lan_address_not_private"));
+        let away = ["--lan-address", "10.254.253.252:8443"];
+        assert!(with(&away).unwrap().unwrap().announce);
+        for (more, category) in [
+            (&[][..], "announce_needs_lan_address"),
+            (&["--lan-listener", "systemd"], "announce_needs_lan_address"),
+            (&["--lan-listener", "none"], "announce_needs_lan_address"),
+            (
+                &["--lan-address", "127.0.0.1:8443"],
+                "announce_not_on_loopback",
+            ),
+            (&["--lan-address", "[fd00::1]:8443"], "announce_needs_ipv4"),
+            (&["--lan-address", "10.0.0.2:8443", "--announce"], USAGE),
+        ] {
+            assert_eq!(with(more), Err(category), "{more:?}");
+        }
     }
 
     #[test]

@@ -508,6 +508,12 @@ impl LocalService {
     /// Synchronous counterpart used at command boundaries. A terminal
     /// observation stays terminal, including before the thread is joinable.
     #[doc(hidden)]
+    /// The hash of the public key that TLS shows here, as in a pairing code. Public: every
+    /// handshake shows the key.
+    pub fn pin(&self) -> &str {
+        &self.state.identity.pin
+    }
+
     pub fn is_terminated(&self) -> bool {
         self.owner_release.lock().map_or(true, |open| !*open)
     }

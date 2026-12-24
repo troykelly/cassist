@@ -453,7 +453,7 @@ fn network_of(address: Ipv4Addr) -> Option<Network> {
 }
 
 /// The nearest network without a router. Numbers are in the order of the computer.
-fn find_route(table: &str, address: Ipv4Addr) -> Option<(String, u8)> {
+pub(crate) fn find_route(table: &str, address: Ipv4Addr) -> Option<(String, u8)> {
     let own = u32::from_ne_bytes(address.octets());
     let networks = table.lines().skip(1).filter_map(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
