@@ -811,6 +811,18 @@ from version to version, and the codes stay:
 | 13 | `add`: there is something with the name of the account file already, whatever it is. The server was not asked |
 | 1 | Anything else, also a service that does not answer `check` within 10 seconds |
 
+**Give `--cache` a new folder of its own.** The service removes old copies there by itself. So it refuses a folder
+with anything else in it, such as music; only hidden files and `lost+found` may be there. It removes only files that it has made: if
+you put something into a copy, or a disk is mounted in it, all of that copy stays, and the service writes
+`source_copy_left` with its name.
+
+**A user of its own,** for a package that wants to keep the key of the server away from the player. Give `serve` two more
+options, `--socket PATH` and `--engine-user NAME`, the user of the player. The folder of the socket must belong to the
+user of the service, and nobody else may write there. Both users need its group, and the group must be able to read the
+copies. The player and all commands then need two variables, both or none: `CASSIST_SOURCE_SOCKET` with the same path,
+and `CASSIST_SOURCE_USER` with the user of the service. If they make no sense, the player does not start and says
+`source_user_refused`. Each side asks the system who is at the other end and talks to nobody else, not even to root.
+
 A service of systemd can have `Type=notify`: `serve` says that it is ready once it has read the key. From
 then on a player can be started.
 
