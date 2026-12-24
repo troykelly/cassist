@@ -1,6 +1,9 @@
 # ADR · Bound customer portal sessions to a browser-binding lease
 
-**Status: proposed.** This records one future ingress and authority contract.
+**Status: not taken up (24 December 2026).** The portal uses only the ordinary
+session owner, on one Durable Object. The trial of this lease was removed with its
+code, because it had no other user and could not run there. The text stays as a
+record of what was considered. It described one future ingress and authority contract.
 It adds no runtime, installer, schema migration, keys or activation permission.
 The [private recovery candidate](../cloud/customer/README.md#private-ordinary-browser-binding-prerequisite)
 is the starting point, not hosted evidence.
@@ -44,16 +47,16 @@ response ordering are outside this guarantee.
 ## Deadlines and bounded retention
 
 All values are integer milliseconds with checked arithmetic. The [transaction
-codec](../cloud/customer/portal-transaction.mjs#L49-L74) has `issued = until -
+codec](../cloud/customer/portal-transaction.mjs) has `issued = until -
 300000` and `retireAt = until + retentionMs`, with `retentionMs ≤ 300000`.
-The [replay owner](../cloud/customer/login-replay.mjs#L84-L106) also caps this
+The [replay owner](../cloud/customer/login-replay.mjs) also caps this
 delta at 300 seconds; its physical cleanup is not a deadline guarantee. Do not
 alter `until`, replay tag computation, `retireAt`, replay-key lifetime or
 retirement when adding the independent lease cutoff.
 
 Use the full qualified upper time bound for admission, not a deadline-clipped
 value as evidence of a tighter clock interval. The [current owner samples
-wall and elapsed clocks](../cloud/customer/portal-session.mjs#L116-L130),
+wall and elapsed clocks](../cloud/customer/portal-session.mjs),
 rejects backward samples and checks both request deadlines. In the local model
 with pinned skew `s ≤ 1000 ms`, the full half-open integer band is
 `[wall - s, wall + s + 1)`. Require primary time in the qualified band and

@@ -1,0 +1,717 @@
+{
+ "state": {
+  "request": {
+   "valid": [
+    {"note": "Everything", "body": {}},
+    {"note": "The next page", "body": {"cursor": "page-2"}},
+    {"note": "Only the rooms", "body": {"lists": ["outputs", "groups"]}}
+   ],
+   "invalid": [
+    {"note": "An unknown field", "rule": "schema", "body": {"only": "outputs"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "An engine with nothing", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A player, a studio line, a bus, a group", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}, {"id": "in-aes67-1", "name": "Synthetic studio", "kind": "aes67", "state": "playing", "lead": {"ms": 1000, "setBy": "learned"}, "health": {"state": "ok"}}], "buses": [{"id": "bus-1", "name": "Synthetic mix", "createdBy": "Synthetic phone", "state": "playing", "revision": "m-1"}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}, {"id": "out-bath", "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "volume": 20, "can": ["volume"], "health": {"state": "unknown"}, "revision": "b-1"}], "groups": [{"id": "grp-1", "name": "Synthetic downstairs", "outputs": ["out-kitchen", "out-bath"], "together": true, "volume": 40, "createdBy": "Synthetic phone", "revision": "g-1"}], "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing"}, {"id": "rt-2", "from": "in-aes67-1", "to": "bus-1", "gain": -60, "state": "playing"}, {"id": "rt-3", "from": "bus-1", "to": "out-bath", "state": "playing"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "More pages of the same moment", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "nextCursor": "page-2", "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Unknown fields and words are no fault", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "hologram2", "connection": "resting", "volume": 40, "can": ["volume"], "health": {"state": "too_warm", "forMs": 5, "message": "It is too warm."}, "revision": "k-1", "colour": "blue"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A book is copied while music plays", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle", "cancel_preparing"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}, "preparing": {"id": "book-1", "title": "A synthetic book", "state": "copying", "percent": 40}}}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A studio line that has lost its sender", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-aes67-1", "name": "Synthetic studio", "kind": "aes67", "state": "waiting", "reason": "input_lost", "forMs": 90000, "lead": {"ms": 1000, "setBy": "learned"}, "health": {"state": "ok"}}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A room that waits, silent, to come in in sync", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "sync": "joining", "syncInSeconds": 700, "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A correction and a gain below zero", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "correctionMs": -120, "correctionRange": [-500, 500], "health": {"state": "unknown"}, "revision": "k-1"}], "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "gain": -900, "state": "playing"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "An input that goes nowhere, and a silent output", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "paused", "reason": "no_output", "can": ["resume", "next", "previous", "seek"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A speaker that shifts a little, and is heard", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "sync": "adjusting", "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Nobody can measure the sync", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "sync": "unknown", "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A Google speaker group with unknown members", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_group", "connection": "connected", "members": "unknown", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Its members are known", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_group", "connection": "connected", "members": ["out-bath"], "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Another app uses the speaker, and the route stays", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "paused", "reason": "no_output", "can": ["resume", "next", "previous", "seek"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "failed", "reason": "other_app", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "waiting", "reason": "other_app"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Nobody casts to Cassist now", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}, {"id": "in-cast-1", "name": "Synthetic cast input", "kind": "cast", "state": "waiting", "reason": "no_sender", "forMs": 90000, "lead": {"ms": 1000, "setBy": "learned"}, "health": {"state": "ok"}}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "The last page has only routes", "page": true, "body": {"engineInstance": "engine-1", "at": "0f3c-1", "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing"}, {"id": "rt-2", "from": "in-aes67-1", "to": "bus-1", "gain": -60, "state": "playing"}, {"id": "rt-3", "from": "bus-1", "to": "out-bath", "state": "playing"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Nobody can change the setup now", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "setupAt": "0f3c-s2", "right": "control", "setupMissing": true}},
+    {"note": "The page has a name of its own", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "setupAt": "0f3c-s3", "right": "view", "webAddress": "https://cassist.example.invalid/"}}
+   ],
+   "invalid": [
+    {"note": "A word with a capital", "rule": "schema", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "Cast", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A word of 65 letters", "rule": "schema", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "reason": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Gain above +12 dB", "rule": "schema", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "gain": 121, "state": "playing"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A name that changes the direction of the text", "rule": "schema", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "a\u202eb", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A name of 510 bytes", "rule": "bytes", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "The same id twice", "rule": "once", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}, {"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "A route to nowhere", "rule": "ends", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}}], "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing"}], "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Which start of the engine is always said", "rule": "schema", "body": {"at": "0f3c-1", "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "How healthy it is, is always said", "rule": "schema", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "setupAt": "0f3c-s1", "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "revision": "k-1"}], "right": "control"}},
+    {"note": "What may this client do?", "rule": "schema", "body": {"engineInstance": "engine-1", "at": "0f3c-1", "setupAt": "0f3c-s1"}}
+   ]
+  }
+ },
+ "changes": {
+  "request": {
+   "valid": [
+    {"note": "Wait for news", "body": {"at": "0f3c-1", "timeoutMs": 25000}},
+    {"note": "Only what is new now", "body": {"at": "0f3c-1", "timeoutMs": 0}}
+   ],
+   "invalid": [
+    {"note": "Since when?", "rule": "schema", "body": {}},
+    {"note": "Longer than allowed", "rule": "schema", "body": {"at": "0f3c-1", "timeoutMs": 55001}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "No news", "body": {"at": "0f3c-1"}},
+    {"note": "A volume was turned", "body": {"from": "0f3c-1", "at": "0f3c-2", "changed": {"outputs": [{"id": "out-kitchen", "volume": 55}]}}},
+    {"note": "Read state again", "body": {"at": "0f3c-2", "resync": true}}
+   ],
+   "invalid": [
+    {"note": "An id in changed and in removed", "rule": "once", "body": {"at": "0f3c-2", "changed": {"outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1", "whole": true}]}, "setupAt": "0f3c-s1", "removed": {"outputs": ["out-kitchen"]}, "from": "0f3c-1"}},
+    {"note": "News of when?", "rule": "schema", "body": {"at": "0f3c-2", "changed": {"outputs": [{"id": "out-kitchen", "volume": 55}]}}}
+   ]
+  }
+ },
+ "watch": {
+  "request": {
+   "valid": [
+    {"note": "Everything", "body": {}},
+    {"note": "Go on where I was", "body": {"at": "0f3c-1", "engineInstance": "engine-1"}}
+   ],
+   "invalid": [
+    {"note": "Since then, but in which engine?", "rule": "schema", "body": {"at": "0f3c-1"}},
+    {"note": "There is no such list", "rule": "schema", "body": {"lists": ["titles"]}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "All in one part", "body": {"engineInstance": "engine-1", "sequence": 0, "at": "0f3c-1", "changed": {"inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}, "whole": true}, {"id": "in-aes67-1", "name": "Synthetic studio", "kind": "aes67", "state": "playing", "lead": {"ms": 1000, "setBy": "learned"}, "health": {"state": "ok"}, "whole": true}], "buses": [{"id": "bus-1", "name": "Synthetic mix", "createdBy": "Synthetic phone", "state": "playing", "revision": "m-1", "whole": true}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1", "whole": true}, {"id": "out-bath", "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "volume": 20, "can": ["volume"], "health": {"state": "unknown"}, "revision": "b-1", "whole": true}], "groups": [{"id": "grp-1", "name": "Synthetic downstairs", "outputs": ["out-kitchen", "out-bath"], "together": true, "volume": 40, "createdBy": "Synthetic phone", "revision": "g-1", "whole": true}], "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing", "whole": true}, {"id": "rt-2", "from": "in-aes67-1", "to": "bus-1", "gain": -60, "state": "playing", "whole": true}, {"id": "rt-3", "from": "bus-1", "to": "out-bath", "state": "playing", "whole": true}]}, "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "More is to come", "body": {"engineInstance": "engine-1", "sequence": 0, "at": "0f3c-1", "changed": {"inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "continue", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}, "whole": true}]}, "more": true, "setupAt": "0f3c-s1", "right": "control"}},
+    {"note": "Nothing happened meanwhile", "body": {"engineInstance": "engine-1", "sequence": 0, "at": "0f3c-1", "resumed": true, "from": "0f3c-1", "right": "control"}}
+   ],
+   "invalid": [
+    {"note": "The first message has sequence 0", "rule": "schema", "body": {"engineInstance": "engine-1", "sequence": 1, "at": "0f3c-1", "changed": {"inputs": [{"id": "in-player-1", "name": "Synthetic kitchen player", "kind": "player", "created": true, "createdBy": "Synthetic phone", "removable": true, "state": "playing", "can": ["pause", "seek", "next", "previous", "repeat", "shuffle"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"track": {"trackInstance": 7, "title": "01 Synthetic tone", "durationMs": 180000}, "queue": {"position": 1, "length": 3}, "modes": {"repeat": "off", "applies": true}}, "whole": true}, {"id": "in-aes67-1", "name": "Synthetic studio", "kind": "aes67", "state": "playing", "lead": {"ms": 1000, "setBy": "learned"}, "health": {"state": "ok"}, "whole": true}], "buses": [{"id": "bus-1", "name": "Synthetic mix", "createdBy": "Synthetic phone", "state": "playing", "revision": "m-1", "whole": true}], "outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1", "whole": true}, {"id": "out-bath", "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "volume": 20, "can": ["volume"], "health": {"state": "unknown"}, "revision": "b-1", "whole": true}], "groups": [{"id": "grp-1", "name": "Synthetic downstairs", "outputs": ["out-kitchen", "out-bath"], "together": true, "volume": 40, "createdBy": "Synthetic phone", "revision": "g-1", "whole": true}], "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing", "whole": true}, {"id": "rt-2", "from": "in-aes67-1", "to": "bus-1", "gain": -60, "state": "playing", "whole": true}, {"id": "rt-3", "from": "bus-1", "to": "out-bath", "state": "playing", "whole": true}]}, "setupAt": "0f3c-s1", "right": "control"}}
+   ]
+  },
+  "event": {
+   "valid": [
+    {"note": "The last part", "body": {"type": "watchEvent", "sequence": 1, "at": "0f3c-1", "changed": {"outputs": [{"id": "out-kitchen", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "volume": 40, "can": ["volume"], "health": {"state": "unknown"}, "revision": "k-1", "whole": true}], "routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing", "whole": true}]}, "from": "0f3c-1"}},
+    {"note": "Somebody removed a route", "body": {"type": "watchEvent", "sequence": 2, "at": "0f3c-2", "removed": {"routes": ["rt-1"]}, "from": "0f3c-1", "changed": {"outputs": [{"id": "out-kitchen", "revision": "k-2"}]}}},
+    {"note": "A room was renamed", "body": {"type": "watchEvent", "sequence": 3, "at": "0f3c-3", "changed": {"outputs": [{"id": "out-kitchen", "name": "Synthetic pantry"}]}, "from": "0f3c-2"}},
+    {"note": "Somebody turned a volume", "body": {"type": "watchEvent", "sequence": 4, "from": "0f3c-1", "at": "0f3c-2", "changed": {"outputs": [{"id": "out-kitchen", "volume": 55}]}}}
+   ],
+   "invalid": [
+    {"note": "An event never has sequence 0", "rule": "schema", "body": {"type": "watchEvent", "sequence": 0, "at": "0f3c-1", "from": "0f3c-1"}},
+    {"note": "The same id twice", "rule": "once", "body": {"type": "watchEvent", "sequence": 1, "at": "0f3c-1", "changed": {"routes": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing", "whole": true}, {"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "state": "playing", "whole": true}]}, "from": "0f3c-1"}},
+    {"note": "Where did it begin?", "rule": "schema", "body": {"type": "watchEvent", "sequence": 4, "at": "0f3c-2", "changed": {"outputs": [{"id": "out-kitchen", "volume": 55}]}}}
+   ]
+  }
+ },
+ "browse": {
+  "request": {
+   "valid": [
+    {"note": "The root", "body": {}},
+    {"note": "The next page of a folder", "body": {"id": "folder-1", "cursor": "page-2"}}
+   ],
+   "invalid": [
+    {"note": "An id is no path", "rule": "schema", "body": {"id": "../music"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "A folder and a file", "body": {"id": "folder-1", "title": "Synthetic album", "items": [{"id": "f-1", "kind": "folder", "title": "Disc 1", "lasting": false}, {"id": "t-1", "kind": "track", "title": "01 Synthetic tone", "lasting": false}], "nextCursor": null, "truncated": false}}
+   ],
+   "invalid": [
+    {"note": "Whether the id lasts is always said", "rule": "schema", "body": {"id": "folder-1", "title": null, "items": [{"id": "t-1", "kind": "track", "title": "01 Synthetic tone"}], "nextCursor": null, "truncated": false}}
+   ]
+  }
+ },
+ "details": {
+  "request": {
+   "valid": [
+    {"note": "One output", "body": {"id": "out-kitchen"}}
+   ],
+   "invalid": [
+    {"note": "Of what?", "rule": "schema", "body": {}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "A speaker that loses sound", "body": {"id": "out-kitchen", "health": {"state": "gaps", "forMs": 60000, "message": "This speaker loses sound again and again. Check its Wi-Fi."}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 4800}], "events": [{"event": "volume_percent", "listener": null, "reason": null, "value": 40, "time": 1000}], "refused": null}},
+    {"note": "A redirect led to an address that is not allowed", "body": {"id": "in-bell", "health": {"state": "unknown", "forMs": null, "message": null}, "counters": [], "events": [], "refused": {"host": "other.example.invalid", "port": 8000}}}
+   ],
+   "invalid": [
+    {"note": "No fractions", "rule": "schema", "body": {"id": "out-kitchen", "health": {"state": "ok", "forMs": null, "message": null}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 0.5}], "events": [], "refused": null}}
+   ]
+  }
+ },
+ "log": {
+  "request": {
+   "valid": [
+    {"note": "The newest", "body": {}}
+   ],
+   "invalid": []
+  },
+  "answer": {
+   "valid": [
+    {"note": "Somebody played something", "body": {"entries": [{"at": "0f3c-1", "time": 1798000000000, "client": "client-1", "clientName": "Synthetic phone", "operation": "apply", "changes": [{"kind": "route", "from": "in-player-1", "to": "out-kitchen", "id": "rt-1"}]}], "nextCursor": null}}
+   ],
+   "invalid": []
+  }
+ },
+ "apply": {
+  "request": {
+   "valid": [
+    {"note": "Play this here", "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "ifBusy": "replace", "source": {"id": "folder-1"}}], "requestId": "req-1", "engineInstance": "engine-1"}},
+    {"note": "A new player for two rooms, in one step", "body": {"changes": [{"kind": "createInput", "inputKind": "player", "name": "Synthetic player", "ref": "a"}, {"kind": "route", "from": "ref:a", "to": "out-kitchen", "ifBusy": "replace"}, {"kind": "route", "from": "ref:a", "to": "out-bath", "ifBusy": "replace"}, {"kind": "transport", "input": "ref:a", "action": "play", "source": {"id": "folder-1"}}]}},
+    {"note": "Join two silent rooms", "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "ref": "a"}, {"kind": "setRoutes", "to": "out-bath", "from": ["ref:a"]}]}},
+    {"note": "Mix two inputs into a new bus", "body": {"changes": [{"kind": "createBus", "name": "Synthetic mix", "ref": "m"}, {"kind": "route", "from": "in-player-1", "to": "ref:m", "gain": -60}, {"kind": "route", "from": "in-aes67-1", "to": "ref:m"}, {"kind": "route", "from": "ref:m", "to": "out-bath"}]}},
+    {"note": "Crossfade in ten seconds", "body": {"changes": [{"kind": "crossfade", "to": "out-kitchen", "out": "in-player-1", "in": "in-aes67-1", "ms": 10000, "curve": "equal_power"}]}},
+    {"note": "Fade away", "body": {"changes": [{"kind": "fade", "route": "rt-1", "mute": true, "ms": 5000}]}},
+    {"note": "Only if nobody changed it meanwhile", "body": {"changes": [{"kind": "unroute", "from": "in-player-1", "to": "out-kitchen"}], "expect": {"out-kitchen": "k-1"}}},
+    {"note": "What would happen?", "body": {"changes": [{"kind": "setRoutes", "to": "out-kitchen", "from": []}], "check": true}},
+    {"note": "Was it received?", "body": {"changes": [{"kind": "unroute", "route": "rt-1"}], "requestId": "req-1", "engineInstance": "engine-1", "ask": true}},
+    {"note": "A group, and its volume", "body": {"changes": [{"kind": "createGroup", "name": "Synthetic downstairs", "outputs": ["out-kitchen", "out-bath"], "ref": "g"}, {"kind": "setVolume", "output": "ref:g", "percent": 60}]}},
+    {"note": "Take a room out of a group", "body": {"changes": [{"kind": "setGroup", "group": "grp-1", "take": ["out-bath"]}]}},
+    {"note": "An address in the internet", "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "source": {"url": "https://radio.example.invalid/live"}}]}},
+    {"note": "The owner chooses a short delay", "body": {"changes": [{"kind": "setInput", "input": "in-aes67-1", "leadMs": 200}]}},
+    {"note": "Choose how a room joins a live input", "body": {"changes": [{"kind": "setRoutes", "to": "out-bath", "from": ["in-aes67-1"], "ifLate": "play_late"}]}},
+    {"note": "Remove, rename, and make quieter", "body": {"changes": [{"kind": "remove", "id": "bus-1", "ifBusy": "replace"}, {"kind": "rename", "id": "in-player-1", "name": "Synthetic books"}, {"kind": "setRoute", "route": "rt-1", "gain": -30}]}},
+    {"note": "An announcement over the music", "body": {"changes": [{"kind": "createInput", "inputKind": "announcement", "name": "Synthetic bell", "source": {"id": "t-1"}, "ref": "a", "duck": {"gain": -150}}, {"kind": "route", "from": "ref:a", "to": "out-kitchen", "ifBusy": "mix"}, {"kind": "transport", "input": "ref:a", "action": "play"}]}},
+    {"note": "A radio address of its own", "body": {"changes": [{"kind": "createInput", "inputKind": "url", "name": "Synthetic radio", "source": {"url": "https://radio.example.invalid/live"}, "temporary": true, "whenUnheard": "pause"}]}},
+    {"note": "A short pause everywhere is allowed", "body": {"changes": [{"kind": "route", "from": "in-aes67-1", "to": "out-bath", "ifLate": "gap"}]}},
+    {"note": "Rather not than late", "body": {"changes": [{"kind": "crossfade", "to": "out-kitchen", "out": "in-player-1", "in": "in-aes67-1", "ms": 10000, "ifLate": "refuse"}]}},
+    {"note": "End one and begin another, in order", "body": {"changes": [{"kind": "unroute", "from": "in-player-1", "to": "out-kitchen"}, {"kind": "route", "from": "in-aes67-1", "to": "out-kitchen"}]}},
+    {"note": "Stop copying the book", "body": {"changes": [{"kind": "transport", "input": "in-player-1", "action": "cancel_preparing"}]}},
+    {"note": "Silence here, and then something else", "body": {"changes": [{"kind": "transport", "output": "out-kitchen", "action": "stop"}, {"kind": "route", "from": "in-aes67-1", "to": "out-kitchen", "ifBusy": "replace"}]}}
+   ],
+   "invalid": [
+    {"note": "Nothing to change", "rule": "schema", "body": {"changes": []}},
+    {"note": "An unknown field", "rule": "schema", "body": {"changes": [{"kind": "route", "from": "in-player-1", "to": "out-kitchen", "volume": 3}]}},
+    {"note": "A route needs both ends", "rule": "schema", "body": {"changes": [{"kind": "unroute", "from": "in-player-1"}]}},
+    {"note": "A pause has nothing to play", "rule": "schema", "body": {"changes": [{"kind": "transport", "input": "in-player-1", "action": "pause", "source": {"id": "folder-1"}}]}},
+    {"note": "An id or an address, not both", "rule": "schema", "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "source": {"id": "folder-1", "url": "https://radio.example.invalid/"}}]}},
+    {"note": "Replace a bus member?", "rule": "schema", "body": {"changes": [{"kind": "crossfade", "to": "out-kitchen", "out": "in-player-1", "ms": 10}]}},
+    {"note": "All outputs, or some more, not both", "rule": "schema", "body": {"changes": [{"kind": "setGroup", "group": "grp-1", "outputs": ["out-bath"], "add": ["out-kitchen"]}]}},
+    {"note": "Ask about which request?", "rule": "schema", "body": {"changes": [{"kind": "unroute", "route": "rt-1"}], "ask": true}},
+    {"note": "A ref that nobody made", "rule": "ref", "body": {"changes": [{"kind": "route", "from": "ref:x", "to": "out-kitchen"}]}},
+    {"note": "A file on this computer", "rule": "schema", "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "source": {"url": "file:///etc/passwd"}}]}},
+    {"note": "Replace, but with what?", "rule": "schema", "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "ifBusy": "replace"}]}},
+    {"note": "An announcement of nothing", "rule": "schema", "body": {"changes": [{"kind": "createInput", "inputKind": "announcement", "name": "Synthetic bell"}]}},
+    {"note": "The route by its id, or by its ends", "rule": "schema", "body": {"changes": [{"kind": "setRoute", "route": "rt-1", "from": "in-player-1", "gain": 0}]}},
+    {"note": "Change what in the group?", "rule": "schema", "body": {"changes": [{"kind": "setGroup", "group": "grp-1", "ifBusy": "mix"}]}},
+    {"note": "Ask, or check", "rule": "schema", "body": {"changes": [{"kind": "unroute", "route": "rt-1"}], "check": true, "ask": true, "requestId": "req-1", "engineInstance": "engine-1"}},
+    {"note": "Which request of that engine?", "rule": "schema", "body": {"changes": [{"kind": "unroute", "route": "rt-1"}], "engineInstance": "engine-1"}},
+    {"note": "One ref for two things", "rule": "twice", "body": {"changes": [{"kind": "createBus", "name": "A", "ref": "a"}, {"kind": "createBus", "name": "B", "ref": "a"}]}},
+    {"note": "From a thing to itself", "rule": "itself", "body": {"changes": [{"kind": "crossfade", "to": "out-kitchen", "out": "in-player-1", "in": "in-player-1", "ms": 10}]}},
+    {"note": "Add it or take it", "rule": "add_take", "body": {"changes": [{"kind": "setGroup", "group": "grp-1", "add": ["out-bath"], "take": ["out-bath"]}]}},
+    {"note": "A user name in the address", "rule": "credentials", "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "source": {"url": "https://somebody@radio.example.invalid/"}}]}},
+    {"note": "Only an announcement makes others quieter", "rule": "schema", "body": {"changes": [{"kind": "createInput", "inputKind": "player", "name": "Synthetic player", "duck": {"gain": -150}}]}},
+    {"note": "Quieter, not louder", "rule": "schema", "body": {"changes": [{"kind": "createInput", "inputKind": "announcement", "name": "Synthetic bell", "source": {"id": "t-1"}, "duck": {"gain": 10}}]}},
+    {"note": "Which start of the engine?", "rule": "schema", "body": {"changes": [{"kind": "unroute", "route": "rt-1"}], "requestId": "req-1"}},
+    {"note": "A room cannot play by itself", "rule": "schema", "body": {"changes": [{"kind": "transport", "output": "out-kitchen", "action": "play"}]}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Done", "body": {"results": [{"id": "in-player-2"}, {"id": "rt-9"}]}},
+    {"note": "It was like that already", "body": {"changed": false, "results": [{"changed": false, "id": "rt-1"}]}},
+    {"note": "The same request again", "body": {"results": [{"id": "rt-9"}], "repeated": true}},
+    {"note": "Only checked: this would end", "body": {"changed": false, "results": [{"id": "out-kitchen"}], "wouldEnd": ["rt-1"], "wouldInterrupt": []}},
+    {"note": "Accepted, with a warning", "body": {"results": [{"id": "rt-9", "warning": {"code": "members_unknown", "message": "This speaker group may contain a speaker that already plays this."}}]}},
+    {"note": "Only checked: no route would end, but the music of a player", "body": {"changed": false, "results": [{"id": "in-player-1"}], "wouldEnd": [], "wouldInterrupt": ["in-player-1"]}}
+   ],
+   "invalid": [
+    {"note": "A result for each change", "rule": "schema", "body": {"at": "0f3c-1"}}
+   ]
+  }
+ },
+ "transport": {
+  "request": {
+   "valid": [
+    {"note": "Pause", "body": {"input": "in-player-1", "requestId": "req-1", "engineInstance": "engine-1", "action": "pause"}},
+    {"note": "Seek", "body": {"input": "in-player-1", "positionMs": 60000, "trackInstance": 7, "action": "seek"}},
+    {"note": "Repeat", "body": {"input": "in-player-1", "mode": "all", "action": "repeat"}},
+    {"note": "Shuffle", "body": {"input": "in-player-1", "on": true, "action": "shuffle"}},
+    {"note": "Play", "body": {"input": "in-player-1", "action": "play", "source": {"id": "t-1"}}},
+    {"note": "Play goes on with what is there", "body": {"input": "in-player-1", "action": "play"}},
+    {"note": "Stop copying", "body": {"input": "in-player-1", "action": "cancel_preparing"}},
+    {"note": "The doorbell pauses a room", "body": {"output": "out-kitchen", "action": "pause", "requestId": "req-1", "engineInstance": "engine-1"}},
+    {"note": "Silence in a group", "body": {"output": "grp-1", "action": "stop"}}
+   ],
+   "invalid": [
+    {"note": "Seek in which track?", "rule": "schema", "body": {"input": "in-player-1", "positionMs": 60000, "action": "seek"}},
+    {"note": "A pause has no position", "rule": "schema", "body": {"input": "in-player-1", "positionMs": 1, "action": "pause"}},
+    {"note": "No capitals in a word", "rule": "schema", "body": {"input": "in-player-1", "action": "cancelPreparing"}},
+    {"note": "A room cannot skip", "rule": "schema", "body": {"output": "out-kitchen", "action": "next"}},
+    {"note": "A player or a room, not both", "rule": "schema", "body": {"input": "in-player-1", "output": "out-kitchen", "action": "pause"}},
+    {"note": "Pause what?", "rule": "schema", "body": {"action": "pause"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Taken, not yet heard", "body": {}},
+    {"note": "It was paused already", "body": {"changed": false}},
+    {"note": "The music pauses, the studio line goes on", "body": {"warning": {"code": "live_goes_on", "message": "Live sound cannot be paused, and is still heard there."}}},
+    {"note": "The room stops, but an unknown speaker group plays", "body": {"warning": {"code": "may_still_play", "message": "A speaker group whose members are not known is playing. If this room is in it, it may still play."}}},
+    {"note": "The studio line ends in all speakers of the Google group", "body": {"warning": {"code": "whole_group", "message": "All speakers of this Google group are silent now."}}}
+   ],
+   "invalid": []
+  }
+ },
+ "output": {
+  "request": {
+   "valid": [
+    {"note": "Volume of an output or a group", "body": {"id": "grp-1", "percent": 60}},
+    {"note": "Play this output earlier", "body": {"id": "out-kitchen", "correctionMs": -120}}
+   ],
+   "invalid": [
+    {"note": "One thing at a time", "rule": "schema", "body": {"id": "out-kitchen", "percent": 60, "correctionMs": 5}},
+    {"note": "Above 100", "rule": "schema", "body": {"id": "out-kitchen", "percent": 101}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Taken", "body": {}}
+   ],
+   "invalid": []
+  }
+ },
+ "errors": {
+  "answer": {
+   "valid": [
+    {"note": "The kitchen is busy", "body": {"code": "output_busy", "message": "This output already plays something.", "next": "Send ifBusy: replace to play this instead, or mix to add it.", "change": 1, "field": "ifBusy", "id": "out-kitchen", "current": {"routes": ["rt-1"], "revision": "k-1"}}},
+    {"note": "An unknown code is no fault", "body": {"code": "too_warm", "message": "It is too warm.", "next": "Wait."}},
+    {"note": "Another app uses the speaker", "body": {"code": "output_in_use", "message": "Something else is using this speaker.", "next": "Wait until it is free, or choose another output.", "change": 0, "id": "out-kitchen"}},
+    {"note": "Wait before you try again", "body": {"code": "rate_limited", "message": "Too many requests.", "next": "Wait for retryAfterMs, then try again.", "retryAfterMs": 1000}},
+    {"note": "A password in the address", "body": {"code": "credentials_in_address", "message": "This address has a user name or a password in it.", "next": "Send the address without them.", "change": 0, "field": "source"}},
+    {"note": "Somebody was faster", "body": {"code": "stale", "message": "Somebody changed this in the meantime.", "next": "Look at `current`, and send the change again if it is still right.", "field": "expect", "id": "out-kitchen", "current": {"routes": ["rt-9"], "revision": "k-2"}}},
+    {"note": "The engine was restarted", "body": {"code": "outcome_unknown", "message": "Nobody knows whether that was done.", "next": "Read state, and decide then.", "field": "requestId"}},
+    {"note": "It never arrived", "body": {"code": "not_received", "message": "A request with this requestId did not arrive.", "next": "Ask the user whether it is still wanted. If so, send it with a new requestId.", "field": "requestId"}},
+    {"note": "Too late for the next page", "body": {"code": "cursor_expired", "message": "This page is no longer kept.", "next": "Begin again without a cursor.", "field": "cursor"}},
+    {"note": "An address at home that nobody allowed", "body": {"code": "host_not_allowed", "message": "This address in the home network is not allowed.", "next": "The owner can allow it in the setup.", "change": 0, "field": "source"}}
+   ],
+   "invalid": [
+    {"note": "What to do next is always said", "rule": "schema", "body": {"code": "loop", "message": "This would feed a bus from itself.", "change": 0}}
+   ]
+  }
+ },
+ "messages": {
+  "request": {
+   "valid": [
+    {"note": "Play this here", "body": {"type": "request", "id": 7, "op": "router.apply", "timeoutMs": 5000, "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "ifBusy": "replace", "source": {"id": "folder-1"}}], "requestId": "req-1", "engineInstance": "engine-1"}}},
+    {"note": "Stop, which always has a place", "body": {"type": "request", "id": 8, "op": "router.transport", "timeoutMs": 5000, "body": {"input": "in-player-1", "action": "stop"}}},
+    {"note": "A step of a slider, which also confirms", "body": {"type": "request", "id": 9, "op": "router.output", "timeoutMs": 5000, "seen": 4, "body": {"id": "out-kitchen", "percent": 55}}},
+    {"note": "Five seconds, if nothing is said", "body": {"type": "request", "id": 10, "op": "router.state", "body": {}}}
+   ],
+   "invalid": [
+    {"note": "The name of an operation begins with router.", "rule": "schema", "body": {"type": "request", "id": 7, "op": "apply", "timeoutMs": 5000, "body": {}}},
+    {"note": "An unknown field", "rule": "schema", "body": {"type": "request", "id": 7, "op": "router.state", "timeoutMs": 5000, "body": {}, "token": "x"}}
+   ]
+  },
+  "result": {
+   "valid": [
+    {"note": "Done", "body": {"type": "result", "id": 7, "body": {"results": [{"id": "in-player-2"}, {"id": "rt-9"}]}}}
+   ],
+   "invalid": [
+    {"note": "Which request?", "rule": "schema", "body": {"type": "result", "body": {}}}
+   ]
+  },
+  "error": {
+   "valid": [
+    {"note": "Refused, without effect", "body": {"type": "error", "id": 7, "error": {"code": "output_busy", "message": "This output already plays something.", "next": "Send ifBusy: replace to play this instead, or mix to add it.", "change": 0, "field": "ifBusy", "id": "out-kitchen", "current": {"routes": ["rt-1"], "revision": "k-1"}}}}
+   ],
+   "invalid": [
+    {"note": "The old form with only a code", "rule": "schema", "body": {"type": "error", "id": 7, "code": "rate_limited", "retryAfterMs": 1000}}
+   ]
+  },
+  "watchEvent": {
+   "valid": [
+    {"note": "Somebody removed a route", "body": {"type": "watchEvent", "sequence": 2, "at": "0f3c-2", "removed": {"routes": ["rt-1"]}, "from": "0f3c-1", "changed": {"outputs": [{"id": "out-kitchen", "revision": "k-2"}]}}}
+   ],
+   "invalid": []
+  },
+  "watchAck": {
+   "valid": [
+    {"note": "The first part was read", "body": {"type": "watchAck", "sequence": 0}}
+   ],
+   "invalid": [
+    {"note": "Which part?", "rule": "schema", "body": {"type": "watchAck"}}
+   ]
+  },
+  "watchClose": {
+   "valid": [
+    {"note": "No longer needed", "body": {"type": "watchClose"}}
+   ],
+   "invalid": []
+  },
+  "watchEnd": {
+   "valid": [
+    {"note": "Begin again", "body": {"type": "watchEnd", "code": "resync_required"}}
+   ],
+   "invalid": []
+  }
+ },
+ "addresses": {
+  "request": {
+   "valid": [
+    {"note": "All of them", "body": {}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"id": "adr-1"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "One with a port, one without, and one that was refused", "body": {"addresses": [{"id": "adr-1", "host": "nas.example.invalid", "port": 8000, "addedBy": "Synthetic browser", "time": 1798000000000}, {"id": "adr-2", "host": "music.example.invalid", "port": null, "addedBy": null, "time": 1798000000000}], "refused": [{"host": "other.example.invalid", "port": 8000, "time": 1798000000000, "client": "client-1", "clientName": "Synthetic phone"}]}}
+   ],
+   "invalid": [
+    {"note": "What was refused is always said", "rule": "schema", "body": {"addresses": []}}
+   ]
+  }
+ },
+ "allow_address": {
+  "request": {
+   "valid": [
+    {"note": "A name and a port", "body": {"host": "nas.example.invalid", "port": 8000}},
+    {"note": "Only a name", "body": {"host": "nas.example.invalid"}}
+   ],
+   "invalid": [
+    {"note": "http and https are both meant", "rule": "schema", "body": {"scheme": "http", "host": "nas.example.invalid"}},
+    {"note": "There is no port 0", "rule": "schema", "body": {"host": "nas.example.invalid", "port": 0}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "It was there already", "body": {"changed": false, "id": "adr-1"}}
+   ],
+   "invalid": [
+    {"note": "Which one?", "rule": "schema", "body": {}}
+   ]
+  }
+ },
+ "remove_address": {
+  "request": {
+   "valid": [
+    {"note": "What would end?", "body": {"id": "adr-1", "check": true}}
+   ],
+   "invalid": [
+    {"note": "By its id, not by its name", "rule": "schema", "body": {"host": "nas.example.invalid"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "One input ends", "body": {"interrupted": ["in-player-1"]}}
+   ],
+   "invalid": [
+    {"note": "What ends is always said", "rule": "schema", "body": {}}
+   ]
+  }
+ },
+ "pairings": {
+  "request": {
+   "valid": [
+    {"note": "All of them", "body": {}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"id": "p-1"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "This one, an old one without a name, and one that is removed but still on the disk", "body": {"pairings": [{"id": "p-1", "number": 12, "name": "Synthetic phone", "kind": "client", "claims": "app", "right": "setup", "pairedAt": 1798000000000, "lastUsed": 1798000000000, "endsAt": 1798000000001, "connected": true, "isYou": true}, {"id": "p-2", "number": 3, "kind": "client", "right": "control", "pairedAt": 1798000000000, "endsAt": 1798000000001, "codeFrom": "home_assistant"}, {"id": "p-3", "number": 4, "name": "Synthetic tablet", "kind": "browser", "claims": "browser", "right": "setup", "pairedAt": 1798000000000, "endsAt": 1798000000001, "saved": "not_on_disk", "codeFrom": "device", "addedBy": "p-1"}], "setups": 1}},
+    {"note": "Its address is gone, so nobody can change the setup now", "body": {"setups": 0, "pairings": [{"id": "p-1", "number": 12, "name": "Synthetic phone", "kind": "browser", "claims": "browser", "right": "setup", "pairedAt": 1798000000000, "lastUsed": 1798000000000, "endsAt": 1798000000001, "connected": false, "isYou": false, "addressGone": true}]}}
+   ],
+   "invalid": [
+    {"note": "What it may do is always said", "rule": "schema", "body": {"pairings": [{"id": "p-1", "number": 1, "kind": "client", "pairedAt": 1798000000000, "endsAt": 1798000000000}], "setups": 1}},
+    {"note": "How many have setup is always said", "rule": "schema", "body": {"pairings": []}}
+   ]
+  }
+ },
+ "remove_pairing": {
+  "request": {
+   "valid": [
+    {"note": "Another device", "body": {"id": "p-2"}}
+   ],
+   "invalid": [
+    {"note": "Nothing said: not even this one", "rule": "schema", "body": {}},
+    {"note": "By its id, not by its number", "rule": "schema", "body": {"number": 3}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Out now, but not on the disk", "body": {"saved": "not_on_disk"}},
+    {"note": "It was gone already", "body": {"changed": false, "saved": "saved"}}
+   ],
+   "invalid": [
+    {"note": "Whether it is saved is always said", "rule": "schema", "body": {}}
+   ]
+  }
+ },
+ "notices": {
+  "request": {
+   "valid": [
+    {"note": "All", "body": {}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"kind": "restored"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Restored from a backup", "body": {"notices": [{"id": "n-1", "kind": "restored", "time": 1798000000000, "cause": "backup", "backupAt": 1797999999999}, {"id": "n-2", "kind": "setup_code_made", "time": 1798000000000}]}},
+    {"note": "Nothing", "body": {"notices": []}}
+   ],
+   "invalid": [
+    {"note": "When it was noticed is always said", "rule": "schema", "body": {"notices": [{"id": "n-1", "kind": "restored"}]}}
+   ]
+  }
+ },
+ "confirm_notice": {
+  "request": {
+   "valid": [
+    {"note": "I have checked this", "body": {"id": "n-1"}}
+   ],
+   "invalid": [
+    {"note": "Which one?", "rule": "schema", "body": {}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Done", "body": {}},
+    {"note": "I had already", "body": {"changed": false}}
+   ],
+   "invalid": []
+  }
+ },
+ "networks": {
+  "request": {
+   "valid": [
+    {"note": "The first page", "body": {}},
+    {"note": "The next one", "body": {"cursor": "c-2"}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"own": true}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "The own one, an added one, and refused devices", "body": {"networks": [{"id": "net-1", "range": "10.10.0.0/24", "own": true, "interface": "eth0"}, {"id": "net-2", "range": "10.20.0.0/24", "addedBy": "Synthetic browser", "time": 1798000000000}], "refused": [{"range": "10.30.0.0/24", "count": 3, "last": 1798000000000}, {"count": 1, "last": 1798000000000}], "nextCursor": "c-2"}},
+    {"note": "The last page", "body": {"networks": [{"id": "net-9", "range": "10.90.0.0/24", "time": 1798000000000}]}}
+   ],
+   "invalid": [
+    {"note": "The networks are always there", "rule": "schema", "body": {"refused": []}}
+   ]
+  }
+ },
+ "add_network": {
+  "request": {
+   "valid": [
+    {"note": "Another part of the house", "body": {"range": "10.20.0.0/24"}},
+    {"note": "What would happen?", "body": {"range": "100.64.0.0/16", "check": true}}
+   ],
+   "invalid": [
+    {"note": "Which network?", "rule": "schema", "body": {}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Written as it is meant", "body": {"id": "net-2", "range": "10.20.0.0/24"}},
+    {"note": "Only checked, with a warning", "body": {"changed": false, "range": "100.64.0.0/16", "warning": {"code": "provider_addresses", "message": "Some internet providers use these addresses between their customers. Add it only if it belongs to your own VPN."}}}
+   ],
+   "invalid": [
+    {"note": "What is stored is always said", "rule": "schema", "body": {"id": "net-2"}}
+   ]
+  }
+ },
+ "remove_network": {
+  "request": {
+   "valid": [
+    {"note": "Who would lose the connection?", "body": {"id": "net-2", "check": true}},
+    {"note": "Remove it", "body": {"id": "net-2"}}
+   ],
+   "invalid": [
+    {"note": "By its id, not by its range", "rule": "schema", "body": {"range": "10.20.0.0/24"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Two, and I am one of them", "body": {"changed": false, "connections": 2, "isYou": true}}
+   ],
+   "invalid": [
+    {"note": "How many is always said", "rule": "schema", "body": {}}
+   ]
+  }
+ },
+ "certificate": {
+  "request": {
+   "valid": [
+    {"note": "All", "body": {}}
+   ],
+   "invalid": [
+    {"note": "There is no choice", "rule": "schema", "body": {"name": "x"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "It works", "body": {"state": "active", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://10.10.0.9:8443", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}]}},
+    {"note": "It waits for the DNS, and somebody else has a record there", "body": {"state": "working", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://10.10.0.9:8443", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}], "step": "wait_for_dns", "conflict": {"name": "cassist.example.invalid", "type": "a", "value": "192.0.2.99", "provider": "Synthetic DNS"}, "leftBehind": [{"name": "cassist.example.invalid", "type": "a", "value": "192.0.2.99", "provider": "Synthetic DNS", "id": "rec-1"}]}},
+    {"note": "It could not be renewed", "body": {"state": "renewal_failed", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "ownUrl": "https://10.10.0.9:8443", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}], "problem": {"code": "token_refused", "message": "The DNS provider refused the token.", "next": "Make a new token that may edit the DNS of this domain, and enter it."}}}
+   ],
+   "invalid": [
+    {"note": "Its own address is always said", "rule": "schema", "body": {"state": "active", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "https://cassist.example.invalid", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}]}},
+    {"note": "A link that is no address of a page", "rule": "schema", "body": {"state": "active", "name": "cassist.example.invalid", "method": "dns", "provider": "synthetic", "secrets": ["token"], "validUntil": 1798000000000, "nextRenewal": 1798000000000, "url": "javascript:alert(1)", "ownUrl": "https://10.10.0.9:8443", "providers": [{"id": "synthetic", "name": "Synthetic DNS", "fields": [{"key": "token", "label": "Token", "secret": true}]}], "authorities": [{"name": "Synthetic authority", "url": "https://ca.example.invalid/directory", "terms": "https://ca.example.invalid/terms"}]}}
+   ]
+  }
+ },
+ "set_certificate": {
+  "request": {
+   "valid": [
+    {"note": "By DNS", "body": {"name": "cassist.example.invalid", "provider": "synthetic", "settings": {"token": "SYNTHETIC-NOT-A-TOKEN"}, "writeAddress": true, "agreeTerms": true}},
+    {"note": "The token stays as it was: nothing but writeAddress changes", "body": {"name": "cassist.example.invalid", "provider": "synthetic", "writeAddress": false, "agreeTerms": true}},
+    {"note": "What would happen? Without the token", "body": {"name": "music.example.invalid", "provider": "synthetic", "check": true}},
+    {"note": "The secret of the customer stays too", "body": {"name": "cassist.example.invalid", "provider": "synthetic", "customer": {"id": "SYNTHETIC-CUSTOMER"}, "agreeTerms": true}}
+   ],
+   "invalid": [
+    {"note": "For which name?", "rule": "schema", "body": {"agreeTerms": true}},
+    {"note": "A certificate of more than 4 KiB", "rule": "schema", "body": {"name": "cassist.example.invalid", "root": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}},
+    {"note": "Without https", "rule": "schema", "body": {"name": "cassist.example.invalid", "directory": "http://ca.example.invalid/directory"}},
+    {"note": "With a user name in it", "rule": "schema", "body": {"name": "cassist.example.invalid", "directory": "https://somebody@ca.example.invalid/directory"}},
+    {"note": "Browsers read a backslash as a slash", "rule": "schema", "body": {"name": "cassist.example.invalid", "directory": "https://bad.example.invalid\\.good.example.invalid/"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "It begins", "body": {}},
+    {"note": "This page would have to be paired again", "body": {"changed": false, "endsYourAddress": true, "ownUrl": "https://10.10.0.9:8443", "browsers": 2}}
+   ],
+   "invalid": []
+  }
+ },
+ "try_certificate": {
+  "request": {
+   "valid": [
+    {"note": "Now", "body": {}}
+   ],
+   "invalid": [
+    {"note": "Nothing to say", "rule": "schema", "body": {"now": true}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "It tries", "body": {}},
+    {"note": "Not yet: a server asked to wait", "body": {"changed": false}}
+   ],
+   "invalid": []
+  }
+ },
+ "remove_certificate": {
+  "request": {
+   "valid": [
+    {"note": "Forget it", "body": {}},
+    {"note": "What would happen?", "body": {"check": true}}
+   ],
+   "invalid": [
+    {"note": "Nothing to say", "rule": "schema", "body": {"name": "x"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Done", "body": {}},
+    {"note": "This page would have to be paired again", "body": {"changed": false, "endsYourAddress": true, "ownUrl": "https://10.10.0.9:8443", "browsers": 2}}
+   ],
+   "invalid": []
+  }
+ },
+ "dismiss_record": {
+  "request": {
+   "valid": [
+    {"note": "I deleted it myself", "body": {"id": "rec-1"}}
+   ],
+   "invalid": [
+    {"note": "Which one?", "rule": "schema", "body": {}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Forgotten", "body": {}}
+   ],
+   "invalid": []
+  }
+ },
+ "leave": {
+  "request": {
+   "valid": [
+    {"note": "This one", "body": {}}
+   ],
+   "invalid": [
+    {"note": "Never another one", "rule": "schema", "body": {"id": "p-2"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Out, for good", "body": {"saved": "saved"}}
+   ],
+   "invalid": [
+    {"note": "Whether it is saved is always said", "rule": "schema", "body": {}}
+   ]
+  }
+ },
+ "make_code": {
+  "request": {
+   "valid": [
+    {"note": "For the phone, with a picture to scan", "body": {"kind": "client"}},
+    {"note": "For a browser that only looks", "body": {"kind": "browser", "right": "view"}}
+   ],
+   "invalid": [
+    {"note": "For what?", "rule": "schema", "body": {}},
+    {"note": "Never with setup", "rule": "schema", "body": {"kind": "client", "right": "setup"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "To type", "body": {"code": "SYNT-HETC", "leftMs": 300000}},
+    {"note": "To scan", "body": {"code": "SYNTHETIC-CODE-0123456789", "leftMs": 300000, "address": "10.20.0.9:8443"}}
+   ],
+   "invalid": [
+    {"note": "How long it lives is always said", "rule": "schema", "body": {"code": "SYNT-HETC"}}
+   ]
+  }
+ },
+ "cancel_code": {
+  "request": {
+   "valid": [
+    {"note": "The screen was closed", "body": {}}
+   ],
+   "invalid": [
+    {"note": "Only the own one", "rule": "schema", "body": {"id": "p-2"}}
+   ]
+  },
+  "answer": {
+   "valid": [
+    {"note": "Ended", "body": {}},
+    {"note": "Nothing waits any more: perhaps somebody used it", "body": {"changed": false}}
+   ],
+   "invalid": []
+  }
+ },
+ "sequences": [
+  {"note": "A volume, then a route goes", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o1", "volume": 0}]}}}, {"take": {"sequence": 2, "from": "a2", "at": "a3", "changed": {"outputs": [{"id": "o1", "revision": "k2"}]}, "removed": {"routes": ["r1"]}}}], "then": {"at": "a3", "safe": "a3", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 0, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k2"}]}},
+  {"note": "Play, a pause after ten seconds, play", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"inputs": [{"id": "i1", "state": "paused", "can": ["resume"], "player": {"track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000, "positionMs": 10000}}}]}}}, {"take": {"sequence": 2, "from": "a2", "at": "a3", "changed": {"inputs": [{"id": "i1", "state": "playing", "can": ["pause"], "player": {"track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000, "positionMs": 10000}}}]}}}], "then": {"at": "a3", "safe": "a3", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 10000, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "A field inside a track is missing: it is null, not as before", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"inputs": [{"id": "i1", "player": {"track": {"trackInstance": 8, "title": "Synthetic radio"}, "tags": null}}]}}}], "then": {"at": "a2", "safe": "a2", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": null, "trackInstance": 8, "title": "Synthetic radio"}, "queue": null, "tags": null, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "Not muted any more", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"routes": [{"id": "r1", "mute": false}], "outputs": [{"id": "o1", "revision": "k2"}]}}}], "then": {"at": "a2", "safe": "a2", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k2"}], "routes": [{"media": ["audio"], "gain": 0, "mute": false, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "After coming back, a whole entry replaces: it is not muted any more", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a9", "resumed": true, "changed": {"routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing"}]}, "from": "a1", "right": "control"}}], "then": {"at": "a9", "safe": "a9", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": false, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "After coming back without resumed, everything old is forgotten", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"begin": {"engineInstance": "engine-2", "sequence": 0, "at": "b1", "setupAt": "s1", "changed": {"outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}, "right": "control"}}], "then": {"at": "b1", "safe": "b1", "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}]}},
+  {"note": "A message was missed", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 3, "from": "a2", "at": "a3", "changed": {"outputs": [{"id": "o1", "volume": 1}]}}, "again": true}], "then": {"at": "a1", "safe": "a1", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "A change of a thing that is not known", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o9", "volume": 1}]}}, "again": true}], "then": {"at": "a1", "safe": "a1", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "A slow client gets what changed whole", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "at": "a8", "changed": {"outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 70, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}, "from": "a1"}}], "then": {"at": "a8", "safe": "a8", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 70, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "The reason and the age go with the state", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"inputs": [{"id": "i1", "state": "failed", "reason": "library_io", "forMs": 0, "player": {"track": null}}]}}}, {"take": {"sequence": 2, "from": "a2", "at": "a3", "changed": {"inputs": [{"id": "i1", "state": "stopped", "reason": null}]}}}], "then": {"at": "a3", "safe": "a3", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": null, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "stopped", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "A message was missed, and then only a new thing comes", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 2, "from": "a2", "at": "a3", "changed": {"outputs": [{"id": "o2", "whole": true, "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}}, "again": true}], "then": {"at": "a1", "safe": "a1", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "A change in two parts", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o2", "whole": true, "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}, "more": true}}, {"take": {"sequence": 2, "from": "a2", "at": "a2", "changed": {"groups": [{"id": "g1", "whole": true, "name": "Synthetic both", "outputs": ["o1", "o2"], "together": true, "volume": 40, "revision": "q1"}]}}}], "then": {"at": "a2", "safe": "a2", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}, {"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o2", "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "groups": [{"outputs": ["o1", "o2"], "together": true, "volume": 40, "createdBy": null, "id": "g1", "name": "Synthetic both", "revision": "q1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "The connection ends between two parts: the client goes on from the last whole one", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o1", "volume": 9}]}, "more": true}}, {"begin": {"engineInstance": "engine-1", "sequence": 0, "from": "a1", "at": "a2", "resumed": true, "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic other", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 9, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}, "right": "control"}}], "then": {"at": "a2", "safe": "a2", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic other", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 9, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "Turning one room turns the group", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o2", "whole": true, "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "groups": [{"id": "g1", "whole": true, "name": "Synthetic both", "outputs": ["o1", "o2"], "together": true, "volume": 40, "revision": "q1"}]}}}, {"take": {"sequence": 2, "from": "a2", "at": "a3", "changed": {"outputs": [{"id": "o1", "volume": 70}], "groups": [{"id": "g1", "volume": 70}]}}}], "then": {"at": "a3", "safe": "a3", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 70, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}, {"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o2", "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "groups": [{"outputs": ["o1", "o2"], "together": true, "volume": 70, "createdBy": null, "id": "g1", "name": "Synthetic both", "revision": "q1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "A speaker goes and comes back", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o2", "whole": true, "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}}}, {"take": {"sequence": 2, "from": "a2", "at": "a3", "removed": {"outputs": ["o2"]}}}, {"take": {"sequence": 3, "from": "a3", "at": "a4", "changed": {"outputs": [{"id": "o2", "whole": true, "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 5, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}}}], "then": {"at": "a4", "safe": "a4", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}, {"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 5, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o2", "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "How long until it is in sync", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o1", "sync": "joining", "syncInSeconds": 4}]}}}, {"take": {"sequence": 2, "from": "a2", "at": "a3", "changed": {"outputs": [{"id": "o1", "name": "Synthetic pantry"}]}}}, {"take": {"sequence": 3, "from": "a3", "at": "a4", "changed": {"outputs": [{"id": "o1", "sync": "in_sync"}]}}}], "then": {"at": "a4", "safe": "a4", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic pantry", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "Something is wrong, and then it is well again", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o1", "health": {"state": "gaps", "forMs": 5, "message": "This speaker loses sound again and again. Check its Wi-Fi."}}]}}}, {"take": {"sequence": 2, "from": "a2", "at": "a3", "changed": {"outputs": [{"id": "o1", "health": {"state": "ok"}}]}}}], "then": {"at": "a3", "safe": "a3", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "How healthy it is was not said", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o2", "whole": true, "name": "Synthetic bath", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "revision": "k1"}]}}, "again": true}], "then": {"at": "a1", "safe": "a1", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "A fade to silence", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"routes": [{"id": "r1", "mute": false, "gain": -60, "fade": {"leftMs": 2000, "curve": "linear"}}]}}}], "then": {"at": "a2", "safe": "a2", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": -60, "mute": false, "fade": {"to": null, "leftMs": 2000, "curve": "linear"}, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "The engine cannot say what changed", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"at": "a9", "resync": true}, "again": true}], "then": {"at": "a1", "safe": "a1", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}},
+  {"note": "The middle part of a split message is missing", "steps": [{"begin": {"engineInstance": "engine-1", "sequence": 0, "at": "a1", "setupAt": "s1", "changed": {"inputs": [{"id": "i1", "whole": true, "name": "Synthetic player", "kind": "player", "created": true, "removable": true, "state": "playing", "can": ["pause"], "whenUnheard": "pause", "health": {"state": "ok"}, "player": {"modes": {"repeat": "off", "applies": true}, "track": {"trackInstance": 7, "title": "Synthetic tone", "durationMs": 180000}, "tags": {"title": "Tone", "artist": "Synthetic artist"}}}], "outputs": [{"id": "o1", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}], "routes": [{"id": "r1", "whole": true, "from": "i1", "to": "o1", "state": "playing", "mute": true}]}, "right": "control"}}, {"take": {"sequence": 1, "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o2", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}, "more": true}}, {"take": {"sequence": 3, "from": "a2", "at": "a2", "changed": {"outputs": [{"id": "o4", "whole": true, "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "sync": "in_sync", "volume": 40, "can": ["volume"], "health": {"state": "ok"}, "revision": "k1"}]}}, "again": true}], "then": {"at": "a2", "safe": "a1", "inputs": [{"media": ["audio"], "channels": 2, "created": true, "createdBy": null, "removable": true, "temporary": false, "reason": null, "forMs": null, "can": ["pause"], "whenUnheard": "pause", "lead": null, "duck": null, "player": {"track": {"positionMs": 0, "sampleAgeMs": 0, "durationMs": 180000, "trackInstance": 7, "title": "Synthetic tone"}, "queue": null, "tags": {"title": "Tone", "artist": "Synthetic artist", "album": null}, "preparing": null, "skipped": null, "modes": {"shuffle": false, "applies": true, "repeat": "off"}}, "id": "i1", "name": "Synthetic player", "kind": "player", "state": "playing", "health": {"forMs": null, "message": null, "state": "ok"}}], "outputs": [{"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o1", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}, {"media": ["audio"], "channels": 2, "available": true, "reason": null, "listeners": null, "members": null, "volume": 40, "can": ["volume"], "delayMs": null, "sync": "in_sync", "syncInSeconds": null, "correctionMs": 0, "correctionRange": null, "id": "o2", "name": "Synthetic kitchen", "kind": "cast_device", "connection": "connected", "health": {"forMs": null, "message": null, "state": "ok"}, "revision": "k1"}], "routes": [{"media": ["audio"], "gain": 0, "mute": true, "fade": null, "reason": null, "id": "r1", "from": "i1", "to": "o1", "state": "playing"}]}}
+ ]
+}

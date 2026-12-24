@@ -261,9 +261,16 @@ pub(super) struct LanReport {
     /// Only with `failed` and `off`: the category, as with `lan_failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<String>,
+    /// Only with `state_directory_unclear`: the program that is in the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) program: Option<String>,
     /// `https://ADDRESS:PORT`, if it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) address: Option<String>,
+    /// The SHA-256 of the player's own certificate, as browsers show it. Only with
+    /// `running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fingerprint: Option<String>,
     /// Absent if the player could not look in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_backup: Option<LastBackup>,

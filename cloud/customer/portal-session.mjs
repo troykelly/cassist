@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
 // Private local SQLite proof. No hosted adapter, route, or public issuer.
-import {leasedReplaySchema,leasedReplayReclaim,leasedReplayBurn,leasedRecoveryReplayBurn} from './login-replay.mjs';
 const time = n => Number.isSafeInteger(n) && n > 0;
 const tick = n => Number.isSafeInteger(n) && n >= 0;
 const opaque = (s,max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^!-~]/.test(s);
@@ -12,9 +11,14 @@ const encoder = new TextEncoder();
 const cap = 1024;
 const window = 300_000;
 const lifetime = 86_400_000;
+// The HTTP adapter allows no longer request. After a step back the owner waits twice
+// as long, so that nothing that began before it still runs.
+const longestRequestMs = 15_000, stepBackMs = 2*longestRequestMs;
 
 function profile(input) {
   const values = scopeKeys.map(key => input[key]);
+  // The seal of the login cookie takes 32 characters: epoch, a dash and the generation.
+  if (typeof input.epoch !== 'string' || input.epoch.length > 22) throw TypeError('invalid local session profile');
   if (input.localQualification !== true || !values.every((value,i) => opaque(value,i===4?1024:128)) ||
       !tick(input.skewMs) || input.skewMs > 1000 || !time(input.ttlMs) || input.ttlMs < 1000 || input.ttlMs > lifetime ||
       !time(input.issueSlots) || input.issueSlots > cap) throw TypeError('invalid local session profile');
@@ -28,7 +32,9 @@ function profile(input) {
 
 const schema = `CREATE TABLE portal_session_profile (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), pin TEXT NOT NULL,
-  remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND ${cap})
+  remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND ${cap}),
+  seen INTEGER NOT NULL DEFAULT 0, -- the latest time at a sign-in
+  generation INTEGER NOT NULL DEFAULT 0 -- how often the clock was found to have stepped back
 ) STRICT;
 CREATE TABLE portal_session (
   digest BLOB PRIMARY KEY CHECK(length(digest)=32),
@@ -41,11 +47,11 @@ CREATE TABLE portal_session (
   UNIQUE(retire_at,tag)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX portal_session_due ON portal_session(purge_at,digest);
-CREATE INDEX portal_session_expiry ON portal_session(expires_at,digest) WHERE browser IS NOT NULL;
 CREATE INDEX portal_session_browser ON portal_session(browser,expires_at) WHERE browser IS NOT NULL;`;
 
 const query = (db,sql,...args) => db.prepare(sql).all(...args);
 function transaction(db, action) {
+  if (typeof db.transactionSync==='function') return db.transactionSync(action);
   db.exec('BEGIN IMMEDIATE');
   try {
     const value = action();
@@ -63,13 +69,13 @@ export function provisionLocalPortalSessions(db, input) {
     const {pin,issueSlots} = profile(input);
     return transaction(db,()=>{
       db.exec(schema);
-      query(db,'INSERT INTO portal_session_profile VALUES (1,?,?)',pin,issueSlots);
+      query(db,'INSERT INTO portal_session_profile(singleton,pin,remaining) VALUES (1,?,?)',pin,issueSlots);
       return true;
     });
   } catch { return false; }
 }
 
-const reserveSql = `UPDATE portal_session_profile SET remaining=remaining-1
+const reserveSql = `UPDATE portal_session_profile SET remaining=remaining-1,seen=max(seen,${primary})
  WHERE singleton=1 AND pin=? AND remaining>0 AND ${live} RETURNING 1 AS reserved`;
 const current = 'EXISTS(SELECT 1 FROM portal_session_profile WHERE singleton=1 AND pin=?)';
 const exists = 'EXISTS(SELECT 1 FROM login_replay WHERE retire_at=? AND tag=?)';
@@ -93,277 +99,72 @@ const statusSql = `SELECT ${primary} AS observed_at,
  FROM portal_session_profile WHERE singleton=1 AND pin=? AND ${live}`;
 const logoutSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser=?
  AND expires_at>${primary} AND ${current} AND ${live} RETURNING 1 AS revoked`;
-const scrubSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest IN (
- SELECT digest FROM portal_session INDEXED BY portal_session_expiry WHERE browser IS NOT NULL AND expires_at<=?
- ORDER BY expires_at,digest LIMIT 4
- ) AND ${current} AND ${live} RETURNING 1 AS scrubbed`;
+// Only for a session whose cookie was never sent: its random ID is known to nobody
+// else, so its own digest is enough. Needs no clock; it can only take rights away.
+const discardSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser IS NOT NULL
+ AND ${current} RETURNING 1 AS discarded`;
+async function discardSession(db,pin,sessionId) {
+  try {
+    if (!bearer(sessionId)) return false;
+    return ack(query(db,discardSql,await digest('session',sessionId),pin),'discarded');
+  } catch { return false; }
+}
+// A few expired sessions go with each new sign-in, which adds only one. So nobody's
+// data stays because nothing removes it, and nothing runs on a timer.
 const pruneSql = `DELETE FROM portal_session WHERE digest IN (
  SELECT digest FROM portal_session WHERE purge_at<=? ORDER BY purge_at,digest LIMIT 4
- ) AND ${current} AND ${live} RETURNING 1 AS purged`;
+ ) AND ${current} AND ${live}`;
 
 const fromTag = s => Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')+'='), c=>c.charCodeAt(0));
 const digest = async (purpose, value) => new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(`cassist:portal-local:v1:${purpose}:${value}`)));
 const ack = (rows,key) => rows.length === 1 && Object.keys(rows[0]).length === 1 && rows[0][key] === 1;
 
-// Fixed, private qualification profile, not a production clock relationship.
-const leaseDuration=86_720_000, margin=1000, leasedSkew=10, leasedTimeout=10_000;
-const leasedInstallations=new WeakMap();
-const qualificationDuration=2*leaseDuration;
-const leaseProfile=`CREATE TABLE portal_binding_budget (
-  singleton INTEGER PRIMARY KEY CHECK(singleton=1), remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND ${cap})
-) STRICT;
-CREATE TABLE portal_binding_lease (
-  digest BLOB PRIMARY KEY CHECK(length(digest)=32), expires_at INTEGER NOT NULL CHECK(expires_at>0)
-) STRICT, WITHOUT ROWID;`;
-const leaseExists='EXISTS(SELECT 1 FROM portal_binding_lease WHERE digest=? AND expires_at=?)';
-const leasedMint=`INSERT INTO portal_binding_lease SELECT ?,${primary}+? WHERE ${current} AND ${live}
- AND EXISTS(SELECT 1 FROM portal_binding_budget WHERE singleton=1 AND remaining>0)
- ON CONFLICT DO NOTHING RETURNING expires_at`;
-const leasedRead=`SELECT expires_at FROM portal_binding_lease WHERE digest=? AND ${current} AND ${live}`;
-const leasedPairRead=`SELECT expires_at AS lease,
- (SELECT expires_at FROM portal_session WHERE digest=? AND browser=?) AS session
- FROM portal_binding_lease WHERE digest=? AND ${current} AND ${live}`;
-// No caller-supplied SQL identifiers or fragments. Only these fixed two shapes.
-const leasedIssueBase=`INSERT INTO portal_session(digest,browser,subject,retire_at,tag,expires_at,purge_at)
- SELECT ?,?,?,?,?,?,? WHERE ${hasSlot} AND ${leaseExists} AND ${live}
- AND ? <= min(${primary}+?,?-?)
- AND EXISTS(SELECT 1 FROM portal_leased_replay WHERE retire_at=? AND tag=?)
- AND NOT EXISTS(${recoveryBrowserGuard})`;
-const leasedIssueEnd='ON CONFLICT DO NOTHING RETURNING expires_at';
-const leasedOrdinaryIssue=`${leasedIssueBase} ${leasedIssueEnd}`;
-const leasedRecoveryIssue=`${leasedIssueBase}
- AND NOT EXISTS(SELECT 1 FROM portal_session WHERE digest=? AND browser=? AND expires_at>?) ${leasedIssueEnd}`;
-function exactInt(rows,key) {
-  if (rows.length===0) return null;
-  if (rows.length!==1 || Object.keys(rows[0]).length!==1 || !time(rows[0][key])) throw Error('unconfirmed leased receipt');
-  return rows[0][key];
-}
-function leasedAck(rows,key) {
-  const value=exactInt(rows,key);
-  if (value===null) return false;
-  if (value!==1) throw Error('unconfirmed leased mutation');
-  return true;
-}
-const usable=(expiry,hi)=>time(expiry) && expiry<=253402300799999 && Math.floor(expiry/1000)*1000-hi>=1000;
-
-// An unexported WeakMap associates only virgin, one-shot installation tokens
-// with their private port bundle. There is no attach path for a persisted DB.
-export function takeLocalLeasedPortal(owner,config) {
-  const ports=leasedInstallations.get(owner);
-  if (!ports || config.origin+'/_auth/callback'!==ports.redirect || config.redirect!==ports.redirect || config.authorization!==ports.authorization ||
-      config.sessionTtlMs!==lifetime || config.requestTimeoutMs!==leasedTimeout) throw TypeError('invalid local leased owner');
-  leasedInstallations.delete(owner);
-  return ports;
-}
-
-export async function provisionLocalLeasedPortal(db,input,{clock,transaction:codec,bindOidc}) {
-  const p=profile(input), {mintSlots,attemptSlots,authorization}=input;
-  if (p.skewMs!==leasedSkew || p.ttlMs!==lifetime || !time(mintSlots) || mintSlots>cap ||
-      !time(attemptSlots) || attemptSlots>4096 || !time(codec?.retentionMs) || codec.retentionMs>window || codec.epoch!==p.epoch ||
-      ![clock,bindOidc].every(fn=>typeof fn==='function') || typeof authorization!=='string' ||
-      authorization.length>1024 || new URL(authorization).origin!==p.issuer) throw TypeError('invalid local leased profile');
-  const codecPin=k=>k?[k.id,k.from,k.until]:null;
-  const tx=Object.freeze({...codec,current:Object.freeze({...codec.current}),
-    previous:codec.previous===undefined?undefined:Object.freeze({...codec.previous})});
-  const pin=JSON.stringify(['leased-local:v1',p.pin,authorization,leaseDuration,margin,leasedTimeout,qualificationDuration,mintSlots,attemptSlots,
-    tx.retentionMs,codecPin(tx.current),codecPin(tx.previous)]);
-  // Node's private qualifier stages JOSE; ordinary dependency-free local
-  // session tests and the Worker composition need not load this path.
-  const {bindLeasedPortalTransaction:bindTransaction}=await import('./portal-transaction.mjs');
-  bindTransaction(tx,{clock:()=>0,stage:()=>false,read:()=>null,claim:()=>false},{priorDigest:null,lease:null});
-  const first=clock(), ownerEnd=first?.elapsed+qualificationDuration;
-  if (first?.epoch!==p.epoch || !time(first.wall) || !tick(first.elapsed) || !time(ownerEnd)) throw TypeError('invalid leased clock');
-  transaction(db,()=>{
-    if (query(db,'PRAGMA database_list').some(row=>row.name!=='main' && row.name!=='temp') ||
-        query(db,'SELECT 1 FROM main.sqlite_schema UNION ALL SELECT 1 FROM temp.sqlite_schema LIMIT 1').length)
-      throw TypeError('leased owner requires virgin database');
-    db.exec(schema);db.exec(leaseProfile);db.exec(leasedReplaySchema);
-    query(db,'INSERT INTO portal_session_profile VALUES (1,?,?)',pin,p.issueSlots);
-    query(db,'INSERT INTO portal_binding_budget VALUES (1,?)',mintSlots);
-  });
-  let attempts=attemptSlots,lastWall=first.wall,lastElapsed=first.elapsed,fault=false;
-  const admitted=new WeakSet(), spent=new WeakSet();
-  const scopeMatches=scope=>['environment','group','issuer','clientId','redirect'].every(key=>scope?.[key]===p[key]);
-  function point(context,cutoff=Number.MAX_SAFE_INTEGER) {
-    if (fault) return null;
-    const v=clock();
-    if (v?.epoch!==p.epoch || !time(v.wall) || !tick(v.elapsed) || v.wall<lastWall || v.elapsed<lastElapsed ||
-        lastWall && Math.abs((v.wall-lastWall)-(v.elapsed-lastElapsed))>leasedSkew) {
-      fault=true;return null;
-    }
-    lastWall=v.wall;lastElapsed=v.elapsed;
-    const lo=v.wall-leasedSkew, hi=v.wall+leasedSkew+1;
-    if (context.signal.aborted || !time(lo) || !time(hi) || hi>=context.deadline || v.elapsed>=context.elapsedDeadline ||
-        v.elapsed>=ownerEnd || hi>=cutoff) return null;
-    return {lo,hi};
-  }
-  function admit(context) {
-    if (!attempts || spent.has(context) || admitted.has(context) || !point(context)) return false;
-    attempts--;admitted.add(context);return true;
-  }
-  function use(context) {
-    if (!admitted.delete(context)) return false;
-    spent.add(context);return !!point(context);
-  }
-  const tokens=(...args)=>Promise.all(args.map(([kind,value])=>digest(kind,value)));
-  const freshLease=(lease,hi)=>time(lease) && hi<lease-margin;
-  const stageFits=(hi,lease)=>freshLease(lease,hi) && hi<=lease-window-margin;
-  const getLease=(binding,bounds)=>exactInt(query(db,leasedRead,binding,pin,bounds.lo,bounds.hi),'expires_at');
-  function observe(binding,session,bounds) {
-    const rows=query(db,leasedPairRead,session,binding,binding,pin,bounds.lo,bounds.hi);
-    if (rows.length!==1 || !freshLease(rows[0].lease,bounds.hi) ||
-        rows[0].session!==null && !time(rows[0].session)) return null;
-    return rows[0];
-  }
-  async function mint(browser,context) {
-    if (!use(context) || !bearer(browser)) return null;
-    const binding=await digest('browser',browser);
-    const lease=transaction(db,()=>{
-      const b=point(context);
-      if (!b || !time(b.hi+leaseDuration)) return null;
-      const value=exactInt(query(db,leasedMint,binding,leaseDuration,pin,b.lo,b.hi),'expires_at');
-      if (!value) return null;
-      if (!leasedAck(query(db,'UPDATE portal_binding_budget SET remaining=remaining-1 WHERE singleton=1 AND remaining>0 RETURNING 1 AS reserved'),'reserved'))
-        throw Error('unconfirmed lease debit');
-      const commit=point(context);
-      if (!commit || !usable(value,commit.hi)) throw Error('expired lease mint');
-      return value;
-    });
-    const after=point(context);
-    return after && usable(lease,after.hi)?lease:null;
-  }
-  async function start(browser,prior,context,stage) {
-    if (!use(context) || !bearer(browser) || prior!==null && !bearer(prior)) return null;
-    const [binding,session]=await tokens(['browser',browser],...(prior?[['session',prior]]:[]));
-    const b=point(context);
-    if (!b) return null;
-    const row=session?observe(binding,session,b):null;
-    const lease=session?row?.lease:getLease(binding,b);
-    if (!stageFits(b.hi,lease) || session && row.session!==null && row.session>b.lo) return null;
-    const readClock=()=>{const now=point(context);return now && stageFits(now.hi,lease)?lastWall:NaN;};
-    let stagedUntil;
-    const codec=bindTransaction(tx,{clock:readClock,read:()=>null,claim:()=>false,
-      // Observe the actual encoded stamp, not an unrelated HTTP sample.
-      stage(value,issued,until) {
-        const stampHi=issued+leasedSkew+1, final=point(context,until);
-        if (!time(stampHi) || !final || issued>lastWall || !stageFits(stampHi,lease) || !stageFits(final.hi,lease)) return false;
-        if (session) {
-          const latest=observe(binding,session,final);
-          if (latest?.lease!==lease || latest.session!==null && latest.session>final.lo) return false;
-        } else if (getLease(binding,final)!==lease) return false;
-        if (!stage(value)) return false;
-        stagedUntil=until;return true;
-      }},{priorDigest:session?.toBase64({alphabet:'base64url',omitPadding:true})??null,lease});
-    let putUsed=false;
-    const adapter=bindOidc(Object.freeze({put(input){
-      if (putUsed) return false;
-      putUsed=true;return scopeMatches(input?.scope) && input.browser===browser?codec.put(input):false;
-    },take:()=>null}),readClock);
-    const location=await adapter.begin(browser);
-    return stagedUntil?{location,ready(){const after=point(context,stagedUntil);return !!after && stageFits(after.hi,lease);}}:null;
-  }
-  async function complete(browser,prior,target,read,context) {
-    if (!use(context) || !bearer(browser) || prior!==null && !bearer(prior)) return null;
-    const [binding,session]=await tokens(['browser',browser],...(prior?[['session',prior]]:[]));
-    const priorDigest=session?.toBase64({alphabet:'base64url',omitPadding:true})??null;
-    let marker,lease,attempted=false;
-    const OidcClock=()=>point(context,marker?Math.min(marker.expiresAt,lease-margin):undefined)?lastWall:NaN;
-    const codec=bindTransaction(tx,{clock:OidcClock,read,stage:()=>false,claim(value,descriptor) {
-      if (attempted) return false;
-      attempted=true;
-      if (descriptor?.browser!==browser || descriptor?.priorDigest!==priorDigest || !time(descriptor.lease) ||
-          !bearer(value?.tag) || !time(value.expiresAt) || value.retireAt-value.expiresAt!==tx.retentionMs) return false;
-      const end=Math.min(value.expiresAt,descriptor.lease-margin);
-      const won=transaction(db,()=>{
-        const b=point(context,end);
-        if (!b) return false;
-        const retired=query(db,leasedReplayReclaim,b.lo,b.hi);
-        if (retired.length>4 || !retired.every(row=>Object.keys(row).length===1 && row.retired===1)) throw Error('unconfirmed replay retirement');
-        const args=[value.retireAt,fromTag(value.tag),b.lo,b.hi,pin,binding,descriptor.lease];
-        const won=leasedAck(query(db,session?leasedRecoveryReplayBurn:leasedReplayBurn,...args,...(session?[session,binding,b.lo]:[])),'burned');
-        if (won && !point(context,end)) throw Error('expired replay claim');
-        return won;
-      });
-      if (!won || !point(context,end)) return false;
-      marker=value;lease=descriptor.lease;
-      return true;
-    }},{priorDigest,lease:null});
-    let takeUsed=false;
-    const adapter=bindOidc(Object.freeze({put:()=>false,take(input){
-      if (takeUsed) return null;
-      takeUsed=true;return scopeMatches(input?.scope) && input.browser===browser?codec.take(input):null;
-    }}),OidcClock);
-    const identity=await adapter.complete(target,browser);
-    if (!marker || !point(context,Math.min(marker.expiresAt,lease-margin)) || !identity ||
-        identity.environment!==p.environment || identity.group!==p.group || identity.issuer!==p.issuer || !opaque(identity.subject,255)) return null;
-    let used=false;
-    // This one-use issuance witness closes over the authenticated lease, both
-    // digests, replay winner and exact request context. It is never serialized.
-    return async sessionId=>{
-      if (used) return null;
-      used=true;
-      if (!bearer(sessionId)) return null;
-      const digestS=await digest('session',sessionId), tag=fromTag(marker.tag);
-      const end=Math.min(marker.expiresAt,lease-margin);
-      const E=transaction(db,()=>{
-        const b=point(context,end);
-        const expiry=b && Math.min(b.lo+p.ttlMs,lease-margin);
-        if (!b || !usable(expiry,b.hi)) return null;
-        const args=[digestS,binding,identity.subject,marker.retireAt,tag,expiry,Math.max(expiry,marker.retireAt),
-          pin,binding,lease,b.lo,b.hi,expiry,p.ttlMs,lease,margin,marker.retireAt,tag,binding,b.lo];
-        const result=exactInt(query(db,session?leasedRecoveryIssue:leasedOrdinaryIssue,...args,...(session?[session,binding,b.lo]:[])),'expires_at');
-        if (result!==expiry) {if (result!==null) throw Error('unconfirmed leased expiry');return null;}
-        if (!leasedAck(query(db,reserveSql,pin,b.lo,b.hi),'reserved')) throw Error('unconfirmed issue slot');
-        const commit=point(context,end);
-        if (!commit || !usable(result,commit.hi)) throw Error('expired leased issue');
-        return result;
-      });
-      const after=point(context,end);
-      return after && usable(E,after.hi)?Object.freeze({expiresAt:E,cutoff:end}):null;
-    };
-  }
-  async function pair(action,{browser,sessionId},context) {
-    if (!use(context) || !bearer(browser) || !bearer(sessionId)) return 'unavailable';
-    const [binding,session]=await tokens(['browser',browser],['session',sessionId]);
-    if (action==='status') {
-      const b=point(context), row=b && observe(binding,session,b), after=point(context);
-      if (!row || !after || !freshLease(row.lease,after.hi)) return 'unavailable';
-      return row.session===null || row.session<=b.lo?'invalid':row.session>after.hi?'current':'unavailable';
-    }
-    const revoked=transaction(db,()=>{
-      const b=point(context);
-      if (!b) return false;
-      const result=leasedAck(query(db,`UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser=?
-        AND ${current} AND ${live} RETURNING 1 AS revoked`,session,binding,pin,b.lo,b.hi),'revoked');
-      if (result && !point(context)) throw Error('expired leased logout');
-      return result;
-    });
-    return point(context) && revoked?'revoked':'unavailable';
-  }
-  const owner=Object.freeze(Object.create(null));
-  leasedInstallations.set(owner,Object.freeze({redirect:p.redirect,authorization,clock:()=>clock()?.wall,elapsed:()=>clock()?.elapsed,
-    admit,mint,start,complete,release(context,expiry,cutoff){const b=point(context,cutoff);return !!b && usable(expiry,b.hi);},
-    status:(value,context)=>pair('status',value,context),logout:(value,context)=>pair('logout',value,context)}));
-  return owner;
-}
-
 // Install the trusted verifier factory once. Its request-local claim and verify
 // ports must compose the same-primary replay, seal and configured OIDC core.
 // Only the private installer may supply the request scope to bindCompletion;
 // the returned single-use callback takes untrusted URL/browser data, not ports.
-export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, prepareRecovery}) {
+// eraser, where the storage has an alarm, keeps the promise of eraseExpired below.
+export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, prepareRecovery, eraser}) {
   const p = profile(input);
   if (![clock,prepareCompletion].every(fn=>typeof fn==='function')) throw TypeError('missing trusted local session ports');
   const witnesses = new WeakMap();
-  let lastWall=0,lastElapsed=0,fault=false;
+  let last=null,behind=null,steps=0,generation=0,fault=false,locked=false;
+  const begun=new WeakMap(); // How many steps back there were when a request began.
+  const transact=action=>{locked=true;try {return transaction(db,action);} finally {locked=false;}};
   function sample(context) {
     if (fault) return null;
     const v = clock();
-    if (v?.epoch!==p.epoch || !time(v.wall) || !tick(v.elapsed) || v.wall<lastWall || v.elapsed<lastElapsed) {
-      fault=true; return null;
+    if (v?.epoch!==p.epoch || !time(v.wall) || !tick(v.elapsed)) {
+      fault=true; return null; // A wrong set-up, not a moment that passes.
     }
-    const point={wall:v.wall,elapsed:v.elapsed};
-    lastWall=point.wall; lastElapsed=point.elapsed;
+    const point={wall:v.wall,elapsed:v.elapsed}, before=(a,b)=>a.wall<b.wall || a.elapsed<b.elapsed;
+    // A new owner, such as after a move, knows the time of the last sign-in.
+    if (last===null) {
+      const [row]=query(db,'SELECT seen,generation FROM portal_session_profile WHERE singleton=1 AND pin=?',p.pin);
+      last={wall:row?.seen??0,elapsed:0};generation=row?.generation??0;
+    }
+    if (before(point,last)) {
+      // The clock stepped back, such as when the object moved to another machine.
+      // Refuse until it has caught up, or for a limited time if it is far behind.
+      if (behind===null) steps++;
+      if (behind===null || before(point,behind)) behind=point;
+      if (point.wall-behind.wall<stepBackMs || point.elapsed-behind.elapsed<stepBackMs || locked) return null;
+      // What was over stays over: with the earlier time it would be valid again. If the
+      // clock had been ahead by mistake, sessions made then would last too long. The
+      // new generation ends every sign-in that was under way, see transactionEpoch.
+      const over=last.wall, left=transact(()=>{
+        query(db,'DELETE FROM portal_session WHERE expires_at<=? OR expires_at>?',over,point.wall+p.ttlMs);
+        // Read back what is stored: a commit whose answer is lost happens twice.
+        [{generation}]=query(db,'UPDATE portal_session_profile SET seen=?,generation=generation+1 WHERE singleton=1 AND pin=? RETURNING generation',point.wall,p.pin);
+        return query(db,'SELECT min(purge_at) AS next FROM portal_session')[0].next;
+      });
+      if (left!==null) eraser?.plan(left); // An alarm from the wrong time is set again.
+    }
+    behind=null;last=point;
+    // No request goes on across a step back, nor one that would have more time left
+    // than any may have.
+    const most=longestRequestMs+p.skewMs;
+    if (context.steps!==steps || context.deadline-point.wall>most || context.elapsedDeadline-point.elapsed>most) return null;
     if (context.signal.aborted || point.wall>=context.deadline || point.elapsed>=context.elapsedDeadline) return null;
     return point;
   }
@@ -374,7 +175,8 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
   }
   function deadline(context) {
     if (!time(context?.deadline) || !tick(context?.elapsedDeadline) || !(context?.signal instanceof AbortSignal)) return null;
-    return Object.freeze({signal:context.signal,deadline:context.deadline,elapsedDeadline:context.elapsedDeadline});
+    if (!begun.has(context)) begun.set(context,steps);
+    return Object.freeze({signal:context.signal,deadline:context.deadline,elapsedDeadline:context.elapsedDeadline,steps:begun.get(context)});
   }
   function bindCompletion(context,requestScope) {
     const {claim,verify}=prepareCompletion(requestScope,context);
@@ -426,7 +228,13 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
           recovery=Object.freeze({browser,priorDigest}); // Equals the authenticated descriptor above.
           const binding=await digest('browser',recovery.browser);
           const fresh=active && sample(guard), bounds=fresh && interval(guard,fresh,exact.expiresAt);
-          if (!bounds || await claim(Object.freeze({...exact,mode:'recover'}),Object.freeze({mode:'recover',low:bounds[0],high:bounds[1],pin:p.pin,
+          // The claim is one storage batch, so the time cannot be read again inside it.
+          // Waiting is limited by the claim's own arrival window, the request deadline
+          // and the expiry, not by skewMs. A database clock that runs ahead by
+          // no more than that window is accepted here, as in an ordinary claim; the issue
+          // that follows allows skewMs only. The lower bound stays: a prior session that
+          // had surely ended then has also ended later.
+          if (!bounds || await claim(Object.freeze({...exact,mode:'recover'}),Object.freeze({mode:'recover',low:bounds[0],high:Math.min(guard.deadline,exact.expiresAt),pin:p.pin,
               session:fromTag(recovery.priorDigest),binding}))!==true || !active) return false;
         } else if (descriptor!==undefined || await claim(exact,guard)!==true || !active) return false;
         const after=sample(guard);
@@ -457,30 +265,33 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
       const before=sample(guard);
       if (!before || receipt.context!==context || browser!==receipt.browser || !bearer(sessionId) ||
           !time(expiresAt) || expiresAt<=before.wall || expiresAt-before.wall>p.ttlMs || before.wall>=admitted.expiresAt) return false;
-      const [session,binding]=await Promise.all([digest('session',sessionId),digest('browser',browser)]);
-      const point=sample(guard);
-      const notAfter=Math.min(expiresAt,admitted.expiresAt), bounds=point && interval(guard,point,notAfter);
-      if (!bounds) return false;
+      const [session,binding]=await Promise.all([digest('session',sessionId),digest('browser',browser),eraser?.ready()]);
+      const notAfter=Math.min(expiresAt,admitted.expiresAt);
+      // Waiting for the lock and each write take time. Sample again before every
+      // timed statement: skewMs covers clock disagreement, not slow storage. No
+      // valid sample (late, aborted, expired or backwards) rolls everything back.
+      const fresh=()=>{
+        const now=sample(guard), bounds=now && interval(guard,now,notAfter);
+        if (!bounds) throw Error('expired issue');
+        return bounds;
+      };
+      fresh(); // Do not take the write lock for a request that is already late.
       const tag=fromTag(admitted.tag);
-      const issued=transaction(db,()=>{
-        let writing=bounds;
-        if (recover) {
-          const locked=sample(guard);
-          writing=locked && interval(guard,locked,notAfter);
-          if (!writing) throw Error('expired recovery');
-          const [lo,hi]=writing;
-          if (!ack(query(db,recoveryInsertSql,session,binding,subject,admitted.retireAt,tag,expiresAt,
-              Math.max(expiresAt,admitted.retireAt),p.pin,admitted.retireAt,tag,binding,lo,lo,hi,
-              p.pin,fromTag(receipt.recovery.priorDigest),binding,lo),'issued')) return false;
-        } else if (!ack(query(db,insertSql,session,binding,subject,admitted.retireAt,tag,expiresAt,
-          Math.max(expiresAt,admitted.retireAt),p.pin,admitted.retireAt,tag,binding,...bounds),'issued')) return false;
-        if (!ack(query(db,reserveSql,p.pin,...writing),'reserved')) throw Error('unconfirmed issue slot');
-        if (recover) {
-          const commit=sample(guard);
-          if (!commit || commit.wall+p.skewMs>=notAfter) throw Error('expired recovery before commit');
-        }
+      const issued=transact(()=>{
+        // The earliest time that it can be: nothing goes that might still be valid.
+        const due=fresh();
+        query(db,pruneSql,due[0],p.pin,...due);
+        const [lo,hi]=fresh();
+        const args=[session,binding,subject,admitted.retireAt,tag,expiresAt,
+          Math.max(expiresAt,admitted.retireAt),p.pin,admitted.retireAt,tag,binding];
+        if (!ack(recover?query(db,recoveryInsertSql,...args,lo,lo,hi,p.pin,fromTag(receipt.recovery.priorDigest),binding,lo):
+          query(db,insertSql,...args,lo,hi),'issued')) return false;
+        if (!ack(query(db,reserveSql,p.pin,...fresh()),'reserved')) throw Error('unconfirmed issue slot');
+        const commit=sample(guard);
+        if (!commit || commit.wall+p.skewMs>=notAfter) throw Error('expired before commit');
         return true;
       });
+      if (issued) eraser?.plan(Math.max(expiresAt,admitted.retireAt)); // Before any wait, so it is stored together.
       const after=sample(guard);
       return issued && !!after && after.wall+p.skewMs<notAfter;
     } catch { return false; }
@@ -514,7 +325,7 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
         if (!after) return 'unavailable';
         return ineligible(receipt,bounds) ?? (receipt.expiry>after.wall+p.skewMs?'current':'unavailable');
       }
-      const outcome=transaction(db,()=>{
+      const outcome=transact(()=>{
         // Observe inside the same write transaction, including time after lock
         // acquisition. Never interpret a zero-row conditional update as stale.
         const locked=sample(guard), lockedBounds=locked && interval(guard,locked);
@@ -532,23 +343,31 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
       return after?outcome:'unavailable';
     } catch { return 'unavailable'; }
   }
-  function retire(action,context) {
-    try {
-      const guard=deadline(context), point=guard && sample(guard), bounds=point && interval(guard,point);
-      if (!bounds) return null;
-      // Never reclaim on a supplied clock alone. The conservative lower bound
-      // is no later than the primary clock under the verified skew contract.
-      const rows=query(db,action==='scrubbed'?scrubSql:pruneSql,bounds[0],p.pin,...bounds);
-      return sample(guard) && rows.length<=4 && rows.every(row=>Object.keys(row).length===1 && row[action]===1)?rows.length:null;
-    } catch { return null; }
+  // Nobody's data stays longer than a day after the session has ended, also if nobody
+  // signs in any more. Deletes everything that is over; returns when the next one will be,
+  // or null. For the alarm of the storage. The markers of used login cookies go as well,
+  // so this owner and a new one must both know the time.
+  function eraseExpired() {
+    const {next,seen}=transact(()=>{
+      const [{seen}]=query(db,`UPDATE portal_session_profile SET seen=max(seen,${primary}) RETURNING seen`);
+      query(db,`DELETE FROM portal_session WHERE purge_at<=${primary}`);
+      query(db,`DELETE FROM login_replay WHERE retire_at<=${primary}`);
+      return {seen,next:query(db,'SELECT min(purge_at) AS next FROM portal_session')[0].next};
+    });
+    if (last!==null && last.wall<seen) last={...last,wall:seen};
+    return next;
   }
-  return Object.freeze({bindCompletion,issue:(witness,proposal,context)=>issue(witness,proposal,context),
+  // The epoch for sealing and opening the login cookie. After a step back, time alone
+  // cannot tell an old cookie from a new one; the generation in its seal can.
+  function transactionEpoch(context) {
+    const guard=deadline(context);
+    return guard && sample(guard)?generation===0?p.epoch:`${p.epoch}-${generation}`:null;
+  }
+  return Object.freeze({bindCompletion,transactionEpoch,eraseExpired,discard:sessionId=>discardSession(db,p.pin,sessionId),issue:(witness,proposal,context)=>issue(witness,proposal,context),
     ...(typeof prepareRecovery==='function'?{recoveryDigest,bindRecoveryCompletion,
       issueRecovery:(witness,proposal,context)=>issue(witness,proposal,context,true)}:{}),
     localStatusOutcome:(input,context)=>local('status',input,context),
     localLogoutOutcome:(input,context)=>local('logout',input,context),
     localStatus:async (input,context)=>await local('status',input,context)==='current',
-    localLogout:async (input,context)=>await local('logout',input,context)==='revoked',
-    scrubExpired:context=>retire('scrubbed',context),
-    prune:context=>retire('purged',context)});
+    localLogout:async (input,context)=>await local('logout',input,context)==='revoked'});
 }

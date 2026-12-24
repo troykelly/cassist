@@ -11,6 +11,13 @@ safety, licences, privacy and publishing apply: they always do.
 Build the simplest thing that is robust. Security in proportion to a tool for the
 home.
 
+> **EFFICIENCY** every CPU cycle, byte, etc is worth saving if we can be more
+> efficient. No gain is really too small - it all adds up.
+
+The owner's words. First correct, never faltering and in sync; then efficient. Each
+pull request has the [cost table](docs/architecture.md#reliability-and-cost-gate),
+and each review a section on efficiency.
+
 Read the [requirements](docs/README.md), [architecture](docs/architecture.md)
 and the nearest component instructions before editing. More specific instructions
 add local checks; they cannot relax safety, licensing or broadcast invariants.
@@ -31,8 +38,8 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
 - Keep one reviewable change per branch. Use isolated worktrees for concurrent
   writers. Preserve unrelated edits. Record major trade-offs as decisions in docs.
 - Prefer applicable RFCs, platform APIs and measured evidence. Review every change
-  for reliability, CPU cycles, allocations, retained bytes and network overhead.
-  Explain non-applicability. Never trade correctness or sync for a benchmark.
+  for reliability and cost. Explain non-applicability. Never trade
+  correctness or sync for a benchmark.
 - Apply the [Audio MVP review gate](docs/video-readiness.md#audio-mvp-review-gate)
   to media changes. Record evidence or exclusions in the PR. Preserve future
   video support without adding a video runtime to audio-only paths.

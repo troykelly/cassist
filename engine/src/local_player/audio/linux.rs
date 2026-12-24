@@ -60,9 +60,9 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 const LEAST_ROUND: Duration = Duration::from_secs(1);
 /// Rendering may run ahead of its speed limit by this much, to fill buffers.
 const BURST: Duration = Duration::from_secs(1);
-/// An MP3 seek decodes everything before its target. Decoding is expected to
-/// manage at least this multiple of real time.
-const SEEK_DECODE_SPEED: u32 = 20;
+/// An MP3 seek reads everything before its target, which takes time on slow storage. It is
+/// expected to manage at least this multiple of real time.
+const SEEK_READ_SPEED: u32 = 20;
 /// Seven days: longer than any real track.
 pub(in crate::local_player) const MAX_POSITION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// `previous` later than this into a track goes back to its start.
@@ -141,7 +141,7 @@ impl Timing {
         if position_ms > 0 {
             limit += self.seek_allowance;
             if format == Format::Mp3 {
-                limit += Duration::from_millis(position_ms) / SEEK_DECODE_SPEED;
+                limit += Duration::from_millis(position_ms) / SEEK_READ_SPEED;
             }
         }
         limit.min(self.first_audio_limit)
