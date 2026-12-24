@@ -89,6 +89,10 @@ public final class NearbyTest {
         assertTrue(lists.size() >= 4);
         for (Object one : lists) {
             var example = WatchJson.obj(one);
+            var own = new HashMap<String, String>();
+            if (example.containsKey("pairedKeys")) for (Object key : WatchJson.list(example.get("pairedKeys"), 10))
+                own.put((String) keys.get(key), (String) WatchJson.obj(example.get("pairedNames")).get(key));
+            nearby.own(own);
             nearby.start();
             int number = 0;
             for (Object said : WatchJson.list(example.get("announcements"), 10)) {
@@ -108,6 +112,7 @@ public final class NearbyTest {
                 assertEquals(keys.get(row.get("id")), offer.id());
                 assertEquals(row.get("name"), offer.name());
                 assertEquals(row.get("sameName"), nearby.nameTwice(offer));
+                assertEquals(row.get("own"), nearby.own(offer.id()));
             }
         }
     }

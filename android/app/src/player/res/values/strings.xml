@@ -136,7 +136,10 @@
     <string name="start_looking_text">That takes a few seconds.</string>
     <string name="start_same_name">Same name as another one. Choose it to see its address.</string>
     <string name="start_pair">Pair</string>
-    <string name="start_pair_with">Pair with %1$s</string>
+    <string name="start_own">This phone knows it already.</string>
+    <string name="start_own_name">Your Cassist</string>
+    <string name="start_choose">Choose</string>
+    <string name="start_choose_named">Choose %1$s</string>
     <string name="start_none">No Cassist found in your network</string>
     <string name="start_none_text">Is the computer with Cassist switched on, and is this phone on the same Wi‑Fi? Scanning the code can still work.</string>
     <string name="start_look_again">Look again</string>
@@ -157,11 +160,11 @@
     <string name="steps_add">Choose <b>Add a phone</b> there.</string>
     <string name="steps_scan">Scan the code with this phone.</string>
     <string name="browser_if">If your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly this one.</string>
-    <string name="browser_if_new">If your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly the one shown at the end of the installation.</string>
+    <string name="browser_if_new">If your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly the one that Cassist showed after the installation.</string>
     <string name="browser_why">Why, and how to go on?</string>
     <string name="browser_title">Why, and how to go on?</string>
     <string name="browser_text">Your browser will probably warn you, because it cannot check that this is really your Cassist. Continue only if you are at home, trust the people in your network, and the address is exactly\n%1$s\nIf not, do not continue: ask the person who installed Cassist.\n\nTo continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”.</string>
-    <string name="browser_text_new">Your browser will probably warn you, because it cannot check that this is really your Cassist. Continue only if you are at home, trust the people in your network, and the address is exactly the one shown at the end of the installation. If not, do not continue: ask the person who installed Cassist.\n\nTo continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”.</string>
+    <string name="browser_text_new">Your browser will probably warn you, because it cannot check that this is really your Cassist. Continue only if you are at home, trust the people in your network, and the address is exactly the one that Cassist showed after the installation. If not, do not continue: ask the person who installed Cassist.\n\nTo continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”.</string>
     <string name="close">Close</string>
     <string name="new_title">New to Cassist?</string>
     <string name="new_install"><b>Cassist must already be installed on a computer in your home.</b> If nobody has done that yet, get it here:</string>

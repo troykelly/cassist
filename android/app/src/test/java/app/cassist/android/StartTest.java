@@ -109,6 +109,17 @@ public final class StartTest {
         assertEquals(Page.CONFIRM, start.page());
     }
 
+    /** Announced once on each card: all of its addresses are tried, not only those of one announcement. */
+    @Test public void everyAnnouncementOfTheChosenOneCounts() throws Exception {
+        start.visible(true);
+        heard.says("Synthetic house", offer("Synthetic house", HOUSE, 'h'));
+        heard.says("Synthetic house (2)", offer("Synthetic house (2)", STUDIO, 'h'));
+        heard.says("Synthetic studio", offer("Synthetic studio", "192.168.1.40", 's'));
+        assertEquals(2, start.nearby().offers().size());
+        start.choose(secret('h'));
+        assertEquals(2, knocks.size());
+    }
+
     @Test public void whatIsAnnouncedAtTheTapCounts() throws Exception {
         start.visible(true);
         heard.says("Synthetic house", offer("Synthetic house", HOUSE, 'h'));

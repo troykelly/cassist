@@ -22,6 +22,12 @@
             android:textSize="17sp" />
 
         <TextView
+            android:id="@+id/offer_own"
+            style="@style/Body.Small"
+            android:text="@string/start_own"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/offer_twice"
             style="@style/Body"
             android:layout_marginTop="4dp"
@@ -40,5 +46,5 @@
         android:layout_width="wrap_content"
         android:layout_marginStart="12dp"
         android:layout_marginTop="0dp"
-        android:text="@string/start_pair" />
+        android:text="@string/start_choose" />
 </LinearLayout>

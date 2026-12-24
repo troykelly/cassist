@@ -9,6 +9,7 @@ import android.provider.Settings;
 import java.net.URI;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.function.BiFunction;
@@ -46,6 +47,8 @@ final class Home {
     // What the screens show and keep over a rotation. The code never goes into saved state.
     Page page = Page.PLAYER;
     PairingFlow.Outcome problem;
+    /** What a Cassist is called that this phone knows. */
+    private String ownName = "Cassist";
     /** What others may call this phone. The person can change it. */
     String phone = "";
     CommandResult answer;
@@ -83,6 +86,7 @@ final class Home {
                 new Knock(new KnockTls(), Executors.newCachedThreadPool(task -> new Thread(task, "Cassist search")), handler::post, new SecureRandom()));
         String name = Settings.Global.getString(context.getContentResolver(), Settings.Global.DEVICE_NAME);
         if (name != null) phone = name;
+        ownName = context.getString(R.string.start_own_name);
     }
 
     Home(PairingFile file, PairingFlow.Networks network, PairingFlow.Networks forPairing, Executor worker, Executor lane,
@@ -171,6 +175,7 @@ final class Home {
                 runtime = null;
                 stored = next;
                 var pairing = next.pairing();
+                start.nearby().own(pairing == null ? Map.of() : Map.of(pairing.pin(), ownName));
                 if (pairing != null) {
                     runtime = new PlayerRuntime(openers.apply(pairing, () -> binding), around, () -> markLive(pairing),
                             pairing.expiresAtUnixSeconds() * 1000, pairing.wasLive());
