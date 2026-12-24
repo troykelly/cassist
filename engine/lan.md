@@ -97,7 +97,13 @@ A device with the right to set up can make a code too (`issue_device_code`), for
 
 ### Removed, but not saved
 
-A removed controller has no access from that moment. If its removal is not on the disk, a restart would bring it back, so `removed_controllers` lists it until a save without it is complete. It is kept only in memory. A browser that leaves (`POST /v1/browser/leave`) is told `saved` only if the directory was also found again by its path; asked again, it saves again.
+A removed controller has no access from that moment. If its removal is not on the disk, or the save is not where the next start looks, a restart would bring it back. So `removed_controllers` lists it until a save without it is complete and the directory was found again by its path. That list is kept only in memory.
+
+A browser leaves with `POST /v1/browser/leave`. Its access and its connections end at once in every case. Only the answer `saved` deletes the cookie. With `not_on_disk` and `still_saving` it stays in the browser: it opens nothing, but only it tells the engine who asks again, and `/v1/browser/session` says `leaving` meanwhile. Without that, a browser could be told that it has left for good, and a stolen copy of its cookie would work again after a restart.
+
+### Waiting for the disk
+
+Two pairings can be saved at a time. A right code that finds no free place waits for up to a second, in the order in which the codes came, and then keeps the place that it was given. If that is not enough, the answer is `429`. Before every `429` the engine looks once more whether this code was used meanwhile, for example by an earlier try of the same client. Then it answers with that pairing instead, or with `503` if it cannot tell.
 
 ### Locks and slow disks
 

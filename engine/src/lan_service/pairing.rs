@@ -24,7 +24,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::{watch, Notify, Semaphore},
+    sync::{watch, Notify, OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -83,6 +83,7 @@ impl Keeper {
                         // A failure stays due, and the next pass tries again.
                         Err(RecvTimeoutError::Timeout) => {
                             let _ = store.maintain(&state.authority, ClockSample::now);
+                            pairings.confirm_removals(&state);
                         }
                         Err(RecvTimeoutError::Disconnected) => return,
                         Ok(()) => break,
@@ -226,13 +227,25 @@ pub(super) fn check_certificate(state: &State) {
 }
 
 impl Pairings {
-    /// Whether what was just saved is where a restart will look.
-    fn place_of(&self, directory: io::Result<OwnedFd>) -> RevocationSave {
-        match directory {
-            Ok(directory) if self.store.is_directory(&directory) == Ok(true) => {
-                RevocationSave::Saved
-            }
-            _ => RevocationSave::DirectoryReplaced,
+    /// Whether what was just saved is where a restart will look. If so, the removals in it
+    /// are done.
+    fn place_of(&self, state: &State, directory: io::Result<OwnedFd>) -> RevocationSave {
+        let directory = directory.map(|directory| self.store.is_directory(&directory));
+        if !matches!(directory, Ok(Ok(true))) {
+            return RevocationSave::DirectoryReplaced;
+        }
+        if let Ok(mut authority) = state.authority() {
+            authority.forget_saved_removals();
+        }
+        RevocationSave::Saved
+    }
+
+    /// Another save, such as that of a new pairing, can have taken a removal along. Opens
+    /// nothing if there is none.
+    fn confirm_removals(&self, state: &State) {
+        let waits = |state: &State| state.authority().is_ok_and(|a| a.has_saved_removals());
+        if let Some(reopen) = self.reopen.get().filter(|_| waits(state)) {
+            let _ = self.place_of(state, reopen());
         }
     }
 
@@ -267,12 +280,9 @@ impl Pairings {
 /// The slot is free again only when the work has really ended.
 fn run(
     state: &Arc<State>,
-    slots: &Arc<Semaphore>,
+    slot: OwnedSemaphorePermit,
     work: impl FnOnce(&State, &Pairings) + Send + 'static,
 ) -> Result<(), Problem> {
-    let slot = Arc::clone(slots)
-        .try_acquire_owned()
-        .map_err(|_| Problem::RateLimited)?;
     let state = Arc::clone(state);
     thread::Builder::new()
         .name("cassist-pairing".into())
@@ -286,6 +296,11 @@ fn run(
         })
         .map_err(|_| Problem::Unavailable)?;
     Ok(())
+}
+
+fn free_slot(slots: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, Problem> {
+    let slot = Arc::clone(slots).try_acquire_owned();
+    slot.map_err(|_| Problem::RateLimited)
 }
 
 /// `None` until the save has ended.
@@ -306,22 +321,28 @@ pub(super) async fn redeem(
     request: &Arc<PairingRequest>,
 ) -> Result<(), Problem> {
     let pairings = state.pairings.as_ref().ok_or(Problem::Unavailable)?;
-    let end = tokio::time::Instant::now() + PLACE_WAIT;
-    let mut result = loop {
-        match start_or_join(state, request) {
-            Err(Problem::RateLimited) => {}
-            started => break started?,
-        }
-        // 429 promises that the code was not used. An earlier attempt with it may have
-        // ended just now, after the caller had looked. Then the caller looks again.
+    // 429 promises that the code was not used. An earlier attempt with it may have ended
+    // just now, after the caller had looked. Then the caller looks again.
+    let is_waiting = || {
         let for_browser = request.browser.is_some();
-        if !state.authority()?.is_waiting(&request.grant, for_browser) {
-            return Ok(());
+        let authority = state.authority()?;
+        Ok::<_, Problem>(authority.is_waiting(&request.grant, for_browser))
+    };
+    let mut result = match start_or_join(state, request, None) {
+        Err(Problem::RateLimited) if !is_waiting()? => return Ok(()),
+        Err(Problem::RateLimited) => {
+            // The code is right, and some clients never try again by themselves. So it
+            // waits for its turn at the disk: whoever came first gets the next slot, and
+            // keeps it.
+            let slot = Arc::clone(&pairings.redeems).acquire_owned();
+            let slot = timeout(PLACE_WAIT, slot).await;
+            let slot = slot.ok().and_then(Result::ok);
+            match start_or_join(state, request, slot) {
+                Err(Problem::RateLimited) if !is_waiting()? => return Ok(()),
+                started => started?,
+            }
         }
-        // The code is right, and some clients never try again by themselves. So it waits
-        // for its turn at the disk. Another one can be faster, and then it waits again.
-        let place = tokio::time::timeout_at(end, pairings.redeems.acquire()).await;
-        drop(place.map_err(|_| Problem::RateLimited)?);
+        started => started?,
     };
     let result = match timeout(REDEEM_WAIT, result.wait_for(Option::is_some)).await {
         Ok(Ok(result)) => *result,
@@ -333,9 +354,12 @@ pub(super) async fn redeem(
 /// A grant has at most one save. A retry waits for the one that already runs,
 /// and so cannot take the place of another client. Whether its nonce is right
 /// shows when the receipt is replayed.
+///
+/// `slot` is one that this request has waited for. Without it, a free one is needed now.
 fn start_or_join(
     state: &Arc<State>,
     request: &Arc<PairingRequest>,
+    slot: Option<OwnedSemaphorePermit>,
 ) -> Result<watch::Receiver<SaveResult>, Problem> {
     let pairings = state.pairings.as_ref().ok_or(Problem::Unavailable)?;
     let mut saves = pairings
@@ -359,7 +383,11 @@ fn start_or_join(
     });
     let result = save.result.subscribe();
     let entry = Arc::downgrade(&save);
-    run(state, &pairings.redeems, move |state, pairings| {
+    let slot = match slot {
+        Some(slot) => slot,
+        None => free_slot(&pairings.redeems)?,
+    };
+    run(state, slot, move |state, pairings| {
         let redeemed = pairings.store.redeem(
             &state.authority,
             ClockSample::now,
@@ -391,7 +419,10 @@ impl From<RedeemError> for Problem {
             RedeemError::WouldShrink => Self::WouldShrink,
             RedeemError::NoPlace => Self::NoPlace,
             // Never 401 or 403: the grant is still good.
-            RedeemError::NotSaved(_) => Self::NotSaved,
+            // Only if nothing has changed. Otherwise nobody knows, and the same code and
+            // nonce find out.
+            RedeemError::NotSaved(error) if error.left_the_old() => Self::NotSaved,
+            RedeemError::NotSaved(_) => Self::Unavailable,
             RedeemError::ClockBehind => Self::Unavailable,
         }
     }
@@ -410,14 +441,17 @@ pub(super) async fn end_own(
         close_sockets(state, &authority);
     }
     let (ended, mut save) = watch::channel(None);
-    let started = run(state, &pairings.revokes, move |state, pairings| {
-        let saved = pairings.store.save_now(&state.authority, ClockSample::now);
-        let found = match (saved, pairings.reopen.get()) {
-            (Err(error), _) => RevocationSave::NotSaved(Some(error)),
-            (Ok(()), Some(reopen)) => pairings.place_of(reopen()),
-            (Ok(()), None) => RevocationSave::DirectoryReplaced,
-        };
-        ended.send_replace(Some(found));
+    let slot = free_slot(&pairings.revokes);
+    let started = slot.and_then(|slot| {
+        run(state, slot, move |state, pairings| {
+            let saved = pairings.store.save_now(&state.authority, ClockSample::now);
+            let found = match (saved, pairings.reopen.get()) {
+                (Err(error), _) => RevocationSave::NotSaved(Some(error)),
+                (Ok(()), Some(reopen)) => pairings.place_of(state, reopen()),
+                (Ok(()), None) => RevocationSave::DirectoryReplaced,
+            };
+            ended.send_replace(Some(found));
+        })
     });
     if started.is_err() {
         return Ok(Some(RevocationSave::NotSaved(None)));
@@ -693,9 +727,16 @@ impl LocalService {
         }
     }
 
-    /// Those that were removed, but may come back at a restart. Never waits for the disk.
-    pub(crate) fn removed_controllers(&self) -> Result<Vec<PairedController>, PairingError> {
-        Ok(self.state.authority()?.removed_controllers())
+    /// Those that were removed, but may come back at a restart, and then the paired ones.
+    /// In one moment, so that nobody is missing in both. Never waits for the disk.
+    pub(crate) fn all_controllers(
+        &self,
+    ) -> Result<(Vec<PairedController>, Vec<PairedController>), PairingError> {
+        let authority = self.state.authority()?;
+        Ok((
+            authority.removed_controllers(),
+            authority.paired_controllers(),
+        ))
     }
 
     /// Whether a client was ever paired here, also if it is gone. Never waits for the
@@ -880,12 +921,15 @@ impl LocalService {
     {
         let (result, save) = mpsc::channel();
         // If this does not start, it drops `result`, and `wait` reports that.
-        let _ = run(&self.state, &pairings.revokes, move |state, pairings| {
-            let saved = revoke(state, &pairings.store).and_then(|revocation| revocation.saved);
-            let _ = result.send(match saved {
-                Err(error) => RevocationSave::NotSaved(Some(error)),
-                Ok(()) => pairings.place_of(reopen()),
-            });
+        let slot = free_slot(&pairings.revokes);
+        let _ = slot.and_then(|slot| {
+            run(&self.state, slot, move |state, pairings| {
+                let saved = revoke(state, &pairings.store).and_then(|revocation| revocation.saved);
+                let _ = result.send(match saved {
+                    Err(error) => RevocationSave::NotSaved(Some(error)),
+                    Ok(()) => pairings.place_of(state, reopen()),
+                });
+            })
         });
         PairingRevocation { found, save }
     }

@@ -114,7 +114,9 @@ fn a_browser_pairs_and_stays_paired_after_a_restart() {
     let second = cookie(&page.pair(&code, 2, ""));
     let id = service.paired_controllers().unwrap()[0].grant_id;
     assert!(service.revoke_grant(id).unwrap());
-    assert_eq!(page.session(&with(&second)), json!({"paired": false}));
+    // The same if somebody else removed it, and that is not saved yet.
+    let leaving = json!({"paired": false, "leaving": true});
+    assert_eq!(page.session(&with(&second)), leaving);
     assert_eq!(status(&page.pair(&code, 2, "")), 403);
 }
 
@@ -447,45 +449,113 @@ fn a_connection_that_is_not_from_here_uses_up_only_the_tries_of_the_network() {
         .is_ok());
 }
 
+/// The access ends at once. The cookie stays until that is saved: it opens nothing, but only
+/// it tells who asks again.
 #[test]
-fn a_browser_leaves_at_once_and_forgets_its_cookie() {
+fn a_browser_leaves_at_once_and_forgets_its_cookie_once_that_is_saved() {
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
     let page = Page::new(&service);
     let forgets = "\r\nSet-Cookie: __Host-cassist=; Max-Age=0; Path=/; Secure; HttpOnly; \
                    SameSite=Strict\r\n";
-    let leave = |cookie: &str| {
-        let answer = page.send("/v1/browser/leave", &with(cookie), "{}");
+    let leave = |lines: &str| {
+        let answer = page.send("/v1/browser/leave", lines, "{}");
         assert_eq!(status(&answer), 200, "{answer}");
-        assert!(answer.contains(forgets), "{answer}");
-        body(&answer)
+        let said = body(&answer);
+        let is_saved = said["saved"] == "saved";
+        assert_eq!(answer.contains(forgets), is_saved, "{answer}");
+        assert_eq!(answer.contains("Set-Cookie"), is_saved, "{answer}");
+        said
     };
     let left = |changed: bool, saved: &str| json!({"changed": changed, "saved": saved});
+    let leaving = json!({"paired": false, "leaving": true});
+    let removed = || service.all_controllers().unwrap().0.len();
     let value = cookie(&page.pair(&page.code(Permission::Control), 1, ""));
     settled(&service);
-    // Nobody has said how to look whether a restart finds the save, so it is not promised.
-    assert_eq!(leave(&value), left(true, "not_on_disk"));
-    assert_eq!(page.session(&with(&value)), json!({"paired": false}));
+    // Nobody has said how to look whether a restart finds the save, so it is not promised,
+    // however often it is asked.
+    assert_eq!(leave(&with(&value)), left(true, "not_on_disk"));
+    assert_eq!(leave(&with(&value)), left(false, "not_on_disk"));
+    assert_eq!(page.session(&with(&value)), leaving);
     assert!(service.paired_controllers().unwrap().is_empty());
+    assert_eq!(removed(), 1);
 
     let path = fixture.path.clone();
     service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    assert_eq!(leave(&with(&value)), left(false, "saved"));
+    assert_eq!(page.session(&with(&value)), json!({"paired": false}));
     let value = cookie(&page.pair(&page.code(Permission::Control), 1, ""));
     settled(&service);
     // The disk refuses. It has no access all the same, and asking again saves again.
     let blocker = fixture.path.join("controllers.json.tmp");
     std::fs::create_dir(&blocker).unwrap();
-    assert_eq!(leave(&value), left(true, "not_on_disk"));
-    assert_eq!(page.session(&with(&value)), json!({"paired": false}));
-    assert_eq!(service.removed_controllers().unwrap().len(), 1);
+    assert_eq!(leave(&with(&value)), left(true, "not_on_disk"));
+    assert_eq!(page.session(&with(&value)), leaving);
+    assert_eq!(removed(), 1);
     std::fs::remove_dir(&blocker).unwrap();
-    assert_eq!(leave(&value), left(false, "saved"));
-    assert!(service.removed_controllers().unwrap().is_empty());
-    // Nobody at all leaves without harm.
-    assert_eq!(leave(&value), left(false, "saved"));
+    assert_eq!(leave(&with(&value)), left(false, "saved"));
+    assert_eq!(removed(), 0);
+    // Nobody at all leaves without harm, and an unknown cookie goes.
+    assert_eq!(leave(&with(&value)), left(false, "saved"));
+    assert_eq!(leave(""), left(false, "saved"));
     let more = page.send("/v1/browser/leave", "", r#"{"id":"x"}"#);
     assert_eq!(body(&more)["error"]["code"], "unknown_field");
     assert_eq!(body(&more)["error"]["field"], "id");
+}
+
+/// What a browser really does: it keeps the cookie that nobody told it to delete. Nothing
+/// that was called saved comes back after a restart.
+#[test]
+fn a_browser_that_was_told_it_has_left_never_comes_back() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let path = fixture.path.clone();
+    service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    let page = Page::new(&service);
+    let value = cookie(&page.pair(&page.code(Permission::Setup), 1, ""));
+    settled(&service);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    for _ in 0..3 {
+        let answer = page.send("/v1/browser/leave", &with(&value), "{}");
+        assert!(!answer.contains("Set-Cookie"));
+        assert_eq!(body(&answer)["saved"], "not_on_disk");
+    }
+    // The computer stops without another good save.
+    assert!(service.shutdown().is_err());
+    std::fs::remove_dir(&blocker).unwrap();
+    let service = fixture.start().unwrap();
+    let path = fixture.path.clone();
+    service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    let page = Page::new(&service);
+    assert_eq!(
+        page.session(&with(&value))["paired"],
+        true,
+        "as it was told"
+    );
+    let answer = page.send("/v1/browser/leave", &with(&value), "{}");
+    assert_eq!(body(&answer)["saved"], "saved");
+    service.shutdown().unwrap();
+    let service = fixture.start().unwrap();
+    let after = Page::new(&service).session(&with(&value));
+    assert_eq!(after, json!({"paired": false}));
+}
+
+/// Saved, but not where a restart looks: that stays so when it is asked again.
+#[test]
+fn leaving_is_never_called_saved_while_the_folder_is_another_one() {
+    let (fixture, other) = (Fixture::new(), Fixture::new());
+    let service = fixture.start().unwrap();
+    let path = other.path.clone();
+    service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    let page = Page::new(&service);
+    let value = cookie(&page.pair(&page.code(Permission::Setup), 1, ""));
+    settled(&service);
+    for _ in 0..2 {
+        let answer = body(&page.send("/v1/browser/leave", &with(&value), "{}"));
+        assert_eq!(answer["saved"], "not_on_disk");
+        settled(&service);
+    }
 }
 
 /// The rule for a connection that goes on: only after a valid cookie.

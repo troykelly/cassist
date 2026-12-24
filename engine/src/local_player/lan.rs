@@ -1287,11 +1287,7 @@ impl Lan {
                 .then(|| last_used(entry.paired_at_unix_seconds, entry.expires_at_unix_seconds)),
             removed,
         };
-        let lists = self.with_service(|running| {
-            let service = &running.service;
-            let removed = service.removed_controllers().map_err(refusal)?;
-            Ok((removed, service.paired_controllers().map_err(refusal)?))
-        });
+        let lists = self.with_service(|running| running.service.all_controllers().map_err(refusal));
         let (removed, paired) = lists.map_err(AccessTrouble::from)?;
         let removed = removed.iter().map(|entry| device(entry, true));
         Ok(removed
@@ -1311,13 +1307,12 @@ impl Lan {
         let removal = self.with_service(|running| {
             let service = &running.service;
             let named = |entry: &PairedController| entry.controller_id == id;
-            let paired = service.paired_controllers().map_err(refusal)?;
+            let (removed, paired) = service.all_controllers().map_err(refusal)?;
             let reopen = Self::reopen(running);
             if paired.iter().any(named) {
                 let removal = service.revoke_controller_saved(id, reopen);
                 return removal.map(Some).map_err(refusal);
             }
-            let removed = service.removed_controllers().map_err(refusal)?;
             if removed.iter().any(named) {
                 return service.save_pairings(reopen).map(Some).map_err(refusal);
             }

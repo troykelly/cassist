@@ -265,7 +265,7 @@ fn start_save(
         introduction: crate::lan::Introduction::default(),
         browser: None,
     };
-    start_or_join(state, &Arc::new(request))
+    start_or_join(state, &Arc::new(request), None)
 }
 
 /// Another thread panics while it holds what `hold` returns.
@@ -1899,4 +1899,104 @@ fn a_right_code_waits_for_its_turn_at_the_disk() {
     wait_for("the saves", || {
         first.iter().all(|save| *save.borrow() == Some(Ok(())))
     });
+}
+
+fn request_for(grant: &PairingHandoff) -> Arc<PairingRequest> {
+    Arc::new(PairingRequest {
+        grant: Secret::parse(&secret(grant)).unwrap(),
+        retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([1; 32])).unwrap(),
+        introduction: crate::lan::Introduction::default(),
+        browser: None,
+    })
+}
+
+/// How often the runtime had to look at it: waiting must cost nothing.
+async fn counted<T>(work: impl std::future::Future<Output = T>) -> (T, u64) {
+    let mut work = std::pin::pin!(work);
+    let mut polls = 0;
+    let result = std::future::poll_fn(|cx| {
+        polls += 1;
+        work.as_mut().poll(cx)
+    })
+    .await;
+    (result, polls)
+}
+
+fn small_runtime() -> tokio::runtime::Runtime {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_time().build().unwrap()
+}
+
+/// More right codes than places: each gets its turn, in the order in which they came, and
+/// none hands its place on.
+#[test]
+fn right_codes_wait_in_order_and_cost_nothing_meanwhile() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let requests = [(); 3].map(|()| request_for(&player(&service)));
+    let slots = &pairings(&service).redeems;
+    // One stays taken all the time.
+    let _taken = Arc::clone(slots).try_acquire_owned().unwrap();
+    let first = Arc::clone(slots).try_acquire_owned().unwrap();
+    let begun = Instant::now();
+    let results = small_runtime().block_on(async {
+        let free = async {
+            tokio::time::sleep(PLACE_WAIT / 10).await;
+            drop(first);
+        };
+        let [a, b, c] = requests
+            .each_ref()
+            .map(|request| counted(redeem(&service.state, request)));
+        let (a, b, c, ()) = tokio::join!(a, b, c, free);
+        [a, b, c]
+    });
+    assert!(begun.elapsed() < PLACE_WAIT, "{:?}", begun.elapsed());
+    for (result, polls) in results {
+        assert!(result.is_ok(), "{result:?}");
+        assert!(polls < 20, "{polls}");
+    }
+    let list = service.paired_controllers().unwrap();
+    assert_eq!(list.len(), 3);
+}
+
+/// Somebody else used the same code while this one waited, for example its own first try.
+/// A 429 would say that the code was not used.
+#[test]
+fn a_code_that_was_used_while_it_waited_gets_no_429() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let (used, unused) = (
+        request_for(&player(&service)),
+        request_for(&player(&service)),
+    );
+    let slots = &pairings(&service).redeems;
+    let _taken = [(); REDEEM_SLOTS].map(|()| Arc::clone(slots).try_acquire_owned().unwrap());
+    let (result, still) = small_runtime().block_on(async {
+        let other = async {
+            tokio::time::sleep(PLACE_WAIT / 10).await;
+            let store = &pairings(&service).store;
+            let authority = &service.state.authority;
+            let paired = store.redeem(
+                authority,
+                ClockSample::now,
+                &used.grant,
+                &used.retry_nonce,
+                &used.introduction,
+                None,
+            );
+            assert!(paired.is_ok());
+        };
+        let both = tokio::join!(
+            redeem(&service.state, &used),
+            redeem(&service.state, &unused),
+            other
+        );
+        (both.0, both.1)
+    });
+    assert!(
+        result.is_ok(),
+        "the caller then finds the receipt: {result:?}"
+    );
+    assert!(matches!(still, Err(Problem::RateLimited)));
+    assert_eq!(service.paired_controllers().unwrap().len(), 1);
 }

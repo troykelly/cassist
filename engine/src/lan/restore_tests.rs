@@ -2368,8 +2368,15 @@ fn a_removed_device_is_listed_until_its_removal_is_saved() {
             .revoke_controller_immediately(id));
     });
     player.maintain().unwrap();
+    // Both stay until somebody has looked whether that save is where a restart looks.
+    let confirm = || player.authority.lock().unwrap().forget_saved_removals();
+    assert_eq!(removed(&player), [2, 1]);
+    confirm();
     assert_eq!(removed(&player), [2]);
+    confirm();
+    assert_eq!(removed(&player), [2], "it is not on the disk yet");
     player.maintain().unwrap();
+    confirm();
     assert!(removed(&player).is_empty());
     assert!(disk.start(START + 1).unwrap().numbers().is_empty());
 }

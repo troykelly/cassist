@@ -416,7 +416,8 @@ impl Head {
         Ok(paired(&receipt.ok_or(Refusal::CodeNotValid)?))
     }
 
-    /// Always deletes the cookie, unless nothing could be done at all.
+    /// Ends the access at once. The cookie goes only with the answer that this is saved.
+    /// Until then it opens nothing, but only it tells who asks again.
     async fn leave(self, state: &Arc<State>, body: &[u8]) -> Result<Answer, Refusal> {
         if !body.is_empty() {
             let Nothing {} = object(body)?;
@@ -433,20 +434,18 @@ impl Head {
                 },
                 None => None,
             };
-            // Asked again after a save that failed: it is saved again.
             let removed = || authority.removed_with(self.cookie.as_ref()?, &kind);
             (own.is_some(), own.or_else(removed))
         };
+        let left = |saved| Left { changed, saved };
         let Some(id) = id else {
-            let saved = "saved";
-            return Ok(Answer::goodbye(&Left { changed, saved }));
+            return Ok(Answer::goodbye(&left("saved")));
         };
-        let saved = match pairing::end_own(state, id).await? {
-            Some(pairing::RevocationSave::Saved) => "saved",
-            Some(_) => "not_on_disk",
-            None => "still_saving",
-        };
-        Ok(Answer::goodbye(&Left { changed, saved }))
+        Ok(match pairing::end_own(state, id).await? {
+            Some(pairing::RevocationSave::Saved) => Answer::goodbye(&left("saved")),
+            Some(_) => Answer::good(&left("not_on_disk"), None),
+            None => Answer::good(&left("still_saving"), None),
+        })
     }
 
     /// Never says `paired: false` if that is not certain.
@@ -456,16 +455,26 @@ impl Head {
         }
         let mut authority = state.authority()?;
         let now = now(state)?;
-        let not = || Ok(Answer::good(&serde_json::json!({"paired": false}), None));
-        let Some(cookie) = &self.cookie else {
-            return not();
+        let kind = self.kind();
+        let not = |leaving: bool| {
+            let mut answer = serde_json::json!({"paired": false});
+            if leaving {
+                // It has left, but that is not saved: see `leave`.
+                answer["leaving"] = true.into();
+            }
+            Ok(Answer::good(&answer, None))
         };
-        match authority.authenticate_as(now, cookie, &self.kind()) {
+        let Some(cookie) = &self.cookie else {
+            return not(false);
+        };
+        match authority.authenticate_as(now, cookie, &kind) {
             Ok(user) => Ok(Answer {
                 may_stay: true,
                 ..Answer::good(&Session::new(user.permission()), Some(cookie))
             }),
-            Err(crate::lan::AccessError::Unauthenticated) => not(),
+            Err(crate::lan::AccessError::Unauthenticated) => {
+                not(authority.removed_with(cookie, &kind).is_some())
+            }
             Err(_) => Err(Refusal::Unavailable),
         }
     }

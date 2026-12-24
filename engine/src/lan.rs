@@ -621,10 +621,13 @@ pub struct LanAuthority {
     consumed: Vec<Consumed>,
     receipts: Vec<Recovery>,
     controllers: Vec<Controller>,
-    /// Stored ones that were removed here, until a save without them is complete. They
-    /// have no access. A restart before that brings them back.
+    /// Stored ones that were removed here, until a save without them is where the next
+    /// start looks. They have no access. A restart before that brings them back.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     removed: Vec<Controller>,
+    /// How many of these are in no complete save any more, from the first on.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    removed_on_disk: usize,
     /// Makes the grant that a browser's short code stands for. So neither the code nor
     /// that grant is kept, and the code alone says nothing about the grant.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -633,7 +636,8 @@ pub struct LanAuthority {
     /// computer, and from everywhere else.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     code_tries: [Option<(Instant, u32)>; 2],
-    /// The same for each address in the network, at most as many as tries in a second.
+    /// The same for each address in the network. Its seconds are not those above, so there
+    /// can be up to twice as many addresses as tries in a second.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     address_tries: Vec<(IpAddr, Instant, u32)>,
     outputs: RefCell<OutputIndex>,
@@ -778,6 +782,7 @@ impl LanAuthority {
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
             removed: Vec::new(),
+            removed_on_disk: 0,
             code_key: random()?,
             code_tries: [None; 2],
             address_tries: Vec::new(),
@@ -1453,6 +1458,11 @@ mod durable {
             }
         }
 
+        /// Whether the content on the disk is certainly the one from before.
+        pub(crate) fn left_the_old(&self) -> bool {
+            matches!(self.0, Failure::Store(error) if is_old(error))
+        }
+
         /// What a save on a full disk reports.
         #[cfg(test)]
         pub(crate) fn synthetic_no_space() -> Self {
@@ -1828,7 +1838,7 @@ mod durable {
         pub(crate) fn removed_with(&self, token: &Secret, kind: &Kind) -> Option<ControllerId> {
             let index = find_digest(self.removed.iter().map(|c| &c.digest), &token.digest())?;
             Some(&self.removed[index])
-                .filter(|controller| controller.kind() == kind)
+                .filter(|controller| controller.kind().takes(kind))
                 .map(|controller| controller.id)
         }
 
@@ -2035,7 +2045,7 @@ mod durable {
                 Ok(()) => {
                     authority.saved_wall = self.wall;
                     // Later ones were added behind these.
-                    authority.removed.drain(..self.removed);
+                    authority.removed_on_disk = self.removed;
                     for record in &self.records {
                         let mut stored = authority.controllers.iter_mut();
                         let stored = stored
@@ -2664,6 +2674,17 @@ mod durable {
         /// whose save failed or still runs, until a restart forgets it.
         pub fn last_pairing_number(&self) -> u32 {
             self.next_number.saturating_sub(1)
+        }
+
+        /// Whether removals are saved, and only the place of that save has to be checked.
+        pub(crate) fn has_saved_removals(&self) -> bool {
+            self.removed_on_disk > 0
+        }
+
+        /// Call this once the last save is certainly where the next start looks.
+        pub(crate) fn forget_saved_removals(&mut self) {
+            let saved = std::mem::take(&mut self.removed_on_disk);
+            self.removed.drain(..saved);
         }
 
         /// Removed ones without any access, which a restart may bring back. Newest first.
