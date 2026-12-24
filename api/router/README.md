@@ -408,8 +408,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     `unavailable` or `deadline_exceeded` without any effect.
   - With an old `engineInstance`: `outcome_unknown`.
   - **`ask: true`** only asks, and nothing is done: the first answer, `still_working`, or
-    `not_received`, which means that it never arrived. What comes after `not_received` with an
-    `ageMs` that is not greater was sent before the question: `cancelled`.
+    `not_received`, which means that it never arrived. After `not_received`, a repeat needs a
+    greater `ageMs` than the question; anything else was sent before it: `cancelled`.
   - **A client repeats by itself only within 10 seconds of the person's action** (without a person,
     as in an automation: of the first try), with the same id, content and `engineInstance`, as the
     same paired client and on the same way: never first at home and then through the cloud. Music
@@ -423,18 +423,19 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 
     | Command | What counts as newer |
     | --- | --- |
-    | `play`, `playHere`, `pause`, `resume`, `stop`, `next`, `previous`, `seek`, `cancel_preparing`, `crossfade`, and what begins or ends a route, also with `setGroup` | One of these for one of its rooms, or for its player; also one with `changed: false` |
-    | A volume, a `gain` with or without `fade`, `mute` | The same value of the same output or route |
+    | `play`, `playHere`, `resume`, `next`, `previous`, `seek`, `cancel_preparing`, `crossfade`, and what begins a route, also with `setGroup` | One of these, or `pause`, `stop` or the end of a route, for one of its rooms or for its player; also one with `changed: false` |
+    | A greater volume or `gain`, also with `fade`; `mute: false`; `repeat`, `shuffle` | The same value of the same output, route or player; for a group, of one of its rooms |
+    | **`stop`, `pause`, `unroute`, a `setRoutes` with an empty list, `mute: true`, a smaller volume or `gain`** | **Nothing: what makes it quieter is always done** |
 
-    - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. **For
-      what can start sound, a wish of another client from up to 5 seconds before counts too,**
-      because it may have been on its way: in doubt it is silent. Not for `pause`, `stop`,
-      `unroute`, a `setRoutes` with an empty list, and values.
+    - The times of the wishes are compared: when the engine accepted it, less its `ageMs`. **In the
+      first row, a wish of another client from up to 5 seconds before counts too,** because it may
+      have been on its way: in doubt it is silent.
     - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
       group, and the known members of a Google speaker group and that group itself.
-    - Above 10,000 it only asks.
-    - **What stays:** a first try that is stuck in the network does not know its delay. If it still
-      arrives, it is carried out, also after somebody's `stop`.
+    - Above 10,000 it only asks, except for the last row.
+    - **What stays, until each command says when it was sent (the next step):** a request that is
+      stuck in the network does not know its delay. If it still arrives, it is carried out, also
+      after somebody's `stop`.
   - After a later command of its own for the same room or player, a client only asks for the older
     one, and drops one that has not left yet.
   - **After that it only asks,** and shows the truth. From 9 minutes on, or with `outcome_unknown`,
@@ -867,8 +868,8 @@ again.
   is for an unknown `id`, or a whole input or output has no `health.state`, the client begins again,
   at most once in 5 seconds. Until the new answer is whole it takes nothing more. For up to 5
   seconds it may go on showing what it had, if it says after 1 second that it is checking; then it
-  shows it as old. With another `engineInstance` the old goes at once. Commands go on working,
-  because the engine decides.
+  shows it as old. With another `engineInstance` the old goes at once. Commands go on working with
+  the same `engineInstance`, because the engine decides.
 - **A split message:** all parts have the new `at`, and all but the last have `more`. So from the
   second part on, `from` is that same `at`.
 - **With `lists`, only these lists count:** `at` moves when something in them or the setup changes,
