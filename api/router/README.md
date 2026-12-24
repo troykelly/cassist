@@ -825,7 +825,11 @@ above. `messages` in operations.json has the form of each message, and the examp
 **Small messages.** [reader.py](reader.py) is the reference for all of this, and `sequences` in the
 examples show messages in order and what a client then has. `repeats` there show lost answers and
 repeated commands: `engine` what an engine answers and what then plays, `client` what a client sends
-and says. Every client and every engine runs its part in its tests.
+and says. Every client and every engine runs its part in its tests. `begins` for `engine`: one
+player in the kitchen with an album of three tracks, `playing` or `paused` in the first, `playing`
+the `third` from its beginning, `stopped`, or `slow`: stopped, and the next change takes 6 seconds.
+That was a minute ago, except for `third`. What begins with `@` is filled in: the ids, `@track` the
+`trackInstance` then, and `@album` the same album again.
 
 - **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
   every new one, all in the first messages of a watch, and all after going on. `state` has only
