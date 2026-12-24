@@ -19,9 +19,9 @@ const PROBES: u8 = 3;
 const PROBE_MS: u64 = 250;
 const SECOND: u64 = 1_000;
 const HOUR: u64 = 3_600 * SECOND;
-/// So often we ask for what an instance lacks, in about a minute. Then only again when it
-/// is told anew.
-const TRIES: u8 = 7;
+/// The pauses between questions for what an instance lacks double up to 64 s. The network
+/// can have been away without anybody noticing, so we ask as long as it is known.
+const TRIES: u8 = 6;
 /// How long new records are collected before anybody looks at all of them. So the work does
 /// not grow with the number of messages.
 const SETTLE_MS: u64 = 20;
@@ -1410,6 +1410,8 @@ impl Core {
             }
         }
         for advert in &mut self.adverts {
+            // Whoever checks a name again tells everything afterwards.
+            advert.only_txt &= advert.claim.ours();
             // Nothing is announced that points to a host name we may lose.
             let probing = matches!(advert.claim.phase, Phase::Probing(sent) if sent < PROBES);
             if !probing && !self.host_claim.ours() {
@@ -1491,12 +1493,10 @@ impl Core {
             .map(|(card, _, q)| (card, q))
             .collect();
         for lack in self.missing.iter_mut().filter(|m| m.at <= now) {
-            if lack.tries >= TRIES {
-                lack.at = u64::MAX;
-            } else if may(missing, lack.from) {
+            if may(missing, lack.from) {
                 due.push((lack.card, lack.question.clone()));
                 lack.at = now + (SECOND << lack.tries);
-                lack.tries += 1;
+                lack.tries = (lack.tries + 1).min(TRIES);
             } else {
                 lack.at = next;
             }
@@ -1578,12 +1578,7 @@ impl Core {
             .into_iter()
             .flatten()
             .chain(self.browses.iter().map(|b| b.at))
-            .chain(
-                self.missing
-                    .iter()
-                    .map(|m| m.at)
-                    .filter(|at| *at != u64::MAX),
-            )
+            .chain(self.missing.iter().map(|m| m.at))
             .chain(self.waiting.iter().map(|w| w.at))
             .chain(self.settle_at)
             .chain(self.farewells.iter().map(|f| f.at))

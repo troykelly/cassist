@@ -1282,9 +1282,20 @@ fn names_without_details_do_not_stop_the_questions_for_others() {
     assert!(out.iter().any(asks));
     // What never gets an answer is not asked for without end.
     assert_eq!(core.missing.len(), 802);
-    // 802 questions, 100 a second, seven times each with growing pauses: over in minutes.
-    drain(&mut core, 600_000);
-    let quiet = drain(&mut core, 7_000_000);
+    // Then slowly, and only as long as somebody says that they exist.
+    let mut count = 0;
+    for minute in 1..80 {
+        let slow = drain(&mut core, minute * 60_000);
+        // One message a second, and now and then the question for the list, with the 401
+        // names that are known in eight more.
+        assert!(slow.len() <= 70, "{}", slow.len());
+        count += slow
+            .iter()
+            .map(|o| o.message.questions.len())
+            .sum::<usize>();
+    }
+    assert!(count <= 802 * 80, "{count}");
+    let quiet = drain(&mut core, 9_000_000);
     let mut questions = quiet.iter().flat_map(|o| &o.message.questions);
     assert!(questions.all(|q| q.kind == wire::PTR));
 }
@@ -1573,4 +1584,78 @@ fn each_sender_causes_only_some_questions() {
     let questions: usize = out.iter().map(|o| o.message.questions.len()).sum();
     println!("{questions} questions in ten minutes");
     assert!(questions <= 600 * 20 + 20, "{questions}");
+}
+
+/// New details, and right after them a new card or a new name: there, everything must be
+/// told, not only the details.
+#[test]
+fn everything_is_told_after_a_change_of_card_or_name() {
+    for wait in [0, 500, 999, 3_000] {
+        let has_all = |records: &[Record]| {
+            let of = |kind| records.iter().any(|r| r.data.kind() == kind);
+            of(wire::PTR) && of(wire::SRV) && of(wire::TXT) && of(wire::A)
+        };
+        let changed = || {
+            let mut lan = at_rest();
+            lan.cores[0].set_txt(1, vec![("n".into(), "1".into())], 10_000);
+            drain(&mut lan.cores[0], 10_000 + wait);
+            lan
+        };
+        let now = 10_000 + wait;
+        let mut lan = changed();
+        lan.cores[0].set_places(vec![place(1, 1), place(2, 2)], now, &mut Vec::new());
+        let mut out = drain(&mut lan.cores[0], 20_000);
+        out.retain(|o| o.link.card == 2 && o.message.response);
+        assert!(has_all(&records(&out)), "card, {wait}");
+
+        let mut lan = changed();
+        let mut foreign = offer("x", false, 120);
+        foreign.answers.remove(0);
+        let core = &mut lan.cores[0];
+        core.receive(
+            LINK,
+            neighbour(66, 5353),
+            foreign.clone(),
+            now,
+            &mut Vec::new(),
+        );
+        drain(core, now + 10);
+        core.receive(
+            LINK,
+            neighbour(66, 5353),
+            foreign,
+            now + 20,
+            &mut Vec::new(),
+        );
+        let mut out = drain(core, 30_000);
+        assert_eq!(core.advertised(1).as_deref(), Some("x (2)"));
+        out.retain(|o| o.message.response);
+        assert!(has_all(&records(&out)), "name, {wait}");
+    }
+}
+
+/// A switch restarts and no card notices: when the network is back, so are the services,
+/// within a minute or so.
+#[test]
+fn services_come_back_after_the_network_was_away() {
+    for away in [60, 200, 300, 900, 3_000] {
+        let mut lan = Lan::new(&["a", "b"]);
+        lan.cores[0].advertise(service("x", 9), 0);
+        let browse = lan.cores[1].browse("_rtsp._tcp", None, 0);
+        lan.run(10_000);
+        assert_eq!(lan.cores[1].found(browse).len(), 1);
+        // Meanwhile nothing arrives anywhere.
+        let back = 10_000 + away * SECOND;
+        for core in &mut lan.cores {
+            drain(core, back);
+        }
+        lan.now = back;
+        let mut waited = 0;
+        while lan.cores[1].found(browse).is_empty() {
+            waited += 1;
+            assert!(waited <= 65, "away {away} s");
+            lan.run(back + waited * SECOND);
+        }
+        println!("away {away} s, back after {waited} s");
+    }
 }
