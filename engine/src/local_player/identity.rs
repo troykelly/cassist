@@ -433,7 +433,8 @@ impl Folder {
     }
 
     /// Whether nobody opened the directory since, not even for a moment. Does not
-    /// wait for a disk.
+    /// wait for a disk. Older kernels count this time in steps of up to 10 ms: whoever
+    /// opens and closes it within the step in which it was closed is not noticed.
     pub(super) fn is_untouched(&self) -> bool {
         let same = changed_at(&self.state).is_ok_and(|time| Some(time) == self.closed_at);
         same && self.has_closed_mode() == Ok(true)

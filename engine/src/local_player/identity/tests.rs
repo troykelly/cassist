@@ -1437,6 +1437,8 @@ fn a_folder_that_is_opened_during_the_look_is_not_used() {
                 .0
         };
         let settled = open().settle_after(|_| {
+            // Older kernels count this time in steps of up to 10 ms.
+            std::thread::sleep(std::time::Duration::from_millis(20));
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             if closes_again {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();

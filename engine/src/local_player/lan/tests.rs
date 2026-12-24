@@ -17,6 +17,7 @@ const LONG: Duration = Duration::from_secs(20);
 /// Short pauses, and patience that no healthy start here uses up.
 const QUICK: Timing = Timing {
     claim: Duration::from_millis(300),
+    longer_look: Duration::ZERO,
     first_pause: Duration::from_millis(20),
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
@@ -2267,7 +2268,7 @@ fn the_start_waits_for_a_slow_look_and_opens_nothing_after_it_gave_up() {
         let lan = Arc::new(home.player(&home.runtime.0, slow));
         let begun = Instant::now();
         let helpers = lan.claim(&device).await;
-        assert!(begun.elapsed() >= LONGER_LOOK, "{:?}", begun.elapsed());
+        assert!(begun.elapsed() >= 2 * CHECK_LIMIT, "{:?}", begun.elapsed());
         assert_eq!(claim_failure(&lan), Some(STATE_NOT_READY));
         let left = Arc::downgrade(&helpers.lifelines);
         with_running(&lan, async {

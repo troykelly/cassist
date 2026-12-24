@@ -80,8 +80,6 @@ const NO_LOCK: &str = "lan_lock_unavailable";
 const CLAIM_PAUSE: Duration = Duration::from_millis(50);
 /// How long `ffmpeg` may take for a moment of silence in every format.
 const CHECK_LIMIT: Duration = Duration::from_secs(4);
-/// What the look at other programs may take beyond the two seconds that fit into the rest.
-const LONGER_LOOK: Duration = Duration::from_secs(8);
 /// The same with the lowest priority, once the music no longer waits for it.
 const LATER_CHECK_LIMIT: Duration = Duration::from_secs(60);
 /// How often to see whether a track is still being opened.
@@ -111,6 +109,9 @@ struct Timing {
     /// How long the player waits at its start for each lock and for the state
     /// folder, and again if that is just being opened then.
     claim: Duration,
+    /// What the look at other programs may take beyond the two seconds that fit into the
+    /// rest of that wait.
+    longer_look: Duration,
     /// Before the first new attempt. Each further pause is twice as long.
     first_pause: Duration,
     longest_pause: Duration,
@@ -159,6 +160,7 @@ impl Clock {
 
 const TIMING: Timing = Timing {
     claim: Duration::from_secs(5),
+    longer_look: Duration::from_secs(8),
     first_pause: Duration::from_secs(1),
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
@@ -274,7 +276,7 @@ impl Log {
     }
 
     /// Whether somebody is surely inside, after one look of a running service. If nobody
-    /// knows, that is said once for each reason, until a look finds nobody again.
+    /// knows, that is said again only for another reason, or once a look has found nobody.
     fn looked(&self, entered: Result<bool, identity::Error>, said: &mut Option<&str>) -> bool {
         match entered {
             Ok(entered) => {
@@ -657,7 +659,11 @@ impl Lan {
             }
         };
         let mut claimed = pin!(on_a_thread(claim));
-        let mut result = timeout(limit + 2 * CHECK_LIMIT + LONGER_LOOK, &mut claimed).await;
+        let mut result = timeout(
+            limit + 2 * CHECK_LIMIT + self.timing.longer_look,
+            &mut claimed,
+        )
+        .await;
         if result.is_err() {
             // It ends at its next look, unless it has begun.
             turn(&step, TOO_LATE);
@@ -1655,4 +1661,11 @@ fn no_look_that_fails_stays_silent() {
         assert!(!log.looked(Err(error), &mut known));
     }
     assert_eq!(told(), errors.len());
+}
+
+/// The look has its whole time beside everything else that a start waits for.
+#[test]
+fn a_start_waits_for_as_long_as_the_look_may_take() {
+    let fits = Duration::from_secs(2);
+    assert_eq!(TIMING.longer_look + fits, identity::START_LOOK);
 }
