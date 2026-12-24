@@ -864,7 +864,7 @@ class Mounts(list):
 
 class Installer:
     poll_seconds = 1.0
-    health_seconds = 45.0
+    health_seconds = 75.0  # On a busy computer, the player can take up to 33 until it answers.
     stable_seconds = 10.0
     lan_seconds = 30.0
     status_seconds = 20.0  # The player's own client gives up after 18.

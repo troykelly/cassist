@@ -253,7 +253,7 @@ miss it. Whoever has a copy of the key can pretend to be this player.
 
 ## If something goes wrong
 
-A new version has about 45 seconds to prove itself: one process must answer as
+A new version has about 75 seconds to prove itself: one process must answer as
 healthy for 10 seconds without restarting. A busy answer counts neither way and
 is asked again. A player that reports `failed` right after starting is not
 healthy, and neither is one that cannot list the music folder. An empty folder is fine.

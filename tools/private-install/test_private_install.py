@@ -3343,10 +3343,10 @@ print('all as expected')'''
     def test_health_needs_ten_stable_seconds_from_one_process(self):
         self.install()
         entry = self.record()['active']
-        self.assertEqual((Installer.stable_seconds, Installer.health_seconds), (10, 45))
+        self.assertEqual((Installer.stable_seconds, Installer.health_seconds), (10, 75))
         for restart_at, expected in ((None, 10), (9, 19), (40, None)):
             tool = self.installer()
-            tool.stable_seconds, tool.health_seconds = 10, 45
+            tool.stable_seconds, tool.health_seconds = 10, 75
             tool.service = lambda: {'ActiveState': 'active', 'MainPID':
                                     '2' if restart_at is not None and tool.now[0] >= restart_at else '1'}
             if restart_at == 40:  # Every process stays up for nine seconds.
@@ -3354,7 +3354,7 @@ print('all as expected')'''
             with self.subTest(restart_at=restart_at):
                 reason = tool.healthy(entry)
                 self.assertEqual(reason, '' if expected else 'the player did not stay healthy for 10 seconds')
-                self.assertEqual(tool.now[0], expected or 45)
+                self.assertEqual(tool.now[0], expected or 75)
 
     def test_busy_is_neither_healthy_nor_failed(self):
         self.install()
