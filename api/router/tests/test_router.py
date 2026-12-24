@@ -333,8 +333,8 @@ class Router(unittest.TestCase):
                 times = [step['atMs'] for step in case['steps']]
                 self.assertEqual(times, sorted(times))
                 for step in case['steps']:
-                    fill = {'@player': 'i1', '@kitchen': 'o1', '@engine': 'engine-1', '@album': 'tide', '@track': 7}
-                    body = {name: {key: fill.get(one, one) for key, one in value.items()} if isinstance(value, dict) else fill.get(value, value) for name, value in step['body'].items()}
+                    fill = {'@player': 'i1', '@kitchen': 'o1', '@engine': 'engine-1', '@album': 'tide', '@track': 7, '@other': 'o2'}
+                    body = json.loads(re.sub('"(@[a-z]+)"', lambda found: json.dumps(fill[found[1]]), json.dumps(step['body'])))
                     schema(DOC['operations'][step['op']]['request'], body)
                     self.assertIn(step['gives'], outcomes | set(DOC['operations'][step['op']]['errors']))
                 self.assertIn(case['then']['state'], DOC['words']['input.state'])
