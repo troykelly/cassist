@@ -318,11 +318,14 @@ even close it again, the music still plays, and a damaged music file could then 
 key.
 
 At its start, the player also looks whether another program of yours, such as a terminal, is
-inside the folder. If so, network control stays off until the next start. The look can take
-up to 10 seconds if the computer is very busy, and only then does the music wait for it. If
-that is not enough, network control stays off too, and `status` says so: start the player
-again when the computer is calm. Meanwhile, every command answers that the player is
-starting.
+inside the folder. This matters for a player that you start by hand: network control then
+stays off until the next start. The installed service runs apart from your other programs, so
+one of them inside the folder is no danger there and changes nothing.
+
+The look can take up to 10 seconds if the computer is very busy, and only then does the music
+wait for it. If that is not enough, network control stays off, and `status` says so: start the
+player again when the computer is calm. While the player starts, every command answers that it
+is starting.
 
 A version of the player from before this change refuses a closed folder with
 `identity_unsafe_directory`: run `chmod 700` before you go back to it. That version runs
