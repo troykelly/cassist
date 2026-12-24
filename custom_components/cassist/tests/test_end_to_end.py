@@ -35,6 +35,7 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
 from custom_components.cassist import _router_runtime, client, runtime
+from custom_components.cassist._words import note_check
 from custom_components.cassist.const import DOMAIN
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.tests.fake_engine import HOLD
@@ -342,6 +343,7 @@ class EndToEndTest(WholeCase):
         await self.until(lambda: entry.runtime_data.access is Access.REMOVED)
         self.assertEqual(self.link_of(entry), self.engine.origin)  # it refused, and proved who it is
         flows = self.hass.config_entries.flow
+        await self.until(lambda: flows.async_progress_by_handler(DOMAIN))
         (form,) = flows.async_progress_by_handler(DOMAIN)
         with patch.object(client, "open_pinned", side_effect=client.IdentityMismatch):
             await flows.async_configure(form["flow_id"], {"address": self.engine.origin, "code": self.engine.code()})
@@ -356,6 +358,28 @@ class EndToEndTest(WholeCase):
         await self.hass.config_entries.async_reload(entry.entry_id)
         self.assertIsNone(self.link_of(entry))
         self.engine.upgrade = "accept"
+
+    async def test_the_old_link_goes_also_without_the_saved_pairing(self):
+        """The address is still filled in, but not linked and not called right."""
+        entry = await self.pair()
+        await self.until(lambda: self.link_of(entry) == self.engine.origin)
+        self.hass.data.pop("cassist_checked")
+        with patch.object(runtime.PairingFile, "pairing", return_value=None):
+            await self.hass.config_entries.async_reload(entry.entry_id)
+            self.assertEqual(entry.error_reason_translation_key, "pairing_missing")
+            self.assertIsNone(self.link_of(entry))
+            flows = self.hass.config_entries.flow
+            await self.until(lambda: flows.async_progress_by_handler(DOMAIN))
+            form = await flows.async_configure(flows.async_progress_by_handler(DOMAIN)[0]["flow_id"])
+        (filled,) = [(key.description or {}).get("suggested_value") for key in form["data_schema"].schema if key == "address"]
+        self.assertEqual((filled, form["description_placeholders"]["page"]), (self.engine.origin, "Cassist's web page"))
+
+    async def test_a_try_at_a_new_address_does_not_move_the_link(self):
+        """Cassist answers there too, but the code is refused, so everything stays as it was."""
+        entry = await self.pair()
+        await self.until(lambda: self.link_of(entry) == self.engine.origin)
+        note_check(self.hass, entry, entry.unique_id, "https://127.0.0.1:1", True)
+        self.assertEqual(self.link_of(entry), self.engine.origin)
 
     async def test_devices(self):
         entry = await self.pair()

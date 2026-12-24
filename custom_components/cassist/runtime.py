@@ -27,7 +27,7 @@ from ._entry import ENTRY_SUCCESS
 from ._local_transport import DatesOnly, IdentityMismatch
 from ._player_types import NotNegotiated, RequestFailed
 from ._router_link import open_router
-from ._words import note_check
+from ._words import drop_unproven_link, engine_device, note_check
 from .const import (
     CONF_PAIRING,
     DOMAIN,
@@ -319,8 +319,10 @@ class Connection:
 
     def _note_check(self, ours: bool | None) -> None:
         """Lead people to this address only while the engine with our key answers there."""
-        note_check(
-            self._hass, self._entry, self._entry.unique_id, f"https://{self._credentials._origin.authority}", ours)
+        address = f"https://{self._credentials._origin.authority}"
+        note_check(self._hass, self._entry, self._entry.unique_id, address, ours)
+        if ours and (device := engine_device(self._hass, self._entry)) is not None:
+            dr.async_get(self._hass).async_update_device(device.id, configuration_url=address)
 
     def _live(self, state: Any) -> None:
         if self.access is not Access.LIVE:
@@ -574,6 +576,7 @@ async def async_setup_player(
     hass: HomeAssistant, entry: ConfigEntry, around: Surroundings | None = None,
 ) -> bool | None:
     """Load the entities, then connect in the background."""
+    drop_unproven_link(hass, entry)
     pairings = PairingFile.get(hass)
     handle = entry.data.get(CONF_PAIRING)
     try:
@@ -593,11 +596,10 @@ async def async_setup_player(
         _LOGGER.warning("Could not look for unfinished pairings of Cassist")
     runtime = entry.runtime_data = _make(hass, entry, pairings, stored, around)
     # The rooms hang on this device, so it must be there before them. Its link to the web page
-    # comes with the first connection, when the key is proven at that address. Until then the
-    # one from the last session goes: another device can have the address by now.
+    # comes with the first connection, when the key is proven at that address.
     runtime.device = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id, identifiers={(DOMAIN, entry.unique_id)}, manufacturer="Cassist",
-        name=entry.title, configuration_url=None,
+        name=entry.title,
     ).id
     _drop_old_entities(hass, entry, runtime.device)
     # If the browser goes away, Core cancels the setup of a new entry. Loading

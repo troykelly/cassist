@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 ADD, PAIRED = "add-home-assistant", "paired-devices"  # places on the web page of Cassist
 _PAGE = "Cassist's web page"
 _CHECKED = "cassist_checked"  # in hass.data: by lasting key and address, whether that key was there last
+_LAST = "cassist_last_address"  # in hass.data: by entry, the address of a link that was taken away
 
 
 @callback
@@ -31,16 +32,37 @@ def engine_device(hass: HomeAssistant, entry: ConfigEntry) -> dr.DeviceEntry | N
 
 
 @callback
+def drop_unproven_link(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Take away the link of an earlier session: another device can have the address by now.
+
+    Also if the pairing then cannot be read. The window can still fill the address in.
+    """
+    if (device := engine_device(hass, entry)) is None or not (address := device.configuration_url):
+        return
+    if not is_ours(hass, entry.unique_id, address):
+        hass.data.setdefault(_LAST, {})[entry.entry_id] = address
+        dr.async_get(hass).async_update_device(device.id, configuration_url=None)
+
+
+@callback
+def last_address(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """What the link of the device is or was. For a field only: it proves nothing."""
+    device = engine_device(hass, entry)
+    return (device and device.configuration_url) or hass.data.get(_LAST, {}).get(entry.entry_id)
+
+
+@callback
 def note_check(hass: HomeAssistant, entry: ConfigEntry | None, pin: str, address: str, ours: bool | None) -> None:
-    """Remember for this session who answered at an address, and let the link of the device follow.
+    """Remember for this session who answered at an address. A link to it goes, unless it was Cassist.
 
     None: the key was right, but the certificate is not valid now. That is no proof, and no stranger.
+    Only the connection of the entry gives the device its link: a window can try another address.
     """
     hass.data.setdefault(_CHECKED, {})[pin, address] = ours
-    if entry is None or entry.unique_id != pin or (device := engine_device(hass, entry)) is None:
+    if ours or entry is None or entry.unique_id != pin or (device := engine_device(hass, entry)) is None:
         return
-    if ours or device.configuration_url == address:
-        dr.async_get(hass).async_update_device(device.id, configuration_url=address if ours else None)
+    if device.configuration_url == address:
+        dr.async_get(hass).async_update_device(device.id, configuration_url=None)
 
 
 @callback

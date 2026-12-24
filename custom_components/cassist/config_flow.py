@@ -41,7 +41,7 @@ from ._player_types import NotNegotiated, RequestFailed
 from ._router_link import open_router
 from ._router_reader import Reader
 from ._router_wire import Part, Refusal
-from ._words import ADD, PAIRED, engine_device, is_ours, moment, note_check, place
+from ._words import ADD, PAIRED, is_ours, last_address, moment, note_check, place
 from .const import (
     CONF_PAIRING,
     DOMAIN,
@@ -466,13 +466,11 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             return None
 
     def _address_of_device(self) -> str | None:
-        """Without the saved pairing, the link of the device still knows the address."""
-        if (entry := self._entry()) is None or (
-            device := engine_device(self.hass, entry)
-        ) is None or not device.configuration_url:
+        """Without the saved pairing, the device still knows the address."""
+        if (entry := self._entry()) is None or not (address := last_address(self.hass, entry)):
             return None
         try:
-            return f"https://{read_address(device.configuration_url).authority}"
+            return f"https://{read_address(address).authority}"
         except InvalidAddress:
             return None
 
