@@ -1093,19 +1093,25 @@ fn stays(
     mut look: impl FnMut() -> Result<bool, Error>,
 ) -> Result<bool, Error> {
     let mut last = look();
-    let mut seen = last == Ok(true);
+    // All looks share their time, so on a busy computer the last one is normally cut off.
+    // Then what an earlier one found is the better reason. It is an error all the same:
+    // nobody knows whether that still holds.
+    let better = |known: Option<Error>, last: Result<bool, Error>| match last {
+        Ok(true) => Some(Error::Entered),
+        Err(error) if error != Error::LookTooSlow && known != Some(Error::Entered) => Some(error),
+        _ => known,
+    };
+    let mut known = better(None, last);
     for _ in 1..looks {
         if last == Ok(false) || Instant::now() + pause >= until {
             break;
         }
         std::thread::sleep(pause);
         last = look();
-        seen |= last == Ok(true);
+        known = better(known, last);
     }
     match last {
-        // Who was seen is a better reason than the time. An error all the same: nobody
-        // knows whether that one stayed.
-        Err(Error::LookTooSlow) if seen => Err(Error::Entered),
+        Err(Error::LookTooSlow) => Err(known.unwrap_or(Error::LookTooSlow)),
         last => last,
     }
 }
@@ -1180,15 +1186,20 @@ fn someone_is_in(
             Ok(true) => return Ok(true),
             Ok(false) => {}
             Err(error) => {
-                failed.get_or_insert_with(|| match error {
-                    // Any other one, such as that our time ran out, is not its fault.
-                    Error::Unavailable(error) => Error::Unseen(Program::of(process), error),
-                    other => other,
-                });
+                failed.get_or_insert_with(|| blamed(process, error));
             }
         }
     }
     failed.map_or(Ok(false), Err)
+}
+
+/// Why this process could not be looked at. That our own time ran out is not its fault.
+/// `ETIMEDOUT` is something else: a network drive on which it has a file answered so.
+fn blamed(process: &Path, error: Error) -> Error {
+    match error {
+        Error::Unavailable(error) => Error::Unseen(Program::of(process), error),
+        other => other,
+    }
 }
 
 /// Like `someone_is_in`, a failure is the answer only if everything else was looked at.

@@ -1408,7 +1408,17 @@ fn a_look_that_ran_out_of_time_blames_nobody() {
     assert_eq!(look(&[Ok(true), slow]), Err(Error::Entered));
     assert_eq!(look(&[slow, Ok(true)]), Ok(true));
     assert_eq!(look(&[Ok(true), unseen]), unseen);
+    // Waiting for a calm computer would not help against this one.
+    assert_eq!(look(&[unseen, slow, slow]), unseen);
+    assert_eq!(look(&[unseen, Ok(true), unseen, slow]), Err(Error::Entered));
+    assert_eq!(look(&[unseen, Ok(false)]), Ok(false));
     // Nobody is there any more, whatever was before.
     assert_eq!(look(&[Ok(true), slow, Ok(false), slow]), Ok(false));
     assert_eq!(Error::LookTooSlow.category(), "state_directory_check_slow");
+
+    // A network drive that does not answer is the fault of whoever uses it.
+    let own = std::path::Path::new("/proc/self");
+    let drive = blamed(own, Errno::ETIMEDOUT.into());
+    assert_eq!(drive.category(), "state_directory_unclear");
+    assert_eq!(blamed(own, Error::LookTooSlow), Error::LookTooSlow);
 }

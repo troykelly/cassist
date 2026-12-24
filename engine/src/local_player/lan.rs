@@ -268,6 +268,22 @@ impl Log {
         let _ = self.0.try_send(Line::Text(text));
     }
 
+    /// Whether somebody is surely inside, after one look of a running service. If nobody
+    /// knows, that is said once, until a look finds nobody again.
+    fn looked(&self, entered: Result<bool, identity::Error>, said: &mut bool) -> bool {
+        match entered {
+            Ok(entered) => {
+                *said = false;
+                return entered;
+            }
+            Err(_) if *said => {}
+            Err(identity::Error::Unseen(program, number)) => self.unseen(program, number),
+            Err(error) => self.say(error.category()),
+        }
+        *said = true;
+        false
+    }
+
     async fn flush(&self) {
         let (done, written) = oneshot::channel();
         if self.0.try_send(Line::Flush(done)).is_ok() {
@@ -990,18 +1006,8 @@ impl Lan {
             let answer = timeout(SETTLE_WAIT, running.as_mut()).await;
             if let Ok(entered) = answer {
                 search = None;
-                match entered {
-                    Ok(Ok(true)) => return,
-                    Ok(Ok(false)) => said = false,
-                    Ok(Err(identity::Error::Unseen(program, number))) if !said => {
-                        said = true;
-                        self.log.unseen(program, number);
-                    }
-                    Ok(Err(error @ identity::Error::LookTooSlow)) if !said => {
-                        said = true;
-                        self.log.say(error.category());
-                    }
-                    _ => {}
+                if entered.is_ok_and(|entered| self.log.looked(entered, &mut said)) {
+                    return;
                 }
             }
         }
@@ -1601,4 +1607,30 @@ async fn on_a_thread<T: Send + 'static>(
         .spawn(move || drop(answer.send(work())))
         .map_err(|_| NoAnswer::NotStarted)?;
     answered.await.map_err(|_| NoAnswer::Panicked)
+}
+
+/// Above all, not even that somebody was seen in an earlier part of a look.
+#[test]
+fn no_look_that_fails_stays_silent() {
+    use identity::Error;
+    let (lines, said) = mpsc::sync_channel(LOG_LINES);
+    let log = Log(lines);
+    let told = || said.try_iter().count();
+    for error in [
+        Error::Entered,
+        Error::LookTooSlow,
+        Error::UnsafeDirectory,
+        Error::Unavailable(nix::errno::Errno::EIO),
+    ] {
+        let mut known = false;
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 1, "{error:?}");
+        // Once is enough, until a look finds nobody.
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 0);
+        assert!(!log.looked(Ok(false), &mut known));
+        assert!(!log.looked(Err(error), &mut known));
+        assert_eq!(told(), 1);
+        assert!(log.looked(Ok(true), &mut known));
+    }
 }
