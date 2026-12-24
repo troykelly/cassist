@@ -261,13 +261,20 @@ mod tests {
     #[test]
     fn a_closed_peer_and_silence_are_errors() {
         let (near, far) = UnixStream::pair().unwrap();
+        // Another test that starts a program can interrupt a wait that has a time limit.
+        let receive = || loop {
+            let kind = receive_descriptor(&far).unwrap_err().kind();
+            if kind != io::ErrorKind::Interrupted {
+                return kind;
+            }
+        };
         far.set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
-        let kind = receive_descriptor(&far).unwrap_err().kind();
-        assert_eq!(kind, io::ErrorKind::WouldBlock);
+        assert_eq!(receive(), io::ErrorKind::WouldBlock);
         drop(near);
-        let kind = receive_descriptor(&far).unwrap_err().kind();
-        assert_eq!(kind, io::ErrorKind::UnexpectedEof);
+        // And until that program has started, it has a copy of `near`. So wait without a limit.
+        far.set_read_timeout(None).unwrap();
+        assert_eq!(receive(), io::ErrorKind::UnexpectedEof);
         // An error, not a signal that ends the program.
         let kind = send_descriptor(&far, far.as_fd()).unwrap_err().kind();
         assert_eq!(kind, io::ErrorKind::BrokenPipe);
