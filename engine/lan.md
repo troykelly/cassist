@@ -76,13 +76,20 @@ This is version 3 of the store. For each controller it also holds the right (`vi
 
 A person types a short code into a browser: 8 of 32 characters that are hard to confuse, so 40 random bits. It lives five minutes and works once; a newer one ends it, and so does a restart. The engine derives an ordinary grant from it with HMAC-SHA-256 under a key that it makes at each start, and keeps only the digest of that grant. So the receipt, the 60 seconds for a lost answer and the save are those of every other pairing. Nobody can redeem such a grant at `/v1/pairing`.
 
-Wrong tries do not end a code, or any device at home could prevent every pairing. Instead the authority takes at most 32 tries a second over all connections. Somebody who tries all the time finds a living code in one of about 114 million cases. The same device can use up those tries, so that nobody can pair a browser while it does that.
+Wrong tries do not end a code, or any device at home could prevent every pairing. Instead the authority takes at most 32 tries a second over all connections from the network, and as many again from this computer itself. Somebody who tries all the time finds a living code in one of about 114 million cases. A device at home can use up the tries of the network, so that no other device can pair a browser while it does that; a browser on this computer still can. A try over the limit is answered with `429`, says nothing about the code and does not use it up. Every `429` to a pairing request, also at `/v1/pairing`, promises that the code was not used. A connection counts as from this computer if it comes from loopback or from the address that it was made to. That can also be somebody else: another user of this computer, a program in a container that shares its network, or whoever comes through a proxy or an SSH forwarding on it. So it only decides whose tries are counted together, and never gives a right.
 
 The token of a browser is accepted only as a cookie, only under `/v1/browser/`, and only at the address at which it was paired; the token of any other client only in `Authorization`. Both hold after a restart too, and a refused token does not count as used.
 
 A browser that is paired already and enters a new code gets a new pairing, and its old one ends in the same save. If the code would take a right away from it, it is refused, and the code stays good.
 
-`issue_browser_code` with `only_first` gives a code only if the store never had a controller, so that its next number is still 1. That is checked with the authority locked, in the step that makes the code. A failed save uses a number up, so after one the first set-up is over too.
+`issue_browser_code` with `only_first` gives a code only if nobody was ever paired here. The store has a field of its own for that, `everPaired`, checked with the authority locked in the step that makes the code.
+
+- It becomes true together with the first pairing that is saved and complete. If that save fails, it stays false, although the number is used up: the browser gets `503 not_saved`, the same code can be tried again, and later a new first code can be made, without a restart.
+- While any device is being saved, no first code is made (`pairing_now`, exit status 1). A first code that waits ends in the same step in which any device is paired, so there is never a second first one.
+- Removing every pairing does not make it false again, and neither does the end of the last one. Otherwise a guest could be the first one.
+- A backup that was made after the first pairing brings it back as true, with its pairings. A restore without the pairings begins a new, empty store, and so does a reset: then the first set-up is open again. Both need somebody at this computer.
+
+The page for administrators in Home Assistant uses `access` and `issue_access_code`. It never ends a code that was made at this computer or by that page, only one that a device made.
 
 ### Locks and slow disks
 

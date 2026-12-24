@@ -641,6 +641,7 @@ fn a_device_says_its_name_and_a_wrong_code_is_never_a_wrong_request() {
             let body: Value = serde_json::from_str(&body).unwrap();
             // Clients of this version know no other word.
             assert_eq!(body["permission"], "control");
+            assert_eq!(body["right"], "setup");
             let entry = || seen(&lan.list(false))["lan"]["paired"]["pairings"][0].clone();
             let shown = entry();
             assert_eq!(shown["name"], format!("Synthetic{}", "\"".repeat(119)));
@@ -669,6 +670,10 @@ fn refuses_a_code_when_every_place_is_taken() {
             }
             let full = json!({"error": "pairing_no_place"});
             assert_eq!(seen(&lan.pair(Permission::Control)), full);
+            // A browser that is paired already takes its own place.
+            let made = seen(&lan.pair_browser(Permission::Control, false));
+            assert_eq!(made["lan"]["pairbrowser"]["full"], true);
+            assert_eq!(lan.access().unwrap_err(), AccessTrouble::Full);
             assert_eq!(health(&lan), json!(["pairing_no_place"]));
             let answer = serde_json::to_vec(&lan.list(false)).unwrap();
             assert!((answer.len() as u64) < super::super::protocol::MAX_RESPONSE / 2);

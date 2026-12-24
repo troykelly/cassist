@@ -198,6 +198,7 @@ fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<S
                 code,
                 expires_in_seconds,
                 fingerprint,
+                full,
             }),
         ) if is_address(&address) && is_short_code(code.reveal()) => {
             let warning = browser_warning(&address, fingerprint.as_deref());
@@ -205,6 +206,9 @@ fn carry_out(command: Command, args: impl Iterator<Item = OsString>) -> Result<S
                 aside = first_text(&address, expires_in_seconds, &warning);
                 format!("{}\n", code.reveal())
             } else {
+                if full {
+                    aside = NO_NEW_BROWSER.into();
+                }
                 browser_text(*right, &address, &code, expires_in_seconds, &warning)
             }
         }
@@ -305,6 +309,12 @@ Then look for “Advanced” or “Show Details”, then “Proceed”,
     }
     text
 }
+
+const NO_NEW_BROWSER: &str = "\
+There is no free place for another device: 32 are paired. Only a browser that is
+paired already can use this code. For a new one, remove a device first. To see the
+list, run: cassist-engine player paired
+";
 
 const OWN_CODE_ONLY: &str = "Type a code only if you have just made one yourself.\n";
 
@@ -694,6 +704,12 @@ fn refused(command: Command, error: &str) -> String {
         // The last one: something else answers there, and not this user's player.
         "not_running" | "wrong_user" => return NO_PLAYER.into(),
         NOT_FIRST => return NOT_FIRST_SETUP.into(),
+        "pairing_now" => {
+            return "\
+Another device is being paired just now. No code was made.
+Wait a few seconds. Then run this again."
+                .into()
+        }
         "runtime_directory_missing" | "runtime_directory_refused" => return NO_RUNTIME.into(),
         "lan_off" => {
             return "\

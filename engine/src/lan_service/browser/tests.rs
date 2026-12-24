@@ -90,6 +90,7 @@ fn a_browser_pairs_and_stays_paired_after_a_restart() {
     let answer = page.pair(&code, 1, "");
     assert_eq!(status(&answer), 200, "{answer}");
     assert_eq!(body(&answer), json!({"paired": true, "right": "setup"}));
+    assert!(service.access().unwrap().living.is_none());
     assert!(answer.contains("\r\nCache-Control: no-store\r\n"));
     let value = cookie(&answer);
     assert_eq!(cookie(&page.pair(&code, 1, "")), value, "a lost answer");
@@ -246,7 +247,12 @@ fn a_cookie_is_no_bearer_and_a_bearer_is_no_cookie() {
     let request = json!({"grant": envelope["grant"], "retryNonce": nonce}).to_string();
     let lines = format!("Host: {host}\r\nContent-Type: application/json\r\n");
     let answer = page.raw("POST", "/v1/pairing", &lines, &request);
-    let token = body(&answer)["accessToken"].as_str().unwrap().to_owned();
+    let paired = body(&answer);
+    assert_eq!(
+        (&paired["permission"], &paired["right"]),
+        (&json!("control"), &json!("setup"))
+    );
+    let token = paired["accessToken"].as_str().unwrap().to_owned();
     assert_eq!(page.session(&with(&token)), json!({"paired": false}));
     assert_eq!(get(&format!("Authorization: Bearer {token}\r\n")), 200);
 }
@@ -324,4 +330,32 @@ fn a_path_is_known_from_its_first_bytes() {
     ] {
         assert_eq!(is_for_browser(bytes.as_bytes()), expected, "{bytes}");
     }
+}
+
+#[test]
+fn a_full_list_is_said_as_it_is() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    for number in 0..crate::lan::MAX_PAIRINGS {
+        let grant =
+            service.issue_grant(Permission::Read, crate::lan::AccessList::for_local_player());
+        let envelope: Value = serde_json::from_slice(&grant.unwrap().envelope).unwrap();
+        let nonce = URL_SAFE_NO_PAD.encode([1; 32]);
+        let request = json!({"grant": envelope["grant"], "retryNonce": nonce}).to_string();
+        let lines = format!("Host: {}\r\nContent-Type: application/json\r\n", page.host);
+        let answer = page.raw("POST", "/v1/pairing", &lines, &request);
+        assert_eq!(status(&answer), 201, "{number}");
+    }
+    let code = page.code(Permission::Control);
+    // Nobody learns that without a code.
+    let answer = page.pair("2222-2222", 1, "");
+    assert_eq!(body(&answer)["error"]["code"], "code_not_valid");
+    let answer = page.pair(&code, 1, "");
+    assert_eq!(status(&answer), 409);
+    assert_eq!(body(&answer)["error"]["code"], "no_place");
+    // Then the same code works.
+    let id = service.paired_controllers().unwrap()[0].grant_id;
+    assert!(service.revoke_grant(id).unwrap());
+    assert_eq!(status(&page.pair(&code, 1, "")), 200);
 }

@@ -153,11 +153,11 @@ const FAULTS: [Fault; 6] = [
 /// Splits every file here into several reads and writes.
 const SHORT: usize = 300;
 const GOLDEN: &str = concat!(
-    r#"{"version":3,"checksum":"197fc2aa17c01ddd53349ff5fa44de89"#,
-    r#"823f2599320cf1e8928eb18873ab5e68","#,
+    r#"{"version":3,"checksum":"7d3dbf37b875e0739c1b016a68eae9fb"#,
+    r#"327badbf57af090a5d2683ef2fdbc138","#,
     r#""body":{"origin":"https://engine.example:8443","#,
     r#""pin":"0707070707070707070707070707070707070707070707070707070707070707","#,
-    r#""wallHighWater":10,"nextNumber":100,"records":["#,
+    r#""wallHighWater":10,"nextNumber":100,"everPaired":true,"records":["#,
     r#"{"number":2,"name":"Kitchen","#,
     r#""controllerId":"AQEBAQEBAQEBAQEBAQEBAQ","grantId":"ZWVlZWVlZWVlZWVlZWVlZQ","#,
     r#""tokenDigest":"ababababababababababababababababababababababababababababababab01","#,
@@ -306,6 +306,7 @@ fn content(numbers: &[u8], wall_high_water: u64) -> Loaded {
         records: numbers.iter().copied().map(record).collect(),
         wall_high_water,
         next_number: if wall_high_water == 0 { 1 } else { NEXT },
+        ever_paired: !numbers.is_empty(),
         moved: false,
     }
 }
@@ -319,6 +320,7 @@ fn save(store: &mut Store, content: &Loaded) -> Result<(), Error> {
         &content.records,
         content.wall_high_water,
         content.next_number,
+        content.ever_paired,
     )
 }
 
@@ -363,7 +365,7 @@ fn round_trip_keeps_every_field_and_the_file_is_private() {
 #[test]
 fn the_format_is_fixed() {
     assert_eq!(decoded(GOLDEN.as_bytes()), Ok(old()));
-    let bytes = encode(&identity(), &old().records, 10, NEXT).unwrap();
+    let bytes = encode(&identity(), &old().records, 10, NEXT, true).unwrap();
     assert_eq!(std::str::from_utf8(&bytes).unwrap(), GOLDEN);
     assert_eq!(sealed(golden_body()), GOLDEN.as_bytes());
 }
@@ -393,7 +395,7 @@ fn the_largest_content_fits_without_growing_a_buffer() {
             ..record(u8::try_from(number).unwrap())
         })
         .collect();
-    let bytes = encode(&identity, &records, MAX_WIRE_INTEGER, u32::MAX).unwrap();
+    let bytes = encode(&identity, &records, MAX_WIRE_INTEGER, u32::MAX, true).unwrap();
     assert!(bytes.len() <= ENCODED_CAPACITY);
     assert_eq!(decode(&bytes, &identity).unwrap().records, records);
 }
@@ -657,7 +659,7 @@ fn opening_does_not_settle_what_an_earlier_store_left_unknown() {
         assert_eq!(loaded, content(&[2], 10));
         assert_eq!(fail_at(&mut store, Step::CreateTemporary, &[3]), unknown);
         assert_eq!(
-            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT),
+            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false),
             failed(Cause::Invalid, Durable::Unknown)
         );
         save(&mut store, &loaded).unwrap();
@@ -674,7 +676,9 @@ fn a_reset_empties_any_file_that_is_ours() {
         pin: [8; 32],
         ..identity()
     };
-    let foreign = encode(&other, &old().records, 10, NEXT).unwrap().to_vec();
+    let foreign = encode(&other, &old().records, 10, NEXT, true)
+        .unwrap()
+        .to_vec();
     for (name, bytes) in [
         ("missing", None),
         ("intact", Some(GOLDEN.as_bytes().to_vec())),
@@ -694,7 +698,7 @@ fn a_reset_empties_any_file_that_is_ours() {
         assert_eq!(directory.open().unwrap_err(), Error::InUse, "{name}");
         assert_eq!(directory.names(), [FILE], "{name}");
         assert_eq!(
-            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT),
+            store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false),
             failed(Cause::Invalid, Durable::Old),
             "{name}"
         );
@@ -872,6 +876,16 @@ fn a_refused_file_is_reported_and_left_alone() {
             Error::Damaged,
         ),
         // A right that this version does not know is never taken for another one.
+        (
+            "a pairing where nobody was ever paired",
+            body(r#""everPaired":true"#, r#""everPaired":false"#),
+            Error::Damaged,
+        ),
+        (
+            "nothing about whether anybody was paired",
+            body(r#""everPaired":true,"#, ""),
+            Error::Damaged,
+        ),
         (
             "unknown right",
             body(r#""right":"control""#, r#""right":"owner""#),
@@ -1197,7 +1211,7 @@ fn a_second_opener_is_told_that_the_store_is_in_use() {
 fn the_wall_high_water_never_decreases() {
     let directory = Directory::seeded();
     let (mut store, _) = directory.open().unwrap();
-    store.save(&[], 5, NEXT).unwrap();
+    store.save(&[], 5, NEXT, false).unwrap();
     drop(store);
     let (mut store, loaded) = directory.open().unwrap();
     assert_eq!(loaded, content(&[], 10));
@@ -1205,10 +1219,10 @@ fn the_wall_high_water_never_decreases() {
     // A time seen by a failed save counts. One that was refused does not.
     let plan = (At::First(Step::Rename), Fault::Fail(Errno::EIO));
     fault::start(Some(plan), usize::MAX);
-    assert!(store.save(&[], 50, NEXT).is_err());
+    assert!(store.save(&[], 50, NEXT, false).is_err());
     fault::finish();
-    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, NEXT).is_err());
-    store.save(&[], 20, NEXT).unwrap();
+    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, NEXT, false).is_err());
+    store.save(&[], 20, NEXT, false).unwrap();
     drop(store);
     assert_eq!(directory.loaded(), content(&[], 50));
 }
@@ -1221,10 +1235,10 @@ fn the_next_number_never_decreases() {
     // One seen by a failed save counts. One that was refused does not.
     let plan = (At::First(Step::Rename), Fault::Fail(Errno::EIO));
     fault::start(Some(plan), usize::MAX);
-    assert!(store.save(&[], 5, 7).is_err());
+    assert!(store.save(&[], 5, 7, false).is_err());
     fault::finish();
-    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, 50).is_err());
-    store.save(&[], 5, 3).unwrap();
+    assert!(store.save(&[], MAX_WIRE_INTEGER + 1, 50, false).is_err());
+    store.save(&[], 5, 3, false).unwrap();
     drop(store);
     assert_eq!(directory.loaded().next_number, 7);
 
@@ -1252,7 +1266,7 @@ fn every_valid_name_can_be_loaded_again() {
             ..record(number)
         })
         .collect();
-    store.save(&records, 20, NEXT).unwrap();
+    store.save(&records, 20, NEXT, true).unwrap();
     drop(store);
     assert_eq!(directory.loaded().records, records);
 }
@@ -1266,7 +1280,7 @@ fn content_that_could_not_be_loaded_is_not_saved() {
         .map(|number| record(u8::try_from(number).unwrap()))
         .collect();
     assert_eq!(
-        store.save(&many, 20, NEXT),
+        store.save(&many, 20, NEXT, true),
         failed(Cause::TooLarge, Durable::Old)
     );
 
@@ -1293,7 +1307,7 @@ fn content_that_could_not_be_loaded_is_not_saved() {
         let mut records = [record(1), record(2)];
         change(&mut records[1]);
         assert_eq!(
-            store.save(&records, 20, NEXT),
+            store.save(&records, 20, NEXT, true),
             failed(Cause::Invalid, Durable::Old),
             "{index}"
         );

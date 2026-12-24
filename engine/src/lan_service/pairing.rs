@@ -5,8 +5,9 @@ use super::{
     ws, Identity, LocalService, PlayerLink, State, WebName, CONNECTION_DEADLINE,
 };
 use crate::lan::{
-    BrowserCode, ClockSample, CodeFrom, CodeRefused, ControllerId, GrantId, LanAuthority,
-    PairedController, PairingError, PairingStore, Permission, RedeemError, Revocation, StoreError,
+    AccessReason, AccessRefused, AccessState, BrowserCode, ClockSample, CodeFrom, CodeRefused,
+    ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore, Permission,
+    RedeemError, Revocation, StoreError,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -285,7 +286,18 @@ pub(super) async fn redeem(
     state: &Arc<State>,
     request: &Arc<PairingRequest>,
 ) -> Result<(), Problem> {
-    let mut result = start_or_join(state, request)?;
+    let mut result = match start_or_join(state, request) {
+        // 429 promises that the code was not used. An earlier attempt with it may have
+        // ended just now, after the caller had looked. Then the caller looks again.
+        Err(Problem::RateLimited)
+            if !state
+                .authority()?
+                .is_waiting(&request.grant, request.browser.is_some()) =>
+        {
+            return Ok(())
+        }
+        started => started?,
+    };
     let result = match timeout(REDEEM_WAIT, result.wait_for(Option::is_some)).await {
         Ok(Ok(result)) => *result,
         _ => None,
@@ -345,9 +357,10 @@ impl From<RedeemError> for Problem {
         match error {
             RedeemError::Pairing(error) => error.into(),
             RedeemError::WouldShrink => Self::WouldShrink,
-            RedeemError::NoPlace => Self::RateLimited,
+            RedeemError::NoPlace => Self::NoPlace,
             // Never 401 or 403: the grant is still good.
-            RedeemError::NotSaved(_) | RedeemError::ClockBehind => Self::Unavailable,
+            RedeemError::NotSaved(_) => Self::NotSaved,
+            RedeemError::ClockBehind => Self::Unavailable,
         }
     }
 }
@@ -587,12 +600,45 @@ impl LocalService {
         let now = self.may_issue()?;
         let from = CodeFrom::Engine;
         let code = authority.issue_browser_code(now, permission, from, only_first)?;
+        Ok(self.give(&mut authority, code)?)
+    }
+
+    /// Hands a new code out, unless the service ends just now.
+    fn give(
+        &self,
+        authority: &mut LanAuthority,
+        code: BrowserCode,
+    ) -> Result<BrowserCode, PairingError> {
         let id = code.id;
         let given = self.with_owner_release(|| code);
         if given.is_none() {
             authority.revoke_grant_immediately(id);
         }
-        given.ok_or(PairingError::Unavailable.into())
+        given.ok_or(PairingError::Unavailable)
+    }
+
+    /// Whether a client was ever paired here, also if it is gone. Never waits for the
+    /// disk.
+    pub(crate) fn ever_paired(&self) -> Result<bool, PairingError> {
+        Ok(self.state.authority()?.ever_paired())
+    }
+
+    /// For the page for administrators in Home Assistant. Never waits for the disk.
+    pub(crate) fn access(&self) -> Result<AccessState, PairingError> {
+        let mut authority = self.state.authority()?;
+        let now = self.may_issue()?;
+        authority.access(now)
+    }
+
+    /// The code that this page shows. The reason is checked in the same step.
+    pub(crate) fn issue_access_code(
+        &self,
+        reason: AccessReason,
+    ) -> Result<BrowserCode, AccessRefused> {
+        let mut authority = self.state.authority()?;
+        let now = self.may_issue()?;
+        let code = authority.issue_access_code(now, reason)?;
+        Ok(self.give(&mut authority, code)?)
     }
 
     /// The highest number that a pairing was ever given, or 0. Lower ones that

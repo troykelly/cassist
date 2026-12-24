@@ -295,6 +295,10 @@ For a code that may also change the setup, run:
 cassist-engine player pair --browser --setup
 "
     );
+    // One moment decides who was the first, so nobody is told yet that it is too late.
+    let (status, stdout, stderr) = run(&FIRST, &json!({"error": "pairing_now"}));
+    assert_eq!((status, stdout.as_str()), (Some(1), ""));
+    assert!(stderr.starts_with("Another device is being paired just now. No code was made.\n"));
     // Nothing odd reaches the terminal as a fingerprint.
     let mut odd = pair_browser("AB2C-D3EF");
     odd["lan"]["pairbrowser"]["fingerprint"] = "\u{1b}[2J".into();
@@ -345,6 +349,15 @@ Type a code only if you have just made one yourself.
             browser_warning()
         )
     );
+}
+
+#[test]
+fn a_full_list_says_who_can_use_a_browser_code() {
+    let mut full = pair_browser("AB2C-D3EF");
+    full["lan"]["pairbrowser"]["full"] = true.into();
+    let (status, stdout, stderr) = run(&["pair", "--browser"], &full);
+    assert!(status == Some(0) && stdout.contains("AB2C-D3EF"));
+    assert!(stderr.starts_with("There is no free place for another device: 32 are paired."));
 }
 
 #[test]

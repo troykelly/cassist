@@ -70,7 +70,7 @@ OUTCOMES = {
         'lan_failed', 'lan_off', 'lan_starting',
         'pairing_store_damaged', 'pairing_store_in_use', 'pairing_store_invalid_identity', 'pairing_store_other_identity', 'pairing_store_too_large',
         'pairing_store_unavailable', 'pairing_store_unsafe_directory', 'pairing_store_unsafe_file', 'pairing_store_unsupported_version', 'pairing_stored_clock_ahead',
-        'pairing_capacity', 'pairing_clock_ahead', 'pairing_failed', 'pairing_no_place', 'pairing_save_failed',
+        'pairing_capacity', 'pairing_clock_ahead', 'pairing_failed', 'pairing_no_place', 'pairing_now', 'not_first_setup', 'pairing_save_failed',
         'pairing_save_invalid', 'pairing_save_no_space', 'pairing_save_too_large', 'pairing_save_unknown',
         'certificate_renewing', 'clock_behind', 'clock_not_set', 'restart_needed', 'save_failed', 'storage_full',
         'storage_slow', 'unsaved_removal', 'owner_not_confirmed', 'state_directory_not_closed', 'lan_helpers_not_protected',

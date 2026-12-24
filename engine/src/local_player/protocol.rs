@@ -133,6 +133,9 @@ pub(super) enum LanAnswer {
         /// Of the certificate, as browsers show it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<String>,
+        /// Every place is taken, so only a browser that is paired already can use it.
+        #[serde(default)]
+        full: bool,
     },
     Paired {
         /// Newest first.

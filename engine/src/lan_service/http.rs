@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 use super::browser;
 use super::{keepalive::Connection, library, sessions, ws, State};
+#[cfg(target_os = "linux")]
+use crate::lan::Typist;
 use crate::lan::{AccessError, Claim, ClockSample, Introduction, PairingError, Permission, Secret};
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
@@ -21,6 +23,10 @@ pub(super) enum Problem {
     InvalidGrant,
     /// Only for browsers, which have their own form of errors.
     WouldShrink,
+    /// Could not be written to the disk. `/v1` says that it is unavailable.
+    NotSaved,
+    /// Every place for a device is taken. `/v1` says that it is limited.
+    NoPlace,
     TooLarge,
     UnsupportedMedia,
     RateLimited,
@@ -168,13 +174,13 @@ impl Problem {
                 "Unsupported media type",
                 "",
             ),
-            Self::RateLimited => (
+            Self::NoPlace | Self::RateLimited => (
                 "429 Too Many Requests",
                 "rate_limited",
                 "Rate limited",
                 "Retry-After: 1\r\n",
             ),
-            Self::Unavailable => (
+            Self::NotSaved | Self::Unavailable => (
                 "503 Service Unavailable",
                 "unavailable",
                 "Unavailable",
@@ -265,6 +271,8 @@ struct PairingReply<'a> {
     token_type: &'static str,
     expires_at_unix_seconds: u64,
     permission: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -272,6 +280,8 @@ struct PairingReply<'a> {
 struct Capabilities<'a> {
     engine_instance: &'a str,
     permission: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    right: Option<&'static str>,
     features: Features,
     target_set_ids: Vec<Box<str>>,
     graph_ids: [&'static str; 0],
@@ -292,13 +302,18 @@ struct Features {
 }
 
 /// The words of `/v1`. Its clients refuse any other one, after their code was used up.
-/// So whoever may set up is told there only that it may control; `right` in the router
-/// API says all of it.
+/// So whoever may set up is told there only that it may control.
 fn permission(p: Permission) -> &'static str {
     match p {
         Permission::Control | Permission::Setup => "control",
         Permission::Read => "read",
     }
+}
+
+/// The field `right`, which older clients ignore. Only there if it says more, so nothing
+/// changes for a pairing without the right to set up.
+fn more_than_permission(p: Permission) -> Option<&'static str> {
+    (p == Permission::Setup).then_some("setup")
 }
 
 struct Head {
@@ -597,7 +612,7 @@ pub(super) async fn serve<'a, S: Connection>(
 
 /// One request, and then the connection closes, as for everybody else.
 #[cfg(target_os = "linux")]
-async fn serve_browser<S: AsyncRead + AsyncWrite + Unpin>(
+async fn serve_browser<S: Connection>(
     stream: &mut S,
     state: &Arc<State>,
     first: Zeroizing<Vec<u8>>,
@@ -606,18 +621,25 @@ async fn serve_browser<S: AsyncRead + AsyncWrite + Unpin>(
     let mut bytes = Zeroizing::new(vec![0; browser::MAX_HEADER + MAX_BODY]);
     bytes[..filled].copy_from_slice(&first[..filled]);
     drop(first);
+    // How far the end of the head was looked for, so that no byte is searched again and
+    // again if they come one by one.
+    let mut searched: usize = 0;
     let answer = loop {
+        let from = searched.saturating_sub(3);
+        let ends = bytes[from..filled].windows(4).any(|w| w == b"\r\n\r\n");
+        if !ends && filled < browser::MAX_HEADER {
+            searched = filled;
+            let read = stream.read(&mut bytes[filled..browser::MAX_HEADER]).await?;
+            if read == 0 {
+                return Ok(());
+            }
+            filled += read;
+            continue;
+        }
         let head = match browser::Head::parse(&bytes[..filled], &state.identity) {
             Ok(Some(head)) => head,
             Err(refusal) => break refusal.into(),
-            Ok(None) => {
-                let read = stream.read(&mut bytes[filled..browser::MAX_HEADER]).await?;
-                if read == 0 {
-                    return Ok(());
-                }
-                filled += read;
-                continue;
-            }
+            Ok(None) => break browser::Refusal::Invalid.into(),
         };
         let (start, end) = (head.header_length, head.header_length + head.body_length);
         if filled > end {
@@ -625,7 +647,12 @@ async fn serve_browser<S: AsyncRead + AsyncWrite + Unpin>(
             break browser::Refusal::Invalid.into();
         }
         stream.read_exact(&mut bytes[filled..end]).await?;
-        break head.answer(state, &bytes[start..end]).await;
+        let typist = if stream.is_from_here() {
+            Typist::Here
+        } else {
+            Typist::Network
+        };
+        break head.answer(state, typist, &bytes[start..end]).await;
     };
     send(
         stream,
@@ -736,6 +763,7 @@ pub(super) fn capabilities<'a>(
     Ok(Capabilities {
         engine_instance: &state.instance,
         permission: permission(access.permission),
+        right: more_than_permission(access.permission),
         features,
         target_set_ids: access.targets,
         graph_ids: [],
@@ -787,8 +815,10 @@ fn redeem(
         token_type: "Bearer",
         expires_at_unix_seconds: receipt.expires_at_unix_seconds,
         permission: permission(receipt.permission),
+        right: more_than_permission(receipt.permission),
     };
-    let mut body = Zeroizing::new(Vec::with_capacity(256));
+    // Never too small, so that growing leaves no copy of the token behind.
+    let mut body = Zeroizing::new(Vec::with_capacity(512));
     serde_json::to_writer(&mut *body, &reply).expect("fixed response into Vec");
     Ok(Ok(body))
 }

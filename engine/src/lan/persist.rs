@@ -104,6 +104,9 @@ pub(super) struct Loaded {
     pub(super) wall_high_water: u64,
     /// The number for the next controller, from 1.
     pub(super) next_number: u32,
+    /// Whether a client was ever paired here. Unlike the number, a pairing that could
+    /// not be saved does not count.
+    pub(super) ever_paired: bool,
     /// The file names another origin. The next save replaces that.
     pub(super) moved: bool,
 }
@@ -280,6 +283,7 @@ impl Store {
                 records: Vec::new(),
                 wall_high_water: 0,
                 next_number: 1,
+                ever_paired: false,
                 moved: false,
             },
         };
@@ -306,7 +310,7 @@ impl Store {
         store.clear_temporary()?;
         // Replacing is safer than removing. A second attempt to remove finds
         // nothing to do, and cannot show that the first one became durable.
-        store.save(&[], 0, 1)?;
+        store.save(&[], 0, 1, false)?;
         Ok(store)
     }
 
@@ -361,29 +365,37 @@ impl Store {
 
     /// Replaces the stored content. The stored wall time and next number are the
     /// highest ones loaded or given to any accepted save so far, even if that
-    /// save failed.
+    /// save failed. `ever_paired` is stored as given: after a pairing that failed, it
+    /// can go back.
     pub(super) fn save(
         &mut self,
         records: &[Record],
         wall_high_water: u64,
         next_number: u32,
+        ever_paired: bool,
     ) -> Result<(), Error> {
         let wall_high_water = wall_high_water.max(self.wall_high_water);
         let next_number = next_number.max(self.next_number);
-        encode(&self.identity, records, wall_high_water, next_number)
-            .and_then(|bytes| {
-                self.wall_high_water = wall_high_water;
-                self.next_number = next_number;
-                self.replace(&bytes).map_err(Cause::from)
-            })
-            .map_err(|cause| Error::Save {
-                cause,
-                durable: if self.settled {
-                    Durable::Old
-                } else {
-                    Durable::Unknown
-                },
-            })
+        encode(
+            &self.identity,
+            records,
+            wall_high_water,
+            next_number,
+            ever_paired,
+        )
+        .and_then(|bytes| {
+            self.wall_high_water = wall_high_water;
+            self.next_number = next_number;
+            self.replace(&bytes).map_err(Cause::from)
+        })
+        .map_err(|cause| Error::Save {
+            cause,
+            durable: if self.settled {
+                Durable::Old
+            } else {
+                Durable::Unknown
+            },
+        })
     }
 
     fn replace(&mut self, bytes: &[u8]) -> nix::Result<()> {
@@ -610,6 +622,7 @@ struct Body<'a> {
     pin: Hex,
     wall_high_water: u64,
     next_number: u32,
+    ever_paired: bool,
     #[serde(borrow)]
     records: Vec<Entry<'a>>,
 }
@@ -691,12 +704,15 @@ fn encode(
     records: &[Record],
     wall_high_water: u64,
     next_number: u32,
+    ever_paired: bool,
 ) -> Result<Zeroizing<Vec<u8>>, Cause> {
     if records.len() > MAX_RECORDS {
         return Err(Cause::TooLarge);
     }
     if !valid_origin(&identity.origin)
         || next_number == 0
+        || !(ever_paired || records.is_empty())
+        || (ever_paired && next_number == 1)
         || !valid_records(records, next_number)
         || wall_high_water > MAX_WIRE_INTEGER
     {
@@ -707,6 +723,7 @@ fn encode(
         pin: Hex::new(&identity.pin),
         wall_high_water,
         next_number,
+        ever_paired,
         records: records
             .iter()
             .map(|record| Entry {
@@ -794,6 +811,7 @@ pub(super) fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error>
             .map_err(|InvalidScope| Error::Damaged)?,
         wall_high_water: body.wall_high_water,
         next_number: body.next_number,
+        ever_paired: body.ever_paired,
         moved: found.origin != identity.origin,
     };
     // Content has exactly one encoding. Comparing with it checks the values,
@@ -803,6 +821,7 @@ pub(super) fn decode(bytes: &[u8], identity: &Identity) -> Result<Loaded, Error>
         &loaded.records,
         loaded.wall_high_water,
         loaded.next_number,
+        loaded.ever_paired,
     )
     .map_err(|cause| match cause {
         Cause::TooLarge => Error::TooLarge,

@@ -175,6 +175,10 @@ also change the setup, pair other devices and remove them, so give that code onl
 own. A browser gets a short code such as `AB2C-D3EF`; `--view-only` or `--setup` can follow
 `--browser`. A new browser code ends the one before it.
 
+All devices at home together can try 32 browser codes a second. If one of them does nothing
+but try, other browsers are told `Too many requests` for that time, and their code stays
+valid. A browser on the music computer itself is not affected.
+
 The code is
 shown once and cannot be shown again. Run `pair` again for another one. It is kept out
 of errors and of the player's messages, but your terminal may keep what it showed.

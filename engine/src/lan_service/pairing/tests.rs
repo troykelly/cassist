@@ -1762,3 +1762,65 @@ fn counting_beside_other_work_never_looks_like_a_broken_clock() {
     });
     assert!(!fence.revoked(), "an output was closed");
 }
+
+/// A client may repeat a 429 as often as it likes, and keeps its code.
+#[test]
+fn a_429_never_hides_that_the_code_was_used() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let used = player(&service);
+    pair(&service, &used);
+    settled(&service);
+    let browser = service
+        .issue_browser_code(Permission::Control, false)
+        .ok()
+        .unwrap();
+    let host = service.address;
+    let enter = || {
+        let nonce = URL_SAFE_NO_PAD.encode([1; 32]);
+        let code: &str = &browser.code;
+        let body = serde_json::json!({"code": code, "retryNonce": nonce}).to_string();
+        let length = body.len();
+        exchange(
+            &service,
+            &format!(
+                "POST /v1/browser/pair HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+                 Content-Length: {length}\r\n\r\n{body}"
+            ),
+        )
+    };
+    let waiting = player(&service);
+    let slow = [player(&service), player(&service)];
+    let held = pairings(&service).store.hold_disk();
+    let saves = slow
+        .each_ref()
+        .map(|grant| start_save(&service.state, grant, 1).unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    // As if its save had ended between the look of the caller and this.
+    let again = |grant: &PairingHandoff| {
+        let request = Arc::new(PairingRequest {
+            grant: Secret::parse(&secret(grant)).unwrap(),
+            retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([1; 32])).unwrap(),
+            introduction: crate::lan::Introduction::default(),
+            browser: None,
+        });
+        runtime.block_on(redeem(&service.state, &request))
+    };
+    assert!(again(&used).is_ok(), "the caller then finds the receipt");
+    assert!(matches!(again(&waiting), Err(Problem::RateLimited)));
+    for _ in 0..3 {
+        assert_eq!(status(&redeem_grant(&service, &waiting, 1)), 429);
+        assert_eq!(status(&enter()), 429);
+    }
+    drop(held);
+    wait_for("the saves", || {
+        saves.iter().all(|save| save.borrow().is_some())
+            && pairings(&service).redeems.available_permits() == REDEEM_SLOTS
+    });
+    pair(&service, &waiting);
+    settled(&service);
+    assert_eq!(status(&enter()), 200);
+}

@@ -21,11 +21,27 @@ pub(super) trait Connection: AsyncRead + AsyncWrite + Unpin {
     /// Turns the probes on. After an error some of it may be set, which does no
     /// harm, but then the player extension must not be negotiated.
     fn keep_alive(&self) -> io::Result<()>;
+
+    /// Whether the other side is this computer itself. No other one can have a TCP
+    /// connection from one of our own addresses. In doubt, no.
+    fn is_from_here(&self) -> bool;
+}
+
+fn from_here(socket: &TcpStream) -> bool {
+    let (Ok(other), Ok(own)) = (socket.peer_addr(), socket.local_addr()) else {
+        return false;
+    };
+    let (other, own) = (other.ip().to_canonical(), own.ip().to_canonical());
+    other.is_loopback() || other == own
 }
 
 impl Connection for TlsStream<TcpStream> {
     fn keep_alive(&self) -> io::Result<()> {
         configure(self.get_ref().0)
+    }
+
+    fn is_from_here(&self) -> bool {
+        from_here(self.get_ref().0)
     }
 }
 
@@ -46,6 +62,10 @@ impl Connection for TcpStream {
     fn keep_alive(&self) -> io::Result<()> {
         configure(self)
     }
+
+    fn is_from_here(&self) -> bool {
+        from_here(self)
+    }
 }
 
 /// Memory has no probes, like a platform that cannot set them.
@@ -53,6 +73,10 @@ impl Connection for TcpStream {
 impl Connection for tokio::io::DuplexStream {
     fn keep_alive(&self) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn is_from_here(&self) -> bool {
+        false
     }
 }
 

@@ -711,7 +711,13 @@ fn a_name_is_cleaned_and_never_refused() {
     let cleaned = |name: &str| Introduction::new(name, None).name;
     assert_eq!(&*cleaned("  Synthetic phone \n"), "Synthetic phone");
     assert_eq!(&*cleaned("a\u{202e}b\u{1b}[2J\u{2028}c\0"), "ab[2Jc");
-    for empty in ["", " \t", "\u{200f}\n"] {
+    // What shows nothing cannot make two names look the same.
+    assert_eq!(&*cleaned("Ph\u{200b}o\u{feff}ne\u{ad}"), "Phone");
+    assert_eq!(
+        &*cleaned("\u{1f468}\u{200d}\u{1f4bb}"),
+        "\u{1f468}\u{200d}\u{1f4bb}"
+    );
+    for empty in ["", " \t", "\u{200f}\n", "\u{3164}", "\u{200d} \u{200c}"] {
         assert_eq!(&*cleaned(empty), "");
     }
     // Cut at a whole character, and never with a space at the end.

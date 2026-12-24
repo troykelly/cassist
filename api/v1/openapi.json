@@ -985,6 +985,7 @@
           "accessToken": {"$ref": "#/components/schemas/Secret"},
           "tokenType": {"type": "string", "enum": ["Bearer"]},
           "permission": {"$ref": "#/components/schemas/Permission"},
+          "right": {"type": "string", "description": "Only there with the value setup, if the client may also change the setup. Then permission is control. Ignore any other value."},
           "expiresAtUnixSeconds": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
         }
       },
@@ -1010,6 +1011,7 @@
         "properties": {
           "engineInstance": {"$ref": "#/components/schemas/Id"},
           "permission": {"$ref": "#/components/schemas/Permission"},
+          "right": {"type": "string", "description": "Only there with the value setup, if the client may also change the setup. Then permission is control. Ignore any other value."},
           "features": {
             "type": "object",
             "additionalProperties": {"$ref": "#/components/schemas/FeatureState"},

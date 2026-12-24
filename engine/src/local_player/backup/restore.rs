@@ -260,9 +260,9 @@ newer one. Then run this again."
         "backup_file_damaged" => "This backup is damaged. Use another copy of it, or another one.",
         "backup_pairings_newer" => {
             "\
-The pairings in this backup are from a newer version of the player. Install that
-version or a newer one, and run this again. Or choose --without-pairings: the
-key comes back, and you pair every device again."
+The pairings in this backup are from another version of the player, and this one
+cannot read them. Choose --without-pairings: the key comes back, and you pair
+every device again. Or restore it with the version that made it."
         }
         "backup_pairings_damaged" => {
             "\

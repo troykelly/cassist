@@ -408,6 +408,9 @@ struct Pending {
     /// Whether a browser may use it, or anything else.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     for_browser: bool,
+    /// Only good until somebody is paired, whoever that is.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    only_first: bool,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     code_from: CodeFrom,
 }
@@ -518,8 +521,17 @@ impl Introduction {
             }
             clean.push(c);
         }
+        // Joiners and fillers are part of some languages and signs, but alone they show
+        // nothing.
+        let blank = |c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{200c}' | '\u{200d}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
+                )
+        };
         Self {
-            name: clean.trim().into(),
+            name: clean.trim_matches(blank).into(),
             claims,
         }
     }
@@ -535,6 +547,8 @@ fn is_unsafe_in_name(c: char) -> bool {
             '\u{61c}' | '\u{200e}' | '\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2066}'..='\u{2069}'
+                // These show nothing, so two names could look the same.
+                | '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}'
         )
 }
 
@@ -584,9 +598,10 @@ pub struct LanAuthority {
     /// that grant is kept, and the code alone says nothing about the grant.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     code_key: Zeroizing<Hash>,
-    /// The present second of tries at such codes, and how many it had.
+    /// The present second of tries at such codes, and how many it had: from this
+    /// computer, and from everywhere else.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    code_tries: Option<(Instant, u32)>,
+    code_tries: [Option<(Instant, u32)>; 2],
     outputs: RefCell<OutputIndex>,
     /// The store that this authority belongs to, if any.
     store: Option<[u8; 16]>,
@@ -609,6 +624,13 @@ pub struct LanAuthority {
     /// The number for the next stored controller. A failed save uses one up.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     next_number: u32,
+    /// Whether a client was ever paired here. Removing all of them does not change it,
+    /// so a guest cannot be the first one afterwards. Only a new store begins again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ever_paired: bool,
+    /// The save that runs now is to pair a device.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    saving_pairing: bool,
     /// The wall time in the last complete save.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     saved_wall: u64,
@@ -722,7 +744,7 @@ impl LanAuthority {
             receipts: Vec::with_capacity(MAX_RECEIPTS),
             controllers: Vec::with_capacity(MAX_CONTROLLERS),
             code_key: random()?,
-            code_tries: None,
+            code_tries: [None; 2],
             outputs: RefCell::default(),
             store: None,
             unsaved: false,
@@ -732,6 +754,8 @@ impl LanAuthority {
             #[cfg(target_os = "linux")]
             save_error: None,
             next_number: 1,
+            ever_paired: false,
+            saving_pairing: false,
             saved_wall: 0,
         })
     }
@@ -959,6 +983,7 @@ impl LanAuthority {
             permission,
             acl,
             for_browser,
+            only_first: false,
             code_from,
         });
         Ok(IssuedGrant { id, secret })
@@ -996,6 +1021,12 @@ impl LanAuthority {
         find_digest(self.pending.iter().map(|g| &g.digest), digest)
             .filter(|index| self.pending[*index].for_browser == for_browser)
             .ok_or(PairingError::InvalidGrant)
+    }
+
+    /// Whether nobody has used this grant yet.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn is_waiting(&self, grant: &Secret, for_browser: bool) -> bool {
+        self.pending_index(&grant.digest(), for_browser).is_ok()
     }
 
     /// The same credential again, if this grant was redeemed with this nonce
@@ -1416,6 +1447,7 @@ mod durable {
             records: &[Record],
             wall: u64,
             next_number: u32,
+            ever_paired: bool,
         ) -> Result<(), persist::Error>;
         fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error>;
     }
@@ -1425,8 +1457,9 @@ mod durable {
             records: &[Record],
             wall: u64,
             next_number: u32,
+            ever_paired: bool,
         ) -> Result<(), persist::Error> {
-            Store::save(self, records, wall, next_number)
+            Store::save(self, records, wall, next_number, ever_paired)
         }
         fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error> {
             Store::is_directory(self, dir)
@@ -1544,12 +1577,55 @@ mod durable {
     pub enum CodeRefused {
         /// It was wanted only for the first pairing ever, and there was one.
         NotFirst,
+        /// It was wanted only for the first pairing ever, and one is being saved now. In
+        /// a moment it is known whether that was the first one.
+        Saving,
         Pairing(PairingError),
     }
     impl From<PairingError> for CodeRefused {
         fn from(error: PairingError) -> Self {
             Self::Pairing(error)
         }
+    }
+
+    /// Why the page for administrators in Home Assistant offers a code.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum AccessReason {
+        /// Nobody was ever paired.
+        First,
+        /// Anything else, such as a lost device.
+        Lost,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AccessState {
+        pub reason: AccessReason,
+        /// Which code, and for how long. `None` as soon as it is used.
+        pub living: Option<(GrantId, Duration)>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum AccessRefused {
+        /// Another reason holds than the one that the person saw.
+        Changed,
+        /// A code lives that must not be ended.
+        Living,
+        /// As `CodeRefused::Saving`.
+        Saving,
+        Pairing(PairingError),
+    }
+    impl From<PairingError> for AccessRefused {
+        fn from(error: PairingError) -> Self {
+            Self::Pairing(error)
+        }
+    }
+
+    /// Who types a browser code.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Typist {
+        /// Somebody at this computer. Nobody in the network can use up these tries.
+        Here,
+        Network,
     }
 
     /// What a browser code is used for, besides the code itself.
@@ -1564,12 +1640,63 @@ mod durable {
     /// 32 characters that are hard to confuse: no 0, 1, I and O.
     const CODE_LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     const CODE_LENGTH: usize = 8;
-    /// Over all connections. With 40 random bits and five minutes, somebody who tries
+    /// Over all connections from the network, and as many again from this computer. With 40 random bits and five minutes, somebody who tries
     /// all the time finds a code once in about 114 million of them. So wrong tries do
     /// not end a code, or any device at home could stop every pairing.
     pub const CODE_TRIES_PER_SECOND: u32 = 32;
 
     impl LanAuthority {
+        /// Whether a client was ever paired here, also if it is gone.
+        pub fn ever_paired(&self) -> bool {
+            self.ever_paired
+        }
+
+        /// Why somebody at the page in Home Assistant would want a code, and how long
+        /// one still lives that this page must not end. A code that a device made does
+        /// not count: otherwise a stolen device could keep one waiting for ever.
+        pub fn access(&mut self, now: ClockSample) -> Result<AccessState, PairingError> {
+            self.maintain(now)?;
+            if self.store.is_none() {
+                return Err(PairingError::Unavailable);
+            }
+            let kept = |pending: &&Pending| {
+                pending.for_browser && !matches!(pending.code_from, CodeFrom::Client(_))
+            };
+            let living = self.pending.iter().find(kept);
+            Ok(AccessState {
+                reason: if self.ever_paired {
+                    AccessReason::Lost
+                } else {
+                    AccessReason::First
+                },
+                living: living.map(|code| (code.id, code.deadline.duration_since(now.monotonic))),
+            })
+        }
+
+        /// The code that this page shows, with the right to set up. `reason` is what the
+        /// person saw there.
+        pub fn issue_access_code(
+            &mut self,
+            now: ClockSample,
+            reason: AccessReason,
+        ) -> Result<BrowserCode, AccessRefused> {
+            let access = self.access(now)?;
+            if access.reason != reason {
+                return Err(AccessRefused::Changed);
+            }
+            if access.living.is_some() {
+                return Err(AccessRefused::Living);
+            }
+            let from = CodeFrom::HomeAssistant;
+            let only_first = reason == AccessReason::First;
+            self.issue_browser_code(now, Permission::Setup, from, only_first)
+                .map_err(|refused| match refused {
+                    CodeRefused::NotFirst => AccessRefused::Changed,
+                    CodeRefused::Saving => AccessRefused::Saving,
+                    CodeRefused::Pairing(error) => AccessRefused::Pairing(error),
+                })
+        }
+
         /// Makes a code for one browser, and ends the browser code before it. With
         /// `only_first`, only if this store never had a pairing, checked in the same
         /// step.
@@ -1584,8 +1711,11 @@ mod durable {
             if self.store.is_none() {
                 return Err(PairingError::Unavailable.into());
             }
-            if only_first && (self.next_number != 1 || !self.controllers.is_empty()) {
+            if only_first && self.ever_paired {
                 return Err(CodeRefused::NotFirst);
+            }
+            if only_first && self.saving_pairing {
+                return Err(CodeRefused::Saving);
             }
             // Refused before the earlier code ends.
             if self.pending.iter().filter(|p| !p.for_browser).count() == MAX_GRANTS {
@@ -1599,6 +1729,9 @@ mod durable {
             self.pending.retain(|pending| !pending.for_browser);
             let acl = AccessList::for_local_player();
             let issued = self.add_pending(grant, permission, acl, true, code_from)?;
+            if let Some(pending) = self.pending.last_mut() {
+                pending.only_first = only_first;
+            }
             let mut code = Zeroizing::new(String::with_capacity(CODE_LENGTH + 1));
             for (index, letter) in letters.iter().enumerate() {
                 if index == CODE_LENGTH / 2 {
@@ -1628,11 +1761,12 @@ mod durable {
         pub fn try_browser_code(
             &mut self,
             now: ClockSample,
+            typist: Typist,
             typed: &str,
         ) -> Result<Secret, PairingError> {
             self.maintain(now)?;
             let second = Duration::from_secs(1);
-            let tries = match &mut self.code_tries {
+            let tries = match &mut self.code_tries[typist as usize] {
                 Some((began, tries)) if now.monotonic.duration_since(*began) < second => tries,
                 tries => &mut tries.insert((now.monotonic, 0)).1,
             };
@@ -1702,6 +1836,7 @@ mod durable {
         records: Vec<Record>,
         wall: u64,
         next_number: u32,
+        ever_paired: bool,
         /// `LanAuthority::unsaved` before this snapshot.
         unsaved: bool,
         /// `LanAuthority::unsaved_removal` before this snapshot.
@@ -1721,13 +1856,14 @@ mod durable {
                 records,
                 wall: authority.last.unix_seconds,
                 next_number: authority.next_number,
+                ever_paired: authority.ever_paired,
                 unsaved,
                 unsaved_removal,
             })
         }
 
         fn save(&self, disk: &mut dyn Disk) -> Result<(), persist::Error> {
-            disk.save(&self.records, self.wall, self.next_number)
+            disk.save(&self.records, self.wall, self.next_number, self.ever_paired)
         }
 
         fn settle(&self, authority: &mut LanAuthority, result: Result<(), persist::Error>) {
@@ -1826,6 +1962,7 @@ mod durable {
                 records: Vec::new(),
                 wall_high_water: 0,
                 next_number: 1,
+                ever_paired: false,
                 moved: false,
             };
             LanAuthority::start_persistent(now, store, empty)
@@ -1937,12 +2074,16 @@ mod durable {
                     snapshot.records.retain(|r| r.controller_id != replaced);
                 }
                 snapshot.records.push(record);
+                snapshot.ever_paired = true;
+                authority.saving_pairing = true;
                 (snapshot, prepared, stored, replaced)
             };
             let result = snapshot.save(disk.as_mut());
 
             let mut locked = self.lock_own(authority)?;
             snapshot.settle(&mut locked, result);
+            // The lock is held until it is known who is paired.
+            locked.saving_pairing = false;
             let redeemed: Result<_, RedeemError> = match result {
                 Err(error) if is_old(error) => return Err(StoreError::from(error).into()),
                 Err(error) => Err(StoreError::from(error).into()),
@@ -1953,6 +2094,10 @@ mod durable {
                         let index = locked.pending_index(&digest, for_browser)?;
                         let now = locked.last;
                         let receipt = locked.commit(now, index, prepared, Some(stored))?;
+                        // Only now. If this pairing failed, the save below takes it back.
+                        locked.ever_paired = true;
+                        // Another device may have been paired while a first code waited.
+                        locked.pending.retain(|pending| !pending.only_first);
                         if let Some(replaced) = replaced {
                             // This removal is on the disk already.
                             let due = (locked.unsaved, locked.unsaved_removal);
@@ -2166,10 +2311,12 @@ mod durable {
                     records: &[Record],
                     wall: u64,
                     next_number: u32,
+                    ever_paired: bool,
                 ) -> Result<(), persist::Error> {
                     let _ = self.1.recv();
                     let mut real = self.0.lock().unwrap();
-                    real.as_mut().unwrap().save(records, wall, next_number)
+                    let real = real.as_mut().unwrap();
+                    real.save(records, wall, next_number, ever_paired)
                 }
                 fn is_directory(&self, dir: &OwnedFd) -> Result<bool, persist::Error> {
                     self.0.lock().unwrap().as_ref().unwrap().is_directory(dir)
@@ -2410,6 +2557,7 @@ mod durable {
             };
             let mut authority = Self::start(now)?;
             authority.next_number = loaded.next_number;
+            authority.ever_paired = loaded.ever_paired;
             for stored in &loaded.records {
                 if stored.expires_at <= now.unix_seconds {
                     continue;
@@ -2429,6 +2577,7 @@ mod durable {
                 &records(&authority)?,
                 now.unix_seconds,
                 authority.next_number,
+                authority.ever_paired,
             )?;
             authority.saved_wall = now.unix_seconds;
             let store = PairingStore {
@@ -2445,8 +2594,9 @@ mod durable {
 pub(crate) use durable::{check_stored, stored_grants};
 #[cfg(target_os = "linux")]
 pub use durable::{
-    BrowserAt, BrowserCode, CodeRefused, PairedController, PairingStore, RedeemError, Revocation,
-    StoreError, CODE_TRIES_PER_SECOND, MAX_PAIRINGS,
+    AccessReason, AccessRefused, AccessState, BrowserAt, BrowserCode, CodeRefused,
+    PairedController, PairingStore, RedeemError, Revocation, StoreError, Typist,
+    CODE_TRIES_PER_SECOND, MAX_PAIRINGS,
 };
 
 /// When a pairing was last used. After a power cut the real time can be about a week

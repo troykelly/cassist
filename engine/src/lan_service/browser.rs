@@ -13,7 +13,7 @@ use super::{
 };
 use crate::lan::{
     BrowserAt, Claim, ClockSample, Introduction, Kind, PairingError, PairingReceipt, Permission,
-    Secret,
+    Secret, Typist,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -93,6 +93,8 @@ pub(super) enum Refusal {
     /// Never says whether the code was wrong, used, replaced or too old.
     CodeNotValid,
     WouldShrink,
+    NoPlace,
+    NotSaved,
     NotFound,
     TooLarge,
     TooMany,
@@ -104,6 +106,8 @@ impl From<Problem> for Refusal {
         match problem {
             Problem::InvalidGrant => Self::CodeNotValid,
             Problem::WouldShrink => Self::WouldShrink,
+            Problem::NoPlace => Self::NoPlace,
+            Problem::NotSaved => Self::NotSaved,
             Problem::RateLimited => Self::TooMany,
             _ => Self::Unavailable,
         }
@@ -140,8 +144,20 @@ impl From<Refusal> for Answer {
             Refusal::WouldShrink => (
                 "409 Conflict",
                 "right_would_shrink",
-                "This browser may do more now than with this code.",
-                "Use leave first if that is what you want. The code is still valid.",
+                "This browser may do more now than this code allows.",
+                "Use the code on the other device, or end this browser's access first.",
+            ),
+            Refusal::NoPlace => (
+                "409 Conflict",
+                "no_place",
+                "No more devices can be paired.",
+                "Remove one that is not used any more, then try the same code again.",
+            ),
+            Refusal::NotSaved => (
+                "503 Service Unavailable",
+                "not_saved",
+                "The pairing could not be saved.",
+                "Check the disk of the computer that plays, then try the same code again.",
             ),
             Refusal::NotFound => (
                 "404 Not Found",
@@ -168,7 +184,10 @@ impl From<Refusal> for Answer {
                 "Try again later.",
             ),
         };
-        let later = matches!(refusal, Refusal::TooMany | Refusal::Unavailable);
+        let later = matches!(
+            refusal,
+            Refusal::TooMany | Refusal::NotSaved | Refusal::Unavailable
+        );
         let mut error = serde_json::json!({"code": code, "message": message, "next": next});
         if later {
             error["retryAfterMs"] = 1_000.into();
@@ -302,9 +321,9 @@ impl Head {
     }
 
     /// `body` must have `body_length` bytes.
-    pub(super) async fn answer(self, state: &Arc<State>, body: &[u8]) -> Answer {
+    pub(super) async fn answer(self, state: &Arc<State>, typist: Typist, body: &[u8]) -> Answer {
         let answer = match self.path {
-            Path::Pair => self.pair(state, body).await,
+            Path::Pair => self.pair(state, typist, body).await,
             Path::Session => self.session(state, body),
         };
         answer.unwrap_or_else(Answer::from)
@@ -316,19 +335,22 @@ impl Head {
         }
     }
 
-    async fn pair(self, state: &Arc<State>, body: &[u8]) -> Result<Answer, Refusal> {
+    async fn pair(
+        self,
+        state: &Arc<State>,
+        typist: Typist,
+        body: &[u8],
+    ) -> Result<Answer, Refusal> {
         let body: PairBody = object(body)?;
-        let code = Zeroizing::new(body.code);
-        let nonce = Zeroizing::new(body.retry_nonce);
         // The page makes this one, so a wrong one is no typing mistake.
-        let nonce = Secret::parse(&nonce).map_err(|_| Refusal::Invalid)?;
+        let nonce = Secret::parse(&body.retry_nonce.0).map_err(|_| Refusal::Invalid)?;
         let name = body.name.unwrap_or_default();
 
         let kind = self.kind();
         let (grant, replaces) = {
             let mut authority = state.authority()?;
             let now = now(state)?;
-            let grant = authority.try_browser_code(now, &code)?;
+            let grant = authority.try_browser_code(now, typist, &body.code.0)?;
             if let Some(receipt) = authority.repeated(&grant, &nonce, &kind)? {
                 return Ok(paired(&receipt));
             }
@@ -381,9 +403,28 @@ impl Head {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct PairBody {
-    code: String,
-    retry_nonce: String,
+    code: Wiped,
+    retry_nonce: Wiped,
     name: Option<String>,
+}
+
+/// A text that is wiped, also if something behind it in the request is wrong.
+struct Wiped(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for Wiped {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Wiped;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a text")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Wiped, E> {
+                Ok(Wiped(Zeroizing::new(value.to_owned())))
+            }
+        }
+        decoder.deserialize_str(Visitor)
+    }
 }
 
 #[derive(Deserialize)]

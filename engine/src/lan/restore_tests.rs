@@ -36,11 +36,12 @@ struct Content {
     wall: u64,
     /// 0 before the first save.
     next_number: u32,
+    ever_paired: bool,
     saves: usize,
     plan: VecDeque<Outcome>,
-    /// What a death right after each save would leave: the records and the next
-    /// number, which belong together.
-    history: Vec<(Vec<Record>, u32)>,
+    /// What a death right after each save would leave: the records, the next number and
+    /// whether anybody was ever paired, which belong together.
+    history: Vec<(Vec<Record>, u32, bool)>,
     /// Runs during the next save, before it takes effect.
     during: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -50,7 +51,14 @@ struct Content {
 struct Fake(Arc<Mutex<Content>>);
 
 impl Disk for Fake {
-    fn save(&mut self, records: &[Record], wall: u64, next_number: u32) -> Result<(), Error> {
+    fn save(
+        &mut self,
+        records: &[Record],
+        wall: u64,
+        next_number: u32,
+        ever_paired: bool,
+    ) -> Result<(), Error> {
+        assert!(ever_paired || records.is_empty());
         assert!(records.iter().all(|record| record.number < next_number));
         let during = self.0.lock().unwrap().during.take();
         if let Some(during) = during {
@@ -63,8 +71,13 @@ impl Disk for Fake {
             content.records = records.to_vec();
             content.wall = content.wall.max(wall);
             content.next_number = content.next_number.max(next_number);
+            content.ever_paired = ever_paired;
         }
-        let now = (content.records.clone(), content.next_number);
+        let now = (
+            content.records.clone(),
+            content.next_number,
+            content.ever_paired,
+        );
         content.history.push(now);
         let (cause, durable) = match outcome {
             Outcome::Saved => return Ok(()),
@@ -108,6 +121,7 @@ impl Fake {
                 records: content.records.clone(),
                 wall_high_water: content.wall,
                 next_number: content.next_number.max(1),
+                ever_paired: content.ever_paired,
                 moved: false,
             }
         };
@@ -359,6 +373,7 @@ fn a_reset_needs_the_running_store_dropped_and_forgets_everything() {
     let (_, loaded) = Store::open(directory.descriptor(), &identity).unwrap();
     assert!(loaded.records.is_empty());
     assert_eq!((loaded.wall_high_water, loaded.next_number), (START, 1));
+    assert!(!loaded.ever_paired);
 }
 
 #[test]
@@ -588,12 +603,13 @@ fn a_failed_redemption_returns_nothing_and_keeps_the_grant() {
             // Death at any point leaves at most one controller, no grant, and
             // the grant identifier still revokes it.
             let history = disk.0.lock().unwrap().history.clone();
-            for (records, next_number) in history {
+            for (records, next_number, ever_paired) in history {
                 let left = Fake::default();
                 {
                     let mut content = left.0.lock().unwrap();
                     content.records = records;
                     content.next_number = next_number;
+                    content.ever_paired = ever_paired;
                 }
                 let restarted = left.start(START).unwrap();
                 let count = restarted.controllers();
@@ -1692,9 +1708,19 @@ impl Player {
         nonce: u8,
         replaces: Option<ControllerId>,
     ) -> Result<PairingReceipt, RedeemError> {
+        self.enter_as(Typist::Network, code, nonce, replaces)
+    }
+
+    fn enter_as(
+        &self,
+        typist: Typist,
+        code: &str,
+        nonce: u8,
+        replaces: Option<ControllerId>,
+    ) -> Result<PairingReceipt, RedeemError> {
         let grant = {
             let mut authority = self.authority.lock().unwrap();
-            authority.try_browser_code(self.now(), code)?
+            authority.try_browser_code(self.now(), typist, code)?
         };
         let nonce = Secret::from_raw(&[nonce; 32]);
         let browser = BrowserAt {
@@ -1800,6 +1826,26 @@ fn tries_at_browser_codes_are_limited_each_second() {
             PairingError::Capacity.into()
         );
         player.advance(1);
+    }
+    // Nobody in the network can shut out whoever sits at this computer, or the other way.
+    let flood = |typist, other: &str| {
+        for _ in 0..CODE_TRIES_PER_SECOND {
+            assert_eq!(
+                player.enter_as(typist, other, 1, None).unwrap_err(),
+                NOT_VALID
+            );
+        }
+        let full = player.enter_as(typist, &code, 1, None).unwrap_err();
+        assert_eq!(full, PairingError::Capacity.into());
+    };
+    flood(Typist::Network, "2222-2222");
+    let other = player.code(Permission::Read);
+    player.enter_as(Typist::Here, &other, 1, None).unwrap();
+    player.advance(1);
+    let code = player.code(Permission::Control);
+    for _ in 0..CODE_TRIES_PER_SECOND {
+        let wrong = player.enter_as(Typist::Here, "2222-2222", 1, None);
+        assert_eq!(wrong.unwrap_err(), NOT_VALID);
     }
     player.enter(&code, 1, None).unwrap();
 }
@@ -1908,8 +1954,225 @@ fn the_first_setup_is_only_before_any_pairing() {
     assert_eq!(first(&player).unwrap_err(), CodeRefused::NotFirst);
     let restarted = disk.start(START + 1).unwrap();
     assert_eq!(first(&restarted).unwrap_err(), CodeRefused::NotFirst);
+    // Nor for the page in Home Assistant.
+    let mut authority = restarted.authority.lock().unwrap();
+    let access = authority.access(restarted.now()).unwrap();
+    assert_eq!((access.reason, access.living), (AccessReason::Lost, None));
+    drop(authority);
     // An app that was paired first counts too.
     let other = Fake::default().start(START).unwrap();
     other.pair(Permission::Read);
     assert_eq!(first(&other).unwrap_err(), CodeRefused::NotFirst);
+}
+
+/// The first browser cannot be saved, and its code runs out. Then it is still the first.
+#[test]
+fn a_first_pairing_that_was_never_saved_leaves_the_first_setup_open() {
+    for outcome in FAILURES {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let first = |player: &Player| {
+            let mut authority = player.authority.lock().unwrap();
+            authority
+                .issue_browser_code(player.now(), Permission::Setup, CodeFrom::Engine, true)
+                .map(|made| made.code)
+        };
+        let code = first(&player).unwrap();
+        // The save that takes an unknown pairing back fails too.
+        disk.plan(&[outcome, outcome]);
+        assert!(matches!(
+            player.enter(&code, 1, None),
+            Err(RedeemError::NotSaved(_))
+        ));
+        disk.plan(&[]);
+        player.advance(GRANT_SECS);
+        assert_eq!(player.enter(&code, 1, None).unwrap_err(), NOT_VALID);
+        // The disk works again: without a restart, and after one.
+        let code = first(&player).unwrap();
+        player.maintain().unwrap();
+        player
+            .store
+            .stop(&player.authority, || Ok(player.now()))
+            .unwrap();
+        assert_eq!(disk.count(), 0);
+        let restarted = disk.start(START + 1_000).unwrap();
+        assert!(first(&restarted).is_ok());
+        player.enter(&code, 1, None).unwrap();
+        assert_eq!(first(&player).unwrap_err(), CodeRefused::NotFirst);
+        assert_eq!(player.numbers(), [2], "the first number was used up");
+    }
+}
+
+#[test]
+fn the_page_in_home_assistant_never_ends_a_code_of_the_owner() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let access = || {
+        let mut authority = player.authority.lock().unwrap();
+        authority.access(player.now()).unwrap()
+    };
+    let make = |reason| {
+        let mut authority = player.authority.lock().unwrap();
+        authority.issue_access_code(player.now(), reason)
+    };
+    let refused = |reason| make(reason).err().unwrap();
+    assert_eq!(
+        access(),
+        AccessState {
+            reason: AccessReason::First,
+            living: None
+        }
+    );
+    assert_eq!(refused(AccessReason::Lost), AccessRefused::Changed);
+    let first = make(AccessReason::First).ok().unwrap();
+    player.advance(100);
+    let left = Duration::from_secs(GRANT_SECS - 100);
+    assert_eq!(access().living, Some((first.id, left)));
+    assert_eq!(refused(AccessReason::First), AccessRefused::Living);
+
+    // Used: it is gone at once, and the same press makes the next one.
+    let receipt = player.enter(&first.code, 1, None).unwrap();
+    assert_eq!(receipt.permission, Permission::Setup);
+    assert_eq!(
+        access(),
+        AccessState {
+            reason: AccessReason::Lost,
+            living: None
+        }
+    );
+    assert_eq!(refused(AccessReason::First), AccessRefused::Changed);
+    let second = make(AccessReason::Lost).ok().unwrap();
+    assert_ne!(first.id, second.id);
+
+    // The computer itself always goes first. Then another code lives.
+    let owner = player.code(Permission::Control);
+    let (id, _) = access().living.unwrap();
+    assert_ne!(id, second.id);
+    assert_eq!(player.enter(&second.code, 1, None).unwrap_err(), NOT_VALID);
+    assert_eq!(refused(AccessReason::Lost), AccessRefused::Living);
+    player.enter(&owner, 1, None).unwrap();
+
+    // A code of a device does not stand in the way: it could be a stolen one.
+    let of_device = player.code_from(Permission::Control, CodeFrom::Client(receipt.controller_id));
+    assert_eq!(access().living, None);
+    let third = make(AccessReason::Lost).ok().unwrap();
+    assert_eq!(player.enter(&of_device, 1, None).unwrap_err(), NOT_VALID);
+    player.advance(GRANT_SECS);
+    assert_eq!(access().living, None);
+    assert_eq!(player.enter(&third.code, 1, None).unwrap_err(), NOT_VALID);
+}
+
+/// Nobody may be the first one beside another device that is just being paired.
+#[test]
+fn only_one_device_is_ever_the_first() {
+    let first = |player: &Player| {
+        let mut authority = player.authority.lock().unwrap();
+        let now = player.now();
+        authority.issue_browser_code(now, Permission::Setup, CodeFrom::Engine, true)
+    };
+    // Made before the app is paired: it ends with that.
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let app = player.issue(Permission::Control);
+    let waiting = first(&player).ok().unwrap().code;
+    // While the app is being saved, there is no code at all.
+    let (sender, refused) = std::sync::mpsc::channel();
+    let other = player.clone();
+    disk.during(move || {
+        let _ = sender.send(first(&other).err());
+    });
+    player.redeem(&app, 1).unwrap();
+    assert_eq!(refused.recv().unwrap(), Some(CodeRefused::Saving));
+    assert_eq!(player.enter(&waiting, 1, None).unwrap_err(), NOT_VALID);
+    assert_eq!(first(&player).err(), Some(CodeRefused::NotFirst));
+    assert_eq!(player.numbers(), [1]);
+    // An ordinary code goes on after somebody else was paired.
+    let code = player.code(Permission::Setup);
+    player.pair(Permission::Read);
+    player.enter(&code, 1, None).unwrap();
+
+    // An app that could not be saved leaves it open, and so does its number.
+    for outcome in FAILURES {
+        let disk = Fake::default();
+        let player = disk.start(START).unwrap();
+        let app = player.issue(Permission::Control);
+        disk.plan(&[outcome, outcome]);
+        player.redeem(&app, 1).unwrap_err();
+        assert!(first(&player).is_ok(), "{outcome:?}");
+        disk.plan(&[]);
+        player.maintain().unwrap();
+        assert!(first(&disk.start(START + 1).unwrap()).is_ok());
+    }
+
+    // The power fails between the save and the answer: somebody was the first.
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = first(&player).ok().unwrap().code;
+    player.enter(&code, 1, None).unwrap();
+    let restarted = disk.start(START + 1).unwrap();
+    assert_eq!(first(&restarted).err(), Some(CodeRefused::NotFirst));
+}
+
+/// The save is good, but the code was ended meanwhile: nobody was paired.
+#[test]
+fn a_pairing_that_is_taken_back_leaves_the_first_setup_open() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let first = |player: &Player| {
+        let mut authority = player.authority.lock().unwrap();
+        authority.issue_browser_code(player.now(), Permission::Setup, CodeFrom::Engine, true)
+    };
+    let made = first(&player).ok().unwrap();
+    let (other, id) = (player.clone(), made.id);
+    disk.during(move || {
+        assert!(other.authority.lock().unwrap().revoke_grant_immediately(id));
+    });
+    assert_eq!(player.enter(&made.code, 1, None).unwrap_err(), NOT_VALID);
+    assert_eq!(disk.count(), 0);
+    assert!(first(&player).is_ok());
+    assert!(first(&disk.start(START + 1).unwrap()).is_ok());
+}
+
+/// Nothing tells whether the browser was saved, and taking it back fails too. If the power
+/// fails then, somebody was the first, whom nobody uses. That is the safe side.
+#[test]
+fn an_unknown_first_pairing_counts_after_a_restart_only_if_it_is_on_the_disk() {
+    let first = |player: &Player| {
+        let mut authority = player.authority.lock().unwrap();
+        let now = player.now();
+        authority.issue_browser_code(now, Permission::Setup, CodeFrom::Engine, true)
+    };
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = first(&player).ok().unwrap().code;
+    disk.plan(&[Outcome::Unknown(true), Outcome::Old(Cause::NoSpace)]);
+    player.enter(&code, 1, None).unwrap_err();
+    let restarted = disk.start(START + 1).unwrap();
+    assert_eq!(first(&restarted).err(), Some(CodeRefused::NotFirst));
+    let list = restarted.authority.lock().unwrap().paired_controllers();
+    assert!(matches!(&list[..], [entry] if !entry.used));
+
+    // Taking it back works: open again, now and after a restart.
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = first(&player).ok().unwrap().code;
+    disk.plan(&[Outcome::Unknown(true)]);
+    player.enter(&code, 1, None).unwrap_err();
+    assert_eq!(disk.count(), 0);
+    assert!(first(&player).is_ok());
+    assert!(first(&disk.start(START + 1).unwrap()).is_ok());
+}
+
+#[test]
+fn somebody_was_paired_here_also_when_every_pairing_has_ended() {
+    let disk = Fake::default();
+    disk.start(START).unwrap().pair(Permission::Read);
+    for _ in 0..2 {
+        let later = disk.start(START + CREDENTIAL_SECS + DAY).unwrap();
+        assert!(later.numbers().is_empty());
+        let mut authority = later.authority.lock().unwrap();
+        let now = later.now();
+        let made = authority.issue_browser_code(now, Permission::Setup, CodeFrom::Engine, true);
+        assert_eq!(made.err(), Some(CodeRefused::NotFirst));
+    }
 }
