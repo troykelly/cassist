@@ -630,7 +630,7 @@ class Engine:
                     raise Refused('newer_command')
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
-                    for thing in {thing for _, things in [*wishes, *self._wishes(changes)] for thing in things}:
+                    for thing in {thing for _, things in wishes for thing in things}:
                         self.last.setdefault(thing, {})[client] = wished
             except Refused as refused:
                 answer = refused
