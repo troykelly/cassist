@@ -63,7 +63,7 @@ export function board() {
       <p class="btns">${free(x)}${isBus(x) ? btn('Levels', act('mixer', x.id), '', 'gear') : ''}</p>
       <h2 class="sec">Goes to</h2>${S.buses.filter((b) => E.find(x.id, b.id)).map((b) => target(b, x)).join('')}${t.on || (E.from(x.id).length ? '' : none(noPlace(x)))}<h2 class="sec">${t.on ? 'More places' : 'Places'}</h2>${t.rest || none('No other place.')}
       ${S.buses.some((b) => b !== x && !E.find(x.id, b.id)) ? `<h2 class="sec">Or put it into a mix</h2>${S.buses.filter((b) => b !== x && !E.find(x.id, b.id)).map((b) => target(b, x)).join('')}` : ''}<p class="btns block">${btn(isBus(x) ? 'Remove mix' : 'Remove sound', act('open', 'remove', x.id), 'quiet', 'trash')}</p></div>`;
-  const top = `<div class="head"><div><h1>Connections</h1><p>Tap a sound, then tap where it should go.</p></div><div class="btns">${btn('New mix', act('open', 'newmix'), '', 'mix')}${btn('Add sound or place', act('open', 'addany'), '', 'plus')}</div></div>${tools}`;
+  const top = `<div class="head"><div><h1>Sources and mixes</h1><p>Tap a sound, then tap where it should go.</p></div><div class="btns">${btn('New mix', act('open', 'newmix'), '', 'mix')}${btn('Add sound or place', act('open', 'addany'), '', 'plus')}</div></div>${tools}`;
   const nothing = none('Nothing found. Try fewer letters, or switch the filter off.');
   if (phone) {
     if (ui.bfind && !(ui.side === 'places' ? S.outputs : [...S.inputs, ...S.buses]).some(ok) && [...S.inputs, ...S.buses, ...S.outputs].some(ok)) ui.side = ui.side === 'places' ? 'sounds' : 'places';

@@ -69,6 +69,22 @@ for (w of [390, 1440]) {
   await go('world=studio&tab=board'); if (phone) { await word('Places'); await word('Archive feed'); await see('Silent. Outside line sends nothing.'); } else { await word('Archive feed'); await see('Silent. Outside line sends nothing'); await word('Look at Outside line'); await see('waits for'.replace('waits for', 'is sent to 1 place')); }
   await go('world=crowded&tab=board'); await p.type('#bfind', 'garden'); await see(phone ? 'Places (1)' : 'Garden'); await word('Problems'); await see('Nothing found.');
   await go('world=home&fault=full'); await tap('[aria-label="Choose music for Bathroom"]'); await word('Tall Grass'); await see('Cassist cannot play more'); await word('Show what is playing'); await once('full');
+  // a finger on a slider: up, down and a tap change nothing, sideways does; then the keyboard: the focus is always in view
+  if (phone) {
+    let c; const at = async (sel) => p.$eval(sel, (e) => { e.scrollIntoView({ block: 'center' }); const r = e.getBoundingClientRect(); return [r.x + r.width * 0.8, r.y + r.height / 2]; });
+    const swipe = async (sel, dx, dy, ends = 'touchEnd') => { const [x, y] = await at(sel), t = (type, k) => c.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' || type === 'touchCancel' ? [] : [{ x: x + dx * k, y: y + dy * k }] }); await t('touchStart', 0); for (let k = 1; k <= 8; k++) { await t('touchMove', k / 8); await wait(16); } await t(ends); await wait(500); };
+    for (const [n, sel, val] of [['volume', '[data-in=volume][data-id=o1]', 'S.outputs.find((o) => o.id === "o1").volume'], ['position', '[data-in=seek]', 'S.inputs.find((x) => x.id === "p1").player.pos']]) {
+      await go('world=home&still=1&open=show,p1'); const s = `dialog ${sel}`, now = () => p.evaluate(async (v) => { const { S } = await import('./app.js'); return new Function('S', `return ${v}`)(S); }, val), was = await now();
+      c = await p.createCDPSession(); await c.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+      for (const [dx, dy, w2] of [[0, -160, 'up'], [0, 160, 'down'], [0, 0, 'a tap'], [30, 140, 'slanting']]) { await swipe(s, dx, dy); assert.equal(await now(), was, `${n}: ${w2} must change nothing`); assert.equal(+(await p.$eval(s, (e) => e.value)), was, `${n}: ${w2} must not move the slider`); }
+      await swipe(s, -120, 10); assert((await now()) < was, `${n}: sideways makes it less`); assert((await now()) > was * 0.05 - 1, `${n}: it goes from its own value`);
+    }
+  }
+  await go('world=home'); const view = async (what) => assert.deepEqual(await p.evaluate(() => { const e = document.activeElement, r = e.getBoundingClientRect(), b = document.querySelector('.tabs'), low = getComputedStyle(b).position === 'fixed' && !e.closest('dialog, .tabs') ? b.getBoundingClientRect().top : innerHeight; return r.top >= -1 && r.bottom <= low + 1 ? '' : `${e.textContent.slice(0, 40)} ${Math.round(r.top)} to ${Math.round(r.bottom)}, visible until ${Math.round(low)}`; }), '', `${w}: focus out of view, ${what}`);
+  for (let k = 0; k < 18; k++) { await p.keyboard.press('Tab'); await wait(30); await view(`Tab ${k}`); }
+  await go(`world=home&${phone ? 'open=show,p1' : 'show=p1'}`); for (let k = 0; k < 40 && !(await p.evaluate(() => document.activeElement.matches('[data-k="link-p1-o2"]'))); k++) await p.keyboard.press('Tab'); await p.keyboard.press('Space'); await wait(200); await view('after a room was switched off');
+  // no answer from Cassist: only what is known, and once more
+  await go('world=home&fault=noanswer'); await tap('.places .round'); await see('Cassist did not answer in time. Slow Morning still plays.'); await tap('[data-act=oncemore]'); await see('Paused');
   // random taps: rooms once, the focus never lost, "now plays" only where it is true
   const end = Date.now() + 1000 * (process.argv[3] || 15); let n = 0, seed = 7; const rnd = (m) => { seed = (seed * 48271) % 2147483647; return seed % m; };
   while (Date.now() < end) {

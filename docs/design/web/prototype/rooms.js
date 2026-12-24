@@ -52,7 +52,7 @@ function sound(x, sheet) {
   const add = (o) => {
     if (ui.pending === `${x.id}-${o.id}`) return `<li class="row" aria-busy="true"><span class="t"><b>${bdi(o.name)}</b><span>${state('', 'work', 'Adding this room…')}</span></span></li>`;
     if (!o.available && !(o.reason === 'not_found' && (isLive(x) || sounding(x)))) return `<li class="row"><span class="t"><b>${bdi(o.name)}</b><span>${placeLine(o)}</span></span></li>`;
-    return step(act('link', x.id, o.id), '', o.name, o.available ? placeLine(o) : `${placeLine(o)}<span class="ln">If you add it, it plays when it is back</span>`, icon(E.into(o.id).length ? 'go' : 'plus'));
+    return step(act('link', x.id, o.id), '', o.name, o.available ? `${placeLine(o)}${E.into(o.id).length ? '. Asks you first.' : ''}` : `${placeLine(o)}<span class="ln">If you add it, it plays when it is back</span>`, icon(E.into(o.id).length ? 'go' : 'plus'));
   };
   const grp = S.groups.filter((g) => !g.outputs.every((id) => E.find(x.id, id))), free = rest.filter((o) => o.available && !E.into(o.id).length);
   return `<div class="player">${head(soundName(x), sheet)}<div class="now"><div class="cover">${cover(x)}</div><div class="about"><p class="mut">${p ? bdi(p.by) : isBus(x) ? soundLine(x) : 'Live. It cannot be paused.'}</p><p class="where">${n ? esc(names(os)) : 'No room'}</p>${x.state === 'waiting' ? '' : `<p>${status(x)}</p>`}</div>${p && x.state !== 'stopped' ? `<div class="play">
@@ -60,7 +60,7 @@ function sound(x, sheet) {
       <div class="btns ctl" dir="ltr">${round('prev', 'Previous', act('previous', x.id), 'line')}${playBtn(x, 'big')}${round('next', 'Next', act('next', x.id), 'line')}</div></div>` : ''}</div>
     ${!p && x.state === 'waiting' ? `<div class="note warn">${icon('wait')}<p><strong>No sound is coming from ${bdi(x.name)}.</strong>It will start again by itself.</p></div>` : ''}
     <p class="btns main">${n && p ? btn('Choose something else', act('pick', x.id), '', 'music') : ''}${isBus(x) ? btn('Levels of this mix', act('mixer', x.id), '', 'gear') : ''}</p>
-    ${n ? `<section class="block"><h2>Rooms</h2><div class="box"><ul>${os.map(on).join('')}</ul><p class="btns all">${rest.some((o) => o.available) ? btn('Move to another room', act('open', 'move', x.id), 'tone', 'move') : ''}${btn(n > 1 ? 'Stop in all rooms' : 'Stop', act('stop', x.id), 'tone', 'stop')}</p></div></section>` : ''}
+    ${n ? `<section class="block"><h2>Rooms</h2><div class="box"><ul>${os.map(on).join('')}</ul><p class="btns all">${rest.some((o) => o.available) ? btn('Move to another room', act('open', 'move', x.id), 'tone', 'move') : ''}${btn(n > 1 ? 'Stop in all rooms' : 'Stop', act('stop', x.id), '', 'stop')}</p></div></section>` : ''}
     ${rest.length && !ui.lost ? `<section class="block" id="add"><h2>${n ? 'Add a room' : 'Choose a room'}</h2>${grp.length || free.length > 1 ? `<div class="chips">${free.length > 1 ? `<button class="chip" ${act('linkfree', x.id)}>${icon('plus')}Play in ${free.length} free rooms</button>` : ''}${grp.map((g) => `<button class="chip" ${act('group', x.id, g.id)}>${icon('group')}${bdi(g.name)}</button>`).join('')}</div>` : ''}
     <ul class="more">${[...rest].sort((a, b) => b.available - a.available).map(add).join('')}</ul></section>` : ''}
     ${n === 1 && !isBus(x) && !ui.lost ? `<p class="btns block">${btn('Levels and cross-fade', act('mixer', os[0].id), 'quiet', 'gear')}</p>` : ''}</div>`;
@@ -109,7 +109,7 @@ export function home() {
     const none = os.every((o) => !o.available), tell = miss && none && !ui.lost ? whatL(state(miss.reason === 'not_found' ? 'err' : 'warn', miss.reason === 'not_found' ? 'off' : 'warn', waitWords(x, miss))) : '';
     return li(x, `live ${slim ? 'slim' : ''} ${sounding(x) && !none && !ui.lost ? 'loud' : ''}`, os, cover(x), nm(soundName(x)), [where(os), tell || whatL(status(x)), extra, '<span class="sr">Rooms and volume</span>'], slim ? (ui.lost ? '' : `<span class="arrow">${icon('go')}</span>`) : playBtn(x), slim ? '' : foot(x, 'Rooms and volume'));
   };
-  const two = (o) => li(o, 'live slim loud', [o], `<span class="live-pic two">${icon('sound')}</span>`, nm(`${E.into(o.id).length} sounds together`), [where([o]), whatL(list(E.into(o.id).map((r) => bdi(soundName(E.source(r.from)))))), '<span class="sr">Sounds and volume</span>'], ui.lost ? '' : `<span class="arrow">${icon('go')}</span>`);
+  const two = (o) => li(o, 'live loud', [o], `<span class="live-pic two">${icon('sound')}</span>`, nm(`${E.into(o.id).length} sounds together`), [where([o]), whatL(list(E.into(o.id).map((r) => bdi(soundName(E.source(r.from)))))), '<span class="sr">Sounds and volume</span>'], '', foot(null, 'Sounds and volume'));
   const stray = (x) => li(x, 'live ask', [], cover(x), nm(soundName(x)), ['<span class="wh">No room</span>', whatL(pausedLine(x))], `<button class="btn tone" aria-label="Choose a room for ${esc(soundName(x))}" ${act('show', x.id)}><span>Choose a room</span></button>`);
   const cut = (x) => x.state === 'stopped' || own(x).every((o) => o.reason === 'not_taken'), stopped = on.filter(cut), now = on.filter((x) => !cut(x)), h = (t) => `<h2 class="sec">${t}</h2>`;
   return `<div class="split"><section><div class="head"><h1>Rooms</h1>${btn('Add speaker', act('open', 'addout'), '', 'plus')}</div>
@@ -130,11 +130,11 @@ function offers(to) {
   const sec = (t, rows) => (rows.length ? `<section class="block"><h2>${t}</h2><ul class="rows">${rows.join('')}</ul></section>` : ''), row = (a, pic, t, sub, end) => step(a, `<span class="thumb">${pic}</span>`, t, sub, end);
   const whereNow = (x) => `${x.state === 'paused' ? 'Paused' : 'Playing'} in ${esc(names(roomsOf(x)))}${x.player?.kind === 'book' ? ` at ${at(x.player)}` : ''}`;
   const book = (m) => { const x = m.kind === 'book' && S.inputs.find((y) => y.player?.track === m.title && roomsOf(y).length); return x ? whereNow(x) : `${bdi(m.by)}${m.kind === 'book' ? `, book${m.pos ? `, stopped at ${at(m)}` : ''}` : ''}`; };
-  const empty = o && !E.into(o.id).length && o.available;
+  const empty = o && !E.into(o.id).length && o.available, busy = (m) => m.kind === 'book' && S.inputs.some((y) => y.player?.track === m.title && roomsOf(y).length);   // a triangle only where it starts at once
   return `${sec('Now', now.map((x) => row(act('open', 'join', x.id, o.id), cover(x), soundName(x), whereNow(x), icon('go'))))}
     ${f ? '' : `<section class="block"><h2>Played lately</h2><div class="tiles">${LIBRARY.filter((m) => m.recent).map((m) => tile(m, to)).join('')}</div></section>`}
     ${sec('Live', live.map((x) => row(o ? act('link', x.id, o.id) : act('open', 'show', x.id), cover(x), x.name, x.state === 'waiting' || isBus(x) ? soundLine(x) : 'Sending now', icon(empty && x.state === 'playing' ? 'play' : 'go'))))}
-    ${sec('Music and books', hit.filter((m) => f || !m.recent).map((m) => row(act('playhere', to || '', m.id), art(m.art), m.title, book(m), `<span class="mut">${clock(m.len)}</span>`)))}
+    ${sec('Music and books', hit.filter((m) => f || !m.recent).map((m) => row(act('playhere', to || '', m.id), art(m.art), m.title, book(m), `<span class="mut">${clock(m.len)}</span>${icon(empty && !busy(m) ? 'play' : 'go')}`)))}
     ${hit.length || live.length || now.length ? '' : `<p class="block mut">Nothing found for “${esc(ui.find)}”. Try fewer letters.</p>`}`;
 }
 export const music = (to) => `<div class="${to ? '' : 'mus'}">${to ? shead(`Play in ${place(to)}`) : '<div class="head"><h1>Music</h1></div>'}<div class="field"><label class="sr" for="find">Search</label><input id="find" type="search" placeholder="Search music, books and artists" value="${esc(ui.find)}" data-in="find" data-k="find"></div>${offers(to)}</div>`;

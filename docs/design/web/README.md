@@ -11,10 +11,11 @@
 1. **Rooms is the first screen:** one card for each thing that plays, the music first, then its rooms, because Pause acts on all of them. Every room is there exactly once. A room with two sounds has a card of its own.
 2. **Music in the kitchen is two taps:** "Choose music" beside the room, then the music.
 3. **The filled button belongs to what plays.** A triangle is only where sound starts at once.
-4. **Everything a router does is on its own page, Connections.** Tap a sound, then tap where it goes. Lines are quiet until something is chosen; then only its own lines are strong. A letter or number beside each name tells sounds apart, also without colour. A phone shows no lines: it shows the sound with "Goes to" and "More places".
+4. **Everything a router does is on its own page, Sources and mixes.** Tap a sound, then tap where it goes. Lines are quiet until something is chosen; then only its own lines are strong. A letter or number beside each name tells sounds apart, also without colour. A phone shows no lines: it shows the sound with "Goes to" and "More places".
 5. **The question before the tap says what stops, what goes on, and what cannot come back.** Undo is in the open sheet or in the bar, and stays until the next change.
 6. **Nothing is claimed before it is so:** "is joining", "will play there when it is back". Only `in_sync` gets a tick.
-7. **The browser's warning is explained before it comes,** in three steps.
+7. **The browser's warning is explained where it can be trusted:** in the terminal, in Home Assistant and in the app. Not on Cassist's own page, because whoever reads it is already past the warning.
+8. **A finger changes a slider only sideways,** and from the value it has. A scroll or a tap changes nothing, so no room gets loud by accident.
 
 The words are those of the Android app.
 

@@ -1,8 +1,8 @@
 // Clickable prototype. Address options: world=none|empty|home|two|studio|crowded|names, theme=light|dark, dir=rtl, tab=home|music|board|settings,
-// open=<screen>, show=<id>, sel=<id>, fault=lost|lostact|full|joining|late|gone|waiting|restart|unsure|pending|look, still=1, bare=1
+// open=<screen>, show=<id>, sel=<id>, fault=lost|lostact|noanswer|full|joining|late|gone|waiting|restart|unsure|pending|look, still=1, bare=1
 import { createEngine, LIBRARY } from './fake-engine.js';
 import { icon, mark, art } from './look.js';
-import { settings, first, pair, KINDS } from './setup.js';
+import { settings, pair, KINDS } from './setup.js';
 import { board, lines, narrow } from './board.js';
 import { home, music, waitWords } from './rooms.js';
 import { SHEETS } from './sheets.js';
@@ -56,9 +56,9 @@ export const shared = (o) => E.into(o.id).length > 1;   // two sounds together
 // ---- a message with Undo. It stays until the next change or until somebody closes it
 const say = (text) => { $('#live').textContent = text.replace(/<[^>]+>/g, ''); };
 export const toast = (text, undo) => { ui.msg = { text, undo }; say(text + (undo ? ' You can undo this.' : '')); };
-export const message = () => (ui.msg ? `<div class="msg"><p>${ui.msg.text}</p>${ui.msg.undo ? btn('Undo', act('undo'), '', 'undo') : ''}${round('x', 'Close this message', act('hush'))}</div>` : '');
+export const message = () => (ui.msg ? `<div class="msg"><p>${ui.msg.text}</p>${ui.msg.undo ? btn('Undo', act('undo'), '', 'undo') : ''}${ui.msg.again ? btn('Try again', act('oncemore'), '', '') : ''}${round('x', 'Close this message', act('hush'))}</div>` : '');
 let lastMsg = '';
-function showMsg() {   // inside the open sheet, inside the bar of Connections, or above the tabs: never under anything
+function showMsg() {   // inside the open sheet, inside the bar of Sources and mixes, or above the tabs: never under anything
   const el = $('#msg'), d = $('#sheet'), html = !d.open && $('.dock') ? '' : message(), to = d.open ? d : document.body;
   if (el.parentNode !== to) to.append(el);
   if (html !== lastMsg) { lastMsg = html; el.innerHTML = html; }
@@ -70,13 +70,13 @@ let held = false, last = '', lastSheet = '', acted = false;
 export function draw() {
   if (held) return;
   const a = document.activeElement, keep = a?.dataset?.k ? `[data-k="${CSS.escape(a.dataset.k)}"]` : a?.id && a.id !== 'sheet' ? `#${a.id}` : '', page = q('open');
-  if (page === 'first' || page === 'pair') { if (!last) { last = 'x'; $('#app').innerHTML = `<main id="main" class="page">${page === 'first' ? first() : pair()}</main>`; } return; }
-  const tabs = [['home', 'rooms', 'Rooms'], ['music', 'music', 'Music'], ['board', 'link', 'Connections'], ['settings', 'gear', 'Settings']];
+  if (page === 'pair') { if (!last) { last = 'x'; $('#app').innerHTML = `<main id="main" class="page">${pair()}</main>`; } return; }
+  const tabs = [['home', 'rooms', 'Rooms'], ['music', 'music', 'Music'], ...(S.buses.length || S.inputs.some((x) => !x.player) ? [['board', 'link', 'Sources and mixes']] : []), ['settings', 'gear', 'Settings']];
   const body = { home, board, music: () => music(), settings }[ui.tab]();
   const html = `<header class="top"><span class="brand">${mark}Cassist</span><nav class="tabs" aria-label="Main">${tabs.map(([t, i, n]) => `<button ${ui.tab === t ? 'aria-current="page"' : ''} ${act('tab', t)}>${icon(i)}<span>${n}</span></button>`).join('')}</nav></header>
     <main id="main" tabindex="-1" class="${ui.look ? 'look' : ''}">${ui.lost ? note('off', 'Cannot reach Cassist at home.', `${ui.lostact ? 'The connection was lost when you added Bathroom. It is not known if that worked. ' : ''}Is this browser on your home Wi-Fi? The page tries again by itself. Last seen 2 min ago.`, btn('Try now', act('retry'))) : ''}
     ${ui.restart ? note('warn', 'Cassist restarted and the sound stopped.', 'Choose what to play.', btn('Close', act('sure'))) : ''}${ui.unsure ? note('warn', 'Not sure if that worked', 'The connection was lost when you tapped Next. Check what is playing before you tap again.', btn('Close', act('sure'))) : ''}
-    ${ui.look ? note('info', 'This browser may only look', 'To control the rooms, pair it again with a code that allows it.', '<a class="btn keep" href="?open=pair">Pair again</a>', 'info') : ''}<div ${ui.lost ? 'inert class="was"' : ''}>${body}</div></main>`;
+    ${ui.look ? note('info', 'This browser may only look', 'To control the rooms, it needs a code that allows it. Ask the person who manages Cassist.', '<a class="btn keep" href="?open=pair">Pair again</a>', 'info') : ''}<div ${ui.lost ? 'inert class="was"' : ''}>${body}</div></main>`;
   if (html !== last) { last = html; const y = $('.pane')?.scrollTop; $('#app').innerHTML = html; if (y && !ui.moved) $('.pane').scrollTop = y; }
   const d = $('#sheet'), top = ui.sheet.at(-1), sh = top ? SHEETS[top[0]](...top.slice(1)) : ''; let fresh = false;
   if (sh !== lastSheet) {
@@ -90,6 +90,7 @@ export function draw() {
   if (ui.focus || fresh || !now || now === document.body || now === d) {
     const el = find(ui.focus) || (fresh && find('#sheet-title')) || find(keep) || (acted || d.open ? find('#sheet-title') || find('#goes') || (ui.show && find(`[data-k="show-${ui.show}"]`)) || find('#main') : null);
     el?.focus({ preventScroll: !ui.focus });
+    if (el?.matches(':focus-visible') && !fresh) el.scrollIntoView({ block: 'nearest' });   // with the keyboard the focus is always in view; a finger never makes the page jump
   }
   ui.focus = ''; acted = false;
 }
@@ -100,7 +101,9 @@ const back = () => { ui.sheet.pop(); ui.moved = true; draw(); }, close = () => {
 const phone = () => !matchMedia('(min-width: 62rem)').matches;
 let asked = null;
 const what = (c) => { const m = c.find((x) => x.play)?.play.id, f = c.find((x) => x.do === 'route')?.from; return m ? LIBRARY.find((x) => x.id === m).title : E.source(f) ? soundName(E.source(f)) : ''; };
+let silent = fault === 'noanswer';   // the first tap gets no answer: only what the state shows is said, never that it did not happen
 function run(changes, done) {
+  if (silent && changes[0].do === 'transport') { silent = false; const x = E.source(changes[0].input); ui.msg = { text: `Cassist did not answer in time. ${bdi(soundName(x))} ${x.state === 'playing' ? 'still plays' : 'is still paused'}.`, again: () => run(changes, done) }; say(ui.msg.text); return; }
   const a = E.apply(changes);
   if (a.accepted) { if (changes.some((c) => !['setVolume', 'setRoute'].includes(c.do))) ui.msg = null; done?.(a); acted = true; draw(); return a; }
   if (a.error.code === 'output_busy') { asked = [changes, done]; open('busy', what(changes), a.error.output, a.error.by); } else if (a.error.code === 'no_capacity') open('full');
@@ -144,7 +147,7 @@ export function result(ids, but) {
 const goText = (n) => (n > 1 ? `Play in ${n} rooms` : 'Play');
 const DO = {
   tab: (t) => { ui.tab = t; ui.sel = null; ui.only = false; ui.find = ''; ui.focus = ''; scrollTo(0, 0); }, open, back, close, pick: (id) => { ui.find = ''; open('pick', id); }, mixer: (id) => open('mixer', id),
-  undo: () => { const u = ui.msg?.undo; ui.msg = null; u?.(); }, hush: () => { ui.msg = null; },
+  undo: () => { const u = ui.msg?.undo; ui.msg = null; u?.(); }, oncemore: () => { const u = ui.msg?.again; ui.msg = null; u?.(); }, hush: () => { ui.msg = null; },
   show: (id) => { ui.show = id; if (phone()) open('show', id); }, retry: () => { ui.lost = ui.lostact = false; toast('Connected again.'); }, sure: () => { ui.unsure = ui.restart = false; },
   sel: (id, key) => {
     const old = ui.sel; ui.sel = old === id ? null : id || null; ui.only = false; ui.first = ui.sel ? E.from(ui.sel).map((r) => r.to) : [];
@@ -217,7 +220,7 @@ document.addEventListener('input', (e) => {
     if (!b || os.some((o) => b.last[o.id] !== o.volume)) ui.base = { was: Object.fromEntries(os.map((o) => [o.id, o.volume])), last: {} };
     const was = ui.base.was, top = Math.max(...Object.values(was), 1); i.nextElementSibling.textContent = i.value;
     ui.base.last = Object.fromEntries(os.map((o) => [o.id, Math.min(100, Math.round((was[o.id] * i.value) / top))]));
-    for (const o of os) for (const v of document.querySelectorAll(`[data-in="volume"][data-id="${o.id}"]`)) { const n = ui.base.last[o.id]; v.value = n; v.style.setProperty('--v', `${n}%`); v.nextElementSibling.textContent = n; }
+    for (const o of os) for (const v of document.querySelectorAll(`[data-in="volume"][data-id="${o.id}"]`)) { const n = ui.base.last[o.id]; v.value = n; v.dataset.now = n; v.style.setProperty('--v', `${n}%`); v.nextElementSibling.textContent = n; }
     run(os.map((o) => ({ do: 'setVolume', output: o.id, volume: ui.base.last[o.id] })));
   }
   if (i.dataset.in === 'gain') { i.closest('.fader').querySelector('.db').textContent = db(+i.value); i.ariaValueText = db(+i.value); run([{ do: 'setRoute', from: id, to: i.dataset.toId, gain: +i.value }]); }
@@ -227,9 +230,24 @@ document.addEventListener('input', (e) => {
 });
 function tell(f) {
   const ids = new FormData(f).getAll('out'); if (f.dataset.form === 'members') { $('#result').innerHTML = SHEETS.memberResult(f.dataset.id, ids); $('#go').disabled = !ids.length; return; }
-  $('#result').innerHTML = result(ids, f.dataset.but); $('#go').disabled = !ids.length; if (f.dataset.form === 'where') $('#go span').textContent = goText(ids.length); else if (ids.length) $('#go span').textContent = `Move to ${names(ids.map(E.output))}`; else if (ids.length) $('#go span').textContent = `Move to ${names(ids.map(E.output))}`;
+  $('#result').innerHTML = result(ids, f.dataset.but); $('#go').disabled = !ids.length; if (f.dataset.form === 'where') $('#go span').textContent = goText(ids.length); else if (ids.length) $('#go span').textContent = `Move to ${names(ids.map(E.output))}`;
 }
 document.addEventListener('change', (e) => { const i = e.target, f = i.form; if (i.dataset.in === 'seek') run([{ do: 'transport', input: i.dataset.id, op: 'seek', pos: +i.value }]); if (['where', 'move', 'members'].includes(f?.dataset.form)) tell(f); });
+// A finger on a slider: only a clear sideways movement changes it, from the value it has, so that nothing ever jumps. A scroll or a tap changes nothing.
+let drag = null, quietUntil = 0;
+const put = (i, v) => { const n = Math.round(v / (i.step || 1)) * (i.step || 1); if (+i.value !== n) { i.value = n; i.dispatchEvent(new Event('input', { bubbles: true })); } };
+addEventListener('pointerdown', (e) => { const i = e.target; if (e.pointerType !== 'touch' || i.type !== 'range' || drag) return; e.preventDefault(); drag = { i, id: e.pointerId, x: e.clientX, y: e.clientY, was: +i.value, on: false }; }, true);
+addEventListener('pointermove', (e) => {
+  if (e.pointerId !== drag?.id) return; const { i } = drag, dx = e.clientX - drag.x;
+  if (!drag.on) { if (Math.abs(dx) < 8 || Math.abs(dx) < 1.5 * Math.abs(e.clientY - drag.y)) return; drag.on = true; drag.x = e.clientX; return; }
+  put(i, Math.max(+i.min, Math.min(+i.max, drag.was + ((e.clientX - drag.x) / (i.clientWidth - 24)) * (i.max - i.min) * (getComputedStyle(i).direction === 'rtl' ? -1 : 1))));
+}, true);
+for (const n of ['pointerup', 'pointercancel']) addEventListener(n, (e) => {
+  if (e.pointerId !== drag?.id) return; const { i, was, on } = drag; drag = null; quietUntil = performance.now() + 400;
+  if (n === 'pointercancel') put(i, was); else if (on) i.dispatchEvent(new Event('change', { bubbles: true }));
+}, true);
+// what the browser itself would do with the finger is taken back before anybody hears it
+for (const n of ['input', 'change']) addEventListener(n, (e) => { const i = e.target; if (i.type !== 'range') return; if (e.isTrusted && (drag || performance.now() < quietUntil)) { e.stopImmediatePropagation(); i.value = i.dataset.now ?? i.defaultValue; } else i.dataset.now = i.value; }, true);
 document.addEventListener('pointerdown', () => { held = true; });
 for (const n of ['pointerup', 'pointercancel']) document.addEventListener(n, () => { held = false; setTimeout(draw); });
 document.addEventListener('submit', (e) => {
@@ -256,6 +274,6 @@ if (!Q.has('still') && !Q.has('bare')) $('#proto').innerHTML = ['none', 'empty',
 if (ui.sel) ui.first = E.from(ui.sel).map((r) => r.to);
 if (Q.has('fade')) E.apply([{ do: 'crossfade', to: 'b1', out: 'i1', in: 'p1', ms: 10000 }]), S.routes.forEach((r) => { if (r.fade) r.fade.end -= 4000; });
 E.watch(draw);
-for (const s of (q('open') || '').split(';')) if (s && !['first', 'pair'].includes(s)) ui.sheet.push(s.split(','));
+for (const s of (q('open') || '').split(';')) if (s && s !== 'pair') ui.sheet.push(s.split(','));
 draw();
 if (Q.has('msg')) { ui.msg = { text: q('msg'), undo: Q.has('undo') ? () => {} : null }; draw(); }

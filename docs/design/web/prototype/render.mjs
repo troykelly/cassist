@@ -31,7 +31,7 @@ const shots = [
   ['13-levels-desktop-light', `theme=light&${ST}&open=mixer,b2`, D], ['13-levels-phone-dark', `theme=dark&${ST}&open=mixer,b1`, P], ['13-fading-phone-light', `theme=light&${ST}&open=mixer,b1&fade`, P, { end: 1 }], ['13-new-mix-phone-light', `theme=light&${ST}&open=newmix`, P],
   ['14-remove-sound-phone-light', `theme=light&${ST}&open=remove,i3`, P], ['14-remove-mix-desktop-light', `theme=light&${ST}&sel=b2&open=remove,b2`, D],
   ['15-add-phone-light', `theme=light&${ST}&open=addany;add`, P], ['15-aes67-phone-light', `theme=light&${ST}&open=add;kind,aes67,in`, P], ['15-add-speaker-phone-light', 'theme=light&open=addout', P], ['16-music-desktop-light', 'theme=light&tab=music', D],
-  ['20-first-visit-phone-light', 'theme=light&open=first', P], ['21-pair-phone-light', 'theme=light&open=pair', P], ['21-pair-wrong-code-phone-light', 'theme=light&open=pair&badcode', P],
+  ['20-no-answer-phone-light', 'theme=light&fault=noanswer', P, { tap: '.places .round' }], ['20-settings-phone-light', 'world=empty&theme=light&tab=settings', P], ['21-pair-phone-light', 'theme=light&open=pair', P], ['21-pair-wrong-code-phone-light', 'theme=light&open=pair&badcode', P],
   ['30-320px-rooms', 'theme=light', N], ['30-320px-playing', 'theme=light&open=show,p1', N], ['30-320px-chosen', `theme=light&${ST}&sel=b1`, N],
   ['31-200pct-rooms', 'theme=light', P, { big: 2 }], ['31-200pct-playing-dark', 'theme=dark&open=show,p1', P, { big: 2 }], ['31-200pct-joined-rooms', 'theme=light&open=where,m6,p1', P, { big: 2 }], ['31-200pct-chosen', `theme=light&${ST}&sel=b1`, P, { big: 2 }],
   ['32-rtl-rooms-phone', 'theme=light&dir=rtl', P], ['32-rtl-playing-phone', 'theme=light&dir=rtl&open=show,p1', P], ['32-rtl-board-desktop', `theme=light&dir=rtl&${ST}&sel=b1`, D],
@@ -51,7 +51,7 @@ for (const [name, query, [w, h], o = {}] of shots) {
   for (let k = 0; k < (o.keys || 0); k++) await p.keyboard.press('Tab');
   if (o.focus) { await p.keyboard.press('Tab'); await p.focus(o.focus); }
   if (o.end) await p.evaluate(() => { scrollTo(0, 99999); const d = document.querySelector('dialog[open]'); if (d) d.scrollTop = 99999; });
-  await new Promise((r) => setTimeout(r, 120));
+  await new Promise((r) => setTimeout(r, 350));
   const m = await p.evaluate(() => {
     const root = document.querySelector('dialog[open]') || document, W = innerWidth, wide = Math.max(document.documentElement.scrollWidth, document.querySelector('dialog[open]')?.scrollWidth || 0) > W;
     const text = (e) => (e.ariaLabel || e.textContent).trim().slice(0, 24), box = (e) => e.getBoundingClientRect();
