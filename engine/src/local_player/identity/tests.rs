@@ -1040,3 +1040,240 @@ fn a_new_certificate_keeps_the_pairing_store() {
     }
     assert_ne!(leaves[0], leaves[1]);
 }
+
+/// Any program that walks through folders does this. It must not look like a fault of
+/// the state folder, and must not hide somebody who is really inside.
+#[test]
+fn a_program_that_reuses_its_descriptors_is_neither_a_fault_nor_a_cover() {
+    const REUSE: &str = r#"
+import os, sys
+folder = os.open("/usr", os.O_RDONLY | os.O_DIRECTORY)
+file = os.open("/proc/self/exe", os.O_RDONLY)
+number = os.dup(folder)
+# After the one that changes, so that it is also looked at later.
+held = os.open(sys.argv[1], os.O_RDONLY) if len(sys.argv) > 1 else None
+print("ready", flush=True)
+while True:
+    os.dup2(file, number)
+    os.dup2(folder, number)
+"#;
+    let state = Synthetic::new();
+    let folder = state.path("place");
+    fs::create_dir(&folder).unwrap();
+    let inside = places(&folder);
+    for (holds, looks) in [(false, 10_000), (true, 1_000)] {
+        let held = holds.then_some(folder.as_path());
+        let program = Program::start(REUSE, held.as_slice());
+        let seen = (0..looks).find_map(|look| {
+            let answer = process_is_in(&program.process(), &inside, soon());
+            (answer != Ok(holds)).then_some((look, answer))
+        });
+        assert_eq!(seen, None, "holds: {holds}");
+    }
+}
+
+/// Another program, which ends with this.
+struct Program(std::process::Child);
+
+impl Program {
+    /// It says something once it is ready.
+    fn start(script: &str, places: &[&Path]) -> Self {
+        let mut program = std::process::Command::new("/usr/bin/python3");
+        program.args(["-ISB", "-c", script]).args(places);
+        let mut program = program
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        std::io::Read::read_exact(program.stdout.as_mut().unwrap(), &mut ready).unwrap();
+        Self(program)
+    }
+
+    fn process(&self) -> PathBuf {
+        format!("/proc/{}", self.0.id()).into()
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+fn places(folder: &Path) -> HashSet<(u64, u64)> {
+    let found = fs::metadata(folder).unwrap();
+    HashSet::from([(found.dev(), found.ino())])
+}
+
+fn soon() -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(20)
+}
+
+#[test]
+fn a_look_that_fails_is_repeated_but_never_means_nobody() {
+    let failed = || Err(Error::Unavailable(Errno::ENOTDIR));
+    for (looks, expected, taken) in [
+        (vec![Ok(false)], Ok(false), 1),
+        (vec![failed(), Ok(true), Ok(false)], Ok(false), 3),
+        (vec![failed(); 3], failed(), 3),
+        (vec![Ok(true); 3], Ok(true), 3),
+        // Somebody was seen before, and nobody can say that he left.
+        (vec![Ok(true), Ok(true), failed()], failed(), 3),
+        (vec![failed(), failed(), Ok(true)], Ok(true), 3),
+    ] {
+        let mut answers = looks.into_iter();
+        let mut count = 0;
+        let answer = stays(3, Duration::ZERO, soon(), || {
+            count += 1;
+            answers.next().unwrap()
+        });
+        assert_eq!((answer, count), (expected, taken));
+    }
+}
+
+#[test]
+fn what_never_holds_still_is_a_failure_and_not_nobody() {
+    let failed = Err(Error::Unavailable(Errno::ENOTDIR));
+    assert_eq!(until_it_holds_still(|| Ok(None)), failed);
+    let mut answers = [None, None, Some(true)].into_iter();
+    assert_eq!(
+        until_it_holds_still(|| Ok(answers.next().unwrap())),
+        Ok(true)
+    );
+    let broken = Err(Error::Unavailable(Errno::EIO));
+    assert_eq!(
+        until_it_holds_still(|| Err(Error::Unavailable(Errno::EIO))),
+        broken
+    );
+}
+
+/// A folder that is a file at the next look tells nothing about what is there now.
+#[test]
+fn a_place_that_changes_between_two_looks_is_looked_at_again() {
+    let state = Synthetic::new();
+    let (folder, file) = (state.path("place"), state.path("file"));
+    fs::create_dir(&folder).unwrap();
+    fs::write(&file, "").unwrap();
+    let inside = places(&folder);
+    let outside = state.path("");
+    let changed = || Err(std::io::Error::from_raw_os_error(Errno::ENOTDIR as i32));
+    let mut answers = vec![fs::metadata(&outside), changed()].into_iter();
+    let first = look("link".into(), &inside, |_| answers.next().unwrap());
+    assert_eq!(first, Ok(None));
+    // The next look finds who came there meanwhile.
+    let mut answers = vec![
+        fs::metadata(&outside),
+        changed(),
+        fs::metadata(&file),
+        fs::metadata(&folder),
+    ]
+    .into_iter();
+    let found = until_it_holds_still(|| look("link".into(), &inside, |_| answers.next().unwrap()));
+    assert_eq!(found, Ok(false), "a file that is not ours");
+    let mut answers = vec![fs::metadata(&outside), changed(), fs::metadata(&folder)].into_iter();
+    let found = until_it_holds_still(|| look("link".into(), &inside, |_| answers.next().unwrap()));
+    assert_eq!(found, Ok(true));
+}
+
+/// It works so far below removed folders that the kernel refuses the way back. Nobody
+/// can say where that is, but it must not hide what else can be seen.
+#[test]
+fn a_program_that_cannot_be_looked_at_is_a_failure_and_hides_nobody() {
+    const DEEP: &str = r#"
+import os, sys, time
+os.chdir(sys.argv[1])
+for _ in range(1500):
+    os.mkdir("d")
+    os.chdir("d")
+bottom = os.open(".", os.O_RDONLY)
+for _ in range(1500):
+    os.chdir("..")
+    os.rmdir("d")
+os.chdir("/")
+held = [os.open(place, os.O_RDONLY) for place in sys.argv[2:]]
+print("ready", flush=True)
+time.sleep(60)
+"#;
+    const HOLDS: &str = r#"
+import os, sys, time
+held = os.open(sys.argv[1], os.O_RDONLY)
+print("ready", flush=True)
+time.sleep(60)
+"#;
+    let state = Synthetic::new();
+    let (folder, other) = (state.path("place"), state.path("other"));
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&other).unwrap();
+    let inside = places(&folder);
+    let deep = Program::start(DEEP, &[&other]);
+    let alone = someone_is_in(&[deep.process()], &inside, soon());
+    let Err(Error::Unseen(program, Errno::ENAMETOOLONG)) = alone else {
+        panic!("{alone:?}");
+    };
+    assert!(program.to_string().starts_with("python3"), "{program}");
+    // In the same program, under a later number.
+    let both = Program::start(DEEP, &[&other, &folder]);
+    assert_eq!(process_is_in(&both.process(), &inside, soon()), Ok(true));
+    // In a program after it.
+    let holder = Program::start(HOLDS, &[&folder]);
+    let all = [deep.process(), holder.process()];
+    assert_eq!(someone_is_in(&all, &inside, soon()), Ok(true));
+    // Out of time, nobody knows either.
+    let late = someone_is_in(&all, &inside, std::time::Instant::now());
+    assert!(
+        matches!(late, Err(Error::Unseen(_, Errno::ETIMEDOUT))),
+        "{late:?}"
+    );
+}
+
+#[test]
+fn only_a_mount_of_another_disk_is_surely_elsewhere() {
+    let device = |major, minor| nix::sys::stat::makedev(major, minor);
+    let inside = HashSet::from([(device(254, 1), 7)]);
+    let line = |numbers: &str, kind: &str| {
+        let line = format!("36 35 {numbers} /a/identity /b rw - {kind} /dev/x rw");
+        is_elsewhere(line.as_bytes(), &inside)
+    };
+    assert!(line("254:2", "ext4"));
+    assert!(!line("254:1", "ext4"));
+    assert!(!line("0:40", "btrfs"));
+    assert!(!is_elsewhere(b"nothing that is known", &inside));
+}
+
+#[test]
+fn the_name_of_a_program_cannot_do_harm() {
+    let state = Synthetic::new();
+    for (name, shown) in [
+        ("file-sync 2\n", "file-sync?2"),
+        ("\u{1b}[2Jx\n", "??2Jx"),
+        ("\n", "unknown"),
+        ("a_very_long_name_of_a_program", "a_very_long_nam"),
+    ] {
+        fs::write(state.path("comm"), name).unwrap();
+        assert_eq!(super::Program::of(&state.path("")).to_string(), shown);
+    }
+}
+
+/// Prints how long one look at all processes takes. Not a test: nothing is asserted
+/// about the time, because that depends on the computer and what it does.
+#[test]
+#[ignore = "measures time"]
+fn time_one_look() {
+    let state = Synthetic::new();
+    let inside = places(&state.path(""));
+    let count = all_processes().unwrap().len();
+    let mut times: Vec<_> = (0..10)
+        .map(|_| {
+            let began = std::time::Instant::now();
+            let all = all_processes().unwrap();
+            assert_eq!(someone_is_in(&all, &inside, soon()), Ok(false));
+            began.elapsed()
+        })
+        .collect();
+    times.sort_unstable();
+    println!(
+        "look: {count} processes, shortest {:?}, middle {:?}, longest {:?}",
+        times[0], times[5], times[9]
+    );
+}

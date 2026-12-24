@@ -567,7 +567,7 @@ client, the private socket or startup, and must not reach the wire.
 | `pairing_save_invalid`, `pairing_save_no_space`, `pairing_save_too_large`, `pairing_save_unknown` | never | never | never |
 | `clock_behind`, `clock_not_set`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
 | `storage_slow`, `unsaved_removal`, `owner_not_confirmed`, `state_directory_not_closed`, `lan_helpers_not_protected` | never | never | never |
-| `state_directory_entered`, `state_directory_not_ready`, `state_directory_opened`, `lan_sound_not_direct` | never | never | never |
+| `state_directory_entered`, `state_directory_not_ready`, `state_directory_opened`, `state_directory_unclear`, `lan_sound_not_direct` | never | never | never |
 | `confirmation_unavailable`, `lan_lock_unavailable` | never | never | never |
 | `decoder_limits`, `lan_helpers_slow`, `lan_helpers_unclear`, `lan_key_unprotected` | never | never | never |
 | `backup_file_damaged`, `backup_file_newer`, `backup_file_unknown`, `restore_key_exists`, `restore_other_begun`, `restore_pairings_present`, `restore_unfinished` | never | never | never |

@@ -17,7 +17,7 @@ use nix::{
     errno::Errno,
     fcntl::{fcntl, open, openat, renameat, AtFlags, FcntlArg, FdFlag, Flock, FlockArg, OFlag},
     sys::{
-        stat::{fchmod, fstat, fstatat, mkdirat, FileStat, Mode, SFlag},
+        stat::{self, fchmod, fstat, fstatat, mkdirat, FileStat, Mode, SFlag},
         statfs::{
             fstatfs, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC,
             TMPFS_MAGIC, XFS_SUPER_MAGIC,
@@ -52,7 +52,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use x509_parser::{parse_x509_certificate, time::ASN1Time};
 use zeroize::Zeroizing;
@@ -109,6 +109,8 @@ pub(super) enum Error {
     Clock,
     NoSpace,
     Unavailable(Errno),
+    /// This program could not be looked at, so nobody knows whether it is inside.
+    Unseen(Program, Errno),
     /// The cryptography failed, for example without random numbers.
     Failed,
     /// `player restore` was stopped before its end. Nothing is made until it is run
@@ -133,6 +135,7 @@ impl Error {
             Self::UnsafeDirectory => "identity_unsafe_directory",
             Self::NotClosed => "state_directory_not_closed",
             Self::Entered => "state_directory_entered",
+            Self::Unseen(..) => "state_directory_unclear",
             Self::InUse => "identity_in_use",
             Self::UnsafeFile => "identity_unsafe_file",
             Self::KeyMissing => "identity_key_missing",
@@ -148,6 +151,38 @@ impl Error {
             Self::NotEmpty => "restore_folder_not_empty",
             Self::Pairings(category) => category,
         }
+    }
+}
+
+/// The name of another program, for the owner. It chose that itself, so only plain
+/// characters stay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Program([u8; 15]);
+
+impl Program {
+    const NONE: Self = Self([b' '; 15]);
+
+    fn of(process: &Path) -> Self {
+        let name = std::fs::read(process.join("comm")).unwrap_or_default();
+        let Self(mut plain) = Self::NONE;
+        for (place, byte) in plain.iter_mut().zip(name.trim_ascii()) {
+            let keeps = byte.is_ascii_alphanumeric() || b"-_.".contains(byte);
+            *place = if keeps { *byte } else { b'?' };
+        }
+        Self(plain)
+    }
+}
+
+impl std::fmt::Display for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = std::str::from_utf8(&self.0).unwrap_or_default().trim_end();
+        f.write_str(if name.is_empty() { "unknown" } else { name })
+    }
+}
+
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self}")
     }
 }
 
@@ -923,99 +958,256 @@ fn mounted_alone(line: &[u8]) -> Option<PathBuf> {
     Some(OsString::from_vec(path).into())
 }
 
-/// A process that is just being started has everything open for a moment, and does
-/// not count.
-fn someone_stays_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
-    for _ in 0..10 {
-        if !someone_is_in(inside)? {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Ok(true)
+/// Whether a line of `mountinfo` names another disk than all of `inside`. Never says so
+/// on btrfs, where files have other numbers than their mount.
+fn is_elsewhere(line: &[u8], inside: &HashSet<(u64, u64)>) -> bool {
+    let line = String::from_utf8_lossy(line);
+    let Some((mount, disk)) = line.split_once(" - ") else {
+        return false;
+    };
+    let device = mount.split(' ').nth(2).and_then(|numbers| {
+        let (major, minor) = numbers.split_once(':')?;
+        Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))
+    });
+    let is_other = |(major, minor)| {
+        let here = |&(device, _): &(u64, u64)| (stat::major(device), stat::minor(device));
+        !inside.iter().any(|place| here(place) == (major, minor))
+    };
+    !disk.starts_with("btrfs ") && device.is_some_and(is_other)
 }
 
-/// Whether any other process works in one of these places or has it open.
-fn someone_is_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
-    // It has ended, or this user may not look at it.
-    fn unless_hidden<T>(result: std::io::Result<T>) -> Result<Option<T>, Error> {
-        match result {
-            Ok(found) => Ok(Some(found)),
-            Err(error) => match errno(&error) {
-                Errno::ENOENT | Errno::ESRCH | Errno::EACCES | Errno::EPERM => Ok(None),
-                other => Err(other.into()),
-            },
+/// For all looks together. After that, nobody knows.
+const LOOK_LIMIT: Duration = Duration::from_secs(2);
+
+/// A process that is just being started has everything open for a moment, and does
+/// not count. Nor does one that cannot be looked at for a moment, for example because
+/// it changes what it has open. A failure that stays is a failure, and never "nobody".
+///
+/// What this cannot see: a program that is inside and starts itself again and again as
+/// another process, as one look that finds nobody is enough; one that moves what it has
+/// open between two numbers; and one in a removed folder that nobody may look into. All
+/// of them were inside before the folder was closed, and run as the same user.
+fn someone_stays_in(inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
+    let until = Instant::now() + LOOK_LIMIT;
+    stays(10, Duration::from_millis(50), until, || {
+        someone_is_in(&processes()?, inside, until)
+    })
+}
+
+fn stays(
+    looks: usize,
+    pause: Duration,
+    until: Instant,
+    mut look: impl FnMut() -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    let mut last = look();
+    for _ in 1..looks {
+        if last == Ok(false) || Instant::now() + pause >= until {
+            break;
         }
+        std::thread::sleep(pause);
+        last = look();
     }
-    let is_in = |link: PathBuf| -> Result<bool, Error> {
-        let found = unless_hidden(std::fs::metadata(link))?;
-        Ok(found.is_some_and(|found| inside.contains(&(found.dev(), found.ino()))))
+    last
+}
+
+/// How often to look again at a descriptor that another program reuses meanwhile.
+const LOOKS: usize = 100;
+
+/// It has ended, or this user may not look at it.
+fn unless_hidden<T>(result: std::io::Result<T>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(error) => match errno(&error) {
+            Errno::ENOENT | Errno::ESRCH | Errno::EACCES | Errno::EPERM => Ok(None),
+            other => Err(other.into()),
+        },
+    }
+}
+
+/// What is in a folder of `/proc`. Nothing if it is hidden.
+fn list(folder: PathBuf) -> Result<Vec<PathBuf>, Error> {
+    let Some(entries) = unless_hidden(std::fs::read_dir(folder))? else {
+        return Ok(Vec::new());
     };
-    // Also one that was removed below such a place, which still leads back there.
-    let is_below = |mut link: PathBuf| -> Result<bool, Error> {
-        loop {
-            if is_in(link.clone())? {
-                return Ok(true);
-            }
-            link.push("..");
-            let parent = match std::fs::metadata(&link) {
-                // Not a folder.
-                Err(error) if errno(&error) == Errno::ENOTDIR => return Ok(false),
-                parent => unless_hidden(parent)?,
-            };
-            match parent {
-                Some(parent) if parent.nlink() == 0 => {}
-                Some(_) => return is_in(link),
-                None => return Ok(false),
-            }
-        }
-    };
-    let list = |folder: PathBuf| -> Result<Vec<PathBuf>, Error> {
-        let Some(entries) = unless_hidden(std::fs::read_dir(folder))? else {
-            return Ok(Vec::new());
-        };
-        let entries = entries.map(|entry| unless_hidden(entry.map(|entry| entry.path())));
-        entries.filter_map(Result::transpose).collect()
-    };
-    let own = std::process::id().to_string();
-    for process in list("/proc".into())? {
+    let entries = entries.map(|entry| unless_hidden(entry.map(|entry| entry.path())));
+    entries.filter_map(Result::transpose).collect()
+}
+
+fn all_processes() -> Result<Vec<PathBuf>, Error> {
+    let mut all = list("/proc".into())?;
+    all.retain(|process| {
         let name = process.file_name().and_then(|name| name.to_str());
-        let name = name.unwrap_or_default();
-        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
-            continue;
+        name.is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    Ok(all)
+}
+
+#[cfg(not(test))]
+use all_processes as processes;
+
+/// Only this one and those that it started, so that a test does not depend on what else
+/// runs on the computer.
+#[cfg(test)]
+fn processes() -> Result<Vec<PathBuf>, Error> {
+    let own = std::process::id().to_string();
+    let mut all = all_processes()?;
+    all.retain(|process| {
+        let stat = std::fs::read_to_string(process.join("stat")).unwrap_or_default();
+        let parent = stat
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().nth(1));
+        process.ends_with(&own) || parent == Some(&own)
+    });
+    Ok(all)
+}
+
+/// Whether any of these processes works in one of these places or has it open.
+///
+/// One that cannot be looked at does not end this: it must not hide the others. Only if
+/// nobody was found, the first failure is the answer.
+fn someone_is_in(
+    processes: &[PathBuf],
+    inside: &HashSet<(u64, u64)>,
+    until: Instant,
+) -> Result<bool, Error> {
+    let mut failed = None;
+    for process in processes {
+        if Instant::now() >= until {
+            return Err(failed.unwrap_or(Error::Unseen(Program::NONE, Errno::ETIMEDOUT)));
         }
-        // One of the folders or files can be mounted alone at another place. A
-        // process that has ended has no mounts, which is an error of its own.
-        let mounts = match std::fs::read(process.join("mountinfo")) {
-            Err(error) if errno(&error) == Errno::EINVAL => Vec::new(),
-            mounts => unless_hidden(mounts)?.unwrap_or_default(),
-        };
-        for place in mounts
-            .split(|byte| *byte == b'\n')
-            .filter_map(mounted_alone)
-        {
-            if is_in(process.join("root").join(place))? {
-                return Ok(true);
-            }
-        }
-        // What this process has open is meant to be.
-        if name == own {
-            continue;
-        }
-        // Each thread can have a working directory of its own.
-        for thread in list(process.join("task"))? {
-            if is_below(thread.join("cwd"))? || is_below(thread.join("root"))? {
-                return Ok(true);
-            }
-            // It can have files of its own too, and outlive the first thread.
-            for file in list(thread.join("fd"))? {
-                if is_below(file)? {
-                    return Ok(true);
-                }
+        match process_is_in(process, inside, until) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => {
+                failed.get_or_insert_with(|| match error {
+                    // Time ran out while it was its turn. It is not to blame.
+                    Error::Unavailable(Errno::ETIMEDOUT) => {
+                        Error::Unseen(Program::NONE, Errno::ETIMEDOUT)
+                    }
+                    Error::Unavailable(error) => Error::Unseen(Program::of(process), error),
+                    other => other,
+                });
             }
         }
     }
-    Ok(false)
+    failed.map_or(Ok(false), Err)
+}
+
+/// Like `someone_is_in`, a failure is the answer only if everything else was looked at.
+fn process_is_in(
+    process: &Path,
+    inside: &HashSet<(u64, u64)>,
+    until: Instant,
+) -> Result<bool, Error> {
+    let mut failed = None;
+    let mut keep = |error: Error| {
+        failed.get_or_insert(error);
+    };
+    // One of the folders or files can be mounted alone at another place. A
+    // process that has ended has no mounts, which is an error of its own.
+    let mounts = match std::fs::read(process.join("mountinfo")) {
+        Err(error) if errno(&error) == Errno::EINVAL => Vec::new(),
+        mounts => unless_hidden(mounts)
+            .unwrap_or_else(|error| {
+                keep(error);
+                None
+            })
+            .unwrap_or_default(),
+    };
+    for line in mounts.split(|byte| *byte == b'\n') {
+        let Some(place) = mounted_alone(line) else {
+            continue;
+        };
+        match unless_hidden(std::fs::metadata(process.join("root").join(place))) {
+            Ok(Some(found)) if inside.contains(&(found.dev(), found.ino())) => return Ok(true),
+            Ok(_) => {}
+            // Something else was mounted over it. That matters only if it can be ours.
+            Err(Error::Unavailable(Errno::ENOTDIR)) if is_elsewhere(line, inside) => {}
+            Err(error) => keep(error),
+        }
+    }
+    // What this process has open is meant to be.
+    if process.ends_with(std::process::id().to_string()) {
+        return failed.map_or(Ok(false), Err);
+    }
+    let threads = list(process.join("task")).unwrap_or_else(|error| {
+        keep(error);
+        Vec::new()
+    });
+    for thread in threads {
+        // Each thread can have a working directory of its own. It can have files of its
+        // own too, and outlive the first thread.
+        let files = list(thread.join("fd")).unwrap_or_else(|error| {
+            keep(error);
+            Vec::new()
+        });
+        for link in [thread.join("cwd"), thread.join("root")]
+            .into_iter()
+            .chain(files)
+        {
+            if Instant::now() >= until {
+                return Err(failed.unwrap_or(Errno::ETIMEDOUT.into()));
+            }
+            match leads_in(&link, inside) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => keep(error),
+            }
+        }
+    }
+    failed.map_or(Ok(false), Err)
+}
+
+/// Whether a link of `/proc` leads to one of these places, or to something that was
+/// removed below one, which still leads back there.
+///
+/// The other program can close what is there and open something else under the same
+/// number between two looks. Then this begins again, as nobody has looked at the new
+/// one yet. It opens nothing itself: another player would take that for a way in.
+fn leads_in(link: &Path, inside: &HashSet<(u64, u64)>) -> Result<bool, Error> {
+    until_it_holds_still(|| look(link.to_owned(), inside, |place| std::fs::metadata(place)))
+}
+
+/// Never "nobody" because nothing could be seen.
+fn until_it_holds_still(
+    mut look: impl FnMut() -> Result<Option<bool>, Error>,
+) -> Result<bool, Error> {
+    for _ in 0..LOOKS {
+        if let Some(answer) = look()? {
+            return Ok(answer);
+        }
+    }
+    Err(Errno::ENOTDIR.into())
+}
+
+/// `None` if a folder became something else meanwhile. Each place is looked up only
+/// once. Like every look at `/proc`, this can miss a program that moves what it has
+/// open from one number to another on purpose.
+fn look(
+    mut link: PathBuf,
+    inside: &HashSet<(u64, u64)>,
+    mut metadata: impl FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Option<bool>, Error> {
+    let mut here = unless_hidden(metadata(&link))?;
+    let mut removed = true;
+    while let Some(found) = here {
+        if inside.contains(&(found.dev(), found.ino())) {
+            return Ok(Some(true));
+        }
+        if !removed || !found.is_dir() {
+            break;
+        }
+        link.push("..");
+        here = match metadata(&link) {
+            Err(error) if errno(&error) == Errno::ENOTDIR => return Ok(None),
+            parent => unless_hidden(parent)?,
+        };
+        // Go on from a removed one only.
+        removed = here.as_ref().is_some_and(|parent| parent.nlink() == 0);
+    }
+    Ok(Some(false))
 }
 
 /// Opens both folders, and makes what may be made.
