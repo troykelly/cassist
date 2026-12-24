@@ -1,4 +1,3 @@
-<<<<<<< /tmp/setup-tests.py
 # SPDX-License-Identifier: Apache-2.0
 """The one description of the router API and its shared examples; not an engine or socket test."""
 import json
@@ -119,7 +118,7 @@ class Router(unittest.TestCase):
         """AI agents get no such rules, so each of these fields must say it in words."""
         for change in DOC['defs']['change']['oneOf']:
             self.assertTrue(change['title'] and change['description'])
-        for name, fields in {'transport': ('source', 'positionMs', 'trackInstance', 'mode', 'on'), 'output': ('percent', 'correctionMs'),
+        for name, fields in {'transport': ('input', 'output', 'source', 'positionMs', 'trackInstance', 'mode', 'on'), 'output': ('percent', 'correctionMs'),
                              'apply': ('expect', 'check', 'ask')}.items():
             for field in fields:
                 self.assertIn('description', DOC['operations'][name]['request']['properties'][field], field)
@@ -267,6 +266,20 @@ class Router(unittest.TestCase):
                             for word in values if isinstance(values, list) else [values]:
                                 self.assertIn(word, words.get(f'{name}.{field}') or words.get(f'{field}.{name}') or words[field], case['note'])
 
+    def test_the_words_of_details_and_health_are_known(self):
+        for case in EXAMPLES['details']['answer']['valid']:
+            self.assertLessEqual({one['event'] for one in case['body']['events']}, set(DOC['words']['details.event']))
+            self.assertLessEqual({one['key'] for one in case['body']['counters']}, set(DOC['words']['details.counter']))
+        self.assertLessEqual(set(DOC['health']), set(DOC['words']['health.state']))
+        for _, _, _, cases in self.parts():
+            for case in cases['valid']:
+                shown = case['body'].get('changed') if isinstance(case['body'].get('changed'), dict) else case['body']
+                for place in ('inputs', 'outputs'):
+                    for one in shown.get(place, []):
+                        state, message = one.get('health', {}).get('state'), one.get('health', {}).get('message')
+                        if message and 'nknown fields' not in case['note']:
+                            self.assertEqual(message, DOC['health'][state], case['note'])
+
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():
             for case in cases['valid']:
@@ -292,5 +305,3 @@ class Router(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
-=======
->>>>>>> /dev/fd/63
