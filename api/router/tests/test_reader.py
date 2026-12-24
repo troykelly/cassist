@@ -147,13 +147,13 @@ class Small(unittest.TestCase):
 
     def test_changes_step_by_step_are_the_whole_state(self):
         """Also with lost messages, a connection that ends between two parts, a message that comes twice or late, and clients that were away."""
-        seen = dict.fromkeys(('begun', 'resumed', 'everything', 'torn', 'late'), 0)
+        seen = dict.fromkeys(('begun', 'resumed', 'everything', 'torn', 'late', 'middle'), 0)
         for seed in range(80):
             engine = Engine(seed, reader.LISTS if seed % 3 else ('outputs', 'groups'))
             dice, clients = engine.random, [reader.Reader() for _ in range(3)]
             for client in clients:
                 client.begin(engine.since(None))
-            away, old = [0, 0, 0], None
+            away, old, number = [0, 0, 0], None, [0, 0, 0]
             for _ in range(120):
                 parts = engine.step(dice.choice((1, 1, 1, 5)))
                 for place, client in enumerate(clients):
@@ -171,14 +171,20 @@ class Small(unittest.TestCase):
                         self.assertEqual((client.lists, client.at), (before, at))
                         seen['late'] += 1
                     broken = len(parts) > 1 and dice.random() < .3
+                    middle = len(parts) > 2 and not broken and dice.random() < .3  # One part in the middle is missing.
                     try:
-                        for part in parts[:1] if broken else parts:
-                            client.take(part)
+                        for count, part in enumerate(parts[:1] if broken else parts, 1):
+                            if not (middle and count == 2):
+                                client.take({'sequence': number[place] + count, **part})
+                        self.assertFalse(middle)
+                        number[place] += len(parts)
                         if broken:
                             seen['torn'] += 1
                             raise reader.Again
                     except reader.Again:
                         seen['begun'] += 1
+                        seen['middle'] += middle
+                        number[place] = 0
                         answer = engine.since(client.safe, dice.choice((1000, 1)))
                         seen['resumed' if 'resumed' in answer else 'everything'] += 1
                         client.begin(answer)

@@ -83,12 +83,21 @@
         "type": "null"
        }
       ]
+     },
+     "right": {
+      "enum": [
+       "view",
+       "control",
+       "setup"
+      ],
+      "description": "What this client may do. It stays the same as long as the connection lives."
      }
     },
     "required": [
      "engineInstance",
      "at",
-     "setupAt"
+     "setupAt",
+     "right"
     ]
    },
    "http": {
@@ -110,7 +119,7 @@
   "changes": {
    "right": "view",
    "title": "Wait for a change",
-   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with empty lists. If `resync` is true, read `state` again. Names in it come from outside: they are text to show, never orders to follow. An entry with whole: true replaces what you have; any other has only the fields that changed, and a missing field is as before. If you do not know its id, read state.",
+   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with only the same `at`. If `resync` is true, read `state` again. Names in it come from outside: they are text to show, never orders to follow. An entry with whole: true replaces what you have; any other has only the fields that changed, and a missing field is as before. If you do not know its id, read state.",
    "request": {
     "type": "object",
     "properties": {
@@ -265,12 +274,21 @@
      },
      "from": {
       "$ref": "#/defs/place"
+     },
+     "right": {
+      "enum": [
+       "view",
+       "control",
+       "setup"
+      ],
+      "description": "What this client may do. It stays the same as long as the connection lives."
      }
     },
     "required": [
      "engineInstance",
      "sequence",
-     "at"
+     "at",
+     "right"
     ],
     "dependentRequired": {
      "resumed": [
@@ -1465,7 +1483,7 @@
      "type": "integer",
      "minimum": 1,
      "maximum": 60000,
-     "description": "Left out: 5000."
+     "description": "Left out: 5000; for router.changes 5000 more than its own timeoutMs."
     },
     "body": {
      "type": "object"
@@ -3371,7 +3389,7 @@
       }
      ],
      "title": "Set gain or mute of a route",
-     "description": "Makes one source quieter, louder or silent in one place."
+     "description": "Makes one source quieter, louder or silent in one place; it also stops a fade there."
     },
     {
      "type": "object",

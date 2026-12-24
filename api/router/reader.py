@@ -77,6 +77,7 @@ class Reader:
         self.lists = {kind: {} for kind in LISTS}
         self.at = None  # The last message: the next one must begin there.
         self.safe = None  # The last one without `more`: from here a client can go on after a break.
+        self.sequence = None  # Of the last message of a watch.
 
     def begin(self, body):
         """The answer of `watch`. The request had `at: self.safe`, if there is one."""
@@ -92,6 +93,8 @@ class Reader:
             raise Again
         if not first and body.get('from', body['at'] if len(body) == 1 else None) != self.at:
             raise Again  # Something is missing.
+        if not first and not body.get('resumed') and self.sequence is not None and body.get('sequence', self.sequence + 1) != self.sequence + 1:
+            raise Again  # A part of a split message is missing: all its parts have the same `at`.
         new = {kind: dict(known) for kind, known in self.lists.items()}
         for kind, ids in body.get('removed', {}).items():
             for id in ids:
@@ -106,7 +109,7 @@ class Reader:
                 else:
                     raise Again
         # Only a message that fits completely changes anything.
-        self.lists, self.at = new, body['at']
+        self.lists, self.at, self.sequence = new, body['at'], body.get('sequence')
         if not body.get('more'):
             self.safe = body['at']
 

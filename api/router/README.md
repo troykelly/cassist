@@ -93,7 +93,7 @@ state before the list.
 
 | Change | Fields |
 | --- | --- |
-| `createInput` | `inputKind` (`player`, `url`, `announcement`), `name`, `source`, `temporary`, `whenUnheard`, `ref`. It does not start: add a `transport` to the list |
+| `createInput` | `inputKind` (`player`, `url`, `announcement`), `name`, `source`, `temporary`, `whenUnheard`, `duck`, `ref`. It does not start: add a `transport` to the list |
 | `createBus` | `name`, `channels` (1 to 8, default 2, fixed for the life of the bus), `ref` |
 | `remove` | A created input or bus: its routes end. A group: only the name goes, and its outputs play on |
 | `route` | `from`, `to`, `gain`, `mute`, `ifBusy`, `ifLate` (section 4). What is left out stays as it is, or begins with 0 and not muted |
@@ -184,14 +184,20 @@ state before the list.
   moment, so there is no jump. A `setRoute` during a fade ends it, and so does the end of the route.
   **That is also how to stop a fade:** `setRoute` with `mute: false` and without `gain` holds the
   gain of that moment. In a crossfade it stops both sides, each at its gain of that moment, and the
-  old route stays. Meanwhile, `gain` is that of the moment when the message was made. Curves:
-  `linear` (left out: for `fade`) and `equal_power` (for `crossfade`). **A crossfade never fades
-  into silence:** without `ifLate`, or with `adjust`, the old sound goes on, and the fade begins
-  when the new one is in sync. If that never happens, because an address fails or a sender is
-  missing, the old sound stays, and the route of `in` shows the reason. A client shows that, and
-  does not wait for an end. What else plays there stays, so a crossfade is never `output_busy`. A
-  `fade` with `gain` and `mute: true` ends silent, and that gain counts when it is heard again. A
-  player that comes in starts only if the list says so (`transport`).
+  old route stays. A client sends it with `expect`: the end of a fade changes the `revision`, so a
+  stop that comes too late gets `stale`, and does not make a sound that has faded to silence loud
+  again.
+  - **If one side of a crossfade ends in another way,** because it is taken off or gets a `gain` of
+    its own, the other goes on alone: `in` to its target, `out` back to its gain from before.
+  - A `fade` with `gain` on a muted route begins in silence and ends the mute. Meanwhile, `gain` is
+  that of the moment when the message was made. Curves: `linear` (left out: for `fade`) and
+  `equal_power` (for `crossfade`). **A crossfade never fades into silence:** without `ifLate`, or
+  with `adjust`, the old sound goes on, and the fade begins when the new one is in sync. If that
+  never happens, because an address fails or a sender is missing, the old sound stays, and the route
+  of `in` shows the reason. A client shows that, and does not wait for an end. What else plays there
+  stays, so a crossfade is never `output_busy`. A `fade` with `gain` and `mute: true` ends silent,
+  and that gain counts when it is heard again. A player that comes in starts only if the list says
+  so (`transport`).
 - **Every change of gain, mute or route is a short ramp,** also without `fade`. No client has to
   avoid a click.
 - **Several clients:** `expect: {ID: REVISION}` for the outputs, buses and groups that a client has
@@ -215,9 +221,14 @@ state before the list.
     restart or on a timer. News from the device may change the reason, but start no sound. There are
     two exceptions. A device that was lost while it played, and comes back (section 5). And a device
     that was **missing** (`unreachable`) when a **live input or a bus** was sent to it: that sound
-    starts by itself when the device is back and free. A player whose only device was missing waits
-    for `play`. If another app uses the device, from the start or meanwhile, nothing starts by
-    itself, also not when that app has ended: the route stays with `other_app` until a person acts.
+    starts by itself when the device is back and free, once there is something to hear. A `url`
+    counts as live here, but only for 12 hours after the person's action; after that it waits for
+    one, so that no radio starts days later in a room that had lost its power. While its only device
+    is missing, it is neither fetched nor decoded, and then starts fresh. A paused player in a bus
+    stays paused. A player waits for `play` if its only device was missing; if it plays elsewhere,
+    it joins as in section 5. An `announcement` never starts late. If another app uses the device,
+    from the start or meanwhile, nothing starts by itself, also not when that app has ended: the
+    route stays with `other_app` until a person acts.
   - **Every `route`, `setRoutes`, `playHere`, and `transport` with `play` or `resume` looks again
     whether the devices are free now,** also if the route exists already, and connects if so
     (`changed: true`). That is how a person starts a route that waits. `play` and `resume` do it for
@@ -429,6 +440,9 @@ longer *lead*). The design:
     volume.
   - `setup`: `rename` of outputs and established inputs, `leadMs` of established inputs,
     `correctionMs`, and the hosts at home that a URL may name.
+  - **`right` in the answers of `state` and `watch`** says which of the three this client has, so
+    that it shows no button that would only be refused. If the owner changes it, the engine ends the
+    connection, and the client learns the new one when it begins again.
   - A pairing from before this API keeps what it has: reading becomes `view`, controlling becomes
     `control`. The release that brings this tells the owner what `view` now shows. None gets
     `setup`.
@@ -569,8 +583,8 @@ and is null for all others. Our apps show their own words for a `code` that they
 above. `messages` in operations.json has the form of each message, and the examples have each one.
 
 - A request: `{type: "request", id, op, timeoutMs, body}`. `op` is `router.` and the name of the
-  operation, such as `router.apply`. `timeoutMs` is at most 5,000, and that if it is left out; only
-  `router.changes` may have 60,000.
+  operation, such as `router.apply`. `timeoutMs` is at most 5,000, and that if it is left out (for
+  `router.changes`: 5,000 more than its own `timeoutMs`); only `router.changes` may have 60,000.
 - The answer: `{type: "result", id, body}`, or `{type: "error", id, error}`, with the error as in
   section 7. The app protocol has only a code there. A client that does not know the `code` takes it
   as a refusal without effect. **After `deadline_exceeded` or `unavailable` a change may still have
@@ -585,6 +599,9 @@ above. `messages` in operations.json has the form of each message, and the examp
   with longer ids, a client makes the group with some outputs and adds the others with `setGroup`.
 - A message of the watch has at most 16 KiB, any other answer 64 KiB.
 - An unknown operation gets `unsupported_operation`.
+- **`browse`:** a client sends at most 16 in any second, one page after the other. Above 24, the
+  engine answers `rate_limited`. Of all messages, a client sends at most 24 in any second, apart
+  from a `stop`; more than 32 end the connection.
 - What this section does not name stays as in the app protocol: rising ids, `cancel`, text frames
   only, no compression, limits for the whole computer.
 
@@ -615,9 +632,9 @@ examples show messages in order and what a client then has. Every client runs th
 - **Every message has `from`,** the `at` of the message before it on this watch, and fits only if
   the client stands exactly there. Without `from` are only an answer of `watch` that sends
   everything, an answer of `changes` without news, and `resync`. An answer with `resumed` has the
-  `at` of the request. If a message does not fit, or a change is for an unknown `id`, or a whole
-  input or output has no `health.state`, the client begins again, at most once in 5 seconds. Until
-  then it takes nothing more and shows what it has as old.
+  `at` of the request. If a message does not fit, or its `sequence` is not the next one, or a change
+  is for an unknown `id`, or a whole input or output has no `health.state`, the client begins again,
+  at most once in 5 seconds. Until then it takes nothing more and shows what it has as old.
 - **A split message:** all parts have the new `at`, and all but the last have `more`. So from the
   second part on, `from` is that same `at`.
 - **With `lists`, only these lists count:** `at` moves when something in them or the setup changes,
@@ -630,20 +647,23 @@ examples show messages in order and what a client then has. Every client runs th
   later.
 - **Acknowledging costs more than its 32 bytes:** a packet and a wake-up on both sides. So
   `watchAck` with a `sequence` confirms everything up to it. The engine sends on while at most 8
-  messages and 64 KiB are not confirmed; then it keeps only the number. A client confirms at once
-  after 4 messages, otherwise at the latest 1 second after the first that is not confirmed; or with
-  any request, which can carry `seen`, the last `sequence` that it has read. The 10 seconds begin
-  with the oldest message that is not confirmed.
+  messages and 64 KiB are not confirmed; then it keeps only the number. In the middle of a split
+  message it waits for the confirmation and then sends the rest: the number counts only once the
+  last part was sent. A client confirms at once after 4 messages, otherwise at the latest 1 second
+  after the first that is not confirmed; or with any request, which can carry `seen`, the last
+  `sequence` that it has read. The 10 seconds begin with the oldest message that is not confirmed.
 - **Ids are short.** The engine gives the things that it makes a letter and a stored counter, such
   as `r1k`, never used a second time. The counter is stored in steps of 1,000 ahead, so that a new
   route or announcement writes nothing to the disk; after a crash some numbers are skipped. After a
   restore from a backup the counter jumps far ahead, so that an old id never means another thing.
-  `at` has at most 12 characters. An id is no secret and gives no right. For a client, both stay
+  `at` has at most 12 characters, and is different for each start of the engine and each choice of
+  `lists`. For one that it did not make for these, `changes` answers `resync`, and `watch` sends
+  everything. An id is no secret and gives no right. For a client, both stay
   opaque.
 - Everybody gets the same events, also the client that made the change. Answers and events of one
   connection come in the order in which the engine applied the changes. What comes before the answer
   to a new `watch` belongs to the old one, what comes after it to the new one. Between `watch` and
-  its answer, a client confirms nothing: the numbers begin again.
+  its answer, a client takes and confirms nothing: the numbers begin again.
 - **An error leaves out what is null,** as everything else. It keeps `message` and `next` for
   programs and agents: errors are rare.
 - Empty lists in `changed` and `removed`, an empty `removed`, and `setupAt` that did not change are
