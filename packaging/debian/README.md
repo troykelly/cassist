@@ -20,7 +20,7 @@ nothing and publishes nothing. The same input gives the same bytes.
 | `check-state` | Before each start: if the folder with the key is missing or empty, the engine does not start. It must never make a new key where there was one |
 | `cassist` | The one command for owners. `pair`, `paired`, `unpair`, `backup` and `restore` run as root, all else as `_cassist`: a decoder that a music file has taken over must never pair anybody |
 | `postinst` | Makes the user, and once the folder for the key and the pairings, with the leave to make one key. If another program has port 8443, it says so and what to do |
-| `prerm`, `postrm` | `apt remove` keeps settings and pairings, `apt purge` deletes them, but follows no link and enters no other disk. Music is never touched |
+| `prerm`, `postrm` | `apt remove` keeps settings and pairings, `apt purge` deletes them. Only files that Cassist makes, by name, and never through a link or in anything that is mounted in our folders. What stays is named |
 
 Ports 443 and 80 follow when the engine serves them, `Type=notify` and the watchdog when it speaks
 to systemd.

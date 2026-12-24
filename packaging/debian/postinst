@@ -9,14 +9,15 @@ installed=/var/lib/cassist/installed
 systemd-sysusers cassist.conf
 # "_cassist" can write to neither /var/lib/cassist nor what is above it. So it cannot put a link in the way.
 [ -d /var/lib/cassist ] || install -d -m 0755 /var/lib/cassist
-# Only once. If this folder is missing later, for example with its disk, Cassist must say so and
-# not begin anew: every device would have to be paired again.
-if [ -z "$2" ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
-    rm -rf "$state.new"
-    install -d -m 0700 -o _cassist -g _cassist "$state.new" "$state.new/engine"
-    # Allows the engine to make its key. "check-state" takes it away once there is one.
-    install -m 0600 -o _cassist -g _cassist /dev/null "$state.new/may-make-key"
-    mv -T "$state.new" "$state"
+[ -d "$state" ] || install -d -m 0700 -o _cassist -g _cassist "$state"
+# Only at the first installation, or after "apt purge". If this folder is missing later, for example
+# with its disk, Cassist must say so and not begin anew: every device would have to be paired again.
+# "may-make-key" allows the engine to make its key, and "check-state" takes it away once there is one.
+# It comes first, so that an installation that was cut off is finished by the next try.
+if [ -z "$2" ] && [ ! -e "$state/engine" ] && [ ! -L "$state/engine" ]; then
+    # shellcheck disable=SC2016 # The inner shell fills it in.
+    setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs \
+        sh -c 'umask 077; : >"$1/may-make-key" && mkdir "$1/engine"' sh "$state"
 fi
 if [ -d /run/systemd/system ]; then
     systemd-tmpfiles --create cassist.conf

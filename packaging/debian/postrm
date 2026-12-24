@@ -1,27 +1,98 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
+# Deletes only what Cassist itself has made, by its name. Never through a link, and never on
+# another disk or anything else that is mounted in our folders. What stays is named.
 set -e
+
+# As the service's own account, so that a program that has taken it over can lead nothing astray.
+forget() {
+    if ! id _cassist >/dev/null 2>&1; then
+        echo "The user _cassist is gone, so nothing was deleted."
+        return
+    fi
+    setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs sh -s "$@" <<'SCRIPT'
+# folder PLACE NAMES...: deletes these files in it, and it, if nothing else is in it.
+folder() {
+    place=$1
+    shift
+    if [ -L "$place" ] || [ ! -d "$place" ] || mountpoint -q "$place"; then
+        return
+    fi
+    chmod u+rwx "$place"
+    for name in "$@"; do
+        if [ -f "$place/$name" ] && [ ! -L "$place/$name" ]; then
+            rm -f "$place/$name" || :
+        fi
+    done
+}
+# inside PLACE...: whether each of these is a folder of ours.
+inside() {
+    for place in "$@"; do
+        if [ -L "$place" ] || [ ! -d "$place" ] || mountpoint -q "$place"; then
+            return 1
+        fi
+    done
+}
 state=/var/lib/cassist/state
+cache=/var/cache/cassist
+if [ "$1" = purge ] && inside /var/lib/cassist "$state"; then
+    if inside "$state/engine"; then
+        chmod u+rwx "$state/engine"
+        folder "$state/engine/identity" key.der certificate.der certificate.old web.json web.tmp \
+            backup.time backup.tmp volume volume.tmp new.tmp
+        folder "$state/engine/pairings" controllers.json controllers.json.tmp
+        folder "$state/engine" restore.mark restore.new
+        rmdir "$state/engine/identity" "$state/engine/pairings" 2>/dev/null || :
+    fi
+    folder "$state" may-make-key router.json router.tmp
+    rmdir "$state/engine" 2>/dev/null || :
+fi
+if inside "$cache" "$cache/books"; then
+    folder "$cache/books" new.part
+    for path in "$cache/books/"*; do
+        name=${path##*/}
+        case "$name" in *[!0-9a-f]*) continue ;; esac
+        if [ ${#name} = 64 ]; then folder "$cache/books" "$name"; fi
+    done
+    rmdir "$cache/books" 2>/dev/null || :
+fi
+if inside /run/cassist /run/cassist/cassist; then
+    folder /run/cassist/cassist
+    for path in /run/cassist/cassist/player.sock /run/cassist/cassist/confirm-*; do
+        if [ -S "$path" ] || { [ -f "$path" ] && [ ! -L "$path" ]; }; then rm -f "$path" || :; fi
+    done
+    rmdir /run/cassist/cassist 2>/dev/null || :
+fi
+SCRIPT
+}
+
+# The folder itself is in one that belongs to root.
+empty() {
+    if [ -L "$1" ]; then
+        echo "Not deleted: $1 is a link to $(readlink "$1"). $2"
+    elif [ -d "$1" ] && ! rmdir "$1" 2>/dev/null; then
+        echo "Not deleted, because something is there that Cassist did not make, or another disk: $1. $2"
+        find "$1" -xdev -mindepth 1 ! -type d -printf '  %p\n' | head -20
+    fi
+}
+
+KEY="Cassist's settings, paired devices and key may still be there."
 case "$1" in
 remove)
     [ ! -d /run/systemd/system ] || systemctl daemon-reload
-    rm -rf /run/cassist /var/cache/cassist
+    forget remove
+    empty /run/cassist ""
+    empty /var/cache/cassist ""
     rm -f /var/lib/cassist/installed
     ;;
 purge)
-    # Music is never in here. The user stays, so that nobody else ever gets its number.
-    rm -rf /run/cassist /var/cache/cassist
-    rm -f /var/lib/cassist/installed
-    # Only our own folder. The owner may have put a link there, or a disk that holds more.
-    if [ -L "$state" ]; then
-        echo "Not deleted, because $state is a link: the settings and the key in $(readlink "$state")"
-        rm -f "$state"
-    elif [ -d "$state" ]; then
-        rm -rf --one-file-system "$state" || echo "Not all could be deleted in $state"
-    fi
-    if [ -d /var/lib/cassist ] && [ ! -L /var/lib/cassist ]; then
-        rmdir --ignore-fail-on-non-empty /var/lib/cassist || :
-    fi
+    # The user stays, so that nobody else ever gets its number.
+    forget purge
+    empty /run/cassist ""
+    empty /var/cache/cassist ""
+    [ -L /var/lib/cassist ] || empty /var/lib/cassist/state "$KEY"
+    [ -L /var/lib/cassist ] || rm -f /var/lib/cassist/installed
+    if [ -L /var/lib/cassist ] || [ ! -e /var/lib/cassist/state ]; then empty /var/lib/cassist "$KEY"; fi
     deb-systemd-helper purge cassist.target >/dev/null
     ;;
 esac

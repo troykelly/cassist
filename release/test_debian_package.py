@@ -122,6 +122,79 @@ class FileTests(unittest.TestCase):
                 self.assertTrue(path.read_text().startswith("#!/bin/sh\n# SPDX-License-Identifier: Apache-2.0\n"))
                 subprocess.run(["sh", "-n", path], check=True)
 
+    def remove(self, prepare="", how="purge"):
+        """Runs the script on made-up folders, where mounting is allowed. Gives its words and what stays."""
+        script = (SOURCE / "postrm").read_text()
+        account = "setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs sh -s"
+        for old, new in ((account, "sh -s"), ("id _cassist", "true"), ("deb-systemd-helper", "true"),
+                         ("systemctl", "true")):
+            self.assertIn(old, script)
+            script = script.replace(old, new)
+        with tempfile.TemporaryDirectory() as scratch:
+            script = re.sub(r"/(var|run)/", rf"{scratch}/\1/", script)
+            made = """umask 077; engine=var/lib/cassist/state/engine; mkdir -p $engine/identity $engine/pairings \\
+                run/cassist/cassist var/cache/cassist/books; touch var/lib/cassist/installed $engine/identity/key.der \\
+                $engine/pairings/controllers.json var/lib/cassist/state/router.json run/cassist/cassist/confirm-12 \\
+                var/cache/cassist/books/$(printf %064d 0) var/cache/cassist/books/new.part; chmod 400 $engine
+                foreign() { mkdir -p $1; echo x >$1/photo; echo x >$1/key.der; }
+                """
+            words = f"cd {scratch}\n{made}\n{prepare}\n( set -- {how}\n{script}\n)\necho ==; find . -mindepth 1 | sort"
+            done = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-ec", words],
+                                  capture_output=True, text=True)
+            subprocess.run(["chmod", "-R", "u+rwx", scratch], check=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
+        said, left = done.stdout.split("==\n")
+        return said, [line for line in left.splitlines() if line not in ("./run", "./var", "./var/lib", "./var/cache")]
+
+    @unittest.skipIf(subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
+                                    capture_output=True).returncode, "needs a mount namespace")
+    def test_removing_deletes_only_what_cassist_made(self):
+        lib, state = "./var/lib/cassist", "./var/lib/cassist/state"
+        self.assertEqual(self.remove(), ("", []))
+        said, left = self.remove(how="remove")
+        self.assertEqual((said, left[:2]), ("", [lib, state]))
+        self.assertIn(f"{state}/router.json", left)
+        self.assertIn(f"{state}/engine/identity/key.der", left)
+        bind = "mount --bind other"
+        for name, prepare, kept, words in (
+                ("another disk at the folder", f"foreign other; {bind} {state}", "./other", state[1:]),
+                ("a bind mount at the key", f"foreign other; {bind} {state}/engine/identity", "./other", state[1:]),
+                ("one inside", f"mkdir {state}/engine/identity/disk; foreign other; "
+                 f"{bind} {state}/engine/identity/disk", "./other", state[1:]),
+                ("one above all", f"foreign other; {bind} {lib}", "./other", lib[1:]),
+                ("one at the cache", f"foreign other; {bind} ./var/cache/cassist", "./other", "/var/cache/cassist"),
+                ("a link for the folder", f"foreign other; mv {state} moved; ln -s {'../' * 3}other {state}", "./other",
+                 "is a link"),
+                ("a link to a folder like ours", f"foreign other; mv {state} moved; ln -s ../../../moved {state}; "
+                 "foreign moved/engine/identity", "./moved/engine/identity", "is a link"),
+                ("a link to a key like ours", f"foreign other; mv {state}/engine/identity other/; "
+                 f"foreign other/identity; "
+                 f"ln -s $PWD/other/identity {state}/engine/identity", "./other/identity", state[1:]),
+                ("a link above", f"foreign other; mv {lib} moved; ln -s ../../other {lib}", "./other", "is a link"),
+                ("a link for the key", f"foreign other; rm {state}/engine/identity/key.der; "
+                 f"ln -s $PWD/other/key.der {state}/engine/identity/key.der", "./other", state[1:]),
+                ("a foreign file", f"foreign {state}/mine; echo x >{state}/engine/photo", f"{state}/mine",
+                 "/engine/photo")):
+            with self.subTest(name):
+                said, left = self.remove(prepare)
+                self.assertLessEqual({f"{kept}/photo", f"{kept}/key.der"}, set(left))
+                self.assertIn(words, said)
+                if name == "a foreign file":
+                    self.assertNotIn(f"{state}/engine/identity/key.der", left)
+
+    def test_every_file_that_the_engine_makes_is_known(self):
+        script = (SOURCE / "postrm").read_text()
+        engine = SOURCE.parents[1] / "engine/src"
+        sources = [engine / "local_player/identity.rs", engine / "local_player/identity/restore.rs",
+                   engine / "acme/store.rs", engine / "local_player/audio/frames/cache.rs",
+                   engine / "local_player/protocol.rs", engine / "local_player/confirm.rs"]
+        names = [name for path in sources
+                 for name in re.findall(r'(?m)^(?:pub\(super\) )?const \w+: &str = "([a-z]+[a-z.-]*)";',
+                                        path.read_text())
+                 if "." in name or name in ("volume", "confirm-")]
+        self.assertGreater(len(names), 14)
+        self.assertEqual([name for name in names if name not in script], [])
+
     def test_every_path_is_the_same_everywhere(self):
         service = unit("cassist.service")
         self.assertEqual(len(service["ExecStart"]), 1)
@@ -133,12 +206,13 @@ class FileTests(unittest.TestCase):
         folder = f"/var/lib/{service['StateDirectory'][0]}"
         self.assertEqual((service["StateDirectory"], state), (["cassist/state"], f"{folder}/engine"))
         self.assertIn("ExecStartPre=/usr/lib/cassist/check-state", self.text("cassist.service"))
-        for name in ("postinst", "postrm", "root/usr/lib/cassist/check-state"):
+        for name in ("postinst", "root/usr/lib/cassist/check-state"):
             self.assertIn(f"\nstate={folder}\n", (SOURCE / name).read_text(), name)
         run = service["Environment"][0].removeprefix("XDG_RUNTIME_DIR=")
         self.assertEqual(service["BindPaths"], [run])
         made = (SOURCE / "root/usr/lib/tmpfiles.d/cassist.conf").read_text()
-        self.assertEqual(made, f"d {run} 0755 _cassist _cassist -\n")
+        self.assertIn(f"d {run} 0755 _cassist _cassist -\n", made)
+        self.assertIn("\nd /run/media 0755 root root -\n", made)
         wrapper = (SOURCE / "root/usr/bin/cassist").read_text()
         self.assertIn(f"engine={words[0]}\n", wrapper)
         self.assertIn(f"XDG_RUNTIME_DIR={run} ", wrapper)

@@ -46,7 +46,7 @@ ProtectSystem=strict
 # other computers, and for drives that a desktop has mounted.
 TemporaryFileSystem=/run:mode=0755,ro
 BindPaths=/run/cassist
-BindReadOnlyPaths=-/run/systemd/resolve -/run/NetworkManager -/run/resolvconf -/run/media
+BindReadOnlyPaths=-/run/systemd/resolve -/run/NetworkManager -/run/resolvconf /run/media
 # So ffmpeg cannot follow other programs of this account, such as the owner's commands, into what
 # they have open.
 PrivateUsers=yes
