@@ -68,8 +68,8 @@ with random delays up to 0.2 ms and no lost messages. A real network can be wors
 | Jump back by 1.5 ms or more | 0.5 s, until messages came late for 0.3 s | always |
 | Jump back by 1 ms | until the next question that the master allows | seldom |
 | Jump by 0.3 ms | 5 s, by up to 0.3 ms | no |
-| Speed of either clock changes by 0.04 to 0.05 % | 1 s, by up to 0.4 ms; with delays up to 1 ms, 4.5 s and 1.3 ms | no |
-| Speed changes by 0.01 % | 8 s, by up to 0.3 ms; with delays up to 1 ms, 10 s or more | no |
+| Speed of either clock changes by 0.04 to 0.05 % | 1 s, by up to 0.4 ms; with delays up to 1 ms, 4.5 s and 1.3 ms | often: it looks like a jump |
+| Speed changes by 0.01 % | 8 s, by up to 0.3 ms; with delays up to 1 ms, 10 s or more | sometimes |
 | One wrong message | normally not. One that fits what is known cannot be noticed: see below | no |
 
 **The master must send the right time.** A single wrong message that lies within the present error
@@ -85,7 +85,12 @@ for a moment and the master is asked. In simulated runs of 200 s with one questi
 | Network | `Locked` | Lock lost |
 | --- | --- | --- |
 | Delays up to 2 ms, 8 or 128 messages a second | over 99 % | never |
-| Three of four messages 3.4 ms late | 97 to 98 % | 6 times and never |
+| Three of four messages 3.4 ms late | 98 % | 8 times and never |
+
+In a jammed network, a jump back that is not clearly larger than the jam stays hidden longer. A
+reviewer found, before any message showed it: with three of four messages 3.4 ms late, 15 s for 3 ms, 1.3 s for
+5 ms and 0.3 s for 10 ms. **The master should allow at least one question in 4 s.** With one in 16 s and
+a jump every 30 s, it was wrong for up to 38 s without a message that showed it.
 
 The speed counts as steady if it changes by at most 0.005 % in all. **The time of day of a computer is
 a bad master:** if a time service sets it, that is a jump, and if it bends it, the speed changes by far
@@ -96,9 +101,9 @@ for up to 300 ms. Its judge knows only the claims, the messages and the true tim
 without a jump there was no wrong claim and no jump was found. In 600 runs for each of 18 jumps from
 0.5 ms to 1 s, no wrong claim came after a message that contradicted the last one. With such stalls,
 small jumps are often taken for messages that were long on their way. Then the time is found again, but
-`time_base` stays the same: 16 % of the jumps of 1 ms got a new one, 80 % of 3 ms, 98 % of 5 ms, and
-all of 20 ms and more. A reviewer's own simulation of an earlier version, with 480,000 jumps, other stalls and lost
-messages, found no wrong claim either.
+`time_base` stays the same. A new one came for 45 % of the jumps of 0.5 ms, 84 % of 1 ms, 94 % of 1.5 ms, and
+for all of 3 ms and more. A reviewer's own simulation of an earlier version, with 480,000 jumps, and of the version
+before this one with 230,400, other stalls and lost messages, found no wrong claim either.
 
 - A network that is always slower one way than the other makes an error that nobody can see.
   It is within `error_ns`, but it does not go away with time.

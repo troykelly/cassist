@@ -982,6 +982,11 @@ mod tests {
         const HALF: u64 = 100 * SECOND;
         let mut follower = follower();
         let mut random = Stalls(seed * 7_919);
+        // Else all of them would ask at the same moments.
+        for _ in 0..8 {
+            random.next();
+        }
+        follower.random = random.0 | 1;
         let truth = |now: u64| match now < HALF {
             true => now + AHEAD,
             false => (now + AHEAD).saturating_add_signed(jump),
@@ -1059,9 +1064,9 @@ mod tests {
 
     #[test]
     fn a_jump_is_told_also_if_the_master_allows_few_questions() {
-        for every in [0, 4, 6] {
+        for every in [0, 2, 3, 4, 6] {
             for ms in [5, 20, -5, -20] {
-                let runs = (1..=20).map(|seed| {
+                let runs = (1..=100).map(|seed| {
                     let delay = |random: u64| 20_000 + random % (MS / 5);
                     long_run((8, every), delay, ms * MS as i64, seed)
                 });
@@ -1070,8 +1075,16 @@ mod tests {
                     told += u32::from(is_told);
                     known += u32::from(wrong > 0);
                 }
-                println!("one in {} s, {ms} ms: told in {told} of 20", 1 << every);
-                assert_eq!(told, 20, "{every} {ms}");
+                println!(
+                    "one in {} s, {ms} ms: told in {told} of 100, false after 2 s in {known}",
+                    1 << every
+                );
+                // In 64 s, some runs have too few answers to know the time well.
+                assert!(
+                    told >= if every == 6 { 95 } else { 100 },
+                    "{every} {ms}: {told}"
+                );
+                // Before that, another test looks at whether a message shows it.
                 assert!(every > 0 || known == 0);
             }
         }

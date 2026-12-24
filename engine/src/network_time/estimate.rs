@@ -361,7 +361,9 @@ impl Estimator {
             return Change::Ask;
         }
         // If it cannot be said whether the time jumped, others must begin anew.
-        let is_jump = !is_possible || is_vague && doubt.cause == Cause::Time;
+        // A change of speed that is large enough to explain it is far less likely than a jump,
+        // and whoever begins anew without need loses little.
+        let is_jump = !agrees(old) || !is_possible || is_vague && doubt.cause == Cause::Time;
         // The speed that was learned stays only if nothing changed, as after one wrong message.
         // A message that was long on its way can hide a part of a jump before the first one
         // that shows it. That part would have been taken for speed.
@@ -620,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_speed_is_learned_without_a_jump() {
+    fn a_new_speed_is_learned_and_a_small_change_is_no_jump() {
         for (new, delay) in [
             (50_000, 200_000),
             (500_000, 200_000),
@@ -628,7 +630,7 @@ mod tests {
             (50_000, 1_000_000),
             (500_000, 1_000_000),
         ] {
-            let (mut worst_for, mut worst, mut worst_last) = (0, 0, 0);
+            let (mut worst_for, mut worst, mut worst_last, mut jumps) = (0, 0, 0, 0);
             for seed in 1..=40 {
                 let mut world = World::new(20_000);
                 world.random = seed * 7_919;
@@ -638,13 +640,16 @@ mod tests {
                 world.rate = new;
                 world.offset += at - world.truth(start);
                 let (false_for, beyond, last) = after(&mut world, start, delay, SECOND);
-                assert_eq!(world.jumps, 0, "{new} {delay} {seed}");
+                // Only a change within what counts as steady is surely no jump.
+                assert!(new != 50_000 || world.jumps == 0, "{new} {delay} {seed}");
+                assert!(world.jumps <= 2, "{new} {delay} {seed}");
+                jumps += u32::from(world.jumps > 0);
                 worst_for = worst_for.max(false_for);
                 worst = worst.max(beyond);
                 worst_last = worst_last.max(last);
             }
             println!(
-                "speed {new}, delay {delay}: false for {} ms, until {} ms, by {} us",
+                "speed {new}, delay {delay}: false for {} ms, until {} ms, by {} us, jump in {jumps}",
                 worst_for / MS,
                 worst_last / MS,
                 worst / 1_000
