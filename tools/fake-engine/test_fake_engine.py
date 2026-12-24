@@ -289,10 +289,21 @@ class Rules(unittest.TestCase):
         self.now += 100
         self.assertNotIn('code', self.ask('output', {'id': group, 'percent': 29, **{**self.old('b'), 'ageMs': 12000}}))
 
+    def test_a_fade_without_a_length_ends_after_the_whole_list(self):
+        self.apply(play())
+        self.now += 100
+        self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'New', 'ref': 'n'},
+                   {'kind': 'crossfade', 'to': 'out-kitchen', 'out': 'in-1', 'in': 'ref:n', 'ms': 1000}, {'kind': 'transport', 'input': 'ref:n', 'action': 'play', 'source': {'id': 'night'}},
+                   {'kind': 'unroute', 'from': 'ref:n', 'to': 'out-kitchen'})
+        self.assertEqual((self.heard('out-kitchen'), self.state()['inputs']['in-1']['state']), (['in-1'], 'playing'))
+
     def test_a_question_that_was_overtaken_lowers_nothing(self):
         for age, ask, code in ((5000, True, 'not_received'), (2000, True, 'not_received'), (4000, None, 'cancelled'), (5000, None, 'cancelled')):
             self.assertEqual(self.apply(play(), **{**self.old('r1'), 'ageMs': age, **({'ask': True} if ask else {})})['code'], code)
         self.assertNotIn('code', self.apply(play(), **{**self.old('r1'), 'ageMs': 5001}))
+        self.assertEqual(self.apply(play('out-garden'), **{**self.old('r2'), 'ask': True})['code'], 'not_received')
+        body = {'changes': [play('out-garden')], **self.old('r2')}
+        self.assertEqual(self.ask('apply', body, late=4000)['code'], 'cancelled')  # What it was stuck does not make it a new try.
 
     def book(self):
         return self.state()['inputs']['in-1']['player']
@@ -370,6 +381,13 @@ class Rules(unittest.TestCase):
         self.ask('transport', {'input': 'in-1', 'action': 'play', 'source': {'id': 'novel', 'begin': 'start'}})
         self.ask('transport', {'input': 'in-1', 'action': 'stop'})
         self.assertEqual(kept(), 500_000)
+
+    def test_a_jump_is_kept_also_when_the_player_is_removed(self):
+        self.apply(play(source='novel'))
+        self.ask('transport', {'input': 'in-1', 'action': 'pause'})
+        self.jump(placeMs=700_000)
+        self.apply({'kind': 'remove', 'id': 'in-1'})
+        self.assertEqual(self.ask('browse', {'id': 'books'})['items'][0]['placeMs'], 700_000)
 
     def test_next_in_a_book_is_a_far_jump(self):
         self.apply(play(source='novel'))
@@ -1515,13 +1533,19 @@ class Wire(unittest.TestCase):
         self.assertEqual(self.http('POST', '/v1/router/apply', {'changes': [play()]}, headers)[0].status, 403)
 
     def test_commands_of_one_connection_keep_their_order(self):
+        """The first one takes its time, and the second is there already."""
         self.begin()
-        client = self.connect()
-        for round in range(20):
-            for number, percent in enumerate((90, 10)):
+        client, real = self.connect(), fake.call
+
+        def call(engine, operation, body, *more, **others):
+            if operation == 'output' and body['percent'] == 90:
+                engine.lock.wait(0.3)  # Lets others in.
+            return real(engine, operation, body, *more, **others)
+        with mock.patch.object(fake, 'call', call):
+            for percent in (90, 10):
                 client.request('output', {'id': 'out-kitchen', 'percent': percent})
             self.assertEqual([client.read()['type'] for _ in range(2)], ['result', 'result'])
-            self.assertEqual(self.server.engine.data['outputs']['out-kitchen']['volume'], 10)
+        self.assertEqual(self.server.engine.data['outputs']['out-kitchen']['volume'], 10)
 
     def test_a_command_that_was_stuck(self):
         self.begin()
