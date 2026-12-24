@@ -119,6 +119,8 @@ pub(super) enum Error {
     Unavailable(Errno),
     /// This program could not be looked at, so nobody knows whether it is inside.
     Unseen(Program, Errno),
+    /// There was not enough time to look at all programs. No program is to blame.
+    LookTooSlow,
     /// The cryptography failed, for example without random numbers.
     Failed,
     /// `player restore` was stopped before its end. Nothing is made until it is run
@@ -144,6 +146,7 @@ impl Error {
             Self::NotClosed => "state_directory_not_closed",
             Self::Entered => "state_directory_entered",
             Self::Unseen(..) => "state_directory_unclear",
+            Self::LookTooSlow => "state_directory_check_slow",
             Self::InUse => "identity_in_use",
             Self::UnsafeFile => "identity_unsafe_file",
             Self::KeyMissing => "identity_key_missing",
@@ -1090,14 +1093,21 @@ fn stays(
     mut look: impl FnMut() -> Result<bool, Error>,
 ) -> Result<bool, Error> {
     let mut last = look();
+    let mut seen = last == Ok(true);
     for _ in 1..looks {
         if last == Ok(false) || Instant::now() + pause >= until {
             break;
         }
         std::thread::sleep(pause);
         last = look();
+        seen |= last == Ok(true);
     }
-    last
+    match last {
+        // Who was seen is a better reason than the time. An error all the same: nobody
+        // knows whether that one stayed.
+        Err(Error::LookTooSlow) if seen => Err(Error::Entered),
+        last => last,
+    }
 }
 
 /// How often to look again at a descriptor that another program reuses meanwhile.
@@ -1164,17 +1174,14 @@ fn someone_is_in(
     let mut failed = None;
     for process in processes {
         if Instant::now() >= until {
-            return Err(failed.unwrap_or(Error::Unseen(Program::NONE, Errno::ETIMEDOUT)));
+            return Err(failed.unwrap_or(Error::LookTooSlow));
         }
         match process_is_in(process, inside, until) {
             Ok(true) => return Ok(true),
             Ok(false) => {}
             Err(error) => {
                 failed.get_or_insert_with(|| match error {
-                    // Time ran out while it was its turn. It is not to blame.
-                    Error::Unavailable(Errno::ETIMEDOUT) => {
-                        Error::Unseen(Program::NONE, Errno::ETIMEDOUT)
-                    }
+                    // Any other one, such as that our time ran out, is not its fault.
                     Error::Unavailable(error) => Error::Unseen(Program::of(process), error),
                     other => other,
                 });
@@ -1237,7 +1244,8 @@ fn process_is_in(
             .chain(files)
         {
             if Instant::now() >= until {
-                return Err(failed.unwrap_or(Errno::ETIMEDOUT.into()));
+                // Not `ETIMEDOUT`, which a network drive can answer by itself.
+                return Err(failed.unwrap_or(Error::LookTooSlow));
             }
             match leads_in(&link, inside) {
                 Ok(true) => return Ok(true),

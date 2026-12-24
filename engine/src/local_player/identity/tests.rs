@@ -1335,7 +1335,7 @@ fn a_program_that_cannot_be_looked_at_is_a_failure_and_hides_nobody() {
     assert_eq!(someone_is_in(&all, &inside, soon()), Ok(true));
     // Out of time, nobody knows either, and nobody is to blame.
     let late = someone_is_in(&all, &inside, std::time::Instant::now());
-    assert_eq!(late, Err(Error::Unseen(Program::NONE, Errno::ETIMEDOUT)));
+    assert_eq!(late, Err(Error::LookTooSlow));
 }
 
 #[test]
@@ -1387,4 +1387,28 @@ fn time_one_look() {
         "look: {count} processes, shortest {:?}, middle {:?}, longest {:?}",
         times[0], times[5], times[9]
     );
+}
+
+/// Time that ran out has a reason of its own, and hides no better one.
+#[test]
+fn a_look_that_ran_out_of_time_blames_nobody() {
+    let look = |answers: &[Result<bool, Error>]| {
+        let mut answers = answers.iter().copied();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        stays(answers.len(), std::time::Duration::ZERO, until, || {
+            answers.next().unwrap()
+        })
+    };
+    let slow = Err(Error::LookTooSlow);
+    let unseen = Err(Error::Unseen(
+        Program::of(std::path::Path::new("/proc/self")),
+        Errno::EIO,
+    ));
+    assert_eq!(look(&[slow, slow]), slow);
+    assert_eq!(look(&[Ok(true), slow]), Err(Error::Entered));
+    assert_eq!(look(&[slow, Ok(true)]), Ok(true));
+    assert_eq!(look(&[Ok(true), unseen]), unseen);
+    // Nobody is there any more, whatever was before.
+    assert_eq!(look(&[Ok(true), slow, Ok(false), slow]), Ok(false));
+    assert_eq!(Error::LookTooSlow.category(), "state_directory_check_slow");
 }

@@ -997,6 +997,10 @@ impl Lan {
                         said = true;
                         self.log.unseen(program, number);
                     }
+                    Ok(Err(error @ identity::Error::LookTooSlow)) if !said => {
+                        said = true;
+                        self.log.say(error.category());
+                    }
                     _ => {}
                 }
             }

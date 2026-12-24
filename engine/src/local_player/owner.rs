@@ -959,6 +959,14 @@ The music plays. Close that program. If you do not know which one it is, log
 out and in again, or restart the computer.",
             ),
         ),
+        "state_directory_check_slow" => (
+            "The player could not check the other programs of this computer in time. One of\nthem could be inside its state folder.",
+            Restart(
+                "\
+The music plays. This can happen while the computer is very busy, for example
+just after it was switched on. No program is to blame. Wait until it is calm.",
+            ),
+        ),
         "state_directory_opened" => (
             "The player's state folder was opened or changed while the player ran.",
             Restart(
@@ -1086,7 +1094,7 @@ mod tests {
     use super::*;
 
     /// All that can stop the network part.
-    const REASONS: [&str; 53] = [
+    const REASONS: [&str; 54] = [
         "lan_address_missing",
         "lan_port_in_use",
         "lan_listener_failed",
@@ -1113,6 +1121,7 @@ mod tests {
         "state_directory_not_ready",
         "state_directory_entered",
         "state_directory_unclear",
+        "state_directory_check_slow",
         "state_directory_opened",
         "identity_unsafe_directory",
         "identity_unsafe_file",
