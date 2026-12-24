@@ -96,8 +96,11 @@ with the same receipt checks, and again requires Cargo to report the original en
 as fresh. It then runs one exact test, which Cargo ignores everywhere else. That test
 starts the inspected engine as `player serve` on loopback, with stand-ins for the
 decoder and the sound output. It gives two codes from `player pair` to
-`tools/ha-client/player_link_driver.py` over a pipe. The driver uses Home Assistant's
-own client modules in the Python environment prepared above. It pairs, browses folders
+`tools/ha-client/player_link_driver.py` over a pipe. The driver uses the
+integration's own `client` and `handoff` modules to pair, and the test client beside it
+(`_player_*.py`) for the old player protocol, in the Python environment prepared above.
+The integration no longer speaks that protocol. So the run does not prove Home Assistant's
+connection to the player: `ha-real-player.yml` does. It pairs, browses folders
 of many pages without a pause, controls the player, watches it for more than a minute
 of silence, and notices a restart and a removal. The test requires every step in order,
 and the checker requires its fixed line. So this run cannot be skipped unnoticed. If the
