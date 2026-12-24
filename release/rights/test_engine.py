@@ -269,7 +269,9 @@ class ArchiveTests(unittest.TestCase):
         policy = json.loads(read("release/rights/selections.json"))["crates"]
         said = {"is@0.12.1": b"Martin Algesten", "str0m-proto@0.8.0": b"Martin Algesten", "sctp-proto@0.10.9": b"(c) 2018",
                 "ropus@0.14.0": (b"2017 Google Inc.", b"2013, Koen Vos", b"2024 Arm Limited"),
-                "str0m@0.26.0": (b"The WebRTC project authors", b"2021 WebRTC.rs", b"Additional IP Rights Grant")}
+                "str0m@0.26.0": (b"The WebRTC project authors", b"2021 WebRTC.rs", b"Additional IP Rights Grant"),
+                "crypto-bigint@0.7.12": b"University of California", "der@0.8.3": b"The humantime Developers", "rsa@0.10.0": b"The Go Authors",
+                "crypto-primes@0.7.2": (b"uutils developers", b"Rich Felker", b"Sun Microsystems")}
         self.assertEqual(set(engine.ADDED_TEXTS), set(said))
         for key, entry in engine.ADDED_TEXTS.items():
             with self.subTest(key=key):

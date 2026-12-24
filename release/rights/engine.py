@@ -88,6 +88,39 @@ ASN_IMPL_TEXTS = {
 # Texts that a package needs and does not carry. Each belongs to one exact archive and to the source
 # revision that it names. Per text: file below upstream/, SHA-256, repository, revision, path there.
 ADDED_TEXTS = {
+    "crypto-bigint@0.7.12": {
+        "archive": "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd",
+        "vcs": {"git": {"sha1": "4be8c5cefdc81d1c59bb74cc688056d4201929e9"}, "path_in_vcs": ""},
+        "reason": "Its squaring is a translation from jedi-pairing.",
+        "texts": {
+            "LICENSE-jedi-pairing": ("jedi-pairing/LICENSE",
+                "6533c62368f0a153b49dc861acfd3fd114b844ade2c655e735678e43953b5ac3",
+                "https://github.com/ucbrise/jedi-pairing", "c4bf151b8d2b560973cb3805f9b5f4a144597f7e", "LICENSE.txt"),
+        }},
+    "crypto-primes@0.7.2": {
+        "archive": "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f",
+        "vcs": {"git": {"sha1": "46a94adf4fabc7ddebb1d3275ab5205b4ec3673f"}, "path_in_vcs": ""},
+        "reason": "src/hazmat/gcd.rs comes from uutils, src/hazmat/libm.rs from libm.",
+        "texts": {
+            "LICENSE-libm": ("rust-std-1.100.0/libm",
+                "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7",
+                "https://github.com/rust-lang/compiler-builtins", "a4c748f72a1dce652cc3e41c3a8425731bd1519a", "libm/LICENSE.txt"),
+            "LICENSE-uutils": ("uutils/LICENSE",
+                "29953405eaa3dcc41c37d1621d55b6a47eee93e05613e439e73295029740b10c",
+                "https://github.com/uutils/coreutils", "31087e821dc81dfbe4ed97980ae1faa19cbb3250", "LICENSE"),
+            "log2.rs-lines-1-11": ("crypto-primes-0.7.2/log2.rs-lines-1-11",
+                "7c7c66bfcef7789a2c743ed6208e460c361e8ccc56609a24efe69b330849c90a",
+                "https://github.com/rust-lang/compiler-builtins", "a4c748f72a1dce652cc3e41c3a8425731bd1519a", "libm/src/math/log2.rs"),
+        }},
+    "der@0.8.3": {
+        "archive": "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004",
+        "vcs": {"git": {"sha1": "ea3b305a38f96c03b49a54c9ec54ef2a2ca04629"}, "path_in_vcs": "der"},
+        "reason": "src/datetime.rs comes from humantime.",
+        "texts": {
+            "LICENSE-humantime": ("humantime/LICENSE-MIT",
+                "f6deca8261a8f4a3403dc74c725c46051157fd36c27cd4b100277eb1f303ad11",
+                "https://github.com/tailhook/humantime", "c600fff7dbb8c513ced7fc1a4655c9881ef476f8", "LICENSE-MIT"),
+        }},
     "is@0.12.1": {
         "archive": "04258fe9dc0a6452010c36db2fd2bb63ab98554aaaac46bd9daa3696ccbfbc00",
         "vcs": {"git": {"sha1": "6b996d994df0f333c943e77fba2cc35ee484cabe"}, "path_in_vcs": "crates/is"},
@@ -111,6 +144,15 @@ ADDED_TEXTS = {
             "opus.c-lines-1-27": ("ropus-0.14.0/opus.c-lines-1-27",
                 "397d7a719277d56e00afda22aa73fb0f96b1a6ca77b79359ceed89b99f5a0879",
                 "https://github.com/xiph/opus", "788cc89ce4f2c42025d8c70ec1b4457dc89cd50f", "src/opus.c"),
+        }},
+    "rsa@0.10.0": {
+        "archive": "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699",
+        "vcs": {"git": {"sha1": "48270237f4cd9c75ed511f1079518369f2213892"}, "path_in_vcs": ""},
+        "reason": "Parts are a port of crypto/rsa of Go. The package does not say so.",
+        "texts": {
+            "LICENSE-Go": ("go/LICENSE",
+                "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
+                "https://github.com/golang/go", "05e77d41914d247a1e7caf37d7125ccaa5a53505", "LICENSE"),
         }},
     "sctp-proto@0.10.9": {
         "archive": "6f052184dccaad4d50eaf4f748a9c732da07a9adbdce584128747fe588009622",
