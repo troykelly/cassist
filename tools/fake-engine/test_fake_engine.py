@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import random
+import shutil
 import socket
 import ssl
 import struct
@@ -281,23 +282,69 @@ class Rules(unittest.TestCase):
         self.apply({'kind': 'route', 'from': new, 'to': 'out-kitchen', 'ifBusy': 'replace'})
         self.assertEqual(self.heard('out-kitchen'), [new])
 
-    def test_a_stream_waits_for_a_missing_speaker(self):
-        url = {'url': 'https://sound.example.invalid/radio'}
+    def radio(self, kind='url', **more):
+        """A made-up stream to the kitchen."""
+        return self.apply({'kind': 'createInput', 'inputKind': kind, 'name': 'Synthetic radio', 'source': {'url': 'https://sound.example.invalid/radio'}, 'ref': 'r', **more},
+                          {'kind': 'route', 'from': 'ref:r', 'to': 'out-kitchen', 'ifBusy': 'mix'}, {'kind': 'transport', 'input': 'ref:r', 'action': 'play'})
+
+    def radio_is(self):
+        return next((one['state'] for one in self.state()['inputs'].values() if one['name'] == 'Synthetic radio'), None)
+
+    def test_only_a_stream_waits_for_a_missing_speaker(self):
         self.engine.pretend('out-kitchen', available=False)
-        self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic radio', 'ref': 'r'}, {'kind': 'route', 'from': 'ref:r', 'to': 'out-kitchen'},
-                   {'kind': 'transport', 'input': 'ref:r', 'action': 'play', 'source': url})
+        self.assertEqual(self.radio('announcement')['code'], 'output_unavailable')
+        self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic player', 'ref': 'p'}, {'kind': 'route', 'from': 'ref:p', 'to': 'out-kitchen'})
+        player = next(id for id, one in self.state()['inputs'].items() if one['player'])
+        self.assertEqual(self.ask('transport', {'input': player, 'action': 'play', 'source': {'url': 'https://sound.example.invalid/radio'}})['code'], 'output_unavailable')
+        self.radio()
         radio = next(id for id, one in self.state()['inputs'].items() if one['name'] == 'Synthetic radio')
+        self.assertEqual((self.between(radio)['state'], self.between(radio)['reason']), ('waiting', 'unreachable'))
         for hours, state in ((11, 'playing'), (2, 'paused')):
             self.now += hours * 3600
-            self.assertEqual(self.state()['inputs'][radio]['state'], state)
-        self.assertEqual((self.between(radio)['state'], self.between(radio)['reason']), ('waiting', 'unreachable'))
-        self.ask('transport', {'input': radio, 'action': 'play'})
-        self.now += 5
+            self.assertEqual(self.radio_is(), state)
         self.engine.pretend('out-kitchen', available=True)
-        self.assertEqual((self.state()['inputs'][radio]['state'], self.between(radio)['state']), ('playing', 'playing'))
-        self.assertLess(self.state()['inputs'][radio]['player']['track']['positionMs'], 1000)  # From now, not from the tap.
-        self.engine.pretend('out-kitchen', other_app=True)
-        self.assertEqual(self.ask('transport', {'input': radio, 'action': 'play', 'source': url})['code'], 'output_in_use')
+        self.now += 1
+        self.assertEqual(self.radio_is(), 'paused')  # Days later nothing starts by itself.
+
+    def test_a_stream_goes_on_when_its_speaker_is_back(self):
+        self.radio()
+        for hours, state in ((1, 'playing'), (13, 'paused')):  # It has no end of its own.
+            self.now += 7200
+            self.assertEqual(self.radio_is(), 'playing')
+            self.engine.pretend('out-kitchen', available=False)
+            self.now += hours * 3600
+            self.assertEqual(self.radio_is(), state)
+            self.engine.pretend('out-kitchen', available=True)
+            self.assertEqual(self.radio_is(), state)
+            if state == 'playing':
+                track = next(one for one in self.state()['inputs'].values() if one['name'] == 'Synthetic radio')['player']['track']
+                self.assertLess(track['positionMs'], 1000)  # From now on.
+                self.assertIsNone(track['durationMs'])
+        self.setUp()
+        self.engine.pretend('out-kitchen', available=False)
+        self.radio(temporary=True)
+        self.now += 13 * 3600
+        self.assertIsNone(self.radio_is())
+
+    def test_a_temporary_input_that_failed_can_be_read_for_a_minute(self):
+        id = self.ask('allow_address', {'host': '192.168.1.9'})['id']
+        self.radio(temporary=True, source={'url': 'http://192.168.1.9/radio'})
+        self.ask('remove_address', {'id': id})
+        self.assertEqual(self.radio_is(), 'failed')
+        self.now += 59
+        self.assertEqual(self.radio_is(), 'failed')
+        self.now += 2
+        self.assertIsNone(self.radio_is())
+
+    def test_a_crossfade_that_waits_ends_with_a_stop(self):
+        self.apply(play(), {'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic new', 'ref': 'n'})
+        old = self.heard('out-kitchen')[0]
+        new = next(id for id, one in self.state()['inputs'].items() if one['name'] == 'Synthetic new')
+        self.apply({'kind': 'crossfade', 'to': 'out-kitchen', 'out': old, 'in': new, 'ms': 1000})
+        self.room('stop', 'out-kitchen')
+        for one in (old, new):
+            self.ask('transport', {'input': one, 'action': 'play', 'source': {'id': 'tide'}})
+        self.assertEqual(self.heard('out-kitchen'), sorted([old, new]))
 
     def test_each_volume_is_remembered(self):
         self.apply({'kind': 'createGroup', 'name': 'Synthetic floor', 'outputs': ['out-kitchen', 'out-living']})
@@ -791,7 +838,14 @@ class Wire(unittest.TestCase):
     def test_a_wrong_message_ends_the_connection(self):
         self.begin()
         good = {'type': 'request', 'id': 1, 'op': 'router.state', 'body': {}}
-        for bad in ({**good, 'extra': 1}, {**good, 'timeoutMs': 0}, {'type': 'watchAck'}, {'type': 'watchAck', 'sequence': 1, 'x': 1}, {'type': 'later'}):
+        client = self.connect()
+        for id, (bad, code) in enumerate((({**good, 'extra': 1}, 'unknown_field'), ({**good, 'timeoutMs': 0}, 'invalid_request'), ({'type': 'request', 'op': 'router.state'}, 'invalid_request')), 1):
+            client.send({**bad, 'id': id})
+            answer = client.read()
+            self.assertEqual((answer['id'], answer['error']['code']), (id, code))
+        client.send({**good, 'id': 4})
+        self.assertIn('outputs', client.read()['body'])
+        for bad in ({**good, 'id': 0}, {**good, 'id': 'x'}, {'type': 'watchAck'}, {'type': 'watchAck', 'sequence': 1, 'x': 1}, {'type': 'later'}):
             client = self.connect()
             client.send(bad)
             with self.assertRaises((EOFError, OSError, AssertionError), msg=bad):
@@ -807,6 +861,7 @@ class Wire(unittest.TestCase):
         client.send({'type': 'request', 'id': 1, 'op': 'router.apply', 'body': {'changes': [], 'x': 'x' * 9000}})
         self.assertEqual(client.file.read(4), b'\x88\x02' + struct.pack('!H', 1009))
 
+    @unittest.skipUnless(shutil.which('openssl'), 'needs openssl')
     def test_a_silent_connection_holds_up_nobody(self):
         with tempfile.TemporaryDirectory() as folder:
             pem = Path(folder) / 'synthetic.pem'

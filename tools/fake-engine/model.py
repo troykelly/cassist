@@ -204,7 +204,7 @@ class Engine:
                 track = one['player'] and one['player']['track']
                 if one['state'] == 'playing' and track:
                     now = self._position(one)
-                    if now >= LENGTH_MS:
+                    if track['durationMs'] is not None and now >= track['durationMs']:
                         self._step(one, 1, natural=True)
                         if one['temporary'] and one['state'] == 'stopped':
                             ended.append(one['id'])
@@ -231,7 +231,7 @@ class Engine:
     def _begin(self, one, place, position=0):
         songs = one['_songs']
         self.tracks += 1
-        one['player']['track'] = {'trackInstance': self.tracks, 'title': songs[place][2], 'positionMs': position, 'sampleAgeMs': 0, 'durationMs': LENGTH_MS}
+        one['player']['track'] = {'trackInstance': self.tracks, 'title': songs[place][2], 'positionMs': position, 'sampleAgeMs': 0, 'durationMs': None if songs[place][0] == 'url' and one['kind'] != 'announcement' else LENGTH_MS}
         one['player']['queue'] = {'position': place + 1, 'length': len(songs), 'truncated': False}
         one['_since'] = self.clock()
 
@@ -324,15 +324,20 @@ class Engine:
             if out and out['kind'] == 'cast_device':  # One that another app has used is taken only by a person. One that was missing comes back by itself.
                 route['_lost'] = bool(out.get('_other') or route.get('_lost'))
                 route['reason'] = route['reason'] or ('not_taken' if route['_lost'] else None)
-        for one in data['inputs'].values():
-            if one.get('_waits'):  # A stream whose speaker is missing: it plays when the speaker is back, and then from now.
-                if one['state'] != 'playing':
+        for one in list(data['inputs'].values()):
+            if one['kind'] == 'url' and one['state'] == 'playing' and not any(True for _ in self._reaches(data, one['id'])):
+                # Its speaker is missing. It waits, from the tap or from the loss on, and nothing is fetched meanwhile.
+                if any(route['from'] == one['id'] and route['reason'] == 'unreachable' for route in data['routes'].values()):
+                    if self.clock() - one.setdefault('_waits', self.clock()) < WAIT_SECONDS:
+                        continue
                     del one['_waits']
-                elif any(True for _ in self._reaches(data, one['id'])):
-                    del one['_waits']
-                    one['player']['track']['positionMs'], one['_since'] = 0, self.clock()
-                elif self.clock() - one['_waits'] < WAIT_SECONDS:
+                    if one['temporary']:
+                        Batch(self, data, {}, '', '').drop(one['id'])
+                    else:
+                        one['state'], one['reason'] = 'paused', 'no_output'
                     continue
+            elif one.pop('_waits', None) is not None and one['state'] == 'playing':
+                one['player']['track']['positionMs'], one['_since'] = 0, self.clock()  # It is back: from now, not from the tap.
             if one['state'] != 'playing' or one['whenUnheard'] != 'pause' or any(True for _ in self._reaches(data, one['id'])):
                 one.pop('_silent', None)
                 continue
@@ -969,9 +974,8 @@ class Batch:
             route['_lost'] = False
         ends = [self.data['outputs'].get(route['to']) for route in routes]
         one.pop('_waits', None)
-        if ends and 'url' in (one['_source'] or {}) and all(end and not end['available'] and not end.get('_other') for end in ends):
-            one['_waits'] = self.engine.clock()  # Only the address of a stream may wait for a speaker that is merely missing.
-            return
+        if ends and one['kind'] == 'url' and all(end and not end['available'] and not end.get('_other') for end in ends):
+            return  # Only this kind may wait for a speaker that is merely missing.
         if ends and all(end and (end.get('_other') or not end['available']) for end in ends):
             raise Refused('output_in_use' if any(end.get('_other') for end in ends) else 'output_unavailable', 'input', ends[0]['id'])
 
@@ -1016,6 +1020,9 @@ class Batch:
             for route in old:
                 self.touch(route)
             self.end(old)
+            for to in ends:
+                for route in self.to(to):
+                    route.pop('_cross', None)  # A crossfade that still waits does not begin later.
         for to in sorted(ends):
             for route in self.to(to):
                 if route in old:

@@ -81,7 +81,7 @@ class Socket:
             try:
                 self.writer.write(head + data)
                 self.writer.flush()
-            except OSError:  # Also a client that reads nothing for 10 seconds. A part may have left, so it is over.
+            except OSError:  # Also a client that reads nothing for some time. A part may have left, so it is over.
                 self.end()
                 raise
 
@@ -395,7 +395,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         socket, watch, last, open_ones = Socket(self.rfile, self.wfile), None, 0, set()
         socket.connection, socket.client = self.connection, self.client()
-        self.connection.setsockopt(net.SOL_SOCKET, net.SO_SNDTIMEO, struct.pack('ll', SEND_SECONDS, 0))  # So nobody holds up the others.
+        if sys.platform != 'win32':  # There, this option has another form.
+            self.connection.setsockopt(net.SOL_SOCKET, net.SO_SNDTIMEO, struct.pack('ll', SEND_SECONDS, 0))  # So nobody holds up the others.
         socket.send({'type': 'hello', 'version': 1, 'engineInstance': self.engine.instance, 'connectionId': secrets.token_urlsafe(16), 'binding': 'direct_tls', 'maxInFlight': 4})
         socket.browser, client = 'Authorization' not in self.headers, socket.client
         self.server.sockets.add(socket)
@@ -415,8 +416,12 @@ class Handler(BaseHTTPRequestHandler):
                 kind = message.get('type') if isinstance(message, dict) else None
                 form = API['messages'].get(kind) if isinstance(kind, str) and kind in ('request', 'watchAck', 'watchClose') else None
                 known = {**message, 'op': 'router.state'} if kind == 'request' and isinstance(message.get('op'), str) else message
-                if form and schema.problem(form, known, API['defs']):
-                    raise Gone  # The real engine ends such a connection too.
+                if form and (fault := schema.problem(form, known, API['defs'])):
+                    if kind != 'request' or type(message.get('id')) is not int or not last < message['id'] < 2 ** 32:
+                        raise Gone  # The real engine ends such a connection too.
+                    last = message['id']
+                    socket.send({'type': 'error', 'id': last, 'error': Refused(fault[0], fault[1] or None).answer()})
+                    continue
                 if watch and 'seen' in message:
                     watch.acknowledge(message['seen'])
                 if kind == 'watchAck' and watch:

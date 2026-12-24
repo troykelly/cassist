@@ -4,7 +4,7 @@
 
 A made-up Cassist engine for people who write a client: the app, the web page, Home Assistant or another program. It keeps the rules of [the router API](../../api/router/README.md), but it plays nothing and knows no real device. Never use it as a server: it listens on this machine only and accepts any bearer token.
 
-It needs Python and no packages.
+It needs Python and no packages. One of its tests also needs `openssl`, and is left out without it. It was tried on Linux only.
 
 ```sh
 tools/fake-engine/server.py --port 8787 --page FOLDER --world home
@@ -47,7 +47,7 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 - Nothing is ever in `preparing`, and nothing is slow.
 - Not there yet: the setup of Cassist (section 12) and the way for browsers that is being decided.
 
-A wrong message ends the connection, as at the engine; a message of more than 8 KiB does it with 1009. It serves no file or folder whose name begins with a dot.
+A wrong request with a good `id` gets `invalid_request` or `unknown_field`, as at the engine. A wrong `id`, `type`, `watchAck` or `watchClose` ends the connection, and a message of more than 8 KiB does it with 1009. A client that reads nothing holds up the others for up to about 20 seconds. It serves no file or folder whose name begins with a dot.
 
 ## Tests
 
