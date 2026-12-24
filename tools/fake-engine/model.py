@@ -33,6 +33,7 @@ MINUTE = 60_000
 KEEP_SECONDS = 600
 WAY_SECONDS, AGE_MS = 5, 10_000  # So long a request may be on its way, and so old a wish may still be carried out.
 COUNTED = {'play', 'pause', 'resume', 'stop', 'next', 'previous', 'seek', 'cancel_preparing', 'playHere', 'crossfade', 'route', 'unroute', 'setRoutes', 'setGroup', 'remove'}
+QUIET = {'pause', 'stop', 'unroute', 'remove'}
 PAGE, PAGE_SECONDS = 48 * 1024, 30
 SNAPSHOTS = 50  # So far back, only changed fields are sent.
 WAIT_SECONDS = 12 * 3600  # So long the address of a stream waits for a speaker that is missing.
@@ -261,7 +262,7 @@ class Engine:
         if not (book := one.get('_book')):
             return
         file = one['player']['queue']['position']
-        if self._whole(one) - one['_run'] >= 3000 or one['_run'] == one['_first']:
+        if self._whole(one) - one['_run'] >= 3000:
             self.places[book] = file, min(now, CHAPTER_MS), self.clock()
         if file == len(one['_songs']) and now > CHAPTER_MS - 30_000:
             del self.places[book]
@@ -600,7 +601,9 @@ class Engine:
             asked = {name: body.get(name) for name in ('requestId', 'engineInstance', 'ask', 'ageMs')}
             body = {name: value for name, value in body.items() if name not in asked}
             age, key = asked['ageMs'] or 0, (client, asked['requestId'])
-            ask, keep = asked['ask'] or age > AGE_MS, asked['requestId'] and not body.get('check')
+            changes = body.get('changes', [{'kind': operation, **body}])
+            wishes = self._wishes(changes)
+            ask, keep = asked['ask'] or age > AGE_MS and any(kind != 'quiet' for kind, _ in wishes), asked['requestId'] and not body.get('check')
             content, now = json.dumps([operation, body], sort_keys=True), self.clock()
             wished = now - age / 1000
             if keep:
@@ -619,20 +622,16 @@ class Engine:
                     if answer is not None:
                         return {**answer, 'repeated': True}
                 if ask:
-                    self.requests[key] = now, content, None, age
+                    self.requests[key] = now, content, None, max(age, self.requests[key][3] if key in self.requests else 0)
                     raise Refused('not_received')
-            changes = body.get('changes', [{'kind': operation, **body}])
             try:
-                if age and any(when > wished - (WAY_SECONDS if loud and who != client else 0)
-                               for change in changes for loud, things in [self._wishes(change)] for thing in things for who, when in self.last.get(thing, {}).items()):
+                if age and any(when > wished - (WAY_SECONDS if kind == 'loud' and who != client else 0)
+                               for kind, things in wishes if kind != 'quiet' for thing in things for who, when in self.last.get(thing, {}).items()):
                     raise Refused('newer_command')
-                before = [self._wishes(change)[1] for change in changes]
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
-                    made = {change['ref']: one.get('id') for change, one in zip(changes, answer.get('results', [])) if 'ref' in change}
-                    for things, change in zip(before, changes):
-                        for thing in things | self._wishes(change, made)[1]:
-                            self.last.setdefault(thing, {})[client] = wished
+                    for thing in {thing for _, things in [*wishes, *self._wishes(changes)] for thing in things}:
+                        self.last.setdefault(thing, {})[client] = wished
             except Refused as refused:
                 answer = refused
             if keep:
@@ -642,27 +641,43 @@ class Engine:
                 raise answer
             return answer
 
-    def _wishes(self, change, made=None):
-        """(whether it can start sound, what it is a wish about): the rooms and players of a command, or one value of an output or route."""
-        made, action, routes = made or {}, change.get('action', change['kind']), self.data['routes']
-        named = {name: made.get(id[4:]) if isinstance(id, str) and id.startswith('ref:') else id for name, id in change.items()}
-        if action in ('output', 'setVolume'):
-            return False, {('volume', named.get('id') or named.get('output'))}
-        if action in ('setRoute', 'fade'):
-            ends = [route['id'] for route in routes.values() if route['id'] == change.get('route') or (route['from'], route['to']) == (named.get('from'), named.get('to'))]
-            return False, {(name, id) for id in ends for name in ('gain', 'mute') if name in change}
-        if action not in COUNTED:
-            return False, set()
-        found, ends = set(), [routes[change['route']]['to']] if change.get('route') in routes else [named.get(name) for name in ('input', 'output', 'to', 'id', 'from', 'group')]
-        ends = [id for id in ends if isinstance(id, str)] + change.get('add', [])
-        while ends:
-            if (id := ends.pop()) not in found:
-                found.add(id)
-                ends += self.data['groups'][id]['outputs'] if id in self.data['groups'] else [route['to'] for route in routes.values() if route['from'] == id]
-                ends += self.data['outputs'][id]['members'] if id in self.data['outputs'] and isinstance(self.data['outputs'][id]['members'], list) else []
-        for id in [id for id in found if id in self.data['outputs']]:
-            found.update(one['id'] for one in Batch(self, self.data, {}, '', '').sources_of(id) if one['player'])
-        return action not in ('pause', 'stop', 'unroute') and change.get('from') != [], found
+    def _wishes(self, changes):
+        """For each change (kind, things). `loud` can start sound, `value` sets one louder or otherwise, `quiet` is always done.
+        The things are what a newer wish could be about: rooms and players, or one value of a room, a route or a player."""
+        made, wishes = {f"ref:{change['ref']}": change['outputs'] for change in changes if change['kind'] == 'createGroup' and 'ref' in change}, []
+        groups, outputs, routes = self.data['groups'], self.data['outputs'], self.data['routes']
+
+        def rooms(id):
+            return made.get(id) or (groups[id]['outputs'] if id in groups else [id])
+        for change in changes:
+            action = change.get('action', change['kind'])
+            ends = [route for route in routes.values() if route['id'] == change.get('route') or route['from'] == change.get('from') and route['to'] in rooms(change.get('to'))]
+            values, louder = set(), False
+            if action in ('output', 'setVolume') and 'percent' in change:
+                values = {('volume', id) for id in rooms(change.get('id') or change.get('output'))}
+                louder = any((outputs[id]['volume'] or 0) < change['percent'] for _, id in values if id in outputs)
+            elif action in ('repeat', 'shuffle'):
+                values, louder = {(action, change.get('input'))}, True
+            elif action in ('setRoute', 'fade', 'route'):
+                mute = change.get('mute', False if action == 'fade' and 'gain' in change else None)  # A fade to a gain is heard.
+                values = {(name, route['id']) for route in ends for name, one in (('gain', change.get('gain')), ('mute', mute)) if one is not None}
+                louder = mute is False or any(route['gain'] < change.get('gain', -900) for route in ends)
+            if values:
+                wishes.append(('value' if louder else 'quiet', values))
+            if action not in COUNTED or action == 'setGroup' and not set(change.get('outputs', change.get('add', []))) - set(rooms(change['group'])):
+                continue
+            found, open_ones = set(), [route['to'] for route in ends if 'route' in change] + [change[name] for name in ('input', 'output', 'to', 'id', 'from', 'group') if isinstance(change.get(name), str)]
+            open_ones += change.get('outputs', change.get('add', [])) if action == 'setGroup' else []
+            while open_ones:
+                if (id := open_ones.pop()) not in found:
+                    found.add(id)
+                    open_ones += [*rooms(id), *(route['to'] for route in routes.values() if route['from'] == id)]
+                    if id in outputs and isinstance(outputs[id]['members'], list):
+                        open_ones += outputs[id]['members']
+            for id in found & set(outputs):
+                found.update(one['id'] for one in Batch(self, self.data, {}, '', '').sources_of(id) if one['player'])
+            wishes.append(('quiet' if action in QUIET or change.get('from') == [] else 'loud', found))
+        return wishes
 
     def _transport(self, body, client, name):
         change = {'kind': 'transport', **body}
@@ -1089,7 +1104,7 @@ class Batch:
             ms = max(0, ms - 5000)  # After a break, a little of what was heard before.
         self.engine._begin(one, file - 1, ms)
         if book:
-            one['_run'] = one['_first'] = self.engine._whole(one)
+            one['_run'] = self.engine._whole(one)
 
     def take(self, one):
         """Somebody wants to hear it now: look again whether its speakers are free."""
