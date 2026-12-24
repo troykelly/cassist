@@ -12,7 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -228,6 +228,68 @@ class GitHub(github.Api):
 
     def download(self, asset, *, public=False):
         return self.blobs[asset["id"]]
+
+
+STATE = run.STATE
+
+
+def setUpModule():
+    """The other tests here are about an open flow."""
+    opened = patch.object(run, "STATE", run.OPEN)
+    opened.start()
+    unittest.addModuleCleanup(opened.stop)
+
+
+class ClosedTest(unittest.TestCase):
+    """While the flow still belongs to the old player, no step may write anything at GitHub."""
+
+    def step(self, name, **change):
+        """How a step ends, what it says, and everything that it asked of GitHub or Git."""
+        environment = {"GITHUB_SHA": "a" * 64, "GITHUB_REPOSITORY": records.REPOSITORY, "GITHUB_REF": github.MAIN,
+                       "GITHUB_RUN_ATTEMPT": "1", "VERSION": VERSION, "SOURCE": "a" * 64, "REHEARSAL": "false", **change}
+        asked, shown = Mock(), io.StringIO()
+        with patch.dict(os.environ, environment), patch.object(run, "wait_for_checks"), \
+                patch.object(run, "datetime") as clock, patch.object(github, "Api", lambda *args: asked.api), \
+                patch.object(github, "Git", lambda *args: asked.git), redirect_stderr(shown), redirect_stdout(shown), \
+                self.assertRaises(SystemExit) as end:
+            day = Version.parse(VERSION)
+            clock.now.return_value.timetuple.return_value = (day.year, day.month, day.day)
+            run.main([name])
+        return end.exception.code, shown.getvalue(), asked.mock_calls
+
+    def test_the_flow_is_closed(self):
+        self.assertNotEqual(STATE, run.OPEN)
+        self.assertIn("old player", run.CLOSED)
+
+    def test_every_step_refuses_before_it_asks_or_writes_anything(self):
+        # `plan` and `assemble` prepare, `approved` stands before the signing job, `draft` keeps, `publish` publishes.
+        for state in ("closed", None, "", "open", True, 1, " " + run.OPEN):
+            with patch.object(run, "STATE", state):
+                for name in ("plan", "assemble", "draft", "approved", "publish"):
+                    for change in ({}, {"GITHUB_RUN_ATTEMPT": "3"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+                        with self.subTest(state=state, step=name, change=change):
+                            code, text, asked = self.step(name, **change)
+                            self.assertEqual((code, asked), (1, []), text)
+                            self.assertIn(run.CLOSED, text)
+
+    def test_a_missing_state_means_closed(self):
+        with patch.object(run, "STATE", run.OPEN):
+            del run.STATE
+            with self.assertRaisesRegex(Invalid, "releases are closed"):
+                run.require_open()
+            run.STATE = run.OPEN  # For the end of the patch.
+
+    def test_no_other_step_of_the_workflows_writes_a_release(self):
+        """All that GitHub is asked to write goes through the steps above, and the signing job waits for one."""
+        for name in ("release.yml", "release-publish.yml", "release-build.yml"):
+            text = (ROOT / ".github/workflows" / name).read_text()
+            with self.subTest(workflow=name):
+                self.assertNotRegex(text, r"gh (release|api)|git (push|tag)|action-gh-release|create-release")
+        publish = (ROOT / ".github/workflows/release-publish.yml").read_text()
+        self.assertRegex(publish, r"(?s)\n  attest:\n.*?\n    needs: approved\n")
+        prepare = (ROOT / ".github/workflows/release.yml").read_text()
+        for job in ("attest", "draft"):  # Neither runs in a rehearsal.
+            self.assertRegex(prepare, rf"(?s)\n  {job}:\n(?:(?!\n  \w).)*?\n    if: inputs\.rehearsal == false\n")
 
 
 class FlowCase(unittest.TestCase):

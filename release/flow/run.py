@@ -26,6 +26,18 @@ Do this now:
 Until then, users must check each download with the attestation command in the release notes."""
 
 
+# The flow is open only if this is exactly OPEN. Missing, empty or anything else means closed.
+# Change it only when each release test of the old player has a counterpart for the router.
+OPEN = "open: the router has its own release tests"
+STATE = "closed"
+CLOSED = ("releases are closed: this flow builds, tests and describes the old player with a sound card, which "
+          "Cassist will not ship. It opens when the router has its own release tests")
+
+
+def require_open():
+    require(globals().get("STATE") == OPEN, CLOSED)
+
+
 class Blockers(list):
     """A rehearsal collects what would forbid publication. A real run stops at the first."""
 
@@ -224,6 +236,7 @@ def publication(api, row):
 
 def publish(api, git, merge, collect=github.evidence):
     """Publish the approved draft, or confirm that exactly it is public already."""
+    require_open()
     _, entry = github.merged_record(git, merge)
     row = find_release(api, entry["version"])
     require(row is not None, "there is no draft for this record")
@@ -345,6 +358,7 @@ def main(argv=None):
                 "this runs only on main of the original repository")
         if args.step in ("plan", "assemble"):
             blockers = Blockers(environment["REHEARSAL"] != "false")
+            blockers.attempt(require_open)
             version = parse_version(environment["VERSION"])
             # Every job of this run, also a called one, uses GITHUB_SHA. It must be the commit that was meant.
             require(environment["SOURCE"] == commit, "main has moved on, or this is not its full commit. This run would "
@@ -368,6 +382,7 @@ def main(argv=None):
             for reason in dict.fromkeys(blockers):
                 print(f"Would forbid publication: {reason}")
         elif args.step == "draft":
+            require_open()
             files = read_files(args.files)
             files.pop(TEXT)
             data = files.pop(RECORD)
@@ -380,6 +395,7 @@ def main(argv=None):
             make_draft(api, entry, files)
             summary(f"**{BY_WORKFLOW}**\n")
         elif args.step == "approved":
+            require_open()  # Before anything is signed.
             path, entry = github.merged_record(git, commit)
             authority.verify_approval(github.POLICY, github.evidence(api, git, commit))
             github.check_text(api, commit, entry)
