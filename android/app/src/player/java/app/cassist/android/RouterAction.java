@@ -71,14 +71,18 @@ final class RouterAction {
 
     /** What follows from a reply. SEND: the outcome is not certain, so send {@link #body} again after {@link #waitMillis}. */
     Step reply(RouterLink.Reply reply, long nowNanos) {
-        if (reply.outcome() != RouterLink.Outcome.NOT_SENT) left = true;
+        boolean doubt = left; // An earlier try may have arrived.
         refusal = reply.refusal();
+        // The link itself says `rate_limited` without a message. Then nothing left.
+        if (reply.outcome() == RouterLink.Outcome.UNKNOWN || refusal != null && refusal.uncertain()) left = true;
         switch (reply.outcome()) {
             case DONE -> { answer = reply.body(); return Step.DONE; }
             case REFUSED -> {
                 if (refusal.code().equals("not_received")) return Step.NOT_DONE;
                 if (refusal.code().equals("outcome_unknown")) return Step.UNSURE;
-                if (!refusal.uncertain()) return Step.REFUSED;
+                // These two are said before the engine looks for the id, so they tell nothing about an earlier try.
+                if (doubt && refusal.code().equals("forbidden")) return Step.UNSURE;
+                if (!refusal.uncertain() && !(doubt && refusal.code().equals("rate_limited"))) return Step.REFUSED;
             }
             default -> { }
         }

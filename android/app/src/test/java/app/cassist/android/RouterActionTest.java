@@ -55,6 +55,17 @@ public final class RouterActionTest {
         assertEquals(Step.UNSURE, action.reply(refused("outcome_unknown", 0), TAP + SECOND));
     }
 
+    @Test public void aRefusalOfTheRepeatSaysNothingAboutTheFirstTry() {
+        var action = next();
+        action.reply(LOST, TAP + SECOND);
+        assertEquals(Step.SEND, action.reply(refused("rate_limited", 2000), TAP + 2 * SECOND));
+        assertEquals(2000, action.waitMillis());
+        assertEquals(Step.UNSURE, action.reply(refused("forbidden", 0), TAP + 3 * SECOND));
+        assertEquals("the engine looked for the id, and it is new", Step.REFUSED, action.reply(refused("stale_track", 0), TAP + 3 * SECOND));
+        action = next();
+        assertEquals(Step.REFUSED, action.reply(refused("rate_limited", 2000), TAP + SECOND));
+    }
+
     @Test public void whatNeverLeftIsNotStartedLate() {
         var action = next();
         assertEquals(Step.SEND, action.reply(NOT_SENT, TAP + SECOND));
