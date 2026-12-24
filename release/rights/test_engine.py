@@ -47,9 +47,10 @@ class ProductionTargetsTests(unittest.TestCase):
             {"kind": "lib", "name": "cassist_engine", "path": "engine/src/lib.rs"},
             {"kind": "bin", "name": "cassist-engine", "path": "engine/src/main.rs"},
         ])
-        for targets in ([], [lib], [foreground], [lib, foreground, foreground], [lib, foreground, lib],
+        example = dict(foreground, kind=["example"], name="osc", src_path=str(root / "engine/examples/osc.rs"))
+        self.assertEqual(validate(foreground, example, lib), validate(foreground, lib))
+        for targets in ([], [lib], [foreground], [lib, example], [lib, foreground, foreground], [lib, foreground, lib],
                         [lib, foreground, dict(foreground, name="helper")],
-                        [lib, foreground, dict(foreground, kind=["example"])],
                         [lib, foreground, dict(foreground, kind=["custom-build"])],
                         [lib, foreground, dict(lib, kind=["proc-macro"])],
                         [lib, dict(foreground, name="unreviewed")],
