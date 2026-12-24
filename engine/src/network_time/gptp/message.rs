@@ -24,13 +24,38 @@ pub(super) enum Body {
         /// Counts the jumps of the grandmaster's time.
         jumps: u16,
     },
+    Announce(Announce),
     /// How far is it to you?
     Question,
     /// When the question arrived, by the clock of the neighbour.
-    Answer { arrived: i128, to: Port },
+    Answer {
+        arrived: i128,
+        to: Port,
+    },
     /// When the answer left, by the same clock.
-    AnswerFollowUp { left: i128, to: Port },
+    AnswerFollowUp {
+        left: i128,
+        to: Port,
+    },
 }
+
+/// What the neighbour says about the grandmaster.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Announce {
+    pub(super) grandmaster: [u8; 8],
+    pub(super) utc_offset: Option<i16>,
+    pub(super) is_tai: bool,
+    pub(super) time_traceable: bool,
+    pub(super) frequency_traceable: bool,
+    pub(super) accuracy: u8,
+    pub(super) steps: u16,
+    /// The clocks that the message passed. Those beyond the first ones are only counted.
+    pub(super) path: [[u8; 8]; MOST_PATH],
+    pub(super) path_length: usize,
+}
+
+/// More switches in a row than any network for sound has.
+pub(super) const MOST_PATH: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Message {
@@ -76,6 +101,37 @@ fn grandmaster(mut rest: &[u8]) -> Option<(i32, u16)> {
     }
 }
 
+fn announce(bytes: &[u8]) -> Option<Announce> {
+    let more = *bytes.get(7)?;
+    let mut path = [[0; 8]; MOST_PATH];
+    let mut path_length = 0;
+    let mut rest = bytes.get(64..)?;
+    while let (Some(kind), Some(length)) = (array(rest, 0), array(rest, 2)) {
+        let length = usize::from(u16::from_be_bytes(length));
+        let value = rest.get(4..4 + length)?;
+        if kind == [0, 8] {
+            let clocks = value.as_chunks::<8>().0;
+            path_length = clocks.len();
+            for (to, clock) in path.iter_mut().zip(clocks) {
+                *to = *clock;
+            }
+        }
+        rest = &rest[4 + length..];
+    }
+    let offset = array(bytes, 44).map(i16::from_be_bytes)?;
+    Some(Announce {
+        grandmaster: array(bytes, 53)?,
+        utc_offset: (more & 4 != 0).then_some(offset),
+        is_tai: more & 8 != 0,
+        time_traceable: more & 0x10 != 0,
+        frequency_traceable: more & 0x20 != 0,
+        accuracy: *bytes.get(49)?,
+        steps: array(bytes, 61).map(u16::from_be_bytes)?,
+        path,
+        path_length,
+    })
+}
+
 impl Message {
     /// `bytes` begin after the Ethernet header, and can have padding behind them. `None` for
     /// another protocol or kind, and for a damaged message.
@@ -110,6 +166,7 @@ impl Message {
                 left: time(bytes, HEADER)?,
                 to: port(bytes, 44)?,
             },
+            11 => Body::Announce(announce(bytes)?),
             _ => return None,
         };
         Some(Self {
@@ -156,6 +213,48 @@ pub(super) fn answer(from: Port, asked: &Message, arrived: u64) -> PeerMessage {
 /// `left` is when the answer went out, by the same clock.
 pub(super) fn answer_follow_up(from: Port, asked: &Message, left: u64) -> PeerMessage {
     put(peer(10, 0, 0x7f, from, asked.sequence), left, asked.from)
+}
+
+/// Messages as a switch sends them.
+#[cfg(test)]
+pub(super) mod made_up {
+    use super::*;
+
+    pub(in super::super) fn sync(from: Port, sequence: u16) -> Vec<u8> {
+        let mut bytes = peer(0, 2, -3, from, sequence)[..44].to_vec();
+        bytes[3] = 44;
+        bytes
+    }
+
+    pub(in super::super) fn follow_up(
+        from: Port,
+        sequence: u16,
+        time: u64,
+        correction: i64,
+        (rate, jumps): (i32, u16),
+    ) -> Vec<u8> {
+        let mut bytes = put(peer(8, 0, -3, from, sequence), time, from)[..44].to_vec();
+        bytes[3] = 76;
+        bytes[8..16].copy_from_slice(&(correction << 16).to_be_bytes());
+        bytes.extend_from_slice(&[0, 3, 0, 28, 0, 0x80, 0xc2, 0, 0, 1]);
+        bytes.extend_from_slice(&rate.to_be_bytes());
+        bytes.extend_from_slice(&jumps.to_be_bytes());
+        bytes.extend_from_slice(&[0; 16]);
+        bytes
+    }
+
+    pub(in super::super) fn announce(from: Port, grandmaster: u8, path: &[[u8; 8]]) -> Vec<u8> {
+        let mut bytes = peer(11, 0, 0, from, 1)[..34].to_vec();
+        bytes[7] = 0x3c;
+        bytes.extend_from_slice(&[0; 10]);
+        bytes.extend_from_slice(&37_i16.to_be_bytes());
+        bytes.extend_from_slice(&[0, 248, 6, 0x21, 0x4e, 0x5d, 248]);
+        bytes.extend_from_slice(&[grandmaster; 8]);
+        bytes.extend_from_slice(&[0, path.len() as u8, 0x20, 0, 8, 0, 8 * path.len() as u8]);
+        bytes.extend_from_slice(&path.concat());
+        bytes[3] = bytes.len() as u8;
+        bytes
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +329,27 @@ mod tests {
         let mut bytes = follow_up(&[]);
         bytes[2..4].copy_from_slice(&44_u16.to_be_bytes());
         assert_eq!(Message::read(&bytes), None);
+    }
+
+    #[test]
+    fn an_announcement_gives_the_grandmaster_and_its_way() {
+        let bytes = made_up::announce(TWO, 0xa0, &[[0xa0; 8], TWO.clock]);
+        let Body::Announce(found) = Message::read(&bytes).unwrap().body else {
+            panic!("announce")
+        };
+        assert_eq!((found.grandmaster, found.steps), ([0xa0; 8], 2));
+        assert_eq!((found.utc_offset, found.accuracy), (Some(37), 0x21));
+        assert!(found.is_tai && found.time_traceable && found.frequency_traceable);
+        assert_eq!(
+            (found.path_length, &found.path[..2]),
+            (2, &[[0xa0; 8], TWO.clock][..])
+        );
+        // Longer than there is room for.
+        let bytes = made_up::announce(TWO, 0xa0, &[[4; 8]; MOST_PATH + 3]);
+        let Body::Announce(found) = Message::read(&bytes).unwrap().body else {
+            panic!("announce")
+        };
+        assert_eq!(found.path_length, MOST_PATH + 3);
     }
 
     #[test]

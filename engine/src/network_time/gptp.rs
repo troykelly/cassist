@@ -7,5 +7,7 @@
 
 #![allow(dead_code, reason = "the sockets are not built yet")]
 
+mod follower;
+mod line;
 mod message;
 mod peer;
