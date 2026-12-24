@@ -137,6 +137,81 @@ class Rules(unittest.TestCase):
         self.apply({'kind': 'setGroup', 'group': group, 'take': ['out-living']})
         self.assertEqual((self.heard('out-living'), len(self.heard('out-kitchen'))), ([], 1))
 
+    def room(self, action, output, **more):
+        return self.ask('transport', {'action': action, 'output': output, **more})
+
+    def test_stop_and_pause_by_room(self):
+        self.assertEqual(self.room('stop', 'out-kitchen'), {'changed': False})
+        self.assertEqual(self.room('pause', 'out-kitchen'), {'changed': False})
+        self.apply({'kind': 'createGroup', 'name': 'Synthetic floor', 'outputs': ['out-kitchen', 'out-living']})
+        group = next(iter(self.state()['groups']))
+        self.apply(play(group))
+        player = lambda: next(one for one in self.state()['inputs'].values() if one['kind'] == 'player')
+        self.assertEqual(self.room('pause', 'out-kitchen'), {})
+        self.assertEqual(player()['state'], 'paused')
+        self.assertEqual(self.room('pause', group), {'changed': False})
+        self.assertEqual(self.room('stop', group), {})
+        self.assertEqual(player()['state'], 'stopped')
+        self.assertEqual(self.heard('out-kitchen'), [player()['id']])  # It keeps its route.
+        self.assertEqual(self.room('stop', group), {'changed': False})
+        self.assertEqual(self.ask('log', {})['entries'][0]['changes'], [{'kind': 'transport', 'id': player()['id'], 'from': None, 'to': None}])
+        for wrong in ('nowhere', player()['id']):
+            self.assertEqual(self.room('stop', wrong)['code'], 'not_found')
+
+    def test_live_sound_by_room(self):
+        line = next(id for id, one in self.state()['inputs'].items() if not one['player'])
+        self.apply({'kind': 'route', 'from': line, 'to': 'out-kitchen'}, {'kind': 'route', 'from': line, 'to': 'out-living'})
+        self.assertEqual(self.room('pause', 'out-kitchen')['code'], 'unsupported')
+        self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic player', 'ref': 'p'}, {'kind': 'route', 'from': 'ref:p', 'to': 'out-kitchen', 'ifBusy': 'mix'},
+                   {'kind': 'transport', 'input': 'ref:p', 'action': 'play', 'source': {'id': 'tide'}})
+        self.assertEqual(self.room('pause', 'out-kitchen')['warning']['code'], 'live_goes_on')
+        self.assertEqual(self.room('stop', 'out-kitchen'), {})
+        self.assertNotIn(line, self.heard('out-kitchen'))
+        self.assertEqual(self.heard('out-living'), [line])
+
+    def test_a_bus_alone_is_no_live_sound(self):
+        self.apply({'kind': 'createBus', 'name': 'Synthetic mix', 'ref': 'b'}, {'kind': 'route', 'from': 'ref:b', 'to': 'out-kitchen'})
+        bus = next(iter(self.state()['buses']))
+        self.assertEqual(self.room('pause', 'out-kitchen'), {'changed': False})
+        self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic player', 'ref': 'p'}, {'kind': 'route', 'from': 'ref:p', 'to': bus},
+                   {'kind': 'transport', 'input': 'ref:p', 'action': 'play', 'source': {'id': 'tide'}})
+        self.assertEqual(self.room('pause', 'out-kitchen'), {})
+        self.assertEqual([one['state'] for one in self.state()['inputs'].values() if one['name'] == 'Synthetic player'], ['paused'])
+        self.assertEqual(self.room('stop', 'out-kitchen'), {})
+        self.assertEqual(self.heard('out-kitchen'), [])
+
+    def test_stop_in_a_fade_leaves_the_louder_end(self):
+        self.engine.real_fades = True
+        self.apply(play())
+        route = next(iter(self.state()['routes'].values()))
+        self.apply({'kind': 'fade', 'route': route['id'], 'mute': True, 'ms': 60000})
+        self.now += 55
+        self.room('stop', 'out-kitchen')
+        after = self.state()['routes'][route['id']]
+        self.assertEqual((after['gain'], after['mute'], after['fade']), (0, False, None))
+
+    def test_only_the_new_side_of_a_crossfade_is_paused(self):
+        self.engine.real_fades = True
+        self.apply(play())
+        old = self.heard('out-kitchen')[0]
+        self.apply({'kind': 'createInput', 'inputKind': 'player', 'name': 'Synthetic new', 'ref': 'n'},
+                   {'kind': 'crossfade', 'to': 'out-kitchen', 'out': old, 'in': 'ref:n', 'ms': 60000}, {'kind': 'transport', 'input': 'ref:n', 'action': 'play', 'source': {'id': 'tide'}})
+        new = next(one for one in self.heard('out-kitchen') if one != old)
+        self.now += 5
+        self.room('pause', 'out-kitchen')
+        self.assertEqual([self.state()['inputs'][one]['state'] for one in (old, new)], ['playing', 'paused'])
+        self.room('stop', 'out-kitchen')
+        self.assertEqual(self.state()['inputs'][new]['state'], 'stopped')
+        self.assertEqual(self.heard('out-kitchen'), [new])
+
+    def test_a_google_group(self):
+        line = next(id for id, one in self.state()['inputs'].items() if not one['player'])
+        for members, warning in ((['out-living', 'out-garden'], 'whole_group'), ('unknown', 'may_still_play')):
+            self.engine.data['outputs']['out-kitchen']['members'] = members
+            self.apply({'kind': 'route', 'from': line, 'to': 'out-kitchen'})
+            self.assertEqual(self.room('stop', 'out-living')['warning']['code'], warning)
+            self.assertEqual(self.heard('out-kitchen'), [] if warning == 'whole_group' else [line])
+
     def test_somebody_else_uses_the_speaker(self):
         self.engine.pretend('out-kitchen', other_app=True)
         self.assertEqual(self.apply(play())['code'], 'output_in_use')

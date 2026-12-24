@@ -38,7 +38,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/remove-sessions` | `{}` | Every paired browser is removed and cut. |
 | `/fake/restart` | `{}` | The engine starts again: players are stopped, live lines go on. |
 
-To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. A crossfade begins when the new sound plays; until then, the old one stays.
+To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. A crossfade begins when the new sound plays; until then, the old one stays. Pause and Stop by room follow the table in section 3 of the API text; nothing is slow here, so there is never a waiting `play`.
 
 ## Tests
 

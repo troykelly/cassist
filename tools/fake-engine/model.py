@@ -515,7 +515,7 @@ class Engine:
     def _transport(self, body, client, name):
         change = {'kind': 'transport', **{k: v for k, v in body.items() if k not in ('requestId', 'engineInstance', 'ask')}}
         answer = self._run([change], client, name, 'transport')
-        return done(answer.get('changed', True))
+        return short({'changed': answer.get('changed', True), 'warning': answer['results'][0].get('warning')})
 
     def _output(self, body, client, name):
         if 'correctionMs' in body:
@@ -552,7 +552,7 @@ class Engine:
                 self._settle(new)
                 results.append({'changed': new != before, 'id': id, 'warning': warning})
                 ends = change.get('from'), change.get('to') or change.get('output')
-                seen.append({'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}})
+                seen += batch.touched or [{'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}}]
         except Refused:
             self.number, self.tracks, self.made_for = keep
             raise
@@ -642,6 +642,7 @@ class Batch:
 
     def __init__(self, engine, data, refs, client, name):
         self.engine, self.data, self.refs, self.client, self.name = engine, data, refs, client, name
+        self.touched = []  # For the history: each player and route that a stop or pause by room touched.
 
     def id(self, id):
         return self.refs.get(id[4:]) if id.startswith('ref:') else id
@@ -958,7 +959,63 @@ class Batch:
             route['_cross'] = {'out': old['id'], 'in': (route['gain'], change['ms'], change.get('curve', 'equal_power'), None if there else (None,))}
         return None if to['id'] in self.data['groups'] else id
 
+    def room(self, change):
+        """pause and stop by room: what goes to these outputs, also through buses and Google groups."""
+        stop, rooms = change['action'] == 'stop', set(self.outputs(self.find(change, 'output', 'outputs', 'groups')))
+        members = {id: one['members'] for id, one in self.data['outputs'].items() if one['members'] not in (None, 'unknown')}
+        whole = {id for id, inside in members.items() if id not in rooms and rooms & set(inside)}
+        ends = rooms | whole | {one for id in rooms for one in members.get(id, ())}
+        players, live, warnings = [], False, []
+        for to in sorted(ends):
+            for route in self.to(to):
+                if route['fade'] and route['_fade']['end']:  # The out side of a crossfade: nobody chose it any more.
+                    if stop:
+                        self.touch(route)
+                        self.end([route])
+                    continue
+                sources = self.sources(route['from'])
+                live = live or any(not one['player'] for one in sources)
+                players += [one for one in sources if one['player'] and one['kind'] != 'announcement' and one not in players]
+                direct = self.data['inputs'].get(route['from'])
+                if stop and direct and direct['player'] and direct['kind'] != 'announcement':
+                    if route['fade']:  # The louder end of the fade, so that the next music is not nearly silent.
+                        fade = route['_fade']
+                        self.touch(route)
+                        self.still(route)
+                        route['gain'] = max(one for one in (fade['from'], fade['to'], -900) if one is not None)
+                elif stop:
+                    self.touch(route)
+                    self.end([route])
+                    if to in whole:
+                        warnings.append('whole_group')
+                    for one in sources:
+                        if one['kind'] == 'announcement' and not any(other['from'] == one['id'] for other in self.data['routes'].values()):
+                            self.drop(one['id'])
+        players = [one for one in players if one['state'] != 'stopped']
+        if not stop and live:
+            if not players:
+                raise Refused('unsupported', 'output', self.id(change['output']))
+            warnings.append('live_goes_on')
+        for one in players:
+            if stop or one['state'] == 'playing':
+                self.touched.append({'kind': 'transport', 'id': one['id'], 'from': None, 'to': None})
+                self.transport({'input': one['id'], 'action': change['action']})
+        if any(one['members'] == 'unknown' and id not in rooms and any(self.engine._sounds(self.data, route) for route in self.to(id)) for id, one in self.data['outputs'].items()):
+            warnings.insert(0, 'may_still_play')
+        return None, {'code': warnings[0], 'message': API['warnings'][warnings[0]]} if warnings else None
+
+    def touch(self, route):
+        self.touched.append({'kind': 'route', **{key: route[key] for key in ('id', 'from', 'to')}})
+
+    def sources(self, id):
+        """The inputs behind an input or a bus."""
+        if id in self.data['inputs']:
+            return [self.data['inputs'][id]]
+        return [one for route in self.to(id) if not (route['fade'] and route['_fade']['end']) for one in self.sources(route['from'])]
+
     def transport(self, change):
+        if 'output' in change:
+            return self.room(change)
         one, action = self.find(change, 'input', 'inputs'), change['action']
         if not one['player']:
             raise Refused('unsupported', 'action', one['id'])
