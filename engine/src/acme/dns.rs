@@ -159,6 +159,10 @@ impl Dns {
         let questions = servers.iter().map(|server| async move {
             let answer = exchange(*server, at, Rtype::TXT, false).await?;
             let answer = answer.read();
+            // A resolver on the way may answer from its memory, which can be old.
+            if !answer.header().aa() {
+                return None;
+            }
             let code = answer.header().rcode();
             // Any other one, such as a refusal, says nothing about the record.
             if code != Rcode::NOERROR && code != Rcode::NXDOMAIN {

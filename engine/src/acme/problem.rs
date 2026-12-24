@@ -10,6 +10,7 @@ pub(super) enum Code {
     TokenRefused,
     ZoneNotFound,
     NameInUse,
+    NoPrivateAddress,
     ProviderFailed,
     DnsSlow,
     CheckFailed,
@@ -31,12 +32,13 @@ pub struct Problem {
     pub next: &'static str,
 }
 
-const ALL: [Code; 16] = [
+const ALL: [Code; 17] = [
     Code::ClockWrong,
     Code::NoInternet,
     Code::TokenRefused,
     Code::ZoneNotFound,
     Code::NameInUse,
+    Code::NoPrivateAddress,
     Code::ProviderFailed,
     Code::DnsSlow,
     Code::CheckFailed,
@@ -59,13 +61,13 @@ impl Code {
         let (code, message, next) = match self {
             Self::ClockWrong => (
                 "clock_wrong",
-                "The clock of the music computer is wrong.",
+                "The clock of the computer that plays is wrong.",
                 "Correct the date and time there. Cassist then goes on by itself.",
             ),
             Self::NoInternet => (
                 "no_internet",
                 "Cassist could not reach a server that it needs on the internet.",
-                "Check the internet connection of the music computer. Cassist tries again by itself.",
+                "Check the internet connection of the computer that plays. Cassist tries again by itself.",
             ),
             Self::TokenRefused => (
                 "token_refused",
@@ -81,6 +83,11 @@ impl Code {
                 "name_in_use",
                 "This name already leads to another address, which Cassist did not set.",
                 "Choose another name, or delete that entry at the DNS provider.",
+            ),
+            Self::NoPrivateAddress => (
+                "no_private_address",
+                "This computer has no private address, so none was written into the DNS.",
+                "Enter the address for this name yourself, in your router or at the DNS provider.",
             ),
             Self::ProviderFailed => (
                 "provider_failed",
@@ -103,7 +110,7 @@ impl Code {
                 "Choose the proof by DNS, which needs no open port.",
             ),
             Self::RateLimited => (
-                "rate_limited",
+                "asked_to_wait",
                 "The certificate authority or the DNS provider asks to wait.",
                 "Nothing to do. Cassist tries again at the time shown.",
             ),
@@ -129,7 +136,7 @@ impl Code {
             ),
             Self::NotSaved => (
                 "not_saved",
-                "The music computer could not save this.",
+                "The computer that plays could not save this.",
                 "Check that its disk is not full.",
             ),
             Self::SettingsLost => (

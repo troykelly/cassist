@@ -15,14 +15,16 @@ pub(super) const EARLIEST_CLOCK: u64 = 1_767_225_600;
 pub(super) const LONGEST_WAIT: u64 = 8 * DAY;
 
 /// The advice of Let's Encrypt: 1, 10 and 100 minutes, then once a day. Up to a quarter
-/// more, so that many engines that failed together do not come back together.
-pub(super) fn pause(failures: u32, random: u8) -> u64 {
+/// more, so that many engines that failed together do not come back together. For a
+/// certificate that lives only days, at most a twentieth of its life.
+pub(super) fn pause(failures: u32, random: u8, life: Option<u64>) -> u64 {
     let base = match failures {
         0 | 1 => MINUTE,
         2 => 10 * MINUTE,
         3 => 100 * MINUTE,
         _ => DAY,
     };
+    let base = life.map_or(base, |life| base.min((life / 20).max(MINUTE)));
     base + base * u64::from(random) / (4 * 256)
 }
 
@@ -229,9 +231,12 @@ mod tests {
     #[test]
     fn waits_longer_after_each_failure() {
         for (failures, base) in [(1, 60), (2, 600), (3, 6000), (4, DAY), (900, DAY)] {
-            assert_eq!(pause(failures, 0), base);
-            assert!((base..=base + base / 4).contains(&pause(failures, 255)));
+            assert_eq!(pause(failures, 0, None), base);
+            assert_eq!(pause(failures, 0, Some(90 * DAY)), base);
+            assert!((base..=base + base / 4).contains(&pause(failures, 255, None)));
         }
+        assert_eq!(pause(4, 0, Some(DAY)), DAY / 20);
+        assert_eq!(pause(4, 0, Some(0)), MINUTE);
     }
 
     #[test]

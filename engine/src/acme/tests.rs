@@ -139,7 +139,7 @@ fn gets_a_certificate_keeps_it_and_cleans_up() {
         worker.look().await;
         let view = worker.describe();
         assert_eq!((view.state, view.problem), ("active", None));
-        assert_eq!(view.last_renewal, Some(NOW));
+        assert_eq!(view.last_renewal, Some(NOW * 1000));
         assert_eq!(view.secrets, ["token"]);
         assert!(!view.cleaning_up);
         assert!(home.servers.lock().records.is_empty());
@@ -212,7 +212,7 @@ fn asks_the_authority_when_to_renew_but_not_all_the_time() {
             worker.look().await;
         }
         assert_eq!(home.servers.count("GET /ari"), asked);
-        let renewal = worker.describe().next_renewal.unwrap();
+        let renewal = worker.describe().next_renewal.unwrap() / 1000;
         assert!((NOW + 20 * DAY..=NOW + 21 * DAY).contains(&renewal));
         home.wait(renewal - NOW - DAY - HOUR);
         worker.look().await;
@@ -344,8 +344,8 @@ fn leaves_a_server_alone_for_as_long_as_it_asks() {
             worker.set(home.request()).unwrap();
             home.servers.say(route, answer);
             worker.look().await;
-            assert_eq!(code(&worker), Some("rate_limited"), "{route}");
-            let next = worker.describe().next_try.unwrap();
+            assert_eq!(code(&worker), Some("asked_to_wait"), "{route}");
+            let next = worker.describe().next_try.unwrap() / 1000;
             assert!((NOW + wait..=NOW + wait + 60).contains(&next), "{route}");
             let asked = home.servers.count("");
             home.wait(wait - 1);
@@ -503,7 +503,7 @@ fn survives_hostile_answers() {
             assert!(!view.contains("SECRET") && !view.contains(TOKEN), "{what}");
             home.servers.lock().canned.clear();
             // An order that leads nowhere is given up, but not at once.
-            for _ in 0..4 {
+            for _ in 0..5 {
                 home.wait(DAY + DAY / 4);
                 worker.look().await;
             }
@@ -686,6 +686,86 @@ fn proves_the_name_over_http_if_the_owner_wants_that() {
     });
 }
 
+/// An authority at home can give certificates for a day.
+#[test]
+fn an_order_whose_certificate_has_ended_is_given_up() {
+    block_on(async {
+        let home = Home::new();
+        home.servers.lock().life = DAY;
+        let mut worker = home.worker();
+        worker.set(home.request()).unwrap();
+        // The power fails when the certificate should be stored.
+        home.servers.say("POST /cert", plain(500, ""));
+        worker.look().await;
+        assert_eq!(state(&worker), "failed");
+        drop(worker);
+        home.wait(3 * DAY);
+        let mut worker = home.worker();
+        for _ in 0..4 {
+            worker.look().await;
+            home.wait(2 * DAY);
+        }
+        worker.look().await;
+        assert_eq!(state(&worker), "active", "{:?}", code(&worker));
+        // With a short life, a failure is not followed by a pause of a day.
+        home.wait(20 * HOUR);
+        for _ in 0..5 {
+            home.servers.say("GET /dir", plain(500, ""));
+            home.servers.say("GET /dir", plain(500, ""));
+            worker.look().await;
+            let next = worker.describe().next_try.unwrap() / 1000;
+            let now = home.clock.load(Ordering::SeqCst);
+            assert!(next - now <= 2 * HOUR, "{}", next - now);
+            home.servers.lock().canned.clear();
+            home.wait(next - now);
+        }
+    });
+}
+
+#[test]
+fn a_resolver_in_the_way_does_not_count_as_the_responsible_server() {
+    block_on(async {
+        let home = Home::new();
+        {
+            let mut servers = home.servers.lock();
+            servers.dns_is_in_the_way = true;
+            // It would go on saying "no such name" for longer than we wait.
+            servers.dns_lags = usize::MAX;
+        }
+        home.ready().await;
+    });
+}
+
+#[test]
+fn a_cname_for_all_names_does_not_lead_the_proof_away() {
+    block_on(async {
+        let home = Home::new();
+        home.servers.lock().wildcard = Some("home.dynamic.example.net");
+        home.ready().await;
+        // The token must be for the zone where it is written, all the same.
+        let home = Home::new();
+        home.servers.lock().wildcard = Some("home.dynamic.example.net");
+        home.servers.lock().zones = vec!["example.org"];
+        let mut worker = home.worker();
+        worker.set(home.request()).unwrap();
+        worker.look().await;
+        assert_eq!(code(&worker), Some("zone_not_found"));
+    });
+}
+
+#[test]
+fn never_keeps_or_shows_a_key_that_came_with_a_root() {
+    let home = Home::new();
+    let mut worker = home.worker();
+    let mut request = home.request();
+    let key = pem("PRIVATE KEY", b"synthetic private key");
+    let root = home.servers.root.clone();
+    request.root = Some(format!("{key}{root}{key}"));
+    worker.set(request).unwrap();
+    assert_eq!(worker.describe().root, Some(root));
+    assert!(!home.file().contains("PRIVATE"));
+}
+
 fn addresses(home: &Home) -> Vec<(String, String)> {
     let servers = home.servers.lock();
     let records = servers.records.iter();
@@ -765,12 +845,192 @@ fn keeps_the_address_of_the_name_right_and_touches_no_other() {
     });
 }
 
+/// A worker that wrote the address already.
+async fn with_address(home: &Home) -> Worker {
+    let mut worker = home.worker();
+    worker.set(with_record(home)).unwrap();
+    worker.look().await;
+    assert_eq!(addresses(home).len(), 1);
+    worker
+}
+
+fn with_record(home: &Home) -> Request {
+    Request {
+        write_address: true,
+        ..home.request()
+    }
+}
+
+#[test]
+fn a_removal_that_fails_does_not_take_the_record_away_later() {
+    block_on(async {
+        let home = Home::new();
+        let mut worker = with_address(&home).await;
+        // Off and on again, and the removal in between fails.
+        worker.set(home.request()).unwrap();
+        home.servers.say("DELETE", plain(500, ""));
+        worker.look().await;
+        assert!(worker.describe().cleaning_up);
+        worker.set(with_record(&home)).unwrap();
+        for _ in 0..4 {
+            home.wait(DAY);
+            worker.look().await;
+        }
+        assert_eq!(addresses(&home).len(), 1);
+        assert!(!worker.describe().cleaning_up);
+        // It is still ours.
+        worker.remove().unwrap();
+        worker.look().await;
+        assert!(addresses(&home).is_empty());
+
+        // The same with an address that comes back.
+        let home = Home::new();
+        let mut worker = with_address(&home).await;
+        home.servers.say("DELETE", plain(500, ""));
+        worker.address = "192.168.1.33".parse().unwrap();
+        worker.look().await;
+        worker.look().await;
+        assert_eq!(addresses(&home).len(), 2);
+        worker.address = ADDRESS.into();
+        for _ in 0..4 {
+            home.wait(DAY);
+            worker.look().await;
+        }
+        let expected = ("A".to_owned(), "192.168.1.20".to_owned());
+        assert_eq!(addresses(&home), [expected]);
+    });
+}
+
+#[test]
+fn says_which_records_it_had_to_leave_behind() {
+    block_on(async {
+        // The token was revoked: no later try could work.
+        let home = Home::new();
+        let mut worker = with_address(&home).await;
+        worker.remove().unwrap();
+        home.servers.say("GET /cf/zones", problem(403, "", ""));
+        worker.look().await;
+        let view = worker.describe();
+        assert_eq!((view.state, view.cleaning_up), ("self_made", false));
+        let [left] = view.left_behind.as_slice() else {
+            panic!("{view:?}");
+        };
+        assert_eq!((left.kind, left.value.as_str()), ("A", "192.168.1.20"));
+        assert_eq!(
+            (left.name.as_str(), left.provider.as_str()),
+            (NAME, "cloudflare")
+        );
+        assert!(!home.file().contains(TOKEN));
+        // It stays until the owner says so, whatever else he does.
+        worker.set(home.request()).unwrap();
+        worker.look().await;
+        worker.remove().unwrap();
+        worker.look().await;
+        assert_eq!(worker.describe().left_behind.len(), 1);
+        assert_eq!(worker.dismiss("nonsense").unwrap_err().code, "not_found");
+        let id = left.id.clone().unwrap();
+        worker.dismiss(&id).unwrap();
+        assert!(worker.describe().left_behind.is_empty());
+        assert_eq!(addresses(&home).len(), 1, "only the note is gone");
+
+        // A new token helps the records that wait with the old one.
+        let home = Home::new();
+        let mut worker = with_address(&home).await;
+        home.servers.say("DELETE", plain(500, ""));
+        worker.set(home.request()).unwrap();
+        worker.look().await;
+        let old = Hidden::from("revoked".to_owned());
+        worker.stored.leftovers[0]
+            .values
+            .insert("token".into(), old);
+        home.wait(HOUR);
+        worker.look().await;
+        assert!(addresses(&home).is_empty());
+        assert!(worker.describe().left_behind.is_empty());
+
+        // An outage, however long, is no reason to give up. A refusal is, in the end.
+        let home = Home::new();
+        let mut worker = with_address(&home).await;
+        worker.remove().unwrap();
+        home.servers.is_dead.store(true, Ordering::SeqCst);
+        for _ in 0..20 {
+            home.wait(2 * DAY);
+            worker.look().await;
+        }
+        assert!(worker.describe().cleaning_up);
+        // The pauses count also without a name.
+        assert!(worker.next(home.clock.load(Ordering::SeqCst)).is_some());
+        home.servers.is_dead.store(false, Ordering::SeqCst);
+        for _ in 0..6 {
+            home.servers.say("DELETE", plain(500, ""));
+            home.wait(2 * DAY);
+            worker.look().await;
+        }
+        assert_eq!(worker.describe().left_behind.len(), 1);
+        assert!(!worker.describe().cleaning_up);
+    });
+}
+
+#[test]
+fn writes_only_private_addresses_and_says_so_before() {
+    block_on(async {
+        for (address, shown) in [
+            ("192.168.1.20", true),
+            ("10.1.2.3", true),
+            ("fd12::1", true),
+            ("203.0.113.9", false),
+            ("100.64.0.1", false),
+            ("169.254.1.1", false),
+            ("2001:db8::1", false),
+            ("fe80::1", false),
+        ] {
+            let home = Home::new();
+            let mut parts = home.parts();
+            parts.address = address.parse().unwrap();
+            let mut worker = Worker::open(parts, home.world());
+            let before = worker.describe().address;
+            assert_eq!(before.as_deref(), shown.then_some(address));
+            worker.set(with_record(&home)).unwrap();
+            worker.look().await;
+            let view = worker.describe();
+            assert_eq!(view.state, "active");
+            assert_eq!(addresses(&home).len(), usize::from(shown), "{address}");
+            let problem = view.address_problem.map(|problem| problem.code);
+            assert_eq!(problem, (!shown).then_some("no_private_address"));
+        }
+    });
+}
+
+#[test]
+fn a_record_that_the_owner_changed_is_his() {
+    block_on(async {
+        let home = Home::new();
+        let mut worker = with_address(&home).await;
+        // He deleted ours and made the same again, so it has another number.
+        home.servers.lock().records[0].id = "theirs".into();
+        worker.remove().unwrap();
+        worker.look().await;
+        assert_eq!(addresses(&home).len(), 1);
+        assert!(!worker.describe().cleaning_up);
+        // What is in the way is shown.
+        home.servers.lock().records[0].content = "203.0.113.9".into();
+        worker.set(with_record(&home)).unwrap();
+        worker.look().await;
+        let conflict = worker.describe().conflict.unwrap();
+        assert_eq!(
+            (conflict.kind, conflict.value.as_str()),
+            ("A", "203.0.113.9")
+        );
+        assert_eq!(addresses(&home).len(), 1);
+    });
+}
+
 #[test]
 fn checks_what_the_owner_enters() {
     let home = Home::new();
     let mut worker = home.worker();
     type Change = fn(&mut Request);
-    let cases: [(Change, &str); 14] = [
+    let cases: [(Change, &str); 15] = [
         (|r| r.agree_terms = false, "terms_not_agreed"),
         (|r| r.name = "cassist".into(), "name_invalid"),
         (|r| r.name = "192.168.1.20".into(), "name_invalid"),
@@ -806,6 +1066,7 @@ fn checks_what_the_owner_enters() {
             "directory_invalid",
         ),
         (|r| r.root = Some("nonsense".into()), "root_invalid"),
+        (|r| r.root = Some(" ".repeat(5000) + "x"), "root_invalid"),
         (
             |r| {
                 r.customer = Some(Customer {
@@ -819,7 +1080,9 @@ fn checks_what_the_owner_enters() {
     for (change, code) in cases {
         let mut request = home.request();
         change(&mut request);
-        assert_eq!(worker.set(request).unwrap_err().code, code);
+        let refused = worker.set(request).unwrap_err();
+        assert_eq!(refused.code, code);
+        assert!(!refused.message.contains("cannot do this now"), "{code}");
         assert!(!home.folder.0.join("web.json").exists());
     }
     let mut request = home.request();
@@ -851,10 +1114,42 @@ fn a_file_that_nobody_can_read_is_kept_and_told() {
         );
         block_on(worker.look());
         assert_eq!(home.file(), content);
+        // Neither does "try again" destroy it.
+        assert_eq!(worker.retry().unwrap_err().code, "settings_lost");
+        assert_eq!(home.file(), content);
     }
     let mut worker = home.worker();
     worker.set(home.request()).unwrap();
     assert_eq!(state(&worker), "working");
+}
+
+/// By counting, because time says little on a busy computer.
+#[test]
+fn does_nothing_when_there_is_nothing_to_do() {
+    block_on(async {
+        let home = Home::new();
+        let mut worker = home.worker();
+        worker.look().await;
+        assert!(worker.has_nothing_to_do());
+        assert!(!home.folder.0.join("web.json").exists());
+
+        // With a certificate: one question and one write in six hours.
+        let mut worker = home.ready().await;
+        worker.look().await;
+        assert!(!worker.has_nothing_to_do());
+        let written = |home: &Home| fs::metadata(home.folder.0.join("web.json")).unwrap().ino();
+        let (mut writes, mut last) = (0, written(&home));
+        let asked = home.servers.count("");
+        for _ in 0..24 {
+            home.wait(HOUR);
+            worker.look().await;
+            writes += usize::from(std::mem::replace(&mut last, written(&home)) != last);
+        }
+        assert!(writes <= 4, "{writes} writes a day");
+        // The directory, and the question itself.
+        let asked = home.servers.count("") - asked;
+        assert!(asked <= 8, "{asked} requests a day");
+    });
 }
 
 /// The same with its own thread, as the engine uses it.

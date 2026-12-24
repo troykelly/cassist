@@ -2,7 +2,7 @@
 //! Cloudflare, with its API version 4. The token needs "DNS Write" (also shown as
 //! "Zone, DNS, Edit") for one zone. No narrower one exists.
 
-use super::{Answer, Field, Kind, Provider};
+use super::{Answer, Field, Found, Kind, Provider};
 use crate::acme::{
     dns::parents,
     https::{Call, Https, Reply},
@@ -180,24 +180,26 @@ fn check(reply: &Reply, is_first: bool) -> Result<(), Failure> {
 }
 
 impl Provider for Cloudflare {
-    fn list<'a>(&'a self, name: &'a str, kind: store::Kind) -> Answer<'a, Vec<String>> {
+    fn list<'a>(&'a self, name: &'a str, kind: store::Kind) -> Answer<'a, Vec<Found>> {
         Box::pin(async move {
             let records = self.records(name).await?;
             let entries = self.entries(&records, name, kind).await?;
-            let values = entries.iter().map(|entry| plain(kind, &entry.content));
-            Ok(values.map(str::to_owned).collect())
+            let found = entries.into_iter().map(|entry| Found {
+                value: plain(kind, &entry.content).to_owned(),
+                number: entry.id,
+            });
+            Ok(found.collect())
         })
     }
 
-    fn add<'a>(&'a self, record: &'a Record) -> Answer<'a, ()> {
+    fn add<'a>(&'a self, record: &'a Record) -> Answer<'a, Option<String>> {
         Box::pin(async move {
             let records = self.records(&record.name).await?;
             let there = self.entries(&records, &record.name, record.kind).await?;
-            if there
-                .iter()
-                .any(|entry| plain(record.kind, &entry.content) == record.value)
-            {
-                return Ok(());
+            let mut there = there.into_iter();
+            let there = there.find(|entry| plain(record.kind, &entry.content) == record.value);
+            if let Some(there) = there {
+                return Ok(Some(there.id));
             }
             let is_proof = record.kind == store::Kind::Txt;
             let content = match is_proof {
@@ -212,17 +214,18 @@ impl Provider for Cloudflare {
                 // Its proxy could never reach an address at home.
                 body["proxied"] = json!(false);
             }
-            let added: Result<Option<Entry>, _> =
-                self.call(Method::POST, &records, &[], Some(body)).await;
-            added.map(drop)
+            let added: Option<Entry> = self.call(Method::POST, &records, &[], Some(body)).await?;
+            Ok(added.map(|entry| entry.id).filter(|id| is_id(id)))
         })
     }
 
-    fn remove<'a>(&'a self, record: &'a Record) -> Answer<'a, ()> {
+    fn remove<'a>(&'a self, record: &'a Record, number: Option<&'a str>) -> Answer<'a, ()> {
         Box::pin(async move {
             let records = self.records(&record.name).await?;
             for entry in self.entries(&records, &record.name, record.kind).await? {
-                if plain(record.kind, &entry.content) != record.value {
+                let is_it = plain(record.kind, &entry.content) == record.value
+                    && number.is_none_or(|number| number == entry.id);
+                if !is_it {
                     continue;
                 }
                 let path = format!("{records}/{}", entry.id);

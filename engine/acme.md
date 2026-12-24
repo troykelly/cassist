@@ -16,7 +16,10 @@ installer. Nothing calls `Acme::start` outside of tests.
   that is given the owner's name refuses the key, on purpose.
 - The own certificate is valid for 800 days, begins 7 days in the past, and is made again
   from the same key with 200 days left, also while the service runs. Home Assistant and
-  the app check the dates by their own clocks. Macs refuse more than 825 days.
+  the app check the dates by their own clocks. Macs refuse more than 825 days. While it
+  runs, the clock must have gone on for a day without a jump before that. **Not solved:** a
+  computer that starts with a clock that is wrong by years makes a certificate that others
+  refuse, until its clock is right.
 - A new certificate counts from the next handshake on. No connection ends for it.
 - A certificate for the name stays in use when it has expired. The browser says so. The
   clock of the engine may be the one that is wrong.
@@ -38,7 +41,8 @@ anybody from the IP address to the name.
 
 1. Look for the zone with the owner's token, before the authority is asked for anything.
 2. Order, write the proof as a TXT record, and ask the responsible DNS servers until all
-   that answer have it. If none can be asked, wait 45 seconds.
+   that answer have it. An answer from the memory of a resolver on the way does not
+   count. If none can be asked, wait 45 seconds.
 3. Let the authority check it, fetch the certificate, show it, store it, and remove the
    record.
 
@@ -49,18 +53,30 @@ the token needs no right for the first zone.
   attempt can end anywhere. The next one goes on with the same order.
 - **Renewal** when the authority wants it ([RFC 9773](https://www.rfc-editor.org/rfc/rfc9773)),
   otherwise with a third of the lifetime left, a little earlier for each certificate.
-- **After a failure** again in 1, 10 and 100 minutes, then once a day. Never before the
+- **After a failure** again in 1, 10 and 100 minutes, then once a day, and for certificates
+  that live only days, after a twentieth of that life. Never before the
   time that a server named, up to 8 days, also not if the owner asks for it.
 - **The clock** is read again at least once an hour. Before 2026, nothing is ordered.
 - **HTTP-01** works too. The authority must reach port 80 of the engine. With Let's Encrypt
   that means from the internet, which we advise against. TLS-ALPN-01 is not built.
+
+## The address of the name
+
+If the owner wants it, the engine writes the A or AAAA record itself, and corrects it when
+its address changes. Only private addresses: 10/8, 172.16/12, 192.168/16 and fd00::/8.
+
+- It remembers the number and the value of what it wrote, and removes only that. A record
+  of somebody else is never changed. It is shown as `conflict`.
+- Removing the name, another name, or turning this off removes the record too. The token is
+  kept so long. If the provider refuses the token, or refuses six times, the record is
+  listed in `leftBehind`, for the owner to delete. An outage does not count as a refusal.
 
 ## Secrets
 
 `web.json` holds the token and all keys, with the mode 0600, in the folder that `Parts`
 names. It is not in a backup of the player. Answers, errors and `Debug` never hold a
 secret or any text that a server sent. After `remove`, the token stays until the last
-record is gone, at most 6 tries.
+record is gone or left behind. A key that is pasted with a root certificate is not kept.
 
 **A token of Cloudflare cannot be limited to one record,**
 [only to a zone](https://developers.cloudflare.com/fundamentals/api/how-to/create-via-api/).
@@ -68,7 +84,7 @@ It needs "DNS Write". `Provider::warning` says what it could do in the wrong han
 
 ## Another DNS provider
 
-One file in `src/acme/provider` with a `Kind` in it, and one line in `KINDS`. It lists, adds
+One file in `src/acme/provider` with a `Kind` in it, its `mod` line, and one entry in `KINDS`. It lists, adds
 and removes records, and names its fields for the screen.
 
 ## Tests
@@ -77,5 +93,16 @@ and removes records, and names its fields for the screen.
 computer. It ends an attempt at every single request and save, and starts again.
 `CASSIST_PEBBLE=PROGRAM cargo test -p cassist-engine pebble -- --ignored` does the same
 with [Pebble](https://github.com/letsencrypt/pebble), which shares no code with ours.
+
+## Cost
+
+| | Without a name | With a certificate |
+| --- | --- | --- |
+| Wake-ups | none, not even a timer | one an hour, because the clock can jump |
+| Requests | none | at most 8 a day (counted by a test) |
+| Writes to disk | none | at most 4 a day (counted by a test) |
+| A handshake | one lock and one comparison more | the same |
+
+Nothing here touches the sound. Not measured: memory, and the size of the program.
 
 **Not tested:** a real authority, a real Cloudflare account, and a real router.

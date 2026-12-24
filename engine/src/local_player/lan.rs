@@ -119,6 +119,9 @@ struct Timing {
     look_again: Duration,
     /// How often to see whether the certificate has to be renewed.
     look_at_certificate: Duration,
+    /// For how long the clock must have gone on without a jump before that. Otherwise,
+    /// one that is years ahead for a moment would lock devices out.
+    steady: Duration,
 }
 
 const TIMING: Timing = Timing {
@@ -128,6 +131,7 @@ const TIMING: Timing = Timing {
     patience: Duration::from_secs(20),
     look_again: Duration::from_secs(60),
     look_at_certificate: Duration::from_secs(60 * 60),
+    steady: Duration::from_secs(24 * 60 * 60),
 };
 
 /// Failures that can end without the owner. All others wait for a restart.
@@ -847,11 +851,19 @@ impl Lan {
     /// Renews the certificate for paired devices long before it ends, from the same key
     /// and without ending a connection. Never returns: a failure is tried again.
     async fn keep_certificate(&self, service: &LocalService, folder: Arc<Folder>) -> &'static str {
+        const JUMP: u64 = 60 * 60;
         let mut said = None;
+        let mut steady_since = ((self.system.now)().unwrap_or(0), Instant::now());
         loop {
             sleep(self.timing.look_at_certificate).await;
             let now = (self.system.now)().unwrap_or(0);
-            if !Folder::is_due(service.certificate_until(), now) {
+            let (then, passed) = (steady_since.0, steady_since.1.elapsed());
+            // Also after the computer slept, which only costs this wait again.
+            if now.abs_diff(then + passed.as_secs()) > JUMP {
+                steady_since = (now, Instant::now());
+                continue;
+            }
+            if passed < self.timing.steady || !Folder::is_due(service.certificate_until(), now) {
                 continue;
             }
             let (folder, address) = (Arc::clone(&folder), service.local_addr().ip());

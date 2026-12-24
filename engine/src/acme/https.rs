@@ -6,6 +6,7 @@ use super::{
     problem::{Code, Failure},
     times,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use hyper::{
     body::{Body as _, Incoming},
     client::conn::http1,
@@ -160,6 +161,23 @@ impl Https {
             body: collect(body).await?,
         })
     }
+}
+
+/// Only the certificates in this text, written again. A key that somebody pasted with
+/// them must not be kept or shown. `None` if there is none that can be used.
+pub(super) fn only_certificates(pem: &str) -> Option<String> {
+    let found = CertificateDer::pem_slice_iter(pem.as_bytes()).flatten();
+    let usable = found.filter(|der| webpki::anchor_from_trusted_cert(der).is_ok());
+    let mut text = String::new();
+    for der in usable {
+        text.push_str("-----BEGIN CERTIFICATE-----\n");
+        for line in STANDARD.encode(&der).as_bytes().chunks(64) {
+            text.push_str(std::str::from_utf8(line).ok()?);
+            text.push('\n');
+        }
+        text.push_str("-----END CERTIFICATE-----\n");
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 /// A certificate that seems to be too old or too new means that our clock is wrong: the

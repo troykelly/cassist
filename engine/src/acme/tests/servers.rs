@@ -101,6 +101,10 @@ pub(super) struct Inner {
     pub(super) dns_lags: usize,
     /// Says over UDP only that the answer is too long for that.
     pub(super) dns_cuts: bool,
+    /// Every question reaches the router's resolver, whomever it is for.
+    pub(super) dns_is_in_the_way: bool,
+    /// Every name without a record of its own leads there.
+    pub(super) wildcard: Option<&'static str>,
     /// Where the authority looks for a proof by HTTP.
     pub(super) http: Option<SocketAddr>,
     nonces: HashSet<String>,
@@ -173,6 +177,8 @@ impl Servers {
                 now: NOW,
                 dns_lags: 0,
                 dns_cuts: false,
+                dns_is_in_the_way: false,
+                wildcard: None,
                 http: None,
                 nonces: HashSet::new(),
                 counter: 0,
@@ -641,12 +647,12 @@ impl Servers {
         let answers: Vec<Vec<u8>> = match asked.qtype() {
             Rtype::NS if inner.zones.contains(&name.as_str()) => vec![wire(&format!("ns.{name}"))],
             Rtype::A if name.starts_with("ns.") || inner.http.is_some() => vec![here],
-            Rtype::CNAME => inner
-                .cnames
-                .get(name.as_str())
-                .map(|to| wire(to))
-                .into_iter()
-                .collect(),
+            Rtype::CNAME => {
+                let is_own = inner.records.iter().any(|one| one.name == name);
+                let wildcard = inner.wildcard.filter(|to| !is_own && *to != name);
+                let to = inner.cnames.get(name.as_str()).copied().or(wildcard);
+                to.map(wire).into_iter().collect()
+            }
             Rtype::TXT if inner.dns_lags > 0 => {
                 inner.dns_lags -= 1;
                 Vec::new()
@@ -667,7 +673,9 @@ impl Servers {
         };
         // Without what comes after the question.
         let mut reply = bytes[..12 + wire(&name).len() + 4].to_vec();
-        reply[2] |= 0x80;
+        // The responsible server says so. Not a resolver, which is asked with recursion.
+        let is_resolver = bytes[2] & 1 == 1 || inner.dns_is_in_the_way;
+        reply[2] |= if is_resolver { 0x80 } else { 0x84 };
         reply[7] = answers.len() as u8;
         reply[8..12].fill(0);
         for data in answers {

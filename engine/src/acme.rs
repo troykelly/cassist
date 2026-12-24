@@ -23,7 +23,8 @@ use self::{
     jose::{encode, AccountKey},
     problem::{Code, Failure},
     store::{
-        Address, Authority, Certificate, Failures, Key, Leftover, Record, Settings, Store, Stored,
+        Address, Authority, Certificate, Failures, Key, Left, Leftover, Record, Settings, Store,
+        Stored,
     },
 };
 pub use self::{
@@ -56,13 +57,15 @@ const DNS_WAIT: u64 = 5 * times::MINUTE;
 const AUTHORITY_WAIT: u64 = 5 * times::MINUTE;
 /// If no responsible server can be asked from here.
 const BLIND_WAIT: u64 = 45;
-/// After that, a record that nobody can remove is left to the owner.
+/// After so many refusals, a record is left to the owner.
 const MAX_REMOVALS: u32 = 6;
+/// A record that may still appear is looked for once more after this.
+const UNSURE_WAIT: u64 = 10 * times::MINUTE;
 /// After that, an order that cannot be read is given up for a new one.
 const MAX_ORDER_FAILURES: u32 = 3;
 const MAX_CHAIN: usize = 10;
 const MAX_NAME: usize = 230; // `_acme-challenge.` must fit in front of it.
-const MAX_ROOT: usize = 16 * 1024;
+const MAX_ROOT: usize = 4 * 1024;
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// An authority to choose from. Any other one that speaks RFC 8555 can be entered.
@@ -134,13 +137,93 @@ fn dns() -> Method {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Refused {
     pub code: &'static str,
+    pub message: &'static str,
+    pub next: &'static str,
     pub field: Option<&'static str>,
 }
 
-const fn refused(code: &'static str, field: &'static str) -> Refused {
-    Refused {
-        code,
-        field: Some(field),
+impl Refused {
+    fn new(code: &'static str, field: Option<&'static str>) -> Self {
+        let (message, next) = match code {
+            "terms_not_agreed" => (
+                "The terms of the certificate authority were not accepted.",
+                "Read them, and tick the box if you agree.",
+            ),
+            "name_invalid" => (
+                "This is no complete name for the internet.",
+                "Enter a name of a domain that you own, such as cassist.example.com.",
+            ),
+            "provider_unknown" => (
+                "This DNS provider is not known here.",
+                "Choose one from the list.",
+            ),
+            "field_missing" => ("This field is needed.", "Fill it in."),
+            "field_invalid" => (
+                "This value cannot be right.",
+                "Copy it again, without spaces or line breaks.",
+            ),
+            "field_unknown" => (
+                "This provider has no such field.",
+                "Send only the fields that `providers` names.",
+            ),
+            "directory_invalid" => (
+                "This is no address of a certificate authority.",
+                "Enter its complete address, beginning with https://.",
+            ),
+            "root_invalid" => (
+                "This is no certificate of an authority.",
+                "Enter one in PEM format, at most 4 KiB.",
+            ),
+            "customer_invalid" => (
+                "The customer number or its secret cannot be right.",
+                "Copy both again from the website of the authority.",
+            ),
+            "settings_lost" => (
+                "The saved settings for the certificate cannot be read.",
+                "Enter them again.",
+            ),
+            "not_saved" => (
+                "The computer that plays could not save this. Nothing was changed.",
+                "Check that its disk is not full.",
+            ),
+            "not_found" => ("There is nothing with this id.", "Read the state again."),
+            _ => ("Cassist cannot do this now.", "Try it again in a minute."),
+        };
+        Self {
+            code,
+            message,
+            next,
+            field,
+        }
+    }
+}
+
+fn refused(code: &'static str, field: &'static str) -> Refused {
+    Refused::new(code, Some(field))
+}
+
+/// A DNS record, for the set-up screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    /// Only for one that can be dismissed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub value: String,
+    pub provider: String,
+}
+
+impl Entry {
+    fn new(id: Option<&str>, record: &Record, provider: &str) -> Self {
+        Self {
+            id: id.map(str::to_owned),
+            name: record.name.clone(),
+            kind: record.kind.word(),
+            value: record.value.clone(),
+            provider: provider.to_owned(),
+        }
     }
 }
 
@@ -166,20 +249,28 @@ pub struct View {
     /// `check_token`, `write_record`, `wait_for_dns` or `get_certificate`.
     pub step: Option<&'static str>,
     pub problem: Option<Problem>,
+    /// What would be written into the DNS for the name. Never a public address.
+    pub address: Option<String>,
     pub address_problem: Option<Problem>,
-    /// Times in Unix seconds.
+    /// What somebody else wrote for this name. Cassist does not touch it.
+    pub conflict: Option<Entry>,
+    /// Times in Unix milliseconds.
     pub valid_until: Option<u64>,
     pub last_renewal: Option<u64>,
     pub next_renewal: Option<u64>,
     pub next_try: Option<u64>,
     /// A record at the DNS provider still has to be removed. Its token is kept so long.
     pub cleaning_up: bool,
+    /// Records that are still there, and that only the owner can delete now.
+    pub left_behind: Vec<Entry>,
 }
 
 enum Command {
     Set(Box<Request>, oneshot::Sender<Result<View, Refused>>),
     Retry(oneshot::Sender<Result<View, Refused>>),
     Remove(oneshot::Sender<Result<View, Refused>>),
+    Dismiss(String, oneshot::Sender<Result<View, Refused>>),
+    Address(IpAddr, oneshot::Sender<Result<View, Refused>>),
 }
 
 /// Runs until it is dropped. Orders nothing before the owner has asked for it once.
@@ -253,18 +344,26 @@ impl Acme {
         self.ask(Command::Remove).await
     }
 
+    /// Forgets the note about a record that was left behind. Deletes nothing.
+    pub async fn dismiss(&self, id: String) -> Result<View, Refused> {
+        self.ask(|answer| Command::Dismiss(id, answer)).await
+    }
+
+    /// This computer has another address now. Its record in the DNS follows.
+    pub async fn set_address(&self, address: IpAddr) -> Result<View, Refused> {
+        self.ask(|answer| Command::Address(address, answer)).await
+    }
+
     async fn ask(
         &self,
         command: impl FnOnce(oneshot::Sender<Result<View, Refused>>) -> Command,
     ) -> Result<View, Refused> {
-        const GONE: Refused = Refused {
-            code: "unavailable",
-            field: None,
-        };
+        let gone = || Refused::new("unavailable", None);
         let (answer, answered) = oneshot::channel();
-        let commands = self.commands.as_ref().ok_or(GONE)?;
-        commands.send(command(answer)).await.map_err(|_| GONE)?;
-        answered.await.map_err(|_| GONE)?
+        let commands = self.commands.as_ref().ok_or_else(gone)?;
+        let sent = commands.send(command(answer)).await;
+        sent.map_err(|_| gone())?;
+        answered.await.map_err(|_| gone())?
     }
 }
 
@@ -359,13 +458,18 @@ impl Worker {
                 command = commands.recv() => command,
                 () = self.work() => None,
             };
-            self.challenge.clear();
+            // An authority may be asking just now, so its answer stays.
             self.step = None;
             let Some(command) = command else { return };
             let (result, answer) = match command {
                 Command::Set(request, answer) => (self.set(*request), answer),
                 Command::Retry(answer) => (self.retry(), answer),
                 Command::Remove(answer) => (self.remove(), answer),
+                Command::Dismiss(id, answer) => (self.dismiss(&id), answer),
+                Command::Address(address, answer) => {
+                    self.address = address;
+                    (Ok(()), answer)
+                }
             };
             self.publish();
             let _ = answer.send(result.map(|()| lock(&self.view).clone()));
@@ -376,10 +480,18 @@ impl Worker {
     async fn work(&mut self) {
         loop {
             let wait = self.look().await;
+            if self.has_nothing_to_do() {
+                // Not even a timer. The next command ends this.
+                return std::future::pending().await;
+            }
             // Never longer than an hour, because the clock can jump, and stands still
             // while the computer sleeps.
             sleep(self.world.second * wait.clamp(1, times::HOUR) as u32).await;
         }
+    }
+
+    fn has_nothing_to_do(&self) -> bool {
+        self.stored.settings.is_none() && self.stored.leftovers.is_empty()
     }
 
     fn now(&self) -> Option<u64> {
@@ -409,18 +521,40 @@ impl Worker {
     /// When something is due next.
     fn next(&self, now: u64) -> Option<u64> {
         let stored = &self.stored;
-        stored.settings.as_ref()?;
+        let blocked = stored.provider_blocked;
+        let removals = stored.leftovers.iter().map(|one| one.next.max(blocked));
+        if stored.settings.is_none() {
+            return removals.min();
+        }
         let waiting =
             |failures: &Failures| (failures.count > 0).then(|| failures.next.max(failures.blocked));
         let renewal = self.current().map(|current| {
             let check = current.renewal.map_or(now, |info| info.check);
             times::renewal(current).min(check.max(now + times::MINUTE))
         });
-        let failed = waiting(&stored.failures);
-        let certificate = failed.or(renewal);
-        let address = waiting(&stored.address_failures);
-        let removals = stored.leftovers.iter().map(|leftover| leftover.next);
-        certificate.into_iter().chain(address).chain(removals).min()
+        let certificate = waiting(&stored.failures).or(renewal);
+        let address = waiting(&stored.address_failures).map(|next| next.max(blocked));
+        let blocked = Some(blocked).filter(|at| !times::is_reached(*at, now));
+        let all = certificate.into_iter().chain(address).chain(blocked);
+        all.chain(removals).min()
+    }
+
+    fn may_ask_provider(&self, now: u64) -> bool {
+        times::is_reached(self.stored.provider_blocked, now)
+    }
+
+    /// Notes if the provider asked to be left alone, for everything that needs it.
+    fn heard<T>(&mut self, result: Result<T, Failure>) -> Result<T, Failure> {
+        if let (
+            Err(Failure {
+                wait: Some(wait), ..
+            }),
+            Some(now),
+        ) = (&result, self.now())
+        {
+            self.stored.provider_blocked = now + wait.min(&times::LONGEST_WAIT);
+        }
+        result
     }
 
     /// The certificate for the name and authority that are wanted now.
@@ -437,6 +571,9 @@ impl Worker {
             return;
         };
         self.ask_for_renewal(&settings, now).await;
+        if settings.method == Method::Dns && !self.may_ask_provider(now) {
+            return;
+        }
         let is_due = self
             .current()
             .is_none_or(|current| times::is_due(current, now));
@@ -462,7 +599,10 @@ impl Worker {
                 self.stored.is_new = false;
                 self.stored.failures = Failures::default();
             }
-            Err(failure) => note(&mut self.stored.failures, failure, now),
+            Err(failure) => {
+                let life = self.current().map(|current| current.until - current.from);
+                note(&mut self.stored.failures, failure, now, life);
+            }
         }
         // If this fails, the next start tries again a little early.
         let _ = self.store.save(&mut self.stored);
@@ -529,7 +669,17 @@ impl Worker {
         let provider = self.provider(settings.provider.as_deref(), &settings.values)?;
         let start = format!("_acme-challenge.{}", settings.name);
         let target = self.world.dns.follow(&start).await?;
-        provider.list(&target, store::Kind::Txt).await?;
+        let mut found = provider.list(&target, store::Kind::Txt).await;
+        let is_elsewhere = target != start;
+        if is_elsewhere && matches!(&found, Err(failure) if failure.code == Code::ZoneNotFound) {
+            // A CNAME for all names ("*") ends where there is a record of its own.
+            found = provider.list(&start, store::Kind::Cname).await;
+            if matches!(&found, Ok(own) if own.is_empty()) {
+                return Ok(start);
+            }
+            found = found.and(Err(Code::ZoneNotFound.into()));
+        }
+        self.heard(found)?;
         Ok(target)
     }
 
@@ -623,7 +773,15 @@ impl Worker {
                 "processing" => {}
                 "valid" => {
                     let chain = client.download(order.certificate.as_deref()).await?;
-                    return Ok(self.accept(settings, &chain)?);
+                    let accepted = self.accept(settings, &chain);
+                    // For example, it has ended while this computer was off. Not at
+                    // once, because a wrong clock would order again and again.
+                    if accepted.is_err_and(|code| code != Code::NotSaved) && self.has_tried_enough()
+                    {
+                        self.stored.order = None;
+                        self.save()?;
+                    }
+                    return Ok(accepted?);
                 }
                 _ => {
                     self.stored.order = None;
@@ -644,6 +802,10 @@ impl Worker {
         }
     }
 
+    fn has_tried_enough(&self) -> bool {
+        self.stored.failures.count >= MAX_ORDER_FAILURES
+    }
+
     /// Goes on with the last order if it can still be used.
     async fn find_order(
         &mut self,
@@ -653,13 +815,13 @@ impl Worker {
         if let Some(known) = self.stored.order.clone() {
             match client.read_order(&known.url, &settings.name).await {
                 Ok((order, _)) if order.status != "invalid" => return Ok((known.url, order)),
-                // Not forever: its address may lead nowhere.
                 Err(trouble)
-                    if self.stored.failures.count < MAX_ORDER_FAILURES
-                        && matches!(
+                    if trouble.failure.code == Code::RateLimited
+                        // Not forever: its address may lead nowhere.
+                        || (matches!(
                             trouble.failure.code,
-                            Code::NoInternet | Code::ClockWrong | Code::RateLimited
-                        ) =>
+                            Code::NoInternet | Code::ClockWrong
+                        ) && !self.has_tried_enough()) =>
                 {
                     return Err(trouble);
                 }
@@ -763,9 +925,16 @@ impl Worker {
             value: value.to_owned(),
         };
         // First the note to remove it, so that it is never forgotten.
-        self.remove_later(settings, record.clone());
+        let id = self.remove_later(settings, record.clone(), None, true)?;
         self.save()?;
-        provider.add(&record).await?;
+        let added = provider.add(&record).await;
+        let number = self.heard(added)?;
+        let leftovers = &mut self.stored.leftovers;
+        if let Some(note) = leftovers.iter_mut().find(|note| note.id == id) {
+            note.number = number;
+            note.is_unsure = false;
+        }
+        self.save()?;
         self.enter("wait_for_dns");
         let dns = self.world.dns.clone();
         let mut servers = Vec::new();
@@ -783,18 +952,32 @@ impl Worker {
         Err(Code::DnsSlow.into())
     }
 
-    fn remove_later(&mut self, settings: &Settings, record: Record) {
+    fn remove_later(
+        &mut self,
+        settings: &Settings,
+        record: Record,
+        number: Option<String>,
+        is_unsure: bool,
+    ) -> Result<String, Code> {
         let provider = settings.provider.clone().unwrap_or_default();
         let leftovers = &mut self.stored.leftovers;
         // The newest token is the best one.
         leftovers.retain(|leftover| leftover.record != record || leftover.provider != provider);
+        let mut id = [0; 9];
+        getrandom::fill(&mut id).map_err(|_| Code::NotSaved)?;
+        let id = encode(id);
         leftovers.push(Leftover {
+            id: id.clone(),
             record,
+            number,
             provider,
             values: settings.values.clone(),
+            is_unsure,
             failures: 0,
+            refusals: 0,
             next: 0,
         });
+        Ok(id)
     }
 
     fn signing_request(&self, name: &str) -> Result<Vec<u8>, Code> {
@@ -860,44 +1043,96 @@ impl Worker {
     }
 
     async fn clean_up(&mut self) {
-        let Some(now) = self.now() else { return };
         for leftover in self.stored.leftovers.clone() {
+            let Some(now) = self.now().filter(|now| self.may_ask_provider(*now)) else {
+                return;
+            };
             if !times::is_reached(leftover.next, now) {
                 continue;
             }
-            let removed = match self.provider(Some(&leftover.provider), &leftover.values) {
-                Ok(provider) => provider.remove(&leftover.record).await,
-                Err(failure) => Err(failure),
-            };
+            let removed = self.take_away(&leftover).await;
+            let removed = self.heard(removed);
             let leftovers = &mut self.stored.leftovers;
-            let Some(at) = leftovers
-                .iter()
-                .position(|one| one.record == leftover.record)
-            else {
+            let Some(at) = leftovers.iter().position(|one| one.id == leftover.id) else {
                 continue;
             };
-            match removed {
-                Ok(()) => drop(leftovers.remove(at)),
-                Err(_) if leftover.failures + 1 >= MAX_REMOVALS => drop(leftovers.remove(at)),
-                Err(failure) => {
-                    let one = &mut leftovers[at];
-                    one.failures += 1;
-                    let pause = times::pause(one.failures, random());
-                    one.next = now + pause.max(failure.wait.unwrap_or(0));
+            let one = &mut leftovers[at];
+            let is_over = match removed {
+                Ok(()) if one.is_unsure => {
+                    one.is_unsure = false;
+                    one.next = now + UNSURE_WAIT;
+                    false
                 }
+                Ok(()) => {
+                    leftovers.remove(at);
+                    false
+                }
+                Err(failure) => {
+                    one.failures += 1;
+                    let is_answer = !matches!(
+                        failure.code,
+                        Code::NoInternet | Code::ClockWrong | Code::RateLimited
+                    );
+                    one.refusals += u32::from(is_answer);
+                    one.next = now + times::pause(one.failures, random(), None);
+                    // With such a token, no later try could work.
+                    matches!(failure.code, Code::TokenRefused | Code::ZoneNotFound)
+                        || one.refusals >= MAX_REMOVALS
+                }
+            };
+            if is_over {
+                let one = leftovers.remove(at);
+                self.stored.left_behind.push(Left {
+                    id: one.id,
+                    record: one.record,
+                    number: one.number,
+                    provider: one.provider,
+                });
             }
             let _ = self.store.save(&mut self.stored);
         }
+    }
+
+    async fn take_away(&self, leftover: &Leftover) -> Result<(), Failure> {
+        let remove = |values: store::Values| async move {
+            let provider = self.provider(Some(&leftover.provider), &values)?;
+            let number = leftover.number.as_deref();
+            provider.remove(&leftover.record, number).await
+        };
+        let first = remove(leftover.values.clone()).await;
+        // The owner may have entered a new token since, because the old one was refused.
+        let now = self.stored.settings.as_ref().filter(|now| {
+            now.provider.as_ref() == Some(&leftover.provider) && now.values != leftover.values
+        });
+        match (first, now) {
+            (Err(failure), Some(now))
+                if matches!(failure.code, Code::TokenRefused | Code::ZoneNotFound) =>
+            {
+                remove(now.values.clone()).await
+            }
+            (first, _) => first,
+        }
+    }
+
+    /// Never a public one: everybody can look it up, and it may be reached from outside.
+    fn private_address(&self) -> Option<IpAddr> {
+        Some(self.address).filter(|address| match address {
+            IpAddr::V4(address) => address.is_private(),
+            IpAddr::V6(address) => address.octets()[0] == 0xfd,
+        })
     }
 
     async fn look_at_address(&mut self) {
         let (Some(settings), Some(now)) = (self.stored.settings.clone(), self.now()) else {
             return;
         };
+        let Some(address) = self.private_address().filter(|_| settings.write_address) else {
+            return;
+        };
         let wanted = Record {
             name: settings.name.clone(),
-            kind: store::Kind::of(self.address),
-            value: self.address.to_string(),
+            kind: store::Kind::of(address),
+            value: address.to_string(),
         };
         let is_done = self
             .stored
@@ -905,13 +1140,23 @@ impl Worker {
             .as_ref()
             .is_some_and(|address| address.is_written && address.record == wanted);
         let failures = &self.stored.address_failures;
-        let may_try = failures.count == 0 || times::is_reached(failures.next, now);
-        if !settings.write_address || is_done || !may_try {
+        if is_done {
+            if failures.count > 0 {
+                self.stored.address_failures = Failures::default();
+                self.stored.conflict = None;
+                let _ = self.store.save(&mut self.stored);
+            }
             return;
         }
-        match self.write_address(&settings, wanted).await {
+        let may_try = failures.count == 0
+            || (times::is_reached(failures.next, now) && times::is_reached(failures.blocked, now));
+        if !may_try || !self.may_ask_provider(now) {
+            return;
+        }
+        let written = self.write_address(&settings, wanted).await;
+        match self.heard(written) {
             Ok(()) => self.stored.address_failures = Failures::default(),
-            Err(failure) => note(&mut self.stored.address_failures, failure, now),
+            Err(failure) => note(&mut self.stored.address_failures, failure, now, None),
         }
         let _ = self.store.save(&mut self.stored);
     }
@@ -919,43 +1164,65 @@ impl Worker {
     /// Touches nothing that somebody else wrote.
     async fn write_address(&mut self, settings: &Settings, wanted: Record) -> Result<(), Failure> {
         let provider = self.provider(settings.provider.as_deref(), &settings.values)?;
-        let before = self
-            .stored
-            .address
-            .clone()
-            .filter(|before| !before.is_owners);
-        let mut is_there = false;
+        self.stored.conflict = None;
+        // What is ours, also if it was about to be removed.
+        let noted = self.stored.address.iter().filter(|noted| !noted.is_owners);
+        let mut ours: Vec<_> = noted
+            .map(|noted| (noted.record.clone(), noted.number.clone()))
+            .collect();
+        let leftovers = self.stored.leftovers.iter();
+        let leftovers = leftovers.filter(|one| Some(&one.provider) == settings.provider.as_ref());
+        ours.extend(leftovers.map(|one| (one.record.clone(), one.number.clone())));
+        let is_ours = |record: &Record, number: &str| {
+            ours.iter().any(|(own, known)| {
+                own == record && known.as_deref().is_none_or(|known| known == number)
+            })
+        };
+        let mut there = None;
         for kind in [store::Kind::A, store::Kind::Aaaa, store::Kind::Cname] {
-            for value in provider.list(&wanted.name, kind).await? {
-                let found = Record {
+            for found in provider.list(&wanted.name, kind).await? {
+                let record = Record {
                     name: wanted.name.clone(),
                     kind,
-                    value,
+                    value: found.value,
                 };
-                if found == wanted {
-                    is_there = true;
-                } else if before.as_ref().is_none_or(|before| before.record != found) {
+                if record == wanted {
+                    let is_owners = !is_ours(&record, &found.number);
+                    there = Some((found.number, is_owners));
+                } else if !is_ours(&record, &found.number) {
+                    self.stored.conflict = Some(record);
                     return Err(Code::NameInUse.into());
                 }
             }
         }
-        let is_ours = before
-            .as_ref()
-            .is_some_and(|before| before.record == wanted);
-        if let Some(before) = before.filter(|before| before.record != wanted) {
-            self.remove_later(settings, before.record);
+        let before = self.stored.address.take();
+        if let Some(before) = before.filter(|one| !one.is_owners && one.record != wanted) {
+            self.remove_later(settings, before.record, before.number, !before.is_written)?;
         }
+        self.stored.leftovers.retain(|one| {
+            one.record != wanted || Some(&one.provider) != settings.provider.as_ref()
+        });
+        let (number, is_owners) = match there {
+            Some((number, is_owners)) => (Some(number), is_owners),
+            None => (None, false),
+        };
+        let is_written = number.is_some();
         self.stored.address = Some(Address {
             record: wanted.clone(),
-            is_written: false,
-            is_owners: is_there && !is_ours,
+            number,
+            is_written,
+            is_owners,
         });
         self.save()?;
-        provider.add(&wanted).await?;
-        if let Some(address) = &mut self.stored.address {
-            address.is_written = true;
+        if !is_written {
+            let number = provider.add(&wanted).await?;
+            if let Some(address) = &mut self.stored.address {
+                address.number = number;
+                address.is_written = true;
+            }
+            self.save()?;
         }
-        Ok(self.save()?)
+        Ok(())
     }
 
     /// Prepares a change on a copy, so that nothing changes if it cannot be saved.
@@ -964,10 +1231,7 @@ impl Worker {
         change(self);
         if self.save().is_err() {
             self.stored = before;
-            return Err(Refused {
-                code: "not_saved",
-                field: None,
-            });
+            return Err(Refused::new("not_saved", None));
         }
         self.is_lost = false;
         Ok(())
@@ -1005,10 +1269,15 @@ impl Worker {
             }
             // A server that asked to be left alone means everybody here.
             let is_blocked = !times::is_reached(stored.failures.blocked, now);
-            if !(is_blocked && same_authority && same_provider) {
+            let is_providers = !times::is_reached(stored.provider_blocked, now);
+            if !(is_blocked && same_authority && (same_provider || !is_providers)) {
                 stored.failures = Failures::default();
             }
+            if !same_provider {
+                stored.provider_blocked = 0;
+            }
             stored.address_failures = Failures::default();
+            stored.conflict = None;
             stored.is_new = true;
             stored.settings = Some(settings);
         })?;
@@ -1019,21 +1288,32 @@ impl Worker {
     }
 
     fn forget_address(&mut self, settings: &Settings) {
-        if let Some(address) = self
-            .stored
-            .address
-            .take()
-            .filter(|address| !address.is_owners)
-        {
-            self.remove_later(settings, address.record);
+        let address = self.stored.address.take();
+        if let Some(address) = address.filter(|address| !address.is_owners) {
+            let is_unsure = !address.is_written;
+            let _ = self.remove_later(settings, address.record, address.number, is_unsure);
         }
     }
 
     fn retry(&mut self) -> Result<(), Refused> {
+        // Saving now would destroy what is there.
+        if self.is_lost {
+            return Err(Refused::new("settings_lost", None));
+        }
+        if self.stored.settings.is_none() {
+            return Ok(());
+        }
         self.change(|worker| {
             worker.stored.failures.next = 0;
             worker.stored.address_failures.next = 0;
         })
+    }
+
+    fn dismiss(&mut self, id: &str) -> Result<(), Refused> {
+        if !self.stored.left_behind.iter().any(|one| one.id == id) {
+            return Err(refused("not_found", "id"));
+        }
+        self.change(|worker| worker.stored.left_behind.retain(|one| one.id != id))
     }
 
     fn remove(&mut self) -> Result<(), Refused> {
@@ -1041,10 +1321,12 @@ impl Worker {
             if let Some(settings) = worker.stored.settings.take() {
                 worker.forget_address(&settings);
             }
-            let leftovers = std::mem::take(&mut worker.stored.leftovers);
-            worker.stored = Stored::default();
-            worker.stored.leftovers = leftovers;
+            let before = std::mem::take(&mut worker.stored);
+            worker.stored.leftovers = before.leftovers;
+            worker.stored.left_behind = before.left_behind;
+            worker.stored.provider_blocked = before.provider_blocked;
         })?;
+        self.challenge.clear();
         self.web.clear();
         Ok(())
     }
@@ -1059,14 +1341,27 @@ impl Worker {
             let code = failures.code.as_deref().and_then(Code::named);
             code.map(Code::problem)
         };
+        let left = stored.left_behind.iter();
+        let base = View {
+            state: "self_made",
+            address: self.private_address().map(|address| address.to_string()),
+            cleaning_up: !stored.leftovers.is_empty(),
+            left_behind: left
+                .map(|one| Entry::new(Some(&one.id), &one.record, &one.provider))
+                .collect(),
+            ..View::default()
+        };
         let Some(settings) = &stored.settings else {
-            return View {
-                state: if self.is_lost { "failed" } else { "self_made" },
-                problem: self.is_lost.then(|| Code::SettingsLost.problem()),
-                cleaning_up: !stored.leftovers.is_empty(),
-                ..View::default()
+            return match self.is_lost {
+                true => View {
+                    state: "failed",
+                    problem: Some(Code::SettingsLost.problem()),
+                    ..base
+                },
+                false => base,
             };
         };
+        let milliseconds = |seconds: u64| seconds.saturating_mul(1000);
         let mut problem_now = problem(&stored.failures);
         if self.now().is_none() {
             problem_now = Some(Code::ClockWrong.problem());
@@ -1076,9 +1371,10 @@ impl Worker {
         let fields = settings.provider.as_deref().and_then(provider::find);
         let is_secret = |key: &str| {
             let fields = fields.map_or(&[][..], |kind| kind.fields);
-            fields
+            // Also one that this version does not know.
+            !fields
                 .iter()
-                .any(|field| field.key == key && field.is_secret())
+                .any(|field| field.key == key && !field.is_secret())
         };
         let (secrets, plain): (Vec<_>, Vec<_>) =
             settings.values.iter().partition(|(key, _)| is_secret(key));
@@ -1108,13 +1404,23 @@ impl Worker {
             write_address: settings.write_address,
             step: self.step,
             problem: problem_now,
-            address_problem: problem(&stored.address_failures),
-            valid_until: shown.map(|shown| shown.until),
-            last_renewal: shown.map(|shown| shown.issued),
-            next_renewal: self.current().map(times::renewal),
+            address_problem: match &base.address {
+                None if settings.write_address => Some(Code::NoPrivateAddress.problem()),
+                _ => problem(&stored.address_failures),
+            },
+            conflict: stored.conflict.as_ref().map(|record| {
+                Entry::new(
+                    None,
+                    record,
+                    settings.provider.as_deref().unwrap_or_default(),
+                )
+            }),
+            valid_until: shown.map(|shown| milliseconds(shown.until)),
+            last_renewal: shown.map(|shown| milliseconds(shown.issued)),
+            next_renewal: self.current().map(times::renewal).map(milliseconds),
             next_try: (stored.failures.count > 0)
-                .then(|| stored.failures.next.max(stored.failures.blocked)),
-            cleaning_up: !stored.leftovers.is_empty(),
+                .then(|| milliseconds(stored.failures.next.max(stored.failures.blocked))),
+            ..base
         }
     }
 }
@@ -1126,12 +1432,12 @@ fn random() -> u8 {
     random[0]
 }
 
-fn note(failures: &mut Failures, failure: Failure, now: u64) {
+fn note(failures: &mut Failures, failure: Failure, now: u64, life: Option<u64>) {
     failures.count = failures.count.saturating_add(1);
     failures.code = Some(failure.code.problem().code.to_owned());
     let wait = failure.wait.map(|wait| wait.min(times::LONGEST_WAIT));
     failures.blocked = wait.map_or(0, |wait| now + wait);
-    failures.next = (now + times::pause(failures.count, random())).max(failures.blocked);
+    failures.next = (now + times::pause(failures.count, random(), life)).max(failures.blocked);
 }
 
 fn install(web: &WebName, certificate: &Certificate) -> io::Result<()> {
@@ -1184,11 +1490,13 @@ fn settings(request: Request, before: Option<&Settings>) -> Result<Settings, Ref
         return Err(refused("directory_invalid", "directory"));
     }
     let root = request.root.filter(|root| !root.trim().is_empty());
-    if let Some(root) = &root {
-        if root.len() > MAX_ROOT || Https::new(Some(root)).is_err() {
-            return Err(refused("root_invalid", "root"));
-        }
-    }
+    let root = root
+        .map(|root| {
+            let short = Some(root).filter(|root| root.len() <= MAX_ROOT);
+            let own = short.and_then(|root| https::only_certificates(&root));
+            own.ok_or(refused("root_invalid", "root"))
+        })
+        .transpose()?;
     let customer = match request.customer {
         Some(Customer { id, secret }) => {
             let line = |text: &str| {

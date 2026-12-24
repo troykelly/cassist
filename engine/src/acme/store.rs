@@ -174,6 +174,8 @@ impl Kind {
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Address {
     pub(super) record: Record,
+    /// The number that the provider gave it.
+    pub(super) number: Option<String>,
     pub(super) is_written: bool,
     /// The owner had made the same one already. That one is never removed.
     pub(super) is_owners: bool,
@@ -183,11 +185,27 @@ pub(super) struct Address {
 /// something else.
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Leftover {
+    /// Ours, not that of the provider.
+    pub(super) id: String,
     pub(super) record: Record,
+    pub(super) number: Option<String>,
     pub(super) provider: String,
     pub(super) values: Values,
+    /// Nobody heard whether it was written, so it may still appear.
+    pub(super) is_unsure: bool,
     pub(super) failures: u32,
+    /// Those of them that were an answer.
+    pub(super) refusals: u32,
     pub(super) next: u64,
+}
+
+/// A record that is still there, and that only the owner can remove now.
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Left {
+    pub(super) id: String,
+    pub(super) record: Record,
+    pub(super) number: Option<String>,
+    pub(super) provider: String,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -208,10 +226,15 @@ pub(super) struct Stored {
     pub(super) order: Option<Order>,
     pub(super) certificate: Option<Certificate>,
     pub(super) leftovers: Vec<Leftover>,
+    pub(super) left_behind: Vec<Left>,
     pub(super) address: Option<Address>,
     /// Of the certificate.
     pub(super) failures: Failures,
     pub(super) address_failures: Failures,
+    /// What somebody else wrote for this name.
+    pub(super) conflict: Option<Record>,
+    /// Until then, the DNS provider asked to be left alone.
+    pub(super) provider_blocked: u64,
     /// Nobody knows yet whether these settings work.
     pub(super) is_new: bool,
 }

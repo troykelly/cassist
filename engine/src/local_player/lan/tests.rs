@@ -22,6 +22,7 @@ const QUICK: Timing = Timing {
     patience: Duration::from_secs(20),
     look_again: Duration::from_millis(20),
     look_at_certificate: Duration::from_millis(20),
+    steady: Duration::from_millis(100),
 };
 const IMPATIENT: Timing = Timing {
     patience: Duration::from_millis(100),
@@ -1876,6 +1877,14 @@ fn renews_its_certificate_while_devices_are_connected() {
             })
             .await;
 
+            // A clock that jumps for a moment changes nothing.
+            for _ in 0..5 {
+                BEHIND.store(0, Ordering::SeqCst);
+                sleep(Duration::from_millis(50)).await;
+                BEHIND.store(100 * DAY, Ordering::SeqCst);
+                sleep(Duration::from_millis(50)).await;
+            }
+            assert!(running.shows_certificate(&old.clone().into()));
             // Time goes on, and that is all.
             BEHIND.store(0, Ordering::SeqCst);
             until("the renewal", || {
