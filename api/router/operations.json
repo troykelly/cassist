@@ -429,6 +429,19 @@
         },
         "lasting": {
          "type": "boolean"
+        },
+        "placeMs": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": 0,
+           "maximum": 604800000
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Only for a book or an episode: about where it goes on, in the whole of it. Null or left out: at its beginning, or not known."
         }
        },
        "required": [
@@ -789,9 +802,15 @@
       "$ref": "#/defs/id",
       "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
      },
+     "ageMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400000,
+      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If another client has done something there since, nothing is done: newer_command. Above 10000 it only asks."
+     },
      "ask": {
       "const": true,
-      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, or not_received."
+      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, still_working, or not_received."
      }
     },
     "required": [
@@ -912,6 +931,8 @@
     "request_id_reused",
     "outcome_unknown",
     "not_received",
+    "still_working",
+    "newer_command",
     "too_large",
     "output_busy",
     "in_use",
@@ -964,13 +985,35 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 604800000,
-      "description": "Only for seek, and needed there."
+      "description": "Only for seek: a place in this file. Send exactly one of positionMs, byMs, placeMs and back."
+     },
+     "byMs": {
+      "type": "integer",
+      "minimum": -3600000,
+      "maximum": 3600000,
+      "description": "Only for seek, in place of positionMs: from the wished place, back with a minus. In a book it goes on into the files before and after."
+     },
+     "placeMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 604800000,
+      "description": "Only for seek, in place of positionMs: a place in the whole book, as browse shows it."
+     },
+     "back": {
+      "const": true,
+      "description": "Only for seek, in place of positionMs: back to the place before the last far jump, if canGoBack is true."
      },
      "trackInstance": {
       "type": "integer",
       "minimum": 1,
       "maximum": 9007199254740991,
-      "description": "Only for seek, and needed there: the trackInstance that state shows for this player."
+      "description": "For seek (needed), next and previous: the trackInstance that the user saw. Two requests that name the same one skip only once."
+     },
+     "steps": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 20,
+      "description": "Only for next and previous: how many, counted from trackInstance. Left out: 1."
      },
      "mode": {
       "$ref": "#/defs/repeat",
@@ -987,9 +1030,15 @@
       "$ref": "#/defs/id",
       "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
      },
+     "ageMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400000,
+      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If another client has done something there since, nothing is done: newer_command. Above 10000 it only asks."
+     },
      "ask": {
       "const": true,
-      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, or not_received."
+      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, still_working, or not_received."
      }
     },
     "required": [
@@ -1061,8 +1110,29 @@
       },
       "then": {
        "required": [
-        "positionMs",
         "trackInstance"
+       ],
+       "oneOf": [
+        {
+         "required": [
+          "positionMs"
+         ]
+        },
+        {
+         "required": [
+          "byMs"
+         ]
+        },
+        {
+         "required": [
+          "placeMs"
+         ]
+        },
+        {
+         "required": [
+          "back"
+         ]
+        }
        ]
       },
       "else": {
@@ -1073,6 +1143,77 @@
            "positionMs"
           ]
          },
+         {
+          "required": [
+           "byMs"
+          ]
+         },
+         {
+          "required": [
+           "placeMs"
+          ]
+         },
+         {
+          "required": [
+           "back"
+          ]
+         }
+        ]
+       }
+      }
+     },
+     {
+      "if": {
+       "properties": {
+        "action": {
+         "enum": [
+          "next",
+          "previous"
+         ]
+        }
+       },
+       "required": [
+        "action"
+       ]
+      },
+      "then": {
+       "dependentRequired": {
+        "steps": [
+         "trackInstance"
+        ]
+       }
+      },
+      "else": {
+       "not": {
+        "anyOf": [
+         {
+          "required": [
+           "steps"
+          ]
+         }
+        ]
+       }
+      }
+     },
+     {
+      "if": {
+       "properties": {
+        "action": {
+         "enum": [
+          "seek",
+          "next",
+          "previous"
+         ]
+        }
+       },
+       "required": [
+        "action"
+       ]
+      },
+      "then": {},
+      "else": {
+       "not": {
+        "anyOf": [
          {
           "required": [
            "trackInstance"
@@ -1209,6 +1350,8 @@
     "request_id_reused",
     "outcome_unknown",
     "not_received",
+    "still_working",
+    "newer_command",
     "too_large",
     "output_in_use",
     "output_unavailable"
@@ -1479,9 +1622,15 @@
       "$ref": "#/defs/id",
       "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
      },
+     "ageMs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400000,
+      "description": "Milliseconds since the wish. Needed when you send a request again, or could not send it at once. If another client has done something there since, nothing is done: newer_command. Above 10000 it only asks."
+     },
      "ask": {
       "const": true,
-      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, or not_received."
+      "description": "Only ask whether a request with this requestId arrived. Nothing is done: the answer is the first answer, still_working, or not_received."
      }
     },
     "required": [
@@ -1543,7 +1692,9 @@
     "too_large",
     "request_id_reused",
     "outcome_unknown",
-    "not_received"
+    "not_received",
+    "still_working",
+    "newer_command"
    ],
    "agents": true
   },
@@ -3871,6 +4022,16 @@
    "message": "A request with this requestId did not arrive.",
    "next": "Ask the user whether it is still wanted. If so, send it with a new requestId."
   },
+  "still_working": {
+   "status": 409,
+   "message": "This request arrived, and is still being worked on.",
+   "next": "Ask again with the same requestId. Do not send it as a new request."
+  },
+  "newer_command": {
+   "status": 409,
+   "message": "Somebody has done something else there since.",
+   "next": "Nothing was done. Ask the user whether it is still wanted. If so, send it with a new requestId and without ageMs."
+  },
   "rate_limited": {
    "status": 429,
    "message": "Too many requests.",
@@ -3919,7 +4080,7 @@
   "unavailable": {
    "status": 503,
    "message": "The engine cannot answer now.",
-   "next": "Try again later."
+   "next": "For a change: ask with the same requestId what became of it. Otherwise try again later."
   },
   "not_a_network": {
    "status": 400,
@@ -4047,6 +4208,7 @@
   ],
   "preparing.state": [
    "copying",
+   "finding",
    "held",
    "ready",
    "failed"
@@ -4245,6 +4407,16 @@
    "removed",
    "moved",
    "right_changed"
+  ],
+  "browse.kind": [
+   "folder",
+   "track",
+   "book",
+   "episode"
+  ],
+  "track.skip": [
+   "track",
+   "time"
   ]
  },
  "health": {
@@ -4339,7 +4511,7 @@
    "description": "Left out: linear for a fade, equal_power for a crossfade."
   },
   "requestId": {
-   "description": "A new value for each new action, together with engineInstance. If you got no answer, send the same request again, unchanged, but only within 10 seconds of the wish (without a person: of the first try). Later, only ask with ask: true; after 9 minutes, read state.",
+   "description": "A new value for each new action, together with engineInstance. If you got no answer, ask with ask: true. Send the same request again only within 10 seconds of the wish (without a person: of the first try), unchanged but with ageMs. After 9 minutes, read state.",
    "type": "string",
    "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
   },
@@ -4444,6 +4616,37 @@
        "type": "null"
       }
      ]
+    },
+    "skip": {
+     "$ref": "#/defs/word",
+     "description": "track: show Previous and Next. time: show Back and Forward by skipSeconds. Left out or not known: track."
+    },
+    "skipSeconds": {
+     "type": "integer",
+     "minimum": 30,
+     "maximum": 30,
+     "description": "Left out: 30."
+    },
+    "keepsPlace": {
+     "type": "boolean",
+     "description": "The engine keeps the place of this item. Left out: false."
+    },
+    "canGoBack": {
+     "type": "boolean",
+     "description": "There was a far jump, and seek with back goes back to the place before it. Left out: false."
+    },
+    "placeBefore": {
+     "anyOf": [
+      {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 604800000
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "About where that place is, in the whole book. Null: not known."
     }
    },
    "required": [
@@ -5277,6 +5480,10 @@
      "properties": {
       "id": {
        "$ref": "#/defs/id"
+      },
+      "begin": {
+       "const": "start",
+       "description": "Only for a book or an episode: from its beginning. Left out: where it was last heard."
       }
      },
      "required": [
@@ -6024,13 +6231,35 @@
        "type": "integer",
        "minimum": 0,
        "maximum": 604800000,
-       "description": "Only for seek, and needed there."
+       "description": "Only for seek: a place in this file. Send exactly one of positionMs, byMs, placeMs and back."
+      },
+      "byMs": {
+       "type": "integer",
+       "minimum": -3600000,
+       "maximum": 3600000,
+       "description": "Only for seek, in place of positionMs: from the wished place, back with a minus. In a book it goes on into the files before and after."
+      },
+      "placeMs": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 604800000,
+       "description": "Only for seek, in place of positionMs: a place in the whole book, as browse shows it."
+      },
+      "back": {
+       "const": true,
+       "description": "Only for seek, in place of positionMs: back to the place before the last far jump, if canGoBack is true."
       },
       "trackInstance": {
        "type": "integer",
        "minimum": 1,
        "maximum": 9007199254740991,
-       "description": "Only for seek, and needed there: the trackInstance that state shows for this player."
+       "description": "For seek (needed), next and previous: the trackInstance that the user saw. Two requests that name the same one skip only once."
+      },
+      "steps": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 20,
+       "description": "Only for next and previous: how many, counted from trackInstance. Left out: 1."
       },
       "mode": {
        "$ref": "#/defs/repeat",
@@ -6111,8 +6340,29 @@
        },
        "then": {
         "required": [
-         "positionMs",
          "trackInstance"
+        ],
+        "oneOf": [
+         {
+          "required": [
+           "positionMs"
+          ]
+         },
+         {
+          "required": [
+           "byMs"
+          ]
+         },
+         {
+          "required": [
+           "placeMs"
+          ]
+         },
+         {
+          "required": [
+           "back"
+          ]
+         }
         ]
        },
        "else": {
@@ -6123,6 +6373,77 @@
             "positionMs"
            ]
           },
+          {
+           "required": [
+            "byMs"
+           ]
+          },
+          {
+           "required": [
+            "placeMs"
+           ]
+          },
+          {
+           "required": [
+            "back"
+           ]
+          }
+         ]
+        }
+       }
+      },
+      {
+       "if": {
+        "properties": {
+         "action": {
+          "enum": [
+           "next",
+           "previous"
+          ]
+         }
+        },
+        "required": [
+         "action"
+        ]
+       },
+       "then": {
+        "dependentRequired": {
+         "steps": [
+          "trackInstance"
+         ]
+        }
+       },
+       "else": {
+        "not": {
+         "anyOf": [
+          {
+           "required": [
+            "steps"
+           ]
+          }
+         ]
+        }
+       }
+      },
+      {
+       "if": {
+        "properties": {
+         "action": {
+          "enum": [
+           "seek",
+           "next",
+           "previous"
+          ]
+         }
+        },
+        "required": [
+         "action"
+        ]
+       },
+       "then": {},
+       "else": {
+        "not": {
+         "anyOf": [
           {
            "required": [
             "trackInstance"

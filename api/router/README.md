@@ -87,10 +87,10 @@ can still fail later, with a reason in the lists.
 **The changes are worked through in order. Each one sees the result of those before it,** and only
 the result of the whole list is heard. So `unroute` and then `route` finds the output free, and a
 `route` from something that was removed before it is `not_found`. If the same thing is set twice,
-the last one counts. **Commands are not settings: each one runs,** so two `next` skip two tracks, at
-most 4 for each input in a list. Nothing of a list takes effect before all of it can: if a `play` in
-it is dropped by a `stop`, the whole list is dropped with `cancelled`. `expect` is compared with the
-state before the list.
+the last one counts. **Commands are not settings: each one runs,** so two `next` without
+`trackInstance` skip two tracks, at most 4 for each input in a list. Nothing of a list takes effect
+before all of it can: if a `play` in it is dropped by a `stop`, the whole list is dropped with
+`cancelled`. `expect` is compared with the state before the list.
 
 | Change | Fields |
 | --- | --- |
@@ -162,6 +162,8 @@ state before the list.
   the group that shares the player hears the new music too. If one speaker of the group cannot be
   reached, all is refused, and `id` names it.
 - **`source`** is what to play: an entry from `browse` (`{"id": ...}`) or a URL (`{"url": ...}`).
+  For a book or an episode, `begin: "start"` plays it from the beginning; left out, it goes on where
+  it was last heard.
 - **Groups:** `route`, `unroute`, `setRoute`, `setRoutes`, `playHere`, `fade`, `crossfade` and
   `setVolume` take a group wherever they take an output. The engine turns that into ordinary routes
   to each of its outputs, **all of them or none.**
@@ -284,6 +286,56 @@ state before the list.
     An answer has one warning; `may_still_play` goes before the others.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
+  - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
+    `steps` from it (left out: 1). The engine makes only the steps that it has not made yet from
+    that track. So the same tap for two joined rooms skips once, `changed: false` for the second;
+    two quick taps are first `steps: 1`, then `steps: 2`. If the track has changed otherwise, it is
+    `stale_track`. Over the end is the end, unless it repeats. `previous` in the first 3 seconds
+    goes to the track before, later to the beginning of this one; only the first step looks at that.
+    A client waits for the news before it turns round. Without `trackInstance`, each request is one
+    step.
+  - **`seek` has `trackInstance` and one of these:**
+
+    | Field | To |
+    | --- | --- |
+    | `positionMs` | a place in this file; past its end is its end |
+    | `byMs` | from the wished place, not from what is still heard, so three quick taps of 30 seconds are 90. At most one hour. In a book it goes on into the files before and after, and `trackInstance` may name any file of it that this player has played since the last `play`; otherwise it stays in the file. Before the beginning is the beginning |
+    | `placeMs` | a place in the whole book; `unsupported` if the lengths of its files are not known |
+    | `back: true` | the place before the last far jump, exactly; `not_active` if there is none |
+
+- **Books and episodes from a library that says so,** and folders that the owner marked as books.
+  Never guessed from the length. These fields come in `track`, so always with the item:
+
+  | Field | Meaning | Left out |
+  | --- | --- | --- |
+  | `skip` | `track`: show Previous and Next. `time`: show Back and Forward by `skipSeconds`, which send `byMs`. A word that is not known: `track` | `track` |
+  | `skipSeconds` | always 30 for now | 30 |
+  | `keepsPlace` | the engine keeps its place, and can write it down | false |
+  | `canGoBack` | `seek` with `back` works | false |
+  | `placeBefore` | about where that is in the whole book, for "Back to 3:12:40"; null: "Back to where you were" | null |
+
+  - **One place for each book, for the whole home,** also after a restart. `play` begins there;
+    after a break of more than a minute, 5 seconds earlier. It is the place that was heard, not the
+    one that was prepared. A crash loses at most about 30 seconds. A book heard to its last 30
+    seconds begins anew.
+  - If somebody listened on in another app of the library, that place counts. The library is told
+    nothing.
+  - **A far jump** leads more than 1 minute away from the last place where at least 1 minute was
+    heard; several small ones count together. `canGoBack` ends after 5 minutes at the new place,
+    after going back, and at the end.
+  - `placeMs` and `placeBefore` are "about", because the lengths come from the library. Places are
+    private: with `view`, never in `log`.
+- **`finding` in `preparing`:** the engine looks for a far place, and this player gives no sound
+  yet, whatever its `state` says. A client shows "Finding your place..." and Stop.
+
+  | | `state` meanwhile | `stop` | `cancel_preparing`, or a place that cannot be reached (`failed`) |
+  | --- | --- | --- | --- |
+  | A book begins there | `stopped`; it plays by itself when found | the wished place is kept | the kept place stays |
+  | A jump | `playing` or `paused`; `track` has the wished place, which stands still | the wished place is kept | `paused` at the last place that was heard |
+
+  It is shown only after 1 second; until then the old sound goes on. A new jump replaces the search.
+  A `failed` goes with the next `play`, `resume`, `seek`, `stop` or `cancel_preparing`. The silence
+  is no lost room: `whenUnheard` does nothing, and all rooms begin together.
 - `output`: `percent` (volume of an output or a group), or `correctionMs`. Outside
   `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
@@ -311,7 +363,9 @@ state before the list.
   its own `at`, are fine. **With `timeoutMs` 0 it answers at once,** with only `at` if there is no
   news. That is for a single look, not for asking again and again.
 - **`browse`:** the library in pages, with the rules of today: one root, entries `{id, kind, title,
-  lasting}`. `lasting` says whether the `id` may be stored.
+  lasting}`. `lasting` says whether the `id` may be stored. `kind` is `folder`, `track`, `book` or
+  `episode`. A book or an episode that was begun has `placeMs`: about where it goes on, in the whole
+  of it.
 - **The answer of `apply`:** `{changed, results: [{changed, id, warning}]}`, one result for each
   change, in order. In a result, `changed` is left out if it is true, and `id` and `warning` if they
   are null, so `{}` means: done. The `changed` of the whole answer, and that of every other command,
@@ -343,19 +397,39 @@ state before the list.
 - **`requestId`** (1 to 64 characters) in `apply`, `transport` and `output`; our apps always send
   one, a new one for each new action, with the `engineInstance` that they saw then. Both are kept
   together.
-  - The engine keeps the answer for 10 minutes. The same id and content from the same client gets it
-    again with `repeated: true`, and nothing happens twice. While the first is still running, the
-    second waits for the same answer. Other content: `request_id_reused`.
+  - The engine keeps the answer for 10 minutes. The same id and content (`ageMs` and `ask` do not
+    count) from the same client gets it again with `repeated: true`, and nothing happens twice.
+    While the first is still running, the second waits for the same answer, or gets `still_working`
+    when its time is up. Work that has begun is never refused because somebody asked or repeated.
+    Other content: `request_id_reused`.
   - **Once work has begun, the id stays, with its true outcome,** also if the client already got
     `deadline_exceeded` or `unavailable`. `cancelled` is always kept, so a repeat never starts what
     a stop has dropped. Not kept are only refusals from before the work: `rate_limited`, and
     `unavailable` or `deadline_exceeded` without any effect.
   - With an old `engineInstance`: `outcome_unknown`.
-  - **`ask: true`** only asks: the first answer, or `not_received`. Nothing is done.
+  - **`ask: true`** only asks, and nothing is done: the first answer, `still_working`, or
+    `not_received`, which means that it never arrived. If the first try still comes after
+    `not_received`, it is `cancelled`; only a repeat with `ageMs` can carry it out.
   - **A client repeats by itself only within 10 seconds of the person's action** (without a person,
     as in an automation: of the first try), with the same id, content and `engineInstance`, as the
     same paired client and on the same way: never first at home and then through the cloud. Music
-    that begins minutes later would surprise people.
+    that begins minutes later would surprise people. **No answer after 2 seconds: it asks,** and
+    after `still_working` again, a second later. It never leaves a wish open.
+  - **`ageMs`, the time since the wish, goes with every repeat** and with a wish that did not leave
+    at once, because it waited for a connection or behind another request. The engine looks for the
+    id first. If it does not know it, and **another client** has given a newer command for one of
+    the rooms, or for the player, nothing is done: `newer_command`. A client says so: "Not played:
+    somebody has done something else there since."
+
+    | | |
+    | --- | --- |
+    | Newer | Accepted within the last `ageMs`, and 5 seconds more for the way. For `pause` and `stop` without the 5 seconds: in doubt it is silent |
+    | Commands that count | `play`, `playHere`, `pause`, `resume`, `stop`, `next`, `previous`, `seek`, `crossfade`, and what begins or ends a route; also with `changed: false`. Not volume, `gain`, `mute` or a name |
+    | Rooms | Those that the request reaches when the engine accepts it, through all buses; for a group, each of its rooms |
+    | Above 10,000 | The engine only asks, as with `ask: true` |
+
+  - **A client's own commands do not count there; it keeps their order itself:** after a later one
+    for the same room or player it only asks for the older one, and drops one that has not left yet.
   - **After that it only asks,** and shows the truth. From 9 minutes on, or with `outcome_unknown`,
     it reads the state, says "not sure", and never repeats: close to 10 minutes, `not_received`
     could be untrue.
@@ -367,11 +441,12 @@ state before the list.
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
 - **One transport command at a time for each input,** and one volume for each output. The next ones
-  wait in order, at most 4, then `rate_limited`. **A `stop` is always taken: it also drops every
-  `play` for this input that still waits,** for example for slow storage, also one from an `apply`.
-  If that one has no answer yet, it gets `cancelled`. **Commands for one input are carried out in
-  the order in which the engine accepted them,** whoever sent them. A `stop` in an `apply` does the
-  same when the list takes effect.
+  wait in order, at most 4, then `rate_limited`. One that has waited 10 seconds is not begun:
+  `cancelled`. **A `stop` is always taken: it also drops every `play` for this input that still
+  waits,** for example for slow storage, also one from an `apply`. If that one has no answer yet, it
+  gets `cancelled`. **Commands for one input are carried out in the order in which the engine
+  accepted them,** whoever sent them. A `stop` in an `apply` does the same when the list takes
+  effect.
 
 ## 4. The aim for outputs
 
@@ -732,7 +807,9 @@ above. `messages` in operations.json has the form of each message, and the examp
   connection, and one connection for each paired client. The engine keeps places for apps and Home
   Assistant that browsers cannot take.
 - At most 4 requests are open at a time. One more place is only for `router.transport` with `action:
-  "stop"`, by input or by output. A stop inside `apply` is an ordinary change.
+  "stop"`, by input or by output. **An `ask` for a `requestId` that is still open on the same
+  connection takes none,** at most one at a time for each, otherwise `rate_limited`. A stop inside
+  `apply` is an ordinary change.
 - **Over WebSocket, a request has at most 8 KiB, all of it; a longer one closes the connection**
   with 1009, so a client counts first. Over HTTP it gets `too_large`. The older limit of 4 KiB for
   the body does not hold here. With ids of 22 characters, 80 routes fit, and a group of 200 outputs;
@@ -746,7 +823,9 @@ above. `messages` in operations.json has the form of each message, and the examp
   only, no compression, limits for the whole computer.
 
 **Small messages.** [reader.py](reader.py) is the reference for all of this, and `sequences` in the
-examples show messages in order and what a client then has. Every client runs them in its tests.
+examples show messages in order and what a client then has. `repeats` there show lost answers and
+repeated commands: `engine` what an engine answers and what then plays, `client` what a client sends
+and says. Every client and every engine runs its part in its tests.
 
 - **A whole entry** has `whole: true` in `watch` and `changes` and replaces what the client has:
   every new one, all in the first messages of a watch, and all after going on. `state` has only
@@ -930,10 +1009,10 @@ Where they and this text differ, this text counts.
 | --- | --- |
 | Fields of `track`, `queue`, `skipped`; the position and how a client works it out; when `trackInstance` rises; what a jump is | [local-player.md](../app-wire/local-player.md), the state of the player and its events |
 | `modes`: order, repeat, the end of a folder | [player-modes.md](../app-wire/player-modes.md) |
-| `preparing`: `copying`, `held`, `ready`, `failed`, and when something starts by itself | [player-preparing.md](../app-wire/player-preparing.md) |
+| `preparing`: `copying`, `held`, `ready`, `failed`, and when something starts by itself (`finding`: section 3) | [player-preparing.md](../app-wire/player-preparing.md) |
 | `tags` | [player-tags.md](../app-wire/player-tags.md) |
 | `browse`: order, `truncated`, how long an `id` lives, how many requests | [Browse](../app-wire/local-player.md#browse) |
-| Where a folder or a book begins, and which file is refused with what; for `seek`, `not_active` is checked before `stale_track` | [Commands](../app-wire/local-player.md#commands) |
+| Where a folder begins, and which file is refused with what; for `seek`, `not_active` is checked before `stale_track` | [Commands](../app-wire/local-player.md#commands) |
 | Storage that is slow or hangs never holds up a `stop` | [Slow or hung storage](../app-wire/local-player.md#slow-or-hung-storage) |
 | Watch: always the newest state, a gap in the sequence, limits for a client (how it is confirmed: section 9) | local-player.md and [session-watch.md](../app-wire/session-watch.md) |
 | Keepalive; reconnecting, `401`, `429`, `503`, a new `engineInstance` | [Connections](../app-wire/local-player.md#connections-and-vanished-clients), [Reconnection](../app-wire/local-player.md#reconnection) |
