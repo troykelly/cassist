@@ -446,3 +446,78 @@ fn a_connection_that_is_not_from_here_uses_up_only_the_tries_of_the_network() {
         .try_browser_code(now, Typist::Here, "2222-2222")
         .is_ok());
 }
+
+#[test]
+fn a_browser_leaves_at_once_and_forgets_its_cookie() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let forgets = "\r\nSet-Cookie: __Host-cassist=; Max-Age=0; Path=/; Secure; HttpOnly; \
+                   SameSite=Strict\r\n";
+    let leave = |cookie: &str| {
+        let answer = page.send("/v1/browser/leave", &with(cookie), "{}");
+        assert_eq!(status(&answer), 200, "{answer}");
+        assert!(answer.contains(forgets), "{answer}");
+        body(&answer)
+    };
+    let left = |changed: bool, saved: &str| json!({"changed": changed, "saved": saved});
+    let value = cookie(&page.pair(&page.code(Permission::Control), 1, ""));
+    settled(&service);
+    // Nobody has said how to look whether a restart finds the save, so it is not promised.
+    assert_eq!(leave(&value), left(true, "not_on_disk"));
+    assert_eq!(page.session(&with(&value)), json!({"paired": false}));
+    assert!(service.paired_controllers().unwrap().is_empty());
+
+    let path = fixture.path.clone();
+    service.reopens_with(move || std::fs::File::open(&path).map(Into::into));
+    let value = cookie(&page.pair(&page.code(Permission::Control), 1, ""));
+    settled(&service);
+    // The disk refuses. It has no access all the same, and asking again saves again.
+    let blocker = fixture.path.join("controllers.json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    assert_eq!(leave(&value), left(true, "not_on_disk"));
+    assert_eq!(page.session(&with(&value)), json!({"paired": false}));
+    assert_eq!(service.removed_controllers().unwrap().len(), 1);
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(leave(&value), left(false, "saved"));
+    assert!(service.removed_controllers().unwrap().is_empty());
+    // Nobody at all leaves without harm.
+    assert_eq!(leave(&value), left(false, "saved"));
+    let more = page.send("/v1/browser/leave", "", r#"{"id":"x"}"#);
+    assert_eq!(body(&more)["error"]["code"], "unknown_field");
+    assert_eq!(body(&more)["error"]["field"], "id");
+}
+
+/// The rule for a connection that goes on: only after a valid cookie.
+#[tokio::test]
+async fn only_a_paired_browser_may_go_on_with_its_connection() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let host = &page.host;
+    let ask = async |path: &str, cookie: &str, body: &str| {
+        let length = body.len();
+        let head = format!(
+            "POST /v1/browser/{path} HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+             {cookie}Content-Length: {length}\r\n\r\n"
+        );
+        let head = Head::parse(head.as_bytes(), &service.state.identity);
+        let head = head.unwrap().unwrap();
+        head.answer(&service.state, Typist::Network(None), body.as_bytes())
+            .await
+    };
+    let code = page.code(Permission::Control);
+    let paired = ask("pair", "", &entry(&code, 1)).await;
+    assert!(paired.status.starts_with("200") && !paired.may_stay);
+    let value = cookie(&paired.headers);
+    assert!(ask("session", &with(&value), "{}").await.may_stay);
+    for (path, cookie, body) in [
+        ("session", String::new(), "{}"),
+        ("session", with(&"A".repeat(43)), "{}"),
+        ("session", with(&value), "[]"),
+        ("pair", with(&value), "{}"),
+        ("leave", with(&value), "{}"),
+    ] {
+        assert!(!ask(path, &cookie, body).await.may_stay, "{path} {body}");
+    }
+}

@@ -20,7 +20,7 @@ use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 /// One synthetic player: its identity, address and pairing directory. They stay
 /// the same when the service restarts.
 pub(in crate::lan_service) struct Fixture {
-    path: PathBuf,
+    pub(in crate::lan_service) path: PathBuf,
     pub(in crate::lan_service) listener: TcpListener,
     leaf: CertificateDer<'static>,
     key: Vec<u8>,
@@ -1876,4 +1876,27 @@ fn a_new_try_never_gets_the_result_of_one_that_has_ended() {
     assert!(service.revoke_grant(grant.id).unwrap());
     let answer = again(&enter);
     assert_eq!(status(&answer), 200, "{answer}");
+}
+
+/// Two others are being saved. A right code waits for its turn, and is not turned away.
+#[test]
+fn a_right_code_waits_for_its_turn_at_the_disk() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grants = [player(&service), player(&service), player(&service)];
+    let slots = &pairings(&service).redeems;
+    let held = pairings(&service).store.hold_disk();
+    let first = [&grants[0], &grants[1]].map(|grant| start_save(&service.state, grant, 1).unwrap());
+    assert_eq!(slots.available_permits(), 0);
+    thread::scope(|scope| {
+        let third = scope.spawn(|| redeem_grant(&service, &grants[2], 1));
+        thread::sleep(PLACE_WAIT / 4);
+        assert!(!third.is_finished());
+        drop(held);
+        let answer = third.join().unwrap();
+        assert_eq!(status(&answer), 201, "{answer}");
+    });
+    wait_for("the saves", || {
+        first.iter().all(|save| *save.borrow() == Some(Ok(())))
+    });
 }

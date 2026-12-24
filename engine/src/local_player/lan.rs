@@ -16,8 +16,9 @@ use super::{
 };
 use crate::{
     lan::{
-        AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused, GrantId,
-        PairedController, PairingError, Permission, RedeemError, GRANT_SECS, MAX_PAIRINGS,
+        last_used, AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused,
+        ControllerId, GrantId, PairedController, PairingError, Permission, RedeemError, GRANT_SECS,
+        MAX_PAIRINGS,
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
@@ -272,14 +273,19 @@ impl Log {
 
     /// Home Assistant's page made a code that can change everything. Never the code.
     fn setup_code(&self, reason: AccessReason, user: &str) {
-        // It comes from outside, so it is written only in the form that it has there.
-        let known = (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_hexdigit());
-        let user = if known { user } else { "unknown" };
+        let user = known_user(user);
         let reason = match reason {
             AccessReason::First => "first",
             AccessReason::Lost => "lost",
         };
         let text = format!("setup_code_made: home_assistant, {reason}, user {user}");
+        let _ = self.0.try_send(Line::Text(text));
+    }
+
+    /// Never the name of the device, which comes from outside.
+    fn removed(&self, id: ControllerId, user: &str) {
+        let (id, user) = (id.wire(), known_user(user));
+        let text = format!("device_removed: home_assistant, {id}, user {user}");
         let _ = self.0.try_send(Line::Text(text));
     }
 
@@ -424,6 +430,42 @@ impl Refusal {
             reason: Some(reason),
         }
     }
+}
+
+/// It comes from outside, so it is written only in the form that it has there.
+fn known_user(user: &str) -> &str {
+    let known = (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_hexdigit());
+    if known {
+        user
+    } else {
+        "unknown"
+    }
+}
+
+/// One paired device, for the page in Home Assistant. Times are in Unix seconds.
+#[allow(dead_code, reason = "that page is not in the engine yet")]
+pub(crate) struct AccessDevice {
+    /// Never given to another device.
+    pub(crate) id: ControllerId,
+    /// The device chose it. Cleaned, and can be empty.
+    pub(crate) name: String,
+    pub(crate) right: Permission,
+    pub(crate) paired_at: u64,
+    /// `None` if it was never used.
+    pub(crate) last_used: Option<u64>,
+    /// It has no access any more, but a restart may bring it back.
+    pub(crate) removed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessRemoval {
+    Saved,
+    /// It has no access now. A restart may bring it back, so try again.
+    NotSaved,
+    /// The same, but the disk may still answer.
+    StillSaving,
+    /// There is no such device, and nothing is left to save about it.
+    Gone,
 }
 
 /// As the page in Home Assistant shows it, `XXXX-XXXX`.
@@ -1231,6 +1273,69 @@ impl Lan {
         })
     }
 
+    /// The paired devices, newest first, for the page in Home Assistant. Also works when
+    /// every place is taken. Never waits for the disk.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) fn devices(&self) -> Result<Vec<AccessDevice>, AccessTrouble> {
+        let device = |entry: &PairedController, removed| AccessDevice {
+            id: entry.controller_id,
+            name: entry.name.clone(),
+            right: entry.permission,
+            paired_at: entry.paired_at_unix_seconds,
+            last_used: entry
+                .used
+                .then(|| last_used(entry.paired_at_unix_seconds, entry.expires_at_unix_seconds)),
+            removed,
+        };
+        let lists = self.with_service(|running| {
+            let service = &running.service;
+            let removed = service.removed_controllers().map_err(refusal)?;
+            Ok((removed, service.paired_controllers().map_err(refusal)?))
+        });
+        let (removed, paired) = lists.map_err(AccessTrouble::from)?;
+        let removed = removed.iter().map(|entry| device(entry, true));
+        Ok(removed
+            .chain(paired.iter().map(|entry| device(entry, false)))
+            .collect())
+    }
+
+    /// Ends the access of one device at once, and then saves that. `user` is as for
+    /// `make_access_code`. Repeating it saves again.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) async fn remove_device(
+        &self,
+        id: ControllerId,
+        user: &str,
+    ) -> Result<AccessRemoval, AccessTrouble> {
+        let end = Instant::now() + REMOVAL_WAIT;
+        let removal = self.with_service(|running| {
+            let service = &running.service;
+            let named = |entry: &PairedController| entry.controller_id == id;
+            let paired = service.paired_controllers().map_err(refusal)?;
+            let reopen = Self::reopen(running);
+            if paired.iter().any(named) {
+                let removal = service.revoke_controller_saved(id, reopen);
+                return removal.map(Some).map_err(refusal);
+            }
+            let removed = service.removed_controllers().map_err(refusal)?;
+            if removed.iter().any(named) {
+                return service.save_pairings(reopen).map(Some).map_err(refusal);
+            }
+            Ok(None)
+        });
+        let Some(removal) = removal.map_err(AccessTrouble::from)? else {
+            return Ok(AccessRemoval::Gone);
+        };
+        if removal.found {
+            self.log.removed(id, user);
+        }
+        Ok(match saved_by(removal, end).await {
+            RemovalSave::Saved => AccessRemoval::Saved,
+            RemovalSave::StillSaving => AccessRemoval::StillSaving,
+            _ => AccessRemoval::NotSaved,
+        })
+    }
+
     /// Whether a code could be used now.
     fn may_pair(&self, running: &Running) -> Result<(), Refusal> {
         let service = &running.service;
@@ -1645,6 +1750,11 @@ fn open(
         listener,
     )
     .map_err(|error| start_category(&error))?;
+    let again = Arc::clone(&folder);
+    service.reopens_with(move || {
+        let found = again.find_pairings();
+        found.map_err(|error| io::Error::other(error.category()))
+    });
     Ok(Running {
         service: Arc::new(service),
         folder,

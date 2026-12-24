@@ -56,9 +56,29 @@ pub(super) struct Answer {
     /// Can hold the cookie.
     pub(super) headers: Zeroizing<String>,
     pub(super) body: Vec<u8>,
+    /// Whether more requests may follow on this connection: only after a valid cookie.
+    /// The body was read to its end before every such answer.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "each connection still has one request")
+    )]
+    pub(super) may_stay: bool,
 }
 
 impl Answer {
+    /// Also makes the browser forget its cookie.
+    fn goodbye(body: &impl Serialize) -> Self {
+        let mut answer = Self::good(body, None);
+        for part in [
+            "Set-Cookie: ",
+            COOKIE,
+            "=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict\r\n",
+        ] {
+            answer.headers.push_str(part);
+        }
+        answer
+    }
+
     fn good(body: &impl Serialize, cookie: Option<&Secret>) -> Self {
         // Room for everything, so that no copy of the cookie is left behind.
         let mut headers = Zeroizing::new(String::with_capacity(256));
@@ -80,15 +100,18 @@ impl Answer {
             media: "application/json",
             headers,
             body: serde_json::to_vec(body).expect("plain fields"),
+            may_stay: false,
         }
     }
 }
 
 /// Why a request was refused, with the fixed sentences of the router API. Nothing from
 /// the request is in them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
     Invalid,
+    /// With its name, if that is one that a request could have.
+    UnknownField(Option<String>),
     /// Not from our own page, or not at one of our addresses.
     Forbidden,
     /// Never says whether the code was wrong, used, replaced or too old.
@@ -123,12 +146,18 @@ impl From<PairingError> for Refusal {
 
 impl From<Refusal> for Answer {
     fn from(refusal: Refusal) -> Self {
-        let (status, code, message, next) = match refusal {
+        let (status, code, message, next) = match &refusal {
             Refusal::Invalid => (
                 "400 Bad Request",
                 "invalid_request",
                 "This request is not valid.",
                 "Compare it with the description of the operation.",
+            ),
+            Refusal::UnknownField(_) => (
+                "400 Bad Request",
+                "unknown_field",
+                "This request has a field that does not exist.",
+                "Take the field in `field` out, or correct its name.",
             ),
             Refusal::Forbidden => (
                 "403 Forbidden",
@@ -155,10 +184,10 @@ impl From<Refusal> for Answer {
                 "Remove one that is not used any more, then try the same code again.",
             ),
             Refusal::NotSaved => (
-                "503 Service Unavailable",
+                "507 Insufficient Storage",
                 "not_saved",
-                "The pairing could not be saved.",
-                "Check the disk of the computer that plays, then try the same code again.",
+                "The computer Cassist runs on could not save this. Nothing was changed.",
+                "Check that its disk is not full.",
             ),
             Refusal::NotFound => (
                 "404 Not Found",
@@ -185,13 +214,13 @@ impl From<Refusal> for Answer {
                 "Try again later.",
             ),
         };
-        let later = matches!(
-            refusal,
-            Refusal::TooMany | Refusal::NotSaved | Refusal::Unavailable
-        );
+        let later = matches!(refusal, Refusal::TooMany | Refusal::Unavailable);
         let mut error = serde_json::json!({"code": code, "message": message, "next": next});
         if later {
             error["retryAfterMs"] = 1_000.into();
+        }
+        if let Refusal::UnknownField(Some(field)) = &refusal {
+            error["field"] = field.as_str().into();
         }
         let number: u16 = status[..3]
             .parse()
@@ -206,6 +235,7 @@ impl From<Refusal> for Answer {
             media: "application/problem+json",
             headers: Zeroizing::new(headers.into()),
             body: body.to_string().into_bytes(),
+            may_stay: false,
         }
     }
 }
@@ -214,6 +244,7 @@ impl From<Refusal> for Answer {
 enum Path {
     Pair,
     Session,
+    Leave,
 }
 
 /// A request that comes from our own page at one of our own addresses.
@@ -301,6 +332,7 @@ impl Head {
         let path = match (request.method, request.path) {
             (Some("POST"), Some("/v1/browser/pair")) => Path::Pair,
             (Some("POST"), Some("/v1/browser/session")) => Path::Session,
+            (Some("POST"), Some("/v1/browser/leave")) => Path::Leave,
             _ => return Err(Refusal::NotFound),
         };
         let length = length.ok_or(Refusal::Invalid)?;
@@ -326,6 +358,7 @@ impl Head {
         let answer = match self.path {
             Path::Pair => self.pair(state, typist, body).await,
             Path::Session => self.session(state, body),
+            Path::Leave => self.leave(state, body).await,
         };
         answer.unwrap_or_else(Answer::from)
     }
@@ -382,6 +415,39 @@ impl Head {
         Ok(paired(&receipt.ok_or(Refusal::CodeNotValid)?))
     }
 
+    /// Always deletes the cookie, unless nothing could be done at all.
+    async fn leave(self, state: &Arc<State>, body: &[u8]) -> Result<Answer, Refusal> {
+        if !body.is_empty() {
+            let Nothing {} = object(body)?;
+        }
+        let kind = self.kind();
+        let (changed, id) = {
+            let mut authority = state.authority()?;
+            let now = now(state)?;
+            let own = match &self.cookie {
+                Some(cookie) => match authority.authenticate_as(now, cookie, &kind) {
+                    Ok(user) => Some(user.controller_id()),
+                    Err(crate::lan::AccessError::Unauthenticated) => None,
+                    Err(_) => return Err(Refusal::Unavailable),
+                },
+                None => None,
+            };
+            // Asked again after a save that failed: it is saved again.
+            let removed = || authority.removed_with(self.cookie.as_ref()?, &kind);
+            (own.is_some(), own.or_else(removed))
+        };
+        let Some(id) = id else {
+            let saved = "saved";
+            return Ok(Answer::goodbye(&Left { changed, saved }));
+        };
+        let saved = match pairing::end_own(state, id).await? {
+            Some(pairing::RevocationSave::Saved) => "saved",
+            Some(_) => "not_on_disk",
+            None => "still_saving",
+        };
+        Ok(Answer::goodbye(&Left { changed, saved }))
+    }
+
     /// Never says `paired: false` if that is not certain.
     fn session(&self, state: &State, body: &[u8]) -> Result<Answer, Refusal> {
         if !body.is_empty() {
@@ -394,11 +460,20 @@ impl Head {
             return not();
         };
         match authority.authenticate_as(now, cookie, &self.kind()) {
-            Ok(user) => Ok(Answer::good(&Session::new(user.permission()), Some(cookie))),
+            Ok(user) => Ok(Answer {
+                may_stay: true,
+                ..Answer::good(&Session::new(user.permission()), Some(cookie))
+            }),
             Err(crate::lan::AccessError::Unauthenticated) => not(),
             Err(_) => Err(Refusal::Unavailable),
         }
     }
+}
+
+#[derive(Serialize)]
+struct Left {
+    changed: bool,
+    saved: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -455,7 +530,16 @@ fn object<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Refusal> {
     if !body.trim_ascii_start().starts_with(b"{") {
         return Err(Refusal::Invalid);
     }
-    serde_json::from_slice(body).map_err(|_| Refusal::Invalid)
+    serde_json::from_slice(body).map_err(|error| {
+        let error = error.to_string();
+        let Some(rest) = error.strip_prefix("unknown field `") else {
+            return Refusal::Invalid;
+        };
+        let field = rest.split('`').next().unwrap_or_default();
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        let is_name = (1..=64).contains(&field.len()) && field.bytes().all(plain);
+        Refusal::UnknownField(is_name.then(|| field.to_owned()))
+    })
 }
 
 /// The caller holds the authority, so no other sample is newer.

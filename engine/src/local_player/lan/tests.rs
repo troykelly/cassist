@@ -2320,3 +2320,52 @@ fn the_log_names_a_user_only_in_the_form_that_an_id_has() {
     let expected = [known, "unknown", "unknown", "unknown", "unknown"].map(line);
     assert_eq!(home.said.lines(), expected);
 }
+
+/// What the page in Home Assistant can do for an owner who has no other way.
+#[test]
+fn a_device_can_be_removed_when_every_place_is_taken() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        assert_eq!(lan.devices().err(), Some(AccessTrouble::Starting));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, Permission::Setup).await;
+            for _ in 1..MAX_PAIRINGS {
+                paired_device(&home, &lan, Permission::Read).await;
+            }
+            assert_eq!(lan.access().unwrap_err(), AccessTrouble::Full);
+            let devices = || lan.devices().ok().unwrap();
+            assert_eq!(devices().len(), MAX_PAIRINGS);
+            assert!(devices().iter().all(|device| device.last_used.is_none()));
+            assert_eq!(asked(&home, &token).await, 200);
+            let first = devices().pop().unwrap();
+            assert!(first.last_used.is_some() && !first.removed);
+            assert_eq!((&*first.name, first.right), ("", Permission::Setup));
+
+            // The disk refuses: it has no access all the same, and stays in the list.
+            let obstacle = home.path("pairings/controllers.json.tmp");
+            fs::create_dir(&obstacle).unwrap();
+            let removal = lan.remove_device(first.id, "ab12").await;
+            assert_eq!(removal, Ok(AccessRemoval::NotSaved));
+            assert_eq!(asked(&home, &token).await, 401);
+            assert!(devices().iter().any(|d| d.id == first.id && d.removed));
+            fs::remove_dir(&obstacle).unwrap();
+            for expected in [AccessRemoval::Saved, AccessRemoval::Gone] {
+                let removal = lan.remove_device(first.id, "ab12").await;
+                assert_eq!(removal, Ok(expected));
+            }
+            assert_eq!(devices().len(), MAX_PAIRINGS - 1);
+            assert_eq!(lan.access().unwrap().reason, AccessReason::Lost);
+        })
+        .await;
+    });
+    // Once, and without a name.
+    let said = home.said.lines();
+    let removals = said
+        .iter()
+        .filter(|line| line.starts_with("device_removed: "));
+    let removals: Vec<_> = removals.collect();
+    assert_eq!(removals.len(), 1);
+    assert!(removals[0].ends_with(", user ab12"), "{removals:?}");
+}

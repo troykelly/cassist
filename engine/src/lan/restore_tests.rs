@@ -1708,7 +1708,7 @@ impl Player {
         nonce: u8,
         replaces: Option<ControllerId>,
     ) -> Result<PairingReceipt, RedeemError> {
-        self.enter_as(Typist::Network, code, nonce, replaces)
+        self.enter_as(Typist::Network(None), code, nonce, replaces)
     }
 
     fn enter_as(
@@ -1838,7 +1838,7 @@ fn tries_at_browser_codes_are_limited_each_second() {
         let full = player.enter_as(typist, &code, 1, None).unwrap_err();
         assert_eq!(full, PairingError::Capacity.into());
     };
-    flood(Typist::Network, "2222-2222");
+    flood(Typist::Network(None), "2222-2222");
     let other = player.code(Permission::Read);
     player.enter_as(Typist::Here, &other, 1, None).unwrap();
     player.advance(1);
@@ -2253,4 +2253,168 @@ fn a_code_makes_only_the_kind_of_pairing_that_it_is_for() {
         again("https://cassist.example:8443"),
         Err(PairingError::InvalidGrant)
     );
+}
+
+fn device_code(
+    player: &Player,
+    maker: ControllerId,
+    right: Permission,
+    for_browser: bool,
+) -> Result<DeviceCode, DeviceCodeRefused> {
+    let mut authority = player.authority.lock().unwrap();
+    authority.issue_device_code(player.now(), maker, right, for_browser)
+}
+
+fn browser_code(made: Result<DeviceCode, DeviceCodeRefused>) -> Zeroizing<String> {
+    match made {
+        Ok(DeviceCode::Browser(made)) => made.code,
+        Ok(DeviceCode::Client(_)) => panic!("for a client"),
+        Err(refused) => panic!("{refused:?}"),
+    }
+}
+
+#[test]
+fn a_device_with_setup_makes_codes_that_give_less_and_end_with_it() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (_, setup) = player.pair(Permission::Setup);
+    let (_, other) = player.pair(Permission::Setup);
+    let (_, control) = player.pair(Permission::Control);
+    let maker = setup.controller_id;
+    let refused = |maker, right| device_code(&player, maker, right, true).err();
+    let forbidden = Some(DeviceCodeRefused::Forbidden);
+    assert_eq!(refused(control.controller_id, Permission::Read), forbidden);
+    assert_eq!(refused(ControllerId([9; 16]), Permission::Read), forbidden);
+    assert_eq!(refused(maker, Permission::Setup), forbidden);
+
+    // One code waits at a time. A new one ends the own one, of either kind.
+    let first = browser_code(device_code(&player, maker, Permission::Control, true));
+    let Ok(DeviceCode::Client(long)) = device_code(&player, maker, Permission::Read, false) else {
+        panic!("no code");
+    };
+    assert_eq!(player.enter(&first, 1, None).unwrap_err(), NOT_VALID);
+    let waiting = Some(DeviceCodeRefused::Waiting);
+    assert_eq!(refused(other.controller_id, Permission::Read), waiting);
+    let paired = player.redeem(&long, 1).unwrap();
+    assert_eq!(paired.permission, Permission::Read);
+    let list = player.authority.lock().unwrap().paired_controllers();
+    let from = CodeFrom::Client(maker);
+    assert!(list[0].made_for.code_from == from && list[0].controller_id == paired.controller_id);
+
+    // It can be taken back, and only by its maker.
+    let code = browser_code(device_code(&player, maker, Permission::Control, true));
+    let cancel = |id| player.authority.lock().unwrap().cancel_device_code(id);
+    assert!(!cancel(other.controller_id));
+    assert!(cancel(maker) && !cancel(maker));
+    assert_eq!(player.enter(&code, 1, None).unwrap_err(), NOT_VALID);
+
+    // Whoever sits at this computer goes first, with either kind of code.
+    for app in [true, false] {
+        let code = browser_code(device_code(&player, maker, Permission::Control, true));
+        if app {
+            player.issue(Permission::Read);
+        } else {
+            player.code(Permission::Read);
+        }
+        assert_eq!(player.enter(&code, 1, None).unwrap_err(), NOT_VALID);
+        assert_eq!(refused(maker, Permission::Read), waiting);
+        player.advance(GRANT_SECS);
+    }
+
+    // It ends with its maker: removed, or ended by itself.
+    let code = browser_code(device_code(&player, maker, Permission::Control, true));
+    let mut authority = player.authority.lock().unwrap();
+    assert!(authority.revoke_controller_immediately(maker));
+    drop(authority);
+    assert_eq!(player.enter(&code, 1, None).unwrap_err(), NOT_VALID);
+    assert_eq!(refused(maker, Permission::Read), forbidden);
+}
+
+/// Without access at once, but listed until no restart can bring it back.
+#[test]
+fn a_removed_device_is_listed_until_its_removal_is_saved() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let (grant, first) = player.pair(Permission::Setup);
+    let (_, second) = player.pair(Permission::Read);
+    let removed = |player: &Player| {
+        let list = player.authority.lock().unwrap().removed_controllers();
+        list.iter().map(|entry| entry.number).collect::<Vec<_>>()
+    };
+    disk.plan(&[Outcome::Old(Cause::NoSpace), Outcome::Unknown(false)]);
+    assert!(player.revoke(grant.id).saved.is_err());
+    assert!(!player.accepts(&first.access_token));
+    assert_eq!((removed(&player), player.numbers()), (vec![1], vec![2]));
+    {
+        let authority = player.authority.lock().unwrap();
+        let who = |token| authority.removed_with(token, &Kind::Client);
+        assert_eq!(who(&first.access_token), Some(first.controller_id));
+        assert_eq!(who(&second.access_token), None);
+        let as_browser = authority.removed_with(&first.access_token, &at(PLACE));
+        assert_eq!(as_browser, None);
+    }
+    // An unknown result is none. A restart now brings it back.
+    player.maintain().unwrap_err();
+    assert_eq!(removed(&player), [1]);
+    assert_eq!(disk.start(START + 1).unwrap().numbers(), [2, 1]);
+
+    // One that is removed during a save is not in it.
+    let (other, id) = (player.clone(), second.controller_id);
+    disk.during(move || {
+        assert!(other
+            .authority
+            .lock()
+            .unwrap()
+            .revoke_controller_immediately(id));
+    });
+    player.maintain().unwrap();
+    assert_eq!(removed(&player), [2]);
+    player.maintain().unwrap();
+    assert!(removed(&player).is_empty());
+    assert!(disk.start(START + 1).unwrap().numbers().is_empty());
+}
+
+/// Both are in one save, so the replaced one is never listed as a removal that waits.
+#[test]
+fn a_replaced_browser_is_no_open_removal() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let first = player.enter(&player.code(Permission::Read), 1, None);
+    let id = Some(first.unwrap().controller_id);
+    player.enter(&player.code(Permission::Read), 1, id).unwrap();
+    let authority = player.authority.lock().unwrap();
+    assert!(authority.removed_controllers().is_empty());
+}
+
+/// One guest that only guesses leaves the tries of everybody else alone.
+#[test]
+fn one_address_has_few_tries_of_its_own() {
+    let disk = Fake::default();
+    let player = disk.start(START).unwrap();
+    let code = player.code(Permission::Control);
+    let from = |last: u8| Typist::Network(Some([192, 168, 1, last].into()));
+    let full = RedeemError::from(PairingError::Capacity);
+    let wrong = |typist| player.enter_as(typist, "2222-2222", 1, None).unwrap_err();
+    for _ in 0..CODE_TRIES_PER_ADDRESS {
+        assert_eq!(wrong(from(66)), NOT_VALID);
+    }
+    // The same guest by another way of writing his address.
+    let mapped = std::net::Ipv4Addr::new(192, 168, 1, 66).to_ipv6_mapped();
+    for _ in 0..200 {
+        assert_eq!(wrong(from(66)), full);
+        assert_eq!(wrong(Typist::Network(Some(mapped.into()))), full);
+    }
+    // Not even the right code, and it is not used up by that.
+    let refused = player.enter_as(from(66), &code, 1, None).unwrap_err();
+    assert_eq!(refused, full);
+    player.enter_as(from(7), &code, 1, None).unwrap();
+    // Many addresses together still have the limit of all.
+    let code = player.code(Permission::Control);
+    let tried = CODE_TRIES_PER_ADDRESS + 1;
+    for last in 0..CODE_TRIES_PER_SECOND - tried {
+        assert_eq!(wrong(from(100 + last as u8)), NOT_VALID);
+    }
+    assert_eq!(player.enter_as(from(8), &code, 1, None).unwrap_err(), full);
+    player.advance(1);
+    player.enter_as(from(66), &code, 1, None).unwrap();
 }

@@ -39,8 +39,10 @@ const REDEEM_SLOTS: usize = 2;
 /// How long a client waits for its pairing to be saved. Shorter than the
 /// connection deadline, so that it still gets an answer. The save goes on.
 const REDEEM_WAIT: Duration = Duration::from_secs(3);
+/// How long a client with a right code first waits for one of the slots.
+const PLACE_WAIT: Duration = Duration::from_secs(1);
 const _: () = assert!(
-    REDEEM_WAIT.as_secs() < CONNECTION_DEADLINE.as_secs(),
+    REDEEM_WAIT.as_secs() + PLACE_WAIT.as_secs() < CONNECTION_DEADLINE.as_secs(),
     "a client must get its 503 before its connection ends"
 );
 
@@ -181,6 +183,8 @@ impl fmt::Display for PairingShutdownError {
 
 impl std::error::Error for PairingShutdownError {}
 
+type Reopen = dyn Fn() -> io::Result<OwnedFd> + Send + Sync;
+
 pub(super) struct Pairings {
     store: PairingStore,
     redeems: Arc<Semaphore>,
@@ -188,6 +192,8 @@ pub(super) struct Pairings {
     /// The pairings that are being saved: at most one for each grant.
     saves: Mutex<Vec<Weak<Save>>>,
     failed_pairing: Mutex<Option<RedeemError>>,
+    /// Opens the directory again by its path, to check that a restart finds a save.
+    reopen: std::sync::OnceLock<Box<Reopen>>,
     /// Told while the certificate is not valid by the clock.
     unfit: Notify,
     /// The certificate begins later than now, although the clock can be right.
@@ -220,6 +226,16 @@ pub(super) fn check_certificate(state: &State) {
 }
 
 impl Pairings {
+    /// Whether what was just saved is where a restart will look.
+    fn place_of(&self, directory: io::Result<OwnedFd>) -> RevocationSave {
+        match directory {
+            Ok(directory) if self.store.is_directory(&directory) == Ok(true) => {
+                RevocationSave::Saved
+            }
+            _ => RevocationSave::DirectoryReplaced,
+        }
+    }
+
     fn certificate_fits(&self, state: &State) -> bool {
         #[cfg(test)]
         if self
@@ -289,17 +305,23 @@ pub(super) async fn redeem(
     state: &Arc<State>,
     request: &Arc<PairingRequest>,
 ) -> Result<(), Problem> {
-    let mut result = match start_or_join(state, request) {
+    let pairings = state.pairings.as_ref().ok_or(Problem::Unavailable)?;
+    let end = tokio::time::Instant::now() + PLACE_WAIT;
+    let mut result = loop {
+        match start_or_join(state, request) {
+            Err(Problem::RateLimited) => {}
+            started => break started?,
+        }
         // 429 promises that the code was not used. An earlier attempt with it may have
         // ended just now, after the caller had looked. Then the caller looks again.
-        Err(Problem::RateLimited)
-            if !state
-                .authority()?
-                .is_waiting(&request.grant, request.browser.is_some()) =>
-        {
-            return Ok(())
+        let for_browser = request.browser.is_some();
+        if !state.authority()?.is_waiting(&request.grant, for_browser) {
+            return Ok(());
         }
-        started => started?,
+        // The code is right, and some clients never try again by themselves. So it waits
+        // for its turn at the disk. Another one can be faster, and then it waits again.
+        let place = tokio::time::timeout_at(end, pairings.redeems.acquire()).await;
+        drop(place.map_err(|_| Problem::RateLimited)?);
     };
     let result = match timeout(REDEEM_WAIT, result.wait_for(Option::is_some)).await {
         Ok(Ok(result)) => *result,
@@ -373,6 +395,39 @@ impl From<RedeemError> for Problem {
             RedeemError::ClockBehind => Self::Unavailable,
         }
     }
+}
+
+/// Ends the pairing of whoever asks, at once, and then saves that. `None` if the save
+/// still runs. If the pairing was removed before, this saves again.
+pub(super) async fn end_own(
+    state: &Arc<State>,
+    id: ControllerId,
+) -> Result<Option<RevocationSave>, Problem> {
+    let pairings = state.pairings.as_ref().ok_or(Problem::Unavailable)?;
+    {
+        let mut authority = state.authority()?;
+        authority.revoke_controller_immediately(id);
+        close_sockets(state, &authority);
+    }
+    let (ended, mut save) = watch::channel(None);
+    let started = run(state, &pairings.revokes, move |state, pairings| {
+        let saved = pairings.store.save_now(&state.authority, ClockSample::now);
+        let found = match (saved, pairings.reopen.get()) {
+            (Err(error), _) => RevocationSave::NotSaved(Some(error)),
+            (Ok(()), Some(reopen)) => pairings.place_of(reopen()),
+            (Ok(()), None) => RevocationSave::DirectoryReplaced,
+        };
+        ended.send_replace(Some(found));
+    });
+    if started.is_err() {
+        return Ok(Some(RevocationSave::NotSaved(None)));
+    }
+    let ended = timeout(REDEEM_WAIT, save.wait_for(Option::is_some)).await;
+    Ok(match ended {
+        Ok(Ok(found)) => *found,
+        Ok(Err(_)) => Some(RevocationSave::NotSaved(None)),
+        Err(_) => None,
+    })
 }
 
 /// What the owner should know about the stored pairings. Holds no secret, and
@@ -627,6 +682,22 @@ impl LocalService {
         given.ok_or(PairingError::Unavailable)
     }
 
+    /// How to open the directory of the pairings again. Only the first call counts.
+    /// Without it, no removal by a device itself is called saved.
+    pub(crate) fn reopens_with(
+        &self,
+        reopen: impl Fn() -> io::Result<OwnedFd> + Send + Sync + 'static,
+    ) {
+        if let Some(pairings) = &self.state.pairings {
+            let _ = pairings.reopen.set(Box::new(reopen));
+        }
+    }
+
+    /// Those that were removed, but may come back at a restart. Never waits for the disk.
+    pub(crate) fn removed_controllers(&self) -> Result<Vec<PairedController>, PairingError> {
+        Ok(self.state.authority()?.removed_controllers())
+    }
+
     /// Whether a client was ever paired here, also if it is gone. Never waits for the
     /// disk.
     pub(crate) fn ever_paired(&self) -> Result<bool, PairingError> {
@@ -813,12 +884,7 @@ impl LocalService {
             let saved = revoke(state, &pairings.store).and_then(|revocation| revocation.saved);
             let _ = result.send(match saved {
                 Err(error) => RevocationSave::NotSaved(Some(error)),
-                Ok(()) => match reopen() {
-                    Ok(directory) if pairings.store.is_directory(&directory) == Ok(true) => {
-                        RevocationSave::Saved
-                    }
-                    _ => RevocationSave::DirectoryReplaced,
-                },
+                Ok(()) => pairings.place_of(reopen()),
             });
         });
         PairingRevocation { found, save }
@@ -867,6 +933,7 @@ fn open(
         revokes: Arc::new(Semaphore::new(REVOKE_SLOTS)),
         saves: Mutex::default(),
         failed_pairing: Mutex::default(),
+        reopen: std::sync::OnceLock::new(),
         unfit: Notify::new(),
         early: Notify::new(),
         #[cfg(test)]
