@@ -25,7 +25,7 @@ const MOST: usize = LEAST + 4 * MAX_ENTRIES;
 /// An index of ten hours has about 14 KiB.
 const MAX_FILES: usize = 1_024;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
-const TEMPORARY: &str = "new";
+const TEMPORARY: &str = "new.part";
 const UNKNOWN: u64 = u64::MAX;
 
 /// Some file systems count changes in steps of two seconds. Two changes within one step could
