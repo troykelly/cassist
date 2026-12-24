@@ -370,15 +370,17 @@ the others:
 2. **A code of its own kind.** `cassist-engine player pair --browser` shows 10 characters, as
    `XXXXX-XXXXX`, from 32 that are hard to confuse. It lives 5 minutes, works once, and dies after 5
    wrong tries by anybody. A new one ends the old one. The rights belong to the code: `control`, or
-   `view` with `--view-only`, or `setup` only if the owner asks for it with `--setup`. Wrong, used
-   and ended get the same answer. It is never in an address, a log or an error.
-3. **`POST /v1/browser/pair` with `{code, name}`** makes a session: a cookie `__Host-cassist` with
-   256 random bits, `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`, without `Domain`. The engine
-   keeps only its hash. It is **a paired client like any other:** the same list, the same rights,
-   the same 90 days after the last use, and removing it ends open connections at once. `POST
-   /v1/browser/leave` ends the own one. `GET /v1/browser/session` says only whether this browser is
-   paired, and with which rights, and sets the cookie again. The page calls it before each
-   connection, so a page that stays open for months does not lose the cookie.
+   `view` with `--view-only`, or `setup` only if the owner asks for it with `--setup`. The very
+   first set-up uses `--first-setup`: also `setup`, but only if the engine has never had a pairing,
+   otherwise `not_first_setup` and no code. Wrong, used and ended get the same answer. It is never
+   in an address, a log or an error.
+3. **`POST /v1/browser/pair` with `{code, name}`** (a name of at most 128 bytes) makes a session: a
+   cookie `__Host-cassist` with 256 random bits, `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`,
+   without `Domain`. The engine keeps only its hash. It is **a paired client like any other:** the
+   same list, the same rights, the same 90 days after the last use, and removing it ends open
+   connections at once. `POST /v1/browser/leave` ends the own one. `GET /v1/browser/session` says
+   only whether this browser is paired, and with which rights, and sets the cookie again. The page
+   calls it before each connection, so a page that stays open for months does not lose the cookie.
 4. **The cookie is accepted only there and on the WebSocket,** never under `/v1/router/`. A request
    with both `Cookie` and `Authorization` is refused.
 5. **Where a request comes from:** `Host` must be one of the engine's configured addresses that are
