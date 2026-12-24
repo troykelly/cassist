@@ -75,6 +75,15 @@ automation must not act before the
 has ended: one whose trigger is unknown, and one triggered by the reconnection or by a
 change in the player's state. The unknown command itself is never sent again.
 
+**One exception, only for `apply`, `transport` and `output` of the
+[router API](../api/router/README.md).** A client may send such a request again by itself, if all of
+this holds: the same `requestId` and identical content, the same `engineInstance`, the same paired
+client, the same route (local stays local, never through the cloud), and at most 10 seconds after
+the person's action, or without a person, as in an automation, after the first try. The engine then
+acts once at most. Later, the client only asks with
+`ask: true` what became of it. A lost or unknown answer is shown as "not sure", and is never a
+reason to send again.
+
 ## Remote connections must hibernate
 
 Use Cloudflare's [Durable Objects WebSocket Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/),
@@ -102,11 +111,12 @@ the first message after idle. Never use keepalive as evidence of entitlement.
 
 ## Cloud idle cost gate
 
-Across cloud services use change events, webhooks and hibernating WSS instead
-of polling wherever appropriate. For independent one-way non-app consumers,
-SSE can deliver events if it does not pin a Durable Object in memory. Never
-use SSE as an app WSS substitute or put a polling loop behind a push facade.
-Require an explicit cost justification and limits for unavoidable polling.
+Never poll. Across cloud services use change events, webhooks and hibernating
+WSS. For independent one-way non-app consumers, SSE can deliver events if it does
+not pin a Durable Object in memory. Never use SSE as an app WSS substitute or put
+a polling loop behind a push facade. HTTP clients of the local router API wait for
+news: the engine holds the request until something changes, or sends events. That
+is not polling.
 
 Idle sockets generate no periodic application wakes, database rereads, lease
 refresh loops or gratuitous heartbeats. Use event-triggered revocation and

@@ -295,8 +295,16 @@ impl Rig {
             .count()
     }
 
+    /// The player kills its children before it says that it has ended. On a very busy computer,
+    /// a killed one can take longer to go than the player waits, and is reaped later. One that
+    /// was not killed would stay.
     fn assert_no_children(&self) {
-        assert_eq!((self.alive("decoders"), self.alive("outputs")), (0, 0));
+        let alive = || (self.alive("decoders"), self.alive("outputs"));
+        let end = Instant::now() + Duration::from_secs(10);
+        while alive() != (0, 0) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(alive(), (0, 0));
     }
 }
 

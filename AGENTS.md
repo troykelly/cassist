@@ -4,9 +4,19 @@
 scope](docs/README.md#binding-scope) that it serves,** or the part of the product
 that several items need (control, sources, timing, build, safety). If it brings
 none of them closer, do not start it. The [hosted services](docs/README.md#hosted-scope)
-rest until the MVP protocols work. The scope decides WHAT is built and wins there
-over every other text. It does not decide whether the rules on safety, licences,
-privacy and publishing apply: they always do.
+are required too, but do not come before the MVP. The scope decides WHAT is built
+and wins there over every other text. It does not decide whether the rules on
+safety, licences, privacy and publishing apply: they always do.
+
+Build the simplest thing that is robust. Security in proportion to a tool for the
+home.
+
+> **EFFICIENCY** every CPU cycle, byte, etc is worth saving if we can be more
+> efficient. No gain is really too small - it all adds up.
+
+The owner's words. First correct, never faltering and in sync; then efficient. Each
+pull request has the [cost table](docs/architecture.md#reliability-and-cost-gate),
+and each review a section on efficiency.
 
 Read the [requirements](docs/README.md), [architecture](docs/architecture.md)
 and the nearest component instructions before editing. More specific instructions
@@ -28,8 +38,8 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
 - Keep one reviewable change per branch. Use isolated worktrees for concurrent
   writers. Preserve unrelated edits. Record major trade-offs as decisions in docs.
 - Prefer applicable RFCs, platform APIs and measured evidence. Review every change
-  for reliability, CPU cycles, allocations, retained bytes and network overhead.
-  Explain non-applicability. Never trade correctness or sync for a benchmark.
+  for reliability and cost. Explain non-applicability. Never trade
+  correctness or sync for a benchmark.
 - Apply the [Audio MVP review gate](docs/video-readiness.md#audio-mvp-review-gate)
   to media changes. Record evidence or exclusions in the PR. Preserve future
   video support without adding a video runtime to audio-only paths.
@@ -48,8 +58,9 @@ This scaffold contains no product: do not add demo implementations to fill gaps.
 - Respect the [licence map](LICENSE). No proprietary imports into open components.
   Check upstream terms before adding codecs, SDKs, media or generated files.
 - Run `bin/check` and the relevant [platform checks](docs/development.md).
-  Add regression tests with behavior. For UI, review the design before coding,
-  then inspect actual renders, accessibility, errors and constrained layouts.
+  Add regression tests with behavior. For UI, pass the two [design
+  gates](docs/README.md#audio-mvp): review the design before coding, then inspect
+  actual renders, accessibility, errors and constrained layouts.
 - Obtain independent review of the exact candidate (prefer a different vendor).
   Resolve findings, repeat affected checks and review changed code. Include real
   evidence and untested limits in the PR. Never bypass hooks, checks or rules,
