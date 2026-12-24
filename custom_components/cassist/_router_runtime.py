@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from . import client
@@ -18,11 +18,12 @@ from ._router import Change, Router
 from ._router_link import REPEAT_SECONDS, SUPERSEDED, Action, RouterLink
 from ._router_reader import Reader
 from ._router_wire import Done, Part, Refusal
-from .const import REQUEST_SECONDS
+from .const import LIVE_SECONDS, REQUEST_SECONDS
 from .runtime import Access, Connection, _Events
 
 PART_SECONDS = 10  # at most between two parts of the lists
 AGAIN_SECONDS = 5  # the contract: a new watch not more often than this
+MOST_AGAIN_SECONDS = 30  # and more and more rarely, if the engine ends one after another
 # After a gap in the messages, the old state may be wrong. A new watch asks for all of it at once.
 CHECK_SECONDS = 5  # without all of the answer by then, the rooms are not connected
 SAY_SECONDS = 1  # mostly it is here before anybody could read that we are checking
@@ -35,6 +36,8 @@ BROWSERS = 5  # one that reads and four that wait
 VOLUME_SECONDS = 0.25
 # Until the lists show it, a step up or down counts from the value that was asked for.
 VOLUME_SHOWN_SECONDS = 2
+# An answer that takes longer does not hold up a newer volume: the engine takes them in our order.
+VOLUME_ANSWER_SECONDS = 1
 _LOST = "lost"
 # After these, nobody knows whether it was done. So ask.
 _OPEN = frozenset({_LOST, "unavailable", "deadline_exceeded", SUPERSEDED.code})
@@ -46,6 +49,7 @@ class _Run:
 
     places: frozenset[str] | None  # the outputs that it concerns; None if nobody knows
     silences: bool = False  # somebody wants it quiet there
+    sounds: bool = False  # somebody wants to hear something there
     asks_only: bool = False  # something newer was asked for: never send this again
     dropped: bool = False  # somebody wanted silence there: do not send it at all
 
@@ -58,8 +62,13 @@ class _Level:
     places: frozenset[str]
     percent: int
     run: _Run
+    asked: float
+    before: _Level | None  # the last one of this room that was sent
     task: asyncio.Task[Done | Refusal] | None = None
     waits: bool = True  # not sent yet, so a newer value can take its place
+    overtaken: bool = False  # a newer one did
+    pause: asyncio.Event = field(default_factory=asyncio.Event)
+    passed: asyncio.Event = field(default_factory=asyncio.Event)  # the next one need not wait for it
     over: float = float("-inf")  # when the answer came
 
 
@@ -73,7 +82,8 @@ class RouterRuntime(Connection):
         self._unsure: list[Action] = []
         self._levels: dict[str, _Level] = {}
         self._open_levels: list[_Level] = []  # not answered yet, in the order of the wishes
-        self._resynced = float("-inf")
+        self._resynced = float("-inf")  # when the last new watch after a gap began or begins
+        self._apart = AGAIN_SECONDS  # what must lie between two of them
         self.checking = False  # for a moment, nobody knows whether what is shown is still true
         self._browsing = asyncio.Lock()
         self._browsers = 0
@@ -118,7 +128,8 @@ class RouterRuntime(Connection):
         link = self._live_link()
         if link is None:
             return Refusal("not_sent")
-        run = _Run(self.router.places(changes), all(change.silences for change in changes))
+        run = _Run(self.router.places(changes), all(change.silences for change in changes),
+                   any(change.sounds for change in changes))
         self._goes_before(run)
         self._runs.append(run)
         task = self._spawn(self._settled_action(Action.of(changes, link), link, run), "action")
@@ -130,12 +141,13 @@ class RouterRuntime(Connection):
 
         An older action is never sent again after this one, whatever becomes of it. If this
         one wants silence, an older one for the same place that still waits is not sent.
-        An older wish for silence is only given up for new sound in the same place.
+        An older wish for silence is only given up for new sound in the same place, not for
+        shuffle, a volume or the next track.
         """
         for older in self._runs:
             here = older.places is None or run.places is None or not older.places.isdisjoint(run.places)
             if older.silences:
-                older.asks_only |= here and not run.silences
+                older.asks_only |= here and run.sounds
             else:
                 older.asks_only = True
                 older.dropped |= here and run.silences
@@ -161,19 +173,33 @@ class RouterRuntime(Connection):
         if self._live_link() is None:
             return Refusal("not_sent")
         # A room can also get its volume from a group. What was asked for last must also be done last.
-        places = self.router.members(id)
-        earlier = [level for level in self._open_levels if not level.places.isdisjoint(places)]
-        if earlier and earlier[-1].id == id and earlier[-1].waits:
-            level = earlier[-1]
-            level.percent = percent
+        places, now = self.router.members(id), self._around.now()
+        level = self._levels.get(id)
+        if level is not None and level.waits and self._last_of(places) is level:
+            level.percent, level.asked = percent, now
         else:
-            for level in earlier:
-                level.run.asks_only = True
-            before, level = self._levels.get(id), _Level(id, places, percent, _Run(places))
-            self._levels[id] = level
+            before = level
+            if level is not None and level.waits:
+                # Something for the same place came between, so the new value goes to the end. Only
+                # one of each room waits: two sliders in turn would make an endless queue.
+                before = level.before
+                self._overtake(level)
+            earlier = [one for one in self._open_levels if not one.places.isdisjoint(places)]
+            for one in earlier:
+                one.run.asks_only = True
+            level = self._levels[id] = _Level(id, places, percent, _Run(places), now, before)
             self._open_levels.append(level)
-            level.task = self._spawn(self._send_level(level, before, earlier), "volume")
+            level.task = self._spawn(self._send_level(level, earlier), "volume")
         return await self._shielded(level.task)
+
+    def _last_of(self, places: frozenset[str]) -> _Level | None:
+        return next((one for one in reversed(self._open_levels) if not one.places.isdisjoint(places)), None)
+
+    def _overtake(self, level: _Level) -> None:
+        level.overtaken, level.waits = True, False
+        self._open_levels.remove(level)
+        level.pause.set()
+        level.passed.set()
 
     def volume(self, id: str) -> int | None:
         """The volume that a step up or down starts from."""
@@ -290,29 +316,39 @@ class RouterRuntime(Connection):
             self._ask_later()
         self._notify()
 
-    async def _send_level(self, level: _Level, before: _Level | None, earlier: list[_Level]) -> Done | Refusal:
-        """One at a time for each room, and not more often than somebody can hear."""
+    async def _send_level(self, level: _Level, earlier: list[_Level]) -> Done | Refusal:
+        """In the order of the wishes, and not more often than somebody can hear."""
         id = level.id
         try:
-            if tasks := [one.task for one in earlier if not one.task.done()]:
-                await asyncio.wait(tasks)
-            if before is not None and (left := before.over + VOLUME_SECONDS - self._around.now()) > 0:
-                pause = asyncio.Event()
-                self._set_timer(f"volume {id}", left, pause.set)
-                await pause.wait()
+            for one in earlier:
+                await one.passed.wait()
+            # At most two are open for one place, so that they leave room for a pause.
+            while len(open := [one.task for one in earlier if not one.task.done()]) > 1:
+                await asyncio.wait(open, return_when=asyncio.FIRST_COMPLETED)
+            if level.before is not None and (left := level.before.over + VOLUME_SECONDS - self._around.now()) > 0:
+                if not level.overtaken:
+                    self._set_timer(f"volume {id}", left, level.pause.set)
+                await level.pause.wait()
+            if level.overtaken:
+                return Done(False)  # what this room wants now is on its way
+            level.waits, level.before = False, None
             link = self._live_link()
-            level.waits = False
-            if link is None:
-                return Refusal("not_sent")
+            if link is None or self._around.now() - level.asked > REPEAT_SECONDS:
+                return Refusal("not_sent")  # nobody expects it any more
+            self._set_timer(f"answer {id}", VOLUME_ANSWER_SECONDS, level.passed.set)
             found = await self._settled_action(
                 Action("output", {"id": id, "percent": level.percent}, link.instance, link.way), link, level.run)
             if isinstance(found, Refusal) and self._levels.get(id) is level:
                 del self._levels[id]  # so that a step counts from what is shown
             return found
         finally:
-            level.waits = False
-            level.over = self._around.now()
-            self._open_levels.remove(level)
+            level.waits, level.before = False, None
+            if not level.passed.is_set():
+                self._cancel(f"answer {id}")
+                level.passed.set()
+            if not level.overtaken:
+                level.over = self._around.now()
+                self._open_levels.remove(level)
 
     # The watch
 
@@ -376,23 +412,31 @@ class RouterRuntime(Connection):
             self._notify()
 
     def _on_watch_ended(self, events: _Events, code: str) -> None:
-        now = self._around.now()
         if (
-            code == "resync_required" and events is self._events and not self._stopped and not self._trying
-            and self.access is Access.LIVE and now - self._resynced >= AGAIN_SECONDS
+            code != "resync_required" or events is not self._events or self._stopped or self._trying
+            or self.access is not Access.LIVE
         ):
+            super()._on_watch_ended(events, code)
+        elif (left := self._until_again()) <= 0:
             # The rooms stay as they were until the new lists are complete, so that no automation
             # takes a gap for the end of the music.
-            self._resynced = now
             self._set_timer("checking", SAY_SECONDS, self._say_checking)
             self._start_attempt()
             return
-        if code == "resync_required" and events is self._events and not self._stopped and not self._trying:
-            if self.access is Access.LIVE:
-                self._failed(RequestFailed(code, AGAIN_SECONDS), False)
         else:
-            super()._on_watch_ended(events, code)
+            self._failed(RequestFailed(code, left), False)
         self._turn.set()
+
+    def _until_again(self) -> float:
+        """How long the next watch has to wait. One gap costs nothing; one after another, ever more."""
+        now = self._around.now()
+        if now - self._resynced > LIVE_SECONDS:
+            begins, self._apart = now, AGAIN_SECONDS
+        else:
+            begins = max(now, self._resynced + self._apart)
+            self._apart = min(2 * self._apart, MOST_AGAIN_SECONDS)
+        self._resynced = begins
+        return begins - now
 
     def _on_lost(self, events: _Events) -> None:
         super()._on_lost(events)
