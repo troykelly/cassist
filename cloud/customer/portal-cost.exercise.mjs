@@ -29,17 +29,19 @@ export async function exercisePortalCost(storage,object) {
 
   storage.sql.exec(replaySchema);
   const epoch='fixture', origin='https://portal.invalid', scope={environment:'test',group:'group',issuer:'https://issuer.invalid'};
-  const profile={localQualification:true,epoch,...scope,clientId:'portal',redirect:origin+'/_auth/callback',ttlMs:60_000,skewMs:10,issueSlots:1024};
+  // Wide limits of time: a busy test machine can stand still between reading the clock and
+  // the statement after it. The narrow limits have tests with a made-up clock.
+  const profile={localQualification:true,epoch,...scope,clientId:'portal',redirect:origin+'/_auth/callback',ttlMs:60_000,skewMs:500,issueSlots:1024};
   check(provisionLocalPortalSessions(db,profile),'set-up');
   const clock=databaseClock(db,epoch), at=()=>Date.now();
   const context=()=>({signal:new AbortController().signal,deadline:at()+5000,elapsedDeadline:at()+5000});
   let alarms=0;
   const eraser=sessionEraser(object,{getAlarm:()=>storage.getAlarm(),setAlarm(at){alarms++;return storage.setAlarm(at);}});
   const owner=bindLocalPortalSessions(db,profile,{clock,eraser,prepareCompletion:marker=>({
-    claim:bindLoginReplay(durableReplayStorage(counted),{epoch,clockSkewMs:10,arrivalMs:100,replyMs:200,minRetentionMs:120,maxRowsRead:64,maxBytes:objectBytes},{clock,reserve:()=>true}),
+    claim:bindLoginReplay(durableReplayStorage(counted),{epoch,clockSkewMs:500,arrivalMs:3000,replyMs:3000,minRetentionMs:4000,maxRowsRead:64,maxBytes:objectBytes},{clock,reserve:()=>true}),
     verify:async({claim})=>await claim(marker)?{...scope,subject:'synthetic'}:null})});
   async function signIn(browser) {
-    const ctx=context(), sessionId=fresh(), marker={tag:fresh(),expiresAt:Date.now()+60_000,retireAt:Date.now()+61_000};
+    const ctx=context(), sessionId=fresh(), marker={tag:fresh(),expiresAt:Date.now()+60_000,retireAt:Date.now()+65_000};
     const witness=await owner.bindCompletion(ctx,marker)(profile.redirect+'?synthetic',browser);
     check(witness && await owner.issue(witness,{browser,sessionId,expiresAt:Date.now()+30_000},ctx),'sign-in');
     return {browser,sessionId};
@@ -55,10 +57,11 @@ export async function exercisePortalCost(storage,object) {
 
   storage.sql.exec(billingSchema);
   let now=Date.now(), paid=false;
+  const second=Math.floor(now/1000); // Read once: the same subscription must stay the same.
   const item=customer=>({object:'subscription',id:'sub_1',customer,livemode:false,status:'active',cancel_at_period_end:false,cancel_at:null,
     latest_invoice:{object:'invoice',id:'in_1',status:'paid',billing_reason:'subscription_create',customer,amount_paid:400,
-      parent:{subscription_details:{subscription:'sub_1'}},lines:{has_more:false,data:[{amount:400,pricing:{price_details:{price:'price_month'}},period:{end:Math.floor(Date.now()/1000)+30*86_400}}]}},
-    items:{has_more:false,data:[{quantity:1,price:{id:'price_month'},current_period_start:Math.floor(Date.now()/1000),current_period_end:Math.floor(Date.now()/1000)+30*86_400}]}});
+      parent:{subscription_details:{subscription:'sub_1'}},lines:{has_more:false,data:[{amount:400,pricing:{price_details:{price:'price_month'}},period:{end:second+30*86_400}}]}},
+    items:{has_more:false,data:[{quantity:1,price:{id:'price_month'},current_period_start:second,current_period_end:second+30*86_400}]}});
   let serial=0,elapsed=0;
   const network=async(url,{method})=>{
     total.stripe++;

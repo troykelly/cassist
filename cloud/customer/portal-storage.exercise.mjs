@@ -12,13 +12,15 @@ export async function exercisePortalStorage(storage,object) {
   const db=durableStorage(storage), epoch='fixture', origin='https://portal.invalid';
   const identity={environment:'test',group:'group',issuer:'https://issuer.invalid',subject:'synthetic'};
   const {subject,...scope}=identity;
-  const profile={localQualification:true,epoch,...scope,clientId:'portal',redirect:origin+'/_auth/callback',ttlMs:60_000,skewMs:10,issueSlots:8};
+  // Wide limits of time: a busy test machine can stand still between reading the clock and
+  // the statement after it. The narrow limits have tests with a made-up clock.
+  const profile={localQualification:true,epoch,...scope,clientId:'portal',redirect:origin+'/_auth/callback',ttlMs:60_000,skewMs:500,issueSlots:8};
   db.exec(replaySchema);
   check(provisionLocalPortalSessions(db,profile),'set-up');
   check(!provisionLocalPortalSessions(db,profile),'second set-up refused');
   const clock=databaseClock(db,epoch), at=()=>clock().wall;
   // The real claim, on the same storage and clock as the sessions.
-  const replay=(maxBytes=objectBytes)=>bindLoginReplay(durableReplayStorage(storage),{epoch,clockSkewMs:10,arrivalMs:100,replyMs:200,minRetentionMs:120,
+  const replay=(maxBytes=objectBytes)=>bindLoginReplay(durableReplayStorage(storage),{epoch,clockSkewMs:500,arrivalMs:3000,replyMs:3000,minRetentionMs:4000,
     maxRowsRead:64,maxBytes},{clock,reserve:()=>true});
   const eraser=sessionEraser(object,storage);
   let silent=false;
@@ -32,7 +34,7 @@ export async function exercisePortalStorage(storage,object) {
     const witness=await owner.bindCompletion(ctx,marker)(profile.redirect+'?synthetic',browser);
     return witness && await owner.issue(witness,{browser,sessionId,expiresAt:at()+30_000},ctx)?sessionId:null;
   }
-  const marker=()=>({tag:fresh(),expiresAt:at()+60_000,retireAt:at()+61_000});
+  const marker=()=>({tag:fresh(),expiresAt:at()+60_000,retireAt:at()+65_000});
   const owner=open(db), browser=fresh(), first=marker(), sessionId=await signIn(owner,browser,first);
   const slots=()=>db.all('SELECT remaining AS n FROM portal_session_profile')[0].n;
   check(sessionId && slots()===7,'sign-in');
@@ -63,13 +65,14 @@ export async function exercisePortalStorage(storage,object) {
   check(await owner.localStatusOutcome({browser,sessionId},context())==='invalid','signed out');
   // Expired sessions go with the next sign-in, four at a time, whoever signs in.
   const row='INSERT INTO portal_session VALUES (?,?,?,?,?,?,?)', bytes=n=>new Uint8Array(32).fill(n);
-  for (let i=1;i<=5;i++) db.all(row,bytes(i),bytes(i+10),'synthetic',at()-9000,bytes(i+20),at()-i*1000,at()-i*1000);
+  const then=at(); // Read once: two of the values must be equal.
+  for (let i=1;i<=5;i++) db.all(row,bytes(i),bytes(i+10),'synthetic',then-9000,bytes(i+20),then-i*1000,then-i*1000);
   const expired=()=>db.all('SELECT count(*) AS n FROM portal_session WHERE expires_at<=?',at())[0].n;
   check(await signIn(owner,fresh(),marker()) && expired()===1,'expired sessions removed');
   check(await signIn(owner,fresh(),marker()) && expired()===0,'the last one, too');
 
   // The alarm: all that is over goes, it is set for the next one, and rests after the last.
-  for (let i=1;i<=6;i++) db.all(row,bytes(i+40),bytes(i+50),'synthetic',at()-9000,bytes(i+60),at()-i*1000,at()-i*1000);
+  for (let i=1;i<=6;i++) db.all(row,bytes(i+40),bytes(i+50),'synthetic',then-9000,bytes(i+60),then-i*1000,then-i*1000);
   const next=owner.eraseExpired();
   check(next>at() && expired()===0,'all expired sessions erased');
   await eraser.fired(()=>next);check(await storage.getAlarm()===next+20*3_600_000,'alarm for the next one');
