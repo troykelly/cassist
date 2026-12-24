@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cassist: guide</title>
+<link rel="stylesheet" href="../prototype/style.css">
+<link rel="stylesheet" href="settings.css">
+<link rel="icon" href="data:,">
+</head>
+<body class="guide-body">
+<main class="guide">
+<h1>Cassist: guide</h1>
+<p>What to do if something does not work. This page needs no internet and no pairing.</p>
+<nav aria-label="Topics"><ul><li><a href="#warning">My browser shows a warning</a></li><li><a href="#address">I forgot the address of Cassist</a></li><li><a href="#lost-devices">I lost my phone or my browser</a></li><li><a href="#restore">Restore a backup</a></li><li><a href="#updates">Update Cassist</a></li></ul></nav>
+<h2 id="warning">My browser shows a warning</h2>
+<p>Your browser shows a warning, because Cassist made its certificate itself. It can come again, for example after a week. Continue only if you are at home and the address is the one that Cassist showed after the installation.</p>
+<h3>Chrome</h3><ol><li>Check the address at the top.</li><li>Tap <b>Advanced</b>.</li><li>Tap <b>Proceed</b>.</li></ol>
+<h3>Safari</h3><p class="not">Read, not tried.</p><ol><li>Check the address.</li><li>Tap <b>Show Details</b>.</li><li>Tap <b>visit this website</b>, and confirm.</li></ol>
+<h3>Firefox</h3><p class="not">Read, not tried.</p><ol><li>Check the address at the top.</li><li>Tap <b>Advanced</b>.</li><li>Tap <b>Accept the Risk and Continue</b>.</li></ol>
+<p>On other websites, such a warning is a reason to leave. With a domain of your own the warning goes away: Settings, Secure address.</p>
+<p class="not">iPhones and iPads: expected to work, not tested.</p>
+<h2 id="address">I forgot the address of Cassist</h2>
+<p>Look here first:</p><ul><li>in the Cassist app on a phone that is paired</li><li>in Home Assistant, on the page of the device Cassist</li><li>in the bookmarks of your browser</li><li>in the list of devices in your router</li></ul>
+<h2 id="lost-devices">I lost my phone or my browser</h2>
+<ol><li>Open Cassist on another paired device that can change the setup.</li><li>Go to Settings, Paired devices.</li><li>Remove the lost device. It loses its access at once.</li></ol>
+<h3>No device is left</h3><p>Then you need a new code from the computer that plays.</p><p class="todo">The command stands here when it is built.</p>
+<h2 id="restore">Restore a backup</h2><p class="todo">Text from install-fix.</p>
+<h2 id="updates">Update Cassist</h2>
+<ul><li>On the computer that plays, install the updates as usual.</li><li>In Home Assistant: Settings, Updates.</li><li>With Docker: fetch the new image and start Cassist again.</li></ul>
+</main>
+</body>
+</html>

@@ -1,0 +1,15 @@
+// node qr-check.mjs: reads the codes back with a reader written apart from the encoder
+import { qr } from './qr.js';
+// an independent reader: from the picture back to the text, checking the correction bytes
+const EXP=[],LOG=[];for(let i=0,x=1;i<255;i++){EXP[i]=x;LOG[x]=i;x<<=1;if(x&256)x^=0x11d;}const mul=(a,b)=>a&&b?EXP[(LOG[a]+LOG[b])%255]:0;
+const AL={1:[],2:[6,18],3:[6,22],4:[6,26],5:[6,30],6:[6,34],7:[6,22,38],8:[6,24,42],9:[6,26,46],10:[6,28,50],11:[6,30,54],12:[6,32,58],13:[6,34,62],14:[6,26,46,66],15:[6,26,48,70],16:[6,26,50,74]};   // table of the standard
+const L={1:[[1,26,19]],2:[[1,44,34]],3:[[1,70,55]],4:[[1,100,80]],5:[[1,134,108]],6:[[2,86,68]],7:[[2,98,78]],8:[[2,121,97]],9:[[2,146,116]],10:[[2,86,68],[2,87,69]],11:[[4,101,81]],12:[[2,116,92],[2,117,93]],13:[[4,133,107]],14:[[3,145,115],[1,146,116]],15:[[5,109,87],[1,110,88]],16:[[5,122,98],[1,123,99]]};
+export function read(m){const n=m.length,v=(n-17)/4,f=(x,y)=>(x<9&&y<9)||(x>=n-8&&y<9)||(x<9&&y>=n-8)||x===6||y===6||(v>6&&((x>=n-11&&y<6)||(y>=n-11&&x<6)))||AL[v].some(cy=>AL[v].some(cx=>!((cx===6&&cy===6)||(cx===6&&cy===n-7)||(cx===n-7&&cy===6))&&Math.abs(x-cx)<3&&Math.abs(y-cy)<3));
+ let b=0;const P=[[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];P.forEach(([x,y],i)=>{if(m[y][x])b|=1<<i;});b^=0x5412;const lv=b>>13,mask=(b>>10)&7;if(lv!==1)throw 'level '+lv;
+ const F=[(i,j)=>(i+j)%2==0,(i,j)=>i%2==0,(i,j)=>j%3==0,(i,j)=>(i+j)%3==0,(i,j)=>((i>>1)+Math.floor(j/3))%2==0,(i,j)=>(i*j)%2+(i*j)%3==0,(i,j)=>((i*j)%2+(i*j)%3)%2==0,(i,j)=>((i+j)%2+(i*j)%3)%2==0][mask];
+ const bits=[];let up=true;for(let c=n-1;c>0;c-=2){if(c===6)c--;for(let k=0;k<n;k++){const y=up?n-1-k:k;for(const x of [c,c-1])if(!f(x,y))bits.push(m[y][x]!==F(y,x)?1:0);}up=!up;}
+ const cw=[];for(let i=0;i+8<=bits.length;i+=8)cw.push(parseInt(bits.slice(i,i+8).join(''),2));const bl=L[v].flatMap(([q,t,d])=>Array.from({length:q},()=>({t,d,w:[]})));let p=0;const md=Math.max(...bl.map(x=>x.d));for(let i=0;i<md;i++)for(const x of bl)if(i<x.d)x.w.push(cw[p++]);const e=bl[0].t-bl[0].d;for(let i=0;i<e;i++)for(const x of bl)x.w.push(cw[p++]);
+ for(const x of bl)for(let i=0;i<e;i++){let s=0;for(const c of x.w)s=mul(s,EXP[i])^c;if(s)throw 'correction bytes wrong';}
+ const d=bl.flatMap(x=>x.w.slice(0,x.d)).map(x=>x.toString(2).padStart(8,'0')).join('');if(d.slice(0,4)!=='0100')throw 'mode';const cl=v<10?8:16,len=parseInt(d.slice(4,4+cl),2);return [new TextDecoder().decode(Uint8Array.from({length:len},(_,i)=>parseInt(d.substr(4+cl+i*8,8),2))),v,mask];}
+const A='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';const seen=new Set();
+for(const n of [1,17,18,50,100,154,155,218,223,230,231,258,260,271,272,321,367,425,458,520,540,586]){for(let r=0;r<6;r++){const t=Array.from({length:n},()=>A[Math.random()*64|0]).join('');const [u,v,k]=read(qr(t));if(u!==t)throw 'text '+n;seen.add(k);if(!r)process.stdout.write(`${n}:v${v} `);}}console.log('\nall read back; masks used',[...seen].sort().join(''));
