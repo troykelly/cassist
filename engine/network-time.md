@@ -26,8 +26,14 @@ and the address of the network interface.
 It is `Locked` while the error is at most `max_error_ns`, and twice that once it is locked.
 Without announcements for three of their intervals, a message for 5 s, or an answer for 30 s (longer
 if the master wants few questions), it is `Holding`: the time goes on at the last speed, and the error
-grows by what is not known about that speed. This is no lock. It ends when the error is five times
-`max_error_ns`. After a short lock the speed is less well known, so it ends sooner.
+grows by what is not known about that speed. This is no lock. It ends when the error is five times `max_error_ns`, and after 30 s at the latest.
+After a short lock the speed is less well known, so it ends sooner. **While holding, `error_ns` is an
+expectation and no limit:** nobody can tell if a clock changes its speed then. If a time service
+bends the local clock by 0.05 %, that is 15 ms after 30 s.
+
+The time that is given is not simply the middle of both limits, because that moves with each
+message. It follows the middle within some seconds, and always stays within the limits.
+`Clock::read` gives the state and the time together.
 
 `Domain::time_base` is new with another grandmaster and after a jump of the time. Then work out
 again everything that came from the old one. Another way to the same grandmaster is no change.
@@ -41,18 +47,20 @@ Reading the clock never waits and takes no lock.
 - Clocks of this network that correct the time on the way (transparent clocks) are believed too.
 - The difference in speed must be below 0.1 %.
 - **After a sudden change, `error_ns` is too small until the change is noticed.** A message that
-  cannot be true makes it ask the master at once. The table is from 40 simulated runs for each
+  cannot be true makes it ask the master at once. The table is from 40 to 60 simulated runs for each
   line, with 8 messages and one question a second and random delays up to 0.2 ms. A real network
   can be worse.
 
 | Change | `error_ns` too small for at most | New `time_base` |
 | --- | --- | --- |
-| Jump forward by 1.5 ms or more | 0.13 s | always |
-| Jump back by 1.5 ms or more | 0.5 s | always |
+| Jump forward by 3 ms or more | 0.13 s | always |
+| Jump back by 3 ms or more | 0.5 s | always |
+| Jump by 1.5 ms | the same | nearly always; with delays up to 1 ms, seldom |
 | Jump back by 1 ms | until the next question that the master allows | sometimes |
 | Jump by 0.3 ms | 5 s, by up to 0.3 ms | no |
-| Speed of either clock changes by 0.05 % | 1 s, by up to 0.4 ms (2.5 s and 0.7 ms with delays up to 1 ms) | no |
-| One wrong message | 0.2 s, by up to 0.2 ms | no |
+| Speed of either clock changes by 0.04 to 0.05 % | 1 s, by up to 0.4 ms; with delays up to 1 ms, 4.5 s and 1.3 ms | no |
+| Speed changes by 0.01 % | 6.5 s; with delays up to 1 ms, 10 s or more | no |
+| One wrong message | 3 s, by up to 0.2 ms; with delays up to 1 ms, 10 s and 0.3 ms | no |
 
 - So a small jump can look like a change of speed. The time is right again soon, but `time_base`
   stays the same. While a large contradiction is open, the old time stays in use for 0.1 s. After
@@ -61,13 +69,28 @@ Reading the clock never waits and takes no lock.
   It is within `error_ns`, but it does not go away with time.
 - Time stamps are made by software. How exact that is depends on the computer and its load.
   Hardware time stamps are not built.
-- If the network interface is removed and comes back, it joins the group again within about ten
-  seconds. This was not tested.
+- If the network interface is removed and comes back, it joins the group again. That worked with
+  a virtual interface, both when it was gone for 12 s and when it was replaced at once.
+- With another grandmaster, the old time ends at once, and there is none until the new one is
+  known. It is not held.
 - Not built: gPTP (802.1AS), peer delay, IPv6, being a master, and unicast.
 
 `Clock::made_up` gives a clock for tests. `media` has the count of frames since 1970 and the RTP
 timestamps. Use only these functions, so that nobody rounds in another way. `tai_now` always
 gives a time of day and says whether it comes from the network. It is not for sound.
+
+### What it costs
+
+Counted in the code, with 8 messages with the time, one announcement, one question and one answer
+in a second. Time and memory of the processor were not measured.
+
+| | |
+| --- | --- |
+| Wake-ups without a clock | one each 10 s |
+| Wake-ups with a clock | one for each message and one for each question, about 11 a second |
+| Calls to the kernel for each message | 2: wait and read |
+| Memory that is taken while it runs | none, except at most 16 entries to learn the speed |
+| Reading the clock | copies 72 bytes, without a call to the kernel or a lock |
 
 ## Rate adaptation
 
@@ -75,7 +98,8 @@ gives a time of day and says whether it comes from the network. It is not for so
 nominal rate. The caller says how late the output is, in frames. Half of an error is corrected in
 about 1.4 s, and the lasting difference of the clocks is learned. The speed changes by at most
 0.1 %. For more, use `skip`, which is a hard cut and can click. It works with 32 samples around
-each place, so it needs 18 frames more than it uses. The same calculation was in the speaker
+each place, so it needs 18 frames more than it uses. The table for this has 16 KB and exists once
+in a program. The same calculation was in the speaker
 program before.
 
 - It is not for other rates, such as 44.1 to 48 kHz.

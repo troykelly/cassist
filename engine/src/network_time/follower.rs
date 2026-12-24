@@ -23,6 +23,11 @@ const NO_ANSWER: u64 = 30 * SECOND;
 const HOLD_ERRORS: u64 = 5;
 /// Never asks more often than this.
 const ASK_LEAST: u64 = SECOND / 8;
+/// An open question is given up after this. Before, no other one is asked: else an answer
+/// that takes longer than the time between two questions would never count.
+const WAIT: u64 = SECOND;
+/// A clock that is gone is held no longer than this.
+const HOLD_MOST: u64 = 30 * SECOND;
 
 /// From the exponent in a message, kept between 1/128 and 64 seconds.
 fn interval(exponent: i8) -> u64 {
@@ -82,6 +87,7 @@ pub(super) struct Follower {
     generation: u64,
     /// The clock that was locked last, while its time is of use.
     locked: Option<Source>,
+    locked_at: u64,
     /// A clock was found at some time.
     was_found: bool,
 }
@@ -107,6 +113,7 @@ impl Follower {
             measured: None,
             generation: 0,
             locked: None,
+            locked_at: 0,
             was_found: false,
         }
     }
@@ -182,7 +189,9 @@ impl Follower {
         };
         match self.estimator.submit(side, at, limit, now) {
             Change::None => {}
-            Change::Ask => self.ask_now(now),
+            Change::Doubt => self.ask_now(now),
+            Change::Ask if self.asked.is_none() => self.ask_now(now),
+            Change::Ask => {}
             Change::Jump => self.next_generation(),
         }
         self.measured.get_or_insert([now; 2])[side as usize] = now;
@@ -283,15 +292,16 @@ impl Follower {
                 },
                 utc_offset: announce.utc_offset,
                 is_tai: announce.is_tai,
-                traceable: announce.traceable,
+                time_traceable: announce.time_traceable,
+                frequency_traceable: announce.frequency_traceable,
+                accuracy: announce.quality.1,
             },
         ));
     }
 
     /// A question to send at once, if one is due. `now` is read just before.
     pub(super) fn question(&mut self, now: u64) -> Option<[u8; REQUEST_BYTES]> {
-        self.parent?;
-        if now < self.ask_at {
+        if now < self.wake_at()? {
             return None;
         }
         self.sequence = self.sequence.wrapping_add(1);
@@ -311,7 +321,22 @@ impl Follower {
 
     /// When something is to be done, even if no message comes.
     pub(super) fn wake_at(&self) -> Option<u64> {
-        self.parent.map(|_| self.ask_at)
+        self.parent?;
+        let answered = self.asked.map_or(0, |asked| asked + WAIT);
+        Some(self.ask_at.max(answered))
+    }
+
+    /// Nothing changes until a message comes.
+    pub(super) fn is_idle(&self) -> bool {
+        self.parent.is_none() && self.locked.is_none()
+    }
+
+    /// Whether the time from a master arrives.
+    pub(super) fn is_hearing(&self, now: u64) -> bool {
+        self.parent.is_some()
+            && self
+                .measured
+                .is_some_and(|[lower, _]| now.saturating_sub(lower) <= NO_SYNC)
     }
 
     pub(super) fn state(&mut self, now: u64) -> (State, Option<Mapping>) {
@@ -329,17 +354,20 @@ impl Follower {
         // Once locked, it may be a little worse. That avoids changing back and forth.
         let allowed = self.settings.max_error_ns;
         let allowed = allowed.saturating_mul(1 + u64::from(self.locked.is_some()));
-        let mapping = self.estimator.mapping(now);
+        let mapping = self.estimator.steady(now);
         if let Some((_, source)) = self.parent {
             if let Some(mapping) = mapping.filter(|mapping| fresh && mapping.error <= allowed) {
                 self.locked = Some(source);
+                self.locked_at = now;
                 return (State::Locked(source), Some(mapping));
             }
         }
         if let Some(source) = self.locked {
             // The limits go on loosening by what is known about the speed.
             let useful = self.settings.max_error_ns.saturating_mul(HOLD_ERRORS);
-            if let Some(mapping) = mapping.filter(|mapping| mapping.error <= useful) {
+            let is_recent = now.saturating_sub(self.locked_at) <= HOLD_MOST;
+            let mapping = mapping.filter(|mapping| is_recent && mapping.error <= useful);
+            if let Some(mapping) = mapping {
                 return (State::Holding(source), Some(mapping));
             }
             self.locked = None;
@@ -373,7 +401,7 @@ mod tests {
             profile: Profile::SmpteSt2059,
             domain: 0,
             interface: std::net::Ipv4Addr::LOCALHOST,
-            max_error_ns: MS,
+            max_error_ns: 2 * MS,
         };
         Follower::new(settings, [7; 8])
     }
@@ -452,7 +480,7 @@ mod tests {
             // Three announcements are missing. The time goes on, less and less exactly.
             assert!(matches!(follower.state(12 * SECOND).0, State::Locked(_)));
             let mut last = 0;
-            for second in 15..40 {
+            for second in 15..38 {
                 let (state, mapping) = follower.state(second * SECOND);
                 let State::Holding(source) = state else {
                     panic!("{second}: {state:?}");
@@ -464,7 +492,7 @@ mod tests {
                 last = mapping.error;
             }
             // It comes back in time, and nothing has to be worked out again.
-            let state = play(&mut follower, (port(1), 9), 40, 10, AHEAD, two_steps);
+            let state = play(&mut follower, (port(1), 9), 38, 10, AHEAD, two_steps);
             assert_eq!(time_base(state), 1);
             // Until it is of no more use.
             assert_eq!(follower.state(1_000 * SECOND), (State::Lost, None));
@@ -486,7 +514,8 @@ mod tests {
         };
         let (briefly, long) = (held(3), held(40));
         println!("held for {briefly} s after 3 s, and for {long} s after 40 s");
-        assert!(briefly >= 3 && long >= 30 && long > 2 * briefly);
+        // 30 s after the lock, which itself ends some seconds after the last message.
+        assert!(briefly >= 3 && (30..36).contains(&long) && long > 2 * briefly);
     }
 
     #[test]
@@ -516,7 +545,7 @@ mod tests {
         }
         assert_eq!(follower.state(SECOND).0, State::Searching);
         play(&mut follower, (port(1), 9), 1, 10, AHEAD, false);
-        let before = follower.estimator.mapping(11 * SECOND);
+        let before = follower.estimator.steady(11 * SECOND);
         let wrong = made_up::time(5);
         let sync = made_up::message(0, [0, 0], port(4), 1, -3, &wrong);
         let question = follower.question(20 * SECOND).unwrap();
@@ -527,7 +556,7 @@ mod tests {
             follower.receive(&made_up::response(port(1), &old, 5), 11 * SECOND);
             follower.receive(&made_up::response(port(4), &question, 5), 11 * SECOND);
         }
-        assert_eq!(follower.estimator.mapping(11 * SECOND), before);
+        assert_eq!(follower.estimator.steady(11 * SECOND), before);
     }
 
     #[test]
@@ -650,5 +679,40 @@ mod tests {
             questions += usize::from(follower.question(now).is_some());
         }
         assert!(questions <= 9, "{questions}");
+    }
+
+    #[test]
+    fn a_slow_answer_counts_however_many_messages_come_before_it() {
+        for (syncs, delay) in [(8, 130 * MS), (32, 35 * MS), (128, 10 * MS), (8, 700 * MS)] {
+            for jump in [0, SECOND] {
+                let mut follower = follower();
+                let mut answers: Vec<(u64, Vec<u8>)> = Vec::new();
+                let (mut known, mut all) = (0, 0);
+                for turn in 0..60 * syncs {
+                    let now = SECOND + turn * SECOND / syncs;
+                    let ahead = AHEAD + if turn >= 20 * syncs { jump } else { 0 };
+                    if turn % syncs == 0 {
+                        follower.receive(&made_up::announce(port(1), turn as u16, 9), now);
+                    }
+                    for (_, answer) in answers.extract_if(.., |(at, _)| *at <= now) {
+                        follower.receive(&answer, now);
+                    }
+                    let sent = now - MS / 10;
+                    let time = made_up::time(sent + ahead);
+                    let sync = made_up::message(0, [0, 0], port(1), turn as u16, -3, &time);
+                    follower.receive(&sync, now);
+                    if let Some(question) = follower.question(now) {
+                        let arrived = now + MS / 10 + ahead;
+                        answers.push((now + delay, made_up::response(port(1), &question, arrived)));
+                    }
+                    let state = follower.state(now).0;
+                    if turn >= 25 * syncs {
+                        all += 1;
+                        known += u64::from(matches!(state, State::Locked(_)));
+                    }
+                }
+                assert_eq!(known, all, "{syncs} a second, answer after {delay}, {jump}");
+            }
+        }
     }
 }

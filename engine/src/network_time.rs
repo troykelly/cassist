@@ -34,8 +34,12 @@ pub struct Source {
     pub utc_offset: Option<i16>,
     /// `false`: it counts from anywhere, and its time is no date.
     pub is_tai: bool,
-    /// The grandmaster says that its time and speed come from a primary reference.
-    pub traceable: bool,
+    /// The grandmaster says that its time comes from a primary reference.
+    pub time_traceable: bool,
+    /// The same about its speed.
+    pub frequency_traceable: bool,
+    /// `clockAccuracy` as the grandmaster announces it. 0xFE means unknown.
+    pub accuracy: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +78,8 @@ pub struct Tai {
 pub struct Clock {
     shared: Arc<Shared>,
     reach: u64,
+    /// `None` for a clock without a thread.
+    end: Option<Arc<run::End>>,
 }
 
 impl Clock {
@@ -106,6 +112,7 @@ impl Clock {
         Self {
             shared: Arc::new(Shared::new()),
             reach,
+            end: None,
         }
     }
 
@@ -117,15 +124,18 @@ impl Clock {
         self.shared.read().0
     }
 
+    /// The state and the network time at a local time, which belong together. If they are
+    /// asked for one after the other, a jump can lie between them.
+    pub fn read(&self, local_ns: u64) -> (State, Option<Time>) {
+        let (state, mapping) = self.shared.read();
+        let time = mapping.and_then(|mapping| network_time(&mapping, self.reach, local_ns));
+        (state, time)
+    }
+
     /// Network time at a local time. `None` unless locked or held, and for a time more than ten
     /// seconds away.
     pub fn network_at(&self, local_ns: u64) -> Option<Time> {
-        let (mapping, reach) = self.mapping()?;
-        let away = i128::from(local_ns) - i128::from(mapping.at);
-        let ns = i128::from(local_ns)
-            + i128::from(mapping.offset)
-            + (away * i128::from(mapping.rate)).div_euclid(BILLION);
-        time(ns, &mapping, away, reach)
+        self.read(local_ns).1
     }
 
     /// Local time at a network time, for example when to send or play.
@@ -143,13 +153,10 @@ impl Clock {
     /// Always gives a time of day, for example for a version number or a planned change.
     /// Never use it for sound.
     pub fn tai_now(&self) -> io::Result<Tai> {
-        let source = match self.state() {
-            State::Locked(source) | State::Holding(source) if source.is_tai => {
-                self.network_at(now()?)
-            }
-            _ => None,
-        };
-        if let Some(time) = source {
+        let (state, time) = self.read(now()?);
+        let is_date =
+            matches!(state, State::Locked(source) | State::Holding(source) if source.is_tai);
+        if let Some(time) = time.filter(|_| is_date) {
             return Ok(Tai {
                 ns: time.ns,
                 from_network: true,
@@ -163,6 +170,14 @@ impl Clock {
             from_network: false,
         })
     }
+}
+
+fn network_time(mapping: &Mapping, reach: u64, local_ns: u64) -> Option<Time> {
+    let away = i128::from(local_ns) - i128::from(mapping.at);
+    let ns = i128::from(local_ns)
+        + i128::from(mapping.offset)
+        + (away * i128::from(mapping.rate)).div_euclid(BILLION);
+    time(ns, mapping, away, reach)
 }
 
 fn time(ns: i128, mapping: &Mapping, away: i128, reach: u64) -> Option<Time> {
@@ -232,7 +247,9 @@ mod tests {
             },
             utc_offset: Some(37),
             is_tai: true,
-            traceable: false,
+            time_traceable: false,
+            frequency_traceable: false,
+            accuracy: 0xfe,
         }
     }
 

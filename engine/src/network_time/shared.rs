@@ -83,9 +83,11 @@ fn write(state: State, mapping: Option<Mapping>) -> Words {
             kind as u8,
             profile.unwrap_or(0) as u8,
             domain.number,
-            u8::from(source.is_tai) | u8::from(source.traceable) << 1,
+            u8::from(source.is_tai)
+                | u8::from(source.time_traceable) << 1
+                | u8::from(source.frequency_traceable) << 2,
             u8::from(source.utc_offset.is_some()),
-            0,
+            source.accuracy,
         ];
         let [a, b, c, d, e, f] = bytes;
         let [g, h] = source.utc_offset.unwrap_or(0).to_le_bytes();
@@ -105,7 +107,7 @@ fn write(state: State, mapping: Option<Mapping>) -> Words {
 }
 
 fn read(words: Words) -> (State, Option<Mapping>) {
-    let [kind, profile, number, flags, has_offset, _, g, h] = words[0].to_le_bytes();
+    let [kind, profile, number, flags, has_offset, accuracy, g, h] = words[0].to_le_bytes();
     let source = Source {
         domain: Domain {
             profile: PROFILES[usize::from(profile) % PROFILES.len()],
@@ -115,7 +117,9 @@ fn read(words: Words) -> (State, Option<Mapping>) {
         },
         utc_offset: (has_offset != 0).then_some(i16::from_le_bytes([g, h])),
         is_tai: flags & 1 != 0,
-        traceable: flags & 2 != 0,
+        time_traceable: flags & 2 != 0,
+        frequency_traceable: flags & 4 != 0,
+        accuracy,
     };
     let state = match kind {
         0 => State::Searching,
@@ -150,7 +154,9 @@ mod tests {
                 .is_multiple_of(3)
                 .then_some((number as i16).wrapping_neg()),
             is_tai: number.is_multiple_of(2),
-            traceable: number.is_multiple_of(5),
+            time_traceable: number.is_multiple_of(5),
+            frequency_traceable: number.is_multiple_of(11),
+            accuracy: number as u8,
         };
         let mapping = Mapping {
             at: number,

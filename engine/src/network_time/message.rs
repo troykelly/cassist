@@ -14,7 +14,8 @@ pub(super) struct Announce {
     pub(super) utc_offset: Option<i16>,
     /// The time is TAI since 1970, not a count from anywhere.
     pub(super) is_tai: bool,
-    pub(super) traceable: bool,
+    pub(super) time_traceable: bool,
+    pub(super) frequency_traceable: bool,
     pub(super) priority1: u8,
     /// Class, accuracy and variance, compared in this order.
     pub(super) quality: (u8, u8, u16),
@@ -114,7 +115,8 @@ impl Message {
                 Body::Announce(Announce {
                     utc_offset: (more & 4 != 0).then_some(offset),
                     is_tai: more & 8 != 0,
-                    traceable: more & 0x30 == 0x30,
+                    time_traceable: more & 0x10 != 0,
+                    frequency_traceable: more & 0x20 != 0,
                     priority1,
                     quality: (class, accuracy, u16::from_be_bytes([v0, v1])),
                     priority2,
@@ -230,7 +232,8 @@ mod tests {
             Announce {
                 utc_offset: Some(37),
                 is_tai: true,
-                traceable: true,
+                time_traceable: true,
+                frequency_traceable: true,
                 priority1: 100,
                 quality: (6, 0x21, 0x4e5d),
                 priority2: 128,

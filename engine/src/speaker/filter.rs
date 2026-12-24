@@ -8,7 +8,7 @@ use crate::rate::{sum, Table, BEFORE, TAPS};
 const SPAN: usize = BLOCK_FRAMES + 2 + TAPS;
 
 pub(super) struct Filter {
-    table: Table,
+    table: &'static Table,
     /// The music around one block, left and right.
     near: Box<[[f32; SPAN]; 2]>,
 }
@@ -16,7 +16,7 @@ pub(super) struct Filter {
 impl Filter {
     pub(super) fn new() -> Self {
         Self {
-            table: Table::new(),
+            table: Table::shared(),
             near: Box::new([[0.0; SPAN]; 2]),
         }
     }

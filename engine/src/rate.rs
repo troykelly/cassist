@@ -11,7 +11,7 @@ mod readings;
 pub use delay::{Delay, Step};
 pub use readings::Readings;
 
-use std::f64::consts::PI;
+use std::{f64::consts::PI, sync::LazyLock};
 
 pub(crate) const TAPS: usize = 32;
 /// Samples needed before the one at or before the place itself.
@@ -73,7 +73,13 @@ pub(crate) struct Table(
 );
 
 impl Table {
-    pub(crate) fn new() -> Self {
+    /// One for the whole program. The first call calculates it, so make it before sound runs.
+    pub(crate) fn shared() -> &'static Self {
+        static TABLE: LazyLock<Table> = LazyLock::new(Table::new);
+        &TABLE
+    }
+
+    fn new() -> Self {
         Self(
             (0..=STEPS)
                 .map(|step| taps(step as f64 / STEPS as f64))
@@ -137,7 +143,7 @@ fn bessel(x: f64) -> f64 {
 pub struct Adapter {
     channels: usize,
     capacity: usize,
-    table: Table,
+    table: &'static Table,
     speed: Speed,
     /// One channel after the other, `capacity` frames each.
     sound: Box<[f32]>,
@@ -162,7 +168,7 @@ impl Adapter {
         let mut adapter = Self {
             channels,
             capacity,
-            table: Table::new(),
+            table: Table::shared(),
             speed: Speed::new(rate),
             sound: vec![0.0; channels * capacity].into(),
             filled: 0,

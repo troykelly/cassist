@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The sockets and the thread of a follower on UDP and IPv4 multicast.
 
-use super::{follower::Follower, now, shared::Shared, Clock};
+use super::{follower::Follower, now, shared::Shared, Clock, State};
 use crate::broadcast_clock::Profile;
 use nix::{
     errno::Errno,
-    sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
+    sys::{
+        epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout},
+        eventfd::{EfdFlags, EventFd},
+    },
 };
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
-    sync::Weak,
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -22,12 +25,10 @@ const PORTS: [u16; 2] = [319, 320];
 /// Expedited forwarding (46), as AES67 asks for clock messages.
 const TOS: u32 = 46 << 2;
 const MAX_MESSAGE: usize = 1_500;
-/// Most messages taken from one socket before the other gets its turn.
-const BATCH: usize = 64;
-/// The state is looked at so often, even if nothing arrives.
-const TURN_MS: u16 = 250;
+/// While there is a clock, the state is looked at so often, even if nothing arrives.
+const TURN_NS: u64 = 250_000_000;
 const RETRY: Duration = Duration::from_secs(2);
-/// Without a master, the group is joined again so often. If the interface was gone in
+/// While no time arrives, the group is joined again so often. If the interface was gone in
 /// between, the sockets hear nothing any more and give no error.
 const REJOIN_NS: u64 = 10_000_000_000;
 
@@ -57,12 +58,35 @@ fn follow_on(settings: Settings, ports: [u16; 2]) -> io::Result<Clock> {
     getrandom::fill(&mut identity).map_err(|_| io::Error::other("local entropy unavailable"))?;
     let follower = Follower::new(settings, identity);
     let sockets = Sockets::open(settings.interface, ports)?;
-    let clock = Clock::new(super::REACH_NS);
-    let shared = std::sync::Arc::downgrade(&clock.shared);
+    let end = Arc::new(EventFd::from_flags(EfdFlags::EFD_CLOEXEC)?);
+    sockets.epoll.add(&*end, readable(END))?;
+    let mut clock = Clock::new(super::REACH_NS);
+    clock.end = Some(Arc::new(End(Arc::clone(&end))));
+    let shared = Arc::clone(&clock.shared);
     thread::Builder::new()
         .name("network-time".into())
-        .spawn(move || run(follower, sockets, settings.interface, ports, &shared))?;
+        .spawn(move || {
+            let _end = end;
+            run(follower, sockets, settings.interface, ports[0], &shared);
+        })?;
     Ok(clock)
+}
+
+const EVENT: u64 = 0;
+const GENERAL: u64 = 1;
+const END: u64 = 2;
+
+fn readable(token: u64) -> EpollEvent {
+    EpollEvent::new(EpollFlags::EPOLLIN, token)
+}
+
+/// Goes with the last clock, and wakes the thread to end it.
+pub(super) struct End(Arc<EventFd>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        let _ = self.0.write(1);
+    }
 }
 
 struct Sockets {
@@ -76,9 +100,8 @@ impl Sockets {
         let [event, general] = ports.map(|port| open(interface, port));
         let (event, general) = (event?, general?);
         let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC)?;
-        for socket in [&event, &general] {
-            epoll.add(socket, EpollEvent::new(EpollFlags::EPOLLIN, 0))?;
-        }
+        epoll.add(&event, readable(EVENT))?;
+        epoll.add(&general, readable(GENERAL))?;
         Ok(Self {
             event,
             general,
@@ -113,27 +136,27 @@ fn join(socket: &UdpSocket, interface: Ipv4Addr) -> io::Result<()> {
 }
 
 /// Ends once nobody has the clock any more.
-fn run(
-    mut follower: Follower,
-    sockets: Sockets,
-    interface: Ipv4Addr,
-    ports: [u16; 2],
-    shared: &Weak<Shared>,
-) {
+fn run(mut follower: Follower, sockets: Sockets, interface: Ipv4Addr, port: u16, shared: &Shared) {
     let mut joined = now().unwrap_or(0);
-    while let Some(shared) = shared.upgrade() {
-        let clock = Clock {
-            shared,
-            reach: super::REACH_NS,
+    let mut last = (State::Searching, None);
+    loop {
+        let until = next_turn(&follower, now().unwrap_or(joined), joined);
+        let turn = match sockets.wait(until) {
+            Ok(events) if events.contains(END) => return,
+            Ok(events) => turn(&mut follower, &sockets, &events, port),
+            Err(error) => Err(error),
         };
-        let turn = turn(&mut follower, &sockets, &clock, ports[0]);
-        drop(clock);
         if turn.is_err() {
             // The network can be gone for a while.
             thread::sleep(RETRY);
         }
         let now = now().unwrap_or(joined);
-        let is_deaf = follower.wake_at().is_none() && now.saturating_sub(joined) >= REJOIN_NS;
+        let state = follower.state(now);
+        if state != last {
+            last = state;
+            shared.publish(state.0, state.1);
+        }
+        let is_deaf = !follower.is_hearing(now) && now.saturating_sub(joined) >= REJOIN_NS;
         if turn.is_err() || is_deaf {
             joined = now;
             for socket in [&sockets.event, &sockets.general] {
@@ -144,47 +167,71 @@ fn run(
     }
 }
 
-fn turn(follower: &mut Follower, sockets: &Sockets, clock: &Clock, port: u16) -> io::Result<()> {
-    for socket in [&sockets.event, &sockets.general] {
-        for _ in 0..BATCH {
-            let mut bytes = [0; MAX_MESSAGE];
-            match socket.recv(&mut bytes) {
-                Ok(length) => follower.receive(&bytes[..length], now()?),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
+/// How long to wait, in ns, if no message comes.
+fn next_turn(follower: &Follower, now: u64, joined: u64) -> u64 {
+    if follower.is_idle() {
+        return (joined + REJOIN_NS).saturating_sub(now);
+    }
+    let question = follower.wake_at().map(|at| at.saturating_sub(now));
+    question.unwrap_or(TURN_NS).min(TURN_NS)
+}
+
+/// What the kernel named.
+struct Events([EpollEvent; 3], usize);
+
+impl Events {
+    fn contains(&self, token: u64) -> bool {
+        let mut named = self.0[..self.1].iter();
+        named.any(|event| event.data() == token)
+    }
+}
+
+impl Sockets {
+    fn wait(&self, ns: u64) -> io::Result<Events> {
+        let wait = u16::try_from(ns.div_ceil(1_000_000)).unwrap_or(u16::MAX);
+        let mut events = [EpollEvent::empty(); 3];
+        match self.epoll.wait(&mut events, EpollTimeout::from(wait)) {
+            Ok(count) => Ok(Events(events, count)),
+            Err(Errno::EINTR) => Ok(Events(events, 0)),
+            Err(error) => Err(error.into()),
         }
     }
-    let sent = match follower.question(now()?) {
-        Some(question) => sockets
-            .event
-            .send_to(&question, SocketAddrV4::new(GROUP, port))
-            .map(drop),
-        None => Ok(()),
-    };
-    let time = now()?;
-    let (state, mapping) = follower.state(time);
-    clock.publish(state, mapping);
-    sent?;
-    let wait = follower
-        .wake_at()
-        .map_or(u64::MAX, |at| at.saturating_sub(time));
-    let wait = u16::try_from(wait.div_ceil(1_000_000)).unwrap_or(u16::MAX);
-    let wait = EpollTimeout::from(wait.min(TURN_MS));
-    match sockets.epoll.wait(&mut [EpollEvent::empty(); 2], wait) {
-        Ok(_) | Err(Errno::EINTR) => Ok(()),
-        Err(error) => Err(error.into()),
+}
+
+/// Takes one message of each socket that has any. The kernel names it again if there are more.
+fn turn(follower: &mut Follower, sockets: &Sockets, events: &Events, port: u16) -> io::Result<()> {
+    for (token, socket) in [(EVENT, &sockets.event), (GENERAL, &sockets.general)] {
+        if !events.contains(token) {
+            continue;
+        }
+        let mut bytes = [0; MAX_MESSAGE];
+        match socket.recv(&mut bytes) {
+            Ok(length) => follower.receive(&bytes[..length], now()?),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
     }
+    let Some(at) = follower.wake_at() else {
+        return Ok(());
+    };
+    let now = now()?;
+    if now >= at {
+        if let Some(question) = follower.question(now) {
+            let to = SocketAddrV4::new(GROUP, port);
+            sockets.event.send_to(&question, to)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{
-            message::{made_up, Port},
-            State,
-        },
+        super::message::{made_up, Port},
         *,
     };
     use std::time::Instant;
@@ -249,7 +296,33 @@ mod tests {
         // The thread ends with the last clock and gives the ports back.
         let weak = std::sync::Arc::downgrade(&clock.shared);
         drop(clock);
-        thread::sleep(Duration::from_millis(600));
+        thread::sleep(Duration::from_millis(100));
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn without_a_clock_it_wakes_only_to_join_again() {
+        let settings = Settings {
+            profile: Profile::Aes67Ptp,
+            domain: 0,
+            interface: Ipv4Addr::LOCALHOST,
+            max_error_ns: 1_000_000,
+        };
+        const SECOND: u64 = 1_000_000_000;
+        let mut follower = Follower::new(settings, [7; 8]);
+        assert_eq!(next_turn(&follower, 5 * SECOND, 3 * SECOND), 8 * SECOND);
+        assert_eq!(next_turn(&follower, 20 * SECOND, 3 * SECOND), 0);
+        let from = Port {
+            clock: [1; 8],
+            number: 1,
+        };
+        for sequence in 0..2 {
+            let announce = made_up::announce(from, sequence, 1);
+            follower.receive(&announce, 20 * SECOND);
+        }
+        // Then a question is due at once.
+        assert_eq!(next_turn(&follower, 20 * SECOND, 3 * SECOND), 0);
+        follower.question(20 * SECOND).unwrap();
+        assert_eq!(next_turn(&follower, 20 * SECOND, 3 * SECOND), TURN_NS);
     }
 }

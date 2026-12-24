@@ -27,6 +27,8 @@ const HOLD_NS: u64 = 100_000_000;
 /// time may have gone back, which they cannot prove.
 const LATE: u8 = 3;
 const LATE_NS: i64 = 1_000_000;
+/// The offset that is given moves to the middle of the limits in about this time.
+const CALM_NS: u64 = 4_000_000_000;
 
 /// A limit of the network time minus the local time, true at one local time.
 #[derive(Clone, Copy)]
@@ -101,7 +103,9 @@ struct Doubt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Change {
     None,
-    /// Ask at once: the time may have changed.
+    /// The time may have changed. Ask at once, and forget a question from before this.
+    Doubt,
+    /// Still in doubt. An answer is needed.
     Ask,
     /// The network time jumped. What was known is dropped.
     Jump,
@@ -130,6 +134,8 @@ pub(super) struct Estimator {
     kept: VecDeque<(u64, i64, i64)>,
     doubt: Option<Doubt>,
     late: u8,
+    /// The offset that was given last.
+    steady: Option<Limit>,
 }
 
 impl Default for Estimator {
@@ -141,6 +147,7 @@ impl Default for Estimator {
             kept: VecDeque::new(),
             doubt: None,
             late: 0,
+            steady: None,
         }
     }
 }
@@ -157,7 +164,7 @@ impl Estimator {
             let mut fresh = Pair::default();
             fresh.take(side, new, now, ANY);
             self.doubt = Some(Doubt { since: now, fresh });
-            return Change::Ask;
+            return Change::Doubt;
         }
         let is_late = side == Side::Lower
             && self
@@ -177,7 +184,7 @@ impl Estimator {
             0
         };
         match self.late {
-            LATE => Change::Ask,
+            LATE => Change::Doubt,
             _ => Change::None,
         }
     }
@@ -255,8 +262,35 @@ impl Estimator {
         self.rate = (slow, fast);
     }
 
+    /// Like `mapping`, but steady: the middle of the limits moves with each message, although
+    /// the time does not. So this follows it slowly, and never leaves the limits.
+    pub(super) fn steady(&mut self, now: u64) -> Option<Mapping> {
+        let Some(mut mapping) = self.mapping(now) else {
+            self.steady = None;
+            return None;
+        };
+        if let Some(last) = self.steady {
+            let kept = last.moved(now, mapping.rate);
+            let away = i128::from(mapping.offset) - i128::from(kept);
+            let passed = i128::from(now.saturating_sub(last.at).min(CALM_NS));
+            let moved = kept.saturating_add((away * passed / i128::from(CALM_NS)) as i64);
+            let (lowest, highest) = (
+                mapping.offset.saturating_sub_unsigned(mapping.error),
+                mapping.offset.saturating_add_unsigned(mapping.error),
+            );
+            let steady = moved.clamp(lowest, highest);
+            mapping.error += steady.abs_diff(mapping.offset);
+            mapping.offset = steady;
+        }
+        self.steady = Some(Limit {
+            at: now,
+            ns: mapping.offset,
+        });
+        Some(mapping)
+    }
+
     /// `None` until there was a message each way, and while the time is unknown.
-    pub(super) fn mapping(&self, now: u64) -> Option<Mapping> {
+    fn mapping(&self, now: u64) -> Option<Mapping> {
         let Some(doubt) = &self.doubt else {
             return mapping(now, self.limits.at(now, self.rate)?, self.rate);
         };
@@ -346,7 +380,7 @@ mod tests {
                     let limit = self.truth(arrived) + (arrived - asked) as i64;
                     self.submit(Side::Upper, asked, limit, arrived + MS);
                 }
-                if let Some(mapping) = self.estimator.mapping(sent + 100 * MS) {
+                if let Some(mapping) = self.estimator.steady(sent + 100 * MS) {
                     if turn > seconds * 4 {
                         worst = worst.max(mapping.error);
                     }
@@ -372,8 +406,9 @@ mod tests {
             let mut world = World::new(rate);
             let worst = world.run(1, 120, 200_000);
             println!("{rate}: {worst} ns");
-            // An average message needs 120 us. A second without a question adds 50 us.
-            assert!(worst < 200_000, "{rate}: {worst}");
+            // An average message needs 120 us. A second without a question adds 50 us, and
+            // the steady time can lie beside the middle of the limits.
+            assert!(worst < 250_000, "{rate}: {worst}");
             assert_eq!(world.jumps, 0);
         }
     }
@@ -390,17 +425,17 @@ mod tests {
             if turn % 25 == 0 {
                 let sent = now - world.delay(delay).min(4 * MS);
                 let limit = world.truth(sent) - (now - sent) as i64;
-                wanted |= world.submit(Side::Lower, now, limit, now) == Change::Ask;
+                wanted |= world.submit(Side::Lower, now, limit, now) != Change::None;
             }
             if now - asked >= every || (wanted && now - asked >= 125 * MS) {
                 (asked, wanted) = (now, false);
                 let arrived = now + world.delay(delay).min(2 * MS);
                 let limit = world.truth(arrived) + (arrived - now) as i64;
                 let change = world.submit(Side::Upper, now, limit, now + 4 * MS);
-                wanted |= change == Change::Ask;
+                wanted |= matches!(change, Change::Doubt | Change::Ask);
             }
             let now = now + 4 * MS;
-            if let Some(mapping) = world.estimator.mapping(now) {
+            if let Some(mapping) = world.estimator.steady(now) {
                 let wrong = mapping.offset.abs_diff(world.truth(now));
                 if wrong > mapping.error {
                     false_for += TURN;
@@ -517,6 +552,42 @@ mod tests {
                 assert!(worst_for < 300 * MS && worst < 300_000, "{side:?} {us}");
             }
         }
+    }
+
+    #[test]
+    fn the_time_moves_less_than_half_as_far_as_the_middle_of_its_limits() {
+        // The largest step between two looks, each corrected by the true drift.
+        let largest = |steady: bool| {
+            let mut world = World::new(20_000);
+            let (mut worst, mut last) = (0, None);
+            for turn in 0..960_u64 {
+                let sent = SECOND + turn * 125 * MS;
+                let heard = sent + world.delay(1_000_000);
+                let limit = world.truth(sent) - (heard - sent) as i64;
+                world.submit(Side::Lower, heard, limit, heard);
+                if turn % 8 == 3 {
+                    let asked = heard + MS;
+                    let arrived = asked + world.delay(1_000_000);
+                    let limit = world.truth(arrived) + (arrived - asked) as i64;
+                    world.submit(Side::Upper, asked, limit, arrived + MS);
+                }
+                let now = sent + 100 * MS;
+                let mapping = match steady {
+                    true => world.estimator.steady(now),
+                    false => world.estimator.mapping(now),
+                };
+                let Some(mapping) = mapping else { continue };
+                let wrong = mapping.offset - world.truth(now);
+                assert!(wrong.unsigned_abs() <= mapping.error);
+                if let Some(last) = last.replace(wrong).filter(|_| turn > 240) {
+                    worst = worst.max(wrong.abs_diff(last));
+                }
+            }
+            worst
+        };
+        let (middle, steady) = (largest(false), largest(true));
+        println!("largest step: {middle} ns in the middle, {steady} ns given");
+        assert!(steady * 2 < middle);
     }
 
     #[test]
