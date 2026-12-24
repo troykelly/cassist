@@ -780,8 +780,8 @@ const MOST_OPENED: u32 = 100;
 const OPEN_PAUSE: Duration = Duration::from_millis(1);
 
 /// Opens a file again if it was replaced meanwhile, for example by a save during a
-/// backup. The kernel takes the last name from the old file before it gives that name to
-/// the new one, so for a moment only the old one can be opened. Checks nothing else.
+/// backup. During the replacement, an open can still give the old file, many times in a
+/// row, so there is a pause. Checks nothing else.
 fn open_named(
     mut open: impl FnMut() -> Result<Option<OwnedFd>, Error>,
 ) -> Result<Option<(OwnedFd, FileStat)>, Error> {

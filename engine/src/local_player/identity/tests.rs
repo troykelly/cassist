@@ -1478,7 +1478,11 @@ fn a_file_that_replaces_another_must_be_private_too() {
         });
         while !done.load(std::sync::atomic::Ordering::Relaxed) {
             let read = read_private(&folder, "file", owner, 64);
-            assert_eq!(read.map(drop), Err(Error::UnsafeFile));
+            // The second one if each try met a file that was just replaced.
+            let refused = [Error::UnsafeFile, Error::Unavailable(Errno::ESTALE)];
+            assert!(refused.contains(&read.map(drop).unwrap_err()));
         }
     });
+    let read = read_private(&folder, "file", owner, 64);
+    assert_eq!(read.map(drop), Err(Error::UnsafeFile));
 }

@@ -476,6 +476,8 @@ fn open_file(directory: &OwnedFd, owner: u32) -> Result<Option<OwnedFd>, Error> 
         Err(error) => return Err(Error::Unavailable(error)),
     };
     let stat = step(Step::StatFile, || fstat(&file)).map_err(Error::Unavailable)?;
+    // No links would also mean that it was replaced since it was opened. That cannot happen
+    // here: only the store replaces it, and it holds the lock of the folder while it reads.
     if !is_private(&stat, SFlag::S_IFREG, 0o600, owner) || stat.st_nlink != 1 {
         return Err(Error::UnsafeFile);
     }
