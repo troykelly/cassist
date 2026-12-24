@@ -9,7 +9,7 @@ Without CARD, what the browser says about its output is believed. With CARD=PIPE
 measured, as it leaves for the virtual sound card (see card.py). PPM is how much too fast that card is.
 CHROMIUM is another program than `chromium`. With SANDBOX, it keeps its sandbox.
 """
-import array, http.server, json, math, operator, os, pathlib, secrets, shutil, statistics, subprocess, sys, tempfile, threading, time, urllib.parse
+import array, http.server, json, math, operator, os, pathlib, secrets, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, urllib.parse
 
 HERE = pathlib.Path(__file__).parent
 sys.path.insert(0, str(HERE.parent))
@@ -53,11 +53,15 @@ def end(card):
 
 def without_browser(folder, seconds):
     card = card_of(folder)
-    time.sleep(seconds)
-    end(card)
+    try:
+        time.sleep(seconds)
+    finally:
+        end(card)
 
 
 def main():
+    # So that everything it started ends too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
     if sys.argv[1] == "judge":
         return say(pathlib.Path(sys.argv[2]))
     way, program, folder, seconds = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3]).resolve(), int(sys.argv[4])
