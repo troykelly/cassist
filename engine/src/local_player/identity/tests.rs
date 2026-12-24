@@ -326,6 +326,36 @@ fn renews_the_certificate_from_the_same_key() {
     }
 }
 
+/// Home Assistant and the app check the dates by their own clocks, and Home Assistant
+/// stops for good if they do not fit. Installed versions keep doing that.
+#[test]
+fn the_certificate_suits_devices_whose_clock_is_wrong() {
+    const { assert!(BACKDATED >= DAY && RENEW_BEFORE >= 100 * DAY) };
+    const { assert!(BACKDATED + LIFETIME <= LONGEST) };
+    let (now, end) = (u64::try_from(NOW).unwrap(), NOW + LIFETIME);
+    let days = |days: i64| now + u64::try_from(days * DAY).unwrap();
+    assert!(!Folder::is_due(end, now) && !Folder::is_due(end, days(600)));
+    assert!(Folder::is_due(end, days(601)) && Folder::is_due(end, days(9000)));
+    // A clock that was never set decides nothing.
+    assert!(!Folder::is_due(0, 5));
+}
+
+#[test]
+fn replaces_the_long_certificate_of_an_older_player() {
+    let state = Synthetic::seeded();
+    let key = Key::parse(Zeroizing::new(state.key().unwrap())).unwrap();
+    let time = |at| ASN1Time::from_timestamp(at).unwrap().to_datetime();
+    let mut params = CertificateParams::new([ADDRESS.to_string()]).unwrap();
+    params.not_before = time(NOW - DAY);
+    params.not_after = time(NOW + 3650 * DAY);
+    let old = params.self_signed(&key).unwrap().der().to_vec();
+    fs::write(state.path("identity/certificate.der"), &old).unwrap();
+    let started = state.start(NOW).unwrap();
+    assert_eq!(validity(&started.leaf), (NOW - BACKDATED, NOW + LIFETIME));
+    assert_eq!(started.key().secret_der(), state.key().unwrap());
+    assert!(!started.created);
+}
+
 #[test]
 fn replaces_a_certificate_that_does_not_fit() {
     let foreign = Synthetic::seeded().certificate();

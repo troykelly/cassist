@@ -2,25 +2,172 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rustls::{
     crypto::ring::sign::any_supported_type,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
-    server::{NoServerSessionStorage, ResolvesServerCertUsingSni},
-    sign::{CertifiedKey, SingleCertAndKey},
+    server::{ClientHello, NoServerSessionStorage, ResolvesServerCert},
+    sign::CertifiedKey,
     ServerConfig,
 };
 use sha2::{Digest, Sha256};
 use std::{
-    io,
+    fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard},
 };
 use tokio_rustls::TlsAcceptor;
 use x509_parser::parse_x509_certificate;
 
+/// A chain can hold several certificates, but no more than this.
+const MAX_CHAIN: usize = 64 * 1024;
+
 pub(super) struct Identity {
     pub(super) origin: String,
     pub(super) pin: String,
+    address: SocketAddr,
     authority: String,
+    /// Of the origin.
+    port: u16,
+    certificates: Arc<Certificates>,
+}
+
+/// What the listener shows. Every handshake looks here again, so a new certificate
+/// needs no new listener, and no open connection notices it.
+struct Certificates {
+    /// The certificate that paired devices know by its key.
+    own: RwLock<Own>,
+    /// The name in the origin, if it has one.
     dns_name: Option<String>,
+    web: Arc<WebName>,
+}
+
+struct Own {
+    /// `None` if only the public part is checked.
+    certified: Option<Arc<CertifiedKey>>,
     validity: (i64, i64),
+}
+
+/// The owner's own name for this engine, such as `cassist.example.com`, and the
+/// certificate for it. It has another key than the one that paired devices know, and
+/// is shown only to who asks for exactly this name. Shared by all starts of the
+/// service and by whoever renews the certificate.
+#[derive(Default)]
+pub struct WebName(RwLock<Option<Named>>);
+
+struct Named {
+    name: String,
+    /// Until there is one, the engine shows its own.
+    certificate: Option<Arc<CertifiedKey>>,
+}
+
+impl WebName {
+    /// Answers to this name from now on. Keeps the certificate if it is the same name.
+    pub fn set(&self, name: &str) -> io::Result<()> {
+        if !is_web_name(name) {
+            return Err(bad("this is no complete name"));
+        }
+        let mut named = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if named.as_ref().is_none_or(|named| named.name != name) {
+            *named = Some(Named {
+                name: name.to_owned(),
+                certificate: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Shows this chain from the next handshake on, also if it has expired: the
+    /// browser says so, and the clock of this computer may be wrong. The first
+    /// certificate must have this name and key.
+    pub fn install(
+        &self,
+        name: &str,
+        chain: Vec<CertificateDer<'static>>,
+        key: &PrivateKeyDer<'static>,
+    ) -> io::Result<()> {
+        let leaf = chain.first().ok_or_else(|| bad("no certificate"))?;
+        if !is_web_name(name) || chain.iter().map(|der| der.len()).sum::<usize>() > MAX_CHAIN {
+            return Err(bad("name or certificate refused"));
+        }
+        let subject = ServerName::try_from(name).map_err(|_| bad("invalid name"))?;
+        webpki::EndEntityCert::try_from(leaf)
+            .and_then(|leaf| leaf.verify_is_valid_for_subject_name(&subject))
+            .map_err(|_| bad("the certificate is not for this name"))?;
+        let signing = any_supported_type(key).map_err(|_| bad("invalid key"))?;
+        let certified = CertifiedKey::new(chain, signing);
+        certified
+            .keys_match()
+            .map_err(|_| bad("certificate and key do not match"))?;
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(Named {
+            name: name.to_owned(),
+            certificate: Some(Arc::new(certified)),
+        });
+        Ok(())
+    }
+
+    /// Answers to no name any more.
+    pub fn clear(&self) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    pub fn name(&self) -> Option<String> {
+        self.read().as_ref().map(|named| named.name.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> Option<Vec<u8>> {
+        let named = self.read();
+        let certificate = named.as_ref()?.certificate.as_ref()?;
+        Some(certificate.cert.first()?.to_vec())
+    }
+
+    pub(super) fn is(&self, name: &str) -> bool {
+        let named = self.read();
+        named
+            .as_ref()
+            .is_some_and(|named| named.name.eq_ignore_ascii_case(name))
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Option<Named>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A complete name with a dot, in the form that DNS and certificates use.
+pub(crate) fn is_web_name(name: &str) -> bool {
+    name.contains('.') && canonical_dns(name)
+}
+
+impl Certificates {
+    fn own(&self) -> RwLockReadGuard<'_, Own> {
+        self.own.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Without a name, for example at an IP address, always the engine's own.
+    fn choose(&self, name: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        let own = || self.own().certified.clone();
+        if name == self.dns_name.as_deref() {
+            return own();
+        }
+        let named = self.web.read();
+        if let (Some(name), Some(named)) = (name, named.as_ref()) {
+            if named.name.eq_ignore_ascii_case(name) {
+                return named.certificate.clone().or_else(own);
+            }
+        }
+        // For an origin with a name, any other name ends the handshake. For an
+        // address, the connection ends right after it: see `accepts_sni`.
+        self.dns_name.is_none().then(own).flatten()
+    }
+}
+
+impl fmt::Debug for Certificates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Certificates([REDACTED])")
+    }
+}
+
+impl ResolvesServerCert for Certificates {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.choose(hello.server_name())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,12 +218,20 @@ impl Identity {
         Ok(Self {
             origin: origin.to_owned(),
             pin: URL_SAFE_NO_PAD.encode(Sha256::digest(cert.public_key().raw)),
+            address,
             authority: authority.to_owned(),
-            dns_name: match host {
-                Host::Dns(name) => Some(name.to_owned()),
-                Host::Ip(_) => None,
-            },
-            validity,
+            port,
+            certificates: Arc::new(Certificates {
+                own: RwLock::new(Own {
+                    certified: None,
+                    validity,
+                }),
+                dns_name: match host {
+                    Host::Dns(name) => Some(name.to_owned()),
+                    Host::Ip(_) => None,
+                },
+                web: Arc::default(),
+            }),
         })
     }
 
@@ -86,37 +241,41 @@ impl Identity {
         leaf: CertificateDer<'static>,
         key: &PrivateKeyDer<'static>,
     ) -> io::Result<(Self, TlsAcceptor)> {
+        Self::configure_with(address, origin, leaf, key, Arc::default())
+    }
+
+    pub(super) fn configure_with(
+        address: SocketAddr,
+        origin: &str,
+        leaf: CertificateDer<'static>,
+        key: &PrivateKeyDer<'static>,
+        web: Arc<WebName>,
+    ) -> io::Result<(Self, TlsAcceptor)> {
         if key.secret_der().len() > 8 * 1024 {
             return Err(bad("local key too large"));
         }
-        let identity = Self::public(address, origin, &leaf)?;
-        if !identity.valid_at(
-            super::ClockSample::now()
-                .map_err(|_| bad("local clock unavailable"))?
-                .unix_seconds,
-        ) {
-            return Err(bad("local certificate is not currently valid"));
-        }
+        let mut identity = Self::public(address, origin, &leaf)?;
+        identity.check_now()?;
         let signing = any_supported_type(key).map_err(|_| bad("invalid local signing key"))?;
         let certified = CertifiedKey::new(vec![leaf], signing);
         certified
             .keys_match()
             .map_err(|_| bad("local certificate and key do not match"))?;
-        let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
-            if let Some(name) = &identity.dns_name {
-                let mut resolver = ResolvesServerCertUsingSni::new();
-                resolver
-                    .add(name, certified)
-                    .map_err(|_| bad("local TLS identifier setup failed"))?;
-                Arc::new(resolver)
-            } else {
-                Arc::new(SingleCertAndKey::from(certified))
-            };
+        let public = &identity.certificates;
+        let certificates = Arc::new(Certificates {
+            own: RwLock::new(Own {
+                certified: Some(Arc::new(certified)),
+                validity: public.own().validity,
+            }),
+            dns_name: public.dns_name.clone(),
+            web,
+        });
+        identity.certificates = Arc::clone(&certificates);
         let mut tls = ServerConfig::builder_with_provider(super::tls_provider())
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|_| bad("local TLS version setup failed"))?
             .with_no_client_auth()
-            .with_cert_resolver(resolver);
+            .with_cert_resolver(certificates);
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         tls.send_tls13_tickets = 0;
         tls.session_storage = Arc::new(NoServerSessionStorage {});
@@ -124,17 +283,86 @@ impl Identity {
         Ok((identity, TlsAcceptor::from(Arc::new(tls))))
     }
 
+    fn check_now(&self) -> io::Result<()> {
+        let now = super::ClockSample::now().map_err(|_| bad("local clock unavailable"))?;
+        if !self.valid_at(now.unix_seconds) {
+            return Err(bad("local certificate is not currently valid"));
+        }
+        Ok(())
+    }
+
+    /// Shows another certificate of the same key from the next handshake on. Paired
+    /// devices notice nothing.
+    pub(super) fn renew(&self, leaf: CertificateDer<'static>) -> io::Result<()> {
+        let new = Self::public(self.address, &self.origin, &leaf)?;
+        if new.pin != self.pin {
+            return Err(bad("the renewed certificate has another key"));
+        }
+        new.check_now()?;
+        let certificates = &self.certificates;
+        let mut own = certificates
+            .own
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = own.certified.as_ref();
+        let key = Arc::clone(&before.ok_or_else(|| bad("no signing key"))?.key);
+        *own = Own {
+            certified: Some(Arc::new(CertifiedKey::new(vec![leaf], key))),
+            validity: new.certificates.own().validity,
+        };
+        Ok(())
+    }
+
+    /// The certificate that paired devices get.
+    pub(super) fn is_shown(&self, leaf: &CertificateDer<'_>) -> bool {
+        let own = self.certificates.own();
+        let shown = own.certified.as_ref();
+        shown.is_some_and(|shown| shown.cert.first() == Some(leaf))
+    }
+
+    /// When it ends, in Unix seconds.
+    pub(super) fn valid_until(&self) -> i64 {
+        self.certificates.own().validity.1
+    }
+
+    /// As browsers show it, so that the owner can compare. `None` if there is only the
+    /// public part.
+    pub(super) fn fingerprint(&self) -> Option<String> {
+        let own = self.certificates.own();
+        let digest = Sha256::digest(own.certified.as_ref()?.cert.first()?);
+        let pairs: Vec<_> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
+        Some(pairs.join(":"))
+    }
+
     pub(super) fn valid_at(&self, unix_seconds: u64) -> bool {
-        i64::try_from(unix_seconds)
-            .is_ok_and(|now| self.validity.0 <= now && now <= self.validity.1)
+        let validity = self.certificates.own().validity;
+        i64::try_from(unix_seconds).is_ok_and(|now| validity.0 <= now && now <= validity.1)
     }
 
     pub(super) fn accepts_sni(&self, sni: Option<&str>) -> bool {
-        self.dns_name.as_deref() == sni
+        self.certificates.dns_name.as_deref() == sni
+            || sni.is_some_and(|name| self.certificates.web.is(name))
+    }
+
+    /// Every `Host` that this listener answers to now. Ask again for each request: the
+    /// owner can change the name while the service runs.
+    pub(super) fn authorities(&self) -> Vec<String> {
+        let named = self.certificates.web.name();
+        let named = named.map(|name| match self.port {
+            443 => name,
+            port => format!("{name}:{port}"),
+        });
+        std::iter::once(self.authority.clone())
+            .chain(named)
+            .collect()
     }
 
     pub(super) fn accepts_host(&self, authority: &[u8]) -> bool {
+        // Names are the same in capitals. Addresses have only one spelling here.
         authority == self.authority.as_bytes()
+            || self.authorities()[1..]
+                .iter()
+                .any(|name| name.as_bytes().eq_ignore_ascii_case(authority))
     }
 }
 
@@ -142,7 +370,7 @@ fn bad(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn local_interface(ip: IpAddr) -> bool {
+pub(super) fn local_interface(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
@@ -276,6 +504,143 @@ mod tests {
         ] {
             assert!(local_interface(address.parse().unwrap()), "{address}");
         }
+    }
+
+    fn certificate(name: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+        let key = signing_key.serialize_der().try_into().unwrap();
+        (cert.der().clone(), key)
+    }
+
+    #[test]
+    fn only_the_name_itself_gets_its_certificate() {
+        let web = Arc::new(WebName::default());
+        let (own, own_key) = certificate("192.168.1.20");
+        let configure = |origin: &str, port| {
+            let address = SocketAddr::new([192, 168, 1, 20].into(), port);
+            let web = Arc::clone(&web);
+            Identity::configure_with(address, origin, own.clone(), &own_key, web)
+                .unwrap()
+                .0
+        };
+        let identity = configure("https://192.168.1.20:8443", 8443);
+        let shown = |name| identity.certificates.choose(name).unwrap().cert[0].clone();
+        let name = "cassist.example.com";
+        assert_eq!(shown(Some(name)), own);
+        assert!(!identity.accepts_sni(Some(name)));
+
+        // Before there is a certificate for it, the name works with the own one.
+        web.set(name).unwrap();
+        assert_eq!(shown(Some(name)), own);
+        assert!(identity.accepts_sni(Some(name)) && identity.accepts_sni(None));
+        let (leaf, key) = certificate(name);
+        web.install(name, vec![leaf.clone()], &key).unwrap();
+        assert_eq!(shown(Some(name)), leaf);
+        assert_eq!(shown(Some("CASSIST.example.com")), leaf);
+        for other in [None, Some("other.example.com"), Some("example.com")] {
+            assert_eq!(shown(other), own, "{other:?}");
+        }
+        assert!(!identity.accepts_sni(Some("other.example.com")));
+        // Setting the same name again loses nothing.
+        web.set(name).unwrap();
+        assert_eq!(shown(Some(name)), leaf);
+
+        assert_eq!(
+            identity.authorities(),
+            ["192.168.1.20:8443", "cassist.example.com:8443"]
+        );
+        assert!(identity.accepts_host(b"Cassist.example.com:8443"));
+        for host in [
+            "cassist.example.com",
+            "192.168.1.20",
+            "other.example.com:8443",
+            "",
+        ] {
+            assert!(!identity.accepts_host(host.as_bytes()), "{host}");
+        }
+        let normal = configure("https://192.168.1.20", 443);
+        assert_eq!(normal.authorities(), ["192.168.1.20", name]);
+
+        web.clear();
+        assert_eq!(shown(Some(name)), own);
+        assert!(!identity.accepts_host(b"cassist.example.com:8443"));
+    }
+
+    #[test]
+    fn a_wrong_name_key_or_certificate_changes_nothing() {
+        let web = WebName::default();
+        let name = "cassist.example.com";
+        let (leaf, key) = certificate(name);
+        let (other, other_key) = certificate("other.example.com");
+        web.install(name, vec![leaf.clone()], &key).unwrap();
+        for (name, chain, key) in [
+            (name, vec![], &key),
+            (name, vec![other], &other_key),
+            (name, vec![leaf.clone()], &other_key),
+            (name, vec![vec![0x30; 40].into()], &key),
+            (name, vec![leaf.clone(), vec![0; MAX_CHAIN].into()], &key),
+            ("*.example.com", vec![leaf.clone()], &key),
+        ] {
+            assert!(web.install(name, chain, key).is_err());
+        }
+        for name in [
+            "",
+            "cassist",
+            "192.168.1.20",
+            "a..b",
+            "Cassist.example.com",
+            "a.b/",
+        ] {
+            assert!(web.set(name).is_err(), "{name}");
+        }
+        assert_eq!(web.name().as_deref(), Some(name));
+        let shown = web.read().as_ref().unwrap().certificate.clone();
+        assert_eq!(shown.unwrap().cert[0], leaf);
+    }
+
+    #[test]
+    fn a_renewed_certificate_must_have_the_same_key_and_address() {
+        let address: SocketAddr = "192.168.1.20:8443".parse().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let make = |name: &str, key: &rcgen::KeyPair| {
+            let params = rcgen::CertificateParams::new([name.to_owned()]).unwrap();
+            params.self_signed(key).unwrap().der().clone()
+        };
+        let first = make("192.168.1.20", &key);
+        let der = key.serialize_der().try_into().unwrap();
+        let origin = "https://192.168.1.20:8443";
+        let (identity, _) = Identity::configure(address, origin, first.clone(), &der).unwrap();
+        let foreign = rcgen::KeyPair::generate().unwrap();
+        for refused in [make("192.168.1.20", &foreign), make("192.168.1.21", &key)] {
+            assert!(identity.renew(refused).is_err());
+            assert!(identity.is_shown(&first));
+        }
+        let second = make("192.168.1.20", &key);
+        assert_ne!(second, first);
+        identity.renew(second.clone()).unwrap();
+        assert!(identity.is_shown(&second));
+        assert_eq!(identity.certificates.choose(None).unwrap().cert, [second]);
+    }
+
+    /// RFC 6066 forbids it, but a client could do it all the same.
+    #[test]
+    fn an_address_as_the_name_counts_as_none() {
+        let client = rustls::ClientConfig::builder_with_provider(super::super::tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let name = ServerName::try_from("aaa.aaa.a.aa").unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        let at = hello.windows(12).position(|part| part == b"aaa.aaa.a.aa");
+        hello[at.unwrap()..][..12].copy_from_slice(b"192.168.1.20");
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut hello.as_slice()).unwrap();
+        let accepted = acceptor.accept().ok().flatten().unwrap();
+        assert_eq!(accepted.client_hello().server_name(), None);
     }
 
     #[test]

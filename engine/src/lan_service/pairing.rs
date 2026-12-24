@@ -2,7 +2,7 @@
 
 use super::{
     http::{PairingRequest, Problem},
-    ws, Identity, LocalService, PlayerLink, State, CONNECTION_DEADLINE,
+    ws, Identity, LocalService, PlayerLink, State, WebName, CONNECTION_DEADLINE,
 };
 use crate::lan::{
     ClockSample, ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore,
@@ -456,9 +456,16 @@ impl LocalService {
         directory: OwnedFd,
         player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
-        Self::start_stored(address, origin, leaf, key, directory, player, |_| {
-            TcpListener::bind(address)
-        })
+        Self::start_stored(
+            address,
+            origin,
+            leaf,
+            key,
+            directory,
+            player,
+            Arc::default(),
+            |_| TcpListener::bind(address),
+        )
     }
 
     /// Like `bind_with_pairings`, on a listener that is already open, such as
@@ -472,15 +479,26 @@ impl LocalService {
         player: Option<&PlayerLink>,
     ) -> Result<Self, PairingStartError> {
         let address = listener.local_addr()?;
-        Self::start_stored(address, origin, leaf, key, directory, player, |_| {
-            Ok(listener)
-        })
+        Self::start_stored(
+            address,
+            origin,
+            leaf,
+            key,
+            directory,
+            player,
+            Arc::default(),
+            |_| Ok(listener),
+        )
     }
 
     /// Opens the store, and only then asks for the listener on `address`. So
     /// its owner can use it until the disk has answered. `listener` is told
     /// what `PairingStore::moved_with` says. The new origin is saved by then, so
     /// no later start says it again.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each has its own type and meaning"
+    )]
     pub(crate) fn start_stored(
         address: SocketAddr,
         origin: &str,
@@ -488,10 +506,11 @@ impl LocalService {
         key: PrivateKeyDer<'static>,
         directory: OwnedFd,
         player: Option<&PlayerLink>,
+        web: Arc<WebName>,
         listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
-        let (identity, tls) = Identity::configure(address, origin, leaf, &key)?;
+        let (identity, tls) = Identity::configure_with(address, origin, leaf, &key, web)?;
         let state = open(identity, directory, given(player))?;
         let pairings = state.pairings.as_ref();
         let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());

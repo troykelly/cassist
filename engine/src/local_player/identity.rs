@@ -80,11 +80,14 @@ const MAX_FILE: usize = 8 * 1024;
 const DAY: i64 = 24 * 60 * 60;
 /// 1 January 2026. A clock before this was never set.
 const EARLIEST_CLOCK: i64 = 1_767_225_600;
-/// Allows for a device whose clock is behind.
-const BACKDATED: i64 = DAY;
-const LIFETIME: i64 = 3650 * DAY;
-/// Renewed at a start with less than this left: a running service cannot.
-const RENEW_BEFORE: i64 = 365 * DAY;
+/// Home Assistant stops for good if a certificate is not valid by its own clock, so
+/// allow for one that is behind, and for ours being ahead.
+const BACKDATED: i64 = 7 * DAY;
+const LIFETIME: i64 = 800 * DAY;
+/// Macs refuse a certificate that is valid for longer, in some browsers for good.
+const LONGEST: i64 = 825 * DAY;
+/// For the same reason as `BACKDATED`. Checked at a start, and while the service runs.
+const RENEW_BEFORE: i64 = 200 * DAY;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -481,7 +484,7 @@ impl Folder {
         });
         let mut not_renewed = None;
         let leaf = match current {
-            Some((der, until)) if until - now >= RENEW_BEFORE => der.to_vec(),
+            Some((der, until)) if until - now >= RENEW_BEFORE && !is_too_long(&der) => der.to_vec(),
             current => {
                 let renewed = certify(&key, address, now).and_then(|der| {
                     self.replace(CERTIFICATE, &der)?;
@@ -503,6 +506,12 @@ impl Folder {
             created,
             not_renewed,
         })
+    }
+
+    /// Whether a running service has to get a new certificate. `until` is the end of the
+    /// one in use, and both are in Unix seconds.
+    pub(super) fn is_due(until: i64, now: u64) -> bool {
+        i64::try_from(now).is_ok_and(|now| now >= EARLIEST_CLOCK && until - now < RENEW_BEFORE)
     }
 
     /// The directory for the pairing store. Call `load` first: once there are
@@ -653,7 +662,7 @@ pub(super) struct Exported {
 
 /// The content of a private file of ours, with at most one byte more than
 /// allowed. Neither a key nor a certificate can be that long.
-fn read_private(
+pub(super) fn read_private(
     folder: &OwnedFd,
     name: &str,
     owner: u32,
@@ -693,7 +702,7 @@ fn read_private(
 
 /// Returns only once the new content would survive a power cut. After an
 /// error, the old or the new content is there, never a mixture.
-fn replace_private(
+pub(super) fn replace_private(
     folder: &OwnedFd,
     temporary: &str,
     name: &str,
@@ -1179,6 +1188,14 @@ fn certify(key: &Key, address: IpAddr, now: i64) -> Result<Vec<u8>, Error> {
     let der = certificate.der().to_vec();
     usable_until(&der, key, address, now).ok_or(Error::Failed)?;
     Ok(der)
+}
+
+/// As older players made it.
+fn is_too_long(der: &[u8]) -> bool {
+    parse_x509_certificate(der).is_ok_and(|(_, certificate)| {
+        let validity = certificate.validity();
+        validity.not_after.timestamp() - validity.not_before.timestamp() > LONGEST
+    })
 }
 
 /// The end of the certificate's validity, if it is undamaged, made with this

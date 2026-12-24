@@ -4,8 +4,9 @@
 provisioned TLS identity, and one [process-local authority](lan.md). It serves
 `POST /v1/pairing` and bearer-authenticated `GET /v1/capabilities` per the
 [v1 control contract](../api/v1/README.md). There is no implicit listener,
-plaintext fallback, HTTP redirect, public grant or revocation route,
+plaintext fallback, public grant or revocation route,
 account, media, outbound request, multicast discovery, or browser surface.
+A second port that only redirects to HTTPS is [separate](acme.md).
 The Linux and macOS [development foreground child](foreground.md) can host the base
 service using already-authorized private provisioning from its supervisor.
 
@@ -55,10 +56,11 @@ identity. Do not forward the listener across a WAN or terminate TLS elsewhere.
 
 The canonical HTTPS origin fixes the effective port and, for IP origins, the
 listener IP. DNS origins require their configured name in SNI. IP origins do
-not accept SNI. Each HTTP `Host` must match the canonical authority, independent
+not accept SNI, except for [the owner's own name](acme.md), which has a certificate and
+key of its own. Each HTTP `Host` must match the canonical authority or that name, independent
 of TLS; `Origin` and cookies are rejected. The service verifies leaf DER,
 validity, SAN, and key match at configuration. Neither the key nor the origin
-can change on a running instance. The handoff includes the SHA-256 fingerprint
+can change on a running instance. The leaf can be renewed for the same key. The handoff includes the SHA-256 fingerprint
 of the exact leaf DER SPKI, never a value learned from discovery or client input.
 The client must independently authenticate the entire envelope, then verify the
 TLS version, key possession, name, validity, and pin before sending either

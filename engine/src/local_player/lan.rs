@@ -21,7 +21,7 @@ use crate::{
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
-        PlayerLink, RevocationSave,
+        PlayerLink, RevocationSave, WebName,
     },
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -117,6 +117,8 @@ struct Timing {
     patience: Duration,
     /// How often to see whether the state folder is still closed.
     look_again: Duration,
+    /// How often to see whether the certificate has to be renewed.
+    look_at_certificate: Duration,
 }
 
 const TIMING: Timing = Timing {
@@ -125,6 +127,7 @@ const TIMING: Timing = Timing {
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
     look_again: Duration::from_secs(60),
+    look_at_certificate: Duration::from_secs(60 * 60),
 };
 
 /// Failures that can end without the owner. All others wait for a restart.
@@ -252,6 +255,9 @@ pub(super) struct Lan {
     ffmpeg: OnceLock<PathBuf>,
     /// Locked only for steps that never wait for the disk.
     phase: Mutex<Phase>,
+    /// The owner's own name for this engine, with its certificate, for every start of the
+    /// service.
+    web: Arc<WebName>,
 }
 
 type Claimed = Result<Arc<Folder>, &'static str>;
@@ -396,6 +402,7 @@ impl Off {
             state: "off".to_owned(),
             reason: Some(reason.to_owned()),
             address: None,
+            fingerprint: None,
             last_backup: None,
         })
     }
@@ -451,6 +458,7 @@ impl Lan {
             limits: OnceLock::new(),
             ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
+            web: Arc::default(),
         }
     }
 
@@ -765,6 +773,7 @@ impl Lan {
         let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
+        let web = Arc::clone(&self.web);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
             // Before the store saves the address. It may be mistyped, or systemd
@@ -787,7 +796,7 @@ impl Lan {
                 listener()
             };
             let folder = claimed.unwrap_or_else(|| unclaimed(&state, owner))?;
-            open(folder, address, system.now, &player, listener, &log)
+            open(folder, address, system.now, &player, web, listener, &log)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -816,12 +825,14 @@ impl Lan {
     /// Returns why the service has to start again, once it is shut down.
     async fn watch(&self, running: Running) -> &'static str {
         let service = Arc::clone(&running.service);
+        let folder = Arc::clone(&running.folder);
         *self.lock() = Phase::Running(running);
         let category = tokio::select! {
             () = service.terminated() => SERVICE_ENDED,
             // The clock was changed after the certificate was made.
             () = service.certificate_unfit() => CLOCK_WRONG,
             () = self.opened_again() => STATE_OPENED,
+            category = self.keep_certificate(&service, folder) => category,
         };
         drop(service);
         let phase = std::mem::replace(&mut *self.lock(), Phase::Failed(category));
@@ -831,6 +842,36 @@ impl Lan {
             let _ = on_a_thread(move || running.shut_down(&log)).await;
         }
         category
+    }
+
+    /// Renews the certificate for paired devices long before it ends, from the same key
+    /// and without ending a connection. Never returns: a failure is tried again.
+    async fn keep_certificate(&self, service: &LocalService, folder: Arc<Folder>) -> &'static str {
+        let mut said = None;
+        loop {
+            sleep(self.timing.look_at_certificate).await;
+            let now = (self.system.now)().unwrap_or(0);
+            if !Folder::is_due(service.certificate_until(), now) {
+                continue;
+            }
+            let (folder, address) = (Arc::clone(&folder), service.local_addr().ip());
+            let loaded = on_a_thread(move || folder.load(address, now)).await;
+            let failed = match loaded {
+                Ok(Ok(identity)) => match identity.not_renewed {
+                    Some(error) => Some(error.category()),
+                    None => service
+                        .renew_certificate(identity.leaf)
+                        .is_err()
+                        .then_some(UNAVAILABLE),
+                },
+                Ok(Err(error)) => Some(error.category()),
+                Err(error) => Some(error.category()),
+            };
+            if let Some(category) = failed.filter(|_| said != failed) {
+                self.log.say(category);
+            }
+            said = failed;
+        }
     }
 
     /// Waits until somebody opens the closed state folder. Closing it again would
@@ -918,12 +959,16 @@ impl Lan {
             Source::Passed(listener) => listener.local_addr().ok(),
             Source::Unusable(_) => None,
         };
+        let mut fingerprint = None;
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
             Phase::Failed(category) => ("failed", Some(self.explain(category).to_owned())),
             Phase::Running(running) => match running.trouble() {
                 Some(category) => ("failed", Some(category.to_owned())),
-                None => ("running", None),
+                None => {
+                    fingerprint = running.service.certificate_fingerprint();
+                    ("running", None)
+                }
             },
             Phase::Stopped => return None,
         };
@@ -931,6 +976,7 @@ impl Lan {
             state: state.to_owned(),
             reason,
             address: known.map(|address| format!("https://{address}")),
+            fingerprint,
             last_backup: None,
         })
     }
@@ -1319,6 +1365,7 @@ fn open(
     address: SocketAddr,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
+    web: Arc<WebName>,
     listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
@@ -1341,6 +1388,7 @@ fn open(
         identity.key().clone_key(),
         pairings,
         Some(player),
+        web,
         listener,
     )
     .map_err(|error| start_category(&error))?;

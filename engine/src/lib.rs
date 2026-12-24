@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 pub mod abs_progress;
+#[cfg(target_os = "linux")]
+pub mod acme;
 pub mod aes67_sdp;
 pub mod announcement;
 pub mod artwork;

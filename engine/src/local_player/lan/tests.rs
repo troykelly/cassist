@@ -21,6 +21,7 @@ const QUICK: Timing = Timing {
     longest_pause: Duration::from_millis(100),
     patience: Duration::from_secs(20),
     look_again: Duration::from_millis(20),
+    look_at_certificate: Duration::from_millis(20),
 };
 const IMPATIENT: Timing = Timing {
     patience: Duration::from_millis(100),
@@ -1829,6 +1830,99 @@ fn keeps_the_pairings_until_the_clock_fits_them() {
         .await;
     });
     assert!(may_pass(CLOCK_AHEAD));
+}
+
+/// Nothing starts again, no connection ends, and the pin stays.
+#[test]
+fn renews_its_certificate_while_devices_are_connected() {
+    const DAY: u64 = 24 * 60 * 60;
+    static BEHIND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100 * DAY);
+    let system = System {
+        now: || (SYSTEM.now)().map(|now| now - BEHIND.load(Ordering::SeqCst)),
+        ..FREE
+    };
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let first = home.lan(home.passed(), QUICK);
+        with_running(&first, until_running(&first)).await;
+        // One with 150 days left. At the start there seem to be 250, which is enough.
+        let key = fs::read(home.path("identity/key.der")).unwrap();
+        let pair = rcgen::KeyPair::try_from(key.as_slice()).unwrap();
+        let now = i64::try_from((SYSTEM.now)().unwrap()).unwrap();
+        let time = |days: i64| {
+            let at = x509_parser::time::ASN1Time::from_timestamp(now + days * DAY as i64);
+            at.unwrap().to_datetime()
+        };
+        let mut params = rcgen::CertificateParams::new(["127.0.0.1".to_owned()]).unwrap();
+        params.not_before = time(-200);
+        params.not_after = time(150);
+        let old = params.self_signed(&pair).unwrap().der().to_vec();
+        fs::write(home.path("identity/certificate.der"), &old).unwrap();
+
+        let (state, log) = (home.scratch.0.clone(), Log::start(home.said.clone()));
+        let lan = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
+        let lan = Arc::new(lan);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let token = paired_device(&home, &lan, false).await;
+            let running = service(&lan);
+            assert!(running.shows_certificate(&old.clone().into()));
+            let own = Arc::clone(&home);
+            let mut open = aside(move || {
+                let mut tls = connect(&own);
+                // The handshake is over, and the request is not complete yet.
+                tls.write_all(b"GET /v1/capabilities HTTP/1.1\r\n").unwrap();
+                tls
+            })
+            .await;
+
+            // Time goes on, and that is all.
+            BEHIND.store(0, Ordering::SeqCst);
+            until("the renewal", || {
+                !running.shows_certificate(&old.clone().into())
+            })
+            .await;
+            let new = fs::read(home.path("identity/certificate.der")).unwrap();
+            assert!(running.shows_certificate(&new.into()));
+            assert!(running.certificate_until() > now + 799 * DAY as i64);
+
+            let host = home.address();
+            let own = token.clone();
+            let answer = aside(move || {
+                let rest = format!("Host: {host}\r\nAuthorization: Bearer {own}\r\n\r\n");
+                open.write_all(rest.as_bytes()).unwrap();
+                let mut answer = String::new();
+                open.read_to_string(&mut answer).unwrap();
+                answer
+            })
+            .await;
+            assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+            assert_eq!(asked(&home, &token).await, 200);
+            assert!(Arc::ptr_eq(&running, &service(&lan)));
+            assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
+        })
+        .await;
+    });
+    assert_eq!(home.said.lines(), ["identity_key_created"]);
+}
+
+/// Installed versions of Home Assistant and the app would take the key of another
+/// certificate for a wrong player.
+#[test]
+fn a_code_never_names_the_owners_own_name() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        lan.web.set("cassist.example.com").unwrap();
+        with_running(&lan, async {
+            until_running(&lan).await;
+            assert_eq!(service(&lan).authorities().len(), 2);
+            let answer = seen(&lan.pair(false));
+            assert_eq!(decoded(&answer)["origin"], home.origin());
+            assert!(!answer.to_string().contains("example.com"));
+        })
+        .await;
+    });
 }
 
 /// As when the clock was days ahead at the start, and was corrected later.

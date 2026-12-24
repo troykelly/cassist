@@ -11,6 +11,7 @@ mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
+mod plain_http;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
 mod player;
 mod sessions;
@@ -27,12 +28,15 @@ use crate::lan::{
     LanAuthority, Operation, PairingError, Permission,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+pub(crate) use identity::is_web_name;
+pub use identity::WebName;
 pub use library::{LibraryAccount, LibraryAdapter, LibraryCatalog};
 #[cfg(target_os = "linux")]
 pub use pairing::{
     PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError, RevocationSave,
     ShutdownSaveError,
 };
+pub use plain_http::{Challenge, PlainHttp};
 #[cfg(target_os = "linux")]
 pub use player::remote::PlayerLink;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -85,6 +89,11 @@ pub fn validate_public_identity(
 #[allow(deprecated, reason = "classical TLS 1.2 and 1.3 per the v1 contract")]
 fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+#[cfg(test)]
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    tls_provider()
 }
 
 /// Owns the listener and the process-local authority. Not a cloneable or remotely
@@ -535,6 +544,32 @@ impl LocalService {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Every `Host` that this service answers to now. It can change while it runs.
+    pub fn authorities(&self) -> Vec<String> {
+        self.state.identity.authorities()
+    }
+
+    /// Shows another certificate of the same key from the next handshake on. Open
+    /// connections go on, and paired devices notice nothing.
+    pub fn renew_certificate(&self, leaf: CertificateDer<'static>) -> io::Result<()> {
+        self.state.identity.renew(leaf)
+    }
+
+    /// When the certificate for paired devices ends, in Unix seconds.
+    pub fn certificate_until(&self) -> i64 {
+        self.state.identity.valid_until()
+    }
+
+    /// Its SHA-256, as browsers show it.
+    pub fn certificate_fingerprint(&self) -> Option<String> {
+        self.state.identity.fingerprint()
+    }
+
+    /// Whether paired devices get exactly this certificate.
+    pub fn shows_certificate(&self, leaf: &CertificateDer<'_>) -> bool {
+        self.state.identity.is_shown(leaf)
     }
 
     /// Trusted process owner only. The caller must authenticate the envelope as
