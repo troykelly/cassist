@@ -4,7 +4,7 @@
 //! settings has to say so.
 
 use super::{
-    control::{Access, Router, Session},
+    control::{Access, Answers, Router, Session},
     Framing, Unwrapper, MAX_PACKET,
 };
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
@@ -85,20 +85,25 @@ async fn until_news(news: &mut News, last: Instant) {
 
 impl Server {
     /// Listens at this port, for UDP and TCP. Without senders there is no reason to do so.
-    pub async fn bind(port: u16, senders: Vec<Sender>) -> io::Result<Self> {
-        let both = async |address: IpAddr| {
-            let udp = bind_udp(SocketAddr::from((address, port)))?;
+    /// Needs the runtime around it, but does not wait.
+    pub fn bind(port: u16, senders: Vec<Sender>) -> io::Result<Self> {
+        let both = |address: IpAddr| {
+            let udp = bind(SocketAddr::from((address, port)), Type::DGRAM)?;
+            let udp = UdpSocket::from_std(udp.into())?;
             // The same port, also if the system chose it.
-            let tcp = TcpListener::bind((address, udp.local_addr()?.port())).await?;
+            let address = SocketAddr::from((address, udp.local_addr()?.port()));
+            let tcp = bind(address, Type::STREAM)?;
+            tcp.listen(16)?;
+            let tcp = TcpListener::from_std(tcp.into())?;
             io::Result::Ok((udp, tcp))
         };
         // A port that the system chose for UDP can be taken for TCP.
         let mut tries = if port == 0 { 20 } else { 1 };
         loop {
             tries -= 1;
-            let bound = match both(Ipv6Addr::UNSPECIFIED.into()).await {
+            let bound = match both(Ipv6Addr::UNSPECIFIED.into()) {
                 Err(error) if error.kind() != io::ErrorKind::AddrInUse => {
-                    both(Ipv4Addr::UNSPECIFIED.into()).await
+                    both(Ipv4Addr::UNSPECIFIED.into())
                 }
                 bound => bound,
             };
@@ -146,8 +151,9 @@ impl Server {
                     };
                     let key = sender.address.to_canonical();
                     let (to, session) = sessions.entry(key).or_insert_with(session);
-                    let answers = session.take(&packet[..length], ntp_now(), &*router);
-                    self.send(*to, answers).await;
+                    let mut answers = Answers::default();
+                    session.take(&packet[..length], ntp_now(), &*router, &mut answers);
+                    self.send(*to, answers.packets).await;
                 }
                 accepted = self.tcp.accept() => {
                     let Ok((stream, from)) = accepted else {
@@ -194,15 +200,20 @@ impl Server {
     }
 }
 
-fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
-    let domain = Domain::for_address(address);
-    let socket = Socket::new(domain, Type::DGRAM, None)?;
+/// IPv6 with IPv4, whatever the system does by itself.
+fn bind(address: SocketAddr, kind: Type) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(address), kind, None)?;
     if address.is_ipv6() {
         socket.set_only_v6(false)?;
     }
+    #[cfg(unix)]
+    if kind == Type::STREAM {
+        // Else a restart has to wait until old connections are forgotten.
+        socket.set_reuse_address(true)?;
+    }
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
-    UdpSocket::from_std(socket.into())
+    Ok(socket)
 }
 
 /// One TCP connection, until it ends or sends rubbish.
@@ -221,7 +232,7 @@ async fn serve(
     let mut bytes = [0; RECEIVE_BYTES];
     let mut last_news = Instant::now() - NEWS_EVERY;
     loop {
-        let mut answers = Vec::new();
+        let answers;
         let mut is_lost = false;
         tokio::select! {
             read = stream.read(&mut bytes) => {
@@ -229,10 +240,10 @@ async fn serve(
                 if length == 0 {
                     return Ok(());
                 }
-                let take = |packet: &[u8]| {
-                    answers.extend(session.take(packet, ntp_now(), router));
-                };
+                let mut all = Answers::default();
+                let take = |packet: &[u8]| session.take(packet, ntp_now(), router, &mut all);
                 is_lost = unwrapper.take(&bytes[..length], take).is_err();
+                answers = all.packets;
             }
             () = until_due(session.next_due().into_iter()) => {
                 answers = session.run_due(ntp_now(), router);

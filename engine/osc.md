@@ -54,7 +54,7 @@ Cassist tells each value at the same address at which you set it, so a fader or 
 - Address patterns work: `/cassist/output/*/volume` sets the volume of all outputs. More than 64 matches are
   refused. Only `subscribe`, `unsubscribe` and `state` must be written out.
 - A bundle with a time up to 60 seconds ahead waits for it. A bundle can have up to 128 messages, and is answered
-  with the whole state at most once and with one `/cassist/error`, the first.
+  with the whole state at most once and with one `/cassist/error`, the first. At most 256 messages wait.
 - After a restart of Cassist or of the controller, subscribe again. That may be repeated at any time.
 - Changes are told at most 20 times a second.
 - Words after `/cassist/error`: `address_unknown`, `value_invalid`, `not_allowed`, `too_many`, `too_far_ahead`,

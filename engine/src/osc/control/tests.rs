@@ -17,6 +17,12 @@ impl Router for House {
         if matches!(&command, Command::Connect { to, .. } if to == "bath") {
             return Err("output_busy");
         }
+        if let Command::Volume { to, volume } = &command {
+            let mut state = self.state.lock().unwrap();
+            for output in state.outputs.iter_mut().filter(|one| one.id == *to) {
+                output.volume = Some(*volume);
+            }
+        }
         self.done.lock().unwrap().push(command);
         Ok(())
     }
@@ -57,6 +63,12 @@ fn house() -> House {
     }
 }
 
+fn take(session: &mut Session, packet: &[u8], house: &House) -> Vec<Vec<u8>> {
+    let mut answers = Answers::default();
+    session.take(packet, NOW, house, &mut answers);
+    answers.packets
+}
+
 fn session() -> Session {
     Session::new(Access::Control, false)
 }
@@ -82,7 +94,7 @@ fn send(address: &str, args: &[Arg<'_>]) -> (Vec<Command>, Vec<String>) {
     let house = house();
     let args = args.to_vec();
     let packet = Message { address, args }.write();
-    let answers = session().take(&packet, NOW, &house);
+    let answers = take(&mut session(), &packet, &house);
     let done = house.done.into_inner().unwrap();
     (done, shown(&answers))
 }
@@ -272,6 +284,9 @@ fn what_is_wrong_is_refused_with_a_word() {
 
 #[test]
 fn a_pattern_reaches_all_that_match() {
+    let (done, answers) = send("/cassist/route/*/kitchen/{on,mute}", &[Arg::Int(1)]);
+    let muted = matches!(done[2], Command::Mute { is_muted: true, .. });
+    assert!(done.len() == 3 && muted && answers.is_empty(), "{done:?}");
     let (done, answers) = send("/cassist/{output,group}/*/volume", &[Arg::Int(0)]);
     let to: Vec<_> = done
         .iter()
@@ -290,7 +305,7 @@ fn a_pattern_reaches_all_that_match() {
     });
     house.state.lock().unwrap().outputs = many.collect();
     let packet = write("/cassist/output/*/volume", vec![Arg::Int(0)]);
-    let answers = session().take(&packet, NOW, &house);
+    let answers = take(&mut session(), &packet, &house);
     assert!(shown(&answers)[0].ends_with("'too_many'"));
     assert!(house.done.into_inner().unwrap().is_empty());
 }
@@ -300,7 +315,7 @@ fn only_looking_is_only_looking() {
     let house = house();
     let mut session = Session::new(Access::View, true);
     let press =
-        |session: &mut Session, address| shown(&session.take(&write(address, vec![]), NOW, &house));
+        |session: &mut Session, address| shown(&take(session, &write(address, vec![]), &house));
     let refused = press(&mut session, "/cassist/input/player/play");
     assert_eq!(
         refused,
@@ -317,7 +332,7 @@ fn a_subscriber_gets_all_and_then_changes() {
     let house = house();
     let mut session = session();
     let packet = write("/cassist/subscribe", vec![]);
-    let all = shown(&session.take(&packet, NOW, &house));
+    let all = shown(&take(&mut session, &packet, &house));
     // Without titles: nobody allowed them.
     let expected = [
         "/cassist/group/house/name 'House'",
@@ -356,7 +371,7 @@ fn a_subscriber_gets_all_and_then_changes() {
         "/cassist/output/kitchen/volume 0.75",
     ];
     assert_eq!(shown(&session.news(&house)), expected);
-    session.take(&write("/cassist/unsubscribe", vec![]), NOW, &house);
+    take(&mut session, &write("/cassist/unsubscribe", vec![]), &house);
     house.state.lock().unwrap().outputs.clear();
     assert!(session.news(&house).is_empty() && !session.wants_news());
 }
@@ -367,13 +382,25 @@ fn one_packet_gets_the_state_once() {
     let house = house();
     let ask = |addresses: &[&str]| {
         let mut session = Session::new(Access::View, false);
-        shown(&session.take(&bundle(1, addresses), NOW, &house))
+        shown(&take(&mut session, &bundle(1, addresses), &house))
     };
     let once = ask(&["/cassist/state"]);
     let (state, subscribe) = ("/cassist/state", "/cassist/subscribe");
     assert_eq!(ask(&[state, subscribe, state, subscribe]), once);
     let refused = ask(&["/cassist/input/player/play"; 100]);
     assert_eq!(refused.len(), 1);
+    // What changes in between is still told, once.
+    let louder = write("/cassist/output/kitchen/volume", vec![Arg::Float(0.75)]);
+    let mut packet = bundle(1, &[state, subscribe]);
+    for part in [louder, write(subscribe, vec![]), write(state, vec![])] {
+        packet.extend((part.len() as u32).to_be_bytes());
+        packet.extend(part);
+    }
+    let mut session = Session::new(Access::Control, false);
+    let told = shown(&take(&mut session, &packet, &house));
+    assert_eq!(told[..once.len()], once);
+    assert_eq!(told[once.len()..], ["/cassist/output/kitchen/volume 0.75"]);
+    assert!(session.news(&house).is_empty());
 }
 
 fn bundle(time: u64, addresses: &[&str]) -> Vec<u8> {
@@ -395,25 +422,25 @@ fn a_bundle_waits_for_its_time() {
     let play = "/cassist/input/player/play";
     let stop = "/cassist/input/player/stop";
     let done = || house.done.lock().unwrap().len();
-    let take = |session: &mut Session, time, addresses: &[&str]| {
-        shown(&session.take(&bundle(time, addresses), NOW, &house))
+    let send = |session: &mut Session, time, addresses: &[&str]| {
+        shown(&take(session, &bundle(time, addresses), &house))
     };
-    assert!(take(&mut session, NOW + 2 * second, &[stop, play]).is_empty());
-    assert!(take(&mut session, NOW + second, &[play]).is_empty());
+    assert!(send(&mut session, NOW + 2 * second, &[stop, play]).is_empty());
+    assert!(send(&mut session, NOW + second, &[play]).is_empty());
     assert_eq!((done(), session.next_due()), (0, Some(NOW + second)));
     // What is late, or due now, does not wait.
-    assert!(take(&mut session, NOW - second, &[play]).is_empty());
+    assert!(send(&mut session, NOW - second, &[play]).is_empty());
     assert_eq!(done(), 1);
     assert!(session.run_due(NOW + second, &house).is_empty());
     assert_eq!((done(), session.next_due()), (2, Some(NOW + 2 * second)));
     session.run_due(NOW + 5 * second, &house);
     assert_eq!((done(), session.next_due()), (4, None));
     // Neither for ever, nor without a limit.
-    let far = take(&mut session, NOW + 61 * second, &[play]);
+    let far = send(&mut session, NOW + 61 * second, &[play]);
     assert_eq!(far, ["/cassist/error '' 'too_far_ahead'"]);
-    let answers = (0..MAX_LATER + 1).map(|_| take(&mut session, NOW + 1, &[play]).len());
-    assert_eq!(answers.sum::<usize>(), 1);
-    // A blob keeps its place, now and later, so it is refused both times.
+    let answers = (0..MAX_LATER / 2 + 1).map(|_| send(&mut session, NOW + 1, &[play, play]));
+    assert_eq!(answers.map(|answers| answers.len()).sum::<usize>(), 1);
+    // A blob keeps its place, and does not press a button.
     let gain = Message {
         address: "/cassist/route/player/kitchen/gain",
         args: vec![Arg::Blob(b"1"), Arg::Int(0)],
@@ -422,9 +449,19 @@ fn a_bundle_waits_for_its_time() {
     packet.extend((gain.write().len() as u32).to_be_bytes());
     packet.extend(gain.write());
     let mut later = Session::new(Access::Control, false);
-    assert!(later.take(&packet, NOW, &house).is_empty());
+    assert!(take(&mut later, &packet, &house).is_empty());
     let answers = later.run_due(NOW + second, &house);
     assert!(shown(&answers)[0].ends_with("'value_invalid'"));
-    let answers = session.take(b"rubbish", NOW, &house);
+    let play = Message {
+        address: play,
+        args: vec![Arg::Blob(b"1")],
+    };
+    let mut packet = bundle(NOW + second, &[]);
+    packet.extend((play.write().len() as u32).to_be_bytes());
+    packet.extend(play.write());
+    let before = done();
+    take(&mut later, &packet, &house);
+    assert!(later.run_due(NOW + second, &house).is_empty() && done() == before);
+    let answers = take(&mut session, b"rubbish", &house);
     assert_eq!(shown(&answers), ["/cassist/error '' 'packet_invalid'"]);
 }

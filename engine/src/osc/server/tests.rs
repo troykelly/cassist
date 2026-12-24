@@ -48,7 +48,7 @@ async fn serve_house(access: Access, address: &str, feedback_port: u16) -> (Arc<
         feedback_port,
         with_titles: false,
     };
-    let server = Server::bind(0, vec![sender]).await.unwrap();
+    let server = Server::bind(0, vec![sender]).unwrap();
     let port = server.port().unwrap();
     let (news, heard) = watch::channel(0);
     let house = Arc::new(House {

@@ -108,7 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state: Mutex::new(state),
         news,
     });
-    let server = Server::bind(port.parse()?, vec![sender]).await?;
+    let server = Server::bind(port.parse()?, vec![sender])?;
     println!("listening at {}", server.port()?);
     server.run(house, heard).await;
     Ok(())

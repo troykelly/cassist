@@ -7,14 +7,14 @@
 
 use super::{matches, parse, Arg, Message};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
 /// More than that in one message is rather a mistake in its pattern.
 const MAX_MATCHES: usize = 64;
-/// Bundles that wait for their time, and for how long at most, in seconds.
-const MAX_LATER: usize = 64;
+/// Messages that wait for their time, over all bundles, and for how long at most, in seconds.
+const MAX_LATER: usize = 256;
 const MAX_AHEAD: u64 = 60;
 /// In tenths of a decibel.
 const GAIN: std::ops::RangeInclusive<f64> = -900.0..=120.0;
@@ -146,22 +146,42 @@ pub struct Session {
     later: VecDeque<(u64, Vec<(String, Value)>)>,
 }
 
-/// Messages for the sender. For each packet at most the whole state once and one refusal:
-/// a small packet with a forged address must not make a flood.
+/// Messages for the sender. What a small packet asks for must not make a flood, since its
+/// address can be forged: the whole state comes only once, and after that what has changed.
 #[derive(Default)]
-struct Answers {
-    packets: Vec<Vec<u8>>,
-    has_state: bool,
+pub struct Answers {
+    pub packets: Vec<Vec<u8>>,
+    /// What these packets tell.
+    state: Option<BTreeMap<String, Value>>,
     has_refusal: bool,
 }
 
 impl Answers {
+    /// Only the first refusal of each packet.
     fn refuse(&mut self, address: &str, reason: &str) {
         if !std::mem::replace(&mut self.has_refusal, true) {
             let args = vec![text(address), text(reason)];
             self.packets.push(write("/cassist/error", args));
         }
     }
+
+    fn tell(&mut self, values: &BTreeMap<String, Value>) {
+        let told = self.state.take().unwrap_or_default();
+        self.packets.extend(changes(&told, values));
+        self.state = Some(values.clone());
+    }
+}
+
+/// What has to be told to somebody who knows the first ones.
+fn changes(told: &BTreeMap<String, Value>, values: &BTreeMap<String, Value>) -> Vec<Vec<u8>> {
+    let gone = told.keys().filter(|address| !values.contains_key(*address));
+    let gone = gone.filter_map(|address| Some((address, value_when_gone(address)?)));
+    let changed = values
+        .iter()
+        .filter(|(address, value)| told.get(*address) != Some(value));
+    gone.map(|(address, value)| write(address, value))
+        .chain(changed.map(|(address, value)| write(address, value.clone())))
+        .collect()
 }
 
 impl Session {
@@ -178,29 +198,34 @@ impl Session {
         self.told.is_some()
     }
 
+    fn waiting(&self) -> usize {
+        self.later.iter().map(|(_, messages)| messages.len()).sum()
+    }
+
     /// When the next bundle is due, as in NTP.
     pub fn next_due(&self) -> Option<u64> {
         self.later.front().map(|(time, _)| *time)
     }
 
-    /// Takes a packet. `now` is the time as in NTP.
-    pub fn take(&mut self, packet: &[u8], now: u64, router: &dyn Router) -> Vec<Vec<u8>> {
-        let mut answers = Answers::default();
+    /// Takes a packet. `now` is the time as in NTP. Packets that come together can share
+    /// their answers.
+    pub fn take(&mut self, packet: &[u8], now: u64, router: &dyn Router, answers: &mut Answers) {
+        answers.has_refusal = false;
         let Some(bundles) = parse(packet) else {
             answers.refuse("", "packet_invalid");
-            return answers.packets;
+            return;
         };
         for bundle in bundles {
             match bundle.time.filter(|time| *time > now) {
                 None => {
                     for message in &bundle.messages {
-                        self.run(message.address, &message.args, router, &mut answers);
+                        self.run(message.address, &message.args, router, answers);
                     }
                 }
                 Some(time) if time - now > MAX_AHEAD << 32 => {
                     answers.refuse("", "too_far_ahead");
                 }
-                Some(_) if self.later.len() >= MAX_LATER => {
+                Some(_) if self.waiting() + bundle.messages.len() > MAX_LATER => {
                     answers.refuse("", "too_many");
                 }
                 Some(time) => {
@@ -213,7 +238,6 @@ impl Session {
                 }
             }
         }
-        answers.packets
     }
 
     /// Carries out what is due by now.
@@ -234,15 +258,7 @@ impl Session {
             return Vec::new();
         };
         let values = values(&router.state(), self.with_titles);
-        let gone = told.keys().filter(|address| !values.contains_key(*address));
-        let gone = gone.filter_map(|address| Some((address, value_when_gone(address)?)));
-        let changed = values
-            .iter()
-            .filter(|(address, value)| told.get(*address) != Some(value));
-        let news = gone
-            .map(|(address, value)| write(address, value))
-            .chain(changed.map(|(address, value)| write(address, value.clone())))
-            .collect();
+        let news = changes(told, &values);
         *told = values;
         news
     }
@@ -250,24 +266,16 @@ impl Session {
     fn run(&mut self, address: &str, args: &[Arg<'_>], router: &dyn Router, out: &mut Answers) {
         let is_wanted = is_pressed(args);
         match address {
-            "/cassist/subscribe" if is_wanted => {
-                self.told = Some(BTreeMap::new());
-                let all = self.news(router);
-                if !std::mem::replace(&mut out.has_state, true) {
-                    out.packets.extend(all);
+            "/cassist/subscribe" | "/cassist/state" if is_wanted => {
+                let values = values(&router.state(), self.with_titles);
+                out.tell(&values);
+                if address == "/cassist/subscribe" {
+                    self.told = Some(values);
                 }
                 return;
             }
             "/cassist/unsubscribe" if is_wanted => {
                 self.told = None;
-                return;
-            }
-            "/cassist/state" if is_wanted => {
-                if !std::mem::replace(&mut out.has_state, true) {
-                    let values = values(&router.state(), self.with_titles).into_iter();
-                    let packets = values.map(|(at, value)| write(&at, value));
-                    out.packets.extend(packets);
-                }
                 return;
             }
             "/cassist/subscribe" | "/cassist/unsubscribe" | "/cassist/state" => return,
@@ -299,8 +307,9 @@ fn owned(arg: &Arg<'_>) -> Arg<'static> {
         Arg::Text(text) => Arg::Text(text.clone().into_owned().into()),
         Arg::Bool(is_true) => Arg::Bool(*is_true),
         Arg::Bang => Arg::Bang,
-        // No address takes a blob, but the others keep their places.
-        Arg::Nil | Arg::Blob(_) => Arg::Nil,
+        Arg::Nil => Arg::Nil,
+        // No address takes one, but the others keep their places.
+        Arg::Blob(_) => Arg::Blob(&[]),
     }
 }
 
@@ -456,25 +465,34 @@ fn commands(pattern: &str, args: &[Arg<'_>], state: &State) -> Result<Vec<Comman
                 }
             }
         }
-        [root, kind, from, to, method]
-            if matches(root, "cassist") && matches(kind, "route") && matches(method, "on") =>
-        {
-            let is_on = on_or_off(args)?;
+        [root, kind, from, to, method] if matches(root, "cassist") && matches(kind, "route") => {
+            // Each id is compared only once, and not once for each pair.
+            let inputs = state.inputs.iter().map(|input| &input.id);
+            let from: BTreeSet<_> = inputs
+                .chain(state.routes.iter().map(|route| &route.from))
+                .filter(|id| matches(from, id))
+                .collect();
             let ends = state.outputs.iter().map(|output| &output.id);
-            let ends = ends.chain(state.groups.iter().map(|group| &group.id));
-            for to in ends.filter(|id| matches(to, id)) {
-                for input in state.inputs.iter().filter(|input| matches(from, &input.id)) {
-                    let (from, to) = (input.id.clone(), to.clone());
-                    add(Ok(Some(match is_on {
-                        true => Command::Connect { from, to },
-                        false => Command::Disconnect { from, to },
-                    })))?;
+            let to: BTreeSet<_> = ends
+                .chain(state.groups.iter().map(|group| &group.id))
+                .filter(|id| matches(to, id))
+                .collect();
+            if matches(method, "on") {
+                for (from, to) in from
+                    .iter()
+                    .flat_map(|from| to.iter().map(move |to| (from, to)))
+                {
+                    let (from, to) = (from.to_string(), to.to_string());
+                    add(on_or_off(args).map(|is_on| {
+                        Some(match is_on {
+                            true => Command::Connect { from, to },
+                            false => Command::Disconnect { from, to },
+                        })
+                    }))?;
                 }
             }
-        }
-        [root, kind, from, to, method] if matches(root, "cassist") && matches(kind, "route") => {
             for route in &state.routes {
-                if !matches(from, &route.from) || !matches(to, &route.to) {
+                if !from.contains(&route.from) || !to.contains(&route.to) {
                     continue;
                 }
                 for name in ["gain", "mute", "fade"] {
