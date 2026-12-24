@@ -68,12 +68,12 @@ and M4A files with AAC and with ALAC, with these limits, a seek has to give the 
 decode, and the player has to start network control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64 and
 64-bit ARM.
 
-`bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`
-in Linux CI, using the release test binary that `bin/check` built. It needs
+`bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`, and the test of
+the network clock with a made-up master, `follows_a_master_over_real_sockets`, in Linux CI, using the release test binary that `bin/check` built. It needs
 passwordless sudo, util-linux and iproute2 to create private network, PID and
-mount namespaces with only `lo` and one multicast route. The test runs as the
+mount namespaces with only `lo` and one multicast route. Each test runs as the
 normal user without capabilities. The script fails if the namespace is not
-isolated or the test does not run. `bin/check` does not call it because the
+isolated or a test does not run. `bin/check` does not call it because the
 offline build container cannot create namespaces. This is loopback evidence,
 not LAN, timing or audible playback evidence.
 

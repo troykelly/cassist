@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the ignored RTP arrival test in a private, loopback-only Linux network
-# namespace. Hosted CI only: this needs passwordless sudo, so bin/check must
+# Run the ignored tests that need multicast in a private, loopback-only Linux network
+# namespace: the arrival of RTP, and the network clock with a made-up master. Hosted CI only: this needs passwordless sudo, so bin/check must
 # not call it. The unnamed namespaces live only as long as their processes.
 #
 # The test must read /proc/1/ns/net, but an unprivileged user cannot inspect a
@@ -9,7 +9,8 @@
 # rejects the host namespace. When that PID 1 exits, the kernel kills the rest.
 set -euo pipefail
 
-test_name=rtp::arrival::tests::joined_ipv4_loopback_arrival
+tests=(rtp::arrival::tests::joined_ipv4_loopback_arrival
+  network_time::run::tests::follows_a_master_over_real_sockets)
 group=239.255.255.98
 system_path=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -74,13 +75,15 @@ case "$stage" in
       sleep 0.05
     done
     [[ ${init:-} == "$host" ]] || fail 'PID 1 does not identify the host network namespace'
-    rc=0
-    output=$(CASSIST_SYNTHETIC_PARENT_NETNS=$host timeout --kill-after=2s 20s \
-      "$binary" --exact "$test_name" --ignored --test-threads=1 2>&1) || rc=$?
-    printf '%s\n' "$output"
-    [[ $rc == 0 ]] || fail "test exited with status $rc"
-    [[ $'\n'"$output" == *$'\n'"test result: ok. 1 passed; 0 failed; 0 ignored;"* ]] ||
-      fail 'the test did not run exactly once'
+    for test_name in "${tests[@]}"; do
+      rc=0
+      output=$(CASSIST_SYNTHETIC_PARENT_NETNS=$host timeout --kill-after=2s 22s \
+        "$binary" --exact "$test_name" --ignored --test-threads=1 2>&1) || rc=$?
+      printf '%s\n' "$output"
+      [[ $rc == 0 ]] || fail "$test_name exited with status $rc"
+      [[ $'\n'"$output" == *$'\n'"test result: ok. 1 passed; 0 failed; 0 ignored;"* ]] ||
+        fail "$test_name did not run exactly once"
+    done
     exit 0
     ;;
   *) fail 'unknown argument' ;;
@@ -133,4 +136,4 @@ trap stop HUP INT TERM
 rc=0
 wait "$child" || rc=$?
 [[ $rc == 0 ]] || fail "isolated run exited with status $rc"
-printf 'Isolated multicast check passed: %s\n' "$test_name"
+printf 'Isolated multicast check passed: %s\n' "${tests[*]}"
