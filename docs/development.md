@@ -377,8 +377,8 @@ It also runs the tests of the [local player](home-assistant.md):
 | --- | --- | --- |
 | `test_player_wire.py`, `test_player_link.py` | 17, 96 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 10 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
-| `test_media_player.py`, `test_sensor.py` | 38, 9 | The entities on a real Core, over a synthetic runtime |
-| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 110, 58 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_media_player.py`, `test_sensor.py` | 38, 8 | The entities on a real Core, over a synthetic runtime |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 110, 52 | Reconnecting, the quiet minute and repairs, with a clock that only the test moves |
 | `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 23 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
@@ -438,7 +438,7 @@ TLS WebSocket peer. One explicitly approved warm reload loads the sanitized
 capability snapshot through the real pinned client. The peer observes one
 authenticated upgrade, one correlated `engine.capabilities` request and the
 WebSocket close. Native unload drops the snapshot; an explicitly approved
-reload with an expired credential and an unapproved reload cannot dial.
+reload with a missing credential and an unapproved reload cannot dial.
 On a pinned stream, only a complete, well-framed v1 authentication denial
 marks the bearer rejected; truncated or malformed denials, protected-store
 failures and corrupt stored records fail verification without requesting

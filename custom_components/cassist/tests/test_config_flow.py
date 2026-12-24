@@ -935,21 +935,18 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_reauth(self):
         entry = await self.added()
-        expires = (await self.file.pairing(entry.data[CONF_PAIRING])).expires
-        for now, step in ((expires, "reauth_expired"), (expires - 1, "reauth_removed")):
-            with self.subTest(step):
-                with patch.object(config_flow, "time", Mock(time=lambda now=now: now)):
-                    entry.async_start_reauth(self.hass)
-                    await self.hass.async_block_till_done()
-                (flow,) = self.flows.async_progress()
-                self.assertEqual(flow["step_id"], step)
-                shown = await self.flows.async_configure(flow["flow_id"])
-                self.assert_form(shown, step, {})
-                bad = await self.submit(flow, "x")
-                self.assert_form(bad, step, {"code": "invalid_code"})
-                self.assert_abort(await self.submit(flow), "reauth_successful")
-                self.assertEqual(self.flows.async_progress(), [])
-        self.assertEqual(len(self.setups), 3)
+        step = "reauth_removed"
+        entry.async_start_reauth(self.hass)
+        await self.hass.async_block_till_done()
+        (flow,) = self.flows.async_progress()
+        self.assertEqual(flow["step_id"], step)
+        shown = await self.flows.async_configure(flow["flow_id"])
+        self.assert_form(shown, step, {})
+        bad = await self.submit(flow, "x")
+        self.assert_form(bad, step, {"code": "invalid_code"})
+        self.assert_abort(await self.submit(flow), "reauth_successful")
+        self.assertEqual(self.flows.async_progress(), [])
+        self.assertEqual(len(self.setups), 2)
         self.issues.leftover.assert_not_called()
 
     async def test_reauth_without_a_saved_pairing(self):
