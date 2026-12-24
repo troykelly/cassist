@@ -347,7 +347,8 @@ impl Socket {
 
     /// Sends a whole frame that begins with its Ethernet header. Does not wait for room:
     /// `WouldBlock` if too much is on its way already, here or at the interface, and then
-    /// this frame is not sent.
+    /// this frame is not sent. Then drop it or try again later: the socket can count as
+    /// writable all the time, so waiting for that does not help.
     pub fn send(&self, frame: &[u8]) -> io::Result<()> {
         // SAFETY: the pointer and the length describe `frame`, which outlives the call.
         let sent = unsafe {
@@ -394,26 +395,36 @@ impl Socket {
     /// the socket, from this or from `send`, and after that only silence. If it only went
     /// down, frames come again once it is up.
     pub fn receive(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
-        self.next(into, 0)
+        Ok(match self.next(into, 0)? {
+            Next::Frame(frame) => Some(frame),
+            Next::Lost | Next::Nothing => None,
+        })
     }
 
-    /// The same, but never waits. To take all that is there after one wake-up.
+    /// The same, but never waits, and passes over frames that are lost. `None` only if nothing
+    /// is there, or a signal came. To take all that is there after one wake-up.
     pub fn receive_now(&self, into: &mut [u8]) -> io::Result<Option<Received>> {
-        self.next(into, libc::MSG_DONTWAIT)
+        loop {
+            match self.next(into, libc::MSG_DONTWAIT)? {
+                Next::Frame(frame) => return Ok(Some(frame)),
+                Next::Lost => {}
+                Next::Nothing => return Ok(None),
+            }
+        }
     }
 
-    fn next(&self, into: &mut [u8], flags: c_int) -> io::Result<Option<Received>> {
+    fn next(&self, into: &mut [u8], flags: c_int) -> io::Result<Next> {
         let mut header = [0u8; HEADER];
-        let message = self.take(&mut header, into, flags)?;
-        let Some(message) = message.filter(|message| !message.cut) else {
-            return Ok(None);
+        let Some(message) = self.take(&mut header, into, flags)? else {
+            return Ok(Next::Nothing);
         };
         let payload = message.length.checked_sub(HEADER);
-        let Some(length) = payload.filter(|n| self.frames.matches(&header, &into[..*n])) else {
-            return Ok(None);
+        let ours = |n: &usize| !message.cut && self.frames.matches(&header, &into[..*n]);
+        let Some(length) = payload.filter(ours) else {
+            return Ok(Next::Lost);
         };
         let [a, b, c, d, e, f, g, h, i, j, k, l, ..] = header;
-        Ok(Some(Received {
+        Ok(Next::Frame(Received {
             destination: [a, b, c, d, e, f],
             source: [g, h, i, j, k, l],
             length,
@@ -480,6 +491,13 @@ impl Socket {
             stamp,
         }))
     }
+}
+
+enum Next {
+    Frame(Received),
+    /// Too long, or not one of ours.
+    Lost,
+    Nothing,
 }
 
 struct Message {

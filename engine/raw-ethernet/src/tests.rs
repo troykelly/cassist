@@ -345,6 +345,21 @@ fn the_shortest_time_limit_ends() {
     assert_eq!(socket.receive(&mut [0; 100]).unwrap(), None);
 }
 
+#[test]
+#[ignore = "needs a network namespace with raw-a and raw-b"]
+fn a_lost_frame_does_not_hide_the_ones_behind_it() {
+    let sender = Socket::open("raw-a", 0x88be).unwrap();
+    let receiver = Socket::open("raw-b", 0x88be).unwrap();
+    for (length, first) in [(200, 1), (50, 2), (200, 3), (200, 4), (50, 5)] {
+        let whole = frame([0xff; 6], sender.mac(), &[0x88, 0xbe], &vec![first; length]);
+        sender.send(&whole).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let mut into = [0; 100];
+    let next = || receiver.receive_now(&mut into).unwrap().map(|_| into[0]);
+    assert_eq!(std::iter::from_fn(next).collect::<Vec<_>>(), [2, 5]);
+}
+
 /// Opens a socket with its right, hands it over standard input, and ends.
 #[test]
 #[ignore = "started by another test"]
