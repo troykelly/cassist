@@ -2096,3 +2096,143 @@ fn false_details_of_a_needed_service_have_a_limit() {
         core.cache.len()
     );
 }
+
+/// Many server records under one name, each with a host of its own.
+fn many_servers(name: &str, from: u32, count: u32, ttl: u32) -> Message {
+    let instance = service_name("_rtsp._tcp").under(&[name]);
+    let server = |i: u32| Record {
+        name: instance.clone(),
+        flush: false,
+        ttl,
+        data: Data::Srv {
+            priority: 0,
+            weight: 0,
+            port: 1,
+            target: Name::new([format!("h{i}").as_str(), "local"]),
+        },
+    };
+    Message {
+        response: true,
+        answers: (from..from + count).map(server).collect(),
+        ..Message::default()
+    }
+}
+
+/// Names are public: that of a needed service must not shut out all others.
+#[test]
+fn the_name_of_a_needed_service_does_not_hide_others() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "Used");
+    let mut out = Vec::new();
+    core.receive(
+        LINK,
+        neighbour(9, 5353),
+        offer("Used", false, 4_500),
+        500,
+        &mut out,
+    );
+    for sender in 0..5_u8 {
+        for part in 0..5 {
+            let false_ones =
+                many_servers("Used", u32::from(sender) * 5_000 + part * 300, 300, 4_500);
+            core.receive(
+                LINK,
+                neighbour(60 + sender, 5353),
+                false_ones,
+                500,
+                &mut out,
+            );
+        }
+    }
+    for i in 0..20_u8 {
+        let honest = offer(&format!("honest{i}"), false, 4_500);
+        core.receive(LINK, neighbour(100 + i, 5353), honest, 60_000, &mut out);
+    }
+    assert_eq!(core.found(browse).len(), 21);
+    assert!(core.cache.len() < 200, "{}", core.cache.len());
+    assert!(core.left_out().is_some());
+}
+
+/// Nor may it lift the limit on what we ask.
+#[test]
+fn the_name_of_a_needed_service_does_not_make_us_ask_without_limit() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "Used");
+    core.receive(
+        LINK,
+        neighbour(9, 5353),
+        offer("Used", false, 4_500),
+        500,
+        &mut Vec::new(),
+    );
+    let (mut most, mut all) = (0, 0);
+    for second in 1..=60_u64 {
+        for part in 0..3 {
+            let from = (second as u32 * 3 + part) * 300;
+            let message = many_servers("Used", from, 300, 1);
+            core.receive(
+                LINK,
+                neighbour(66, 5353),
+                message,
+                second * SECOND,
+                &mut Vec::new(),
+            );
+        }
+        let out = drain(&mut core, second * SECOND + 999);
+        let asked: usize = out.iter().map(|o| o.message.questions.len()).sum();
+        most = most.max(asked);
+        all += asked;
+    }
+    println!("NEEDED name under attack: at most {most} questions in a second, {all} in a minute");
+    assert!(most <= 2 * MAX_ASKED && all <= 2_000, "{most} {all}");
+}
+
+/// The usual case: nothing works, a person opens the list, and later the network is back.
+#[test]
+fn a_search_during_an_outage_does_not_spoil_the_one_afterwards() {
+    for (away, person) in [(1_800, 1_000), (7_200, 6_000), (20_000, 5_000)] {
+        for stream in [false, true] {
+            let mut lan = Lan::new(&["a", "b"]);
+            lan.cores[0].advertise(service("x", 9), 0);
+            let browse = lan.cores[1].browse("_rtsp._tcp", None, 0);
+            lan.run(10_000);
+            let (asks, back) = (10_000 + person * SECOND, 10_000 + away * SECOND);
+            drain(&mut lan.cores[1], asks);
+            if stream {
+                lan.cores[1].need(1, "_rtsp._tcp", "x");
+                lan.cores[1].look_for(1, asks);
+            } else {
+                lan.cores[1].search_again(asks);
+            }
+            for core in &mut lan.cores {
+                drain(core, back);
+            }
+            lan.now = back;
+            let query = ask(service_name("_other._tcp"), wire::PTR);
+            lan.cores[1].receive(LINK, neighbour(9, 5353), query, back, &mut Vec::new());
+            lan.run(back + 3_000);
+            let found = lan.cores[1].found(browse).len();
+            assert_eq!(
+                found, 1,
+                "away {away} s, search after {person} s, stream {stream}"
+            );
+        }
+    }
+}
+
+/// Without its details (TXT) a service is not in the list, so that is missing too.
+#[test]
+fn missing_details_are_a_reason_to_look() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    core.need(1, "_rtsp._tcp", "x");
+    let mut message = offer("x", false, 4_500);
+    message.answers.remove(2);
+    core.receive(LINK, neighbour(8, 5353), message, 500, &mut Vec::new());
+    drain(&mut core, 200_000);
+    assert!(core.found(browse).is_empty());
+    core.look_for(1, 200_000);
+    assert_eq!(core.began, Some(200_000));
+}

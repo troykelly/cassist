@@ -620,7 +620,10 @@ impl Core {
     }
 
     fn begin_search(&mut self, now: u64) {
-        (self.began, self.again_at, self.unsure) = (Some(now), None, false);
+        (self.began, self.again_at) = (Some(now), None);
+        // If nobody is there now, the network is perhaps away, and the reason stays.
+        let mut heard = self.heard.iter();
+        self.unsure &= !heard.any(|(_, at)| *at + SILENCE_MS > now);
         let at = now + 20 + self.random(100);
         for browse in &mut self.browses {
             (browse.at, browse.interval) = (at, SECOND);
@@ -671,12 +674,16 @@ impl Core {
         }
     }
 
+    /// As it must be to stand in the list.
     fn is_complete(&self, instance: &Name) -> bool {
         self.places.iter().any(|p| {
-            self.server(p.card, instance).is_some_and(|(_, host)| {
-                let mut records = self.cache.get(p.card, host).iter();
-                records.any(|c| matches!(c.record.data, Data::A(_) | Data::Aaaa(_)))
-            })
+            let has = |name: &Name, kinds: &[u16]| {
+                let mut records = self.cache.get(p.card, name).iter();
+                records.any(|c| kinds.contains(&c.record.data.kind()))
+            };
+            let host = self.server(p.card, instance).map(|(_, host)| host);
+            host.is_some_and(|host| has(host, &[wire::A, wire::AAAA]))
+                && has(instance, &[wire::TXT])
         })
     }
 
@@ -920,6 +927,14 @@ impl Core {
                 _ => None,
             })
             .collect();
+        // One whose address nobody has told cannot be used: then the next one (RFC 2782).
+        let has_address = |host: &Name| {
+            let mut records = self.cache.get(card, host).iter();
+            records.any(|c| matches!(c.record.data, Data::A(_) | Data::Aaaa(_)))
+        };
+        if servers.len() > 1 && servers.iter().any(|s| has_address(s.4)) {
+            servers.retain(|s| has_address(s.4));
+        }
         let best = servers.iter().map(|s| s.0).min()?;
         servers.retain(|s| s.0 == best);
         let total: u64 = servers.iter().map(|s| s.1).sum();

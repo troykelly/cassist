@@ -142,11 +142,8 @@ pub struct DnsSd {
     left_out: watch::Receiver<Option<Instant>>,
 }
 
-/// For health, if [`DnsSd::left_out`] was not long ago: a word and a sentence.
-pub const TOO_MANY_SERVICES: (&str, &str) = (
-    "too_many_services",
-    "There are more services on this network than Cassist keeps, so lists can be incomplete.",
-);
+/// The word for a notice, if [`DnsSd::left_out`] was not long ago. Clients have the text.
+pub const TOO_MANY_SERVICES: &str = "too_many_services";
 
 /// Offered until dropped.
 pub struct Advert {

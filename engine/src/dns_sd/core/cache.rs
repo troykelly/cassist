@@ -262,6 +262,11 @@ impl Cache {
         let each = self.each.get(&from).copied().unwrap_or_default();
         let service = usize::from(matches!(new.record.data, Data::Ptr(_)));
         let first = self.goes_first(card, &new.record);
+        // Such a name never has to go, so beyond its share nothing more is taken for it.
+        if service == 0 && !first && self.is_needed(card, &new.record.name) {
+            self.left_out = Some(now);
+            return Learnt::Nothing;
+        }
         let too_many = each.records >= MAX_RECORDS_EACH
             || each.bytes + size > MAX_BYTES_EACH
             || each.services + service > MAX_SERVICES_EACH;
