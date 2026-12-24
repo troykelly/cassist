@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Home Assistant's own player client against a real engine, with synthetic data.
+"""The client for the old player protocol against a real engine, with synthetic data.
+
+It was Home Assistant's own; Home Assistant now speaks the router API. Goes together
+with the old player protocol of the engine.
 
 Standard input has three lines: the code, the address and a view-only code, as an
 owner reads them. Standard output has only the fixed words of STEPS, WAITED and the
@@ -156,7 +159,7 @@ async def exercise(modules, code, address, view_only):
     try:
         await player.browse(again.id, again.next_cursor)
         raise ValueError("an old cursor still works")
-    except types.RequestFailed as error:
+    except link.RequestFailed as error:
         require(error.code == "cursor_expired")
     done()
 
@@ -262,7 +265,7 @@ async def exercise(modules, code, address, view_only):
     try:
         await player.browse(album.id)
         raise ValueError("an old identifier still works")
-    except types.RequestFailed as error:
+    except link.RequestFailed as error:
         require(error.code == "not_found")
     require([item.title for item in (await player.browse()).items] == ["album", "many"])
     done()
@@ -285,10 +288,13 @@ def main():
     if Path(__file__).resolve() != root / "tools/ha-client/player_link_driver.py":
         raise ValueError("driver checkout mismatch")
     sys.path.insert(0, str(root))
-    from custom_components.cassist import _player_link, _player_types, client, handoff
+    sys.path.insert(0, str(root / "tools/ha-client"))
+    import _player_link
+    import _player_values
+    from custom_components.cassist import client, handoff
 
     code, address, view_only = sys.stdin.read(4096).splitlines()
-    asyncio.run(exercise((client, handoff, _player_link, _player_types), code, address, view_only))
+    asyncio.run(exercise((client, handoff, _player_link, _player_values), code, address, view_only))
     say(DONE)
 
 

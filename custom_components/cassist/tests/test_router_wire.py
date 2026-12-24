@@ -150,6 +150,50 @@ class RouterWireTest(unittest.TestCase):
             "code": "rate_limited", "retryAfterMs": 1500}}
         self.assertEqual(router_wire.message(json.dumps(limit).encode()).refusal.retry_after, 1.5)
 
+    def test_number_and_text_forms(self):
+        """What Python would let through, or what two readers would understand differently."""
+        body = next(s for s in EXAMPLES["sequences"] if s["note"].startswith("Play, a pause"))["steps"][0]["begin"]
+        body = copy.deepcopy(body)
+        body["changed"]["inputs"][0]["player"]["track"] = {
+            "trackInstance": 1, "title": "Synthetic tone", "positionMs": 7, "sampleAgeMs": 0, "durationMs": 9000}
+        text = json.dumps({"type": "result", "id": 7, "body": body})
+
+        def read(text):
+            return Reader().begin(router_wire.message(text.encode()).body, 1.0)
+
+        read(text)
+        for old, new in (
+            ('"positionMs": 7', '"positionMs": 7.0'), ('"positionMs": 7', '"positionMs": 7e0'),
+            ('"positionMs": 7', '"positionMs": -7'), ('"positionMs": 7', '"positionMs": NaN'),
+            ('"positionMs": 7', '"positionMs": true'), ('"positionMs": 7', '"positionMs": 7, "positionMs": 8'),
+            ('"id": 7', '"id": true'), ('"id": 7', '"id": 4294967296'), ('"sequence": 0', '"sequence": false'),
+            ('"Synthetic tone"', '"\\ud800"'), ('"Synthetic tone"', '"a\\u202eb"'), ('"Synthetic tone"', '["x"]'),
+            ('"trackInstance": 1', '"trackInstance": 0'), ('"durationMs": 9000', '"durationMs": "9000"'),
+        ):
+            with self.subTest(new=new):
+                self.assertIn(old, text)
+                self.refuse(read, text.replace(old, new, 1))
+        for raw in (b"", b"[]", b"7", b"{", b"\xff", b"[" * 5000, b'{"type":"hello"}', b'{"type":["result"]}'):
+            with self.subTest(raw=raw[:8]):
+                self.refuse(router_wire.message, raw)
+
+    def test_a_message_of_the_watch_has_a_limit_of_its_own(self):
+        event = json.dumps(EXAMPLES["messages"]["watchEvent"]["valid"][0]["body"]).encode()
+        answer = json.dumps({"type": "result", "id": 7, "body": EXAMPLES["watch"]["answer"]["valid"][0]["body"]}).encode()
+        for raw in (event, answer):
+            router_wire.message(raw.ljust(router_wire.WATCH_LIMIT))
+            self.refuse(router_wire.message, raw.ljust(router_wire.WATCH_LIMIT + 1))
+        page = {"type": "result", "id": 7, "body": EXAMPLES["browse"]["answer"]["valid"][0]["body"]}
+        router_wire.message(json.dumps(page).encode().ljust(router_wire.WATCH_LIMIT + 1))
+
+    def test_a_page_belongs_to_the_folder_that_was_asked_for(self):
+        body = EXAMPLES["browse"]["answer"]["valid"][0]["body"]
+        self.assertEqual(router_wire.page(body, body["id"]).id, body["id"])
+        self.refuse(lambda value: router_wire.page(value, "another"), body)
+        item = {"id": "x", "kind": "track", "title": "Synthetic", "lasting": False}
+        for id in (body["id"], "x"):  # itself inside itself; one entry twice
+            self.refuse(lambda value: router_wire.page(value, None), body | {"items": [item, item | {"id": id}]})
+
     def test_what_must_be_said_and_what_may_be_left_out(self):
         body = next(c["body"] for c in EXAMPLES["state"]["answer"]["valid"] if c["note"].startswith("A player, a studio"))
         entries = {name: {one["id"]: one for one in body.get(name, [])} for name in router_wire.LISTS}

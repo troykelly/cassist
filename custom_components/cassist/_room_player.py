@@ -339,7 +339,7 @@ class RoomPlayer(RoomEntity, MediaPlayerEntity):
         if page.truncated:
             children.insert(0, _browse(_NOTE, self._texts["folder_cut"], MediaClass.DIRECTORY, play=False, expand=False))
         shown = _browse(
-            self._media_id(Item(page.id, "folder", "", True)) if folder else "", page.title or self._texts["library_root"],
+            media_content_id if folder else "", page.title or self._texts["library_root"],
             MediaClass.DIRECTORY, play=any(item.kind == "track" for item in items) and folder is not None, expand=True)
         shown.children = children
         # A list. "directory" would give tiles.

@@ -255,20 +255,8 @@
     }
   },
   "exceptions": {
-    "command_unconfirmed": {
-      "message": "The player did not confirm in time. The command may still take effect. Check what is playing before you try again."
-    },
-    "automation_refused": {
-      "message": "Not done. The player did not confirm an earlier command, so automations are refused for now. This usually ends a minute after the player answers again. Run this one again then, or use the player's buttons."
-    },
-    "still_checking": {
-      "message": "Not done. Home Assistant is checking what the player is doing. Try again in a moment. Stop works now."
-    },
     "command_busy": {
       "message": "Not done. The player is busy with an earlier command. Try again in a moment."
-    },
-    "too_slow": {
-      "message": "Not done. The player took too long. Try again."
     },
     "stopped_first": {
       "message": "Not started, because the player was told to stop."
@@ -296,21 +284,6 @@
     },
     "not_playable": {
       "message": "The player cannot play this file. Choose another one."
-    },
-    "folder_without_music": {
-      "message": "This folder has no music files of its own. Open a folder inside it, or choose another one."
-    },
-    "storage_busy": {
-      "message": "Not started. The player is busy reading or copying files, which can take minutes. Try again later: it does not start by itself."
-    },
-    "storage_slow": {
-      "message": "Not started. The player is busy reading files. Try again in a moment."
-    },
-    "storage_failed": {
-      "message": "The player could not read its music. Check its disk or network storage. If this came from a music server, check that the server is on and can be reached."
-    },
-    "system_too_old": {
-      "message": "The player's operating system is too old to open music files. Update it."
     },
     "only_own_music": {
       "message": "This player plays only its own files. Choose music with Browse media."

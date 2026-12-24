@@ -15,11 +15,10 @@ from wsproto import ConnectionType
 from wsproto import events as ws
 from wsproto.connection import Connection
 
-from custom_components.cassist import _player_link as module
+from custom_components.cassist import _stream as module
 from custom_components.cassist import client
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist._player_types import (
-    Command,
     NotNegotiated,
     RequestFailed,
 )
@@ -31,9 +30,6 @@ from custom_components.cassist.tests.fake_engine import HOLD
 from custom_components.cassist.tests.fake_router import LISTS, FakeRouter, example
 from custom_components.cassist.tests.loopback_fixture import b64
 
-ROOT, FOLDER = "R" * 21 + "A", "F" * 21 + "A"
-TRACK, CURSOR = "T" * 21 + "A", "C" * 21 + "A"
-PLAY = Command("play", id=TRACK)
 ACCEPTED, LOST = Done(True), Refusal("lost")
 
 
@@ -368,9 +364,9 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_pong_above_the_limit(self):
         link = await self.link()
-        for _ in range(module._PACE_MESSAGES):
+        for _ in range(module.PACE_MESSAGES):
             await link.send(act(link, "next"))
-        for _ in range(module._MAX_MESSAGES - module._PACE_MESSAGES):
+        for _ in range(module.MAX_MESSAGES - module.PACE_MESSAGES):
             await link.send(act(link, "stop"))
         with patch.object(link._messages.pace, "sent") as sent:
             self.pings(1)
@@ -405,9 +401,9 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
                     self.assertLessEqual(sum(start <= at < start + 1 - 1e-9 for at in browses), 12)
                 for start in messages:
                     # What follows a browse at once was never held back.
-                    self.assertLessEqual(sum(start <= at < start + 1 - 1e-9 for at in messages), module._PACE_MESSAGES + others)
+                    self.assertLessEqual(sum(start <= at < start + 1 - 1e-9 for at in messages), module.PACE_MESSAGES + others)
                 # Not slower than it has to be.
-                self.assertLess(clock(), 200 / min(12, module._PACE_MESSAGES / (1 + others)) + 2)
+                self.assertLess(clock(), 200 / min(12, module.PACE_MESSAGES / (1 + others)) + 2)
 
     # Bytes and memory
 
@@ -512,19 +508,19 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_flood_of_messages_ends(self):
         self.engine.message_limit = 10**6  # another limit is tested here
         await self.link(watching=True)
-        for _ in range(module._MAX_UNASKED):
+        for _ in range(module.MAX_UNASKED):
             await self.news()
             await self.engine.settled()
-        self.assertEqual((len(self.events.parts), self.events.losses), (module._MAX_UNASKED, 0))
+        self.assertEqual((len(self.events.parts), self.events.losses), (module.MAX_UNASKED, 0))
         await self.news()
         await self.events.until(lambda: self.events.losses)
-        self.assertEqual(len(self.events.parts), module._MAX_UNASKED)
+        self.assertEqual(len(self.events.parts), module.MAX_UNASKED)
 
     async def test_a_flood_of_late_replies_ends(self):
         link = await self.link()
         await link.send(act(link, "pause"))
         old = late(link._first)
-        for _ in range(module._MAX_UNASKED):
+        for _ in range(module.MAX_UNASKED):
             await self.engine.send_raw(old)
         self.assertEqual(await link.send(act(link, "next")), ACCEPTED)
         self.assertEqual(self.events.losses, 0)
@@ -549,7 +545,7 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
         self.engine.message_limit = 10**6  # another limit is tested here
         self.enterContext(patch.object(module, "_PACE_SECONDS", 0))
         link = await self.link()
-        for _ in range(module._MAX_UNASKED * 2):
+        for _ in range(module.MAX_UNASKED * 2):
             self.assertEqual(await link.send(act(link, "next")), ACCEPTED)
 
     async def test_reading_a_full_buffer_gives_way_to_others(self):
@@ -566,7 +562,7 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         handle = loop.call_soon(turn)
         with patch.object(module, "_MAX_CONTROLS", 10**6):
-            messages = module._Messages(
+            messages = module.Messages(
                 reader, None, Connection(ConnectionType.CLIENT), [iter(())], b"",
             )
             with self.assertRaises(ConnectionError):
@@ -904,7 +900,7 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
         async def read(*_):
             await silent.wait()
 
-        with patch.object(self.engine, "_read", read), patch.object(module, "_CLOSE_SECONDS", 0.05):
+        with patch.object(self.engine, "_read", read), patch("custom_components.cassist._router_link._CLOSE_SECONDS", 0.05):
             link = await self.link()
             # As if the TLS goodbye got no answer either.
             with patch.object(link._messages.writer, "close"):
@@ -931,11 +927,7 @@ class RouterStreamTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_secret_in_any_repr(self):
         link = await self.link(watching=True)
-        await self.news()
-        await self.engine.settled()
-        texts = repr((
-            link, link._messages, link._watch, link._requests, self.events.parts,
-            await link.browse(), PLAY, self.engine.credentials(),
-        ))
-        for private in ("tone", "Synthetic", TRACK, FOLDER, ROOT, CURSOR, self.engine._connection().watch):
-            self.assertNotIn(private, texts)
+        text = repr([link, link._watch, link._messages, act(link, "play"), Reader(), *self.events.parts])
+        credentials = self.engine.credentials()
+        for private in (link.instance, credentials._token, "in-player-1", "ynthetic"):
+            self.assertNotIn(private, text)

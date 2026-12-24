@@ -1,3 +1,4 @@
+# Goes together with the old player protocol of the engine.
 """Messages of the local-player contract, version 1; no I/O and no Home Assistant.
 
 ``api/app-wire/local-player.md`` and its schema define them. Every object is
@@ -14,22 +15,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from . import client
-from ._player_types import (
-    Command,
-    Item,
-    Modes,
-    Page,
-    PlayerState,
-    Preparing,
-    Queue,
-    Reply,
-    Skipped,
-    Snapshot,
-    Tags,
-    Track,
-)
-from .const import REQUEST_SECONDS
+from custom_components.cassist import client
+from _player_values import Command, PlayerState, Reply, Snapshot
+from custom_components.cassist._player_types import Item, Modes, Page, Preparing, Queue, Skipped, Tags, Track
+from custom_components.cassist.const import REQUEST_SECONDS
 
 HELLO_LIMIT = 1024
 MESSAGE_LIMIT = 68 * 1024

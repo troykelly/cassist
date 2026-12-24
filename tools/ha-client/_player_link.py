@@ -1,3 +1,4 @@
+# Goes together with the old player protocol of the engine.
 """One live connection to the local player; no Home Assistant import.
 
 The link never reconnects, never sends a command twice and never asks for the
@@ -23,11 +24,12 @@ from wsproto import events as ws
 from wsproto.connection import ConnectionState
 from wsproto.utilities import ProtocolError
 
-from . import _player_wire as wire
-from . import client
-from ._local_transport import open_pinned
-from ._player_types import Command, NotNegotiated, Page, Reply, RequestFailed, Snapshot
-from .const import REQUEST_SECONDS
+import _player_wire as wire
+from custom_components.cassist import client
+from custom_components.cassist._local_transport import open_pinned
+from _player_values import Command, Reply, Snapshot
+from custom_components.cassist._player_types import NotNegotiated, Page, RequestFailed
+from custom_components.cassist.const import REQUEST_SECONDS
 
 _LOGGER = logging.getLogger(__name__)
 _EXTRAS = {

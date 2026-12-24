@@ -7,7 +7,6 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from custom_components.cassist import _router_link
-from custom_components.cassist._player_link import open_link
 from custom_components.cassist._player_types import NotNegotiated
 from custom_components.cassist._router import Change, Router
 from custom_components.cassist._router_link import Action, open_router
@@ -23,7 +22,6 @@ from custom_components.cassist.tests.fake_router import (
     example,
     fits,
 )
-from custom_components.cassist.tests.test_player_link import Events
 
 LOST = Refusal("lost")
 
@@ -32,10 +30,26 @@ def press(action, input="in-player-1"):
     return Change("transport", {"input": input, "action": action})
 
 
-class Seen(Events):
+class Seen:
+    """What the link told."""
+
     def __init__(self):
-        super().__init__()
-        self.parts = []
+        self.parts, self.ended, self.losses = [], [], 0
+        self.changed = asyncio.Event()
+
+    def watch_ended(self, code):
+        self.ended.append(code)
+        self.changed.set()
+
+    def lost(self):
+        self.losses += 1
+        self.changed.set()
+
+    async def until(self, condition):
+        async with asyncio.timeout(2):
+            while not condition():
+                self.changed.clear()
+                await self.changed.wait()
 
     def part(self, part):
         self.parts.append(part)
@@ -305,6 +319,11 @@ class RouterLinkTest(unittest.IsolatedAsyncioTestCase):
         await self.events.until(lambda: self.events.losses == 2)
         self.assertTrue((await (await self.link()).watch(reader)).anew)
 
+    async def test_the_time_of_a_request_stays_within_the_contract(self):
+        link = await self.link()
+        for seconds, wanted in ((5, 5000), (60, 5000), (1.2345, 1234), (0.0001, 1), (-3, 1)):
+            self.assertEqual(json.loads(link._request(1, "browse", {}, seconds))["timeoutMs"], wanted)
+
     async def test_stop_by_room_has_the_reserved_place(self):
         link = await self.link()
         for action in ("stop", "pause"):
@@ -337,13 +356,10 @@ class RouterLinkTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
         self.assertEqual([m["sequence"] for m in sent if m["type"] == "watchAck"], [3, 7, 8])
 
-    async def test_an_older_engine_is_no_router_and_a_router_can_be_told(self):
+    async def test_an_older_engine_is_no_router(self):
         async with FakeEngine() as old:
             with self.assertRaises(NotNegotiated):
                 await open_router(old.credentials(), self.events)
-            link = await open_link(old.credentials(), self.events)
-            await link.watch()
-            await link.close()
 
     async def test_nothing_private_in_a_repr(self):
         link = await self.link()

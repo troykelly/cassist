@@ -10,11 +10,11 @@ from pathlib import Path
 from packaging.requirements import Requirement
 
 from custom_components.cassist import errors
-from custom_components.cassist._player_types import Refused, Reply
 
 HERE = Path(__file__).parents[1]
 STRINGS = json.loads((HERE / "strings.json").read_text(encoding="utf-8"))
 COMMON = {"common::state::yes": "Yes", "common::state::no": "No"}
+ROUTER = json.loads((HERE.parents[1] / "api/router/operations.json").read_text(encoding="utf-8"))
 MESSAGES = {key: value["message"] for key, value in STRINGS["exceptions"].items()}
 
 
@@ -26,43 +26,20 @@ class TextsTest(unittest.TestCase):
         names = set(re.findall(r"{(\w+)}", MESSAGES[key]))
         self.assertEqual(set(failure.translation_placeholders or {}), names)
 
-    def test_replies(self):
-        self.assertIsNone(errors.command_error(Reply("accepted")))
-        for outcome, code, key in (
-            ("unknown", None, "command_unconfirmed"),
-            ("unknown", "player_busy", "command_unconfirmed"),
-            ("error", "player_busy", "command_unconfirmed"),
-            ("not_sent", None, "player_closed"),
-            ("error", "unavailable", "player_closed"),
-            ("error", "not_found", "player_closed"),
-            ("error", "rate_limited", "command_busy"),
-            ("error", "deadline_exceeded", "too_slow"),
-            ("error", "cancelled", "stopped_first"),
-            ("error", "forbidden", "view_only"),
-            ("rejected", "not_active", "nothing_playing"),
-            ("rejected", "stale_track", "track_changed"),
-            ("rejected", "invalid_position", "position_refused"),
-            ("rejected", "not_found", "item_gone"),
-            ("rejected", "permission_denied", "no_permission"),
-            ("rejected", "not_a_regular_file", "not_playable"),
-            ("rejected", "unsupported_type", "not_playable"),
-            ("rejected", "nothing_playable", "folder_without_music"),
-            ("rejected", "library_busy", "storage_busy"),
-            ("rejected", "library_io", "storage_failed"),
-            ("rejected", "unsupported_kernel", "system_too_old"),
-        ):
-            with self.subTest(outcome=outcome, code=code):
-                self.assert_error(errors.command_error(Reply(outcome, code)), key)
+    def test_what_the_router_refuses(self):
+        for code in (*ROUTER["errors"], "lost", "not_sent", "a_word_from_the_future"):
+            with self.subTest(code=code):
+                self.assert_error(errors.refusal_error(code), errors.refusal_error(code).translation_key)
+        # What may have happened after all is never called "not done".
+        for code in ("lost", "outcome_unknown", "deadline_exceeded"):
+            failure = errors.refusal_error(code)
+            self.assert_error(failure, "not_sure")
+            self.assertNotIn("Not done", MESSAGES[failure.translation_key])
 
-    def test_not_done_never_describes_an_unknown_outcome(self):
-        self.assertNotIn("Not done", MESSAGES["command_unconfirmed"])
-        for reply in (Reply("unknown"), Reply("error", "player_busy"),
-                      Reply("rejected", "a_name_from_the_future")):
-            self.assert_error(errors.command_error(reply), "command_unconfirmed")
-
-    def test_refusals(self):
-        for key in ("still_checking", "automation_refused"):
-            self.assert_error(errors.refused(Refused(key)), key)
+    def test_no_text_is_without_a_use(self):
+        """A key of an error is written somewhere in the program, and the other way round."""
+        program = "\n".join(path.read_text(encoding="utf-8") for path in HERE.glob("*.py"))
+        self.assertEqual([key for key in MESSAGES if f'"{key}"' not in program], [])
 
     def test_browse(self):
         for code, key in (
@@ -73,9 +50,6 @@ class TextsTest(unittest.TestCase):
         ):
             with self.subTest(code=code):
                 self.assert_error(errors.browse_error(code), key)
-        for key in ("browse_busy", "browse_slow"):
-            self.assert_error(errors.browse_refused(Refused(key)), key)
-        self.assert_error(errors.browse_refused(Refused("still_checking")), "browse_closed")
 
     def test_skips_have_texts(self):
         reasons = STRINGS["entity"]["media_player"]["room"]["state_attributes"]["last_skipped_reason"]["state"]

@@ -375,13 +375,13 @@ It also runs the tests of the [local player](home-assistant.md):
 
 | File | Smallest number of tests | Proves |
 | --- | --- | --- |
-| `test_player_wire.py`, `test_player_link.py` | 17, 96 | The connection, against a fake engine made from the contract's examples |
-| `test_room_player.py`, `test_room_status.py` | 33, 7 | The media players of rooms and groups, and what a room says in words, on a real Core over a synthetic runtime |
+| `test_scenes_with_fake_engine.py` | 6 | What people do with two rooms, on a real Core against `tools/fake-engine`. Nothing plays there: never a proof for the real engine |
+| `test_room_player.py`, `test_room_status.py` | 34, 7 | The media players of rooms and groups, and what a room says in words, on a real Core over a synthetic runtime |
 | `test_router_stream.py` | 62 | The stream below the router: the pinned key, frames, limits, floods, deadlines and the end |
 | `test_connection.py` | 54 | The way to an engine on a real Core: attempts, delays, repairs, tokens and every end |
 | `test_router_runtime.py` | 22 | All rooms of an engine on a real Core: reconnecting, lost answers, volume and browsing, against a fake router |
-| `test_router.py`, `test_router_wire.py`, `test_router_link.py`, `test_router_rules.py` | 22, 8, 23, 4 | What a room plays, what its buttons change, the messages of the router, checked with the examples that the Android app checks too, the connection against a fake router, and all of it against `tools/fake-engine`, which keeps the router's rules |
-| `test_texts.py` | 10 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
+| `test_router.py`, `test_router_wire.py`, `test_router_link.py`, `test_router_rules.py` | 22, 11, 24, 4 | What a room plays, what its buttons change, the messages of the router, checked with the examples that the Android app checks too, the connection against a fake router, and all of it against `tools/fake-engine`, which keeps the router's rules |
+| `test_texts.py` | 9 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
 | `test_repairs.py` | 52 | The repairs and what leads to them, with a clock that only the test moves |
 | `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 21 | All parts together on a real Core, from pairing to removal, against the fake engine |

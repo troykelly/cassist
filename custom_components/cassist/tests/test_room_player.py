@@ -354,6 +354,13 @@ class RoomPlayerTest(PlayerCase):
             self.assertEqual(failure.exception.translation_key, key)
             self.assertIsNone(failure.exception.__cause__)
 
+    async def test_an_opened_folder_lasts_only_if_it_did_before(self):
+        await self.rooms()
+        self.runtime.listing = Page("f-1", "Folder", (), None, False), (Item("t-1", "track", "Synthetic tone"),)
+        for id in ("cassist:start-1:folder:f-1", f"cassist:~{UNIQUE_ID}:folder:f-1"):
+            shown = await self.hass.data[component.DATA_COMPONENT].get_entity(ROOM).async_browse_media("directory", id)
+            self.assertEqual((shown.media_content_id, shown.can_play), (id, True))
+
     async def test_an_empty_folder(self):
         await self.rooms()
         self.runtime.listing = Page("f-1", "Empty", (), None, False), ()

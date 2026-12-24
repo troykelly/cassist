@@ -11,12 +11,16 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from . import _player_wire as wire
 from . import client
 from ._player_types import Item, Modes, Page, Preparing, Queue, Skipped, Tags, Track
 from ._router import Bus, Group, Input, Lists, Output, Player, Route
 
 WATCH_LIMIT, ANSWER_LIMIT, REQUEST_LIMIT = 16 * 1024, 64 * 1024, 8 * 1024
+_SAFE = 2**53 - 1
+_WEEK_MS = 604_800_000
+# A name to show: no control or direction characters. Unlike that of a file, it may hold a slash.
+_TAG = re.compile("[^\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u2028-\\u202e\\u2066-\\u2069]+")
+_REPEAT = frozenset({"off", "all", "one"})
 LISTS = ("inputs", "buses", "outputs", "groups", "routes")
 _ID = re.compile("[A-Za-z0-9_-]{1,64}")
 _WORD = re.compile("[a-z][a-z0-9_]{0,63}")
@@ -82,7 +86,7 @@ def message(raw: bytes) -> Answer | News | End:
         case "result":
             _fields(body, "id", "body")
             _number(body)
-            wire._need(len(raw) <= WATCH_LIMIT or not (isinstance(body["body"], dict) and "sequence" in body["body"]))
+            _need(len(raw) <= WATCH_LIMIT or not (isinstance(body["body"], dict) and "sequence" in body["body"]))
             return Answer(body["id"], body["body"])
         case "error":
             _fields(body, "id", "error")
@@ -90,7 +94,7 @@ def message(raw: bytes) -> Answer | News | End:
             return Answer(body["id"], refusal=refused(body["error"]))
         case "watchEvent":
             _fields(body, "sequence", "at", "from")
-            wire._need(len(raw) <= WATCH_LIMIT and wire._is_int(body["sequence"], 1, 2**32 - 1))
+            _need(len(raw) <= WATCH_LIMIT and _is_int(body["sequence"], 1, 2**32 - 1))
             return News(body["sequence"], body)
         case "watchEnd":
             _fields(body, "code")
@@ -99,11 +103,11 @@ def message(raw: bytes) -> Answer | News | End:
 
 
 def _number(body: dict) -> None:
-    wire._need(wire._is_int(body["id"], 1, 2**32 - 1))
+    _need(_is_int(body["id"], 1, 2**32 - 1))
 
 
 def ids(value: object) -> tuple[str, ...]:
-    wire._need(isinstance(value, list) and all(_is_id(id) for id in value) and len(set(value)) == len(value))
+    _need(isinstance(value, list) and all(_is_id(id) for id in value) and len(set(value)) == len(value))
     return tuple(value)
 
 
@@ -125,7 +129,7 @@ def page(body: object, asked: str | None) -> Page:
     """Check one page of the library. None is its root."""
     _fields(body, "id", "title", "items", "nextCursor", "truncated")
     title, cursor = body["title"], body["nextCursor"]
-    wire._need(
+    _need(
         _is_id(body["id"]) and asked in (None, body["id"]) and (title is None or _is_text(title))
         and isinstance(body["items"], list) and type(body["truncated"]) is bool
         and (cursor is None or (isinstance(cursor, str) and 0 < len(cursor) <= CURSOR_LIMIT and body["items"]))
@@ -133,16 +137,16 @@ def page(body: object, asked: str | None) -> Page:
     items = []
     for item in body["items"]:
         _fields(item, "id", "kind", "title", "lasting")
-        wire._need(
+        _need(
             _is_id(item["id"]) and _is_word(item["kind"]) and _is_text(item["title"]) and type(item["lasting"]) is bool)
         items.append(Item(item["id"], item["kind"], item["title"], item["lasting"]))
-    wire._need(len({body["id"], *(item.id for item in items)}) == len(items) + 1)
+    _need(len({body["id"], *(item.id for item in items)}) == len(items) + 1)
     return Page(body["id"], title, tuple(items), cursor, body["truncated"])
 
 
 def done(body: object) -> Done:
     """Check the answer to ``transport`` or ``output``. ``changed`` is left out if it is true."""
-    wire._need(isinstance(body, dict) and type(body.get("changed", True)) is bool)
+    _need(isinstance(body, dict) and type(body.get("changed", True)) is bool)
     return Done(body.get("changed", True))
 
 
@@ -150,11 +154,11 @@ def applied(body: object, count: int) -> Done:
     """The answer to ``apply`` has one result for each change."""
     changed = done(body).changed
     _fields(body, "results")
-    wire._need(isinstance(body["results"], list) and len(body["results"]) == count)
+    _need(isinstance(body["results"], list) and len(body["results"]) == count)
     ids, warnings = [], []
     for result in body["results"]:
         id, warning = done(result) and result.get("id"), result.get("warning")
-        wire._need(id is None or _is_id(id))
+        _need(id is None or _is_id(id))
         ids.append(id)
         if warning is not None:
             _fields(warning, "code")
@@ -165,9 +169,9 @@ def applied(body: object, count: int) -> Done:
 def refused(value: object) -> Refusal:
     _fields(value, "code")
     id, wait = value.get("id"), value.get("retryAfterMs")
-    wire._need(
+    _need(
         _is_word(value["code"]) and (id is None or isinstance(id, str))
-        and (wait is None or wire._is_int(wait, 1, 86_400_000)))
+        and (wait is None or _is_int(wait, 1, 86_400_000)))
     return Refusal(value["code"], id, None if wait is None else wait / 1000)
 
 
@@ -190,33 +194,33 @@ def _player(value: object, received: float) -> Player:
     if (raw := value.get("track")) is not None:
         _fields(raw, "trackInstance", "title")
         length, position, age = raw.get("durationMs"), raw.get("positionMs", 0), raw.get("sampleAgeMs", 0)
-        wire._need(
-            wire._is_int(raw["trackInstance"], 1, wire._SAFE) and _is_text(raw["title"])
-            and wire._is_int(position, 0, wire._WEEK_MS) and wire._is_int(age, 0, 5000)
-            and (length is None or wire._is_int(length, 0, wire._WEEK_MS))
+        _need(
+            _is_int(raw["trackInstance"], 1, _SAFE) and _is_text(raw["title"])
+            and _is_int(position, 0, _WEEK_MS) and _is_int(age, 0, 5000)
+            and (length is None or _is_int(length, 0, _WEEK_MS))
         )
         track = Track(raw["trackInstance"], raw["title"], position, age, length)
     if (raw := value.get("queue")) is not None:
         _fields(raw, "position", "length")
-        wire._need(wire._is_int(raw["length"], 1, wire._SAFE) and wire._is_int(raw["position"], 1, raw["length"]))
+        _need(_is_int(raw["length"], 1, _SAFE) and _is_int(raw["position"], 1, raw["length"]))
         queue = Queue(raw["position"], raw["length"], _flag(raw, "truncated"))
     raw = value["modes"]
     _fields(raw, "repeat")
-    wire._need(wire._one_of(raw["repeat"], wire._REPEAT))
+    _need(_one_of(raw["repeat"], _REPEAT))
     modes = Modes(raw["repeat"], _flag(raw, "shuffle"), _flag(raw, "applies"))
     if (raw := value.get("tags")) is not None:
         _fields(raw)
         names = (raw.get("title"), raw.get("artist"), raw.get("album"))
-        wire._need(all(name is None or _is_text(name) for name in names))
+        _need(all(name is None or _is_text(name) for name in names))
         tags = Tags(*names)
     if (raw := value.get("preparing")) is not None:
         _fields(raw, "id", "title", "state")
         percent = raw.get("percent")
-        wire._need(_is_text(raw["title"]) and (percent is None or wire._is_int(percent, 0, 100)))
+        _need(_is_text(raw["title"]) and (percent is None or _is_int(percent, 0, 100)))
         preparing = Preparing(_id(raw), raw["title"], _word(raw["state"]), percent, _maybe(raw.get("error")))
     if (raw := value.get("skipped")) is not None:
         _fields(raw, "count", "lastTitle", "lastError")
-        wire._need(wire._is_int(raw["count"], 1, wire._SAFE) and _is_text(raw["lastTitle"]))
+        _need(_is_int(raw["count"], 1, _SAFE) and _is_text(raw["lastTitle"]))
         skipped = Skipped(raw["count"], raw["lastTitle"], _word(raw["lastError"]))
     return Player(track, queue, skipped, modes, tags, preparing, received)
 
@@ -229,7 +233,7 @@ def _bus(value: dict) -> Bus:
 def _output(value: dict) -> Output:
     _fields(value, "id", "name", "kind", "connection", "health")
     left = value.get("syncInSeconds")
-    wire._need(left is None or wire._is_int(left, 0, wire._SAFE))
+    _need(left is None or _is_int(left, 0, _SAFE))
     return Output(
         _id(value), _name(value), _word(value["kind"]), _flag(value, "available", usual=True), _word(value["connection"]),
         _maybe(value.get("reason")), _volume(value), _can(value.get("can", [])), _maybe(value.get("sync")), left,
@@ -245,7 +249,7 @@ def _group(value: dict) -> Group:
 def _route(value: dict) -> Route:
     _fields(value, "id", "from", "to", "state")
     gain = value.get("gain", 0)
-    wire._need(_is_id(value["from"]) and _is_id(value["to"]) and wire._is_int(gain, -900, 120))
+    _need(_is_id(value["from"]) and _is_id(value["to"]) and _is_int(gain, -900, 120))
     return Route(
         _id(value), value["from"], value["to"], gain, _flag(value, "mute"), _word(value["state"]), _maybe(value.get("reason")))
 
@@ -255,28 +259,28 @@ def _route(value: dict) -> Route:
 
 def _fields(value: object, *names: str) -> None:
     """These must be there. Others belong to a newer engine."""
-    wire._need(isinstance(value, dict) and all(name in value for name in names))
+    _need(isinstance(value, dict) and all(name in value for name in names))
 
 
 def _flag(value: dict, name: str, *, usual: bool = False) -> bool:
     found = value.get(name, usual)
-    wire._need(type(found) is bool)
+    _need(type(found) is bool)
     return found
 
 
 def _id(value: dict) -> str:
-    wire._need(_is_id(value["id"]))
+    _need(_is_id(value["id"]))
     return value["id"]
 
 
 def _name(value: dict) -> str:
-    wire._need(_is_text(value["name"]))
+    _need(_is_text(value["name"]))
     return value["name"]
 
 
 def _volume(value: dict) -> int | None:
     volume = value.get("volume")
-    wire._need(volume is None or wire._is_int(volume, 0, 100))
+    _need(volume is None or _is_int(volume, 0, 100))
     return volume
 
 
@@ -286,12 +290,12 @@ def _health(value: object) -> str:
 
 
 def _can(value: object) -> frozenset[str]:
-    wire._need(isinstance(value, list) and all(_is_word(word) for word in value))
+    _need(isinstance(value, list) and all(_is_word(word) for word in value))
     return frozenset(value)
 
 
 def _word(value: object) -> str:
-    wire._need(_is_word(value))
+    _need(_is_word(value))
     return value
 
 
@@ -308,4 +312,25 @@ def _is_id(value: object) -> bool:
 
 
 def _is_text(value: object) -> bool:
-    return wire._is_name(value, wire._TAG)
+    return _is_name(value, _TAG)
+
+
+def _need(condition: bool) -> None:
+    if not condition:
+        raise client.ProtocolFailure
+
+
+def _one_of(value: object, names: frozenset[str]) -> bool:
+    return isinstance(value, str) and value in names
+
+
+def _is_int(value: object, low: int, high: int) -> bool:
+    return type(value) is int and low <= value <= high
+
+
+def _is_name(value: object, pattern: re.Pattern[str]) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None and len(value.encode("utf-8")) <= 255
+
+
+def _text(body: dict) -> str:
+    return client._encode(body).decode("ascii")

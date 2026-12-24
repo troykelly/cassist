@@ -2,7 +2,7 @@
 
 It never reconnects by itself. ``api/router`` defines
 the contents, and its README how they are wrapped. The stream, its limits and
-the opening are those of ``_player_link``.
+the opening are those of ``_stream``.
 """
 
 from __future__ import annotations
@@ -17,9 +17,8 @@ from typing import Literal, Protocol
 
 from wsproto.utilities import ProtocolError
 
-from . import _player_link as stream
-from . import _player_wire as wire
 from . import _router_wire as router_wire
+from . import _stream as stream
 from . import client
 from ._player_types import Page
 from ._router import Change
@@ -32,7 +31,7 @@ _CLOSE_SECONDS = 2
 CONFIRM_MESSAGES = 4
 CONFIRM_SECONDS = 1
 _NOT_NOW = frozenset({"rate_limited", "unavailable", "deadline_exceeded", "not_sent"})
-_PLACES = wire.MAX_IN_FLIGHT - 1  # the last one is only for a stop
+_PLACES = stream.MAX_IN_FLIGHT - 1  # the last one is only for a stop
 REPEAT_SECONDS = 10  # after what a person did; later nothing may start by itself
 # The engine knows a request for 10 minutes. Shortly before that, "not received" could be untrue.
 ASK_SECONDS = 9 * 60
@@ -113,7 +112,7 @@ async def open_router(credentials: client.Credentials, events: LinkEvents) -> Ro
 
 
 class RouterLink:
-    def __init__(self, messages: stream._Messages, instance: str, way: client.Credentials, events: LinkEvents) -> None:
+    def __init__(self, messages: stream.Messages, instance: str, way: client.Credentials, events: LinkEvents) -> None:
         self.instance, self.way = instance, way
         self._messages = messages
         self._events = events
@@ -124,7 +123,7 @@ class RouterLink:
         self._unwanted = False  # the caller of watch() has gone
         self._reader = Reader()
         self._asked = False  # there was a watch, so something of it can still come
-        self._unasked = stream._Quota(stream._MAX_UNASKED, stream._UNASKED_SECONDS)
+        self._unasked = stream.Quota(stream.MAX_UNASKED, stream.UNASKED_SECONDS)
         self._over = False
         self.malformed = False  # it ended because the engine broke the contract
         self._ended = self._loop.create_future()
@@ -237,7 +236,7 @@ class RouterLink:
         }
         if self._watch is not None and self._watch.unconfirmed and operation != "watch":
             message["seen"] = self._watch.sequence
-        return wire._text(message)
+        return router_wire._text(message)
 
     async def _room(self, urgent: bool, due: float, *, browse: bool) -> bool:
         """Wait until the engine would take one more; False if that is too late.
@@ -245,8 +244,8 @@ class RouterLink:
         It takes fewer requests for folders in a second than others.
         """
         pace = self._messages.pace
-        places = wire.MAX_IN_FLIGHT if urgent else _PLACES
-        messages = stream._MAX_MESSAGES if urgent else stream._PACE_MESSAGES
+        places = stream.MAX_IN_FLIGHT if urgent else _PLACES
+        messages = stream.MAX_MESSAGES if urgent else stream.PACE_MESSAGES
         while not self._over:
             free, delay = len(self._requests) < places, pace.browse_delay() if browse else pace.delay(messages)
             if free and delay <= 0:
@@ -349,7 +348,7 @@ class RouterLink:
 
     def _confirm_now(self, watch: _Watch) -> None:
         if watch.unconfirmed and watch is self._watch and self._send(
-            wire._text({"type": "watchAck", "sequence": watch.sequence}),
+            router_wire._text({"type": "watchAck", "sequence": watch.sequence}),
         ):
             watch.unconfirmed = 0
 
@@ -382,7 +381,7 @@ class RouterLink:
         except Again:
             self._reader.forget()
             return Refusal("resync_required")
-        wire._need(body["engineInstance"] == self.instance)
+        router_wire._need(body["engineInstance"] == self.instance)
         watch = self._watch = _Watch(self._reader, more=part.more)
         if self._unwanted:
             self._close_watch()
@@ -393,7 +392,7 @@ class RouterLink:
     def _close_watch(self) -> None:
         if self._watch is not None:
             self._watch = None
-            self._send(wire._text({"type": "watchClose"}))
+            self._send(router_wire._text({"type": "watchClose"}))
 
     # The end
 

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from . import _player_wire as wire
 from . import _router_wire as router_wire
 from ._router_wire import LISTS, Part
 
@@ -47,8 +46,8 @@ class Reader:
     def begin(self, body: object, received: float) -> Part:
         """Take the answer to a watch. The part says whether everything before it is gone."""
         router_wire._fields(body, "engineInstance", "sequence", "at", "right")
-        wire._need(
-            router_wire._is_id(body["engineInstance"]) and wire._is_int(body["sequence"], 0, 0)
+        router_wire._need(
+            router_wire._is_id(body["engineInstance"]) and router_wire._is_int(body["sequence"], 0, 0)
             and body["right"] in ("view", "control", "setup") and type(body.get("resumed", False)) is bool)
         resumed = body.get("resumed", False)
         if resumed:
@@ -69,14 +68,14 @@ class Reader:
     def _take(self, body: Mapping[str, object], received: float, *, anew: bool) -> Part:
         at, more = body["at"], body.get("more", False)
         changed, removed = body.get("changed", {}), body.get("removed", {})
-        wire._need(
+        router_wire._need(
             isinstance(at, str) and 0 < len(at) <= router_wire.CURSOR_LIMIT and type(more) is bool
             and isinstance(changed, dict) and isinstance(removed, dict))
         gone = {name: router_wire.ids(removed.get(name, [])) for name in LISTS}
         entries, arrived = {}, {}
         for name in LISTS:
             entries[name] = self._entries(name, changed.get(name, []), received, arrived)
-            wire._need(not entries[name].keys() & set(gone[name]))
+            router_wire._need(not entries[name].keys() & set(gone[name]))
         # First check everything, and only then keep any of it.
         shown = router_wire.lists(entries, lambda id: arrived.get(id, self._received.get(id, received)))
         for name in LISTS:
@@ -92,11 +91,11 @@ class Reader:
         return Part(shown, gone, more, anew)
 
     def _entries(self, name: str, value: object, received: float, arrived: dict[str, float]) -> dict[str, dict]:
-        wire._need(isinstance(value, list) and all(isinstance(one, dict) and router_wire._is_id(one.get("id")) for one in value))
+        router_wire._need(isinstance(value, list) and all(isinstance(one, dict) and router_wire._is_id(one.get("id")) for one in value))
         found = {}
         for entry in value:
             id, whole = entry["id"], entry.get("whole", False)
-            wire._need(id not in found and type(whole) is bool)
+            router_wire._need(id not in found and type(whole) is bool)
             if not whole and id not in self._raw[name]:
                 raise Again
             if whole and name in ("inputs", "outputs") and "state" not in _dict(entry.get("health", {})):
@@ -119,5 +118,5 @@ def _merged(old: dict, change: dict) -> dict:
 
 
 def _dict(value: object) -> dict:
-    wire._need(isinstance(value, dict))
+    router_wire._need(isinstance(value, dict))
     return value

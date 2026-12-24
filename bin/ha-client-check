@@ -198,10 +198,10 @@ from pathlib import Path
 # commit message. Both profiles run all of these.
 SUITES = (
     ("test_local_client.py", 27), ("test_core_lifecycle.py", 8),
-    ("test_router.py", 22), ("test_router_wire.py", 8), ("test_router_link.py", 23), ("test_router_rules.py", 4), ("test_router_stream.py", 62),
-    ("test_connection.py", 54), ("test_router_runtime.py", 22), ("test_room_player.py", 33), ("test_room_status.py", 7),
-    ("test_player_wire.py", 17), ("test_player_link.py", 96),
-    ("test_texts.py", 10),
+    ("test_router.py", 22), ("test_router_wire.py", 11), ("test_router_link.py", 24), ("test_router_rules.py", 4), ("test_router_stream.py", 62),
+    ("test_scenes_with_fake_engine.py", 6),
+    ("test_connection.py", 54), ("test_router_runtime.py", 22), ("test_room_player.py", 34), ("test_room_status.py", 7),
+    ("test_texts.py", 9),
     ("test_repairs.py", 52),
     ("test_storage.py", 72), ("test_config_flow.py", 58), ("test_end_to_end.py", 21),
     ("test_interruptions.py", 16), ("test_pairing_again.py", 9),
