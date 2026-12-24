@@ -721,6 +721,17 @@ impl Core {
                 }
             }
         }
+        // Another card of ours in the same network has told its addresses. For all others
+        // that ends ours, so tell them as well (section 10.2).
+        let host = self.host_name();
+        let own = self.addresses(link.card);
+        let from_other_card = |r: &Record| {
+            let ours_here = own.iter().any(|o| o.data == r.data);
+            r.flush && r.ttl > 0 && r.name == host && !ours_here && self.is_our_address(&r.data)
+        };
+        if records.iter().any(from_other_card) {
+            add(&mut ours, own);
+        }
         if !ours.is_empty() {
             self.answer_later(link, ours, Vec::new(), now);
         }

@@ -866,3 +866,97 @@ fn our_own_services_with_one_name_get_numbers() {
     let ports: std::collections::HashSet<_> = found.iter().map(|f| f.port).collect();
     assert_eq!((found.len(), ports.len()), (4, 4));
 }
+
+/// Two cards in one network hear each other. Others there must end up knowing both
+/// addresses, although each card tells only its own (sections 6.2 and 10.2).
+#[test]
+fn two_cards_in_one_network_do_not_hide_each_other() {
+    let mut ours = Core::new("a".into(), 5);
+    ours.set_places(vec![place(1, 1), place(2, 2)], 0, &mut Vec::new());
+    ours.advertise(service("x", 9), 0);
+    let mut other = core("b", 9, 6);
+    let browse = other.browse("_rtsp._tcp", None, 0);
+    let (mut now, mut messages) = (0, 0);
+    while let Some(at) = [ours.wake(), other.wake()].into_iter().flatten().min() {
+        now = now.max(at);
+        if now > 200_000 {
+            break;
+        }
+        let mut queue = Vec::new();
+        let mut out = Vec::new();
+        ours.poll(now, &mut out);
+        queue.extend(out.drain(..).map(|o| (true, o)));
+        other.poll(now, &mut out);
+        queue.extend(out.drain(..).map(|o| (false, o)));
+        while let Some((from_us, sent)) = queue.pop() {
+            messages += 1;
+            assert!(messages < 2_000, "our cards answer each other for ever");
+            let message = Message::read(&sent.message.write()).unwrap();
+            let last = if from_us { sent.link.card as u8 } else { 9 };
+            let source = neighbour(last, 5353);
+            let mut out = Vec::new();
+            for card in [1, 2] {
+                // A card does not hear itself here; on Linux it does, which changes nothing.
+                if !from_us || u32::from(last) != card {
+                    let link = Link { card, v6: false };
+                    ours.receive(link, source, message.clone(), now, &mut out);
+                }
+            }
+            queue.extend(out.drain(..).map(|o| (true, o)));
+            if from_us {
+                other.receive(LINK, source, message, now, &mut out);
+                queue.extend(out.drain(..).map(|o| (false, o)));
+            }
+        }
+    }
+    assert_eq!(
+        ours.advertised(1).as_deref(),
+        Some("x"),
+        "no conflict with ourselves"
+    );
+    let found = other.found(browse);
+    assert_eq!(found.len(), 1);
+    println!("messages {messages}, addresses {:?}", found[0].addresses);
+    assert_eq!(found[0].addresses.len(), 2);
+}
+
+/// The same, but one card misses what was asked: it hears the answer of the other one,
+/// which makes everybody forget its address, and tells it again.
+#[test]
+fn a_card_rescues_its_address_from_the_other_one() {
+    let mut ours = Core::new("a".into(), 5);
+    ours.set_places(vec![place(1, 1), place(2, 2)], 0, &mut Vec::new());
+    ours.advertise(service("x", 9), 0);
+    drain(&mut ours, 5_000);
+    let link = |card| Link { card, v6: false };
+    let mut out = Vec::new();
+    let query = ask(Name::new(["a", "local"]), wire::A);
+    ours.receive(link(1), neighbour(9, 5353), query, 10_000, &mut out);
+    assert_eq!(
+        (out.len(), ips(&records(&out))),
+        (1, vec![[192, 0, 2, 1].into()])
+    );
+    let answer = out.remove(0).message;
+    ours.receive(
+        link(2),
+        neighbour(1, 5353),
+        answer.clone(),
+        10_000,
+        &mut out,
+    );
+    out.extend(drain(&mut ours, 10_900));
+    assert_eq!((out.len(), out[0].link), (1, link(2)));
+    assert_eq!(ips(&records(&out)), [IpAddr::from([192, 0, 2, 2])]);
+    // The first card has just told its own, so this does not go on for ever.
+    let rescue = out.remove(0).message;
+    ours.receive(link(1), neighbour(2, 5353), rescue, 10_100, &mut out);
+    out.extend(drain(&mut ours, 60_000));
+    assert!(out.is_empty());
+    // A false one that repeats our address makes us say at most one message a second.
+    for i in 0..5_000 {
+        let from = neighbour(66, 5353);
+        ours.receive(link(2), from, answer.clone(), 60_000 + i, &mut out);
+        ours.poll(60_000 + i, &mut out);
+    }
+    assert!(out.len() <= 6, "{}", out.len());
+}
