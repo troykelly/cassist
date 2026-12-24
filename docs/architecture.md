@@ -17,17 +17,59 @@ identity, lifetime and state.
   input too, and is then silent or stopped as its protocol wants.
 - A **route** connects one input to one output, with its gain, channels and delay. One
   input can have many routes. Adding or removing one never restarts the input or
-  disturbs its other routes. Outputs that belong together share one timeline.
+  disturbs its other routes. Several inputs on one output are mixed. Outputs that
+  belong together share one timeline.
+
+**Not negotiable, in the owner's words:** "Everything in Cassist is a bus, so we only
+ever transcode, reencode etc etc once and only when/if needed. Cassist is meant to be a
+bulletproof, robust router. The outputs are always monotonic and never faulter." And:
+"busses can be mixed to create a new bus, cross faded, etc etc".
+
+- **Buses compose.** An input, a mix, a cross-fade and what an output takes are all
+  buses. Mixing or fading makes a new bus with an identity of its own. A graph that
+  would feed a bus into itself is refused.
+- **Work once, and only on demand.** One decode, conversion, mix or encode per
+  equivalent bus, shared by all that need it, and none if nobody does.
+- **An output is monotonic.** Its time never goes back and never restarts, whatever
+  its input does: change, seek, end, fail, come back.
+- **An output never falters.** Missing sound becomes silence or a fade in its own
+  time, not a stop. A fault in one input, route or device stays there. Test each of
+  these with a recording of the output, not only with states.
+- **An output reports how it is,** from its own evidence: reachable or not, in sync or
+  by how much not, losses, restarts, and since when. This stays local, for the user.
+- **What can still end an output:** a person, the device itself, or a standard that
+  forbids sending. Then only that output ends; its bus and the others go on.
 
 Say for each kind of input what happens while it has no route: an outside stream goes
 on without us, and a player either goes on or waits, as its owner chose. Do not decode
 or encode what nobody hears unless the input must keep its time.
 
-The API and the MCP server are the front door. Home Assistant, the Cassist app and AI
-agents use the same operations under the same authority. An MCP tool is a thin call of
+The front doors are the web interface, the API, the MCP server, Home Assistant and the
+Cassist app. The engine serves the web interface itself, on the LAN. All use the same
+operations under the same authority. An MCP tool is a thin call of
 the API, never a second way to change state. Today's session, which ties a queue to its
 targets, and the local player, which ties a player to one device, are older forms. New
 work follows this model.
+
+### The web interface's certificate
+
+The owner decided on HTTPS, ACME, DNS-01 by default and Cloudflare first. The rest is
+our design.
+
+Plain HTTP answers only with the way to HTTPS. At first the engine uses a certificate that
+it made itself. For a name of the user's own, it gets one by
+[ACME](https://www.rfc-editor.org/rfc/rfc8555), with the DNS-01 challenge by default:
+the engine needs no open port to the internet for it. Cloudflare is the first DNS
+provider, behind an interface that lets others be added. The token for the DNS
+provider stays in the engine and gets the narrowest rights that the provider offers.
+With Cloudflare that is editing the DNS of one whole zone, not of one record, so tell
+the user. Support a CNAME of `_acme-challenge` to [a separate
+zone](https://letsencrypt.org/docs/challenge-types/) too: the engine must follow it and
+write there, with a token for that zone only.
+
+A new certificate must not lock out paired devices: they trust the engine's own key from
+the pairing, not this certificate. If renewing fails, everything goes on, and the web
+interface says so in good time.
 
 ## One timeline, shared work
 
@@ -82,8 +124,9 @@ Measure physical outputs with a common capture clock and impulses at startup,
 steady state, after rejoin and under load. Publish protocol/device-specific skew
 limits, p50/p95/p99/max error, drift and recovery time before claiming support.
 Separate group-managed timing from independently controlled sinks. Do not double
-address group members. Test channel isolation. Refuse or explicitly suspend a
-stereo pair outside tolerance; never silently degrade. A receiver without a
+address group members. Test channel isolation. Refuse to start a
+stereo pair outside tolerance. If a playing pair leaves it, go on, correct it and
+show it as not synchronised; never silently degrade. A receiver without a
 measurable timing guarantee is not a verified synchronised endpoint.
 
 ## Broadcast input and output boundaries

@@ -1,5 +1,9 @@
 # Simulated player
 
+> **To be changed:** the [requirements](../docs/README.md#audio-mvp) want this mode hidden from
+> ordinary use, with the way to open it in the review instructions. Today it still stands on the
+> start screen for everybody, as described here.
+
 People without a player can try the app: **Connection > Try Cassist without a player > Start
 simulation**. It is there for everybody, also for the reviewers of Google Play. It needs no
 player, network, account or permission, and makes no sound.
