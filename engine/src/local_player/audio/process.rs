@@ -48,6 +48,9 @@ pub(super) const DECODER_TOKEN: u64 = 2;
 
 /// Per allocation. The index of a 40 hour M4B needs more than 256 MiB.
 const MAX_ALLOCATION: &str = "536870912";
+/// Decoded before the wanted place in an MP3 and thrown away. A frame can need data of
+/// frames before it. With 11 kHz, nine frames were needed, which last half a second.
+const MP3_RUN_IN_MS: u64 = 1_000;
 const REAP_LIMIT: Duration = Duration::from_secs(1);
 /// The same for a trial on a busy computer, where also ending takes its time.
 const TRIAL_REAP_LIMIT: Duration = Duration::from_secs(3);
@@ -176,9 +179,10 @@ fn command(program: &Path) -> Command {
 /// and the size of each single allocation are limited. Total memory is not.
 /// Cover art is a video stream; it is not decoded.
 ///
-/// Before the input, `-ss` seeks in the file. In a variable bit rate MP3 that
-/// lands far from the requested position, so for MP3 it comes after the input:
-/// `ffmpeg` then decodes from the start and discards.
+/// Before the input, `-ss` seeks in the file. In an MP3, `ffmpeg` then reads the header of
+/// every frame up to there, which is exact. Never add `-usetoc` or `-fflags +fastseek`:
+/// with the table or an estimate it lands minutes away. After the input, `-ss` decodes and
+/// discards: for MP3 the last second, so that the sound is whole from its first sample.
 pub(super) fn decoder_command(
     ffmpeg: &Path,
     file: &File,
@@ -403,15 +407,15 @@ fn with_decoder_arguments(
             "pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_alaw,pcm_mulaw",
         ),
     };
-    let seek = (position_ms > 0).then(|| {
-        let position = format!("{}.{:03}", position_ms / 1000, position_ms % 1000);
-        ["-ss".to_owned(), position]
-    });
-    let (input_seek, output_seek) = if format == Format::Mp3 {
-        (None, seek)
-    } else {
-        (seek, None)
+    let discarded_ms = match format {
+        Format::Mp3 => position_ms.min(MP3_RUN_IN_MS),
+        _ => 0,
     };
+    let seek = |ms: u64| {
+        let position = || format!("{}.{:03}", ms / 1000, ms % 1000);
+        (ms > 0).then(|| ["-ss".to_owned(), position()])
+    };
+    let (input_seek, output_seek) = (seek(position_ms - discarded_ms), seek(discarded_ms));
     command
         .stdin(Stdio::from(file.try_clone()?))
         .stdout(Stdio::piped())

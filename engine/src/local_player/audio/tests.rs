@@ -2762,12 +2762,14 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
         let decoded = whole.len() as u64 / 48;
         let close = stated.is_none_or(|stated| stated.abs_diff(decoded) <= 30);
         assert!(close, "{name}: {stated:?} {decoded}");
-        for position_ms in [1_000, 3_337, 7_001] {
+        for position_ms in [400, 1_000, 3_337, 7_001] {
             let start = position_ms as usize * 48;
             let tail = decode(position_ms);
             assert!(tail.len().abs_diff(whole.len() - start) <= 1, "{name}");
-            // A lossy decoder settles first. Being 1 ms off gives about 0.2.
-            let difference = (6_000..10_000)
+            // Being 1 ms off gives about 0.2. An MP3 is whole from its first sample on, and
+            // the other lossy decoder settles first.
+            let first = if format == Format::Mp3 { 0 } else { 6_000 };
+            let difference = (first..first + 4_000)
                 .map(|frame| (tail[frame] - whole[start + frame]).abs())
                 .sum::<f32>()
                 / 4_000.0;

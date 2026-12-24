@@ -683,6 +683,7 @@ fn lists_one_directory_safely() {
         "c.m4a",
         "d.aac",
         "e.wav",
+        "f.m4b",
         "notes.txt",
         "new\nline.flac",
         "escape\u{1b}[2J.flac",
@@ -705,7 +706,7 @@ fn lists_one_directory_safely() {
         fixture.client(&["list"]),
         (
             true,
-            "a.flac\nalbums/\nb.MP3\nc.m4a\nd.aac\ne.wav\n".to_owned(),
+            "a.flac\nalbums/\nb.MP3\nc.m4a\nd.aac\ne.wav\nf.m4b\n".to_owned(),
             "unsupported_names 7: left out, because a name is not UTF-8, is longer than 255 \
              bytes, or contains control or text-direction characters\n"
                 .to_owned()
@@ -836,6 +837,7 @@ fn ends_and_fails_tracks() {
         ("c.m4a", "mov"),
         ("d.AAC", "aac"),
         ("e.wav", "wav"),
+        ("f.M4B", "mov"),
     ] {
         fixture.track(name, "24000");
         let before = fixture.heard_frames();

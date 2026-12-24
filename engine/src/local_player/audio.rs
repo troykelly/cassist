@@ -124,7 +124,7 @@ impl Limits {
 pub(super) enum Format {
     Flac,
     Mp3,
-    /// MP4 family, including `.m4a`.
+    /// MP4 family: `.m4a` and `.m4b`.
     Mp4,
     /// Raw ADTS AAC.
     Aac,
