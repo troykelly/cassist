@@ -81,6 +81,22 @@ Everything on this page is a target, not a claim of implementation. See
 [development](development.md) for tools and sources, and [releases](releases.md)
 for versioning, deployment and publication rules.
 
+### Efficiency
+
+> **EFFICIENCY** every CPU cycle, byte, etc is worth saving if we can be more
+> efficient. No gain is really too small - it all adds up.
+
+The owner, 24 December 2026, word for word. In our words, and in this order:
+
+1. **Correct, never faltering and in sync.** A saving that risks this is none.
+2. **Efficient:** processor, wake-ups, memory, network, disk, battery and cloud
+   cost, in every part of Cassist. "Too small to matter" is no reason to refuse a
+   saving. "Makes the code hard to understand or to prove" can be one; write it down.
+
+The cheapest work is the work that is not done: do it once for all who need it, and
+nothing when nobody does. Every change [states its
+cost](architecture.md#reliability-and-cost-gate).
+
 ## Audio MVP
 
 - **Front doors: a web interface, the API, an MCP server, Home Assistant and the
