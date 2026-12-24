@@ -2,14 +2,15 @@
 const I = {
   rooms: 'M4 11 12 4l8 7v9H4zM9 20v-6h6v6', music: 'M9 18V5l11-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM20 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
   link: 'M4 6h3c6 0 4 12 10 12h3M4 18h3c2 0 3-1.200 3.800-3M14 9c.8-1.800 1.600-3 3-3h3', gear: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.500v5M9 14.500v5',
-  play: 'M8 5v14l11-7z', pause: 'M8 5v14M16 5v14', next: 'M6 5v14l9-7zM18 5v14', prev: 'M18 5v14l-9-7zM6 5v14', stop: 'M6 6h12v12H6z', plus: 'M12 5v14M5 12h14', check: 'M5 12.500 10 17.500 19 7', x: 'M6 6l12 12M18 6 6 18',
+  play: 'M8 5v14l11-7z', pause: 'M7 5h3v14H7zM14 5h3v14h-3z', next: 'M6 5v14l9-7zM17.500 5h1v14h-1z', prev: 'M18 5v14l-9-7zM5.500 5h1v14h-1z', stop: 'M6 6h12v12H6z', plus: 'M12 5v14M5 12h14', check: 'M5 12.500 10 17.500 19 7', x: 'M6 6l12 12M18 6 6 18',
   back: 'M14 6l-6 6 6 6', go: 'M10 6l6 6-6 6', vol: 'M4 9.500v5h3.500L12 19V5L7.500 9.500zM15.500 9a4 4 0 0 1 0 6M18 6.500a8 8 0 0 1 0 11', mute: 'M4 9.500v5h3.500L12 19V5L7.500 9.500zM16 9.500l5 5M21 9.500l-5 5',
   wait: 'M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zM12 7v5.500l3.500 2', warn: 'M12 4 2.800 20h18.400zM12 10v4.500M12 17.300v.2', off: 'M5 12a10 10 0 0 1 3-2M19 12a10 10 0 0 0-6-3M8.500 15.500a5 5 0 0 1 7 0M12 19v.1M4 4l16 16',
   live: 'M12 10.500a1.500 1.500 0 1 1 0 3 1.500 1.500 0 0 1 0-3zM8 16a5.500 5.500 0 0 1 0-8M16 8a5.500 5.500 0 0 1 0 8M5 19a10 10 0 0 1 0-14M19 5a10 10 0 0 1 0 14', mix: 'M4 6c7 0 5 6 11 6h5M4 18c7 0 5-6 11-6M17 9l3 3-3 3',
+  info: 'M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zM12 11v5.500M12 7.500v.1', move: 'M4 12h14M13 6.500l5.500 5.500-5.500 5.500',
   speaker: 'M6 3h12v18H6zM12 7v.1M12 11.500a3 3 0 1 1 0 6 3 3 0 0 1 0-6z', lock: 'M6 11h12v9H6zM8.500 11V8a3.500 3.500 0 0 1 7 0v3', search: 'M11 4a7 7 0 1 1 0 14 7 7 0 0 1 0-14zM16 16l4.500 4.500', group: 'M3 7h8v13H3zM13 4h8v16h-8zM7 14v.1M17 13v.1',
   work: 'M12 3a9 9 0 1 0 9 9', sound: 'M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4',
 };
-export const icon = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"${n === 'play' || n === 'stop' ? ' style="fill:currentColor"' : ''}><path d="${I[n]}"/></svg>`;
+export const icon = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"${['play', 'stop', 'pause', 'next', 'prev'].includes(n) ? ' style="fill:currentColor"' : ''}><path d="${I[n]}"/></svg>`;
 
 export const mark = `<svg viewBox="0 0 100 100" aria-hidden="true"><defs><clipPath id="mk"><circle cx="50" cy="50" r="50"/></clipPath></defs><g clip-path="url(#mk)"><path fill="#141b1f" d="M0 0h100v100H0z"/><circle cx="65.500" cy="25.500" r="10" fill="#f5bf80"/><g fill="none" stroke-width="5.300"><path stroke="#e0a45e" d="M-2 49c18 7 33 5 49-3s34-7 55 1"/><path stroke="#b5e3de" d="M0 66c22-4 40-3 58 0s28 3 44 0"/><path stroke="#80b3ae" d="M4 80c22-4 38-3 54 0s26 3 42 0"/></g></g></svg>`;
 

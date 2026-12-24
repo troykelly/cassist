@@ -44,6 +44,11 @@ const SETS = {
     ],
     routes: [route('p1', 'o1'), route('p1', 'o2'), route('p2', 'o4')],
   }),
+  names: () => ({
+    inputs: [inp('p1', 'Player', 'player', 'playing', { created: true, player: player('Früh am Morgen über den Dächern der schlafenden Stadt', 214, 81, 0, 'Das Kammerorchester der kleinen Straße') })], buses: [],
+    outputs: [out('o1', 'A very long name that somebody typed without thinking of a small screen', 'cast', 35), out('o2', 'Küche', 'cast', 48), out('o3', 'Büro', 'cast', 20), out('o4', '台所', 'cast', 30), out('o5', 'المطبخ', 'cast', 25)],
+    routes: [route('p1', 'o1'), route('p1', 'o2'), route('p1', 'o3')],
+  }),
   none: () => ({ inputs: [], buses: [], routes: [], outputs: [] }),
   studio: () => ({
     inputs: [
@@ -52,7 +57,7 @@ const SETS = {
       inp('i4', 'Outside line', 'st2110_30', 'waiting', { reason: 'input_lost', forMin: 2 }),
       inp('p1', 'Music bed', 'player', 'playing', { created: true, player: player('Tall Grass', 251, 96, 4, 'North Pier Trio') }),
     ],
-    buses: [{ id: 'b1', name: 'Music mix' }, { id: 'b2', name: 'Main programme' }],
+    buses: [{ id: 'b1', name: 'Music mix' }, { id: 'b2', name: 'Main programme' }, { id: 'b3', name: 'Evening music' }],
     outputs: [
       out('o1', 'Control room', 'aes67', 60), out('o2', 'Foyer left', 'aes67', 45), out('o3', 'Foyer right', 'aes67', 45),
       out('o4', 'Café', 'cast', 35), out('o5', 'Terrace', 'cast', 50, { sync: 'adjusting', syncMin: 18 }), out('o6', 'Green room', 'cast', 30),
@@ -62,14 +67,14 @@ const SETS = {
       out('o12', 'Archive feed', 'st2110_30', 100),
     ],
     routes: [
-      route('i1', 'b1', 0), route('p1', 'b1', -120), route('b1', 'b2', -30), route('i3', 'b2', 20),
+      route('i1', 'b1', 0), route('p1', 'b1', -120), route('p1', 'b3'), route('b1', 'b2', -30), route('i3', 'b2', 20),
       route('b2', 'o1'), route('b2', 'o2'), route('b2', 'o3'), route('b2', 'o8'),
       route('b1', 'o4'), route('b1', 'o5'), route('i4', 'o12'), route('i2', 'o7'),
     ],
   }),
 };
 
-export function createEngine(name = 'home', { still = false, full = false, joining = false } = {}) {
+export function createEngine(name = 'home', { still = false, full = false, joining = false, late = false } = {}) {
   const s = SETS[name] ? SETS[name]() : SETS.home();
   s.groups = GROUPS[name] ? GROUPS[name]() : [];
   let next = 100;
@@ -180,12 +185,14 @@ export function createEngine(name = 'home', { still = false, full = false, joini
     output('o2').sync = 'adjusting'; output('o2').syncMin = 2; Object.assign(output('o5'), { sync: 'joining', joined: Date.now() + 4000 }); s.routes.push(route('p1', 'o5'));
   }
 
+  if (late) { Object.assign(output('o2'), { sync: 'joining', joined: Date.now() - 9000, stuck: true }); }
+
   if (!still) setInterval(() => {
     for (const p of s.inputs) if (p.player && p.state === 'playing') p.player.pos = (p.player.pos + 1) % p.player.len;
     const now = Date.now();
     s.routes = s.routes.filter((r) => !(r.fade && r.fade.way === 'out' && r.fade.end <= now));
     for (const r of s.routes) if (r.fade && r.fade.end <= now) r.fade = null;
-    for (const o of s.outputs) if (o.sync === 'joining' && o.joined <= now) o.sync = 'in_sync';
+    for (const o of s.outputs) if (o.sync === 'joining' && !o.stuck && o.joined <= now) o.sync = 'in_sync';
     news();
   }, 1000);
 
