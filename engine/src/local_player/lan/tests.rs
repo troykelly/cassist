@@ -2369,3 +2369,39 @@ fn a_device_can_be_removed_when_every_place_is_taken() {
     assert_eq!(removals.len(), 1);
     assert!(removals[0].ends_with(", user ab12"), "{removals:?}");
 }
+
+/// The disk is full: a removal is not saved, then the service fails, and the next start can
+/// not save either. Nobody has to restart the player for that, which would forget who was
+/// removed.
+#[test]
+fn a_full_disk_at_a_new_start_locks_nobody_out_for_good() {
+    let home = Arc::new(Home::new());
+    block_on(async {
+        let lan = home.lan(home.passed(), QUICK);
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let gone = paired_device(&home, &lan, Permission::Setup).await;
+            let stays = paired_device(&home, &lan, Permission::Read).await;
+            let obstacle = home.path("pairings/controllers.json.tmp");
+            fs::create_dir(&obstacle).unwrap();
+            let id = lan.devices().ok().unwrap().pop().unwrap().id;
+            let removal = lan.remove_device(id, "ab12").await;
+            assert_eq!(removal, Ok(AccessRemoval::NotSaved));
+            service(&lan).fail_soon();
+            // The reason is shown meanwhile, and nobody gets in.
+            until_failed(&lan, SAVE_UNKNOWN).await;
+            assert!(turned_away(&home).await);
+            sleep(QUICK.longest_pause * 3).await;
+            fs::remove_dir(&obstacle).unwrap();
+            until_running(&lan).await;
+            assert_eq!(asked(&home, &gone).await, 401);
+            assert_eq!(asked(&home, &stays).await, 200);
+        })
+        .await;
+    });
+    assert_eq!(numbers_on_the_disk(&home), 1);
+}
+
+fn numbers_on_the_disk(home: &Home) -> usize {
+    home.stored().matches("\"number\":").count()
+}

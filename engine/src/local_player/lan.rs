@@ -92,6 +92,9 @@ pub(super) const NOT_FIRST: &str = "not_first_setup";
 const PAIRING_NOW: &str = "pairing_now";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
+const SAVE_UNKNOWN: &str = "pairing_save_unknown";
+const SAVE_FAILED: &str = "pairing_save_failed";
+const SAVE_NO_SPACE: &str = "pairing_save_no_space";
 
 /// Between two connections that are closed at once: under 32 a second.
 const TURN_AWAY_PAUSE: Duration = Duration::from_millis(32);
@@ -186,6 +189,11 @@ fn may_pass(category: &str) -> bool {
             | STORED_CLOCK_AHEAD
             | IDENTITY_IN_USE
             | STORE_IN_USE
+            // The first save of a start. The disk can have room again a minute later, and
+            // a restart by hand would forget whom this player has removed.
+            | SAVE_UNKNOWN
+            | SAVE_FAILED
+            | SAVE_NO_SPACE
     )
 }
 

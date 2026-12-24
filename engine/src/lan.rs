@@ -2266,7 +2266,7 @@ mod durable {
             }
 
             let mut disk = self.disk()?;
-            let (snapshot, prepared, stored, replaced) = {
+            let (snapshot, prepared, stored, replaced, removals) = {
                 let mut authority = self.lock_own(authority)?;
                 let now = clock()?;
                 authority.maintain(now)?;
@@ -2315,12 +2315,23 @@ mod durable {
                 snapshot.records.push(record);
                 snapshot.ever_paired = true;
                 authority.saving_pairing = true;
-                (snapshot, prepared, stored, replaced)
+                let removals = Arc::clone(&authority.removals);
+                (snapshot, prepared, stored, replaced, removals)
             };
             let result = snapshot.save(disk.as_mut());
 
             let id = prepared.id;
-            let mut locked = self.lock_own(authority)?;
+            let mut locked = match self.lock_own(authority) {
+                Ok(locked) => locked,
+                Err(error) => {
+                    // Something else broke meanwhile. Nobody gets this token, so the next
+                    // start must not list it.
+                    if !result.is_err_and(is_old) {
+                        removals.add(id);
+                    }
+                    return Err(error.into());
+                }
+            };
             snapshot.settle(&mut locked, result);
             // The lock is held until it is known who is paired.
             locked.saving_pairing = false;
