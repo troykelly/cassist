@@ -537,44 +537,73 @@ purpose, and wants an `Authorization` header, which a browser cannot set for a W
 also cannot check our pinned key. So the web interface needs its own way in, which must not weaken
 the others:
 
-1. **The engine serves the page itself,** from the same address as the API, over HTTPS. Port 80 only
-   sends browsers on to it, and never takes a code or a cookie. For the first set-up the engine
-   makes a certificate itself, and the browser warns; the page says so in plain words, and to look
-   for `https` before typing the code. Afterwards a real one comes by ACME, with DNS-01 by default
-   and Cloudflare first.
-2. **A code of its own kind.** `cassist-engine player pair --browser` shows 10 characters, as
-   `XXXXX-XXXXX`, from 32 that are hard to confuse. It lives 5 minutes, works once, and dies after 5
-   wrong tries by anybody. A new one ends the old one. The rights belong to the code: `control`, or
-   `view` with `--view-only`, or `setup` only if the owner asks for it with `--setup`. The very
+1. **The engine serves the page itself,** from the same address as the API, over HTTPS. For the
+   first set-up the engine makes a certificate itself, and the browser warns; the page says so in
+   plain words, and to look for `https` before typing the code. Afterwards a real one comes by ACME,
+   with DNS-01 by default and Cloudflare first. **Port 80 only sends browsers on,** and never takes
+   a code or a cookie: it answers `GET` and `HEAD` whose `Host` is one of our addresses with 307 to
+   `https://`, the entry of our own list, and `/`. Path and query are dropped, with
+   `Cache-Control: no-store`. Any other `Host` gets 400 without a link. Never 301 or 308, because
+   browsers keep those.
+2. **A code of its own kind.** `cassist-engine player pair --browser` shows 8 characters, as
+   `XXXX-XXXX`, from 32 that are hard to confuse. Case, spaces and the dash do not matter. It lives
+   5 minutes and works once. A new one ends the old one. **Wrong tries do not end it,** or any
+   device at home could block pairing; guessing is bounded by the listener: at most 32 connections a
+   second, with one try for each, and a test holds that. The rights belong to the code: `control`,
+   or `view` with `--view-only`, or `setup` only if the owner asks for it with `--setup`. The very
    first set-up uses `--first-setup`: also `setup`, but only if the engine has never had a pairing,
    otherwise `not_first_setup` and no code. Wrong, used and ended get the same answer. It is never
    in an address, a log or an error.
-3. **`POST /v1/browser/pair` with `{code, name}`** (a name of at most 128 bytes) makes a session: a
-   cookie `__Host-cassist` with 256 random bits, `Secure`, `HttpOnly`, `SameSite=Strict`, `Path=/`,
-   without `Domain`. The engine keeps only its hash. It is **a paired client like any other:** the
-   same list, the same rights, the same life, and removing it ends open connections at once. (Today
-   a pairing ends after a fixed 30 days; that it stays for 90 days after its last use is a change of
-   its own, on its way.) `POST /v1/browser/leave` ends the own one. `GET /v1/browser/session` says
-   only whether this browser is paired, and with which rights, and sets the cookie again. The page
-   calls it before each connection, so a page that stays open for months does not lose the cookie.
+3. **`POST /v1/browser/pair` with `{code, name, retryNonce}`** (a name of at most 128 bytes) makes a
+   session. The same code and nonce give the same session for 60 seconds, so a lost answer costs
+   nothing. The cookie: `__Host-cassist` with 256 random bits, `Secure`, `HttpOnly`,
+   `SameSite=Strict`, `Path=/`, `Max-Age=7776000`, without `Domain`. Its value never comes from the
+   browser and never changes during a session. The engine keeps only its hash. It is **a paired
+   client like any other:** the same list, the same rights, the same life, and removing it ends open
+   connections at once. (Today a pairing ends after a fixed 30 days; that it stays for 90 days after
+   its last use is a change of its own, on its way.) A browser with a valid session that pairs again
+   ends the old pairing in the same step.
+   - **`POST /v1/browser/session`** says whether this browser is paired and with which right, and
+     sets the cookie again. The page calls it before each connection, so a page that stays open for
+     months does not lose the cookie.
+   - **`POST /v1/browser/leave`** ends the own pairing, then answers, and always deletes the cookie.
 4. **The cookie is accepted only under `/v1/browser/`,** which has a WebSocket of its own,
    `/v1/browser/app`, with the same messages. Never at `/v1/app` or under `/v1/router/`. A request
-   with both `Cookie` and `Authorization` is refused.
-5. **Where a request comes from:** `Host` must be one of the engine's configured addresses that are
-   valid now. The WebSocket and every `POST` need an `Origin` that is exactly `https://` and that
-   address; missing, `null` or different is refused with 403. Browsers send no `Origin` when they
-   open a page or read from their own site, so a `GET` without one is taken only for the page and
-   its files, or with `Sec-Fetch-Site: same-origin`. No CORS headers.
-6. **The page** has a strict `Content-Security-Policy`: own files only, nothing inline,
-   `frame-ancestors 'none'`. Names from outside are shown as text, never as HTML. Artwork for the
-   page gets a path of its own later; it is not in this text.
+   with both `Cookie` and `Authorization` is refused. **That WebSocket has the sub-protocol
+   `cassist.router.v1` in place of the header `Cassist-Router`,** because a page cannot set headers,
+   and a parser of its own: extensions that a browser offers are ignored there. The way in for apps
+   stays as strict as it is, and a test holds that.
+5. **Where a request comes from** is checked in this order: `Host` is exactly one of our addresses
+   that are valid now, with its port; `Origin` is exactly `https://` and that `Host`; then the cookie
+   or the code. **Everything under `/v1/browser/` needs `Origin`.** Missing, `null`, another port or
+   doubled: 403, and nothing is done, also not to the code. The name of the cookie is compared
+   exactly, and twice in one request is refused; cookies of others are ignored, with up to 16 KiB of
+   headers. `OPTIONS` gets 403. No CORS headers. The page and its files are the same for everybody
+   and need nothing.
+6. **The page** is sent with `Content-Security-Policy: default-src 'none'; script-src 'self';
+   style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; worker-src 'none';
+   form-action 'none'; base-uri 'none'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`
+   and `Referrer-Policy: no-referrer`; it and everything under `/v1/browser/` with `Cache-Control:
+   no-store`. It sends with `fetch`, never with a form. Names from outside are shown as text, never
+   as HTML. No service worker. No HSTS, because that would take away the way past the warning.
+   Artwork gets a path of its own later; it is not in this text.
 
-What stays weak: a cookie does not know ports, so another HTTPS service on the same computer can get
-it if this browser visits it; a name used for Cassist alone makes that much less likely. At the
-first visit with the engine's own certificate, somebody who controls the home network could take the
-code.
+**What stays weak, said openly:**
 
-**Points 2 to 6 are a proposal. They need a security review of their own before anything is built.**
+- **With the engine's own certificate, somebody who controls the home network can take the code at
+  pairing, and the session at any later visit where the browser warns again;** Chrome warns again
+  after a week. No code is needed for that. Safe are a browser on the computer itself, and the
+  owner's own name with a real certificate. So the page offers that right after the first set-up, and
+  afterwards asks whether the browsers that were paired before should be removed.
+- **Every other HTTPS service at the same address, on any port, gets this cookie** when the browser
+  opens it, and can replace it. With the Home Assistant app that includes Home Assistant itself, if it
+  uses HTTPS. Its own requests to Cassist are refused, because their `Origin` is another port. A name
+  used for Cassist alone prevents it.
+- **Not known:** whether a WebSocket works on an iPhone with the engine's own certificate. Reports
+  say that it does not. To be tried before anything is promised there.
+
+The design had its security review (24 December 2026, by a model of the same vendor); its changes are
+in this text. The code needs a review of its own.
 
 **This way in is for browsers only.** The app and Home Assistant keep their pinned TLS and their
 `Authorization` header as they are, and the engine never accepts a cookie there, nor their token
@@ -605,8 +634,9 @@ and is left out for all others. Our apps show their own words for a `code` that 
   (`unknown_field`, with its name).
 - Casting **from** the phone by Android's own Cast dialog ("Cast to ...") is not in this text. The
   app keeps a place for it, and the session that builds Google Cast owns that part.
-- One header, `Cassist-Router: 1`, for everything. An engine that does not send it back is too old:
-  the client says that Cassist must be updated on the computer that plays, and keeps the pairing.
+- One header, `Cassist-Router: 1`, for everything except the WebSocket of a browser, which has a
+  sub-protocol for it. An engine that does not send it back is too old: the client says that Cassist
+  must be updated on the computer that plays, and keeps the pairing.
 - The app and Home Assistant use WebSocket only, as docs/ws-routing.md says. No fractions in
   numbers.
 
@@ -623,7 +653,8 @@ above. `messages` in operations.json has the form of each message, and the examp
   as a refusal without effect. **After `deadline_exceeded` or `unavailable` a change may still have
   been made:** ask.
 - `watchEvent`, `watchAck`, `watchClose` and `watchEnd` as section 11 says. One watch for each
-  connection, and one connection for each paired client; a browser may have 4, for several tabs.
+  connection, and one connection for each paired client; a browser may have 4, for several tabs. The
+  engine keeps places for apps and Home Assistant that browsers cannot take.
 - At most 4 requests are open at a time. One more place is only for `router.transport` with `action:
   "stop"`, by input or by output. A stop inside `apply` is an ordinary change.
 - **Over WebSocket, a request has at most 8 KiB, all of it; a longer one closes the connection**
