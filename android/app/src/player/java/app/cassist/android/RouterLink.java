@@ -27,7 +27,7 @@ import java.util.function.Supplier;
  *
  * <p>Built like {@link PlayerLink}, which goes when the screens of the router replace those of the player.
  */
-final class RouterLink {
+final class RouterLink implements RouterConnection {
     /** All calls come on the lane. */
     interface Events {
         /** The reader has taken a message of the watch. */
@@ -60,9 +60,9 @@ final class RouterLink {
     }
 
     /** As {@link Player.Opening}. */
-    record Opening(CompletableFuture<RouterLink> link, Runnable cancel) { }
+    record Opening(CompletableFuture<RouterConnection> link, Runnable cancel) { }
 
-    static final class Opener {
+    static final class Opener implements RouterConnection.Connector {
         private final LocalOrigin origin;
         private final String pin, bearer;
         private final Supplier<DirectLocalSession.Binding> binding;
@@ -83,8 +83,8 @@ final class RouterLink {
         }
 
         /** One attempt. Its future fails with {@link Player.NotConnected}. */
-        Opening open(RouterReader reader, Events events) {
-            var result = new CompletableFuture<RouterLink>();
+        @Override public Opening open(RouterReader reader, Events events) {
+            var result = new CompletableFuture<RouterConnection>();
             var network = binding.get();
             var socket = new WatchSocket(nanos);
             thread("Cassist router").newThread(() -> connect(socket, network, reader, events, result)).start();
@@ -92,7 +92,7 @@ final class RouterLink {
         }
 
         private void connect(WatchSocket socket, DirectLocalSession.Binding network, RouterReader reader, Events events,
-                             CompletableFuture<RouterLink> result) {
+                             CompletableFuture<RouterConnection> result) {
             Player.NotConnected failure;
             try {
                 if (network == null) throw new IOException("No home network");
@@ -185,13 +185,13 @@ final class RouterLink {
     }
 
     /** A new one after each start of the engine. */
-    String instance() { return instance; }
+    @Override public String instance() { return instance; }
 
     /**
      * Begins the watch, or begins it again where the reader can go on. With DONE the reader has taken the answer, whose
      * fields beside the lists, such as <code>right</code>, are in the reply.
      */
-    CompletableFuture<Reply> watch() {
+    @Override public CompletableFuture<Reply> watch() {
         if (requests.values().stream().anyMatch(one -> one.watch)) throw new IllegalStateException("A watch is being asked for");
         watching = Watching.IGNORED;
         return start("watch", reader.safe() == null ? Map.of() : Map.of("at", reader.safe()), new Request(true));
@@ -201,7 +201,7 @@ final class RouterLink {
      * One request. It never fails: every outcome is a reply. REFUSED with <code>rate_limited</code> comes also from here,
      * without a message, if all places are taken or too much was sent in the last second. A stop always goes.
      */
-    CompletableFuture<Reply> ask(String operation, Map<String, Object> body) {
+    @Override public CompletableFuture<Reply> ask(String operation, Map<String, Object> body) {
         boolean stop = operation.equals("transport") && "stop".equals(body.get("action"));
         if (!over && (requests.size() >= (stop ? PLACES + 1 : PLACES) || !stop && busy()))
             return CompletableFuture.completedFuture(new Reply(Outcome.REFUSED, null, new RouterWire.Refusal("rate_limited", -1, null, null, 1000)));
@@ -209,7 +209,7 @@ final class RouterLink {
     }
 
     /** For good. Completes when the engine has ended the connection too, or after 2 seconds. */
-    CompletableFuture<Void> close() {
+    @Override public CompletableFuture<Void> close() {
         if (closing != null) return closing;
         closing = new CompletableFuture<>();
         if (ended) closing.complete(null);

@@ -55,9 +55,9 @@ public final class RouterLinkTest {
         final LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
         final RouterReader reader = new RouterReader();
         volatile long ahead;
-        final CompletableFuture<RouterLink> opening;
+        final CompletableFuture<RouterConnection> opening;
         final SSLSocket tls;
-        RouterLink link;
+        RouterConnection link;
 
         Pair() throws Exception {
             server.setSoTimeout(PATIENCE_MS);
