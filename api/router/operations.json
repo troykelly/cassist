@@ -3247,6 +3247,12 @@
      "maximum": 60000,
      "description": "Left out: 5000; for router.changes 5000 more than its own timeoutMs."
     },
+    "sentMs": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991,
+     "description": "Milliseconds on this side since the greeting of this connection, taken when this message is sent. See section 9."
+    },
     "body": {
      "type": "object"
     },
@@ -3362,6 +3368,12 @@
      "type": "integer",
      "minimum": 0,
      "maximum": 4294967295
+    },
+    "sentMs": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991,
+     "description": "Milliseconds on this side since the greeting of this connection, taken when this message is sent. See section 9."
     }
    },
    "required": [
@@ -3480,6 +3492,10 @@
       "properties": {
        "paired": {
         "const": false
+       },
+       "leaving": {
+        "const": true,
+        "description": "It was paired and is out, but that is not on the disk yet: send leave again. Left out: no."
        }
       },
       "required": [
@@ -3522,7 +3538,7 @@
    ]
   },
   "leave": {
-   "description": "Ends the pairing of this browser.",
+   "description": "Ends the pairing of this browser. The cookie goes only with saved.",
    "request": {
     "type": "object",
     "properties": {},
@@ -3883,13 +3899,32 @@
      },
      "body": {
       "type": "object"
+     },
+     "tab": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])",
+      "description": "A random value that the page makes when it is loaded, and keeps only in memory."
+     },
+     "sentMs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Milliseconds in this page since the first line of the stream of this tab. See section 9."
      }
     },
     "required": [
      "op",
      "body"
     ],
-    "additionalProperties": false
+    "additionalProperties": false,
+    "dependentRequired": {
+     "tab": [
+      "sentMs"
+     ],
+     "sentMs": [
+      "tab"
+     ]
+    }
    },
    "answer": {
     "type": "object",
