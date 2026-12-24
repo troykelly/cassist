@@ -29,9 +29,11 @@ pub struct Netlink {
 pub enum Received {
     /// So many bytes of messages, for `messages`.
     Messages(usize),
-    /// Something was lost, or longer than the buffer. Whoever keeps a list must ask for all of
-    /// it again.
+    /// The kernel had to drop some. Whoever keeps a list must ask for all of it again.
     Lost,
+    /// Longer than the buffer, and gone. Asking again gives the same, so the caller must not
+    /// go on asking.
+    TooLong,
 }
 
 impl Netlink {
@@ -56,8 +58,11 @@ impl Netlink {
         (&self.file).write_all(question)
     }
 
-    /// 32 KiB are enough for every message of the kernel. Messages from other programs are
-    /// thrown away: one with the right to change the network could send them.
+    /// 32 KiB are enough, unless a question about interfaces has `IFLA_EXT_MASK`: with that,
+    /// the kernel also tells of each virtual function of a card, in one message of any length.
+    ///
+    /// Messages from other programs are thrown away. Only one with the right to change the
+    /// network can send them, and could keep this busy; it could also cut the network.
     pub fn receive(&self, into: &mut [u8]) -> io::Result<Received> {
         loop {
             // SAFETY: a plain C struct of integers, for which all zeroes is a value.
@@ -88,7 +93,7 @@ impl Netlink {
                 continue;
             }
             return Ok(if length > into.len() {
-                Received::Lost
+                Received::TooLong
             } else {
                 Received::Messages(length)
             });
@@ -107,6 +112,8 @@ impl AsFd for Netlink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Message<'a> {
     pub kind: u16,
+    /// With `NLM_F_DUMP_INTR` in a part of an answer, something changed while the kernel gave
+    /// it, so the whole may not fit together: ask again.
     pub flags: u16,
     /// Of the question that this answers.
     pub question: u32,
@@ -149,6 +156,7 @@ mod tests {
     use std::{
         io::Read,
         process::{Command, Stdio},
+        sync::{Mutex, MutexGuard, PoisonError},
         thread::sleep,
         time::{Duration, Instant},
     };
@@ -185,7 +193,7 @@ mod tests {
         let has = |body: &[u8], part: &[u8]| body.windows(part.len()).any(|some| some == part);
         loop {
             let Received::Messages(length) = receive(socket, &mut into) else {
-                continue;
+                panic!("what is waited for may be lost");
             };
             for message in messages(&into[..length]).map(Result::unwrap) {
                 assert!(forbidden.is_empty() || !has(message.body, forbidden));
@@ -194,6 +202,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Many changes fill the sockets of the other tests too, which then miss their own.
+    static CHANGES: Mutex<()> = Mutex::new(());
+
+    fn alone() -> MutexGuard<'static, ()> {
+        CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn ip(lines: &str) {
@@ -265,6 +280,7 @@ mod tests {
     #[test]
     #[ignore = "needs a network namespace with raw-a"]
     fn answers_and_changes_come_from_the_kernel() {
+        let _alone = alone();
         let socket = Netlink::open().unwrap();
         all_interfaces(&socket);
         ip("addr add 198.51.100.77/32 dev lo\naddr del 198.51.100.77/32 dev lo\n");
@@ -274,18 +290,20 @@ mod tests {
 
     #[test]
     #[ignore = "needs a network namespace with raw-a"]
-    fn a_message_longer_than_the_buffer_is_lost_and_not_short() {
+    fn a_message_longer_than_the_buffer_is_told_and_not_short() {
+        let _alone = alone();
         let socket = Netlink::open().unwrap();
         socket
             .ask(&message(libc::RTM_GETLINK, 7, &[0; 16]))
             .unwrap();
-        assert_eq!(receive(&socket, &mut [0; 100]), Received::Lost);
+        assert_eq!(receive(&socket, &mut [0; 100]), Received::TooLong);
         all_interfaces(&socket);
     }
 
     #[test]
     #[ignore = "needs a network namespace with raw-a"]
     fn lost_changes_are_told_and_asking_again_works() {
+        let _alone = alone();
         let socket = Netlink::open().unwrap();
         for way in ["add", "del"] {
             let lines = (0..3000).map(|n| {
@@ -302,6 +320,7 @@ mod tests {
     #[test]
     #[ignore = "needs a network namespace with raw-a, and the right to change it"]
     fn a_message_from_another_program_is_thrown_away() {
+        let _alone = alone();
         const MARK: &[u8] = b"not from the kernel";
         let socket = Netlink::open().unwrap();
         // The same without the check, to see that the message really comes this far.
