@@ -57,6 +57,9 @@ import proprietary SDK contents into open components.
   groups and identify Google Home as the platform that manages them. Do not
   treat external setup as a cassist automation task or simulate success with a
   local group, a dynamic route or separate playback on the member devices.
+- This is only about groups that are saved in Google Home. Cassist's
+  [own speaker groups](README.md#audio-mvp) are required: several outputs on one
+  bus. Always call them Cassist groups, so that nobody takes one for the other.
 - Keep #18 independent. Use only documented capabilities for existing targets;
   distinguish unknown or unavailable membership from an empty roster. Do not
   double-address a group and its members or infer timing from successful

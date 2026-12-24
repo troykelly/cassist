@@ -16,6 +16,6 @@ Use local Worker tests and Stripe test mode, never production as a fixture.
 Use the [Durable Objects WebSocket Hibernation API](../docs/ws-routing.md)
 for remote app connections. Reauthorise on wake and at every operation. Never
 depend on in-memory socket state, mirror LAN activity or route playback here.
-Use event-driven delivery instead of cloud polling wherever possible. No
+Use event-driven delivery. Never poll the cloud. No
 periodic wake, idle database refresh or gratuitous heartbeat. SSE is for
 appropriate non-app consumers only; never use it to keep a Durable Object awake.
