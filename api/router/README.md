@@ -556,11 +556,12 @@ the others:
    **Wrong tries do not end it,** or any device at home could block pairing; guessing is bounded: at
    most 32 tries a second, counted by itself for each of three groups: this computer, addresses
    where a paired device proved itself lately, and all others. So a guesser at home cannot use up
-   the tries of the owner's known devices. A test holds that. **Said openly: a new device, and after
-   a restart also a known one, can be kept out while somebody guesses.** A browser on the computer
-   Cassist runs on has its own tries. One more gets `rate_limited`, also with the right code;
-   nothing is done to the code, and the page tries again by itself. **Every 429 means that the code
-   was not used;** after a 503 it may have been, and the same code and nonce find out. The rights
+   the tries of the owner's known devices. Of these, one address has at most 4 a second. Tests hold
+   both. **Said openly: somebody at home with many addresses can keep out a new device while he
+   guesses, and after a restart also a known one.** A browser on the computer Cassist runs on has
+   its own tries. One more gets `rate_limited`, also with the right code; the engine does not look
+   at the code, and the page tries again by itself. **Every 429 means that the code was not used;**
+   after a 503 it may have been, and the same code and nonce find out. The rights
    belong to the code: `control`, or `view` with `--view-only`, or `setup` only if the owner asks
    for it with `--setup`. The very first set-up uses `--first-setup`: also `setup`, but only if the
    engine has never had a pairing, otherwise `not_first_setup` and no code. After a restore,
