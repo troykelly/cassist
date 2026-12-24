@@ -393,6 +393,8 @@ fn format_of(path: &str) -> Option<Format> {
         ("flac", Format::Flac),
         ("mp3", Format::Mp3),
         ("m4a", Format::Mp4),
+        // The same container. Audio books have this name.
+        ("m4b", Format::Mp4),
         ("aac", Format::Aac),
         ("wav", Format::Wav),
     ]
