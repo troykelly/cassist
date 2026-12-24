@@ -77,7 +77,7 @@ Pause, resume and seek keep it. After a folder ends, the two skip fields stay un
 `stop`.
 
 `list` prints one sorted entry per line, relative to the library root, with `/`
-after directories. It shows directories and `flac`, `mp3`, `m4a`, `aac` and `wav`
+after directories. It shows directories and `flac`, `mp3`, `m4a`, `m4b`, `aac` and `wav`
 files. One request reads one directory, examines at most 16,384 entries and prints
 at most 1,024. If either limit applies, it prints `list_truncated` on standard
 error. When the first limit applies, the entries shown are an arbitrary part of the
@@ -620,7 +620,7 @@ and a damaged file can state a wrong length.
 | --- | --- | --- |
 | `flac` | Sample count in STREAMINFO | The encoder left it out |
 | `wav` | Size of the audio data | The file is cut off, or was written without a size |
-| `m4a` | Length of the first audio track after edits | The file is fragmented, or its index is damaged |
+| `m4a`, `m4b` | Length of the first audio track after edits | The file is fragmented, or its index is damaged |
 | `mp3` | Frame count in a Xing or Info header, less the padding the encoder noted | There is no such header, or its size does not match the file |
 | `aac` | Nothing: raw ADTS states no length | Always |
 
@@ -794,7 +794,7 @@ without another app that does, it begins at the same place every time. Playing o
 always begins at the start of that file.
 
 Two things can go wrong with that place. A far position in a long MP3 file takes time to reach,
-because the file is decoded from its start. On a slow computer that can be too long, and the file
+because the file is read from its start. On slow storage that can be too long, and the file
 is then skipped: use `--from-start`, or play one file. And if the file with that place and all
 files after it are damaged, the files before it are not tried.
 
@@ -838,7 +838,7 @@ file's extension:
 | --- | --- |
 | `flac` | FLAC |
 | `mp3` | MP3 |
-| `m4a` | AAC, ALAC or MP3, in an MP4 container |
+| `m4a`, `m4b` | AAC, ALAC or MP3, in an MP4 container |
 | `aac` | AAC, as a raw ADTS stream |
 | `wav` | Little-endian PCM: unsigned 8-bit; signed 16-, 24- or 32-bit; 32- or 64-bit float; A-law; mu-law |
 
@@ -852,9 +852,19 @@ card clicks then has not been tried. Once the last audio of a track has been ren
 no longer holds it and the track ends.
 
 A seek past the end counts as a normal end of track: the state becomes `stopped`,
-not `failed`. A seek beyond 7 days is refused with `invalid_position`. Seeking in
-raw ADTS files is approximate. Seeking in MP3 decodes from the start to land on
-the right audio, so far seeks in very long files start after a silence.
+not `failed`. So does a seek in an MP3, more than one second in, to a place after which nothing can be decoded. A seek beyond 7 days is refused with `invalid_position`. Seeking in
+raw ADTS files is approximate. Seeking in MP3 reads the file from its start to find
+the right audio, without decoding it, so far seeks in very long files start after a
+silence on slow storage.
+
+Compared sample by sample with a decoder of the whole file, `ffmpeg` 6.1 and 7.1 give the same
+sound after such a seek, or begin at most one sample apart, in synthetic files with tags, false
+frame headers, joined parts and changing bit rates. Where the sample rate changes within a file,
+the place was right to within a tenth of a millisecond with 7.1. A synthetic MP3 without a stated
+bit rate ("free format") from its start on hardly played at all, with or without a seek.
+With 5.1, a seek landed at the same places as with 7.1, at 20 places in two synthetic files, of which
+one changes its sample rate and one turns to free format in the middle. Behind such a change, a full
+decode with 5.1 was silent at some places where the seek gave sound.
 
 Raw `hw:` devices are refused with `unsupported_device`: they do not convert, and
 may play at the wrong speed. Use `default` or `plughw:`. Other names that bypass
@@ -879,7 +889,7 @@ or that the system has no thread to spare. The other commands still work.
   needed, the file fails with `decoder_failed`. In a folder, only a first stall
   before any audio skips the file; otherwise the queue ends: see
   [Folders](#folders). The first audio after a seek may take 30 seconds, except that
-  a seek to 0 has the ordinary 15 second limit. MP3 is decoded from the start to
+  a seek to 0 has the ordinary 15 second limit. MP3 is read from the start to
   find the position, so it gets a further twentieth of the position, up to 5 minutes
   in total. Until then the output is silent: before `aplay` gets
   its first sound, the player sends it nothing at all unless it is paused, so that this sound
