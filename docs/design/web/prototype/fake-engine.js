@@ -21,6 +21,7 @@ const route = (from, to, gain = 0, mute = false) => ({ from, to, gain, mute, fad
 
 const GROUPS = {
   home: () => [{ id: 'g1', name: 'Downstairs', outputs: ['o1', 'o2'] }],
+  two: () => GROUPS.home(),
   studio: () => [{ id: 'g1', name: 'Foyer', outputs: ['o2', 'o3'] }, { id: 'g2', name: 'Public areas', outputs: ['o2', 'o3', 'o4', 'o5'] }],
 };
 
@@ -49,6 +50,19 @@ const SETS = {
     outputs: [out('o1', 'A very long name that somebody typed without thinking of a small screen', 'cast', 35), out('o2', 'Küche', 'cast', 48), out('o3', 'Büro', 'cast', 20), out('o4', '台所', 'cast', 30), out('o5', 'المطبخ', 'cast', 25)],
     routes: [route('p1', 'o1'), route('p1', 'o2'), route('p1', 'o3')],
   }),
+  two: () => { const s = SETS.home(); s.routes.push(route('p1', 'o5', -120), route('i1', 'o5')); return s; },   // two sounds in one room
+  crowded: () => {   // a studio on a full day: 12 sounds, 5 mixes, 24 places
+    const n = (l, f) => l.map((x, k) => f(x, k + 1));
+    return {
+      inputs: [...n(['Studio A', 'Studio B', 'Studio C', 'Mobile desk', 'Church hall', 'Town hall', 'Sports ground', 'Announcer', 'Weather line'], (x, k) => inp(`i${k}`, x, ['aes67', 'ravenna', 'st2110_30', 'webrtc'][k % 4], k === 6 ? 'waiting' : 'playing', k === 6 ? { reason: 'input_lost', forMin: 7 } : {})),
+        inp('p1', 'Music bed', 'player', 'playing', { created: true, player: player('Tall Grass', 251, 96, 4, 'North Pier Trio') }), inp('p2', 'Night music', 'player', 'playing', { created: true, player: player('Harbour Lights', 199, 20, 5, 'Quentin Ash') }), inp('i10', 'Door bell', 'vban')],
+      buses: n(['Music mix', 'Main programme', 'Evening music', 'Speech only', 'Outdoor'], (x, k) => ({ id: `b${k}`, name: x })),
+      outputs: n(['Control room', 'Foyer left', 'Foyer right', 'Café', 'Terrace', 'Green room', 'Stage monitors', 'Web stream', 'Meeting room', 'Workshop', 'Loading dock', 'Archive feed', 'Hall north', 'Hall south', 'Balcony', 'Library', 'Garden', 'Car park', 'Office 1', 'Office 2', 'Kitchen', 'Corridor', 'Radio link', 'Night archive'],
+        (x, k) => out(`o${k}`, x, k % 3 ? 'cast' : 'aes67', 40, k === 11 ? { available: false, reason: 'not_found', forMin: 5 } : k === 19 ? { available: false, reason: 'in_use' } : k === 5 ? { sync: 'adjusting', syncMin: 18 } : {})),
+      routes: [['i1', 'b1'], ['p1', 'b1'], ['b1', 'b2'], ['i8', 'b2'], ['p2', 'b3'], ['i8', 'b4'], ['i9', 'b4'], ['b4', 'b5'], ['p1', 'b5'], ['b2', 'o1'], ['b2', 'o2'], ['b2', 'o3'], ['b2', 'o8'], ['b1', 'o4'], ['b1', 'o5'], ['i2', 'o7'], ['i6', 'o12'],
+        ['b5', 'o15'], ['b5', 'o17'], ['b5', 'o18'], ['b4', 'o22'], ['i3', 'o13'], ['i3', 'o14'], ['i4', 'o23'], ['i7', 'o24'], ['p2', 'o21']].map(([a, b]) => route(a, b)),
+    };
+  },
   none: () => ({ inputs: [], buses: [], routes: [], outputs: [] }),
   studio: () => ({
     inputs: [
@@ -74,7 +88,7 @@ const SETS = {
   }),
 };
 
-export function createEngine(name = 'home', { still = false, full = false, joining = false, late = false } = {}) {
+export function createEngine(name = 'home', { still = false, full = false, fault = '' } = {}) {
   const s = SETS[name] ? SETS[name]() : SETS.home();
   s.groups = GROUPS[name] ? GROUPS[name]() : [];
   let next = 100;
@@ -108,7 +122,7 @@ export function createEngine(name = 'home', { still = false, full = false, joini
           case 'createBus': id = `n${next++}`; s.buses.push({ id, name: c.name }); break;
           case 'remove':
             s.inputs = s.inputs.filter((x) => x.id !== c.id); s.buses = s.buses.filter((x) => x.id !== c.id);
-            s.routes = s.routes.filter((r) => r.from !== c.id && r.to !== c.id); break;
+            s.groups = s.groups.filter((x) => x.id !== c.id); s.routes = s.routes.filter((r) => r.from !== c.id && r.to !== c.id); break;
           case 'route': {
             const f = real(c.from), t = real(c.to);
             if (full && !find(f, t)) throw refuse('no_capacity');
@@ -119,7 +133,7 @@ export function createEngine(name = 'home', { still = false, full = false, joini
             const old = find(f, t);
             if (old) Object.assign(old, c.gain != null && { gain: c.gain }, c.mute != null && { mute: c.mute });
             else {
-              if (output(t) && from(f).some((r) => output(r.to)) && output(t).sync === 'in_sync') {
+              if (output(t)?.available && from(f).some((r) => output(r.to)) && output(t).sync === 'in_sync') {
                 output(t).sync = 'joining'; output(t).joined = Date.now() + 4000;
               }
               s.routes.push(route(f, t, c.gain ?? 0, c.mute ?? false));
@@ -154,6 +168,7 @@ export function createEngine(name = 'home', { still = false, full = false, joini
             const p = s.inputs.find((x) => x.id === real(c.input));
             if (c.op === 'play') load(p, c.play.id);
             if (c.op === 'previous') p.player.pos = 0;
+            if (c.op === 'stop') p.state = 'stopped';
             if (c.op === 'pause') p.state = 'paused';
             if (c.op === 'resume') p.state = 'playing';
             if (c.op === 'seek') p.player.pos = c.pos;
@@ -164,7 +179,17 @@ export function createEngine(name = 'home', { still = false, full = false, joini
             break;
           }
           case 'setVolume': output(c.output).volume = c.volume; break;
-          case 'setGroup': s.groups.find((g) => g.id === c.group).outputs = c.outputs; break;
+          case 'setGroup': {   // a room that comes in gets what all others share; one that is taken out loses exactly that
+            const g = s.groups.find((x) => x.id === c.group); if (c.name) g.name = c.name; if (!c.outputs) break;
+            const old = g.outputs, all = [...new Set(s.routes.filter((r) => old.includes(r.to)).map((r) => r.from))].filter((f) => old.every((o) => find(f, o)));
+            for (const o of old) if (!c.outputs.includes(o)) s.routes = s.routes.filter((r) => !(r.to === o && all.includes(r.from)));
+            for (const o of c.outputs) if (!old.includes(o) && all.length) { s.routes = s.routes.filter((r) => r.to !== o); all.forEach((f) => s.routes.push(route(f, o))); }
+            g.outputs = c.outputs; break;
+          }
+          case 'stopFade': for (const r of into(c.to)) if (r.fade) {   // both sounds stay at the level of this moment
+            const left = Math.max(0.001, (r.fade.end - Date.now()) / r.fade.ms), part = r.fade.way === 'out' ? left : 1 - left;
+            r.gain = Math.max(-600, Math.round((r.gain + 200 * Math.log10(Math.max(part, 0.001))) / 10) * 10); r.fade = null;
+          } break;
           case 'createGroup': id = `n${next++}`; s.groups.push({ id, name: c.name, outputs: c.outputs }); break;
           case 'rename': source(c.id).name = c.name; break;
         }
@@ -181,11 +206,17 @@ export function createEngine(name = 'home', { still = false, full = false, joini
     return { accepted: true, results };
   }
 
-  if (joining) {   // a picture of three rooms on their way
+  if (fault === 'joining') {   // a picture of three rooms on their way
     output('o2').sync = 'adjusting'; output('o2').syncMin = 2; Object.assign(output('o5'), { sync: 'joining', joined: Date.now() + 4000 }); s.routes.push(route('p1', 'o5'));
   }
 
-  if (late) { Object.assign(output('o2'), { sync: 'joining', joined: Date.now() - 9000, stuck: true }); }
+  if (fault === 'gone') { s.routes.push(route('p1', 'o6')); find('p1', 'o6').lost = true; }
+  if (fault === 'waiting') { s.routes = s.routes.filter((r) => r.from !== 'p2'); s.routes.push(route('p2', 'o6')); source('p2').reason = 'no_output'; }
+  if (fault === 'restart') {
+    for (const p of s.inputs) if (p.player) p.state = 'stopped';
+    s.routes.push(route('i1', 'o5')); Object.assign(output('o5'), { available: false, reason: 'not_taken' });
+  }
+  if (fault === 'late') { Object.assign(output('o2'), { sync: 'joining', joined: Date.now() - 9000, stuck: true }); }
 
   if (!still) setInterval(() => {
     for (const p of s.inputs) if (p.player && p.state === 'playing') p.player.pos = (p.player.pos + 1) % p.player.len;
