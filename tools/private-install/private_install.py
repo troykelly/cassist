@@ -866,7 +866,12 @@ class Installer:
     poll_seconds = 1.0
     health_seconds = 75.0  # On a busy computer, the player can take up to 33 until it answers.
     stable_seconds = 10.0
-    lan_seconds = 45.0  # After the first healthy answer, for the pairings, the port and the limits of ffmpeg.
+    # For network control, once the player has been healthy for stable_seconds. Its look at other programs and its
+    # first trial of ffmpeg's limits are over by then. If that trial was too slow, the player waits 1 second and
+    # repeats it for up to 60, and may then take 20 to open the pairings and the port. It does all that from its
+    # first healthy answer on, so 10 of it have passed: 1 + 60 + 20 - 10 = 71, and 4 in reserve.
+    # Not covered: a second repeat, and a track that is being opened meanwhile, which the player lets go first.
+    lan_seconds = 75.0
     status_seconds = 20.0  # The player's own client gives up after 18.
     music_seconds = 20.0  # A disk that sleeps needs up to about ten to wake up.
     build_seconds = 6 * 3600
