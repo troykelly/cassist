@@ -19,19 +19,19 @@ row's rules and the shared gates that apply to it. A failure blocks Audio MVP.
 
 | Item / tracking | In | Out |
 | --- | --- | --- |
-| Google Cast ([out](https://github.com/troykelly/cassist/issues/18), [receiver](https://github.com/troykelly/cassist/issues/19); in: issue to be opened) | CAST-RX: be found by an independent sender, accept its session and play it as a source | CAST-TX: find a real device, start the cast from the engine and keep one continuous programme |
+| Google Cast ([in](https://github.com/troykelly/cassist/issues/355), [out](https://github.com/troykelly/cassist/issues/18), [receiver](https://github.com/troykelly/cassist/issues/19)) | CAST-RX: be found by an independent sender, accept its session and play it as a source | CAST-TX: find a real device, start the cast from the engine and keep one continuous programme |
 | [AES67](https://github.com/troykelly/cassist/issues/75) | A67-RX: ingest SDP, join and render timed PCM | A67-TX: publish usable SDP and pace PCM to peer |
 | [RAVENNA](https://github.com/troykelly/cassist/issues/76) | RAV-RX: discover native source, obtain session and play | RAV-TX: advertise native stream, serve description and sustain peer subscription |
 | [SMPTE ST 2110-30](https://github.com/troykelly/cassist/issues/77) | S30-RX: activate described PCM essence and align channels | S30-TX: expose and send aligned PCM essence |
 | [SMPTE ST 2110-31](https://github.com/troykelly/cassist/issues/77) | S31-RX: recover AES3 pairs and block boundaries intact | S31-TX: packetise intact pairs and verify reconstructed peer AES3 |
 | [AVB/TSN](https://github.com/troykelly/cassist/issues/78) | AVB-RX: connect as listener and present reserved stream | AVB-TX: register as talker and deliver reserved stream |
 | [Milan](https://github.com/troykelly/cassist/issues/78) | MIL-RX: controlled Milan listener with media-clock recovery | MIL-TX: controlled Milan talker with media-clock distribution |
-| NMOS IS-04 / IS-05 (issue to be opened) | NMOS-RX: an independent controller finds and connects our senders and receivers | NMOS-TX: we find and connect independent senders and receivers |
-| JACK / NetJACK2 (issue to be opened) | JACK-RX: independent JACK clients and a NetJACK2 peer play into the engine | JACK-TX: the engine plays into independent clients and a NetJACK2 peer |
-| WebRTC (issue to be opened) | WRTC-RX: an independent sender becomes a source | WRTC-TX: an independent receiver plays a programme |
+| [NMOS IS-04 / IS-05](https://github.com/troykelly/cassist/issues/356) | NMOS-RX: an independent controller finds and connects our senders and receivers | NMOS-TX: we find and connect independent senders and receivers |
+| [JACK / NetJACK2](https://github.com/troykelly/cassist/issues/357) | JACK-RX: independent JACK clients and a NetJACK2 peer play into the engine | JACK-TX: the engine plays into independent clients and a NetJACK2 peer |
+| [WebRTC](https://github.com/troykelly/cassist/issues/358) | WRTC-RX: an independent sender becomes a source | WRTC-TX: an independent receiver plays a programme |
 | [RTP / RTSP](https://github.com/troykelly/cassist/issues/17) | RTP-RX: play an independent RTP stream and an RTSP server's session | RTP-TX: send RTP and serve RTSP to an independent player |
-| VBAN (issue to be opened) | VBAN-RX: play an independent sender's stream | VBAN-TX: send to an independent receiver |
-| OSC (issue to be opened) | OSC-RX: an independent program controls the engine | OSC-TX: the engine reports to and controls an independent program |
+| [VBAN](https://github.com/troykelly/cassist/issues/359) | VBAN-RX: play an independent sender's stream | VBAN-TX: send to an independent receiver |
+| [OSC](https://github.com/troykelly/cassist/issues/360) | OSC-RX: an independent program controls the engine | OSC-TX: the engine reports to and controls an independent program |
 
 ## Profile rules for both directions
 
@@ -107,6 +107,10 @@ These minimum product cases do not replace normative requirements:
   Redundancy is optional. For each implemented or advertised redundant mode,
   verify path isolation, failover and restoration. Base AVB success is not Milan.
 
+**AVB/TSN and Milan, for now without hardware:** both are to be built, and tested against
+independent software only. That does not pass their gates. They stay open, and every text
+says "not proven with real devices", until such devices are there.
+
 ## Shared timing, admission and failure gates
 
 1. [Clock qualification](https://github.com/troykelly/cassist/issues/74):
@@ -127,11 +131,14 @@ These minimum product cases do not replace normative requirements:
 3. Expose acquiring, locked, degraded, lost and requalifying states per route.
    Predeclare numeric lock, freshness, holdover and recovery bounds. No live
    start before lock and preroll. Bound reordering; count late, missing and
-   duplicate packets. Mark PCM gaps as silence without playback credit; flag
-   invalid AES3 intervals and suspend rather than fabricate transparent data.
+   duplicate packets. Mark PCM gaps as silence without playback credit; mark
+   invalid AES3 intervals as invalid and never fabricate transparent data; the
+   output goes on, and is suspended only where the standard forbids sending.
    On stale timing, grandmaster change or excessive error invalidate queued
-   mappings, withdraw sync status and suspend affected delivery. Require fresh
-   lock, admission and preroll at the current programme head before resuming.
+   mappings and withdraw sync status. The output [does not falter](architecture.md#router-inputs-outputs-and-routes):
+   it goes on in the engine's own time, marked as not synchronised. Suspend delivery
+   only where the profile forbids sending without its clock. Require fresh lock,
+   admission and preroll at the current programme head before claiming sync again.
    Never rewind the programme or stall other routes.
 
 ## Platform and evidence gates
