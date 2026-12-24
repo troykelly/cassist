@@ -195,6 +195,9 @@ pub(super) struct Pairings {
     /// Tests set this, as they cannot change the clock.
     #[cfg(test)]
     pretend_unfit: std::sync::atomic::AtomicBool,
+    /// How long the thread of a pairing goes on after its result is known.
+    #[cfg(test)]
+    stays: Mutex<Duration>,
 }
 
 /// Called with the regular maintenance. Requests are refused while the
@@ -317,7 +320,12 @@ fn start_or_join(
         .saves
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    saves.retain(|save| save.strong_count() > 0);
+    // One that has ended goes away a moment later. Nobody may join it any more: its result
+    // is not that of a new try.
+    saves.retain(|save| {
+        let save = save.upgrade();
+        save.is_some_and(|save| save.result.borrow().is_none())
+    });
     let grant = request.grant.expose().as_bytes();
     let same = |save: &Arc<Save>| bool::from(save.request.grant.expose().as_bytes().ct_eq(grant));
     if let Some(save) = saves.iter().filter_map(Weak::upgrade).find(same) {
@@ -347,6 +355,8 @@ fn start_or_join(
         let redeemed = redeemed.map(drop);
         pairings.note_pairing(redeemed);
         save.result.send_replace(Some(redeemed));
+        #[cfg(test)]
+        thread::sleep(*pairings.stays.lock().unwrap());
     })?;
     saves.push(entry);
     Ok(result)
@@ -861,6 +871,8 @@ fn open(
         early: Notify::new(),
         #[cfg(test)]
         pretend_unfit: false.into(),
+        #[cfg(test)]
+        stays: Mutex::default(),
     });
     Ok(Arc::new(state))
 }

@@ -1824,3 +1824,56 @@ fn a_429_never_hides_that_the_code_was_used() {
     settled(&service);
     assert_eq!(status(&enter()), 200);
 }
+
+/// The thread of a pairing that has failed lives a moment longer than its result. A new
+/// try in that moment is a new one, and is not told of the old failure.
+#[test]
+fn a_new_try_never_gets_the_result_of_one_that_has_ended() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    *pairings(&service).stays.lock().unwrap() = Duration::from_millis(200);
+    // The old thread still holds its slot, so it can be too much for a moment. That is true.
+    let again = |ask: &dyn Fn() -> String| loop {
+        let answer = ask();
+        if status(&answer) != 429 {
+            break answer;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let grant = player(&service);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    fs::remove_dir(&blocker).unwrap();
+    let answer = again(&|| redeem_grant(&service, &grant, 1));
+    assert_eq!(status(&answer), 201, "{answer}");
+
+    *pairings(&service).stays.lock().unwrap() = Duration::ZERO;
+    for _ in 1..crate::lan::MAX_PAIRINGS {
+        settled(&service);
+        pair(&service, &player(&service));
+    }
+    settled(&service);
+    *pairings(&service).stays.lock().unwrap() = Duration::from_millis(200);
+    let code = service.issue_browser_code(Permission::Control, false);
+    let code = code.ok().unwrap().code;
+    let host = service.address;
+    let enter = || {
+        let nonce = URL_SAFE_NO_PAD.encode([1; 32]);
+        let code: &str = &code;
+        let body = serde_json::json!({"code": code, "retryNonce": nonce}).to_string();
+        let length = body.len();
+        exchange(
+            &service,
+            &format!(
+                "POST /v1/browser/pair HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+                 Content-Length: {length}\r\n\r\n{body}"
+            ),
+        )
+    };
+    assert_eq!(status(&enter()), 409, "every place is taken");
+    assert!(service.revoke_grant(grant.id).unwrap());
+    let answer = again(&enter);
+    assert_eq!(status(&answer), 200, "{answer}");
+}
