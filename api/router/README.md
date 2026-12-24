@@ -64,12 +64,13 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
   computer cannot do more, and nothing that runs is ended for it. For now, a sound has at most 8
   channels; more is refused, not cut.
 - **`health`** of an input or output: `{state, forMs, message}`. `state` is `ok` or an open word
-  such as `gaps`, `clock_unsteady`, `unreachable`; `message` is a fixed sentence for that word, such
-  as "This speaker loses sound again and again. Check its Wi-Fi.", never with a name or address.
-  `reason` says why something does not play; `health` says what is wrong although it may play.
-  **`unknown`, if a kind can measure nothing, such as plain multicast; a client never shows that as
-  good.** An output that nobody uses is `unknown` too, unless it was measured. More on request:
-  `details` in section 3.
+  such as `gaps`, `clock_unsteady`, `unreachable`, or `engine_late` if the computer itself does not
+  have the sound ready in time, which goes before `gaps`, so that nobody blames the Wi-Fi; `message`
+  is a fixed sentence for that word, such as "This speaker loses sound again and again. Check its
+  Wi-Fi.", never with a name or address. `reason` says why something does not play; `health` says
+  what is wrong although it may play. **`unknown`, if a kind can measure nothing, such as plain
+  multicast; a client never shows that as good.** An output that nobody uses is `unknown` too,
+  unless it was measured. More on request: `details` in section 3.
 - **Open words,** with those known today under `words` in operations.json (`[a-z][a-z0-9_]{0,63}`)
   in `kind`, `state`, `connection`, `reason`, `sync`, `can` and `code`. A client shows a general
   text for one that it does not know.
@@ -186,18 +187,19 @@ state before the list.
   gain of that moment. In a crossfade it stops both sides, each at its gain of that moment, and the
   old route stays. A client sends it with `expect`: the end of a fade changes the `revision`, so a
   stop that comes too late gets `stale`, and does not make a sound that has faded to silence loud
-  again.
+  again. If somebody only changed another route there, and the fade still runs, it sends the stop
+  again with the new `revision`. For a group, `expect` names its outputs.
   - **If one side of a crossfade ends in another way,** because it is taken off or gets a `gain` of
     its own, the other goes on alone: `in` to its target, `out` back to its gain from before.
-  - A `fade` with `gain` on a muted route begins in silence and ends the mute. Meanwhile, `gain` is
-  that of the moment when the message was made. Curves: `linear` (left out: for `fade`) and
-  `equal_power` (for `crossfade`). **A crossfade never fades into silence:** without `ifLate`, or
-  with `adjust`, the old sound goes on, and the fade begins when the new one is in sync. If that
-  never happens, because an address fails or a sender is missing, the old sound stays, and the route
-  of `in` shows the reason. A client shows that, and does not wait for an end. What else plays there
-  stays, so a crossfade is never `output_busy`. A `fade` with `gain` and `mute: true` ends silent,
-  and that gain counts when it is heard again. A player that comes in starts only if the list says
-  so (`transport`).
+  - A `fade` with `gain` on a muted route begins in silence and ends the mute.
+  - Meanwhile, `gain` is that of the moment when the message was made. Curves: `linear` (left out:
+    for `fade`) and `equal_power` (for `crossfade`). **A crossfade never fades into silence:**
+    without `ifLate`, or with `adjust`, the old sound goes on, and the fade begins when the new one
+    is in sync. If that never happens, because an address fails or a sender is missing, the old
+    sound stays, and the route of `in` shows the reason. A client shows that, and does not wait for
+    an end. What else plays there stays, so a crossfade is never `output_busy`. A `fade` with `gain`
+    and `mute: true` ends silent, and that gain counts when it is heard again. A player that comes
+    in starts only if the list says so (`transport`).
 - **Every change of gain, mute or route is a short ramp,** also without `fade`. No client has to
   avoid a click.
 - **Several clients:** `expect: {ID: REVISION}` for the outputs, buses and groups that a client has
@@ -222,20 +224,23 @@ state before the list.
     two exceptions. A device that was lost while it played, and comes back (section 5). And a device
     that was **missing** (`unreachable`) when a **live input or a bus** was sent to it: that sound
     starts by itself when the device is back and free, once there is something to hear. A `url`
-    counts as live here, but only for 12 hours after the person's action; after that it waits for
-    one, so that no radio starts days later in a room that had lost its power. While its only device
-    is missing, it is neither fetched nor decoded, and then starts fresh. A paused player in a bus
-    stays paused. A player waits for `play` if its only device was missing; if it plays elsewhere,
-    it joins as in section 5. An `announcement` never starts late. If another app uses the device,
-    from the start or meanwhile, nothing starts by itself, also not when that app has ended: the
-    route stays with `other_app` until a person acts.
+    counts as live here, but only for 12 hours after the person's action (in an automation: after
+    the first try); after that it waits for one, so that no radio starts days later in a room that
+    had lost its power. Meanwhile it is `playing`, whatever its `whenUnheard` says, and is not
+    removed if it is temporary; its route is `waiting` with `unreachable`, and it is neither fetched
+    nor decoded; then it starts fresh. After the 12 hours it is `paused` with `no_output`, or
+    removed if it is temporary. In a bus the same 12 hours count for it, and none for the bus. A
+    paused player in a bus stays paused. A player waits for `play` if its only device was missing;
+    if it plays elsewhere, it joins as in section 5. An `announcement` never starts late. If another
+    app uses the device, from the start or meanwhile, nothing starts by itself, also not when that
+    app has ended: the route stays with `other_app` until a person acts.
   - **Every `route`, `setRoutes`, `playHere`, and `transport` with `play` or `resume` looks again
     whether the devices are free now,** also if the route exists already, and connects if so
     (`changed: true`). That is how a person starts a route that waits. `play` and `resume` do it for
     all routes of the player, also those through a bus; if it has routes, but none of its devices
     can be had, they are refused with `output_in_use` or `output_unavailable`, so nobody waits for a
-    sound that cannot come. A player without any route is accepted, and is then `paused` with
-    `no_output`.
+    sound that cannot come. **Only a `url` whose devices are merely missing is accepted,** and waits
+    as above. A player without any route is accepted, and is then `paused` with `no_output`.
   - **If a book must first be copied,** the device is taken when the sound begins, not at the tap:
     for at most 15 minutes, the person's `play` covers that. If the device is not free then, the
     player is `paused` with `no_output`, nothing is taken, and the route shows why.
@@ -251,6 +256,34 @@ state before the list.
   `resume`), `pause`, `resume`, `next`, `previous`, `stop`, `seek`, `repeat`, `shuffle`,
   `cancel_preparing`. A live input cannot be stopped or paused; Stop in one room ends its route to
   that room.
+  - **`pause` and `stop` by room:** they take `output` (an output or a group) in place of `input`,
+    for an automation or a remote that means a room. The engine works out what is there and carries
+    it out in one step, after the commands that it accepted before. So a request never reaches a
+    player that has been replaced a moment ago. For several players: all or none.
+
+    | Routed to the room, also through buses | `stop`: silence in that room | `pause` |
+    | --- | --- | --- |
+    | A player or a `url` | stops, in all its rooms | pauses, in all its rooms |
+    | A live input | loses its route to this output; elsewhere it goes on | goes on, with the warning `live_goes_on` |
+    | A created bus | loses its route to this output; elsewhere it goes on | the bus itself does nothing; what goes into it counts, each by its own row |
+    | An announcement, also one that is still fetched | ends there, with its `duck`; it ends altogether if this was its last room | goes on, without a warning |
+    | The `out` side of a crossfade there | that route ends at once, and nothing goes back to an earlier gain; its player is not stopped | nothing |
+    | A plain `fade` on the route to this output, not on one into a bus | the fade ends, and the row of its input counts; the route of a player gets the louder end of the fade once the player is silent, so that the next music is not nearly silent | the fade goes on, and the row of its input counts |
+    | What waits, joins or has no sender yet | the same as if it were heard, so it does not start later | the same |
+    | A `play` or `playHere` for it that still waits | is dropped, also one for a group with this room; never one from the same list | is held, and ends paused at its place; a copy becomes `held` |
+    | Nothing, only what is stopped already, or for `pause` an empty bus | `changed: false` | `changed: false` |
+
+    A muted route counts too, so a pause never depends on a volume. **`pause` is `unsupported` only
+    if a live input reaches the room, directly or through buses, and no player does,** also no
+    paused one: nobody shall believe that the room is silent. An input or a bus as `output`, by `id`
+    or `ref`, is `not_found`. If the members of a Google speaker group are known, what goes to the
+    group counts for each member, and the other way round; for live sound, a bus and an
+    announcement, `stop` in one member then ends the route to the group, so all its rooms are
+    silent, with the warning `whole_group`, and a client says so. If they are not known, and such a
+    group plays now, but is not itself the `output`: the warning `may_still_play`. An answer has one
+    warning; `may_still_play` goes before the others.
+  - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
+    becomes `held`.
 - `output`: `percent` (volume of an output or a group), or `correctionMs`. Outside
   `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
@@ -275,7 +308,8 @@ state before the list.
   55): `{from, at, changed: {inputs, buses, outputs, groups, routes}, removed: {the same}}`. Without
   news, only the same `at`. `resync: true`: read `state` again. It comes too after a restart, or if
   the news is more than 64 KiB. The engine keeps nothing for it: several calls at a time, each with
-  its own `at`, are fine.
+  its own `at`, are fine. **With `timeoutMs` 0 it answers at once,** with only `at` if there is no
+  news. That is for a single look, not for asking again and again.
 - **`browse`:** the library in pages, with the rules of today: one root, entries `{id, kind, title,
   lasting}`. `lasting` says whether the `id` may be stored.
 - **The answer of `apply`:** `{changed, results: [{changed, id, warning}]}`, one result for each
@@ -335,8 +369,9 @@ state before the list.
 - **One transport command at a time for each input,** and one volume for each output. The next ones
   wait in order, at most 4, then `rate_limited`. **A `stop` is always taken: it also drops every
   `play` for this input that still waits,** for example for slow storage, also one from an `apply`.
-  If that one has no answer yet, it gets `cancelled`. A `stop` in an `apply` does the same when the
-  list takes effect.
+  If that one has no answer yet, it gets `cancelled`. **Commands for one input are carried out in
+  the order in which the engine accepted them,** whoever sent them. A `stop` in an `apply` does the
+  same when the list takes effect.
 
 ## 4. The aim for outputs
 
@@ -404,14 +439,15 @@ longer *lead*). The design:
   - If it was the only one that was heard, 10 seconds pass first. If it is back by then, the sound
     goes on. If not, the player is `paused` with `no_output` at the place that was last **heard**,
     and goes on only when somebody presses play. A live input comes back by itself with the device,
-    if that is free.
+    if that is free, and so does a `url`, for 12 hours from when the device was lost.
   - This holds only for a route that was heard, and until the sound ends, somebody stops, pauses or
     changes it, or the engine restarts. If another app takes the device meanwhile, the route waits
     with `other_app`, and does not come back by itself.
 - A live input that stops sending is `waiting`. Its sound comes back by itself with the sender, once
   its clock is locked.
 - **Temporary inputs** go when they have ended, 60 seconds after they failed (so that their client
-  can read why), or when for 10 minutes nobody has started or heard them.
+  can read why), or when for 10 minutes nobody has started or heard them, except a `url` that waits
+  for its device (section 2).
 - **An `announcement`** is a file or URL that is always temporary; route it with `ifBusy: mix`.
   There is no speech from text in the engine. It has at most 20 MiB and 5 minutes of sound, 20
   seconds to begin, and counts as ended after 3 seconds without data from its sender; silence in it
@@ -441,8 +477,9 @@ longer *lead*). The design:
   - `setup`: `rename` of outputs and established inputs, `leadMs` of established inputs,
     `correctionMs`, and the hosts at home that a URL may name.
   - **`right` in the answers of `state` and `watch`** says which of the three this client has, so
-    that it shows no button that would only be refused. If the owner changes it, the engine ends the
-    connection, and the client learns the new one when it begins again.
+    that it shows no button that would only be refused. `setup` includes `control`, and `control`
+    includes `view`. If the owner changes it, the engine ends the connection, and `changes` answers
+    `resync`; the client learns the new one when it begins again.
   - A pairing from before this API keeps what it has: reading becomes `view`, controlling becomes
     `control`. The release that brings this tells the owner what `view` now shows. None gets
     `setup`.
@@ -461,7 +498,7 @@ longer *lead*). The design:
     lookup in between. Only if none is left, it is `host_not_allowed`. The same for each redirect,
     at most 5, never from `https` to `http`, and for every address in a playlist. The engine sends
     no token there.
-  - What fails after `accepted` becomes the `reason` of the input: `host_not_allowed` only if an
+  - What fails after the answer becomes the `reason` of the input: `host_not_allowed` only if an
     address was the cause, otherwise `unreachable`, `timed_out`, `not_found`, `too_large` or
     `not_playable`. Where a refused redirect led is in `details`, as host and port, only for the
     client that made the input and with `setup`.
@@ -497,7 +534,8 @@ longer *lead*). The design:
 - `outputs` at each pairing: `"all"` or a list. The field is there from the start, and always
   `"all"` for now.
 - **`log`:** `{at, time, client, clientName, operation, changes: [{kind, id, from, to}]}`, newest
-  first, about 500. Ids only. With `view`.
+  first, about 500. Ids only. A `stop` or `pause` by room has one entry for each player and each
+  route that it touched. With `view`.
 
 **Browsers do not work today.** The engine refuses every request with `Origin` or `Cookie` on
 purpose, and wants an `Authorization` header, which a browser cannot set for a WebSocket. A browser
@@ -556,7 +594,7 @@ are **fixed sentences for each code**, in plain English: "This output already pl
 "Send ifBusy: replace to play this instead, or mix to add it." **Never a name, title, address or
 secret in them:** those come from outside, and an AI could read them as an order. `current` has the
 routes to it and its revision now. `retryAfterMs` has a number for `rate_limited` and `unavailable`,
-and is null for all others. Our apps show their own words for a `code` that they know.
+and is left out for all others. Our apps show their own words for a `code` that they know.
 
 ## 8. One source for all clients
 
@@ -591,8 +629,8 @@ above. `messages` in operations.json has the form of each message, and the examp
   been made:** ask.
 - `watchEvent`, `watchAck`, `watchClose` and `watchEnd` as section 11 says. One watch for each
   connection, and one connection for each paired client; a browser may have 4, for several tabs.
-- At most 4 requests are open at a time. One more place is only for `router.transport` with
-  `action: "stop"`. A stop inside `apply` is an ordinary change.
+- At most 4 requests are open at a time. One more place is only for `router.transport` with `action:
+  "stop"`, by input or by output. A stop inside `apply` is an ordinary change.
 - **Over WebSocket, a request has at most 8 KiB, all of it; a longer one closes the connection**
   with 1009, so a client counts first. Over HTTP it gets `too_large`. The older limit of 4 KiB for
   the body does not hold here. With ids of 22 characters, 80 routes fit, and a group of 200 outputs;

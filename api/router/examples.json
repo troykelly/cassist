@@ -46,7 +46,8 @@
  "changes": {
   "request": {
    "valid": [
-    {"note": "Wait for news", "body": {"at": "0f3c-1", "timeoutMs": 25000}}
+    {"note": "Wait for news", "body": {"at": "0f3c-1", "timeoutMs": 25000}},
+    {"note": "Only what is new now", "body": {"at": "0f3c-1", "timeoutMs": 0}}
    ],
    "invalid": [
     {"note": "Since when?", "rule": "schema", "body": {}},
@@ -130,7 +131,7 @@
   },
   "answer": {
    "valid": [
-    {"note": "A speaker that loses sound", "body": {"id": "out-kitchen", "health": {"state": "gaps", "forMs": 60000, "message": "This speaker loses sound again and again. Check its Wi-Fi."}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 4800}], "events": [{"event": "volume", "listener": null, "reason": null, "value": 400, "time": 1000}], "refused": null}},
+    {"note": "A speaker that loses sound", "body": {"id": "out-kitchen", "health": {"state": "gaps", "forMs": 60000, "message": "This speaker loses sound again and again. Check its Wi-Fi."}, "counters": [{"key": "frames_lost", "label": "Lost frames", "value": 4800}], "events": [{"event": "volume_percent", "listener": null, "reason": null, "value": 40, "time": 1000}], "refused": null}},
     {"note": "A redirect led to an address that is not allowed", "body": {"id": "in-bell", "health": {"state": "unknown", "forMs": null, "message": null}, "counters": [], "events": [], "refused": {"host": "other.example.invalid", "port": 8000}}}
    ],
    "invalid": [
@@ -175,7 +176,8 @@
     {"note": "A short pause everywhere is allowed", "body": {"changes": [{"kind": "route", "from": "in-aes67-1", "to": "out-bath", "ifLate": "gap"}]}},
     {"note": "Rather not than late", "body": {"changes": [{"kind": "crossfade", "to": "out-kitchen", "out": "in-player-1", "in": "in-aes67-1", "ms": 10000, "ifLate": "refuse"}]}},
     {"note": "End one and begin another, in order", "body": {"changes": [{"kind": "unroute", "from": "in-player-1", "to": "out-kitchen"}, {"kind": "route", "from": "in-aes67-1", "to": "out-kitchen"}]}},
-    {"note": "Stop copying the book", "body": {"changes": [{"kind": "transport", "input": "in-player-1", "action": "cancel_preparing"}]}}
+    {"note": "Stop copying the book", "body": {"changes": [{"kind": "transport", "input": "in-player-1", "action": "cancel_preparing"}]}},
+    {"note": "Silence here, and then something else", "body": {"changes": [{"kind": "transport", "output": "out-kitchen", "action": "stop"}, {"kind": "route", "from": "in-aes67-1", "to": "out-kitchen", "ifBusy": "replace"}]}}
    ],
    "invalid": [
     {"note": "Nothing to change", "rule": "schema", "body": {"changes": []}},
@@ -200,7 +202,8 @@
     {"note": "A user name in the address", "rule": "credentials", "body": {"changes": [{"kind": "playHere", "output": "out-kitchen", "source": {"url": "https://somebody@radio.example.invalid/"}}]}},
     {"note": "Only an announcement makes others quieter", "rule": "schema", "body": {"changes": [{"kind": "createInput", "inputKind": "player", "name": "Synthetic player", "duck": {"gain": -150}}]}},
     {"note": "Quieter, not louder", "rule": "schema", "body": {"changes": [{"kind": "createInput", "inputKind": "announcement", "name": "Synthetic bell", "source": {"id": "t-1"}, "duck": {"gain": 10}}]}},
-    {"note": "Which start of the engine?", "rule": "schema", "body": {"changes": [{"kind": "unroute", "route": "rt-1"}], "requestId": "req-1"}}
+    {"note": "Which start of the engine?", "rule": "schema", "body": {"changes": [{"kind": "unroute", "route": "rt-1"}], "requestId": "req-1"}},
+    {"note": "A room cannot play by itself", "rule": "schema", "body": {"changes": [{"kind": "transport", "output": "out-kitchen", "action": "play"}]}}
    ]
   },
   "answer": {
@@ -226,19 +229,26 @@
     {"note": "Shuffle", "body": {"input": "in-player-1", "on": true, "action": "shuffle"}},
     {"note": "Play", "body": {"input": "in-player-1", "action": "play", "source": {"id": "t-1"}}},
     {"note": "Play goes on with what is there", "body": {"input": "in-player-1", "action": "play"}},
-    {"note": "Stop copying", "body": {"input": "in-player-1", "action": "cancel_preparing"}}
+    {"note": "Stop copying", "body": {"input": "in-player-1", "action": "cancel_preparing"}},
+    {"note": "The doorbell pauses a room", "body": {"output": "out-kitchen", "action": "pause", "requestId": "req-1", "engineInstance": "engine-1"}},
+    {"note": "Silence in a group", "body": {"output": "grp-1", "action": "stop"}}
    ],
    "invalid": [
     {"note": "Seek in which track?", "rule": "schema", "body": {"input": "in-player-1", "positionMs": 60000, "action": "seek"}},
     {"note": "A pause has no position", "rule": "schema", "body": {"input": "in-player-1", "positionMs": 1, "action": "pause"}},
-    {"note": "A command names an input", "rule": "schema", "body": {"output": "out-kitchen", "action": "pause"}},
-    {"note": "No capitals in a word", "rule": "schema", "body": {"input": "in-player-1", "action": "cancelPreparing"}}
+    {"note": "No capitals in a word", "rule": "schema", "body": {"input": "in-player-1", "action": "cancelPreparing"}},
+    {"note": "A room cannot skip", "rule": "schema", "body": {"output": "out-kitchen", "action": "next"}},
+    {"note": "A player or a room, not both", "rule": "schema", "body": {"input": "in-player-1", "output": "out-kitchen", "action": "pause"}},
+    {"note": "Pause what?", "rule": "schema", "body": {"action": "pause"}}
    ]
   },
   "answer": {
    "valid": [
     {"note": "Taken, not yet heard", "body": {}},
-    {"note": "It was paused already", "body": {"changed": false}}
+    {"note": "It was paused already", "body": {"changed": false}},
+    {"note": "The music pauses, the studio line goes on", "body": {"warning": {"code": "live_goes_on", "message": "Live sound cannot be paused, and is still heard there."}}},
+    {"note": "The room stops, but an unknown speaker group plays", "body": {"warning": {"code": "may_still_play", "message": "A speaker group whose members are not known is playing. If this room is in it, it may still play."}}},
+    {"note": "The studio line ends in all speakers of the Google group", "body": {"warning": {"code": "whole_group", "message": "All speakers of this Google group are silent now."}}}
    ],
    "invalid": []
   }
