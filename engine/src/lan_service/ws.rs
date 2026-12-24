@@ -57,10 +57,11 @@ const MAX_RESULT_BODY: usize = 64 * 1024;
 const FRAME_TIME: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
 const SEND_TIME: Duration = Duration::from_secs(2);
-/// Four player devices, each with a second connection while it pairs again: that
-/// makes it a new controller, and the old one can still be connected. One more
-/// is kept free of watches, see `player::watch`.
-pub(super) const MAX_SOCKETS: usize = 9;
+/// One for each device that can be paired, as each has at most one, and one more that a
+/// watch never holds. So nobody who is paired is refused for want of a place.
+pub(super) const MAX_SOCKETS: usize = 33;
+#[cfg(target_os = "linux")]
+const _: () = assert!(MAX_SOCKETS > crate::lan::MAX_PAIRINGS);
 const ACK_TIME: Duration = Duration::from_secs(10);
 /// How long a player client may take to show that it is still there, once its
 /// controller has asked for another connection.
@@ -322,12 +323,33 @@ impl Handshake {
 
 #[derive(Default)]
 pub(super) struct Registry(
-    Mutex<[Option<Entry>; MAX_SOCKETS]>,
+    Mutex<Entries>,
     Identifiers<PlayerEntry>,
     std::sync::Arc<Controllers>,
     std::sync::Arc<Watches>,
     #[cfg(test)] std::sync::atomic::AtomicUsize,
 );
+struct Entries([Option<Entry>; MAX_SOCKETS]);
+
+impl Default for Entries {
+    fn default() -> Self {
+        Self([const { None }; MAX_SOCKETS])
+    }
+}
+
+impl std::ops::Deref for Entries {
+    type Target = [Option<Entry>];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Entries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 struct Entry {
     controller: ControllerId,
     revision: u64,

@@ -201,7 +201,7 @@ service stays off. Local playback does not need it.
 
 One control thread and one current-thread reactor run off the render path.
 
-Nine app sockets are possible. Connections that have proved nothing yet do not count among
+33 app sockets are possible: one for each of the 32 devices that can be paired, and one more. Connections that have proved nothing yet do not count among
 them, and have places of their own, so sockets never keep a pairing out:
 
 - 64 for the network, and 8 for this computer, which others cannot take. Every connection is
@@ -216,6 +216,10 @@ them, and have places of their own, so sockets never keep a pairing out:
 A place is never a right. **Known limits:** many addresses that send slow requests can fill the
 64 places for 5 seconds each; then new connections are closed. Nobody is known after a restart. Accepting itself has no
 limit, so a very fast flood costs CPU; that is not measured.
+
+**Memory, measured on ARM64 in a debug build with both ends in one process,** so each figure is
+too high for the engine alone: 178 KB for an idle app socket, 15 KB for a silent connection. In
+all: 5.9 MB for 33 app sockets, 1.1 MB for 72 places. Kernel buffers are not in it.
 
 After failures of accept, at most 32 attempts are made in any rolling second. Transport errors/timeouts are possible without an HTTP
 reply. There is no unbounded application accept queue. A five-second monotonic
@@ -290,12 +294,12 @@ expiry, revocation, disconnect or backpressure, treat the outcome as unknown.
 Nine sockets globally and one per controller can be upgraded, with one active
 request per socket, or four with the player extension. That is enough for four player devices that each pair again,
 which makes each a new controller while its old one can still be connected, and one
-more. At most eight sockets can have a watch, of sessions or of the player, because
+more. At most 32 sockets can have a watch, of sessions or of the player, because
 only a socket with a watch may stay silent. So a silent client cannot hold the last
 place for more than a minute. This limit of the service is below the 64 watches of the
 protocol. A further `session.watch` or `localplayer.watch` gets `rate_limited`. A
-controller whose watch ends keeps its seat for 5 seconds. Sockets start no threads. With the player extension, nine take at most
-4.5 MiB for payloads, without TLS and kernel buffers. No requests wait for capacity. Sockets without active
+controller whose watch ends keeps its seat for 5 seconds. Sockets start no threads. With the player extension, 33 take at most
+16.5 MiB for payloads, without TLS and kernel buffers. No requests wait for capacity. Sockets without active
 watches close after 60 seconds without application traffic. This is not a reconnect trigger: clients
 must not add background reconnects, polling, or keepalive workarounds. The only
 exception is for a client that negotiated `Cassist-Local-Player: 1` and had a live
@@ -332,8 +336,8 @@ TLS record storage or kernel socket buffers.
 ### Player controllers
 
 The engine keeps opaque identifiers for each
-player controller in memory: at most 4,096 and 2 MiB of names for each of nine
-controllers, and 12 MiB for all, with an allowance of 400 bytes for each identifier.
+player controller in memory: at most 4,096 and 2 MiB of names for each of 33
+controllers, and 36 MiB for all, with an allowance of 400 bytes for each identifier.
 Four controllers with full tables need about that much. If it is not enough,
 controllers without a connection lose theirs first. Then the longest unused go, but no
 controller goes below 1 MiB this way, and the longest folder list needs less. They survive a reconnect, and end with a revocation, an expiry, a

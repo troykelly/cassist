@@ -720,11 +720,12 @@ fn a_player_offer_turns_on_keepalive_below_tls() {
 
 #[test]
 fn a_socket_protects_the_identifiers_of_its_controller_until_it_closes() {
+    const ALL: usize = ws::MAX_SOCKETS;
     let service = service();
     let state = &service.state;
     let identifiers = state.app.identifiers();
-    let pairs: Vec<_> = (64..74)
-        .map(|nonce| pair_with(&service, nonce, AccessList::for_local_player()).1)
+    let pairs: Vec<_> = (0..=ALL as u8)
+        .map(|nonce| pair_with(&service, 64 + nonce, AccessList::for_local_player()).1)
         .collect();
     let issue = |n: usize| {
         let item = player::Entry::new("synthetic", None);
@@ -737,17 +738,17 @@ fn a_socket_protects_the_identifiers_of_its_controller_until_it_closes() {
             .resolve(pairs[n].controller_id, FIRST, id)
             .is_some()
     };
-    let ids: Vec<_> = (0..9).map(issue).collect();
+    let ids: Vec<_> = (0..ALL).map(issue).collect();
     let bearer = Secret::parse(pairs[0].access_token.expose()).unwrap();
     let socket = ws::Admission::new(state, bearer, false, false, false).unwrap();
 
     // The first is the longest unused, but connected. So the second has to go.
-    let tenth = issue(9);
+    let last = issue(ALL);
     assert!(known(0, ids[0]));
     assert!(!known(1, ids[1]));
 
     drop(socket);
-    assert!((2..9).all(|n| known(n, ids[n])) && known(9, tenth));
+    assert!((2..ALL).all(|n| known(n, ids[n])) && known(ALL, last));
     issue(1);
     assert!(!known(0, ids[0]));
     assert!(known(2, ids[2]));

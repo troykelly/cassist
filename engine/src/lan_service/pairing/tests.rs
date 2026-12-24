@@ -820,15 +820,6 @@ async fn player_socket_at(
     socket
 }
 
-async fn upgrade_status(service: &LocalService, fixture: &Fixture, token: &str) -> u16 {
-    let mut tls = connect_tls(service.address, fixture).await;
-    let request = upgrade_request(service, token);
-    tls.write_all(request.as_bytes()).await.unwrap();
-    let mut line = [0; 12];
-    tls.read_exact(&mut line).await.unwrap();
-    status(std::str::from_utf8(&line).unwrap())
-}
-
 async fn say(socket: &mut Socket, message: Value) {
     use futures_util::SinkExt as _;
     let message = tokio_tungstenite::tungstenite::Message::Text(message.to_string().into());
@@ -1051,27 +1042,80 @@ fn a_call_that_never_began_may_be_dropped_with_the_authority_locked() {
 }
 
 #[test]
-fn a_device_can_pair_while_every_app_socket_is_taken() {
+fn every_device_that_can_be_paired_can_be_connected() {
     let real = RealPlayer::new();
     let fixture = Fixture::new();
     let service = real.start(&fixture).unwrap();
-    let mut tokens: Vec<_> = (0..=ws::MAX_SOCKETS)
+    let tokens: Vec<_> = (1..crate::lan::MAX_PAIRINGS)
         .map(|_| pair(&service, &player(&service)))
         .collect();
-    let refused = tokens.pop().unwrap();
     let grant = player(&service);
     real.run(async {
         let mut sockets = Vec::new();
         for token in &tokens {
             sockets.push(player_socket(&service, &fixture, token).await);
         }
-        assert_eq!(upgrade_status(&service, &fixture, &refused).await, 429);
+        // The last one pairs while all others are connected.
         let mut tls = connect_tls(service.address, &fixture).await;
         let request = redeem_request(&service, &secret(&grant), 1);
         tls.write_all(request.as_bytes()).await.unwrap();
         let mut response = String::new();
         tls.read_to_string(&mut response).await.unwrap();
         assert_eq!(status(&response), 201);
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        let token = body["accessToken"].as_str().unwrap();
+        sockets.push(player_socket(&service, &fixture, token).await);
+        assert_eq!(sockets.len(), crate::lan::MAX_PAIRINGS);
+    });
+    service.shutdown().unwrap();
+}
+
+/// Prints what connections cost in this process, which holds both of their ends. Not
+/// part of the normal run, because other tests in the same process would disturb it:
+///
+/// `cargo test -p cassist-engine --lib -- memory_of_connections --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, to be run alone"]
+fn memory_of_connections() {
+    fn kept() -> usize {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|line| line.starts_with("RssAnon:"));
+        let number = line.unwrap().split_whitespace().nth(1).unwrap();
+        number.parse::<usize>().unwrap() * 1024
+    }
+    let real = RealPlayer::new();
+    let fixture = Fixture::new();
+    let service = real.start(&fixture).unwrap();
+    let tokens: Vec<_> = (0..crate::lan::MAX_PAIRINGS)
+        .map(|_| pair(&service, &player(&service)))
+        .collect();
+    real.run(async {
+        // So that everything that is made only once is there.
+        drop(player_socket(&service, &fixture, &tokens[0]).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = kept();
+        let mut sockets = Vec::new();
+        for token in &tokens {
+            sockets.push(player_socket(&service, &fixture, token).await);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let each = kept().saturating_sub(before) / sockets.len();
+        eprintln!("app socket, both ends: {each} bytes each");
+
+        // Silent ones, all from this computer, so counted as strangers for once.
+        service.state.places().is_here = |_, _| false;
+        let before = kept();
+        let mut silent = Vec::new();
+        for n in 0..64_u8 {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            let own = SocketAddr::from(([127, 0, 1, n + 1], 0));
+            socket.bind(own).unwrap();
+            silent.push(socket.connect(service.address).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let each = kept().saturating_sub(before) / silent.len();
+        eprintln!("silent connection, both ends: {each} bytes each");
     });
     service.shutdown().unwrap();
 }
