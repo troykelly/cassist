@@ -775,6 +775,32 @@ pub(super) struct Exported {
     pub(super) pairings: Option<Zeroizing<Vec<u8>>>,
 }
 
+/// How often to open a file that has lost its name, and the pause before each new try.
+const MOST_OPENED: u32 = 100;
+const OPEN_PAUSE: Duration = Duration::from_millis(1);
+
+/// Opens a file again if it was replaced meanwhile, for example by a save during a
+/// backup. The kernel takes the last name from the old file before it gives that name to
+/// the new one, so for a moment only the old one can be opened. Checks nothing else.
+fn open_named(
+    mut open: impl FnMut() -> Result<Option<OwnedFd>, Error>,
+) -> Result<Option<(OwnedFd, FileStat)>, Error> {
+    for opened in 1.. {
+        let Some(file) = open()? else {
+            return Ok(None);
+        };
+        let stat = fstat(&file)?;
+        if stat.st_nlink != 0 {
+            return Ok(Some((file, stat)));
+        }
+        if opened == MOST_OPENED {
+            break;
+        }
+        std::thread::sleep(OPEN_PAUSE);
+    }
+    Err(Error::Unavailable(Errno::ESTALE))
+}
+
 /// The content of a private file of ours, with at most one byte more than
 /// allowed. Neither a key nor a certificate can be that long.
 pub(super) fn read_private(
@@ -783,21 +809,26 @@ pub(super) fn read_private(
     owner: u32,
     most: usize,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
-    let file = match step(Step::OpenFile, || {
-        // Nonblocking, so that a FIFO is refused instead of waited for.
-        let flags = OFlag::O_RDONLY
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_NONBLOCK
-            | OFlag::O_NOCTTY
-            | OFlag::O_CLOEXEC;
-        openat(folder, name, flags, Mode::empty())
-    }) {
-        Ok(file) => file,
-        Err(Errno::ENOENT) => return Ok(None),
-        Err(Errno::ELOOP | Errno::ENXIO | Errno::EACCES) => return Err(Error::UnsafeFile),
-        Err(error) => return Err(error.into()),
+    let opened = open_named(|| {
+        let file = step(Step::OpenFile, || {
+            // Nonblocking, so that a FIFO is refused instead of waited for.
+            let flags = OFlag::O_RDONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOCTTY
+                | OFlag::O_CLOEXEC;
+            openat(folder, name, flags, Mode::empty())
+        });
+        match file {
+            Ok(file) => Ok(Some(file)),
+            Err(Errno::ENOENT) => Ok(None),
+            Err(Errno::ELOOP | Errno::ENXIO | Errno::EACCES) => Err(Error::UnsafeFile),
+            Err(error) => Err(error.into()),
+        }
+    })?;
+    let Some((file, stat)) = opened else {
+        return Ok(None);
     };
-    let stat = fstat(&file)?;
     if !is_private(&stat, SFlag::S_IFREG, 0o600, owner) || stat.st_nlink != 1 {
         return Err(Error::UnsafeFile);
     }
