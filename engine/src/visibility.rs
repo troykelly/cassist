@@ -144,8 +144,9 @@ impl Visibility {
         &self.cards
     }
 
-    /// Something that can be seen from now on, or what changed about it. `on` and
-    /// `needs_confirm` count only for something new; later, use [`Visibility::set_on`].
+    /// Something that can be seen from now on, or what changed about it. `on` counts only
+    /// for something new; later, use [`Visibility::set_on`]. What becomes `needs_confirm`
+    /// is hidden until the owner's second yes. Something wrong changes nothing.
     pub fn put(
         &mut self,
         id: &str,
@@ -153,42 +154,32 @@ impl Visibility {
         on: bool,
         needs_confirm: bool,
     ) -> io::Result<()> {
-        let old = self.entries.remove(id);
-        let mut entry = old.unwrap_or_else(|| Entry {
+        let service = service.checked()?;
+        let entry = self.entries.entry(id.to_owned()).or_insert_with(|| Entry {
             service: service.clone(),
             on,
             needs_confirm,
             told: None,
             off_since: None,
         });
-        let only_details = Service {
-            txt: service.txt.clone(),
-            ..entry.service.clone()
-        } == service;
-        let result = match &entry.told {
-            Some(told) if only_details => {
-                if entry.service.txt == service.txt {
-                    Ok(())
-                } else {
-                    told.advert.set_txt(service.txt.clone())
-                }
-            }
-            _ => {
-                // First the new one, so that something wrong changes nothing.
-                let told = self.tell(&service, entry.on);
-                told.map(|told| {
-                    entry.hide();
-                    entry.told = told;
-                })
-            }
-        };
-        if result.is_ok() {
-            entry.service = service;
+        if needs_confirm && !entry.needs_confirm {
+            entry.on = false;
         }
-        if result.is_ok() || entry.told.is_some() {
-            self.entries.insert(id.to_owned(), entry);
+        entry.needs_confirm = needs_confirm;
+        let old = std::mem::replace(&mut entry.service, service);
+        let new = &entry.service;
+        let same = (&old.name, &old.kind, &old.subtypes, old.port)
+            == (&new.name, &new.kind, &new.subtypes, new.port);
+        if let Some(told) = &entry.told {
+            if !same {
+                // Gone before the new one comes, which can then have the same name.
+                entry.told = None;
+            } else if old.txt != new.txt {
+                told.advert.set_txt(new.txt.clone())?;
+            }
         }
-        result
+        self.apply();
+        Ok(())
     }
 
     /// It does not exist any more.
@@ -232,7 +223,6 @@ impl Visibility {
             };
             if entry.on && self.everything {
                 if entry.told.is_none() {
-                    // It was valid when it was put here.
                     entry.told = self.tell(&entry.service, true).ok().flatten();
                 }
                 entry.off_since = None;
@@ -264,7 +254,7 @@ impl Visibility {
                 (State::Checking, disputed.then_some(Problem::NameDisputed))
             }
             (Some(_), Some(name)) => {
-                let taken = *name != crate::dns_sd::composed(&entry.service.name);
+                let taken = *name != entry.service.name;
                 (State::Visible, taken.then_some(Problem::NameTaken))
             }
             (None, _) if off_for.is_some() => (State::Leaving, None),
@@ -437,5 +427,48 @@ mod tests {
         let _ = all.set_cards(Vec::new()).unwrap();
         assert_eq!(one(&all, "s1").problem, Some(Problem::NoInterface));
         assert!(all.cards().is_empty());
+    }
+
+    #[test]
+    fn a_new_port_keeps_the_name() {
+        let mut all = start(true);
+        all.put(CASSIST, cassist(None, &id(), 8443), true, false)
+            .unwrap();
+        wait(&all, CASSIST, State::Visible);
+        all.put(CASSIST, cassist(None, &id(), 8444), true, false)
+            .unwrap();
+        let entry = wait(&all, CASSIST, State::Visible);
+        assert_eq!(
+            (entry.name.as_deref(), entry.problem),
+            (Some("Cassist"), None)
+        );
+        assert_eq!((entry.port, entry.off_for), (8444, None));
+    }
+
+    #[test]
+    fn what_becomes_private_is_hidden_until_the_second_yes() {
+        let mut all = start(true);
+        all.put("s1", stream("Bedroom"), true, false).unwrap();
+        wait(&all, "s1", State::Visible);
+        all.put("s1", stream("Bedroom"), true, true).unwrap();
+        let entry = one(&all, "s1");
+        assert_eq!((entry.state, entry.on), (State::Leaving, false));
+        assert_eq!(all.set_on("s1", true, false), Err(Refused::ConfirmNeeded));
+        all.set_on("s1", true, true).unwrap();
+        wait(&all, "s1", State::Visible);
+        // The same again does not take the second yes away.
+        all.put("s1", stream("Bedroom"), true, true).unwrap();
+        assert_eq!(one(&all, "s1").state, State::Visible);
+    }
+
+    #[test]
+    fn something_wrong_is_refused_also_while_it_is_off() {
+        let mut all = start(false);
+        assert!(all.put("s1", stream(""), true, false).is_err());
+        all.put("s1", stream("One"), false, false).unwrap();
+        let mut wrong = stream("One");
+        wrong.port = 0;
+        assert!(all.put("s1", wrong, false, false).is_err());
+        assert_eq!(one(&all, "s1").port, 8554);
     }
 }

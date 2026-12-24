@@ -30,6 +30,8 @@ const REST_MS: u64 = 200;
 /// Questions a second about records that are soon over, and as many about missing ones.
 /// Enough for hundreds of services, and an end to what false records can make us ask.
 const MAX_ASKED: usize = 100;
+/// As many of these for each sender.
+const MAX_ASKED_EACH: usize = 20;
 /// After making room we ask everybody again, but not more often than this.
 const AGAIN_MS: u64 = 60 * SECOND;
 /// So many rivals in a row, and we say that the name does not get free.
@@ -274,6 +276,8 @@ struct Farewell {
 /// A question for a record that a found instance still lacks.
 struct Missing {
     card: u32,
+    /// Who told about it.
+    from: IpAddr,
     question: Question,
     at: u64,
     tries: u8,
@@ -300,6 +304,8 @@ pub(super) struct Core {
     settled: Option<u64>,
     /// A second, and the questions in it: about records soon over, and missing ones.
     asked: (u64, usize, usize),
+    /// The same second, for each sender.
+    asked_each: HashMap<IpAddr, usize>,
     /// When everybody was last asked again after making room.
     again: u64,
     revision: u64,
@@ -307,6 +313,8 @@ pub(super) struct Core {
     farewells: Vec<Farewell>,
     /// What we said lately, in questions too, and when.
     said: HashMap<Vec<u8>, u64>,
+    /// Addresses that we had, and until when.
+    former: Vec<(IpAddr, u64)>,
     /// When our records went to the group, and how long that matters.
     sent: HashMap<(Link, Vec<u8>), (u64, u64)>,
     /// A second, and who got answers of his own in it.
@@ -375,10 +383,12 @@ impl Core {
             settle_at: None,
             settled: None,
             asked: (0, 0, 0),
+            asked_each: HashMap::new(),
             revision: 0,
             waiting: Vec::new(),
             farewells: Vec::new(),
             said: HashMap::new(),
+            former: Vec::new(),
             sent: HashMap::new(),
             random: seed | 1,
             taste: seed >> 8,
@@ -399,10 +409,13 @@ impl Core {
         self.next_id
     }
 
-    /// Whether a record is our own message that came back, perhaps from before a change.
-    fn is_echo(&self, record: &Record, now: u64) -> bool {
+    /// Whether a record is our own message that came back, perhaps from before a change. Only
+    /// from our own address: a copy of this computer says the same as we do.
+    fn is_echo(&self, from: IpAddr, record: &Record, now: u64) -> bool {
+        let mut former = self.former.iter();
+        let ours = self.is_us(from) || former.any(|(ip, at)| *ip == from && at + ECHO_MS > now);
         let said = self.said.get(&identity(record));
-        said.is_some_and(|at| at + ECHO_MS > now)
+        ours && said.is_some_and(|at| at + ECHO_MS > now)
     }
 
     fn remember<'a>(&mut self, records: impl IntoIterator<Item = &'a Record>, now: u64) {
@@ -485,6 +498,13 @@ impl Core {
         // Nothing can be told where there is no socket or no address.
         places.retain(|p| (p.v4 || p.v6) && !p.addresses.is_empty());
         let old = std::mem::take(&mut self.places);
+        self.former.retain(|(_, at)| *at + ECHO_MS > now);
+        let ips = |p: &Place| {
+            let told = p.addresses.iter().map(|(ip, _)| *ip);
+            told.chain(p.sources.iter().copied()).collect::<Vec<_>>()
+        };
+        self.former
+            .extend(old.iter().flat_map(ips).map(|ip| (ip, now)));
         for before in &old {
             let after = places.iter().find(|p| p.card == before.card);
             let mut last = Vec::new();
@@ -788,7 +808,7 @@ impl Core {
                 self.learn(link, from.ip(), message, now);
             }
         } else {
-            self.contest(link.card, &message, now);
+            self.contest(link.card, from.ip(), &message, now);
             // Answers to a simple resolver go to him alone.
             if from.port() == super::PORT {
                 self.hear(link, from.ip(), &message, now);
@@ -859,7 +879,7 @@ impl Core {
     fn learn(&mut self, link: Link, from: IpAddr, message: Message, now: u64) {
         let mut records = message.answers;
         records.extend(message.additional);
-        self.conflicts(&records, now);
+        self.conflicts(from, &records, now);
         self.rescue(link, &records, now);
         // Somebody else has just given the same answer (section 7.4).
         for waiting in self.waiting.iter_mut().filter(|w| w.link == link) {
@@ -918,7 +938,7 @@ impl Core {
         for (at, cached) in self.cache.iter() {
             let mut want = |name: &Name, kind| {
                 if !lacks(at, name, kind) {
-                    wants.insert((at, kind, name.key()), name.clone());
+                    wants.insert((at, kind, name.key()), (name.clone(), cached.from));
                 }
             };
             match &cached.record.data {
@@ -940,9 +960,10 @@ impl Core {
             let key = (m.card, m.question.kind, m.question.name.key());
             wants.remove(&key).is_some()
         });
-        for ((card, kind, _), name) in wants {
+        for ((card, kind, _), (name, from)) in wants {
             self.missing.push(Missing {
                 card,
+                from,
                 question: Question {
                     name,
                     kind,
@@ -960,7 +981,7 @@ impl Core {
     }
 
     /// Somebody else uses our name with other data (section 9).
-    fn conflicts(&mut self, records: &[Record], now: u64) {
+    fn conflicts(&mut self, from: IpAddr, records: &[Record], now: u64) {
         // While we ask whether a name is free, any record of it means no, and what came
         // before the first question does not count (section 8.1).
         let against = |phase: Phase, name: &Name, ours: &dyn Fn(&Data) -> bool, kinds: &[u16]| {
@@ -969,7 +990,7 @@ impl Core {
                     r.ttl > 0
                         && r.name == *name
                         && !ours(&r.data)
-                        && !self.is_echo(r, now)
+                        && !self.is_echo(from, r, now)
                         && (matches!(phase, Phase::Probing(_)) || kinds.contains(&r.data.kind()))
                 })
         };
@@ -1023,7 +1044,7 @@ impl Core {
 
     /// Two hosts probe for one name at once: the greater data wins, the other waits
     /// and then sees the winner (section 8.2).
-    fn contest(&mut self, card: u32, message: &Message, now: u64) {
+    fn contest(&mut self, card: u32, from: IpAddr, message: &Message, now: u64) {
         if message.authority.is_empty() {
             return;
         }
@@ -1039,7 +1060,7 @@ impl Core {
             let theirs: Vec<_> = message
                 .authority
                 .iter()
-                .filter(|r| r.name == ours[0].name && !self.is_echo(r, now))
+                .filter(|r| r.name == ours[0].name && !self.is_echo(from, r, now))
                 .cloned()
                 .collect();
             !theirs.is_empty() && list(&theirs) > list(ours)
@@ -1445,23 +1466,34 @@ impl Core {
         let (second, old, missing) = &mut self.asked;
         if *second != now / SECOND {
             (*second, *old, *missing) = (now / SECOND, 0, 0);
+            self.asked_each.clear();
         }
         let next = (*second + 1) * SECOND;
-        let may = |count: &mut usize| {
-            *count += 1;
-            *count <= MAX_ASKED
+        let each = &mut self.asked_each;
+        let mut may = |count: &mut usize, from: IpAddr| {
+            let of_this = each.entry(from).or_default();
+            let may = *count < MAX_ASKED && *of_this < MAX_ASKED_EACH;
+            if may {
+                *count += 1;
+                *of_this += 1;
+            }
+            may
         };
-        let mut due = self.cache.refresh(now);
-        if due.len() > MAX_ASKED {
+        let mut soon_over = self.cache.refresh(now);
+        if soon_over.len() > MAX_ASKED_EACH {
             // By chance, so that it is not always the same ones that have to wait.
-            let start = chance as usize % due.len();
-            due.rotate_left(start);
+            let start = chance as usize % soon_over.len();
+            soon_over.rotate_left(start);
         }
-        due.retain(|_| may(old));
+        soon_over.retain(|(_, from, _)| may(old, *from));
+        let mut due: Vec<_> = soon_over
+            .into_iter()
+            .map(|(card, _, q)| (card, q))
+            .collect();
         for lack in self.missing.iter_mut().filter(|m| m.at <= now) {
             if lack.tries >= TRIES {
                 lack.at = u64::MAX;
-            } else if may(missing) {
+            } else if may(missing, lack.from) {
                 due.push((lack.card, lack.question.clone()));
                 lack.at = now + (SECOND << lack.tries);
                 lack.tries += 1;

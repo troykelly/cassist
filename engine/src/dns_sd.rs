@@ -45,6 +45,20 @@ pub struct Service {
 }
 
 impl Service {
+    /// With its name as the network knows it, or an error if it cannot be told.
+    pub(crate) fn checked(mut self) -> io::Result<Self> {
+        self.name = composed(&self.name);
+        if !label(&self.name)
+            || !kind_is_valid(&self.kind)
+            || !self.subtypes.iter().all(|s| label(s))
+            || self.port == 0
+            || !txt_is_valid(&self.txt)
+        {
+            return Err(invalid("invalid service"));
+        }
+        Ok(self)
+    }
+
     fn txt_strings(&self) -> Vec<Vec<u8>> {
         self.txt
             .iter()
@@ -139,7 +153,7 @@ fn invalid(text: &'static str) -> io::Error {
 
 /// The one form that the network knows for equal text, such as `ü` in place of `u` and two
 /// dots (RFC 6762, section 16).
-pub(crate) fn composed(text: &str) -> String {
+fn composed(text: &str) -> String {
     ComposingNormalizerBorrowed::new_nfc()
         .normalize(text)
         .into_owned()
@@ -240,16 +254,8 @@ impl DnsSd {
         *self.direct.borrow()
     }
 
-    pub fn advertise(&self, mut service: Service) -> io::Result<Advert> {
-        service.name = composed(&service.name);
-        if !label(&service.name)
-            || !kind_is_valid(&service.kind)
-            || !service.subtypes.iter().all(|s| label(s))
-            || service.port == 0
-            || !txt_is_valid(&service.txt)
-        {
-            return Err(invalid("invalid service"));
-        }
+    pub fn advertise(&self, service: Service) -> io::Result<Advert> {
+        let service = service.checked()?;
         let key = watch::channel(None).0;
         let (says, disputed) = watch::channel(false);
         self.send(Command::Advertise(service, key.clone(), says))?;

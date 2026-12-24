@@ -28,7 +28,7 @@ pub(super) struct Cached {
     refreshed: u64,
     /// Up to 2 % of the life time, so that not everybody asks at the same moment.
     later: u64,
-    from: IpAddr,
+    pub from: IpAddr,
 }
 
 impl Cached {
@@ -306,8 +306,9 @@ impl Cache {
         self.next.is_some_and(|next| next <= now) && self.remove(|c| c.expires <= now)
     }
 
-    /// Questions about what is over soon. Call after [`Cache::expire`].
-    pub fn refresh(&mut self, now: u64) -> Vec<(u32, Question)> {
+    /// Questions about what is over soon, with the card and who told it. Call after
+    /// [`Cache::expire`].
+    pub fn refresh(&mut self, now: u64) -> Vec<(u32, IpAddr, Question)> {
         let mut questions = Vec::new();
         if self.next.is_none_or(|next| next > now) {
             return questions;
@@ -329,7 +330,7 @@ impl Cache {
                             kind,
                             unicast: false,
                         };
-                        questions.push((*card, question));
+                        questions.push((*card, cached.from, question));
                     }
                 }
                 let due = cached.due();

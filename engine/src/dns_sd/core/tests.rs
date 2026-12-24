@@ -1496,3 +1496,81 @@ fn rivals_are_counted_until_the_name_is_ours() {
     drain(&mut core, now + 10_000);
     assert!(core.advertised(1).is_some() && !core.disputed(1));
 }
+
+/// Hosts on one network where every message takes a while, and everybody also hears his own.
+fn run_slowly(cores: &mut [(u8, Core)], delay: u64, from: u64, until: u64) {
+    let mut on_the_way: Vec<(u64, u8, Message)> = Vec::new();
+    let mut now = from;
+    loop {
+        let wakes = cores.iter().filter_map(|(_, c)| c.wake());
+        let next = wakes.chain(on_the_way.iter().map(|m| m.0)).min();
+        let Some(at) = next.filter(|at| *at <= until) else {
+            return;
+        };
+        now = now.max(at);
+        let arrived: Vec<_> = on_the_way.extract_if(.., |m| m.0 <= now).collect();
+        for (last, core) in cores.iter_mut() {
+            let mut out = Vec::new();
+            for (_, from, message) in &arrived {
+                core.receive(LINK, neighbour(*from, 5353), message.clone(), now, &mut out);
+            }
+            core.poll(now, &mut out);
+            on_the_way.extend(out.into_iter().map(|o| (now + delay, *last, o.message)));
+        }
+    }
+}
+
+fn copy_of(last: u8, port: u16, seed: u64, now: u64) -> (u8, Core) {
+    let mut core = Core::new("same".into(), seed);
+    core.set_places(vec![place(1, last)], now, &mut Vec::new());
+    core.advertise(service("Cassist", port), now);
+    (last, core)
+}
+
+/// Two computers made from one image must both be found, whenever they start.
+#[test]
+fn copies_of_one_computer_get_different_names() {
+    for seed in 1..60_u64 {
+        for delay in [1, 5, 10] {
+            for (other_port, later) in [(8444, 0), (8443, 0), (8443, 20_000), (8444, 20_000)] {
+                let mut cores = vec![copy_of(1, 8443, seed * 1_000_003, 0)];
+                run_slowly(&mut cores, delay, 0, later);
+                cores.push(copy_of(2, other_port, seed * 7_000_009, later));
+                run_slowly(&mut cores, delay, later, later + 60_000);
+                let names: Vec<_> = cores.iter().map(|(_, c)| c.advertised(1)).collect();
+                let hosts: Vec<_> = cores.iter().map(|(_, c)| c.host_name.text()).collect();
+                let what = format!("seed {seed}, {delay} ms, {other_port} at {later}: {names:?}");
+                assert!(names.iter().all(Option::is_some), "{what}");
+                assert_ne!(hosts[0], hosts[1], "{what}");
+                assert_ne!(names[0], names[1], "{what}");
+                if later > 0 {
+                    // Who was there first keeps the name.
+                    assert_eq!(names[0].as_deref(), Some("Cassist"), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// One sender alone cannot make us ask much, and leaves room for others.
+#[test]
+fn each_sender_causes_only_some_questions() {
+    let mut core = core("a", 1, 5);
+    core.browse("_rtsp._tcp", None, 0);
+    let mut out = drain(&mut core, 1_000);
+    out.clear();
+    for i in 0..60_000_u64 {
+        let now = 1_000 + i * 10;
+        if i % 10 == 0 {
+            let mut message = offer(&format!("n{i}"), false, 4_500);
+            message.answers.truncate(1);
+            core.receive(LINK, neighbour(66, 5353), message, now, &mut out);
+        }
+        if core.wake().is_some_and(|at| at <= now) {
+            core.poll(now, &mut out);
+        }
+    }
+    let questions: usize = out.iter().map(|o| o.message.questions.len()).sum();
+    println!("{questions} questions in ten minutes");
+    assert!(questions <= 600 * 20 + 20, "{questions}");
+}
