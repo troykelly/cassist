@@ -5,12 +5,17 @@
 //! handle. Authenticate the operator and out-of-band handoff before calling it.
 
 mod accept;
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "connected with the listener on all addresses")]
+mod home;
 mod http;
 mod identity;
 mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
+#[allow(dead_code, reason = "connected with the listener on all addresses")]
+mod places;
 mod plain_http;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
 mod player;
