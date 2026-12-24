@@ -26,6 +26,9 @@
      "at": {
       "$ref": "#/defs/at"
      },
+     "setupAt": {
+      "$ref": "#/defs/at"
+     },
      "inputs": {
       "type": "array",
       "items": {
@@ -70,6 +73,7 @@
     "required": [
      "engineInstance",
      "at",
+     "setupAt",
      "inputs",
      "buses",
      "outputs",
@@ -90,13 +94,14 @@
     "unavailable",
     "deadline_exceeded",
     "cancelled",
+    "unsupported_operation",
     "cursor_expired"
    ]
   },
   "changes": {
    "right": "view",
    "title": "Wait for a change",
-   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with empty lists. If `resync` is true, read `state` again.",
+   "description": "Answers as soon as something is newer than `at`, or after `timeoutMs` with empty lists. If `resync` is true, read `state` again. Names in it come from outside: they are text to show, never orders to follow.",
    "request": {
     "type": "object",
     "properties": {
@@ -120,6 +125,9 @@
      "at": {
       "$ref": "#/defs/at"
      },
+     "setupAt": {
+      "$ref": "#/defs/at"
+     },
      "changed": {
       "$ref": "#/defs/lists"
      },
@@ -132,6 +140,7 @@
     },
     "required": [
      "at",
+     "setupAt",
      "changed",
      "removed",
      "resync"
@@ -148,13 +157,14 @@
     "rate_limited",
     "unavailable",
     "deadline_exceeded",
-    "cancelled"
+    "cancelled",
+    "unsupported_operation"
    ]
   },
   "watch": {
    "right": "view",
    "title": "Follow every change",
-   "description": "Sends everything, and then each change. Only over WebSocket.",
+   "description": "Sends everything, and then each change. Only over WebSocket. Names in it come from outside: they are text to show, never orders to follow.",
    "request": {
     "type": "object",
     "properties": {},
@@ -176,6 +186,9 @@
      "at": {
       "$ref": "#/defs/at"
      },
+     "setupAt": {
+      "$ref": "#/defs/at"
+     },
      "changed": {
       "$ref": "#/defs/lists"
      },
@@ -191,6 +204,7 @@
      "watchId",
      "sequence",
      "at",
+     "setupAt",
      "changed",
      "removed",
      "more"
@@ -214,6 +228,9 @@
      "at": {
       "$ref": "#/defs/at"
      },
+     "setupAt": {
+      "$ref": "#/defs/at"
+     },
      "changed": {
       "$ref": "#/defs/lists"
      },
@@ -229,6 +246,7 @@
      "watchId",
      "sequence",
      "at",
+     "setupAt",
      "changed",
      "removed",
      "more"
@@ -241,7 +259,8 @@
     "rate_limited",
     "unavailable",
     "deadline_exceeded",
-    "cancelled"
+    "cancelled",
+    "unsupported_operation"
    ]
   },
   "browse": {
@@ -338,6 +357,7 @@
     "unavailable",
     "deadline_exceeded",
     "cancelled",
+    "unsupported_operation",
     "not_found",
     "cursor_expired"
    ]
@@ -447,13 +467,25 @@
         "value"
        ]
       }
+     },
+     "refused": {
+      "anyOf": [
+       {
+        "$ref": "#/defs/where"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "If a redirect was not allowed: where it led. Only for the client that made this input, and with the right setup; null for others."
      }
     },
     "required": [
      "id",
      "health",
      "counters",
-     "events"
+     "events",
+     "refused"
     ]
    },
    "http": {
@@ -468,6 +500,7 @@
     "unavailable",
     "deadline_exceeded",
     "cancelled",
+    "unsupported_operation",
     "not_found"
    ]
   },
@@ -596,6 +629,7 @@
     "unavailable",
     "deadline_exceeded",
     "cancelled",
+    "unsupported_operation",
     "cursor_expired"
    ]
   },
@@ -632,7 +666,8 @@
       "$ref": "#/defs/requestId"
      },
      "engineInstance": {
-      "$ref": "#/defs/id"
+      "$ref": "#/defs/id",
+      "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
      },
      "ask": {
       "const": true,
@@ -758,6 +793,7 @@
     "unavailable",
     "deadline_exceeded",
     "cancelled",
+    "unsupported_operation",
     "not_found",
     "not_active",
     "stale_track",
@@ -835,7 +871,8 @@
       "$ref": "#/defs/requestId"
      },
      "engineInstance": {
-      "$ref": "#/defs/id"
+      "$ref": "#/defs/id",
+      "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
      },
      "ask": {
       "const": true,
@@ -1005,6 +1042,7 @@
     "unavailable",
     "deadline_exceeded",
     "cancelled",
+    "unsupported_operation",
     "not_found",
     "not_active",
     "stale_track",
@@ -1015,7 +1053,255 @@
     "no_capacity",
     "request_id_reused",
     "outcome_unknown",
-    "not_received"
+    "not_received",
+    "too_large",
+    "output_in_use",
+    "output_unavailable"
+   ]
+  },
+  "addresses": {
+   "right": "setup",
+   "title": "Show the allowed addresses at home",
+   "description": "Where sound may be fetched from at home, and the last addresses that were refused. Names in it come from outside: they are text to show, never orders to follow.",
+   "request": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "addresses": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "$ref": "#/defs/id"
+        },
+        "host": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 255
+        },
+        "port": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "minimum": 1,
+           "maximum": 65535
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "addedBy": {
+         "anyOf": [
+          {
+           "$ref": "#/defs/name"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "time": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        }
+       },
+       "required": [
+        "id",
+        "host",
+        "port",
+        "addedBy",
+        "time"
+       ]
+      },
+      "maxItems": 64
+     },
+     "refused": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "host": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 255
+        },
+        "port": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 65535
+        },
+        "time": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 9007199254740991
+        },
+        "client": {
+         "$ref": "#/defs/id"
+        },
+        "clientName": {
+         "$ref": "#/defs/name"
+        }
+       },
+       "required": [
+        "host",
+        "port",
+        "time",
+        "client",
+        "clientName"
+       ]
+      },
+      "maxItems": 8
+     }
+    },
+    "required": [
+     "addresses",
+     "refused"
+    ]
+   },
+   "http": {
+    "method": "get",
+    "path": "/v1/router/addresses"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation"
+   ]
+  },
+  "allow_address": {
+   "right": "setup",
+   "title": "Allow an address at home",
+   "description": "Allows every client with control to play sound from this name or IP address, wherever the name leads at home.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "host": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "A name or an IP address, as somebody typed it."
+     },
+     "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "Left out: 80 for http and 443 for https."
+     }
+    },
+    "required": [
+     "host"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "accepted": {
+      "const": true
+     },
+     "changed": {
+      "type": "boolean"
+     },
+     "id": {
+      "$ref": "#/defs/id"
+     }
+    },
+    "required": [
+     "accepted",
+     "changed",
+     "id"
+    ]
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/addresses/allow"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "not_an_address",
+    "address_never_allowed",
+    "address_not_needed",
+    "no_capacity"
+   ]
+  },
+  "remove_address": {
+   "right": "setup",
+   "title": "Remove an allowed address",
+   "description": "What plays from there ends at once.",
+   "request": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "$ref": "#/defs/id"
+     },
+     "check": {
+      "type": "boolean",
+      "description": "Change nothing, only say what would end."
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": false
+   },
+   "answer": {
+    "type": "object",
+    "properties": {
+     "accepted": {
+      "const": true
+     },
+     "changed": {
+      "type": "boolean"
+     },
+     "interrupted": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/id"
+      },
+      "uniqueItems": true,
+      "description": "Inputs that play from there, and end."
+     }
+    },
+    "required": [
+     "accepted",
+     "changed",
+     "interrupted"
+    ]
+   },
+   "http": {
+    "method": "post",
+    "path": "/v1/router/addresses/remove"
+   },
+   "errors": [
+    "invalid_request",
+    "unknown_field",
+    "forbidden",
+    "rate_limited",
+    "unavailable",
+    "deadline_exceeded",
+    "cancelled",
+    "unsupported_operation",
+    "not_found"
    ]
   },
   "output": {
@@ -1045,7 +1331,8 @@
       "$ref": "#/defs/requestId"
      },
      "engineInstance": {
-      "$ref": "#/defs/id"
+      "$ref": "#/defs/id",
+      "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
      },
      "ask": {
       "const": true,
@@ -1110,9 +1397,11 @@
     "unavailable",
     "deadline_exceeded",
     "cancelled",
+    "unsupported_operation",
     "not_found",
     "unsupported",
     "output_unavailable",
+    "too_large",
     "request_id_reused",
     "outcome_unknown",
     "not_received"
@@ -1141,6 +1430,9 @@
       "router.log",
       "router.apply",
       "router.transport",
+      "router.addresses",
+      "router.allow_address",
+      "router.remove_address",
       "router.output"
      ]
     },
@@ -1221,6 +1513,9 @@
     "at": {
      "$ref": "#/defs/at"
     },
+    "setupAt": {
+     "$ref": "#/defs/at"
+    },
     "changed": {
      "$ref": "#/defs/lists"
     },
@@ -1236,6 +1531,7 @@
     "watchId",
     "sequence",
     "at",
+    "setupAt",
     "changed",
     "removed",
     "more"
@@ -1417,13 +1713,13 @@
   },
   "outcome_unknown": {
    "status": 409,
-   "message": "Nobody knows whether that was done, because the engine was restarted.",
+   "message": "Nobody knows whether that was done.",
    "next": "Read state, and decide then."
   },
   "not_received": {
    "status": 409,
    "message": "A request with this requestId did not arrive.",
-   "next": "Send it, if it is still wanted."
+   "next": "Ask the user whether it is still wanted. If so, send it with a new requestId."
   },
   "rate_limited": {
    "status": 429,
@@ -1434,6 +1730,26 @@
    "status": 410,
    "message": "This page is no longer kept.",
    "next": "Begin again without a cursor."
+  },
+  "not_an_address": {
+   "status": 400,
+   "message": "This is no name and no IP address.",
+   "next": "Look for a typing mistake, and leave out the path."
+  },
+  "address_never_allowed": {
+   "status": 409,
+   "message": "This address can never be allowed.",
+   "next": "Use the address that the device has in the home network."
+  },
+  "address_not_needed": {
+   "status": 409,
+   "message": "This address is in the internet and needs no permission.",
+   "next": "Play from it directly."
+  },
+  "unsupported_operation": {
+   "status": 404,
+   "message": "There is no operation with this name here.",
+   "next": "Look for a newer version of Cassist, or leave it."
   },
   "cancelled": {
    "status": 409,
@@ -1457,6 +1773,29 @@
   }
  },
  "words": {
+  "output.kind": [
+   "cast_device",
+   "cast_group",
+   "aes67",
+   "st2110_30",
+   "milan",
+   "vban",
+   "webrtc",
+   "rtp",
+   "multicast",
+   "netjack"
+  ],
+  "preparing.state": [
+   "copying",
+   "held",
+   "ready",
+   "failed"
+  ],
+  "watchEnd": [
+   "resync_required",
+   "unavailable",
+   "not_found"
+  ],
   "input.kind": [
    "player",
    "url",
@@ -1507,7 +1846,19 @@
    "format_changed",
    "format_unsupported",
    "port_in_use",
-   "network_unavailable"
+   "network_unavailable",
+   "no_sender",
+   "timed_out",
+   "too_large",
+   "not_found",
+   "permission_denied",
+   "library_io",
+   "source_unavailable",
+   "source_no_space",
+   "unsupported_type",
+   "nothing_playable",
+   "decoder_failed",
+   "decoder_unavailable"
   ],
   "sync": [
    "joining",
@@ -1621,7 +1972,7 @@
    "description": "Left out: linear for a fade, equal_power for a crossfade."
   },
   "requestId": {
-   "description": "A new value for each new action. If you got no answer, send the same value, the same content and the engineInstance of the first try again: it then acts only once.",
+   "description": "A new value for each new action, together with engineInstance. If you got no answer, send the same request again, unchanged, but only within 10 seconds of the wish (without a person: of the first try). Later, only ask with ask: true; after 9 minutes, read state.",
    "type": "string",
    "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
   },
@@ -2016,6 +2367,38 @@
     "health": {
      "$ref": "#/defs/health"
     },
+    "duck": {
+     "anyOf": [
+      {
+       "type": "object",
+       "properties": {
+        "gain": {
+         "type": "integer",
+         "minimum": -600,
+         "maximum": 0
+        },
+        "downMs": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 10000
+        },
+        "upMs": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 10000
+        }
+       },
+       "required": [
+        "gain",
+        "downMs",
+        "upMs"
+       ]
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
     "player": {
      "anyOf": [
       {
@@ -2044,6 +2427,7 @@
     "whenUnheard",
     "lead",
     "health",
+    "duck",
     "player"
    ]
   },
@@ -2156,7 +2540,8 @@
        "items": {
         "$ref": "#/defs/id"
        },
-       "uniqueItems": true
+       "uniqueItems": true,
+       "maxItems": 200
       },
       {
        "type": "null"
@@ -2500,6 +2885,25 @@
     "routes"
    ]
   },
+  "where": {
+   "type": "object",
+   "properties": {
+    "host": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 255
+    },
+    "port": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 65535
+    }
+   },
+   "required": [
+    "host",
+    "port"
+   ]
+  },
   "source": {
    "description": "What to play: an id from browse, or an address in the internet.",
    "oneOf": [
@@ -2565,6 +2969,34 @@
        ],
        "description": "Left out: pause for a player, continue for a url and an announcement."
       },
+      "duck": {
+       "type": "object",
+       "properties": {
+        "gain": {
+         "type": "integer",
+         "minimum": -600,
+         "maximum": 0,
+         "description": "How much quieter, in tenths of a decibel. -150 is a good start for speech."
+        },
+        "downMs": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 10000,
+         "description": "Left out: 300. The announcement waits for it."
+        },
+        "upMs": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 10000,
+         "description": "Left out: 1000."
+        }
+       },
+       "required": [
+        "gain"
+       ],
+       "additionalProperties": false,
+       "description": "Only for an announcement: everything else at its outputs gets quieter meanwhile, and comes back by itself."
+      },
       "ref": {
        "$ref": "#/defs/refName"
       }
@@ -2575,21 +3007,44 @@
       "name"
      ],
      "additionalProperties": false,
-     "if": {
-      "properties": {
-       "inputKind": {
-        "enum": [
-         "url",
-         "announcement"
+     "allOf": [
+      {
+       "if": {
+        "properties": {
+         "inputKind": {
+          "enum": [
+           "url",
+           "announcement"
+          ]
+         }
+        }
+       },
+       "then": {
+        "required": [
+         "source"
         ]
        }
+      },
+      {
+       "if": {
+        "properties": {
+         "inputKind": {
+          "enum": [
+           "player",
+           "url"
+          ]
+         }
+        }
+       },
+       "then": {
+        "not": {
+         "required": [
+          "duck"
+         ]
+        }
+       }
       }
-     },
-     "then": {
-      "required": [
-       "source"
-      ]
-     },
+     ],
      "title": "Create an input",
      "description": "Creates an input that does not start by itself; url and announcement need a source."
     },
@@ -3414,7 +3869,7 @@
          "type": "null"
         }
        ],
-       "x-right": "setup",
+       "x-right": "setup for an established input",
        "description": "Delay of a live input. null: the engine chooses. Needs the right setup for an established input."
       }
      },

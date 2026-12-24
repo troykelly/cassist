@@ -127,6 +127,70 @@ class Router(unittest.TestCase):
         schema({'$ref': '#/defs/group'}, group)
         self.assertLess(len(json.dumps(group)), 15 * 1024)
 
+    def test_who_may_do_what(self):
+        rights = {'view': {'state', 'changes', 'watch', 'browse', 'details', 'log'}, 'control': {'apply', 'transport', 'output'},
+                  'setup': {'addresses', 'allow_address', 'remove_address'}}
+        self.assertEqual({name: {one for one, operation in DOC['operations'].items() if operation['right'] == name} for name in rights}, rights)
+        changes = {one['properties']['kind']['const']: one['properties'] for one in DOC['defs']['change']['oneOf']}
+        self.assertEqual(DOC['operations']['output']['request']['properties']['correctionMs']['x-right'], 'setup')
+        self.assertEqual(changes['rename']['id']['x-right'], 'setup for an established input or output')
+        self.assertEqual(changes['setInput']['leadMs']['x-right'], 'setup for an established input')
+
+    def test_what_a_client_must_be_told(self):
+        answers = {name: operation['answer'] for name, operation in DOC['operations'].items()}
+        self.assertIn('wouldEnd', answers['apply']['properties'])
+        self.assertIn('wouldInterrupt', answers['apply']['properties'])
+        self.assertIn('resync', answers['changes']['required'])
+        self.assertIn('interrupted', answers['remove_address']['required'])
+
+    def test_no_list_can_grow_past_a_message(self):
+        output = DOC['defs']['output']['properties']['members']['anyOf']
+        self.assertEqual([one.get('maxItems') for one in output if one.get('type') == 'array'], [200])
+        self.assertEqual(DOC['defs']['group']['properties']['outputs']['maxItems'], 200)
+
+    def test_what_stands_twice_is_the_same(self):
+        change = next(one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'transport')
+        alone = DOC['operations']['transport']['request']
+        self.assertEqual(change['allOf'], alone['allOf'])
+        for name in set(change['properties']) - {'kind', 'input'}:
+            self.assertEqual(change['properties'][name], alone['properties'][name], name)
+        self.assertEqual(DOC['messages']['watchEvent'], DOC['operations']['watch']['event'])
+        self.assertEqual(DOC['messages']['request']['properties']['op']['enum'], [f'router.{name}' for name in DOC['operations']])
+        self.assertEqual({'changed', 'removed', 'at', 'setupAt'} - set(DOC['operations']['changes']['answer']['required']), set())
+
+    def test_every_change_refuses_an_unknown_field(self):
+        for case in EXAMPLES['apply']['request']['valid']:
+            for change in case['body']['changes']:
+                with self.subTest(change['kind']), self.assertRaises(ValidationError):
+                    schema({'$ref': '#/defs/change'}, {**change, 'colour': 'blue'})
+
+    def test_the_examples_use_the_fixed_sentences_and_the_known_words(self):
+        errors = [case['body'] for case in EXAMPLES['errors']['answer']['valid']] + [case['body']['error'] for case in EXAMPLES['messages']['error']['valid']]
+        for error in errors:
+            if error['code'] != 'too_warm':
+                self.assertEqual((error['message'], error['next']), (DOC['errors'][error['code']]['message'], DOC['errors'][error['code']]['next']))
+        words, places = DOC['words'], {'inputs': 'input', 'outputs': 'output', 'buses': 'bus', 'routes': 'route'}
+        for _, _, _, cases in self.parts():
+            for case in cases['valid']:
+                shown = case['body'].get('changed') if isinstance(case['body'].get('changed'), dict) else case['body']
+                if 'nknown fields' in case['note']:
+                    continue
+                for place, name in places.items():
+                    for one in shown.get(place, []):
+                        for field in ('kind', 'state', 'connection', 'can', 'reason', 'sync'):
+                            values = one.get(field) or []
+                            for word in values if isinstance(values, list) else [values]:
+                                self.assertIn(word, words.get(f'{name}.{field}') or words.get(f'{field}.{name}') or words[field], case['note'])
+
+    def test_a_player_that_nobody_hears_is_not_shown_playing(self):
+        for _, _, _, cases in self.parts():
+            for case in cases['valid']:
+                if isinstance(case['body'].get('inputs'), list):
+                    heard = {route['from'] for route in case['body']['routes'] if route['state'] != 'waiting'}
+                    for one in case['body']['inputs']:
+                        if one['whenUnheard'] == 'pause' and one['state'] == 'playing':
+                            self.assertIn(one['id'], heard, case['note'])
+
     def test_requests_are_closed_and_answers_open(self):
         for name, operation in DOC['operations'].items():
             self.assertIs(operation['request']['additionalProperties'], False, name)
