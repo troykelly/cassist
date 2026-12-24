@@ -416,7 +416,7 @@
   "answer": {
    "valid": [
     {"note": "This one, an old one without a name, and one that is removed but still on the disk", "body": {"pairings": [{"id": "p-1", "number": 12, "name": "Synthetic phone", "kind": "client", "claims": "app", "right": "setup", "pairedAt": 1798000000000, "lastUsed": 1798000000000, "endsAt": 1798000000001, "connected": true, "isYou": true}, {"id": "p-2", "number": 3, "kind": "client", "right": "control", "pairedAt": 1798000000000, "endsAt": 1798000000001, "codeFrom": "home_assistant"}, {"id": "p-3", "number": 4, "name": "Synthetic tablet", "kind": "browser", "claims": "browser", "right": "setup", "pairedAt": 1798000000000, "endsAt": 1798000000001, "saved": "not_on_disk", "codeFrom": "device", "addedBy": "p-1"}], "setups": 1}},
-    {"note": "Its address is gone, so nobody can change the setup now", "body": {"setups": 0, "pairings": [{"id": "p-1", "number": 12, "name": "Synthetic phone", "kind": "browser", "claims": "browser", "right": "setup", "pairedAt": 1798000000000, "lastUsed": 1798000000000, "endsAt": 1798000000001, "connected": false, "isYou": false, "addressGone": true}]}}
+    {"note": "Its address is gone, so nobody can change the setup now", "body": {"setups": 0, "pairings": [{"id": "p-1", "number": 12, "name": "Synthetic phone", "kind": "browser", "claims": "browser", "right": "setup", "pairedAt": 1798000000000, "lastUsed": 1798000000000, "endsAt": 1798000000001, "connected": false, "isYou": false, "addressGone": true, "movedAt": 1798000000000}]}}
    ],
    "invalid": [
     {"note": "What it may do is always said", "rule": "schema", "body": {"pairings": [{"id": "p-1", "number": 1, "kind": "client", "pairedAt": 1798000000000, "endsAt": 1798000000000}], "setups": 1}},
@@ -457,7 +457,8 @@
    "valid": [
     {"note": "Restored from a backup", "body": {"notices": [{"id": "n-1", "kind": "restored", "time": 1798000000000, "cause": "backup", "backupAt": 1797999999999}, {"id": "n-2", "kind": "setup_code_made", "time": 1798000000000}]}},
     {"note": "Nothing", "body": {"notices": []}},
-    {"note": "Somebody opens too many connections", "body": {"notices": [{"id": "n-3", "kind": "flooded", "time": 1798000000000, "address": "192.0.2.66"}, {"id": "n-4", "kind": "flooded", "time": 1798000000000}]}}
+    {"note": "Somebody opens too many connections", "body": {"notices": [{"id": "n-3", "kind": "flooded", "time": 1798000000000, "address": "192.0.2.66"}, {"id": "n-4", "kind": "flooded", "time": 1798000000000}]}},
+    {"note": "A browser moved to the name of the owner", "body": {"notices": [{"id": "n-5", "kind": "browser_moved", "time": 1798000000000, "pairing": "p-3"}]}}
    ],
    "invalid": [
     {"note": "When it was noticed is always said", "rule": "schema", "body": {"notices": [{"id": "n-1", "kind": "restored"}]}}
@@ -727,7 +728,8 @@
      {"note": "A move that is not on the disk yet", "body": {"paired": true, "right": "setup", "saved": "still_saving"}}
     ],
     "invalid": [
-     {"note": "With which right?", "rule": "schema", "body": {"paired": true}}
+     {"note": "With which right?", "rule": "schema", "body": {"paired": true}},
+     {"note": "Left out means saved, so nobody says it", "rule": "schema", "body": {"paired": true, "right": "setup", "saved": "saved"}}
     ]
    }
   },
@@ -773,7 +775,8 @@
      {"note": "After the tap on Go on here", "body": {"ticket": "SYNTHETIC-TICKET"}}
     ],
     "invalid": [
-     {"note": "With what?", "rule": "schema", "body": {}}
+     {"note": "With what?", "rule": "schema", "body": {}},
+     {"note": "The page never asks for a right", "rule": "schema", "body": {"ticket": "SYNTHETIC-TICKET", "right": "setup"}}
     ]
    },
    "answer": {
@@ -809,7 +812,9 @@
     "valid": [
      {"note": "Somebody turned a volume", "body": {"type": "watchEvent", "from": "a1", "at": "a2", "change": 8, "changed": {"outputs": [{"id": "o1", "volume": 41}]}}},
      {"note": "Nothing happened", "body": {"type": "alive"}},
-     {"note": "Another tab took the place", "body": {"type": "watchEnd", "code": "taken_over"}}
+     {"note": "Another tab took the place", "body": {"type": "watchEnd", "code": "taken_over"}},
+     {"note": "Something changed that this stream does not show", "body": {"type": "watchEvent", "from": "a2", "at": "a2", "change": 9}},
+     {"note": "This browser moved to another address", "body": {"type": "watchEnd", "code": "moved"}}
     ],
     "invalid": [
      {"note": "Up to which change?", "rule": "schema", "body": {"type": "watchEvent", "from": "a1", "at": "a2", "changed": {"outputs": [{"id": "o1", "volume": 41}]}}},
@@ -820,10 +825,14 @@
   "request": {
    "request": {
     "valid": [
-     {"note": "A step of a slider", "body": {"op": "router.output", "body": {"id": "o1", "percent": 41}}}
+     {"note": "A step of a slider", "body": {"op": "router.output", "body": {"id": "o1", "percent": 41}}},
+     {"note": "A command has an id, because a browser may send it twice", "body": {"op": "router.transport", "body": {"input": "i1", "action": "next", "requestId": "req-1", "engineInstance": "engine-1"}}}
     ],
     "invalid": [
-     {"note": "Only operations of the router", "rule": "schema", "body": {"op": "localplayer.command", "body": {}}}
+     {"note": "Only operations of the router", "rule": "schema", "body": {"op": "localplayer.command", "body": {}}},
+     {"note": "The stream has a path of its own", "rule": "schema", "body": {"op": "router.watch", "body": {}}},
+     {"note": "It would hold a connection that a stop may need", "rule": "schema", "body": {"op": "router.changes", "body": {"at": "a1"}}},
+     {"note": "The cookie would stay: use /v1/browser/leave", "rule": "schema", "body": {"op": "router.leave", "body": {}}}
     ]
    },
    "answer": {
