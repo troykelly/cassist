@@ -41,21 +41,21 @@ pub(super) enum Body {
 
 /// What the neighbour says about the grandmaster.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Announce {
-    pub(super) grandmaster: [u8; 8],
-    pub(super) utc_offset: Option<i16>,
-    pub(super) is_tai: bool,
-    pub(super) time_traceable: bool,
-    pub(super) frequency_traceable: bool,
-    pub(super) accuracy: u8,
-    pub(super) steps: u16,
+pub struct Announce {
+    pub grandmaster: [u8; 8],
+    pub utc_offset: Option<i16>,
+    pub is_tai: bool,
+    pub time_traceable: bool,
+    pub frequency_traceable: bool,
+    pub accuracy: u8,
+    pub steps: u16,
     /// The clocks that the message passed. Those beyond the first ones are only counted.
-    pub(super) path: [[u8; 8]; MOST_PATH],
-    pub(super) path_length: usize,
+    pub path: [[u8; 8]; MOST_PATH],
+    pub path_length: usize,
 }
 
 /// More switches in a row than any network for sound has.
-pub(super) const MOST_PATH: usize = 16;
+pub const MOST_PATH: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Message {

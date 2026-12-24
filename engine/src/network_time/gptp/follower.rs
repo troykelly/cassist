@@ -48,12 +48,12 @@ pub(super) struct Arrival {
 
 /// What can be told about this network, also without a lock. Milan asks for all of it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct Status {
-    pub(super) neighbour: Option<Neighbour>,
+pub struct Status {
+    pub neighbour: Option<Neighbour>,
     /// The one that is named now, whether or not it is followed.
-    pub(super) announce: Option<Announce>,
-    pub(super) locks: u64,
-    pub(super) unlocks: u64,
+    pub announce: Option<Announce>,
+    pub locks: u64,
+    pub unlocks: u64,
 }
 
 pub(super) struct Follower {
@@ -177,7 +177,7 @@ impl Follower {
     /// The neighbour, if this is from it and it belongs to the network.
     fn capable(&self, from: Port) -> Option<Neighbour> {
         let neighbour = self.peer.neighbour()?;
-        (neighbour.is_capable && neighbour.port == from).then_some(neighbour)
+        (neighbour.is_capable && Peer::is_from(&neighbour, from)).then_some(neighbour)
     }
 
     /// The message left the neighbour at `left`, network time.

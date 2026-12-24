@@ -22,6 +22,7 @@ use estimate::Mapping;
 use shared::Shared;
 use std::{io, sync::Arc};
 
+pub use gptp::{GptpAnnounce, GptpSettings, GptpStatus, Neighbour};
 pub use run::Settings;
 
 const BILLION: i128 = 1_000_000_000;
@@ -89,12 +90,29 @@ pub struct Clock {
     reach: u64,
     /// `None` for a clock without a thread.
     end: Option<Arc<run::End>>,
+    /// Only for gPTP.
+    gptp: Option<gptp::Shown>,
 }
 
 impl Clock {
     /// Starts to follow. Needs the right to use ports 319 and 320.
     pub fn follow(settings: Settings) -> io::Result<Self> {
         run::follow(settings)
+    }
+
+    /// Starts to follow the clock of AVB and Milan. `socket` is a raw one for the protocol
+    /// 0x88F7, on the network card of the sound. Only one follower for each card.
+    pub fn follow_gptp(
+        socket: cassist_raw_ethernet::Socket,
+        settings: GptpSettings,
+    ) -> io::Result<Self> {
+        gptp::follow(socket, settings)
+    }
+
+    /// What is known about the network of the clock, also without a lock. `None` for another
+    /// kind of clock. Takes a lock, so it is not for the renderer.
+    pub fn gptp_status(&self) -> Option<GptpStatus> {
+        self.gptp.as_ref().map(gptp::shown)
     }
 
     /// One for tests, without a network: network time is local time plus `offset_ns`.
@@ -122,6 +140,7 @@ impl Clock {
             shared: Arc::new(Shared::new()),
             reach,
             end: None,
+            gptp: None,
         }
     }
 

@@ -95,6 +95,12 @@ fn readable(token: u64) -> EpollEvent {
 /// Goes with the last clock, and wakes the thread to end it.
 pub(super) struct End(Arc<EventFd>);
 
+impl End {
+    pub(super) fn new(end: Arc<EventFd>) -> Self {
+        Self(end)
+    }
+}
+
 impl Drop for End {
     fn drop(&mut self) {
         let _ = self.0.write(1);

@@ -38,16 +38,18 @@ struct Open {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in super::super) struct Neighbour {
-    pub(in super::super) port: Port,
+pub struct Neighbour {
+    /// Identity and port number.
+    pub clock: [u8; 8],
+    pub port: u16,
     /// The time that a message needs to it, in ns of our clock. Can be a little below 0 if time
     /// stamps are not exact.
-    pub(in super::super) delay_ns: i64,
+    pub delay_ns: i64,
     /// By how much its clock runs faster than ours, in parts of a billion.
-    pub(in super::super) rate_ppb: i64,
+    pub rate_ppb: i64,
     /// `false`: too far away, or not proved yet. Then its time must not be used, and nothing be
     /// reserved.
-    pub(in super::super) is_capable: bool,
+    pub is_capable: bool,
 }
 
 pub(super) struct Peer {
@@ -88,6 +90,11 @@ impl Peer {
 
     pub(super) fn neighbour(&self) -> Option<Neighbour> {
         self.neighbour
+    }
+
+    /// Whether this is the neighbour that is known.
+    pub(super) fn is_from(neighbour: &Neighbour, port: Port) -> bool {
+        (neighbour.clock, neighbour.port) == (port.clock, port.number)
     }
 
     fn forget(&mut self) {
@@ -180,7 +187,10 @@ impl Peer {
         self.open = None;
         self.unanswered = 0;
         // Another neighbour, or its clock or ours was set.
-        let is_same = self.neighbour.is_none_or(|known| known.port == port);
+        let is_same = self
+            .neighbour
+            .as_ref()
+            .is_none_or(|known| Self::is_from(known, port));
         if !is_same || !self.is_steady(left, came) {
             self.forget();
         }
@@ -217,7 +227,8 @@ impl Peer {
             false => 0,
         };
         self.neighbour = Some(Neighbour {
-            port,
+            clock: port.clock,
+            port: port.number,
             delay_ns,
             rate_ppb,
             is_capable: self.good >= PROVED,
@@ -327,7 +338,7 @@ mod tests {
             for way in [50, 350, 780] {
                 let switch = Switch { ppb, way, ..USUAL };
                 let found = after(&switch, 12).neighbour().unwrap();
-                assert_eq!(found.port, SWITCH);
+                assert!(Peer::is_from(&found, SWITCH));
                 assert!(found.delay_ns.abs_diff(way as i64) <= 2, "{found:?}");
                 assert!((i128::from(found.rate_ppb) - ppb).abs() <= 2, "{found:?}");
                 assert!(found.is_capable);
@@ -454,7 +465,7 @@ mod tests {
             }
             let found = peer.neighbour().unwrap();
             assert!(found.is_capable && found.delay_ns.abs_diff(350) <= 2);
-            assert_eq!(found.port, new.port);
+            assert!(Peer::is_from(&found, new.port));
         }
     }
 
