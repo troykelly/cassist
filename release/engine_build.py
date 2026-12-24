@@ -16,6 +16,7 @@ import subprocess
 import tarfile
 import tempfile
 import textwrap
+import time
 
 from release.ha_integration import require, write_new
 from release.rights.engine import TARGETS, canonical, collect, committed_input, notice_text, require_clean
@@ -62,7 +63,7 @@ def start_file(package, folder):
 
 
 def build_command(target, target_dir, map_file, start_folder, built):
-    """`built` is the time of the commit, not of the build: the same commit gives the same program."""
+    """`built` is the time of the commit, never that of the build, so it does not make two builds differ."""
     return ["env", f"CASSIST_BUILT={built}", "cargo", "rustc", "--locked", "--offline", "--release", "--package", "cassist-engine",
             "--bin", "cassist-engine", "--target", target, "--target-dir", str(target_dir),
             "--", *(["-C", f"link-arg=-B{start_folder}"] if target == ARM64 else []),
@@ -200,6 +201,8 @@ def main():
         sbom, licence, texts = collect(root, args.commit, args.target, cargo_home)
         built = int(subprocess.check_output(["git", "--no-replace-objects", "show", "-s", "--format=%ct", args.commit],
                                             cwd=root, text=True))
+        # The engine takes no time before this one as right.
+        require(built <= time.time(), "the commit is from the future")
         sbom["build"] = build_command(args.target, "<folder>", "<file>", "<folder with Scrt1.o of glibc 2.41>", built)
         with tempfile.TemporaryDirectory() as scratch:
             target_dir, map_file, start_folder = (Path(scratch, name) for name in ("target", "map", "start"))
