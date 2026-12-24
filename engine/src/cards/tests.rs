@@ -568,6 +568,11 @@ fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
         out.extend(part(15, &52_u32.to_ne_bytes()));
         out
     };
+    let in_table = |index: u32, address: &str, length, table| {
+        let mut out = a_route(index, address, length);
+        out[4] = table;
+        out
+    };
     let before = world.routes.clone();
     for (route, inside, outside) in [
         (aside(4, "10.5.0.0", 16, 1), Some("10.4.0.1"), "10.5.0.9"),
@@ -585,6 +590,9 @@ fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
         aside(3, "10.0.0.0", 8, 9),
         aside(4, "0.0.0.0", 0, 1),
         aside(5, "10.0.0.0", 8, 1),
+        // Asked after the usual table, or our own addresses.
+        in_table(4, "10.0.0.0", 8, 253),
+        in_table(4, "10.0.0.0", 8, 255),
         aside(3, "203.0.113.0", 24, 1),
     ]);
     let cards = world.list();
@@ -599,6 +607,19 @@ fn a_part_of_a_network_that_leads_elsewhere_is_not_in_it() {
     assert!(cards[0].elsewhere.len() <= MOST_NETWORKS);
     assert!(cards[0].network_of([10, 1, 2, 3].into()).is_none());
     assert!(cards[0].network_of([198, 51, 100, 9].into()).is_some());
+
+    // The same if what does not fit is wider than the network.
+    let mut wide = home();
+    wide.routes = vec![a_route(3, "10.0.0.0", 9), a_route(3, "192.0.2.0", 24)];
+    wide.routes.extend((0..MOST_NETWORKS).map(over_a_router_at));
+    for route in &mut wide.routes[2..] {
+        // Below 10.128.0.0, so that they stand before the wide one.
+        route[17] = 100;
+    }
+    wide.routes.push(aside(4, "192.0.0.0", 16, 1));
+    let cards = wide.list();
+    assert_eq!(cards[0].elsewhere.len(), MOST_NETWORKS);
+    assert!(cards[0].network_of([192, 0, 2, 9].into()).is_none());
 
     // A router of the Internet is no home.
     world.routes = vec![a_route(3, "10.0.0.0", 24); MOST_ROUTES + 1];
