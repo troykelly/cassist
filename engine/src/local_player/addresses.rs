@@ -121,6 +121,7 @@ mod tests {
             up: 1,
             addresses: addresses.iter().map(address).collect(),
             networks: Vec::new(),
+            elsewhere: Vec::new(),
         }
     }
 

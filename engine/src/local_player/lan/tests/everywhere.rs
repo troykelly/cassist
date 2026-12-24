@@ -23,6 +23,7 @@ fn cards(addresses: &[(&str, bool)]) -> Cards {
             address: [192, 168, 1, 0].into(),
             length: 24,
         }],
+        elsewhere: Vec::new(),
     };
     Some([card].into())
 }

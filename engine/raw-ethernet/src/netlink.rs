@@ -29,7 +29,9 @@ pub struct Netlink {
 pub enum Received {
     /// So many bytes of messages, for `messages`.
     Messages(usize),
-    /// The kernel had to drop some. Whoever keeps a list must ask for all of it again.
+    /// The kernel had to drop some. Whoever keeps a list must ask for all of it again, but only
+    /// after receiving until `WouldBlock`: until then the kernel drops further changes without
+    /// saying so again, and may still be giving an older answer.
     Lost,
     /// Longer than the buffer, and gone. Asking again gives the same, so the caller must not
     /// go on asking.
@@ -58,8 +60,10 @@ impl Netlink {
         (&self.file).write_all(question)
     }
 
-    /// 32 KiB are enough, unless a question about interfaces has `IFLA_EXT_MASK`: with that,
-    /// the kernel also tells of each virtual function of a card, in one message of any length.
+    /// 32 KiB are enough for usual computers, unless a question about interfaces has
+    /// `IFLA_EXT_MASK`: with that, the kernel also tells of each virtual function of a card, in
+    /// one message of any length. An answer that does not fit can also end early, with an error
+    /// number in the body of `NLMSG_DONE`.
     ///
     /// Messages from other programs are thrown away. Only one with the right to change the
     /// network can send them, and could keep this busy; it could also cut the network.
@@ -113,7 +117,9 @@ impl AsFd for Netlink {
 pub struct Message<'a> {
     pub kind: u16,
     /// With `NLM_F_DUMP_INTR` in a part of an answer, something changed while the kernel gave
-    /// it, so the whole may not fit together: ask again.
+    /// it, so the whole may not fit together: ask again. The kernel never says so for routes. And
+    /// IPv4 routes that go because an interface went down are not told at all: ask for them
+    /// again after every change of an interface or address.
     pub flags: u16,
     /// Of the question that this answers.
     pub question: u32,
@@ -286,6 +292,30 @@ pub(crate) mod tests {
         ip("addr add 198.51.100.77/32 dev lo\naddr del 198.51.100.77/32 dev lo\n");
         wait_for(&socket, libc::RTM_NEWADDR, &[198, 51, 100, 77], b"");
         wait_for(&socket, libc::RTM_DELADDR, &[198, 51, 100, 77], b"");
+        // Each group by itself, one after the other: the kernel tells of an IPv6 address later than
+        // of a route. The addresses are ones for documentation.
+        for (what, kind, bytes) in [
+            (
+                "addr 2001:db8:77::1/128 dev raw-a",
+                libc::RTM_NEWADDR,
+                &[0x20, 1, 0x0d, 0xb8, 0, 0x77][..],
+            ),
+            (
+                "route 203.0.113.77/32 dev raw-a",
+                libc::RTM_NEWROUTE,
+                &[203, 0, 113, 77],
+            ),
+            (
+                "route 2001:db8:78::/64 dev raw-a",
+                libc::RTM_NEWROUTE,
+                &[0x20, 1, 0x0d, 0xb8, 0, 0x78],
+            ),
+        ] {
+            let (object, rest) = what.split_once(' ').unwrap();
+            ip(&format!("{object} add {rest}\n"));
+            wait_for(&socket, kind, bytes, b"");
+            ip(&format!("{object} del {rest}\n"));
+        }
     }
 
     #[test]
@@ -305,6 +335,8 @@ pub(crate) mod tests {
     fn lost_changes_are_told_and_asking_again_works() {
         let _alone = alone();
         let socket = Netlink::open().unwrap();
+        // Only where these interfaces are, never on the computer itself.
+        all_interfaces(&socket);
         for way in ["add", "del"] {
             let lines = (0..3000).map(|n| {
                 let (high, low) = (n / 250, n % 250);
@@ -314,6 +346,8 @@ pub(crate) mod tests {
         }
         let mut into = vec![0; 32 << 10];
         while receive(&socket, &mut into) != Received::Lost {}
+        // What is still there must go first, or further losses would not be told.
+        while socket.receive(&mut into).is_ok() {}
         all_interfaces(&socket);
     }
 
@@ -323,6 +357,8 @@ pub(crate) mod tests {
         let _alone = alone();
         const MARK: &[u8] = b"not from the kernel";
         let socket = Netlink::open().unwrap();
+        // Only where these interfaces are, never on the computer itself.
+        all_interfaces(&socket);
         // The same without the check, to see that the message really comes this far.
         let unchecked = Netlink::open().unwrap();
         let other = Netlink::open().unwrap();

@@ -18,6 +18,10 @@
 //! Known limit: a rented server whose card has a private IPv4 address and a public IPv6
 //! network, but no public IPv4 address, looks like a home. Its neighbours could then try a
 //! handshake.
+//!
+//! Another one: a VPN set up by hand, whose own table is asked first and has only a default
+//! route, is not seen. Its devices count as home if they have addresses of the home network.
+//! `wg-quick` and Tailscale do not do that.
 
 use crate::cards::{Card, Cards};
 use std::{
@@ -165,14 +169,11 @@ pub(super) fn admit(
     found.then_some(()).ok_or(Refused::OtherNetwork)
 }
 
+/// Asks the card, because a part of its network can lead elsewhere, such as into a tunnel.
 /// IPv6 only within 64 bits or longer: a wider one is the network of a provider.
 fn is_connected(card: &Card, sender: IpAddr) -> bool {
-    card.networks.iter().any(|network| {
-        let is_home_sized = network.address.is_ipv4() || network.length >= 64;
-        is_home_sized
-            && network.length > 0
-            && Network::new(network.address, network.length)
-                .is_some_and(|network| network.contains(sender))
+    card.network_of(sender).is_some_and(|network| {
+        network.length > 0 && (network.address.is_ipv4() || network.length >= 64)
     })
 }
 
@@ -231,6 +232,7 @@ pub(super) mod tests {
                     up: 1,
                     addresses: Vec::new(),
                     networks: Vec::new(),
+                    elsewhere: Vec::new(),
                 });
                 found.len() - 1
             });
@@ -375,6 +377,47 @@ pub(super) mod tests {
         let sender = "2001:db8:1:9::7";
         assert_eq!(check(&home, &[], sender, "2001:db8:1:9::20"), Ok(()));
         assert_eq!(check(&home, &[], sender, "2001:db8:1:2::20"), OTHER);
+    }
+
+    /// The more exact route wins, always.
+    #[test]
+    fn a_part_that_leads_elsewhere_is_not_home() {
+        let part = |address: &str, length| cards::Network {
+            address: address.parse().unwrap(),
+            length,
+        };
+        let whole = cards(&[
+            ("eth0", "192.168.1.20/16"),
+            ("eth0", "fd00::20/64"),
+            ("eth0", "2001:db8:1:2::20/64"),
+            ("wg0", "192.168.7.1/24"),
+        ]);
+        let mut list = whole.clone().unwrap().to_vec();
+        list[0].elsewhere = vec![
+            part("192.168.7.0", 24),
+            part("fd00::7:0", 112),
+            part("2001:db8:1:2::7:0", 112),
+        ];
+        let split = Some(list.into());
+        for (peer, own) in [
+            ("192.168.7.9", "192.168.1.20"),
+            ("192.168.7.9", "192.168.7.1"),
+            ("fd00::7:9", "fd00::20"),
+            ("2001:db8:1:2::7:9", "2001:db8:1:2::20"),
+        ] {
+            assert_eq!(check(&split, &[], peer, own), OTHER, "{peer}");
+            assert_eq!(check(&whole, &[], peer, own), Ok(()), "{peer} without it");
+        }
+        for (peer, own) in [
+            ("192.168.8.9", "192.168.1.20"),
+            ("fd00::8:9", "fd00::20"),
+            ("2001:db8:1:2::8:9", "2001:db8:1:2::20"),
+        ] {
+            assert_eq!(check(&split, &[], peer, own), Ok(()), "{peer}");
+        }
+        // The owner can still let it in.
+        let added = ["192.168.7.0/24"];
+        assert_eq!(check(&split, &added, "192.168.7.9", "192.168.7.1"), Ok(()));
     }
 
     #[test]
