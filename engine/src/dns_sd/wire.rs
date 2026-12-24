@@ -84,6 +84,9 @@ pub(super) enum Data {
         target: Name,
     },
     Txt(Vec<Vec<u8>>),
+    /// The name has only records of these types, given in rising order, all below 256
+    /// (RFC 6762, section 6.1).
+    Nsec(Name, Vec<u16>),
     Other(u16, Vec<u8>),
 }
 
@@ -95,6 +98,7 @@ impl Data {
             Self::Ptr(_) => PTR,
             Self::Srv { .. } => SRV,
             Self::Txt(_) => TXT,
+            Self::Nsec(..) => NSEC,
             Self::Other(kind, _) => *kind,
         }
     }
@@ -125,10 +129,38 @@ impl Data {
                     out.extend(s);
                 }
             }
+            Self::Nsec(name, kinds) => {
+                plain_name(name, &mut out);
+                type_bits(kinds, &mut out);
+            }
             Self::Other(_, bytes) => out.extend(bytes),
         }
         out
     }
+}
+
+/// One block of bits (RFC 4034, section 4.1.2).
+fn type_bits(kinds: &[u16], out: &mut Vec<u8>) {
+    let mut bits = Vec::new();
+    for kind in kinds {
+        let at = usize::from(kind / 8);
+        if bits.len() <= at {
+            bits.resize(at + 1, 0);
+        }
+        bits[at] |= 0x80 >> (kind % 8);
+    }
+    out.extend([0, bits.len() as u8]);
+    out.extend(bits);
+}
+
+fn read_type_bits(raw: &[u8]) -> Option<Vec<u16>> {
+    let [0, len @ 1..=32, bits @ ..] = raw else {
+        return None;
+    };
+    (bits.len() == usize::from(*len)).then(|| {
+        let set = |kind: &u16| bits[usize::from(kind / 8)] & (0x80 >> (kind % 8)) != 0;
+        (0..bits.len() as u16 * 8).filter(set).collect()
+    })
 }
 
 fn plain_name(name: &Name, out: &mut Vec<u8>) {
@@ -197,7 +229,8 @@ impl Reader<'_> {
                 1..=63 => {
                     size += len + 1;
                     let label = self.bytes.get(at + 1..at + 1 + len).ok_or(Malformed)?;
-                    if size > 255 {
+                    // 255 bytes and the zero at the end (RFC 6762, appendix C).
+                    if size > 256 {
                         return Err(Malformed);
                     }
                     labels.push(label.to_vec());
@@ -247,6 +280,15 @@ impl Reader<'_> {
                 }
                 Data::Txt(strings)
             }
+            // One that we cannot read must not spoil the rest of the message.
+            NSEC => self
+                .name()
+                .ok()
+                .and_then(|name| {
+                    let kinds = read_type_bits(self.bytes.get(self.at..end)?)?;
+                    Some(Data::Nsec(name, kinds))
+                })
+                .unwrap_or_else(|| Data::Other(kind, raw.to_vec())),
             _ => Data::Other(kind, raw.to_vec()),
         };
         if matches!(kind, PTR | SRV) && self.at != end {
@@ -343,6 +385,17 @@ impl Message {
             w.u16(0);
             match &r.data {
                 Data::Ptr(name) => w.name(name),
+                // Never for simple resolvers, the only ones who get their question back
+                // (section 18.14).
+                Data::Srv { target, .. } if !self.response || self.questions.is_empty() => {
+                    let bytes = r.data.bytes();
+                    w.out.extend(&bytes[..6]);
+                    w.name(target);
+                }
+                Data::Nsec(name, kinds) => {
+                    w.name(name);
+                    type_bits(kinds, &mut w.out);
+                }
                 data => w.out.extend(data.bytes()),
             }
             let len = (w.out.len() - at - 2) as u16;
@@ -424,6 +477,49 @@ mod tests {
         assert_eq!(Message::read(&bytes), Ok(message));
         let text = b"_nmos-node";
         assert_eq!(bytes.windows(text.len()).filter(|w| w == text).count(), 1);
+    }
+
+    #[test]
+    fn the_longest_name_is_read() {
+        let label = "x".repeat(63);
+        let mut name = Name::new([label.as_str(); 3]);
+        name.0.push(vec![b'y'; 62]);
+        let message = |name| Message {
+            questions: vec![Question {
+                name,
+                kind: PTR,
+                unicast: false,
+            }],
+            ..Message::default()
+        };
+        // 255 bytes and the zero at the end.
+        let long = message(name.clone());
+        assert_eq!(Message::read(&long.write()), Ok(long));
+        name.0[3].push(b'y');
+        assert_eq!(Message::read(&message(name).write()), Err(Malformed));
+    }
+
+    #[test]
+    fn missing_types_are_read_and_written() {
+        let name = Name::new(["host", "local"]);
+        let record = |data| Record {
+            name: name.clone(),
+            flush: true,
+            ttl: 120,
+            data,
+        };
+        let mut message = Message {
+            response: true,
+            answers: vec![record(Data::Nsec(name.clone(), vec![A, AAAA]))],
+            ..Message::default()
+        };
+        assert_eq!(Message::read(&message.write()), Ok(message.clone()));
+        // Another form is not understood, but the rest of the message is.
+        message.answers = vec![
+            record(Data::Other(NSEC, vec![0, 1, 1, 0x40])),
+            record(Data::A(Ipv4Addr::LOCALHOST)),
+        ];
+        assert_eq!(Message::read(&message.write()), Ok(message));
     }
 
     #[test]

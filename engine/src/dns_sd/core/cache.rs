@@ -13,14 +13,16 @@ const MAX_BYTES_EACH: usize = MAX_BYTES / 8;
 /// Refresh queries at 80, 85, 90 and 95 % of the life time (RFC 6762, section 5.2).
 const REFRESHES: u64 = 4;
 
-/// The interface and [`Name::key`].
-type Key = (usize, Vec<u8>);
+/// The card and [`Name::key`].
+type Key = (u32, Vec<u8>);
 
 pub(super) struct Cached {
     pub record: Record,
     pub received: u64,
     pub expires: u64,
     refreshed: u64,
+    /// Up to 2 % of the life time, so that not everybody asks at the same moment.
+    later: u64,
     from: IpAddr,
 }
 
@@ -28,7 +30,7 @@ impl Cached {
     fn refresh_at(&self) -> u64 {
         let life = self.expires - self.received;
         if self.refreshed < REFRESHES {
-            self.received + life * (80 + 5 * self.refreshed) / 100
+            self.received + life * (800 + 50 * self.refreshed + self.later) / 1_000
         } else {
             self.expires
         }
@@ -79,14 +81,14 @@ impl Cache {
         self.all.records
     }
 
-    pub fn get(&self, interface: usize, name: &Name) -> &[Cached] {
-        let list = self.names.get(&(interface, name.key()));
+    pub fn get(&self, card: u32, name: &Name) -> &[Cached] {
+        let list = self.names.get(&(card, name.key()));
         list.map_or(&[], Vec::as_slice)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (usize, &Cached)> {
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Cached)> {
         let lists = self.names.iter();
-        lists.flat_map(|((interface, _), list)| list.iter().map(|c| (*interface, c)))
+        lists.flat_map(|((card, _), list)| list.iter().map(|c| (*card, c)))
     }
 
     pub fn next(&self) -> Option<u64> {
@@ -98,9 +100,9 @@ impl Cache {
     }
 
     /// Old values under the name and type of `record` end soon (section 10.2).
-    pub fn replace(&mut self, interface: usize, record: &Record, now: u64) {
+    pub fn replace(&mut self, card: u32, record: &Record, now: u64) {
         let mut soon = false;
-        if let Some(list) = self.names.get_mut(&(interface, record.name.key())) {
+        if let Some(list) = self.names.get_mut(&(card, record.name.key())) {
             for old in list {
                 if old.record.data.kind() == record.data.kind() && old.received + SECOND < now {
                     old.expires = old.expires.min(now + SECOND);
@@ -114,16 +116,16 @@ impl Cache {
         }
     }
 
-    /// `browsed`: somebody asked for exactly this name.
+    /// `browsed`: somebody asked for exactly this name. `later`: 0 to 20, by chance.
     pub fn learn(
         &mut self,
-        interface: usize,
+        card: u32,
         from: IpAddr,
         record: Record,
-        browsed: bool,
+        (browsed, later): (bool, u64),
         now: u64,
     ) {
-        let key = (interface, record.name.key());
+        let key = (card, record.name.key());
         let known = self
             .names
             .get_mut(&key)
@@ -157,6 +159,7 @@ impl Cache {
             received: now,
             expires,
             refreshed: 0,
+            later,
             from,
         };
         let size = new.size();
@@ -173,7 +176,7 @@ impl Cache {
             used.bytes += size;
         }
         if let Some(target) = new.target() {
-            *self.targets.entry((interface, target.key())).or_default() += 1;
+            *self.targets.entry((card, target.key())).or_default() += 1;
         }
         self.soon(new.due());
         self.names.entry(key).or_default().push(new);
@@ -183,12 +186,12 @@ impl Cache {
     /// something.
     fn remove(&mut self, gone: impl Fn(&Cached) -> bool) -> bool {
         let mut removed = Vec::new();
-        for ((interface, _), list) in &mut self.names {
+        for ((card, _), list) in &mut self.names {
             let old = list.extract_if(.., |c| gone(c));
-            removed.extend(old.map(|c| (*interface, c)));
+            removed.extend(old.map(|c| (*card, c)));
         }
         let changed = !removed.is_empty();
-        while let Some((interface, old)) = removed.pop() {
+        while let Some((card, old)) = removed.pop() {
             let size = old.size();
             self.all.records -= 1;
             self.all.bytes -= size;
@@ -200,7 +203,7 @@ impl Cache {
                 }
             }
             let Some(target) = old.target() else { continue };
-            let key = (interface, target.key());
+            let key = (card, target.key());
             if let Some(count) = self.targets.get_mut(&key) {
                 *count -= 1;
                 if *count > 0 {
@@ -210,13 +213,23 @@ impl Cache {
             }
             if let Some(list) = self.names.get_mut(&key) {
                 let old = list.extract_if(.., |c| !matches!(c.record.data, Data::Ptr(_)));
-                removed.extend(old.map(|c| (interface, c)));
+                removed.extend(old.map(|c| (card, c)));
             }
         }
         if changed {
             self.names.retain(|_, list| !list.is_empty());
         }
         changed
+    }
+
+    /// Everything that was heard on this card.
+    pub fn forget(&mut self, card: u32) {
+        for ((_, _), list) in self.names.iter_mut().filter(|((of, _), _)| *of == card) {
+            for cached in list {
+                cached.expires = 0;
+            }
+        }
+        self.remove(|c| c.expires == 0);
     }
 
     /// Keep only what these names lead to.
@@ -230,14 +243,14 @@ impl Cache {
     }
 
     /// Questions about what is over soon. Call after [`Cache::expire`].
-    pub fn refresh(&mut self, now: u64) -> Vec<(usize, Question)> {
+    pub fn refresh(&mut self, now: u64) -> Vec<(u32, Question)> {
         let mut questions = Vec::new();
         if self.next.is_none_or(|next| next > now) {
             return questions;
         }
         self.next = None;
         let mut next = None;
-        for ((interface, _), list) in &mut self.names {
+        for ((card, _), list) in &mut self.names {
             for cached in list {
                 if cached.refreshed < REFRESHES && cached.refresh_at() <= now {
                     while cached.refreshed < REFRESHES && cached.refresh_at() <= now {
@@ -248,7 +261,7 @@ impl Cache {
                         kind: cached.record.data.kind(),
                         unicast: false,
                     };
-                    questions.push((*interface, question));
+                    questions.push((*card, question));
                 }
                 let due = cached.due();
                 next = Some(next.map_or(due, |n: u64| n.min(due)));

@@ -3,17 +3,18 @@
 //! service discovery (RFC 6763). Uses only the interfaces it is given, and sends
 //! nothing unless something is offered or looked for.
 //!
-//! IPv4 only for now; IPv6 addresses in answers are passed on. A name on the network
-//! proves nothing about who uses it.
+//! IPv4 and IPv6, on cards that can come and go. A name on the network proves nothing
+//! about who uses it.
 
 mod core;
 mod wire;
 
-use self::core::{Core, Outgoing, To};
+pub use self::core::Direct;
+use self::core::{Core, Link, Outgoing, Place, To};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,6 +22,7 @@ use tokio::sync::{mpsc, watch};
 
 pub(crate) const PORT: u16 = 5353;
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const GROUP_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 const MAX_DATAGRAM: usize = 9_000;
 /// `MSG_DONTROUTE`, the same number on Linux and macOS.
 const DONT_ROUTE: i32 = 4;
@@ -52,8 +54,8 @@ impl Service {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Found {
     pub name: String,
-    /// The interface where it was seen.
-    pub interface: Ipv4Addr,
+    /// The network card where it was seen.
+    pub card: u32,
     pub host: String,
     pub addresses: Vec<IpAddr>,
     pub port: u16,
@@ -79,6 +81,31 @@ enum Command {
     ),
     Browse(String, Option<String>, watch::Sender<Arc<Vec<Found>>>),
     Unbrowse(watch::Sender<Arc<Vec<Found>>>),
+    Cards(Vec<Card>, std::sync::mpsc::Sender<()>),
+}
+
+/// The two sockets for one card and one family of addresses, both on port 5353 and shared
+/// with other programs. Nothing sent to this computer alone may arrive at them: it would
+/// be lost for the system's own service.
+#[derive(Debug)]
+pub struct Pair {
+    /// Bound to the group, and a member of it on this card only.
+    pub receive: UdpSocket,
+    /// Bound to an address of this card, a link-local one for IPv6. Connected to the
+    /// group, with 255 as the number of routers for everything. Answers to one asker go
+    /// out here as well.
+    pub send: UdpSocket,
+}
+
+/// A network card to use.
+#[derive(Debug)]
+pub struct Card {
+    /// The number that the system gives it.
+    pub index: u32,
+    /// The addresses to tell others, with the length of their networks.
+    pub addresses: Vec<(IpAddr, u8)>,
+    pub v4: Option<Pair>,
+    pub v6: Option<Pair>,
 }
 
 /// Multicast DNS on some interfaces. Ends, with goodbyes, once this and all that came
@@ -86,6 +113,7 @@ enum Command {
 #[derive(Clone)]
 pub struct DnsSd {
     commands: mpsc::UnboundedSender<Command>,
+    direct: watch::Receiver<Direct>,
 }
 
 /// Offered until dropped.
@@ -129,32 +157,75 @@ fn txt_is_valid(txt: &[(String, String)]) -> bool {
 }
 
 impl DnsSd {
-    /// `host` is the name under `.local` for this computer's addresses, without dots.
-    /// It should not be the one that the system itself uses.
+    /// On the cards with these addresses, with sockets of its own. For `host`, see
+    /// [`DnsSd::start`].
     pub fn open(host: &str, interfaces: &[Ipv4Addr]) -> io::Result<Self> {
-        if !label(host) || host.len() > 50 || host.contains('.') || interfaces.is_empty() {
-            return Err(invalid("invalid host name or no interface"));
+        if interfaces.is_empty() {
+            return Err(invalid("no interface"));
         }
-        let sockets = interfaces
-            .iter()
-            .map(|&interface| open(interface))
-            .collect::<io::Result<Vec<_>>>()?;
+        let mut cards: Vec<Card> = Vec::new();
+        for (at, &address) in interfaces.iter().enumerate() {
+            let network = network_of(address);
+            let name = network.as_ref().map(|n| n.name.as_str());
+            let pair = open(address.into(), 0, name)?;
+            cards.push(Card {
+                // Without a number from the system, one that no card has.
+                index: network.as_ref().map_or(u32::MAX - at as u32, |n| n.index),
+                addresses: vec![(address.into(), network.map_or(32, |n| n.length))],
+                v4: Some(pair),
+                v6: None,
+            });
+        }
+        let dns = Self::start(host)?;
+        dns.set_cards(cards)?;
+        Ok(dns)
+    }
+
+    /// Without a card at first; see [`DnsSd::set_cards`]. `host` is the name under `.local`
+    /// for this computer's addresses, without dots. It should not be the one that the
+    /// system itself uses.
+    pub fn start(host: &str) -> io::Result<Self> {
+        if !label(host) || host.len() > 50 || host.contains('.') {
+            return Err(invalid("invalid host name"));
+        }
         let mut seed = [0; 8];
         getrandom::fill(&mut seed).map_err(|_| io::Error::other("no random numbers"))?;
-        let core = Core::new(
-            host.to_owned(),
-            interfaces.to_vec(),
-            u64::from_ne_bytes(seed),
-        );
+        let core = Core::new(host.to_owned(), u64::from_ne_bytes(seed));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
             .build()?;
         let (commands, receiver) = mpsc::unbounded_channel();
+        let (counts, direct) = watch::channel(Direct::default());
         std::thread::Builder::new()
             .name("dns-sd".into())
-            .spawn(move || runtime.block_on(run(core, sockets, receiver)))?;
-        Ok(Self { commands })
+            .spawn(move || runtime.block_on(run(core, receiver, counts)))?;
+        Ok(Self { commands, direct })
+    }
+
+    /// The complete list of cards to use from now on. Call it again whenever a card came,
+    /// went, has other addresses or was without its network: all names are then checked
+    /// and told anew (RFC 6762, section 8). The answer comes, or its sender is gone, when
+    /// the goodbyes were sent and the sockets of before are closed.
+    pub fn set_cards(&self, cards: Vec<Card>) -> io::Result<std::sync::mpsc::Receiver<()>> {
+        let mut seen = std::collections::HashSet::new();
+        if !cards.iter().all(|c| c.index != 0 && seen.insert(c.index)) {
+            return Err(invalid("a card without a number, or twice"));
+        }
+        for card in &cards {
+            for pair in [&card.v4, &card.v6].into_iter().flatten() {
+                pair.receive.set_nonblocking(true)?;
+                pair.send.set_nonblocking(true)?;
+            }
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        self.send(Command::Cards(cards, done))?;
+        Ok(wait)
+    }
+
+    /// Answers that went to one asker alone since the start.
+    pub fn direct_answers(&self) -> Direct {
+        *self.direct.borrow()
     }
 
     pub fn advertise(&self, service: Service) -> io::Result<Advert> {
@@ -254,40 +325,143 @@ impl Drop for Browser {
     }
 }
 
-/// Bound to the group, so nothing sent to this computer alone arrives here, and nothing
-/// from other interfaces. Other programs can use the port as well.
-fn open(interface: Ipv4Addr) -> io::Result<Socket> {
-    if interface.is_unspecified() || interface.is_multicast() || interface.is_broadcast() {
-        return Err(invalid("not an interface address"));
+struct Network {
+    name: String,
+    index: u32,
+    length: u8,
+}
+
+/// The card with this address, as the system's table of routes says.
+fn network_of(address: Ipv4Addr) -> Option<Network> {
+    let table = std::fs::read_to_string("/proc/net/route").ok()?;
+    let (name, length) = find_route(&table, address)?;
+    let path = std::path::Path::new("/sys/class/net").join(&name);
+    let index = std::fs::read_to_string(path.join("ifindex")).ok()?;
+    Some(Network {
+        name,
+        index: index.trim().parse().ok()?,
+        length,
+    })
+}
+
+/// The nearest network without a router. Numbers are in the order of the computer.
+fn find_route(table: &str, address: Ipv4Addr) -> Option<(String, u8)> {
+    let own = u32::from_ne_bytes(address.octets());
+    let networks = table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let number = |at: usize| u32::from_str_radix(fields.get(at)?, 16).ok();
+        let (to, router, mask) = (number(1)?, number(2)?, number(7)?);
+        let ours = mask != 0 && router == 0 && own & mask == to;
+        ours.then(|| (fields[0].to_owned(), mask.count_ones() as u8))
+    });
+    networks.max_by_key(|(_, length)| *length)
+}
+
+impl Pair {
+    /// `card` is the name of the network card and `index` its number. `address` is one of
+    /// its own; for IPv6 it must be link-local.
+    pub fn open(card: &str, index: u32, address: IpAddr) -> io::Result<Self> {
+        open(address, index, Some(card))
     }
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_reuse_address(true)?;
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-    #[cfg(target_os = "linux")]
-    socket.set_multicast_all_v4(false)?;
-    socket.bind(&SocketAddr::from((GROUP, PORT)).into())?;
-    socket.join_multicast_v4(&GROUP, &interface)?;
-    socket.set_multicast_if_v4(&interface)?;
-    socket.set_multicast_ttl_v4(255)?;
-    socket.set_ttl_v4(255)?;
-    // Other programs on this computer must hear us.
-    socket.set_multicast_loop_v4(true)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
+}
+
+fn open(address: IpAddr, index: u32, card: Option<&str>) -> io::Result<Pair> {
+    let usable = match address {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local() && index != 0,
+    };
+    if !usable {
+        return Err(invalid("not an address of a card, or not link-local"));
+    }
+    let on_card = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => SocketAddr::from((ip, PORT)),
+        IpAddr::V6(ip) => SocketAddrV6::new(ip, PORT, 0, index).into(),
+    };
+    let socket = |ip: IpAddr| {
+        let domain = Domain::for_address(on_card(ip));
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        if ip.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        socket.set_reuse_address(true)?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        socket.set_reuse_port(true)?;
+        #[cfg(target_os = "linux")]
+        if let Some(card) = card {
+            socket.bind_device(Some(card.as_bytes()))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = card;
+        socket.bind(&on_card(ip).into())?;
+        io::Result::Ok(socket)
+    };
+    let group = if address.is_ipv4() {
+        GROUP.into()
+    } else {
+        GROUP_V6.into()
+    };
+    let (receive, send) = (socket(group)?, socket(address)?);
+    // 255 for everything (section 11), and other programs on this computer must hear us.
+    match address {
+        IpAddr::V4(address) => {
+            #[cfg(target_os = "linux")]
+            receive.set_multicast_all_v4(false)?;
+            receive.join_multicast_v4(&GROUP, &address)?;
+            send.set_multicast_if_v4(&address)?;
+            send.set_multicast_ttl_v4(255)?;
+            send.set_ttl_v4(255)?;
+            send.set_multicast_loop_v4(true)?;
+        }
+        IpAddr::V6(_) => {
+            #[cfg(target_os = "linux")]
+            receive.set_multicast_all_v6(false)?;
+            receive.join_multicast_v6(&GROUP_V6, index)?;
+            send.set_multicast_if_v6(index)?;
+            send.set_multicast_hops_v6(255)?;
+            send.set_unicast_hops_v6(255)?;
+            send.set_multicast_loop_v6(true)?;
+        }
+    }
+    // So it receives nothing: the group itself never sends.
+    send.connect(&on_card(group).into())?;
+    Ok(Pair {
+        receive: receive.into(),
+        send: send.into(),
+    })
 }
 
 /// Only to somebody on the same network, never through a router: whoever forges the sender
-/// of a question must not make us send to the world (RFC 6762, section 11).
+/// of a question must not make us send to the world (RFC 6762, section 11). The core has
+/// checked it already. For IPv6 the kernel ignores the flag, but there we send from a
+/// link-local address, which no router may pass on.
 fn send_near(socket: &tokio::net::UdpSocket, bytes: &[u8], to: SocketAddr) -> io::Result<usize> {
     socket2::SockRef::from(socket).send_to_with_flags(bytes, &to.into(), DONT_ROUTE)
 }
 
+/// A socket to send with. The task that receives ends with it.
+struct Line {
+    link: Link,
+    send: tokio::net::UdpSocket,
+    reader: tokio::task::AbortHandle,
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+type Heard = (Link, SocketAddr, wire::Message);
+
 struct Owner {
     core: Core,
-    sockets: Vec<Arc<tokio::net::UdpSocket>>,
+    lines: Vec<Line>,
+    heard: mpsc::Sender<Heard>,
     adverts: Vec<(u64, watch::Sender<Option<String>>)>,
     browses: Vec<(u64, watch::Sender<Arc<Vec<Found>>>)>,
+    counts: watch::Sender<Direct>,
+    /// Lines that are used once more, for goodbyes.
+    old_lines: Vec<Line>,
     /// Dropped after the next messages were sent.
     waiting: Vec<std::sync::mpsc::Sender<()>>,
     /// The state of the records that was published.
@@ -295,22 +469,21 @@ struct Owner {
     started: Instant,
 }
 
-async fn run(core: Core, sockets: Vec<Socket>, mut commands: mpsc::UnboundedReceiver<Command>) {
-    let sockets: io::Result<Vec<_>> = sockets
-        .into_iter()
-        .map(|s| tokio::net::UdpSocket::from_std(s.into()).map(Arc::new))
-        .collect();
-    let Ok(sockets) = sockets else { return };
+async fn run(
+    core: Core,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    counts: watch::Sender<Direct>,
+) {
     // Bounded: a flood is dropped by the kernel, not collected here.
-    let (sender, mut datagrams) = mpsc::channel(64);
-    for (interface, socket) in sockets.iter().enumerate() {
-        tokio::spawn(read(interface, socket.clone(), sender.clone()));
-    }
+    let (heard, mut datagrams) = mpsc::channel(64);
     let mut owner = Owner {
         core,
-        sockets,
+        lines: Vec::new(),
+        heard,
         adverts: Vec::new(),
         browses: Vec::new(),
+        counts,
+        old_lines: Vec::new(),
         waiting: Vec::new(),
         revision: 0,
         started: Instant::now(),
@@ -337,36 +510,35 @@ async fn run(core: Core, sockets: Vec<Socket>, mut commands: mpsc::UnboundedRece
                     return;
                 }
             },
-            Some((interface, from, message)) = datagrams.recv() => {
+            Some((link, from, message)) = datagrams.recv() => {
                 let now = owner.now();
-                owner.core.receive(interface, from, message, now, &mut out);
+                owner.core.receive(link, from, message, now, &mut out);
             }
             () = sleep => {}
         }
-        let now = owner.now();
-        owner.core.poll(now, &mut out);
+        if owner.old_lines.is_empty() {
+            let now = owner.now();
+            owner.core.poll(now, &mut out);
+        }
         owner.send(out).await;
+        owner.old_lines.clear();
         owner.waiting.clear();
         owner.publish();
     }
 }
 
-async fn read(
-    interface: usize,
-    socket: Arc<tokio::net::UdpSocket>,
-    sender: mpsc::Sender<(usize, SocketAddr, wire::Message)>,
-) {
+async fn read(link: Link, socket: tokio::net::UdpSocket, heard: mpsc::Sender<Heard>) {
     let mut bytes = vec![0; MAX_DATAGRAM];
     loop {
         match socket.recv_from(&mut bytes).await {
             Ok((len, from)) => {
                 if let Ok(message) = wire::Message::read(&bytes[..len]) {
-                    if sender.send((interface, from, message)).await.is_err() {
+                    if heard.send((link, from, message)).await.is_err() {
                         return;
                     }
                 }
             }
-            // An error of an earlier send, or an interface that is down for now.
+            // An error of an earlier send, or a card that is down for now.
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
     }
@@ -398,6 +570,31 @@ impl Owner {
                 let id = self.core.browse(&kind, subtype.as_deref(), now);
                 self.browses.push((id, key));
             }
+            Command::Cards(cards, done) => {
+                let mut lines = Vec::new();
+                let mut places = Vec::new();
+                for card in cards {
+                    let mut line = |pair: Option<Pair>, v6| {
+                        let link = Link {
+                            card: card.index,
+                            v6,
+                        };
+                        let line = pair.and_then(|pair| self.line(link, pair).ok());
+                        let works = line.is_some();
+                        lines.extend(line);
+                        works
+                    };
+                    places.push(Place {
+                        card: card.index,
+                        v4: line(card.v4, false),
+                        v6: line(card.v6, true),
+                        addresses: card.addresses,
+                    });
+                }
+                self.old_lines = std::mem::replace(&mut self.lines, lines);
+                self.core.set_places(places, now, out);
+                self.waiting.push(done);
+            }
             Command::Unbrowse(key) => {
                 if let Some(at) = self.browses.iter().position(|(_, k)| k.same_channel(&key)) {
                     self.core.stop(self.browses.swap_remove(at).0);
@@ -406,22 +603,39 @@ impl Owner {
         }
     }
 
+    fn line(&self, link: Link, pair: Pair) -> io::Result<Line> {
+        let receive = tokio::net::UdpSocket::from_std(pair.receive)?;
+        let send = tokio::net::UdpSocket::from_std(pair.send)?;
+        let reader = tokio::spawn(read(link, receive, self.heard.clone())).abort_handle();
+        Ok(Line { link, send, reader })
+    }
+
     async fn send(&self, out: Vec<Outgoing>) {
+        let lines = if self.old_lines.is_empty() {
+            &self.lines
+        } else {
+            &self.old_lines
+        };
         for outgoing in out {
-            let socket = &self.sockets[outgoing.interface];
+            let Some(line) = lines.iter().find(|l| l.link == outgoing.link) else {
+                continue;
+            };
             let bytes = outgoing.message.write();
             // Lost is lost: everything here is repeated.
             let _ = match outgoing.to {
-                To::Group => {
-                    let group = SocketAddrV4::new(GROUP, PORT);
-                    socket.send_to(&bytes, group).await
-                }
-                To::One(address) => send_near(socket, &bytes, address),
+                To::Group => line.send.send(&bytes).await,
+                To::One(address) => send_near(&line.send, &bytes, address),
             };
         }
     }
 
     fn publish(&mut self) {
+        let counts = self.core.counts();
+        self.counts.send_if_modified(|old| {
+            let new = *old != counts;
+            *old = counts;
+            new
+        });
         for (id, key) in &self.adverts {
             let name = self.core.advertised(*id);
             key.send_if_modified(|old| {
@@ -452,6 +666,37 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As the kernel shows it on a computer with the lowest byte first.
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn the_nearest_network_counts() {
+        let table = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\n\
+            eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\n\
+            eth1\t000200C0\t00000000\t0001\t0\t0\t0\t80FFFFFF\n";
+        let find = |last| find_route(table, Ipv4Addr::new(192, 0, 2, last));
+        assert_eq!(find(9), Some(("eth1".into(), 25)));
+        assert_eq!(find(200), Some(("eth0".into(), 24)));
+        assert_eq!(find_route(table, Ipv4Addr::new(198, 51, 100, 1)), None);
+    }
+
+    #[test]
+    fn cards_without_a_number_are_refused() {
+        let dns = DnsSd::start("cassist-test").unwrap();
+        let card = |index| Card {
+            index,
+            addresses: Vec::new(),
+            v4: None,
+            v6: None,
+        };
+        assert!(dns.set_cards(vec![card(0)]).is_err());
+        assert!(dns.set_cards(vec![card(3), card(3)]).is_err());
+        // Without any socket: no message, no error, and an end.
+        let done = dns.set_cards(vec![card(3)]).unwrap();
+        assert!(done.recv_timeout(Duration::from_secs(5)).is_err());
+        assert_eq!(dns.direct_answers(), Direct::default());
+    }
 
     #[tokio::test]
     async fn sends_nothing_through_a_router() {
