@@ -32,9 +32,10 @@ any other value, it is an `invalid_request`.
   causes none. It is no jump, and `trackInstance` stays the same.
 - There is no mute. A client may set 0, and later the value that it had before.
 - The value belongs to the player, not to a controller. It outlasts tracks, `stop`, and a restart of the
-  player or of the computer. In rare cases it is 100 again, or an older value: if the player could not
-  save or read it, after an older version without a volume, or with a new or restored state folder. So a
-  client must not rely on it to protect anybody's ears.
+  player or of the computer. A player whose volume nobody has set starts at 50. One that cannot read the
+  value that was set starts at 35, until somebody sets another. In rare cases it is an older value: if
+  the player could not save it, or with a restored state folder. Older versions of the player started at
+  100 in all these cases. So a client must not rely on it to protect anybody's ears.
 
 ## Many values in a row
 

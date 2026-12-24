@@ -418,7 +418,6 @@ fn does_not_open_the_key_beside_a_player_without_network_control() {
     added(&shelf, &fixture);
     // This player has no lock for its helpers, so only its own lock can tell.
     let folder = fixture.runtime.join("cassist");
-    fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
     fs::write(folder.join("helpers"), "").unwrap();
     fixture.start();
     let asked = shelf.asked.lock().unwrap().len();
@@ -438,7 +437,6 @@ fn does_not_open_the_key_beside_a_player_without_network_control() {
 fn a_player_waits_for_a_command_that_has_its_lock() {
     let mut fixture = Fixture::idle();
     let folder = fixture.runtime.join("cassist");
-    fs::DirBuilder::new().mode(0o700).create(&folder).unwrap();
     let command = fs::File::open(&folder).unwrap();
     command.try_lock().unwrap();
     fixture.server = Some(fixture.spawn_server("default-children", DEVICE));

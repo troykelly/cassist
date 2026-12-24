@@ -30,7 +30,7 @@ use super::{
     queue::Queue,
     speakers::Speakers,
     Config, Error, Folder, Format, Modes, Opener, Percent, QueueStatus, Repeat, Sink, State,
-    Status, Tags, Track,
+    Status, Tags, Track, VolumeFrom,
 };
 use crate::{
     session::{Limits, Session},
@@ -615,6 +615,18 @@ impl Owner {
         waits || self.opening.is_some()
     }
 
+    fn set_volume(&mut self, percent: Percent, from: VolumeFrom) {
+        self.block.set_volume(percent);
+        if self.active.is_none() {
+            // Nothing is heard that could click.
+            self.block.gain = self.block.wanted;
+        }
+        self.board.update(|shown| {
+            shown.view.volume = percent;
+            shown.view.volume_from = from;
+        });
+    }
+
     fn handle(&mut self, command: Command) -> Result<(), Error> {
         match command {
             Command::Play(track) => {
@@ -638,12 +650,11 @@ impl Owner {
                 instance,
             } => self.seek(position_ms, instance),
             Command::Volume(percent) => {
-                self.block.set_volume(percent);
-                if self.active.is_none() {
-                    // Nothing is heard that could click.
-                    self.block.gain = self.block.wanted;
-                }
-                self.board.update(|shown| shown.view.volume = percent);
+                self.set_volume(percent, VolumeFrom::Choice);
+                Ok(())
+            }
+            Command::StartVolume(percent, from) => {
+                self.set_volume(percent, from);
                 Ok(())
             }
             Command::Repeat(repeat) => {
@@ -709,6 +720,7 @@ impl Owner {
                 instance,
                 seeks: shown.view.seeks,
                 volume: shown.view.volume,
+                volume_from: shown.view.volume_from,
                 modes: shown.view.modes,
                 clock_breaks: shown.view.clock_breaks,
                 queue,
@@ -1348,6 +1360,7 @@ impl Owner {
                 last_skipped: shown.view.last_skipped.take(),
                 seeks: shown.view.seeks,
                 volume: shown.view.volume,
+                volume_from: shown.view.volume_from,
                 modes: shown.view.modes,
                 clock_breaks: shown.view.clock_breaks,
                 ..View::STOPPED

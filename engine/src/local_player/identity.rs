@@ -299,7 +299,7 @@ pub(super) struct Folder {
 }
 
 /// A folder that may not be durable yet, and may have somebody inside. It gives
-/// out neither the key nor the pairings before `settle`.
+/// out neither the key nor the pairings before `settle`, only the volume.
 #[must_use]
 pub(super) struct Unsettled(Folder);
 
@@ -307,6 +307,12 @@ impl Unsettled {
     /// See `Folder::lifeline`. The lock is there already.
     pub(super) fn lifeline(&self) -> Result<OwnedFd, Error> {
         self.0.lifeline()
+    }
+
+    /// See `Folder::volume`. The only content that may be read before `settle`: it is no secret,
+    /// and decides about nothing else.
+    pub(super) fn volume(&self) -> Result<Option<u8>, Error> {
+        self.0.volume()
     }
 
     /// Makes sure that the folder is durable and closed, and that nobody else is
@@ -691,10 +697,16 @@ impl Folder {
         )
     }
 
-    /// `None` if there is none, or nothing that can be used.
-    pub(super) fn volume(&self) -> Option<u8> {
-        let text = self.read(VOLUME).ok()??;
-        std::str::from_utf8(&text).ok()?.trim_end().parse().ok()
+    /// `None` if none was ever saved.
+    pub(super) fn volume(&self) -> Result<Option<u8>, Error> {
+        let Some(text) = self.read(VOLUME)? else {
+            return Ok(None);
+        };
+        let number = std::str::from_utf8(&text).map(|text| text.trim_end().parse());
+        match number {
+            Ok(Ok(percent)) => Ok(Some(percent)),
+            _ => Err(Error::UnsafeFile),
+        }
     }
 
     /// The time of the last backup, and whether the pairings were changed since.

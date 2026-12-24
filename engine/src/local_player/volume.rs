@@ -3,10 +3,13 @@
 //! at once, but is emptied when the computer restarts. The state folder, if the player has
 //! one, outlasts that, and gets a value once it has settled.
 
-use super::{audio::Percent, identity::Folder};
+use super::{
+    audio::{Percent, VolumeFrom},
+    identity::{self, Folder},
+};
 use std::{
     fs,
-    io::Read,
+    io::{ErrorKind, Read},
     path::PathBuf,
     sync::{
         atomic::{AtomicU8, Ordering},
@@ -17,11 +20,42 @@ use std::{
 const NAME: &str = "volume";
 const TEMPORARY: &str = "volume.tmp";
 
-/// Nobody chose a volume, and none was found. The 100 that is used then must never replace a
+/// Nobody chose a volume, and none was found. The one that is used then must never replace a
 /// value that could only not be read.
 const NONE: u8 = u8::MAX;
 /// More than any value needs.
 const MAX_FILE: u64 = 16;
+
+/// What one of the two places says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Saved {
+    Volume(Percent),
+    /// Nothing was ever saved there.
+    Never,
+    /// There can be a value, but it cannot be read.
+    Unread,
+}
+
+impl Saved {
+    /// The volume to start with. An unknown one never becomes loud.
+    pub(super) fn start(self) -> (Percent, VolumeFrom) {
+        match self {
+            Self::Volume(percent) => (percent, VolumeFrom::Choice),
+            Self::Never => (Percent::FIRST, VolumeFrom::Nobody),
+            Self::Unread => (Percent::QUIET, VolumeFrom::Unread),
+        }
+    }
+}
+
+impl From<Result<Option<u8>, identity::Error>> for Saved {
+    fn from(read: Result<Option<u8>, identity::Error>) -> Self {
+        match read.map(|percent| percent.map(Percent::try_from)) {
+            Ok(None) => Self::Never,
+            Ok(Some(Ok(percent))) => Self::Volume(percent),
+            Ok(Some(Err(_))) | Err(_) => Self::Unread,
+        }
+    }
+}
 
 pub(super) struct Memory {
     runtime: PathBuf,
@@ -50,18 +84,24 @@ impl Memory {
         self.state.as_ref()?.upgrade()
     }
 
-    /// `None` if nothing usable is there. What is in the runtime directory is never older.
-    pub(super) fn load(&self) -> Option<Percent> {
-        let usable = |percent: u8| percent.try_into().ok();
+    /// `state` is what the state folder says, if the player has one. What is in the runtime
+    /// directory is never older.
+    pub(super) fn load(&self, state: Saved) -> Saved {
         let runtime = || {
+            let file = match fs::File::open(self.runtime.join(NAME)) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Saved::Never,
+                file => file.ok(),
+            };
             let mut text = String::new();
-            let file = fs::File::open(self.runtime.join(NAME)).ok()?;
-            file.take(MAX_FILE).read_to_string(&mut text).ok()?;
-            text.trim_end().parse().ok()
+            let read = file.and_then(|file| file.take(MAX_FILE).read_to_string(&mut text).ok());
+            let percent = read.and_then(|_| text.trim_end().parse::<u8>().ok()?.try_into().ok());
+            percent.map_or(Saved::Unread, Saved::Volume)
         };
-        runtime()
-            .and_then(usable)
-            .or_else(|| self.state()?.volume().and_then(usable))
+        match (runtime(), state) {
+            (Saved::Volume(percent), _) | (_, Saved::Volume(percent)) => Saved::Volume(percent),
+            (Saved::Never, Saved::Never) => Saved::Never,
+            _ => Saved::Unread,
+        }
     }
 
     /// What `load` found is really used. If it answered too late, it is not.
@@ -69,10 +109,10 @@ impl Memory {
         self.latest.store(percent.get(), Ordering::SeqCst);
     }
 
-    /// At the end of the player, with its volume then. The 100 of a start that found nothing is
+    /// At the end of the player, with its volume then. The one of a start that found nothing is
     /// no choice of anybody, so it is not saved.
-    pub(super) fn end(&self, percent: Percent) {
-        if self.latest.load(Ordering::SeqCst) != NONE || percent != Percent::FULL {
+    pub(super) fn end(&self, percent: Percent, from: VolumeFrom) {
+        if from == VolumeFrom::Choice {
             self.note(percent);
             self.keep();
         }
@@ -103,7 +143,7 @@ impl Memory {
         };
         let _keeping = self.keeping.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = self.latest.load(Ordering::SeqCst);
-        if latest != NONE && state.volume() != Some(latest) {
+        if latest != NONE && state.volume() != Ok(Some(latest)) {
             let _ = state.save_volume(latest);
         }
     }
@@ -123,15 +163,19 @@ mod tests {
     fn remembers_the_volume_and_ignores_anything_else() {
         let scratch = Scratch::new();
         let memory = Memory::new(scratch.0.clone(), None);
-        assert_eq!(memory.load(), None);
+        let load = || memory.load(Saved::Never);
+        assert_eq!(load(), Saved::Never);
         for value in [0, 40, 100].map(percent) {
             assert!(memory.note(value));
             memory.keep();
-            assert_eq!(memory.load(), Some(value));
+            assert_eq!(load(), Saved::Volume(value));
         }
         for text in ["", "101", "-1", "loud"] {
             fs::write(scratch.0.join(NAME), text).unwrap();
-            assert_eq!(memory.load(), None, "{text}");
+            assert_eq!(load(), Saved::Unread, "{text}");
+            // The other place still counts.
+            let saved = Saved::Volume(percent(30));
+            assert_eq!(memory.load(saved), saved);
         }
     }
 
@@ -143,55 +187,70 @@ mod tests {
         let folder = Folder::open(&state.0, owner, Access::Open, || true);
         let folder = Arc::new(folder.unwrap().settle().unwrap());
         let memory = Memory::new(runtime.0.clone(), Some(&folder));
-        assert_eq!(memory.load(), None);
+        let load = || memory.load(folder.volume().into());
+        assert_eq!(load(), Saved::Never);
         memory.note(percent(20));
         memory.keep();
         memory.note(percent(40));
-        assert_eq!(memory.load(), Some(percent(40)));
+        assert_eq!(load(), Saved::Volume(percent(40)));
         fs::remove_file(runtime.0.join(NAME)).unwrap();
-        assert_eq!(memory.load(), Some(percent(20)));
+        assert_eq!(load(), Saved::Volume(percent(20)));
         // No new value can be written, as if the file system were full. The old one goes.
         memory.note(percent(90));
         fs::create_dir(runtime.0.join(TEMPORARY)).unwrap();
         assert!(!memory.note(percent(20)));
         memory.keep();
-        assert_eq!(memory.load(), Some(percent(20)));
+        assert_eq!(load(), Saved::Volume(percent(20)));
         fs::remove_dir(runtime.0.join(TEMPORARY)).unwrap();
         // Whatever is wrong with the file, the player starts.
         let file = state.0.join("identity/volume");
         for text in ["", "101", "loud", &"1".repeat(20_000)] {
             fs::write(&file, text).unwrap();
-            assert_eq!(memory.load(), None);
+            assert_eq!(load(), Saved::Unread);
         }
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
-        assert_eq!(memory.load(), None);
+        assert_eq!(load(), Saved::Unread);
         memory.keep();
-        assert_eq!(memory.load(), None);
+        assert_eq!(load(), Saved::Unread);
     }
+
     /// The state folder could not be used at one start, for example because the computer was
-    /// busy. That start plays at 100, which nobody chose.
+    /// busy. Nobody chose the volume of that start.
     #[test]
-    fn a_start_that_finds_nothing_replaces_nothing() {
+    fn a_start_that_finds_nothing_is_quiet_and_replaces_nothing() {
         let (runtime, state) = (Scratch::new(), Scratch::new());
         fs::set_permissions(&state.0, fs::Permissions::from_mode(0o700)).unwrap();
         let owner = current_user().unwrap();
         let folder = Folder::open(&state.0, owner, Access::Open, || true);
         let folder = Arc::new(folder.unwrap().settle().unwrap());
         folder.save_volume(30).unwrap();
+        let saved = || Saved::from(folder.volume());
         let without = Memory::new(runtime.0.clone(), None);
-        assert_eq!(without.load(), None);
-        without.end(Percent::FULL);
+        let (volume, from) = without.load(Saved::Unread).start();
+        assert_eq!((volume, from), (Percent::QUIET, VolumeFrom::Unread));
+        without.end(volume, from);
         assert!(!runtime.0.join(NAME).exists());
-        // Its disk answered too late, so this start played at 100 too.
+        // Its disk answered too late, so this start was quiet too.
         let late = Memory::new(runtime.0.clone(), Some(&folder));
-        assert_eq!(late.load(), Some(percent(30)));
-        late.end(Percent::FULL);
+        late.end(volume, from);
+        late.keep();
+        assert!(!runtime.0.join(NAME).exists());
         let memory = Memory::new(runtime.0.clone(), Some(&folder));
-        assert_eq!(memory.load(), Some(percent(30)));
-        // But what somebody chose counts, 100 as well.
-        memory.found(percent(30));
-        memory.end(Percent::FULL);
-        assert_eq!(memory.load(), Some(Percent::FULL));
+        assert_eq!(memory.load(saved()), Saved::Volume(percent(30)));
+        // But what somebody chose counts, even if it is the same as the quiet one.
+        for chosen in [Percent::QUIET, Percent::FIRST, Percent::FULL] {
+            memory.end(chosen, VolumeFrom::Choice);
+            assert_eq!(memory.load(saved()), Saved::Volume(chosen));
+            assert_eq!(saved(), Saved::Volume(chosen));
+        }
+    }
+
+    #[test]
+    fn a_new_player_starts_in_the_middle() {
+        let start = Saved::from(Ok(None)).start();
+        assert_eq!(start, (Percent::FIRST, VolumeFrom::Nobody));
+        assert!(Percent::QUIET.get() < Percent::FIRST.get());
+        assert!(Percent::FIRST.get() < Percent::FULL.get());
     }
 }

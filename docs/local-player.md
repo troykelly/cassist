@@ -40,9 +40,15 @@ cassist-engine player status
 
 With several speakers, a new volume is heard after a little more than half a second. The volume
 applies to everything that is played, and stays after an update or a restart of the player. With
-network control on, it also stays after a restart of the computer. Without it, the volume is then
-100 again, which leaves the sound exactly as it is, and also after you log out, unless your
-services go on then. The volume of the sound card is not touched.
+network control on, it also stays after a restart of the computer. Without it, the volume is
+forgotten then, and also after you log out, unless your services go on then. The volume of the
+sound card is not touched.
+
+A player whose volume nobody has set starts at 50. Only 100 leaves the sound exactly as it is in
+the file. If the player cannot read the volume that you had set, for example because the disk is too
+slow or the file is damaged, it starts at 35, and `status` says so until you set the volume. That is
+quiet, but not silent. The volume you had set is not overwritten, and counts again at the next start
+that can read it.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits
@@ -57,6 +63,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `track` | Path relative to the library, or null |
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `volume` | Only if it is not 100 |
+| `volumeUnread` | `true`, only if the volume that was set could not be read, until somebody sets one |
 | `repeat` | `all` or `one`, only if it is on |
 | `shuffle` | `true`, only if it is on |
 | `error` | Error category, or null |
@@ -381,7 +388,7 @@ replaced.
 - `--without-pairings`: only the key comes back. Choose this after you lost a device. Remove the
   player on each device, and pair it again.
 
-A backup does not hold the volume. So after a restore it can be 100: set it before you play music.
+A backup does not hold the volume. So after a restore it can be 50 again: set it before you play music.
 
 If a restore is interrupted, run it again with the same file and the same options: that also
 closes the file of the backup, which can stay readable then. Until it has
@@ -539,7 +546,7 @@ If the name with `-old` already exists, use another one. On each device, remove 
 first, then pair it again: until then, the device trusts the old key. In Home Assistant, check
 your automations and dashboards afterwards. Do not use the old folder or a backup of it again.
 
-The new folder does not have the old volume, so it can be 100 again: set it before you play music.
+The new folder does not have the old volume, so it can be 50 again: set it before you play music.
 
 ### Several speakers
 
