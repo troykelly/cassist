@@ -163,27 +163,43 @@ unless you say `--keep-sound`.
    long. Put it where both speakers can play it.
 2. **Give the second speaker a correction of exactly +100 ms.** For our speaker program that is
    `--later 100`. Its chirps then lie apart from those of the first one. The result takes the 100 ms
-   out again. Give no other correction, or name it in the report.
-3. **Place the microphone.** Point both speakers at it, with nothing in between. Measure the
-   distance to each one to 3 cm: 34 cm are 1 ms. Then move nothing any more.
+   out again. Give no other correction, or name it in the report. A speaker that cannot take a
+   correction, as a Cast speaker may be, must be the first one.
+3. **Place the microphone.** Point both speakers at it, with nothing in between, and keep it away
+   from tables and walls. Measure the distance to each one to 3 cm: 34 cm are 1 ms. Set the volume of
+   both. Then move and change nothing any more.
 4. **Find the name of the microphone:** `arecord -L` lists them. Take one that begins with
    `plughw:`.
-5. **Play the track on the first speaker alone,** and start this in a quiet room:
+5. **Play the track on the first speaker alone.** Once you hear it, start this in a quiet room:
 
 ```sh
 python3 -B tools/sync-lab/microphone.py listen --device plughw:CARD=mic \
   --result new-result.json --distance-cm 150 148
 ```
 
-6. **After 25 seconds, let the second speaker join.** The first one must be alone until then. So it
-   is known which speaker is which, and what the echo of the room is. The second one must be heard
-   within five minutes. Then it takes 62 minutes.
+6. **When it says so, let the second speaker join** the music that plays already. That is after
+   about 20 seconds, in which it learns the echo of the room. The second one must be heard within
+   five minutes. Then it measures for 62 minutes.
+7. **When it says so, stop the second speaker, and let the first one play on.** You have about five
+   minutes for that. **Only this proves that the measured chirps came from the second speaker,** and
+   not from an echo or from the first one. Without it, nothing is `kept`.
 
-The first distance is that of the first speaker. `--celsius` is the temperature, 20 if left out.
-On a slow computer, record first and use `read` in the place of `listen`:
-`arecord -D plughw:CARD=mic -f S16_LE -r 48000 -c 1 recording.wav`. **A phone is a poor choice:** it
-often removes noise and changes the loudness. If you use one, turn that off, change the file with
-`ffmpeg -i recording.m4a -ac 1 -ar 48000 recording.wav`, and delete the other copies yourself.
+The first distance is that of the first speaker. The program says at the beginning which distance it
+takes for which speaker: check that. `--celsius` is the temperature, 20 if left out. If it ends with
+`no result`, it says why, and nothing was stored: begin again with step 5.
+
+**On a slow computer,** record first, and look at the clock for steps 6 and 7: 25 seconds alone, then
+both for at least 64 minutes, then the first one alone for a minute. End the recording with Ctrl+C.
+
+```sh
+arecord -D plughw:CARD=mic -f S16_LE -r 48000 -c 1 recording.wav
+python3 -B tools/sync-lab/microphone.py read recording.wav \
+  --result new-result.json --distance-cm 150 148
+```
+
+**A phone is a poor choice:** it often removes noise and changes the loudness. If you use one, turn
+that off, change the file with `ffmpeg -i recording.m4a -ac 1 -ar 48000 recording.wav`, and delete
+the other copies yourself.
 
 **The limits are in `limits.py`. They were fixed on 24 December 2026, before any run, and are never
 loosened after one:**
@@ -194,13 +210,20 @@ loosened after one:**
 | No slow drift | The middle of each ten minutes is at most 1 ms from that of the first ten |
 | Goal | At most 1 ms apart for 95 % |
 
-- **`kept`** means kept for certain, also with the uncertainty. **`broken`** means broken for certain.
-  **`undecided`** is everything else, and all before a whole hour. Only if `may_be_published` is
-  `true`, the numbers may be published.
+- **`kept`** means kept, also with the uncertainty. **`broken`** means broken, also with it.
+  **`undecided`** is everything else, all before a whole hour, and all if the chirps did not vanish when
+  the second speaker stopped (`second_speaker_vanished_when_stopped`). Only if `may_be_published`
+  is `true`, the numbers may be published.
+- **Check yourself that the speakers are not swapped.** If the one with the correction plays first,
+  and the other is truly 200 ms late, that sounds exactly like a perfect run.
 - **A chirp that was not heard from both counts as failed,** and then `never` cannot be `kept`: nobody
   knows how late it was. `p50` to `largest` are only from those that were heard from both.
-- **The uncertainty** is 0.3 ms for the chirp, which is an estimate, plus the error of both distances:
-  0.47 ms at 3 cm each.
+- **The uncertainty** is 0.5 ms for the chirp, which is an estimate, plus the error of both distances:
+  0.67 ms at 3 cm each. So the goal of 1 ms is `kept` only for differences up to 0.33 ms.
+- **A chirp counts as not heard if it is not sure which sound was the first,** for example if an echo is
+  more than six times louder than the direct sound. In a room with strong echoes that can be many.
+- `left_out_while_joining` says how many chirps came between the first one of the second speaker and
+  the beginning of the measurement.
 - It looks for each speaker 45 ms around its place. What is further off is not heard.
 - It says nothing about how it sounds, about other places in the room, or about the sound between
   two chirps.

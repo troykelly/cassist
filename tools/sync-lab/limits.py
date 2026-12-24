@@ -44,13 +44,13 @@ def drift(clicks, minutes, unsure_ms):
     return largest, word(abs(largest) + unsure_ms <= DRIFT_MS, abs(largest) - unsure_ms <= DRIFT_MS)
 
 
-def judge(clicks, unsure_ms, unsure_drift_ms):
+def judge(clicks, unsure_ms, unsure_drift_ms, is_proved=True):
     """`clicks` has (minute, difference in ms) of each click that was due, in order. The
     difference is None if one of the outputs was not heard.
 
     A limit is kept only if it is kept with the uncertainty added, and broken only if it is
     broken with the uncertainty taken away. Everything else is `undecided`. Before a whole
-    hour, nothing is kept.
+    hour, and if it is not proved who played the clicks, nothing is kept.
     """
     heard = [minute for minute, difference in clicks if difference is not None]
     minutes = heard[-1] - heard[0] if heard else 0
@@ -71,8 +71,8 @@ def judge(clicks, unsure_ms, unsure_drift_ms):
         'drift': drift_word,
     }
     long_enough = minutes >= LEAST_MINUTES
-    if not long_enough:
+    if not long_enough or not is_proved:
         result = {name: 'undecided' if value == 'kept' else value for name, value in result.items()}
     kept = all(result[name] == 'kept' for name in ('floor', 'never', 'drift'))
     return {**result, 'drift_ms': drifted, 'minutes_heard': round(minutes, 2),
-            'long_enough': long_enough, 'may_be_published': kept and long_enough}
+            'long_enough': long_enough, 'may_be_published': kept and long_enough and is_proved}
