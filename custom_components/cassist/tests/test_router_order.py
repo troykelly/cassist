@@ -144,6 +144,9 @@ class RouterOrderTest(RouterCase):
         others = (
             (pressed("shuffle", on=True), True), (pressed("seek", positionMs=1, trackInstance=1), True), (pressed("next"), True),
             (pressed("cancel_preparing"), True), (Change("setRoutes", {"to": KITCHEN, "from": []}), True),
+            (Change("setRoutes", {"to": "out-bath", "from": ["in-player-1"]}), True),
+            (Change("playHere", {"output": KITCHEN, "ifBusy": "refuse"}), True),
+            (Change("playHere", {"output": KITCHEN, "ifBusy": "replace", "source": {"id": "x"}}), False),
             (pressed("resume"), False), (pressed("play", source={"id": "x"}), False),
             (Change("setRoutes", {"to": KITCHEN, "from": ["in-player-1"]}), False))
         for change, stays in others:
@@ -305,18 +308,22 @@ class RouterOrderTest(RouterCase):
     async def test_one_gap_after_another_makes_the_watches_rare(self):
         """The contract wants longer and longer pauses, up to 30 seconds. A quiet minute ends that."""
         player = await self.live()
-        for expected in (0, 5, 10, 20, 30, 30):
+        for expected in (0, 5, 10, 20, 20, 20, 20):
             await self.engine.end_watch("resync_required")
             if expected:
                 await self.until(lambda: player.access is Access.WAITING)
                 wait = min(self.waits())
-                self.assertTrue(expected <= wait <= expected * 1.5, (expected, wait))
+                self.assertTrue(expected <= wait <= min(30, expected * 1.5), (expected, wait))
                 self.time.advance(wait)
             await self.until(lambda: self.engine.watching and not player._trying and player.access is Access.LIVE)
         self.time.advance(2 * 60)
         await self.engine.end_watch("resync_required")
         await self.until(lambda: player._trying or player.access is not Access.LIVE)
         self.assertIs(player.access, Access.LIVE)
+        await self.until(lambda: self.engine.watching and not player._trying)
+        await self.engine.end_watch("resync_required")  # and the steps begin again
+        await self.until(lambda: player.access is Access.WAITING)
+        self.assertLessEqual(min(self.waits()), 7.5)
 
     async def gap(self, *, answers=True):
         """A message is missing, and the answer with all of the state takes a while."""

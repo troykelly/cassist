@@ -23,7 +23,7 @@ from .runtime import Access, Connection, _Events
 
 PART_SECONDS = 10  # at most between two parts of the lists
 AGAIN_SECONDS = 5  # the contract: a new watch not more often than this
-MOST_AGAIN_SECONDS = 30  # and more and more rarely, if the engine ends one after another
+MOST_AGAIN_SECONDS = 20  # more and more rarely, if the engine ends one after another; with the spread at most 30
 # After a gap in the messages, the old state may be wrong. A new watch asks for all of it at once.
 CHECK_SECONDS = 5  # without all of the answer by then, the rooms are not connected
 SAY_SECONDS = 1  # mostly it is here before anybody could read that we are checking
@@ -48,8 +48,9 @@ class _Run:
     """An action that is on its way."""
 
     places: frozenset[str] | None  # the outputs that it concerns; None if nobody knows
-    silences: bool = False  # somebody wants it quiet there
-    sounds: bool = False  # somebody wants to hear something there
+    silences: bool = False  # somebody wants it quiet
+    quiet: frozenset[str] | None = frozenset()  # there; None if nobody knows
+    sounding: frozenset[str] | None = frozenset()  # there somebody wants to hear something
     asks_only: bool = False  # something newer was asked for: never send this again
     dropped: bool = False  # somebody wanted silence there: do not send it at all
 
@@ -128,8 +129,10 @@ class RouterRuntime(Connection):
         link = self._live_link()
         if link is None:
             return Refusal("not_sent")
-        run = _Run(self.router.places(changes), all(change.silences for change in changes),
-                   any(change.sounds for change in changes))
+        silences = all(change.silences for change in changes)
+        run = _Run(
+            self.router.places(changes), silences, self.router.silent(changes) if silences else frozenset(),
+            self.router.sounding(changes))
         self._goes_before(run)
         self._runs.append(run)
         task = self._spawn(self._settled_action(Action.of(changes, link), link, run), "action")
@@ -147,7 +150,9 @@ class RouterRuntime(Connection):
         for older in self._runs:
             here = older.places is None or run.places is None or not older.places.isdisjoint(run.places)
             if older.silences:
-                older.asks_only |= here and run.sounds
+                older.asks_only |= (
+                    run.sounding is None or bool(run.sounding) and older.quiet is None
+                    or not run.sounding.isdisjoint(older.quiet or ()))
             else:
                 older.asks_only = True
                 older.dropped |= here and run.silences
@@ -424,6 +429,7 @@ class RouterRuntime(Connection):
             self._start_attempt()
             return
         else:
+            self._failures = 0  # it is connected; these waits have their own steps
             self._failed(RequestFailed(code, left), False)
         self._turn.set()
 

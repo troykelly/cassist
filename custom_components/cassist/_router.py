@@ -135,10 +135,11 @@ class Change:
 
     @property
     def sounds(self) -> bool:
-        """Whether somebody wants to hear something here now. Nothing else takes back a wish for silence."""
+        """Whether somebody wants to hear something now. Nothing else takes back a wish for silence."""
         if self.kind == "transport":
             return self.fields["action"] in ("play", "resume")
-        return self.kind == "playHere" or (self.kind == "setRoutes" and bool(self.fields["from"]))
+        # Without a source, the engine only makes a player ready.
+        return (self.kind == "playHere" and "source" in self.fields) or (self.kind == "setRoutes" and bool(self.fields["from"]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +349,23 @@ class Router:
             if source is not None and source.player is not None:
                 found |= self._reach({id}, lambda id: self._heard_in.get(id, ()))
         return frozenset(found & self._shown.outputs.keys()) or None
+
+    def silent(self, changes: Iterable[Change]) -> frozenset[str] | None:
+        """The rooms that somebody wants quiet; for a player, all in which it can be heard."""
+        named = [change.fields.get("output") or change.fields.get("to") for change in changes]
+        return self.places(changes) if None in named else frozenset().union(*map(self.members, named))
+
+    def sounding(self, changes: Iterable[Change]) -> frozenset[str] | None:
+        """The rooms in which somebody wants to hear something now; None if that is not known."""
+        found: frozenset[str] = frozenset()
+        for change in changes:
+            if change.sounds:
+                # A source for one room says nothing about the others that it plays in.
+                here = self.members(change.fields["to"]) if change.kind == "setRoutes" else self.places([change])
+                if here is None:
+                    return None
+                found |= here
+        return found
 
     def members(self, id: str) -> frozenset[str]:
         """The outputs whose volume this room or group sets."""
