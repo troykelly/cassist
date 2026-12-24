@@ -9,14 +9,23 @@
 //! All processes on one computer see the same numbers. They are of no use after a restart of
 //! the computer, and stand still while it sleeps.
 
+#[cfg(target_os = "linux")]
 use super::Moment;
+#[cfg(target_os = "linux")]
 use nix::time::{clock_gettime, ClockId};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
-/// Nanoseconds since some moment before the engine began.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Nanoseconds since some moment before the engine began. A type of its own, so that no other
+/// clock gets into its place by mistake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RawTime(u64);
 
+/// No shorter sleep than that is worth it.
+#[cfg(target_os = "linux")]
+const SHORTEST_NS: u64 = 100_000;
+
+#[cfg(target_os = "linux")]
 fn read(clock: ClockId) -> u64 {
     // Fails only for a clock that the kernel does not have, or if a limit on system calls
     // forbids it. Then nothing here can work, and it shows at the first call.
@@ -25,10 +34,6 @@ fn read(clock: ClockId) -> u64 {
 }
 
 impl RawTime {
-    pub fn now() -> Self {
-        Self(read(ClockId::CLOCK_MONOTONIC_RAW))
-    }
-
     pub const fn from_ns(ns: u64) -> Self {
         Self(ns)
     }
@@ -45,47 +50,62 @@ impl RawTime {
     pub const fn since(self, earlier: Self) -> u64 {
         self.0.saturating_sub(earlier.0)
     }
+}
+
+/// How long to sleep at once if so much is left. The clock on which Linux sleeps can be bent to
+/// run a tenth slower, so eight ninths of the time never last too long, and nine times what may
+/// be late is late by no more than that.
+#[cfg(target_os = "linux")]
+fn nap(left: u64, late_ns: u64) -> u64 {
+    let safe = (left / 9 * 8).max(late_ns.saturating_mul(9));
+    left.min(safe.max(SHORTEST_NS))
+}
+
+#[cfg(target_os = "linux")]
+impl RawTime {
+    pub fn now() -> Self {
+        Self(read(ClockId::CLOCK_MONOTONIC_RAW))
+    }
 
     /// Nanoseconds until then, or 0.
     pub fn left(self) -> u64 {
         self.since(Self::now())
     }
 
-    /// Waits until then. Linux cannot sleep on this clock, so it sleeps for the time that is
-    /// left, and looks again. While the other clock is bent, one sleep can take a tenth longer:
-    /// with at most nine times `late_ns` at once, that is no more than `late_ns`. The system
-    /// itself can wake this later still, as always.
+    /// Waits until then, and never less. Linux cannot sleep on this clock, so it sleeps for most
+    /// of the time that is left, and looks again. A bent clock makes it late by at most
+    /// `late_ns` or a tenth of 0.1 ms. The system can wake it later still, as always.
     pub fn wait(self, late_ns: u64) {
         loop {
             let left = self.left();
             if left == 0 {
                 return;
             }
-            let most = late_ns.saturating_mul(9).max(100_000);
-            std::thread::sleep(Duration::from_nanos(left.min(most)));
+            std::thread::sleep(Duration::from_nanos(nap(left, late_ns)));
         }
     }
 
-    /// The same moment for a time of `CLOCK_MONOTONIC`, as JACK, ALSA and WebRTC give it. Only
-    /// for one that was just read: a second away, it can be wrong by a tenth of a second.
+    /// The same moment for a time of `CLOCK_MONOTONIC`, for whoever cannot get the raw one. Only
+    /// for a time that was just read: a second away, it can be wrong by a tenth of a second.
     pub fn of_monotonic(ns: u64) -> Moment {
         let before = Self::now();
         let monotonic = read(ClockId::CLOCK_MONOTONIC);
         let gap = Self::now().since(before);
         let here = before.0 + gap / 2;
-        // How far away it lies, a tenth of that for a bent clock, and how exact this was read.
+        // How far away it lies, more than a tenth of that for a bent clock, and how exactly the
+        // two were read.
         let away = monotonic.abs_diff(ns);
         Moment {
-            ns: (here + ns).saturating_sub(monotonic),
-            error_ns: away / 10 + gap / 2 + 1,
+            at: Self(here.saturating_add(ns).saturating_sub(monotonic)),
+            error_ns: away / 8 + gap / 2 + 1,
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn it_runs_forward_and_waits_long_enough() {
@@ -110,6 +130,34 @@ mod tests {
         assert_eq!(last.left(), 0);
     }
 
+    /// Few sleeps, also if they last longer or shorter than they should.
+    #[test]
+    fn it_sleeps_seldom_and_is_never_late_by_itself() {
+        for (wait, late, most) in [
+            (100_000, 0, 1),
+            (5_000_000, 100_000, 3),
+            (20_000_000, 0, 4),
+            (100_000_000, 100_000, 4),
+            (1_000_000_000, 100_000, 6),
+            (1_000_000_000, 0, 6),
+        ] {
+            // In thousandths: exact, and the most that a time service may bend.
+            for bent in [1_000, 899, 1_101] {
+                let (mut now, mut sleeps) = (0, 0);
+                while now < wait {
+                    now += (nap(wait - now, late) * 1_000).div_ceil(bent);
+                    sleeps += 1;
+                }
+                let slack = if bent > 1_000 { 4 } else { 0 };
+                assert!(sleeps <= most + slack, "{wait} {late} {bent}: {sleeps}");
+                assert!(
+                    now - wait <= late.max(SHORTEST_NS / 8) * 9 / 8,
+                    "{wait} {late} {bent}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_time_of_the_other_clock_becomes_the_same_moment() {
         for away in [0, 1_000_000] {
@@ -120,39 +168,86 @@ mod tests {
                 let here = RawTime::of_monotonic(time);
                 let shift = |ns: u64| ns as i64 + sign * away as i64;
                 let error = here.error_ns as i64;
-                assert!(here.ns as i64 + error >= shift(before));
-                assert!(here.ns as i64 - error <= shift(after));
+                assert!(here.at.ns() as i64 + error >= shift(before));
+                assert!(here.at.ns() as i64 - error <= shift(after));
             }
         }
     }
 
     /// Where the sound is. Whoever moves more to this clock adds it here.
-    const WITHOUT_INSTANT: &[&str] = &["io.rs", "io"];
+    const SOUND: &[&str] = &["io.rs", "io"];
+    /// Clocks that a time service bends or sets.
+    const BENT: &[&str] = &[
+        "Instant",
+        "SystemTime",
+        "CLOCK_MONOTONIC",
+        "CLOCK_REALTIME",
+        "CLOCK_BOOTTIME",
+        "tokio::time",
+    ];
+    /// Who may still use one, and what for. Never for a time of the sound.
+    const ALLOWED: &[(&str, &str)] = &[
+        ("io/time.rs", "converts it"),
+        ("io/kinds/webrtc/crypto.rs", "time limits of a library"),
+        ("io/kinds/webrtc/endpoint.rs", "time limits of a library"),
+    ];
+
+    /// The code of a file, without comments and without its tests.
+    fn code(text: &str) -> String {
+        let mut lines = Vec::new();
+        let mut is_test = false;
+        for line in text.lines() {
+            if line.starts_with("#[cfg(") && line.contains("test") {
+                is_test = true;
+            }
+            if !is_test {
+                // The raw one contains the name of the other.
+                let line = line.split("//").next().unwrap_or_default();
+                lines.push(line.replace("CLOCK_MONOTONIC_RAW", ""));
+            }
+            // What stands at the left edge ends there.
+            if is_test && (line == "}" || line.starts_with("mod ") && line.ends_with(';')) {
+                is_test = false;
+            }
+        }
+        lines.join("\n")
+    }
 
     #[test]
-    fn the_sound_path_does_not_use_the_bent_clock() {
-        fn look(path: &Path, found: &mut Vec<String>) {
+    fn the_sound_path_uses_no_bent_clock() {
+        fn look(path: &Path, found: &mut Vec<PathBuf>) {
             if path.is_dir() {
                 for entry in std::fs::read_dir(path).unwrap() {
                     look(&entry.unwrap().path(), found);
                 }
             } else if path.extension().is_some_and(|end| end == "rs") && !path.ends_with("tests.rs")
             {
-                let text = std::fs::read_to_string(path).unwrap();
-                // Tests may use it.
-                let text = text.split("#[cfg(test)]\nmod tests").next().unwrap();
-                let code = text.lines().map(|line| line.split("//").next().unwrap());
-                if code.into_iter().any(|line| line.contains("Instant")) {
-                    found.push(path.display().to_string());
+                let code = code(&std::fs::read_to_string(path).unwrap());
+                if BENT.iter().any(|word| code.contains(word)) {
+                    found.push(path.to_owned());
                 }
             }
         }
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = Vec::new();
-        for path in WITHOUT_INSTANT {
+        for path in SOUND {
             assert!(source.join(path).exists(), "{path}");
             look(&source.join(path), &mut found);
         }
-        assert_eq!(found, Vec::<String>::new());
+        // So that this does not pass because it finds nothing at all.
+        assert!(found.contains(&source.join("io/time.rs")));
+        found.retain(|path| {
+            !ALLOWED
+                .iter()
+                .any(|(allowed, _)| path == &source.join(allowed))
+        });
+        assert_eq!(found, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn code_after_the_tests_is_code_too() {
+        let text = "use a;\n// Instant\n#[cfg(test)]\nmod tests {\n    Instant\n}\nfn b() {}\n";
+        assert_eq!(code(text), "use a;\n\nfn b() {}");
+        assert!(code("#[cfg(test)]\nmod tests;\nuse std::time::Instant;").contains("Instant"));
     }
 }
