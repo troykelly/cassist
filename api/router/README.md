@@ -264,10 +264,10 @@ state before the list.
   - `pause`: every player that is heard there pauses, **in all its rooms.** If live sound is heard
     there too, that goes on, with the warning `live_goes_on`. If only live sound is heard there:
     `unsupported`, so that nobody believes the room is silent.
-  - `stop`: every player that is heard there stops, in all its rooms. Live sound and created buses
-    are not stopped, but lose their routes to **this** output, or to every output of the group;
-    elsewhere they go on. An announcement that sounds there ends there too, because whoever presses
-    Stop wants silence, and goes on in other rooms.
+  - **`stop` in a room means silence in that room:** every player that is heard there stops, in all
+    its rooms. Live sound and created buses are not stopped, but lose their routes to **this**
+    output, or to every output of the group; elsewhere they go on. An announcement ends there too,
+    with its `duck`, and goes on in other rooms.
   - If nothing is heard there, or only a stopped player with nothing in `preparing`: a success with
     `changed: false`, so a doorbell never fails in a silent room.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
