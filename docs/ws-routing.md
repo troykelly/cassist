@@ -79,7 +79,8 @@ change in the player's state. The unknown command itself is never sent again.
 [router API](../api/router/README.md).** A client may send such a request again by itself, if all of
 this holds: the same `requestId` and identical content, the same `engineInstance`, the same paired
 client, the same route (local stays local, never through the cloud), and at most 10 seconds after
-the person's action. The engine then acts once at most. Later, the client only asks with
+the person's action, or without a person, as in an automation, after the first try. The engine then
+acts once at most. Later, the client only asks with
 `ask: true` what became of it. A lost or unknown answer is shown as "not sure", and is never a
 reason to send again.
 
