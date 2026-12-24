@@ -24,9 +24,9 @@ export function placeState(o) {
   return { text: o.sync === 'in_sync' ? tags : `${tags}${syncLine(o, true)}`, problem: ['joining', 'adjusting'].includes(o.sync) };
 }
 export const goes = (x) => {   // "plays on 2 places and goes into Main programme"
-  const os = roomsOf(x), n = os.filter((o) => o.available).length, miss = os.filter((o) => !o.available), mixes = E.from(x.id).map((r) => E.bus(r.to)).filter(Boolean);
+  const os = roomsOf(x), here = os.filter((o) => o.available), late = sounding(x) ? here.filter((o) => o.sync === 'joining').length : 0, n = here.length - late, miss = os.filter((o) => !o.available), mixes = E.from(x.id).map((r) => E.bus(r.to)).filter(Boolean);
   const verb = sounding(x) ? 'plays on' : 'is sent to';
-  return [n ? `${verb} ${n} ${n === 1 ? 'place' : 'places'}` : '', mixes.length ? `goes into ${list(mixes.map((b) => bdi(b.name)))}` : '', miss.length ? `waits for ${list(miss.map((o) => bdi(o.name)))}` : ''].filter(Boolean).join(' and ') || 'goes nowhere yet';
+  return [n ? `${verb} ${n} ${n === 1 ? 'place' : 'places'}` : '', late ? `is joining on ${late}${n ? ' more' : late === 1 ? ' place' : ' places'}` : '', mixes.length ? `goes into ${list(mixes.map((b) => bdi(b.name)))}` : '', miss.length ? `waits for ${list(miss.map((o) => bdi(o.name)))}` : ''].filter(Boolean).join(' and ') || 'goes nowhere yet';
 };
 const gets = (b) => { const xs = E.into(b.id).map((r) => E.source(r.from)); return xs.length ? `Gets ${list(xs.map((x) => tag(x)))}` : 'Nothing goes in yet'; };
 
@@ -39,14 +39,15 @@ function shown() {   // which cards the search, the filters and "only this sound
   return ok;
 }
 const card = (x, cls, a, pic, sub, end = '', more = '') => `<button class="node ${cls}" ${a} ${more}>${pic}<span class="t"><b>${bdi(x.name)}</b><span class="sub">${sub}</span></span>${end}</button>`;
-const src = (x, phone) => card(x, ui.sel === x.id ? 'sel' : '', act('sel', x.id), mk(x, ui.sel === x.id), isBus(x) ? gets(x) : x.player && x.state === 'playing' ? esc(x.player.track) : soundLine(x),
+const src = (x, phone) => card(x, ui.sel === x.id ? 'sel' : '', act('sel', x.id), mk(x, ui.sel === x.id), isBus(x) ? `${gets(x)}${E.from(x.id).length || ui.sel === x.id ? '' : '. Goes nowhere yet'}` : x.player && x.state === 'playing' ? esc(x.player.track) : soundLine(x),
   phone ? `<span class="mark">${icon('go')}</span>` : '', `aria-pressed="${ui.sel === x.id}" data-from="${x.id}" data-to="${isBus(x) ? x.id : ''}"`);
 function target(o, x) {   // where the chosen sound can go
   const b = E.bus(o.id), on = E.find(x.id, o.id), loop = b && E.feeds(o.id, x.id), busy = !b && !on && E.into(o.id).length, off = loop || (!on && !b && !o.available && !waits(x, o));
-  const [ic, word] = loop ? ['', ''] : on ? ['check', b ? 'Goes in' : !o.available ? 'Waits' : !sounding(x) ? 'Is sent here' : o.sync === 'joining' ? 'Joining' : 'Plays here'] : b ? ['plus', 'Put it in'] : !o.available ? (waits(x, o) ? ['wait', 'Can wait'] : ['', '']) : busy ? ['mix', 'Busy: asks first'] : ['plus', 'Play here'];
+  const [ic, word] = loop ? ['', ''] : on ? ['check', b ? 'Goes in' : !o.available ? 'Waits' : !sounding(x) ? 'Is sent here' : o.sync === 'joining' ? 'Joining' : 'Plays here'] : b ? ['plus', 'Put it in'] : !o.available ? (waits(x, o) ? ['wait', 'Play when it is back'] : ['', '']) : busy ? ['mix', 'Busy: asks first'] : ['plus', 'Play here'];
   return card(o, `ready ${on ? 'yes' : ''} ${off ? 'no' : ''}`, off ? 'disabled' : act('link', x.id, o.id), b ? mk(b) : '', loop ? 'Not possible: it would feed itself' : b ? gets(b) : placeState(o).text, `<span class="mark">${word && `<span class="word">${word}</span>`}${ic && icon(ic)}</span>`, `aria-pressed="${!!on}" data-to="${o.id}" ${b ? `data-from="${b.id}"` : ''}`);
 }
 const place = (o, phone) => card(o, ui.sel === o.id ? 'sel' : '', phone ? act('open', 'place', o.id) : act('sel', o.id), '', placeState(o).text, phone ? `<span class="mark">${icon('go')}</span>` : '', `aria-pressed="${ui.sel === o.id}" data-to="${o.id}"`);
+const noPlace = (x) => (E.from(x.id).length ? 'Only into a mix. Tap a place below to play it there too.' : 'No place yet. Tap one below.');
 const none = (t) => `<p class="mut empty">${t}</p>`;
 const free = (x) => { const n = freePlaces().length; return n > 1 ? btn(`Play on ${n} free places`, act('linkfree', x.id), 'tone', 'plus') : ''; };
 
@@ -59,8 +60,8 @@ export function board() {
   const chip = (k, n) => `<button class="chip ${ui.filter === k ? 'on' : ''}" aria-pressed="${ui.filter === k}" ${act('filter', k)}>${ui.filter === k ? icon('check') : ''}${n}</button>`;
   const tools = `<div class="tools"><div class="field"><label class="sr" for="bfind">Find a sound or a place</label><input id="bfind" type="search" placeholder="Find a sound or a place" value="${esc(ui.bfind)}" data-in="bfind" data-k="bfind"></div><div class="chips" role="group" aria-label="Show only">${chip('silent', 'Silent')}${chip('problem', 'Problems')}</div></div>`;
   if (phone && x) return `<div class="chosen"><div class="shead">${round('back', 'Back to all sounds', act('sel', ''), 'line')}<h1 id="goes" tabindex="-1">${mk(x, true)} ${bdi(x.name)}</h1></div><p>${cap(goes(x))}.${isBus(x) ? ` ${gets(x)}.` : ''}</p>
-      <p class="btns">${free(x)}${isBus(x) ? btn('Levels', act('mixer', x.id), '', 'gear') : ''}${btn('Remove', act('open', 'remove', x.id), 'quiet', 'trash')}</p>
-      <h2 class="sec">Goes to</h2>${t.on || none('No place yet. Tap one below.')}<h2 class="sec">More places</h2>${t.rest || none('No other place.')}
+      <p class="btns">${free(x)}${isBus(x) ? btn('Levels', act('mixer', x.id), '', 'gear') : ''}${btn(isBus(x) ? 'Remove mix' : 'Remove sound', act('open', 'remove', x.id), 'quiet', 'trash')}</p>
+      <h2 class="sec">Goes to</h2>${t.on || none(noPlace(x))}<h2 class="sec">${t.on ? 'More places' : 'Places'}</h2>${t.rest || none('No other place.')}
       ${S.buses.some((b) => b !== x) ? `<h2 class="sec">Or put it into a mix</h2>${S.buses.filter((b) => b !== x).map((b) => target(b, x)).join('')}` : ''}</div>`;
   const top = `<div class="head"><div><h1>Connections</h1><p>Tap a sound, then tap where it should go.</p></div><div class="btns">${btn('New mix', act('open', 'newmix'), '', 'mix')}${btn('Add sound or place', act('open', 'addany'), '', 'plus')}</div></div>${tools}`;
   const nothing = none('Nothing found. Try fewer letters, or switch the filter off.');
@@ -70,12 +71,12 @@ export function board() {
       <div class="list">${ui.side === 'places' ? c.map((y) => place(y, true)).join('') || nothing : `${a.map((y) => src(y, true)).join('')}${mixes.length ? `<h2 class="sec">Mixes</h2>${mixes.map((y) => src(y, true)).join('')}` : ''}` || nothing}</div>`;
   }
   const ps = o && placeState(o), pos = S.outputs.filter(ok);
-  const bar = x ? `<div class="dock"><div class="bar"><p>${mk(x, true)} <b>${bdi(x.name)}</b> ${goes(x)}.${isBus(x) ? ` ${gets(x)}.` : ''}</p><p class="btns">${free(x)}${btn(ui.only ? 'Show everything' : 'Show only this sound', act('only'), '')}${isBus(x) ? btn('Levels', act('mixer', x.id), '') : ''}${btn('Remove', act('open', 'remove', x.id), '')}${btn('Done', act('sel', ''), 'pri')}</p></div>${message()}</div>`
+  const bar = x ? `<div class="dock"><div class="bar"><p>${mk(x, true)} <b>${bdi(x.name)}</b> ${goes(x)}.${isBus(x) ? ` ${gets(x)}.` : ''}</p><p class="btns">${free(x)}${btn(ui.only ? 'Show everything' : 'Show only this sound', act('only'), '')}${isBus(x) ? btn('Levels', act('mixer', x.id), '') : ''}${btn(isBus(x) ? 'Remove mix' : 'Remove sound', act('open', 'remove', x.id), '')}${btn('Done', act('sel', ''), 'pri')}</p></div>${message()}</div>`
     : o ? `<div class="dock"><div class="bar"><p><b>${bdi(o.name)}</b>: ${ps.text}</p><p class="btns">${ps.cause ? btn(`Look at ${esc(ps.cause.name)}`, act('sel', ps.cause.id), '') : ''}${btn('Sounds and levels', act('open', 'place', o.id), '')}${btn('Done', act('sel', ''), 'pri')}</p></div>${message()}</div>` : '';
   return `${top}<div class="board ${x ? 'choosing' : ''}" id="board"><svg aria-hidden="true"></svg>
       <div class="col"><h2>Sounds</h2>${S.inputs.filter(ok).map((y) => src(y)).join('') || (S.inputs.length ? nothing : none('No sounds yet. Add one, or play music.'))}</div>
-      <div class="col mid"><h2>${x ? 'Mixes: put it in' : 'Mixes'}</h2>${mixes.map((b) => (x && b !== x ? target(b, x) : src(b))).join('') || none(S.buses.length ? 'No mix here.' : 'No mixes. A mix joins several sounds into a new one.')}</div>
-      <div class="col">${x ? `<h2 id="goes" tabindex="-1">Goes to</h2>${t.on || none('No place yet. Tap one below.')}<h2>More places</h2>${t.rest || none('No other place.')}` : `<h2>Places</h2>${pos.map((y) => place(y)).join('') || nothing}`}</div>
+      <div class="col mid"><h2>${x ? 'Put it into a mix' : 'Mixes'}</h2>${mixes.map((b) => (x && b !== x ? target(b, x) : src(b))).join('') || none(S.buses.length ? 'No mix here.' : 'No mixes. A mix joins several sounds into a new one.')}</div>
+      <div class="col">${x ? `<h2 id="goes" tabindex="-1">Goes to</h2>${t.on || none(noPlace(x))}<h2>${t.on ? 'More places' : 'Places'}</h2>${t.rest || none('No other place.')}` : `<h2>Places</h2>${pos.map((y) => place(y)).join('') || nothing}`}</div>
     </div>${bar}`;
 }
 const cap = (t) => t[0].toUpperCase() + t.slice(1);

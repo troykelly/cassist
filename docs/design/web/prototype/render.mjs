@@ -35,7 +35,7 @@ const shots = [
   ['30-320px-rooms', 'theme=light', N], ['30-320px-playing', 'theme=light&open=show,p1', N], ['30-320px-chosen', `theme=light&${ST}&sel=b1`, N],
   ['31-200pct-rooms', 'theme=light', P, { big: 2 }], ['31-200pct-playing-dark', 'theme=dark&open=show,p1', P, { big: 2 }], ['31-200pct-joined-rooms', 'theme=light&open=where,m6,p1', P, { big: 2 }], ['31-200pct-chosen', `theme=light&${ST}&sel=b1`, P, { big: 2 }],
   ['32-rtl-rooms-phone', 'theme=light&dir=rtl', P], ['32-rtl-playing-phone', 'theme=light&dir=rtl&open=show,p1', P], ['32-rtl-board-desktop', `theme=light&dir=rtl&${ST}&sel=b1`, D],
-  ['33-focus-switch-desktop-dark', 'theme=dark', D, { focus: '[role=switch]' }], ['33-focus-board-desktop-light', `theme=light&${ST}&sel=i1`, D, { focus: '.ready:not(:disabled)' }], ['33-focus-checkbox-phone-light', 'theme=light&open=where,m6,p1', P, { focus: 'dialog [type=checkbox]' }], ['33-focus-undo-phone-dark', 'theme=dark&open=show,p1&msg=Slow Morning stopped in Living room.&undo', P, { focus: '[data-act=undo]' }],
+  ['33-focus-switch-desktop-dark', 'theme=dark', D, { focus: '[role=switch]' }], ['33-focus-board-desktop-light', `theme=light&${ST}&sel=i1`, D, { focus: '.ready:not(:disabled)' }], ['33-focus-checkbox-phone-light', 'theme=light&open=where,m6,p1', P, { focus: 'dialog [type=checkbox]' }], ['33-focus-undo-phone-dark', 'theme=dark&open=show,p1', P, { tap: 'dialog [data-k="link-p1-o2"]', focus: '[data-act=undo]' }],
 ];
 await mkdir(outDir, { recursive: true }); let bad = 0;
 const need = new Set(singles.map(([n]) => n));

@@ -40,11 +40,11 @@ export function soundLine(x) {
   if (x.state === 'waiting') return state('warn', 'wait', 'Waiting for the sender');
   if (x.state === 'paused') return pausedLine(x);
   if (x.player) return x.state === 'stopped' ? 'Stopped' : bdi(x.player.by);
-  return `${kindName(x)}, live`;
+  return ui.tab === 'board' ? `${kindName(x)}, live` : 'Live';
 }
 export const syncLine = (o, short) => (ui.lost ? state('', 'sound', 'Was playing') : !o.available ? gone(o) : o.stuck ? state('warn', 'warn', short ? 'Still silent' : 'Still silent. It could not get in sync.') : {
   in_sync: state('good', 'check', 'In sync'), joining: state('warn', 'wait', short ? 'Joining. Silent' : 'Silent until in sync. At most 1 min'),
-  adjusting: state('warn', 'wait', short ? 'Getting in sync' : 'Playing, still getting in sync'),
+  adjusting: state('warn', 'wait', short ? 'Playing, not in sync yet' : 'Playing, still getting in sync'),
 }[o.sync] || state('warn', 'warn', short ? 'Not known if in sync' : 'Playing. Not known if in sync'));
 export const gone = (o) => (o.reason === 'in_use' ? state('warn', 'warn', 'Used by another app') : o.reason === 'not_taken' ? state('warn', 'warn', 'Silent since Cassist restarted') : state('err', 'off', `Not found for ${o.forMin} min`));
 export const helpFor = (o) => (o.reason === 'in_use' ? 'Stop the sound in the other app, then try again.' : 'Check that the speaker has power and Wi-Fi.');
@@ -176,7 +176,7 @@ const DO = {
     if (E.into(to).length) return open('moveask', from, to);
     runU([{ do: 'route', from, to }, ...old.map((r) => ({ do: 'unroute', from, to: r.id }))], () => (x.state === 'paused' ? `${bdi(soundName(x))} moved to ${bdi(o.name)}. It is still paused.` : nowWords(x, [o])), () => goTo(from));
   },
-  linkfree: (from) => { const os = freePlaces(), x = E.source(from); runU(os.map((o) => ({ do: 'route', from, to: o.id })), () => (ui.tab === 'board' ? `${bdi(x.name)} was sent to ${os.length} more places.` : nowWords(x, os))); },
+  linkfree: (from) => { const os = freePlaces(), x = E.source(from); runU(os.map((o) => ({ do: 'route', from, to: o.id })), () => (ui.tab === 'board' ? `${bdi(x.name)} was sent to ${os.length} places.` : nowWords(x, os))); },
   group: (from, g) => { const os = S.groups.find((x) => x.id === g).outputs.filter((id) => !E.find(from, id)); runU(os.map((to) => ({ do: 'route', from, to })), () => nowWords(E.source(from), os.map(E.output))); },
   anyway: (id) => { Object.assign(E.output(id), { stuck: false, sync: 'unknown' }); toast(`${bdi(E.output(id).name)} plays now, not in sync.`); },
   tryagain: (from, to) => {   // the same route once more: Cassist looks again whether the speaker is free
@@ -253,7 +253,7 @@ $('#sheet').addEventListener('click', (e) => { if (e.target.id === 'sheet') { cl
 let size = narrow(); addEventListener('resize', () => { if (size !== narrow()) { size = narrow(); draw(); } lines(); }); document.fonts?.ready.then(lines);
 if (!Q.has('still') && !Q.has('bare')) $('#proto').innerHTML = ['none', 'empty', 'home', 'two', 'studio', 'crowded', 'names'].map((w) => `<a href="?world=${w}">${w}</a>`).join('');
 if (ui.sel) ui.first = E.from(ui.sel).map((r) => r.to);
-if (Q.has('fade')) E.apply([{ do: 'crossfade', to: 'b1', out: 'i1', in: 'p1', ms: 10000 }]);
+if (Q.has('fade')) E.apply([{ do: 'crossfade', to: 'b1', out: 'i1', in: 'p1', ms: 10000 }]), S.routes.forEach((r) => { if (r.fade) r.fade.end -= 4000; });
 E.watch(draw);
 for (const s of (q('open') || '').split(';')) if (s && !['first', 'pair'].includes(s)) ui.sheet.push(s.split(','));
 draw();

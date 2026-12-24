@@ -3,8 +3,8 @@ import { LIBRARY } from './fake-engine.js';
 import { icon, art } from './look.js';
 import { E, S, ui, esc, act, btn, round, list, bdi, state, clock, spoken, at, color, isBus, isLive, soundName, sounding, soundLine, syncLine, gone, helpFor, roomsOf, names, shared, pausedLine } from './app.js';
 
-export const shead = (title) => `<div class="shead">${ui.sheet.length > 1 ? round('back', 'Back', act('back'), 'line') : ''}<h1 id="sheet-title" tabindex="-1" dir="auto">${esc(title)}</h1>${round('x', 'Close', act('close'), 'line')}</div>`;
-const head = (title, sheet) => (sheet ? shead(title) : `<div class="shead"><h1 id="pane-title" tabindex="-1" dir="auto">${esc(title)}</h1></div>`);
+export const shead = (title) => `<div class="shead">${ui.sheet.length > 1 ? round('back', 'Back', act('back'), 'line') : ''}<h1 id="sheet-title" tabindex="-1">${bdi(title)}</h1>${round('x', 'Close', act('close'), 'line')}</div>`;
+const head = (title, sheet) => (sheet ? shead(title) : `<div class="shead"><h1 id="pane-title" tabindex="-1">${bdi(title)}</h1></div>`);
 
 // a speaker that cannot play now: what happens next, by the reason that Cassist gives
 export function waitWords(x, o) {
@@ -52,7 +52,7 @@ function sound(x, sheet) {
   const add = (o) => {
     if (ui.pending === `${x.id}-${o.id}`) return `<li class="row" aria-busy="true"><span class="t"><b>${bdi(o.name)}</b><span>${state('', 'work', 'Adding this room…')}</span></span></li>`;
     if (!o.available && !(o.reason === 'not_found' && (isLive(x) || sounding(x)))) return `<li class="row"><span class="t"><b>${bdi(o.name)}</b><span>${placeLine(o)}</span></span></li>`;
-    return step(act('link', x.id, o.id), '', o.name, o.available ? placeLine(o) : `${placeLine(o)}<span class="ln">Plays when it is back</span>`, icon(E.into(o.id).length ? 'go' : 'plus'));
+    return step(act('link', x.id, o.id), '', o.name, o.available ? placeLine(o) : `${placeLine(o)}<span class="ln">If you add it, it plays when it is back</span>`, icon(E.into(o.id).length ? 'go' : 'plus'));
   };
   const grp = S.groups.filter((g) => !g.outputs.every((id) => E.find(x.id, id))), free = rest.filter((o) => o.available && !E.into(o.id).length);
   return `<div class="player">${head(soundName(x), sheet)}<div class="now"><div class="cover">${cover(x)}</div><div class="about"><p class="mut">${p ? bdi(p.by) : isBus(x) ? soundLine(x) : 'Live. It cannot be paused.'}</p><p class="where">${n ? esc(names(os)) : 'No room'}</p>${x.state === 'waiting' ? '' : `<p>${status(x)}</p>`}</div>${p && x.state !== 'stopped' ? `<div class="play">
@@ -111,12 +111,12 @@ export function home() {
   };
   const two = (o) => li(o, 'live slim loud', [o], `<span class="live-pic two">${icon('sound')}</span>`, nm(`${E.into(o.id).length} sounds together`), [where([o]), whatL(list(E.into(o.id).map((r) => bdi(soundName(E.source(r.from)))))), '<span class="sr">Sounds and volume</span>'], ui.lost ? '' : `<span class="arrow">${icon('go')}</span>`);
   const stray = (x) => li(x, 'live ask', [], cover(x), nm(soundName(x)), ['<span class="wh">No room</span>', whatL(pausedLine(x))], `<button class="btn tone" aria-label="Choose a room for ${esc(soundName(x))}" ${act('show', x.id)}><span>Choose a room</span></button>`);
-  const stopped = on.filter((x) => x.state === 'stopped'), now = on.filter((x) => x.state !== 'stopped'), h = (t) => `<h2 class="sec">${t}</h2>`;
+  const cut = (x) => x.state === 'stopped' || own(x).every((o) => o.reason === 'not_taken'), stopped = on.filter(cut), now = on.filter((x) => !cut(x)), h = (t) => `<h2 class="sec">${t}</h2>`;
   return `<div class="split"><section><div class="head"><h1>Rooms</h1>${btn('Add speaker', act('open', 'addout'), '', 'plus')}</div>
     ${now.length || both.length || noRoom.length ? `${h(ui.lost ? 'Before the connection was lost' : 'Now')}<ul class="places">${now.map(one).join('')}${both.map(two).join('')}${noRoom.map(stray).join('')}</ul>` : ''}
-    ${stopped.length ? `${h('Stopped by the restart')}<ul class="places">${stopped.map((x) => li(x, 'live ask', own(x), cover(x), nm(soundName(x)), [where(own(x)), whatL('Stopped')], `<button class="btn tone" ${act('pick', x.id)}>${icon('music')}<span>Choose music</span></button>`)).join('')}</ul>` : ''}
+    ${stopped.length ? `${h('Stopped by the restart')}<ul class="places">${stopped.map((x) => li(x, 'live ask', own(x), cover(x), nm(soundName(x)), x.state === 'stopped' ? [where(own(x)), whatL('Stopped')] : [where(own(x)), whatL(state('warn', 'warn', waitWords(x, own(x)[0])))], x.state !== 'stopped' ? `<button class="btn tone" ${act('tryagain', x.id, own(x)[0].id)}><span>Try again</span></button>` : `<button class="btn tone" ${act('pick', x.id)}>${icon('music')}<span>Choose music</span></button>`)).join('')}</ul>` : ''}
     ${other.length ? `${h(on.length || both.length ? 'Other rooms' : 'Choose music for a room')}<ul class="places">${other.map((o) => li(o, 'still', [o], glyph('speaker'), nm(o.name), [whatL(placeLine(o))], `<button class="btn tone" aria-label="Choose music for ${esc(o.name)}" ${act('pick', o.id)}>${icon('music')}<span>Choose music</span></button>`)).join('')}</ul>` : ''}
-    ${no.length ? `${h(ui.lost ? 'Not available then' : 'Not available now')}<ul class="places">${no.map((o) => li(o, 'still no', [o], glyph('speaker'), nm(o.name), [whatL(placeLine(o)), ui.lost ? '' : whatL(helpFor(o))])).join('')}</ul>` : ''}
+    ${no.length ? `${h(ui.lost ? 'Not available then' : 'Not available now')}<ul class="places">${no.map((o) => li(o, 'still no', [o], glyph('speaker'), nm(o.name), [whatL(placeLine(o)), ui.lost ? '' : whatL(helpFor(o))], ui.lost ? '' : `<span class="arrow">${icon('go')}</span>`)).join('')}</ul>` : ''}
     ${h('Groups')}<ul class="places">${S.groups.map((g) => li(g, 'still grp', [], glyph('group'), nm(g.name), [whatL(esc(names(g.outputs.map(E.output))))], `<span class="arrow">${icon('go')}</span>`)).join('')}</ul><p>${btn('New group', act('open', 'group'), 'quiet', 'plus')}</p>
     </section><section class="pane" aria-label="Details">${detail(sel)}</section></div>`;
 }
