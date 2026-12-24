@@ -18,7 +18,7 @@ from pathlib import Path
 
 import schema
 import server as fake
-from model import API, LISTS, Engine, call, reader
+from model import API, CHAPTER_MS, LISTS, Engine, call, reader
 
 EXAMPLES = json.loads((Path(__file__).parents[2] / 'api/router/examples.json').read_text())
 
@@ -104,6 +104,116 @@ class Rules(unittest.TestCase):
         self.assertNotIn('repeated', self.ask('transport', body))
         self.engine.restart()
         self.assertEqual(self.ask('transport', body)['code'], 'outcome_unknown')
+
+    def test_the_shared_repeats(self):
+        for case in EXAMPLES['repeats']['engine']:
+            with self.subTest(case['note']):
+                self.setUp()
+                self.apply(play())
+                if case['begins'] == 'third':
+                    self.ask('transport', {'input': 'in-1', 'action': 'next'})
+                    self.ask('transport', {'input': 'in-1', 'action': 'next'})
+                elif case['begins'] != 'playing':
+                    self.ask('transport', {'input': 'in-1', 'action': 'pause' if case['begins'] == 'paused' else 'stop'})
+                self.now += 0 if case['begins'] == 'third' else 100
+                track = self.state()['inputs']['in-1']['player']['track']
+                self.engine.slow = 6 if case['begins'] == 'slow' else 0
+                fill = {'@player': 'in-1', '@kitchen': 'out-kitchen', '@engine': self.engine.instance, '@track': track and track['trackInstance'], '@album': 'tide'}
+                begin = self.now
+                for step in case['steps']:
+                    self.now = begin + step['atMs'] / 1000
+                    body = {name: {'id': fill[value['id']]} if isinstance(value, dict) else fill.get(value, value) for name, value in step['body'].items()}
+                    answer = self.ask(step['op'], body, step['client'])
+                    gives = answer.get('code') or ('repeated' if answer.get('repeated') else 'done' if answer.get('changed', True) else 'unchanged')
+                    self.assertEqual(gives, step['gives'], step)
+                one = self.state()['inputs']['in-1']
+                self.assertEqual(one['state'], case['then']['state'])
+                if 'position' in case['then']:
+                    self.assertEqual(one['player']['queue']['position'], case['then']['position'])
+
+    def test_a_newer_command_counts_through_a_group_and_a_bus(self):
+        old = {'requestId': 'req-1', 'engineInstance': self.engine.instance, 'ageMs': 3000}
+        self.apply({'kind': 'createGroup', 'name': 'Downstairs', 'outputs': ['out-kitchen', 'out-living'], 'ref': 'g'})
+        group = next(iter(self.state()['groups']))
+        self.now += 100
+        self.ask('transport', {'output': group, 'action': 'stop'}, 'other')
+        self.assertEqual(self.apply(play('out-living'), **old)['code'], 'newer_command')
+        self.assertNotIn('code', self.apply(play('out-garden'), **{**old, 'requestId': 'req-2'}))
+        self.apply({'kind': 'createBus', 'name': 'Mix', 'ref': 'b'}, {'kind': 'route', 'from': 'ref:b', 'to': 'out-kitchen'})
+        bus = next(iter(self.state()['buses']))
+        self.now += 100
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'pause'}, 'other')  # Nothing plays there, and it counts all the same.
+        self.assertEqual(self.apply({'kind': 'route', 'from': 'in-studio', 'to': bus}, **{**old, 'requestId': 'req-3'})['code'], 'newer_command')
+
+    def book(self):
+        return self.state()['inputs']['in-1']['player']
+
+    def jump(self, **where):
+        return self.ask('transport', {'input': 'in-1', 'action': 'seek', 'trackInstance': self.book()['track']['trackInstance'], **where})
+
+    def test_a_book_keeps_its_place(self):
+        self.apply(play(source='novel'))
+        track = self.book()['track']
+        self.assertEqual((track['skip'], track['keepsPlace'], track['positionMs']), ('time', True, 0))
+        self.jump(placeMs=CHAPTER_MS + 100_000)
+        self.now += 20
+        self.ask('transport', {'input': 'in-1', 'action': 'stop'})
+        self.assertEqual([one.get('placeMs') for one in self.ask('browse', {'id': 'books'})['items']], [CHAPTER_MS + 120_000, None])
+        self.apply(play('out-garden', 'novel'))
+        other, = {id for id, one in self.state()['inputs'].items() if one['player']} - {'in-1'}
+        self.assertEqual(self.state()['inputs'][other]['player']['track']['positionMs'], 120_000)
+        self.ask('transport', {'input': other, 'action': 'stop'})
+        self.engine.restart()
+        self.now += 100
+        self.ask('transport', {'input': 'in-1', 'action': 'play'})
+        self.assertEqual((self.book()['track']['title'], self.book()['track']['positionMs']), ('Chapter 2', 115_000))
+        self.ask('transport', {'input': 'in-1', 'action': 'play', 'source': {'id': 'novel', 'begin': 'start'}})
+        self.assertEqual(self.book()['track']['title'], 'Chapter 1')
+        self.jump(placeMs=3 * CHAPTER_MS - 20_000)
+        self.now += 5
+        self.ask('transport', {'input': 'in-1', 'action': 'stop'})
+        self.assertNotIn('placeMs', self.ask('browse', {'id': 'books'})['items'][0])  # Finished.
+        self.ask('transport', {'input': 'in-1', 'action': 'play', 'source': {'id': 'tide'}})
+        self.assertEqual({key: self.book()['track'][key] for key in ('skip', 'keepsPlace', 'canGoBack')}, {'skip': 'track', 'keepsPlace': False, 'canGoBack': False})
+
+    def test_jumps_of_thirty_seconds(self):
+        self.apply(play(source='novel'))
+        first = self.book()['track']['trackInstance']
+        self.jump(placeMs=CHAPTER_MS - 10_000)
+        for title, position in (('Chapter 2', 20_000), ('Chapter 2', 50_000)):
+            self.jump(byMs=30_000, trackInstance=first)  # The second tap still names the file before.
+            self.assertEqual((self.book()['track']['title'], self.book()['track']['positionMs']), (title, position))
+        self.jump(byMs=-60_000)
+        self.assertEqual((self.book()['track']['title'], self.book()['track']['positionMs']), ('Chapter 1', CHAPTER_MS - 10_000))
+        self.jump(byMs=-3_600_000)
+        self.assertEqual(self.book()['track']['positionMs'], 0)
+        self.assertEqual(self.jump(positionMs=0, trackInstance=first)['code'], 'stale_track')
+        self.ask('transport', {'input': 'in-1', 'action': 'play', 'source': {'id': 'tide'}})
+        self.jump(byMs=-30_000)
+        self.assertEqual((self.book()['queue']['position'], self.book()['track']['positionMs']), (1, 0))
+        self.assertEqual(self.jump(placeMs=1)['code'], 'unsupported')
+
+    def test_back_after_a_wrong_jump(self):
+        self.apply(play(source='novel'))
+        self.now += 90
+        self.jump(byMs=30_000)
+        self.assertFalse(self.book()['track']['canGoBack'])  # One alone sets none.
+        self.jump(byMs=30_000)
+        self.assertFalse(self.book()['track']['canGoBack'])
+        self.jump(byMs=30_000)
+        self.assertEqual((self.book()['track']['canGoBack'], self.book()['track']['placeBefore']), (True, 90_000))
+        self.now += 10
+        self.jump(placeMs=2 * CHAPTER_MS)
+        self.assertEqual(self.book()['track']['placeBefore'], 90_000)  # Nobody heard a minute in between.
+        self.jump(back=True)
+        self.assertEqual((self.book()['track']['positionMs'], self.book()['track']['canGoBack']), (90_000, False))
+        self.assertEqual(self.jump(back=True)['code'], 'not_active')
+        self.now += 60
+        self.jump(placeMs=2 * CHAPTER_MS)
+        self.now += 299
+        self.assertTrue(self.book()['track']['canGoBack'])
+        self.now += 2
+        self.assertFalse(self.book()['track']['canGoBack'])
 
     def test_after_a_restart_players_stop_and_lines_go_on(self):
         self.apply(play(), {'kind': 'route', 'from': 'in-studio', 'to': 'out-living'})
