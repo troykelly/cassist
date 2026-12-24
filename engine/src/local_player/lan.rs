@@ -102,8 +102,8 @@ const REMOVAL_WAIT: Duration = Duration::from_secs(5);
 const SLOW_SAVE: Duration = Duration::from_secs(3);
 /// Work that is only quick ends within this time.
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
-/// 1 January 2026. A clock before this was never set.
-const EARLIEST_CLOCK: u64 = 1_767_225_600;
+/// A clock before this was never set.
+const EARLIEST_CLOCK: u64 = crate::BUILT;
 
 struct Timing {
     /// How long the player waits at its start for each lock and for the state
@@ -904,22 +904,36 @@ impl Lan {
     async fn keep_certificate(&self, service: &LocalService, folder: Arc<Folder>) -> &'static str {
         let mut said = None;
         loop {
-            sleep(self.timing.look_at_certificate).await;
+            let begun = |now: u64| {
+                let from = service.certificate_validity().0;
+                i64::try_from(now).is_ok_and(|now| now >= from)
+            };
+            // Devices refuse one that begins later, so look sooner then.
+            let pause = match begun((self.system.now)().unwrap_or(0)) {
+                true => self.timing.look_at_certificate,
+                false => self.timing.settled.min(self.timing.look_at_certificate),
+            };
+            sleep(pause).await;
             let now = (self.system.now)().unwrap_or(0);
-            let steady = lock(&self.clock).look(now, (self.system.up)());
-            if steady < self.timing.steady || !Folder::is_due(service.certificate_until(), now) {
+            let (steady, has_jumped) = {
+                let mut clock = lock(&self.clock);
+                (clock.look(now, (self.system.up)()), clock.has_jumped)
+            };
+            // After a jump back, the clock was ahead when the certificate was made.
+            let needed = match has_jumped && !begun(now) {
+                true => self.timing.settled,
+                false => self.timing.steady,
+            };
+            if steady < needed || !Folder::is_due(service.certificate_validity(), now) {
                 continue;
             }
             let (folder, address) = (Arc::clone(&folder), service.local_addr().ip());
-            let loaded = on_a_thread(move || folder.load(address, now)).await;
+            let loaded = on_a_thread(move || folder.renew(address, now)).await;
             let failed = match loaded {
-                Ok(Ok(identity)) => match identity.not_renewed {
-                    Some(error) => Some(error.category()),
-                    None => service
-                        .renew_certificate(identity.leaf)
-                        .is_err()
-                        .then_some(UNAVAILABLE),
-                },
+                Ok(Ok(leaf)) => {
+                    let shown = service.renew_certificate(leaf.into());
+                    shown.is_err().then_some(UNAVAILABLE)
+                }
                 Ok(Err(error)) => Some(error.category()),
                 Err(error) => Some(error.category()),
             };

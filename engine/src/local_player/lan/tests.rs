@@ -1547,18 +1547,15 @@ fn names_every_health_problem_once() {
     assert_eq!(health_names(&place, 31, false), none);
 }
 
-/// The clock is right only some time after the player has started.
+/// The clock is right only some time after the player has started. Until then, devices
+/// that are paired can use it, and nobody new is.
 #[test]
-fn starts_once_the_clock_is_right_and_gives_no_code_while_it_is_not() {
+fn runs_before_the_clock_is_right_and_gives_no_code_until_then() {
     static RIGHT: AtomicBool = AtomicBool::new(false);
     let home = Arc::new(Home::new());
-    let now = || {
-        let right = RIGHT.load(Ordering::Relaxed);
-        if right {
-            (SYSTEM.now)()
-        } else {
-            Some(EARLIEST_CLOCK - 1)
-        }
+    let now = || match RIGHT.load(Ordering::Relaxed) {
+        true => (SYSTEM.now)(),
+        false => Some(EARLIEST_CLOCK - 1),
     };
     let system = System { now, ..FREE };
     block_on(async {
@@ -1567,18 +1564,28 @@ fn starts_once_the_clock_is_right_and_gives_no_code_while_it_is_not() {
         let lan = Lan::with(home.passed(), state, home.owner, QUICK, system, log);
         let lan = Arc::new(lan);
         with_running(&lan, async {
-            until_failed(&lan, CLOCK_WRONG).await;
-            assert!(turned_away(&home).await);
-            assert!(!home.path("identity/key.der").exists());
-            RIGHT.store(true, Ordering::Relaxed);
             until_running(&lan).await;
-            assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
-            RIGHT.store(false, Ordering::Relaxed);
+            let running = service(&lan);
+            let first = running.certificate_validity();
+            assert_eq!(first.0, i64::try_from(EARLIEST_CLOCK).unwrap());
             assert_eq!(seen(&lan.pair(false)), json!({"error": "clock_not_set"}));
+            let key = fs::read(home.path("identity/key.der")).unwrap();
+            sleep(Duration::from_millis(300)).await;
+            assert_eq!(running.certificate_validity(), first);
+
+            // Then the certificate is made again, without a new start.
+            RIGHT.store(true, Ordering::Relaxed);
+            until("a normal certificate", || {
+                running.certificate_validity() != first
+            })
+            .await;
+            assert!(Arc::ptr_eq(&running, &service(&lan)));
+            assert_eq!(fs::read(home.path("identity/key.der")).unwrap(), key);
+            assert!(seen(&lan.pair(false))["lan"]["pair"].is_object());
         })
         .await;
     });
-    assert_eq!(home.said.lines(), [CLOCK_WRONG, "identity_key_created"]);
+    assert_eq!(home.said.lines(), ["identity_key_created"]);
 }
 
 /// Its number exists while it is saved, but the list does not name it yet.
@@ -1894,7 +1901,7 @@ fn renews_its_certificate_while_devices_are_connected() {
             .await;
             let new = fs::read(home.path("identity/certificate.der")).unwrap();
             assert!(running.shows_certificate(&new.into()));
-            assert!(running.certificate_until() > now + 799 * DAY as i64);
+            assert!(running.certificate_validity().1 > now + 799 * DAY as i64);
 
             let host = home.address();
             let own = token.clone();

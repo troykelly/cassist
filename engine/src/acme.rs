@@ -278,7 +278,7 @@ enum Command {
 pub struct Acme {
     commands: Option<mpsc::Sender<Command>>,
     view: Arc<Mutex<View>>,
-    address: Mutex<IpAddr>,
+    address: Arc<Mutex<IpAddr>>,
     ended: blocking::Receiver<()>,
 }
 
@@ -308,8 +308,8 @@ impl Acme {
             .build()?;
         let (commands, waiting) = mpsc::channel(4);
         let (end, ended) = blocking::channel();
-        let address = Mutex::new(parts.address);
         let worker = Worker::open(parts, world);
+        let address = Arc::clone(&worker.noted_address);
         let view = Arc::clone(&worker.view);
         std::thread::Builder::new()
             .name("cassist-acme".into())
@@ -358,9 +358,7 @@ impl Acme {
         if *lock(&self.address) == address {
             return Ok(self.view());
         }
-        let answer = self.ask(|answer| Command::Address(address, answer)).await?;
-        *lock(&self.address) = address;
-        Ok(answer)
+        self.ask(|answer| Command::Address(address, answer)).await
     }
 
     async fn ask(
@@ -426,6 +424,8 @@ struct Worker {
     web: Arc<WebName>,
     challenge: Arc<Challenge>,
     address: IpAddr,
+    /// The same as `address`, for `Acme`.
+    noted_address: Arc<Mutex<IpAddr>>,
     view: Arc<Mutex<View>>,
     world: World,
     last_provider: Mutex<Option<LastProvider>>,
@@ -445,6 +445,7 @@ impl Worker {
             web: parts.web,
             challenge: parts.challenge,
             address: parts.address,
+            noted_address: Arc::new(Mutex::new(parts.address)),
             view: Arc::default(),
             world,
             last_provider: Mutex::default(),
@@ -481,6 +482,7 @@ impl Worker {
                 Command::Dismiss(id, answer) => (self.dismiss(&id), answer),
                 Command::Address(address, answer) => {
                     self.address = address;
+                    *lock(&self.noted_address) = address;
                     self.stored.address_failures = Failures::default();
                     (Ok(()), answer)
                 }

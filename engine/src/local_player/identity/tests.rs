@@ -316,7 +316,7 @@ fn renews_the_certificate_from_the_same_key() {
     assert_eq!(state.start(last).unwrap().leaf, first.leaf);
     // Shortly before the end, after it, and once the clock was corrected.
     let mut earlier = first.leaf.clone();
-    for now in [last + 1, NOW + 2 * LIFETIME, NOW] {
+    for now in [last + 1, NOW + 2 * LIFETIME] {
         let renewed = state.start(now).unwrap();
         assert_ne!(renewed.leaf, earlier);
         assert_eq!(renewed.key(), first.key());
@@ -332,12 +332,15 @@ fn renews_the_certificate_from_the_same_key() {
 fn the_certificate_suits_devices_whose_clock_is_wrong() {
     const { assert!(BACKDATED >= DAY && RENEW_BEFORE >= 100 * DAY) };
     const { assert!(BACKDATED + LIFETIME <= LONGEST) };
-    let (now, end) = (u64::try_from(NOW).unwrap(), NOW + LIFETIME);
-    let days = |days: i64| now + u64::try_from(days * DAY).unwrap();
-    assert!(!Folder::is_due(end, now) && !Folder::is_due(end, days(600)));
-    assert!(Folder::is_due(end, days(601)) && Folder::is_due(end, days(9000)));
+    let made = (NOW - BACKDATED, NOW + LIFETIME);
+    let days = |days: i64| u64::try_from(NOW + days * DAY).unwrap();
+    assert!(!Folder::is_due(made, days(0)) && !Folder::is_due(made, days(600)));
+    assert!(Folder::is_due(made, days(601)) && Folder::is_due(made, days(9000)));
+    // Made while the clock was ahead, or before it was ever set.
+    assert!(Folder::is_due(made, days(-8)));
+    assert!(Folder::is_due((EARLIEST_CLOCK, PROVISIONAL), days(0)));
     // A clock that was never set decides nothing.
-    assert!(!Folder::is_due(0, 5));
+    assert!(!Folder::is_due(made, 5));
 }
 
 #[test]
@@ -421,17 +424,42 @@ fn the_certificate_only_serves_tls_and_is_no_authority() {
     assert_ne!(serials[0], serials[1]);
 }
 
+/// Devices whose clock is right accept such a certificate: it has begun, and not ended.
 #[test]
-fn makes_nothing_with_a_clock_that_was_never_set() {
-    let state = Synthetic::new();
-    for now in [0, EARLIEST_CLOCK - 1] {
-        state.start(now).map(drop).unwrap_err();
-        assert_eq!(state.key(), None);
+fn a_first_start_with_a_clock_that_was_never_set_makes_a_certificate_of_the_build_date() {
+    for now in [0, 5, EARLIEST_CLOCK - 1] {
+        let state = Synthetic::new();
+        let first = state.start(now).unwrap();
+        assert!(first.created);
+        assert_eq!(validity(&first.leaf), (EARLIEST_CLOCK, PROVISIONAL));
+        state.pair();
+        // The same at the next start with such a clock.
+        assert_eq!(state.start(now).unwrap().leaf, first.leaf);
+        // Once the clock is right, there is a normal one, for the same key.
+        let right = state.start(NOW).unwrap();
+        assert_eq!(validity(&right.leaf), (NOW - BACKDATED, NOW + LIFETIME));
+        assert_eq!(right.key(), first.key());
+        assert!(!right.created);
     }
-    state.start(EARLIEST_CLOCK).unwrap();
-    assert_eq!(state.start(0).unwrap_err(), Error::Clock);
-    let far = state.open().unwrap().load(ADDRESS, u64::MAX);
+    let far = Synthetic::new().open().unwrap().load(ADDRESS, u64::MAX);
     assert_eq!(far.unwrap_err(), Error::Clock);
+}
+
+#[test]
+fn a_clock_that_is_behind_leaves_the_certificate_alone() {
+    // Also one that would be due by its own dates.
+    for made in [NOW, NOW + 3 * LIFETIME] {
+        let state = Synthetic::new();
+        let first = state.start(made).unwrap();
+        for now in [0, EARLIEST_CLOCK - 1, EARLIEST_CLOCK, made - BACKDATED - 1] {
+            assert_eq!(state.start(now).unwrap().leaf, first.leaf, "{now}");
+        }
+        // Another address needs another one all the same.
+        let other = state.start_at("192.168.1.20".parse().unwrap(), 5).unwrap();
+        assert_ne!(other.leaf, first.leaf);
+        assert_eq!(other.key(), first.key());
+        assert_eq!(validity(&other.leaf), (EARLIEST_CLOCK, PROVISIONAL));
+    }
 }
 
 #[test]

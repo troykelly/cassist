@@ -19,10 +19,12 @@ installer. Nothing calls `Acme::start` outside of tests.
   the app check the dates by their own clocks. Macs refuse more than 825 days. While it
   runs, the clock must have gone on for 20 hours without a jump before that. If the clock
   jumps so far that the certificate seems to have ended, the service stops, and makes
-  another one only after 10 minutes without a jump. **Not solved:** a computer that starts
-  with a clock that is wrong by years makes a certificate that others refuse, until its
-  clock is right.
-- A new certificate counts from the next handshake on. No connection ends for it.
+  another one only after 10 minutes without a jump.
+- **A clock before the date of the build, or before the start of the present certificate,**
+  is behind. Then the present certificate is used as it is. If there is none, it begins at
+  the date of the build, and is made again once the clock is right and has gone on without
+  a jump. Releases must set `CASSIST_BUILT` to the time of the commit, in Unix seconds.
+  Without it, the date is 1 January 2026.
 - A certificate for the name stays in use when it has expired. The browser says so. The
   clock of the engine may be the one that is wrong.
 - `LocalService::authorities` lists every `Host` that counts now. Ask for each request.
@@ -117,9 +119,8 @@ measured: memory, and the size of the program.
 ## Known gaps
 
 - Removing the name and setting it again forgets a wait that the authority asked for.
-- If the clock is 200 to 800 days ahead when the service starts, the engine's own
-  certificate is renewed at once, with dates that others refuse until the clock is right.
-- From about March 2028: a computer without a battery clock that always starts at the same
-  old date, after 1 January 2026, can be without network control for 10 minutes at each start.
+- If the clock is more than 7 days ahead when the service starts, and the engine's own
+  certificate then seems to have less than 200 days left, it is renewed at once, with dates
+  that others refuse until the clock is right.
 
 **Not tested:** a real authority, a real Cloudflare account, and a real router.

@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 pub(super) const MINUTE: u64 = 60;
 pub(super) const HOUR: u64 = 60 * MINUTE;
 pub(super) const DAY: u64 = 24 * HOUR;
-/// 1 January 2026. A clock before this was never set.
-pub(super) const EARLIEST_CLOCK: u64 = 1_767_225_600;
+/// A clock before this was never set.
+pub(super) const EARLIEST_CLOCK: u64 = crate::BUILT;
 /// No limit of Let's Encrypt lasts longer. A server that asks for more is not obeyed,
 /// and neither is a time that was stored while the clock was wrong.
 pub(super) const LONGEST_WAIT: u64 = 8 * DAY;

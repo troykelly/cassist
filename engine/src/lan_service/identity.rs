@@ -320,9 +320,9 @@ impl Identity {
         shown.is_some_and(|shown| shown.cert.first() == Some(leaf))
     }
 
-    /// When it ends, in Unix seconds.
-    pub(super) fn valid_until(&self) -> i64 {
-        self.certificates.own().validity.1
+    /// When it begins and ends, in Unix seconds.
+    pub(super) fn validity(&self) -> (i64, i64) {
+        self.certificates.own().validity
     }
 
     /// As browsers show it, so that the owner can compare. `None` if there is only the
@@ -334,9 +334,11 @@ impl Identity {
         Some(pairs.join(":"))
     }
 
+    /// Whether it has not ended. If it begins later, the clock here is behind, and the
+    /// devices, whose clocks are right, still accept it.
     pub(super) fn valid_at(&self, unix_seconds: u64) -> bool {
-        let validity = self.certificates.own().validity;
-        i64::try_from(unix_seconds).is_ok_and(|now| validity.0 <= now && now <= validity.1)
+        let until = self.certificates.own().validity.1;
+        i64::try_from(unix_seconds).is_ok_and(|now| now <= until)
     }
 
     pub(super) fn accepts_sni(&self, sni: Option<&str>) -> bool {

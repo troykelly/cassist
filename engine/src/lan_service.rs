@@ -557,9 +557,9 @@ impl LocalService {
         self.state.identity.renew(leaf)
     }
 
-    /// When the certificate for paired devices ends, in Unix seconds.
-    pub fn certificate_until(&self) -> i64 {
-        self.state.identity.valid_until()
+    /// When the certificate for paired devices begins and ends, in Unix seconds.
+    pub fn certificate_validity(&self) -> (i64, i64) {
+        self.state.identity.validity()
     }
 
     /// Its SHA-256, as browsers show it.
