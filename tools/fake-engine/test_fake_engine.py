@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import schema
 import server as fake
@@ -955,7 +956,7 @@ class Wire(unittest.TestCase):
 
     def begin_page(self, **options):
         port = self.begin(**options)
-        self.page = {'Origin': f'http://127.0.0.1:{port}'}
+        self.page, self.closes = {'Origin': f'http://127.0.0.1:{port}'}, []
 
     def send(self, name, body=None, headers=None):
         """What a page sends. Every answer and error has the form of operations.json."""
@@ -969,16 +970,31 @@ class Wire(unittest.TestCase):
 
     def stream(self, tab='SYNTHETIC-TAB-1', **body):
         connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)
-        self.addCleanup(connection.close)
         connection.request('POST', '/v1/browser/watch', json.dumps({'tab': tab, **body}), self.page)
-        answer = connection.getresponse()
-        self.addCleanup(answer.close)
+        line, answer = connection.sock, connection.getresponse()
+
+        def close():
+            try:
+                line.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            answer.close()
+            connection.close()
+        self.closes.append(close)
+        self.addCleanup(close)
         self.assertEqual((answer.status, answer.getheader('Content-Type')), (200, 'application/x-ndjson'))
         return answer
 
+    @staticmethod
+    def chunk(stream):
+        """The next chunk; empty after a proper end. A cut is an error, as in a browser. The client of Python hides the difference."""
+        if not (size := stream.fp.readline()):
+            raise ConnectionError('cut')
+        return stream.fp.read(int(size, 16) + 2)[:-2]
+
     def line(self, stream):
         """The next line, or None at the end."""
-        if not (raw := stream.readline()):
+        if not (raw := self.chunk(stream)):
             return None
         message = json.loads(raw)
         form = API['browser']['watch']['answer' if message['type'] == 'watch' else 'line']
@@ -986,10 +1002,15 @@ class Wire(unittest.TestCase):
         return message
 
     def ends(self, stream):
-        """The word with which it ends, or None if it ends without one."""
+        """The word with which it ends, or None if it was cut."""
         code = None
-        while message := self.line(stream):
-            code = message.get('code')
+        try:
+            while message := self.line(stream):
+                code = message.get('code')
+        except ConnectionError:
+            self.assertIsNone(code)
+        else:
+            self.assertIsNotNone(code)
         return code
 
     def pair(self):
@@ -1000,7 +1021,7 @@ class Wire(unittest.TestCase):
         self.page['Cookie'] = response.getheader('Set-Cookie').partition(';')[0]
         return body, response
 
-    def test_the_shared_requests_of_a_page(self):
+    def test_it_refuses_the_shared_wrong_requests_of_a_page(self):
         self.begin_page()
         for name, forms in EXAMPLES['browser'].items():
             for one in forms['request']['invalid']:
@@ -1043,7 +1064,7 @@ class Wire(unittest.TestCase):
         code, nonce = self.server.new_code(), 'SYNTHETICnonce1234567890123456789012345678A'
         for _ in range(5):
             self.assertEqual(self.send('pair', {'code': 'WRONG', 'retryNonce': nonce})[1], 'code_not_valid')
-        self.server.times['codes'] = [time.monotonic()] * fake.CODE_TRIES
+        self.server.times['codes'] = [time.monotonic() + 60] * fake.CODE_TRIES
         response, error = self.send('pair', {'code': code, 'retryNonce': nonce})
         self.assertEqual((error, response.getheader('Retry-After')), ('rate_limited', '1'))
         self.server.times.clear()
@@ -1125,22 +1146,22 @@ class Wire(unittest.TestCase):
         self.assertEqual(self.ends(streams[1]), 'replaced')
         self.line(self.stream('tab-5', takeOver=True))
         self.assertEqual(self.ends(streams[0]), 'taken_over')
-        streams[2].close()  # A tab that is closed gives its place back.
-        end = time.monotonic() + 5
-        while len(self.server.streams()) > 3 and time.monotonic() < end:
-            time.sleep(0.05)
+        self.closes[2]()  # A tab that is closed gives its place back at once, or a reload would fail.
         self.line(self.stream('tab-6'))
 
     def test_alive_and_silence(self):
         self.begin_page()
         self.server.alive = 0.3
         stream = self.stream()
-        self.assertEqual([json.loads(stream.readline())['type'] for _ in range(3)], ['watch', 'alive', 'alive'])
+        self.assertEqual([self.line(stream)['type'] if place else json.loads(self.chunk(stream))['type'] for place in range(3)], ['watch', 'alive', 'alive'])
         self.http('POST', '/fake/silent', {})
         self.server.engine.pretend('out-kitchen', volume=41)
         time.sleep(1)
+        self.http('POST', '/fake/end', {'code': 'moved'})  # A silent one can be cut even then.
         self.http('POST', '/fake/disconnect', {})
-        self.assertLessEqual(stream.read().count(b'\n'), 1)  # One `alive` may have been under way. The change never came.
+        with self.assertRaises(ConnectionError):
+            while line := self.chunk(stream):  # An `alive` may have been under way.
+                self.assertEqual(json.loads(line), {'type': 'alive'})
 
     def test_the_ends_of_a_stream(self):
         for path, body, code in (('end', {'code': 'moved'}, 'moved'), ('end', {'code': 'taken_over'}, 'taken_over'), ('resync', {}, 'resync_required'),
@@ -1167,7 +1188,99 @@ class Wire(unittest.TestCase):
         self.begin_page()
         self.server.times['browser'] = [time.monotonic() + 60] * fake.ASKED
         self.assertEqual(self.ask('state')[1], 'rate_limited')
+        self.server.times = {'browser browse': [time.monotonic() + 60] * fake.BROWSED}
+        self.assertEqual(self.ask('browse')[1], 'rate_limited')
+        self.assertIn('body', self.ask('state')[1])
+        self.server.times = {'browser': [time.monotonic() + 60] * fake.ASKED}
         self.assertEqual(self.ask('transport', output='out-kitchen', action='stop')[1], {'body': {'changed': False}})
+
+    def test_a_lost_answer_to_the_code(self):
+        self.begin_page(pairing=True)
+        body = {'code': self.server.new_code(), 'retryNonce': 'SYNTHETICnonce1234567890123456789012345678A', 'name': 'Synthetic tablet'}
+        self.http('POST', '/fake/lose', {'what': 'answer'})
+        with self.assertRaises((http.client.HTTPException, ConnectionError)):
+            self.send('pair', body)
+        response, answer = self.send('pair', body)
+        self.assertEqual(answer, {'paired': True, 'right': 'setup'})
+        self.page['Cookie'] = response.getheader('Set-Cookie').partition(';')[0]
+        self.assertEqual(self.send('session')[0].getheader('Set-Cookie'), response.getheader('Set-Cookie'))
+        self.ask('apply', changes=[play()])
+        self.assertEqual(self.ask('log')[1]['body']['entries'][0]['clientName'], 'Synthetic tablet')
+        code, (session, _) = next(iter(self.server.repeats)), next(iter(self.server.repeats.values()))
+        self.server.repeats[code] = session, time.monotonic() - 1
+        self.assertEqual(self.send('pair', body)[1], 'code_not_valid')
+        late = self.server.new_code()
+        self.server.code = self.server.code[0], time.monotonic() - 1
+        self.assertEqual(self.send('pair', {**body, 'code': late})[1], 'code_not_valid')
+        body['code'] = self.server.new_code()
+        self.assertEqual(self.send('pair', {**body, 'code': chr(0xd800)})[1], 'code_not_valid')
+        self.http('POST', '/fake/restart', {})
+        self.assertEqual(self.send('pair', body)[1], 'code_not_valid')
+        self.assertTrue(self.send('session')[1]['paired'])
+
+    def test_pairing_again_ends_the_old_pairing(self):
+        self.begin_page(pairing=True)
+        self.pair()
+        old = self.page['Cookie']
+        self.line(stream := self.stream())
+        self.pair()
+        self.assertEqual(self.ends(stream), 'removed')
+        self.assertEqual(self.send('session', {}, {**self.page, 'Cookie': old})[1], {'paired': False})
+
+    def test_removed_while_its_request_was_under_way(self):
+        self.begin_page(pairing=True)
+        self.pair()
+        for name, body in (('request', {'op': 'router.apply', 'body': {'changes': [play()]}}), ('watch', {'tab': 'a'})):
+            with mock.patch.object(fake.Handler, 'browser', side_effect=['browser-1', None]):
+                self.assertEqual(self.send(name, body)[1], 'not_paired')
+        self.assertEqual((self.server.engine.count, self.server.streams()), (1, []))
+
+    def test_the_streams_of_another_browser_do_not_count(self):
+        self.begin_page(pairing=True)
+        first = {'Origin': self.page['Origin']}
+        self.pair()
+        for number in range(4):
+            self.line(self.stream(f'tab-{number}'))
+        self.page = first
+        self.pair()
+        self.line(self.stream('tab-0'))
+        self.assertEqual(len(self.server.streams()), 5)
+
+    def test_a_split_message_is_finished_before_the_end(self):
+        real = fake.Stream.next
+
+        def first_then_end(stream):
+            message = real(stream)
+            stream.end('replaced')
+            return message
+        self.begin_page(home='crowded')
+        with mock.patch.object(fake.Stream, 'next', first_then_end):
+            stream = self.stream()
+            lines = [self.line(stream)]
+            while lines[-1]:
+                lines.append(self.line(stream))
+        self.assertEqual([one.get('more', False) for one in lines[:-2]], [True] * (len(lines) - 3) + [False])
+        self.assertEqual(lines[-2]['code'], 'replaced')
+
+    def test_after_a_restart_the_numbers_begin_again(self):
+        self.begin_page()
+        self.assertGreater(self.ask('apply', changes=[play()])[1]['change'], 1)
+        self.http('POST', '/fake/restart', {})
+        self.assertEqual(self.line(self.stream())['change'], 0)
+        self.assertEqual(self.ask('output', id='out-kitchen', percent=41)[1]['change'], 1)
+
+    def test_a_page_from_a_development_server(self):
+        self.begin_page(origins=['http://127.0.0.1:5173'])
+        self.page = {'Origin': 'http://127.0.0.1:5173'}
+        for answer in (self.stream(), self.send('session')[0]):
+            self.assertEqual((answer.getheader('Access-Control-Allow-Origin'), answer.getheader('Access-Control-Allow-Credentials')), ('http://127.0.0.1:5173', 'true'))
+
+    def test_a_body_has_one_length(self):
+        port = self.begin()
+        for more in ('Content-Length: 2\r\nContent-Length: 2', 'Content-Length: 2\r\nTransfer-Encoding: chunked', 'Transfer-Encoding: chunked'):
+            with socket.create_connection(('127.0.0.1', port), timeout=5) as line:
+                line.sendall(f'POST /v1/browser/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n{more}\r\n\r\n{{}}'.encode())
+                self.assertTrue(line.makefile('rb').readline().startswith(b'HTTP/1.1 400'), more)
 
     def test_the_setup_of_cassist_is_not_there(self):
         self.begin_page()
@@ -1229,6 +1342,9 @@ class Wire(unittest.TestCase):
             for path, status in (('/', 200), ('/.env', 404), ('/.git/config', 404)):
                 self.assertEqual(self.http('GET', path)[0].status, status, path)
             self.assertEqual(self.http('GET', '/', headers={'Sec-Fetch-Site': 'cross-site'})[0].status, 404)
+            page = self.http('GET', '/')[0]
+            self.assertIn("default-src 'none'; script-src 'self'", page.getheader('Content-Security-Policy'))
+            self.assertEqual(page.getheader('Connection'), 'close')
 
     def test_a_refusal_for_now_says_when_to_come_again(self):
         self.begin()

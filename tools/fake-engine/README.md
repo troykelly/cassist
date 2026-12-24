@@ -33,13 +33,13 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/fail` | `{"code": "no_capacity"}` | The next request gets this error and changes nothing. |
 | `/fake/disconnect` | `{}` | Every WebSocket and every stream is cut, without a word. |
 | `/fake/resync` | `{}` | Every watch ends with `resync_required`. |
-| `/fake/right` | `{"right": "view"}` | From now on, clients may only look. Every connection is cut, and a client learns its `right` when it begins again. |
+| `/fake/right` | `{"right": "view"}` | From now on, clients may only look. Every WebSocket is cut, streams end with `right_changed`, and a client learns its `right` when it begins again. |
 | `/fake/code` | `{}` | Gives a new code for a browser. |
-| `/fake/remove-sessions` | `{}` | Every paired browser is removed and cut. |
+| `/fake/remove-sessions` | `{}` | Every paired browser is removed, and its streams end with `removed`. |
 | `/fake/end` | `{"code": "moved"}` | Every stream of a browser ends with this word, for example `taken_over`, `moved` or `removed`. The pairing stays. |
 | `/fake/silent` | `{}` | The streams that are open now stay open, but nothing comes any more, not even `alive`. |
-| `/fake/lose` | `{"what": "answer", "times": 1}` | The next requests of a page are carried out, but their answer is lost and the connection ends. With `request`, they are not carried out. A browser may send such a request again by itself: `times` says how many are lost. |
-| `/fake/restart` | `{}` | The engine starts again: every connection is cut, players are stopped, live lines go on. |
+| `/fake/lose` | `{"what": "answer", "times": 1}` | The next requests under `/v1/browser/`, also `pair` and `session` but not `watch`, are carried out, but their answer is lost and the connection ends. With `request`, they are not carried out. A browser may send such a request again by itself: `times` says how many are lost. |
+| `/fake/restart` | `{}` | The engine starts again: every connection is cut, players are stopped, live lines go on, `change` begins at 0, and a code is gone. Browsers stay paired. |
 
 To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. A crossfade begins when the new sound plays; until then, the old one stays. Pause and Stop by room follow the table in section 3 of the API text; nothing is slow here, so there is never a waiting `play`.
 
@@ -49,6 +49,8 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 - Its 401 is not the closed form of [the app protocol](../../api/app-wire/README.md).
 - Nothing is ever in `preparing`, and nothing is slow.
 - Browsers: one address only, so `move` is always `move_not_possible` and `arrive` `code_not_valid`. All codes give the same right. Of the limits it holds the 4 streams, 32 tries for a code, 24 requests and 16 `browse` in any second; not the 4 requests at a time and not those for each address.
+- `setupMissing` never comes.
+- The page gets the same `Content-Security-Policy` as from the engine, so inline scripts and styles do not work here either.
 - Not there yet: the setup of Cassist (section 12). Its operations are `unsupported_operation`, except those for addresses.
 
 A wrong request with a good `id` gets `invalid_request` or `unknown_field`, as at the engine. A wrong `id`, `type`, `watchAck` or `watchClose` ends the connection, and a message of more than 8 KiB does it with 1009. A client that reads nothing holds up the others for up to about 20 seconds. It serves no file or folder whose name begins with a dot.
