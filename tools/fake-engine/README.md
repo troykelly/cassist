@@ -10,7 +10,7 @@ It needs Python and no packages.
 tools/fake-engine/server.py --port 8787 --page FOLDER --world home
 ```
 
-The page and the API are on the same address: WebSocket at `/v1/app`, HTTP under `/v1/router/`, the page at `/`.
+The page and the API are on the same address: WebSocket at `/v1/app`, for a paired browser at `/v1/browser/app`, HTTP under `/v1/router/`, the page at `/`.
 
 | Option | Meaning |
 | --- | --- |
