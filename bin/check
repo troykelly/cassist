@@ -36,6 +36,25 @@ python3 -B -m unittest -v release.recovery.test_state release.recovery.test_quar
 python3 -B -m unittest -v release.inventory.test_preflight release.inventory.test_staged
 python3 -B -m unittest -v release.flow.test_start release.flow.test_flow release.flow.test_record
 python3 -B -m unittest -v release.rights.test_engine release.rights.test_link
+# The tests above have made-up packages. This looks at the real ones: one target is enough, because
+# each run compares the packages of all four. It needs `cargo fetch` for the four targets, and it
+# refuses settings of Cargo in the environment, so it gets a clean one.
+if [[ ${GITHUB_ACTIONS:-} = true ]]; then
+  echo 'Licences of the real packages: the workflow checks them in a step of its own.'
+elif [[ -n $(git status --porcelain --untracked-files=all) ]]; then
+  echo '**** SKIPPED: licences of the real packages. Commit your changes, then run bin/check again. ****' >&2
+else
+  rights=$(mktemp -d)
+  trap 'rm -rf "$rights"' EXIT
+  clean=(PATH="$PATH" HOME="$HOME" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}")
+  for name in RUSTUP_HOME RUSTUP_TOOLCHAIN TMPDIR; do [[ -z ${!name:-} ]] || clean+=("$name=${!name}"); done
+  env -i "${clean[@]}" python3 -B -m release.rights.engine --commit "$(git rev-parse HEAD)" \
+    --target x86_64-unknown-linux-gnu --output "$rights/evidence" || {
+      echo 'Checkout not clean? `git status --ignored engine` shows ignored files that must go.' >&2
+      echo 'Packages missing? Run the `cargo fetch` with four targets that is in scaffold.yml.' >&2
+      exit 1
+    }
+fi
 python3 -B -m unittest discover -s cloud/cost -v
 python3 -B -m unittest discover -s tools/sync-lab -v
 python3 -B -m unittest discover -s tools/arm-lab -v

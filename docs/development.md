@@ -106,6 +106,10 @@ report an empty file as a passing file-level test. The root check uses the
 structured Node test runner's summary for each file to require actual passing
 tests. Use the root check for the full CI gate.
 
+The root check also compares the licences of the real packages with their list in
+`release/rights`. It needs a commit and the packages of all four targets, and says
+loudly when it leaves this out because of uncommitted changes.
+
 The release tests use local fixtures, not live GitHub evidence or release
 preflight. Sync-lab tests use synthetic measurements, not physical devices.
 Neither those tests nor engine unit tests establish audible skew, drift, rejoin
