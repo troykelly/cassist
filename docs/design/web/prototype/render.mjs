@@ -3,6 +3,7 @@ import http from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+import { singles } from './contact.mjs';
 const [, , pp, outDir, only = '.'] = process.argv, here = import.meta.dirname;
 const T = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2' };
 const srv = http.createServer(async (q, r) => { const f = path.join(here, path.normalize(new URL(q.url, 'http://x').pathname).replace(/\/$/, '/index.html')); try { const b = await readFile(f); r.writeHead(200, { 'content-type': T[path.extname(f)] || 'text/plain' }).end(b); } catch { r.writeHead(404).end(); } }).listen(0, '127.0.0.1');
@@ -37,8 +38,9 @@ const shots = [
  , ['33-focus-switch-desktop-dark', 'theme=dark', D, { focus: '[role=switch]' }], ['33-focus-board-desktop-light', `theme=light&${ST}&sel=i1`, D, { focus: '.ready:not(:disabled)' }], ['33-focus-checkbox-phone-light', 'theme=light&open=where,m6,p1', P, { focus: 'dialog [type=checkbox]' }], ['33-focus-undo-phone-dark', 'theme=dark&open=show,p1&msg=Slow Morning stopped in Living room.&undo', P, { focus: '[data-act=undo]' }],
 ];
 await mkdir(outDir, { recursive: true }); let bad = 0;
+const need = new Set(singles.map(([n]) => n));
 for (const [name, query, [w, h], o = {}] of shots) {
-  if (!name.match(only)) continue;
+  if (only === '.' ? !need.has(name) && !need.has(`${name}-full`) : !name.match(only)) continue;   // only what a sheet shows
   const p = await b.newPage(), scale = w > 1000 ? 1 : 2; p.on('pageerror', (e) => { bad++; console.log(name, 'ERROR', e.message); }); p.on('requestfailed', (r) => console.log(name, 'FAILED', r.url()));
   await p.setViewport({ width: w, height: h, deviceScaleFactor: scale });
   if (o.big) await p.evaluateOnNewDocument((s) => addEventListener('DOMContentLoaded', () => { document.documentElement.style.fontSize = `${s * 100}%`; }), o.big);
