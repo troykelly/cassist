@@ -5,20 +5,22 @@
 //! or made for another state of the music, is no index. A failure to write is no error,
 //! because the place is then found in the slower way. Everything here blocks on storage.
 
-use super::{header, Index, MAX_ENTRIES, STEP};
+use super::{header, Index, MAX_DELAY, MAX_ENTRIES, STEP};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
+    time::{Duration, SystemTime},
 };
 
 /// Changes with the layout and with everything that `Index::read` decides.
-const FORMAT: &[u8; 8] = b"cassidx1";
+const FORMAT: &[u8; 8] = b"cassidx2";
 const SUM: usize = 32;
-/// The format, five numbers, and the sum.
-const LEAST: usize = 8 + 5 * 8 + SUM;
+/// Six of them.
+const NUMBERS: usize = 6 * 8;
+const LEAST: usize = 8 + NUMBERS + SUM;
 const MOST: usize = LEAST + 4 * MAX_ENTRIES;
 /// An index of ten hours has about 14 KiB.
 const MAX_FILES: usize = 1_024;
@@ -26,7 +28,12 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const TEMPORARY: &str = "new";
 const UNKNOWN: u64 = u64::MAX;
 
-pub(in crate::local_player) struct Cache(PathBuf);
+/// Some file systems count changes in steps of two seconds. Two changes within one step could
+/// not be told apart, so music gets an index only once it was left alone for longer.
+const SETTLED: Duration = Duration::from_secs(3);
+
+/// The folder, and for how long music must have been left alone.
+pub(in crate::local_player) struct Cache(PathBuf, Duration);
 
 impl Cache {
     /// Makes the folder if it is missing, but not the one around it.
@@ -40,7 +47,7 @@ impl Cache {
         if !found.is_dir() || !own || found.mode() & 0o077 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(Self(folder))
+        Ok(Self(folder, SETTLED))
     }
 
     pub(in crate::local_player::audio) fn load(&self, music: &File) -> Option<Index> {
@@ -66,8 +73,8 @@ impl Cache {
     ) -> Option<Index> {
         let (name, _) = identity(music)?;
         let index = Index::read(music, go_on)?;
-        // Written to while it was read.
-        if identity(music)?.0 != name {
+        // Written to while it was read, or just before.
+        if identity(music)?.0 != name || !has_settled(music, self.1) {
             return None;
         }
         let _ = self.keep(&name, &index);
@@ -119,12 +126,26 @@ impl Cache {
     }
 }
 
-/// A name for this state of a file, without its path or title, and its size. The time of the
-/// last change of any kind is part of it, which nobody can set back.
+fn has_settled(music: &File, long: Duration) -> bool {
+    let is_old = |seconds: i64| {
+        let seconds = Duration::from_secs(u64::try_from(seconds).ok()?);
+        let at = SystemTime::UNIX_EPOCH.checked_add(seconds)?;
+        // A time in the future tells nothing.
+        let age = SystemTime::now().duration_since(at).ok()?;
+        (age >= long).then_some(())
+    };
+    let data = music.metadata().ok();
+    data.is_some_and(|data| is_old(data.mtime()).and(is_old(data.ctime())).is_some())
+}
+
+/// A name for this state of a file, without its path or title, and its size. The number of
+/// the device is not part of it: that of a network or USB drive can be another one after each
+/// start, and the whole book would be read again. The time of the last change of any kind is.
+/// On most file systems, no program can set that back.
 fn identity(music: &File) -> Option<(String, u64)> {
     let data = music.metadata().ok()?;
     let mut sum = Sha256::new();
-    for number in [data.dev(), data.ino(), data.size()] {
+    for number in [data.ino(), data.size()] {
         sum.update(number.to_le_bytes());
     }
     for number in [
@@ -152,7 +173,14 @@ fn encode(name: &str, index: &Index) -> Vec<u8> {
     let end = index.end.unwrap_or(UNKNOWN);
     let mut bytes = Vec::with_capacity(LEAST + 4 * index.places.len());
     bytes.extend(FORMAT);
-    for number in [index.samples, index.rate, index.delay, end, first] {
+    for number in [
+        index.samples,
+        index.rate,
+        index.delay,
+        end,
+        index.total,
+        first,
+    ] {
         bytes.extend(number.to_le_bytes());
     }
     for pair in index.places.windows(2) {
@@ -173,9 +201,11 @@ fn decode(bytes: &[u8], name: &str, size: u64) -> Option<Index> {
     if *sum != seal(name, content) {
         return None;
     }
-    let (numbers, rest) = content.strip_prefix(FORMAT)?.split_first_chunk::<40>()?;
+    let (numbers, rest) = content
+        .strip_prefix(FORMAT)?
+        .split_first_chunk::<NUMBERS>()?;
     let (numbers, _) = numbers.as_chunks::<8>();
-    let [samples, rate, delay, end, first] = *numbers else {
+    let [samples, rate, delay, end, total, first] = *numbers else {
         return None;
     };
     let (steps, []) = rest.as_chunks::<4>() else {
@@ -197,10 +227,18 @@ fn decode(bytes: &[u8], name: &str, size: u64) -> Option<Index> {
             rate: u64::from_le_bytes(rate),
             delay: u64::from_le_bytes(delay),
             end: (end != UNKNOWN).then_some(end),
+            total: u64::from_le_bytes(total),
             places,
         })
         // The first frame of any real file, so that no other number can come from here.
         .filter(|index| is_possible(index.samples, index.rate))
+        .filter(|index| {
+            // At most `MAX_ENTRIES` places, so nothing overflows.
+            let (count, step) = (index.places.len() as u64, STEP * index.samples);
+            let is_total = index.total > (count - 1) * step && index.total <= count * step;
+            let ends_inside = index.end.is_none_or(|end| end <= index.total);
+            index.delay <= MAX_DELAY && is_total && ends_inside
+        })
 }
 
 fn is_possible(samples: u64, rate: u64) -> bool {
@@ -226,7 +264,8 @@ mod tests {
         }
 
         fn cache(&self) -> Cache {
-            Cache::open(self.0 .0.join("places")).unwrap()
+            let cache = Cache::open(self.0 .0.join("places")).unwrap();
+            Cache(cache.0, Duration::ZERO)
         }
 
         fn music(&self, name: &str, count: usize) -> File {
@@ -260,6 +299,15 @@ mod tests {
         let other = rig.music("b.mp3", 2_000);
         assert_eq!(rig.cache().make(&other, || false), None);
         assert_eq!(rig.kept().len(), 1);
+    }
+
+    #[test]
+    fn music_that_was_just_written_has_no_index_yet() {
+        let rig = Rig::new();
+        let music = rig.music("a.mp3", 1_000);
+        let cache = Cache(rig.cache().0, SETTLED);
+        assert_eq!(cache.make(&music, || true), None);
+        assert!(rig.kept().is_empty());
     }
 
     #[test]
@@ -310,15 +358,29 @@ mod tests {
     /// Even with a right sum, which anybody can make who can write here.
     #[test]
     fn impossible_numbers_with_a_right_sum_are_refused() {
-        let index = |samples, rate, places| Index {
+        let index = |samples, rate, places: Vec<u64>| Index {
             samples,
             rate,
             delay: 0,
             end: None,
+            total: (384 * (places.len() as u64 - 1) + 1) * samples,
             places,
+        };
+        let good = || index(1_152, 44_100, vec![0, 160_128]);
+        let with = |change: fn(&mut Index)| {
+            let mut index = good();
+            change(&mut index);
+            (index, 160_129)
         };
         for (bad, size) in [
             (index(1_152, 44_100, vec![0, 160_128]), 160_128),
+            with(|index| index.delay = u64::MAX),
+            with(|index| index.delay = MAX_DELAY + 1),
+            with(|index| index.end = Some(index.total + 1)),
+            with(|index| index.total = 0),
+            with(|index| index.total = 384 * 1_152),
+            with(|index| index.total = 768 * 1_152 + 1),
+            with(|index| index.total = u64::MAX),
             (index(1_152, 0, vec![0]), 9),
             (index(0, 44_100, vec![0]), 9),
             (index(576, 44_100, vec![0]), 9),
@@ -330,8 +392,7 @@ mod tests {
         ] {
             assert_eq!(decode(&encode("x", &bad), "x", size), None, "{bad:?}");
         }
-        let good = index(1_152, 44_100, vec![0, 160_128]);
-        assert_eq!(decode(&encode("x", &good), "x", 160_129), Some(good));
+        assert_eq!(decode(&encode("x", &good()), "x", 160_129), Some(good()));
     }
 
     #[test]

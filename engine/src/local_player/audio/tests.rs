@@ -2841,6 +2841,24 @@ fn real_ffmpeg_decodes_and_seeks_each_format() {
                 / 4_000.0;
             assert!(difference < 0.02, "{name} {position_ms}: {difference}");
         }
+        // At and behind the end, also with bytes behind the last frame that are no sound. That
+        // is a normal end.
+        for rest in [&[][..], &[0; 200], &[0xff], b"LYRICSBEGIN"] {
+            let longer = rig.0.join("longer");
+            fs::write(&longer, [&fs::read(&path).unwrap(), rest].concat()).unwrap();
+            let longer = File::open(&longer).unwrap();
+            for position_ms in [10_500, 12_000, 70_000] {
+                let output = decoder_command(ffmpeg, &longer, format, position_ms, None)
+                    .unwrap()
+                    .output()
+                    .unwrap();
+                let (status, bytes) = (output.status, output.stdout.len());
+                println!("{name} +{} at {position_ms}: {status}, {bytes}", rest.len());
+                if format == Format::Mp3 {
+                    assert!(status.success() && bytes < 48_000, "{name} {position_ms}");
+                }
+            }
+        }
         names.push(name.to_owned());
         expected.extend(whole);
     }

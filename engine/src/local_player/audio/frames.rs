@@ -18,10 +18,17 @@ const STEP: u64 = 384;
 const MAX_ENTRIES: usize = 1 << 17;
 const BUFFER: usize = 64 * 1024;
 /// Decoded before the wanted place and thrown away. A frame can need data of frames before
-/// it, and the filters of the decoder have to settle.
+/// it, and the filters of the decoder have to settle. See `process::MP3_RUN_IN_MS`.
 const RUN_IN_MS: u64 = 1_000;
 /// What a decoder of layer III adds to the delay that the encoder states.
 const DECODER_DELAY: u64 = 529;
+/// The most that an encoder can state, and that.
+const MAX_DELAY: u64 = 0xfff + DECODER_DELAY;
+/// Tags before the sound. More than one is rare.
+const MAX_TAGS: usize = 16;
+/// `ffmpeg` begins only at a frame that agrees with the next one in these bits. All but the
+/// bit rate, padding, the check sum and what joint stereo does in one frame.
+const SAME: u32 = 0xfffe_0ccf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Header {
@@ -30,6 +37,8 @@ struct Header {
     rate: u64,
     /// From the start of the frame to a Xing or Info header, if this is such a frame.
     side: usize,
+    /// The bits that all frames of a file must share.
+    kind: u32,
 }
 
 /// `None` unless it is a frame of layer III that states its bit rate.
@@ -56,6 +65,7 @@ fn header(bytes: [u8; 4]) -> Option<Header> {
         samples,
         rate,
         side: 4 + side,
+        kind: u32::from_be_bytes(bytes) & SAME,
     })
 }
 
@@ -77,6 +87,8 @@ pub(super) struct Index {
     /// Where the sound ends, counted like the delay from the first frame. `None` if the file
     /// does not say, and all of its last frame is sound.
     end: Option<u64>,
+    /// Of all whole frames together, with delay and padding.
+    total: u64,
     /// Where every `STEP`th frame begins.
     places: Vec<u64>,
 }
@@ -124,9 +136,10 @@ impl Index {
     /// caller can end it. `None` if it did, or if there is any doubt about the file.
     pub(super) fn read(file: &File, go_on: impl Fn() -> bool) -> Option<Self> {
         let mut input = Reader::new(file)?;
-        let mut at = 0;
+        let (mut at, mut tags) = (0, 0);
         while let Some([b'I', b'D', b'3', _, _, flags, a, b, c, d]) = input.get(at) {
-            if [a, b, c, d].iter().any(|byte| *byte > 0x7f) {
+            tags += 1;
+            if tags > MAX_TAGS || [a, b, c, d].iter().any(|byte| *byte > 0x7f) {
                 return None;
             }
             let size = [a, b, c, d]
@@ -146,8 +159,12 @@ impl Index {
         }
         let mut places = Vec::new();
         let mut count = 0_u64;
+        let mut kind = None;
         while let Some(frame) = input.get(at).and_then(header) {
-            if (frame.samples, frame.rate) != (first.samples, first.rate) {
+            // That of the header before the sound does not matter.
+            if (frame.samples, frame.rate) != (first.samples, first.rate)
+                || *kind.get_or_insert(frame.kind) != frame.kind
+            {
                 return None;
             }
             // The last frame can be cut off. Nothing can come after it.
@@ -178,14 +195,19 @@ impl Index {
             rate: first.rate,
             delay: stated.delay,
             end,
+            total: count * first.samples,
             places,
         })
     }
 
-    /// `None` if the place is too near the start for this, behind the last entry by more
-    /// than a step, or if the file does not look there as it did.
+    /// `None` if the place is too near the start for this, at or behind the end, or if the file does not look there as it did.
     pub(super) fn jump(&self, file: &File, position_ms: u64) -> Option<Jump> {
-        let wanted = position_ms.checked_mul(self.rate)? / 1_000 + self.delay;
+        let wanted = position_ms.checked_mul(self.rate)? / 1_000;
+        let wanted = wanted.checked_add(self.delay)?;
+        // `ffmpeg` needs two whole frames, which are less than the run-in.
+        if wanted >= self.total {
+            return None;
+        }
         let run_in = RUN_IN_MS * self.rate / 1_000;
         let step = STEP * self.samples;
         let entry = wanted.checked_sub(run_in)? / step;
@@ -353,6 +375,31 @@ mod tests {
         });
     }
 
+    /// Without a stated end. `ffmpeg` would find less than two frames there.
+    #[test]
+    fn a_place_behind_the_last_frame_gives_none() {
+        with(&frames(385), |file| {
+            let index = Index::read(file, || true).unwrap();
+            assert_eq!((index.places.len(), index.end), (2, None));
+            assert!(index.jump(file, 10_050).is_some());
+            for far in [10_058, 11_200, 20_000] {
+                assert_eq!(index.jump(file, far), None, "{far}");
+            }
+        });
+    }
+
+    /// What joint stereo does may change from frame to frame, and so may the bit rate.
+    #[test]
+    fn joint_stereo_and_many_bit_rates_give_an_index() {
+        let some = [
+            [0xff, 0xfb, 0x90, 0x44],
+            [0xff, 0xfb, 0xa0, 0x64],
+            [0xff, 0xfb, 0x52, 0x54],
+        ];
+        let file = some.map(frame).concat().repeat(300);
+        assert_eq!(read(&file).unwrap().total, 900 * 1_152);
+    }
+
     #[test]
     fn a_file_that_changed_gives_no_place() {
         let file = frames(1_000);
@@ -392,6 +439,15 @@ mod tests {
             (
                 "no count of frames",
                 [info_frame(0, 9), sound.clone()].concat(),
+            ),
+            (
+                "another mode",
+                [
+                    &sound[..384 * 417],
+                    &frame([0xff, 0xfb, 0x90, 0x40]),
+                    &sound,
+                ]
+                .concat(),
             ),
             ("no frames", [info_frame(1, 0), sound.clone()].concat()),
             (

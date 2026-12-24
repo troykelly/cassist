@@ -50,7 +50,9 @@ pub(super) const DECODER_TOKEN: u64 = 2;
 /// Per allocation. The index of a 40 hour M4B needs more than 256 MiB.
 const MAX_ALLOCATION: &str = "536870912";
 /// Decoded before the wanted place in an MP3 and thrown away. A frame can need data of
-/// frames before it. With 11 kHz, nine frames were needed, which last half a second.
+/// frames before it. With 11 kHz, nine frames were needed, which last half a second. A
+/// stream of tiny frames could need more. Its first moment would then be damaged, but not
+/// at another place.
 const MP3_RUN_IN_MS: u64 = 1_000;
 const REAP_LIMIT: Duration = Duration::from_secs(1);
 /// The same for a trial on a busy computer, where also ending takes its time.
@@ -437,6 +439,10 @@ fn with_decoder_arguments(
         }
         None => (seek(position_ms - discarded_ms), seek(discarded_ms)),
     };
+    // Behind the last frame there can be bytes that are no sound. A seek past the end decodes
+    // only those, which is the end of the file and no failure.
+    let tolerance =
+        (format == Format::Mp3 && before_input.is_some()).then_some(["-max_error_rate", "1"]);
     command
         .stdin(Stdio::from(file.try_clone()?))
         .stdout(Stdio::piped())
@@ -446,6 +452,7 @@ fn with_decoder_arguments(
         .args(["-protocol_whitelist", "file", "-codec_whitelist", codecs])
         .args(["-max_streams", "32", "-probesize", "5000000"])
         .args(["-analyzeduration", "5000000", "-vn", "-sn", "-dn"])
+        .args(tolerance.into_iter().flatten())
         .args(["-f", demuxer])
         .args(before_input.into_iter().flatten())
         .args(["-i", "file:/proc/self/fd/0"])
@@ -765,6 +772,42 @@ mod tests {
         assert_eq!(output_error(Some(killed)), Error::OutputFailed);
         assert_eq!(output_error(None), Error::OutputFailed);
         assert_eq!(Error::OutputLimits.category(), "output_limits");
+    }
+
+    /// A real decoder gives the same sound if it decodes everything, only a minute later.
+    #[test]
+    fn only_the_last_second_before_a_place_in_an_mp3_is_decoded() {
+        let file = File::open("/dev/null").unwrap();
+        let seeks = |format, position_ms| {
+            let command = decoder_command(Path::new("/x"), &file, format, position_ms, None);
+            let command = command.unwrap();
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            for guess in ["-usetoc", "-fflags", "-seek2any", "-noaccurate_seek"] {
+                assert!(!args.contains(&guess), "{guess}");
+            }
+            let input = args.iter().position(|arg| *arg == "-i").unwrap();
+            let seek = |args: &[&str]| {
+                let at = args.iter().position(|arg| *arg == "-ss")?;
+                Some(args[at + 1].to_owned())
+            };
+            (seek(&args[..input]), seek(&args[input..]))
+        };
+        let some = |text: &str| Some(text.to_owned());
+        for (position_ms, before, after) in [
+            (0, None, None),
+            (400, None, some("0.400")),
+            (1_000, None, some("1.000")),
+            (1_001, some("0.001"), some("1.000")),
+            (35_400_337, some("35399.337"), some("1.000")),
+        ] {
+            assert_eq!(seeks(Format::Mp3, position_ms), (before, after));
+        }
+        for format in [Format::Flac, Format::Mp4, Format::Aac, Format::Wav] {
+            assert_eq!(seeks(format, 400), (some("0.400"), None));
+        }
     }
 
     /// What an ignored SIGCHLD causes: the child is gone before we wait.
