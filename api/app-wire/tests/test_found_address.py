@@ -11,7 +11,14 @@ HOME = [
     ipaddress.ip_network(net)
     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 ]
-MOST_ADDRESSES = 8
+MOST_CONNECTIONS = 8
+MOST_AT_ONCE = 4
+NO_ANSWER = "this Cassist did not answer"
+NOT_ALLOWED = "Cassist could not be reached at an address that this device may try"
+CLOCK = (
+    "the date and time of this device or of the computer with Cassist may be wrong"
+)
+OTHER = "this code belongs to another Cassist"
 
 
 def allowed(address, subnets):
@@ -49,9 +56,10 @@ class FoundAddress(unittest.TestCase):
                 self.check(example)
 
     def test_lists(self):
-        for example in json.loads(FILE.read_text())["lists"]:
+        data = json.loads(FILE.read_text())
+        for example in data["lists"]:
             with self.subTest(example["name"]):
-                names = {told["id"]: told["name"] for told in example["announcements"]}
+                names = {told["id"]: told["name"] for told in example["announcements"] if told["id"] in data["keys"]}
                 listed = [
                     {
                         "id": key,
@@ -74,23 +82,29 @@ class FoundAddress(unittest.TestCase):
             if at in servers and key_fits(servers[at], address, key)
         ]
         good = [at for at in fits if servers[at].get("datesFit", True)]
-        if not good:
-            self.assertEqual("date and time" in expected["says"], bool(fits))
         # With more than one, the first to answer counts, and an example cannot tell which.
         self.assertLessEqual(len(good), 1)
-        self.assertEqual(expected["shown"], good[0] if good else None)
-        self.assertEqual(expected["applicationBytesSent"], 0)
-        if "connections" in expected:
-            self.assertEqual(expected["connections"], len(tried))
-        if "connectionsAtMost" in expected:
-            self.assertGreater(len(tried), MOST_ADDRESSES)
-            self.assertEqual(expected["connectionsAtMost"], MOST_ADDRESSES)
-        handoff = example.get("handoff")
-        self.assertEqual("grantSentTo" in expected, handoff is not None)
-        if handoff:
+        wanted = {
+            "shown": good[0] if good else None,
+            "applicationBytesSent": 0,
+            "stored": False,
+        }
+        if good:
+            wanted["warning"] = True
+        else:
+            silent = NO_ANSWER if tried else NOT_ALLOWED
+            wanted["says"] = CLOCK if fits else silent
+        if handoff := example.get("handoff"):
             same = handoff["key"] == key
             to = handoff["origin"].removeprefix("https://") if same else None
-            self.assertEqual(expected["grantSentTo"], to)
+            wanted["grantSentTo"] = to
+            if not same:
+                wanted["says"] = OTHER
+        if "connections" in expected:
+            wanted["connections"] = min(len(tried), MOST_CONNECTIONS)
+        if "atTheSameTimeAtMost" in expected:
+            wanted["atTheSameTimeAtMost"] = MOST_AT_ONCE
+        self.assertEqual(expected, wanted)
 
 
 if __name__ == "__main__":
