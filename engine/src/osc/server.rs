@@ -4,7 +4,7 @@
 //! settings has to say so.
 
 use super::{
-    control::{Access, Router, Session},
+    control::{Access, Router, Session, Teller},
     Framing, Unwrapper, MAX_PACKET,
 };
 use socket2::{Domain, SockRef, Socket, TcpKeepalive, Type};
@@ -125,10 +125,10 @@ impl Remote {
     }
 
     /// The next packet that may be sent now.
-    fn next(&mut self, router: &dyn Router, now: Instant) -> Option<Vec<u8>> {
+    fn next(&mut self, teller: &Teller, now: Instant) -> Option<Vec<u8>> {
         if self.outbox.is_empty() && self.answer_at().is_some_and(|at| at <= now) {
             let tells_all = self.session.wants_all() && self.all_at().is_none_or(|at| at <= now);
-            self.outbox.extend(self.session.answer(router, tells_all));
+            self.outbox.extend(self.session.answer(teller, tells_all));
             self.answered = Some(now);
             if tells_all {
                 self.told_all = Some(now);
@@ -233,6 +233,7 @@ impl Server {
 
     /// Never ends by itself. Dropping it ends all connections.
     pub async fn run(self, router: Arc<dyn Router>, mut news: News) {
+        let teller = Arc::new(Teller::new(router));
         let is_ipv6 = self.udp.local_addr().is_ok_and(|own| own.is_ipv6());
         let now = Instant::now();
         let remotes = self.senders.iter();
@@ -246,7 +247,7 @@ impl Server {
         loop {
             for remote in &mut remotes {
                 // One message in each: not every controller understands bundles.
-                while let Some(answer) = remote.next(&*router, Instant::now()) {
+                while let Some(answer) = remote.next(&teller, Instant::now()) {
                     // Nobody promised that somebody is there.
                     let _ = self.udp.send_to(&answer, remote.to).await;
                 }
@@ -262,7 +263,7 @@ impl Server {
                     };
                     let from = from.ip().to_canonical();
                     if let Some(remote) = remotes.iter_mut().find(|one| one.address == from) {
-                        remote.session.take(&packet[..length], ntp_now(), &*router);
+                        remote.session.take(&packet[..length], ntp_now(), &teller);
                     }
                 }
                 accepted = self.tcp.accept() => {
@@ -277,16 +278,16 @@ impl Server {
                     }
                     let place = Arc::clone(place);
                     let session = Session::new(sender.access, sender.with_titles);
-                    let (router, news) = (Arc::clone(&router), news.clone());
+                    let (teller, news) = (Arc::clone(&teller), news.clone());
                     connections.spawn(async move {
                         let _place = place;
-                        let _ = serve(stream, session, &*router, news).await;
+                        let _ = serve(stream, session, &teller, news).await;
                     });
                 }
                 Some(_) = connections.join_next() => {}
                 () = until_due(due) => {
                     for remote in &mut remotes {
-                        remote.session.run_due(ntp_now(), &*router);
+                        remote.session.run_due(ntp_now(), &teller);
                     }
                 }
                 () = until_news(&mut news) => {
@@ -320,7 +321,7 @@ fn bind(address: SocketAddr, kind: Type) -> io::Result<Socket> {
 async fn serve(
     mut stream: TcpStream,
     mut session: Session,
-    router: &dyn Router,
+    teller: &Teller,
     mut news: News,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
@@ -339,11 +340,11 @@ async fn serve(
                 if length == 0 {
                     return Ok(());
                 }
-                let take = |packet: &[u8]| session.take(packet, ntp_now(), router);
+                let take = |packet: &[u8]| session.take(packet, ntp_now(), teller);
                 is_lost = unwrapper.take(&bytes[..length], take).is_err();
             }
             () = until_due(session.next_due().into_iter()) => {
-                session.run_due(ntp_now(), router);
+                session.run_due(ntp_now(), teller);
             }
             () = async {
                 sleep_until(next_news).await;
@@ -355,7 +356,7 @@ async fn serve(
         }
         let framing = unwrapper.framing().unwrap_or(Framing::Size);
         // Nobody can forge the address of a connection.
-        let answers = session.answer(router, true);
+        let answers = session.answer(teller, true);
         let all: Vec<u8> = answers.iter().flat_map(|one| framing.wrap(one)).collect();
         timeout(WRITE_LIMIT, stream.write_all(&all)).await??;
         if is_lost {

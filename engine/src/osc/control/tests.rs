@@ -5,13 +5,19 @@ use std::sync::Mutex;
 const NOW: u64 = 4_000_000_000 << 32;
 
 struct House {
+    /// What it gave last, as long as nothing has changed.
+    given: Mutex<Arc<State>>,
     state: Mutex<State>,
     done: Mutex<Vec<Command>>,
 }
 
 impl Router for House {
     fn state(&self) -> Arc<State> {
-        Arc::new(self.state.lock().unwrap().clone())
+        let (mut given, state) = (self.given.lock().unwrap(), self.state.lock().unwrap());
+        if **given != *state {
+            *given = Arc::new(state.clone());
+        }
+        Arc::clone(&given)
     }
     fn apply(&self, command: Command) -> Result<(), &'static str> {
         if matches!(&command, Command::Connect { to, .. } if to == "bath") {
@@ -28,7 +34,7 @@ impl Router for House {
     }
 }
 
-fn house() -> House {
+fn house() -> Arc<House> {
     let input = |id: &str, is_player| Input {
         id: id.into(),
         name: id.to_uppercase(),
@@ -57,25 +63,30 @@ fn house() -> House {
             is_muted: false,
         }],
     };
-    House {
+    Arc::new(House {
+        given: Mutex::default(),
         state: Mutex::new(state),
         done: Mutex::default(),
-    }
+    })
 }
 
-fn take(session: &mut Session, packet: &[u8], house: &House) -> Vec<Vec<u8>> {
-    session.take(packet, NOW, house);
-    session.answer(house, true)
+fn take(session: &mut Session, packet: &[u8], house: &Arc<House>) -> Vec<Vec<u8>> {
+    session.take(packet, NOW, &teller(house));
+    session.answer(&teller(house), true)
 }
 
-fn run_due(session: &mut Session, now: u64, house: &House) -> Vec<Vec<u8>> {
-    session.run_due(now, house);
-    session.answer(house, true)
+fn run_due(session: &mut Session, now: u64, house: &Arc<House>) -> Vec<Vec<u8>> {
+    session.run_due(now, &teller(house));
+    session.answer(&teller(house), true)
 }
 
-fn news(session: &mut Session, house: &House) -> Vec<Vec<u8>> {
+fn news(session: &mut Session, house: &Arc<House>) -> Vec<Vec<u8>> {
     session.notice();
-    session.answer(house, true)
+    session.answer(&teller(house), true)
+}
+
+fn teller(house: &Arc<House>) -> Teller {
+    Teller::new(Arc::clone(house) as Arc<dyn Router>)
 }
 
 fn session() -> Session {
@@ -104,7 +115,7 @@ fn send(address: &str, args: &[Arg<'_>]) -> (Vec<Command>, Vec<String>) {
     let args = args.to_vec();
     let packet = Message { address, args }.write();
     let answers = take(&mut session(), &packet, &house);
-    let done = house.done.into_inner().unwrap();
+    let done = std::mem::take(&mut *house.done.lock().unwrap());
     (done, shown(&answers))
 }
 
@@ -316,7 +327,7 @@ fn a_pattern_reaches_all_that_match() {
     let packet = write("/cassist/output/*/volume", vec![Arg::Int(0)]);
     let answers = take(&mut session(), &packet, &house);
     assert!(shown(&answers)[0].ends_with("'too_many'"));
-    assert!(house.done.into_inner().unwrap().is_empty());
+    assert!(std::mem::take(&mut *house.done.lock().unwrap()).is_empty());
 }
 
 #[test]
@@ -412,26 +423,48 @@ fn one_packet_gets_the_state_once() {
     assert!(news(&mut session, &house).is_empty());
 }
 
+#[test]
+fn what_is_told_is_made_once_for_all() {
+    let house = house();
+    let teller = teller(&house);
+    let subscribe = write("/cassist/subscribe", vec![]);
+    let mut sessions: Vec<_> = (0..3).map(|_| Session::new(Access::View, true)).collect();
+    let told = teller.told();
+    for session in &mut sessions {
+        session.take(&subscribe, NOW, &teller);
+        session.answer(&teller, true);
+        assert!(Arc::ptr_eq(session.told.as_ref().unwrap(), &told));
+    }
+    house.state.lock().unwrap().outputs[1].volume = Some(0.5);
+    let told = teller.told();
+    for session in &mut sessions {
+        session.notice();
+        assert_eq!(session.answer(&teller, true).len(), 1);
+        assert!(Arc::ptr_eq(session.told.as_ref().unwrap(), &told));
+    }
+}
+
 /// Somebody who asks again and again gets the changes meanwhile, and misses none.
 #[test]
 fn while_the_whole_state_has_to_wait_changes_go_on() {
     let house = house();
     let mut session = Session::new(Access::View, false);
+    let teller = teller(&house);
     let set = |volume| house.state.lock().unwrap().outputs[1].volume = Some(volume);
     let subscribe = write("/cassist/subscribe", vec![]);
-    session.take(&subscribe, NOW, &house);
+    session.take(&subscribe, NOW, &teller);
     // Not even a change before it knows the whole.
     session.notice();
     assert!(session.wants_all() && !session.wants_to_speak());
-    assert!(session.answer(&house, false).is_empty());
-    let all = session.answer(&house, true).len();
-    session.take(&subscribe, NOW, &house);
+    assert!(session.answer(&teller, false).is_empty());
+    let all = session.answer(&teller, true).len();
+    session.take(&subscribe, NOW, &teller);
     set(0.75);
     session.notice();
-    let changes = shown(&session.answer(&house, false));
+    let changes = shown(&session.answer(&teller, false));
     assert_eq!(changes, ["/cassist/output/kitchen/volume 0.75"]);
-    assert!(session.wants_all() && session.answer(&house, false).is_empty());
-    assert_eq!(session.answer(&house, true).len(), all);
+    assert!(session.wants_all() && session.answer(&teller, false).is_empty());
+    assert_eq!(session.answer(&teller, true).len(), all);
     assert!(!session.wants_all() && !session.wants_to_speak());
 }
 

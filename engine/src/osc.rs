@@ -230,6 +230,10 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     if name.len() > MAX_NAME || pattern.len() > MAX_PATTERN {
         return false;
     }
+    // As nearly always.
+    if !pattern.iter().any(|byte| b"?*[{".contains(byte)) {
+        return pattern == name;
+    }
     // Bit n: the pattern so far can match the first n bytes.
     let mut reached: u128 = 1;
     let step = |reached: u128, takes: &dyn Fn(u8) -> bool| {
@@ -348,51 +352,74 @@ impl Unwrapper {
         self.framing
     }
 
-    pub fn take(&mut self, bytes: &[u8], mut packet: impl FnMut(&[u8])) -> Result<(), Lost> {
-        for &byte in bytes {
-            let framing = *self.framing.get_or_insert(match byte {
-                0 => Framing::Size,
-                _ => Framing::Slip,
-            });
-            match framing {
-                Framing::Size => {
-                    self.bytes.push(byte);
-                    let Some((size, content)) = self.bytes.split_first_chunk() else {
-                        continue;
-                    };
-                    let size = u32::from_be_bytes(*size) as usize;
-                    if size > MAX_PACKET {
-                        return Err(Lost);
-                    }
-                    if content.len() == size {
-                        packet(content);
-                        self.bytes.clear();
-                    }
+    pub fn take(&mut self, bytes: &[u8], packet: impl FnMut(&[u8])) -> Result<(), Lost> {
+        let Some(first) = bytes.first() else {
+            return Ok(());
+        };
+        let framing = *self.framing.get_or_insert(match first {
+            0 => Framing::Size,
+            _ => Framing::Slip,
+        });
+        match framing {
+            Framing::Size => self.take_sized(bytes, packet),
+            Framing::Slip => self.take_slip(bytes, packet),
+        }
+    }
+
+    fn take_sized(&mut self, mut bytes: &[u8], mut packet: impl FnMut(&[u8])) -> Result<(), Lost> {
+        while !bytes.is_empty() {
+            let have = self.bytes.len();
+            let wanted = match self.bytes.first_chunk() {
+                Some(size) => 4 + u32::from_be_bytes(*size) as usize,
+                None => 4,
+            };
+            if wanted > 4 + MAX_PACKET {
+                return Err(Lost);
+            }
+            let (part, rest) = bytes.split_at(bytes.len().min(wanted - have));
+            bytes = rest;
+            self.bytes.extend_from_slice(part);
+            // With only its size, an empty packet is complete too.
+            let is_empty = self.bytes == [0; 4];
+            if self.bytes.len() == wanted && (wanted > 4 || is_empty) {
+                packet(&self.bytes[4..]);
+                self.bytes.clear();
+            }
+        }
+        // Too long is known as soon as the size is there.
+        match self.bytes.first_chunk() {
+            Some(size) if u32::from_be_bytes(*size) as usize > MAX_PACKET => Err(Lost),
+            _ => Ok(()),
+        }
+    }
+
+    fn take_slip(&mut self, mut bytes: &[u8], mut packet: impl FnMut(&[u8])) -> Result<(), Lost> {
+        while let Some(&first) = bytes.first() {
+            if std::mem::take(&mut self.is_escaped) {
+                self.bytes.push(match first {
+                    ESCAPED_END => END,
+                    ESCAPED_ESCAPE => ESCAPE,
+                    _ => return Err(Lost),
+                });
+                bytes = &bytes[1..];
+                continue;
+            }
+            // Up to the next byte with a meaning.
+            let plain = bytes.iter().position(|byte| matches!(*byte, END | ESCAPE));
+            let (plain, rest) = bytes.split_at(plain.unwrap_or(bytes.len()));
+            if self.bytes.len() + plain.len() > MAX_PACKET {
+                return Err(Lost);
+            }
+            self.bytes.extend_from_slice(plain);
+            bytes = rest.get(1..).unwrap_or_default();
+            match rest.first() {
+                Some(&ESCAPE) => self.is_escaped = true,
+                // Between two packets there can be one or two of them.
+                Some(_) if !self.bytes.is_empty() => {
+                    packet(&self.bytes);
+                    self.bytes.clear();
                 }
-                Framing::Slip => {
-                    let byte = match (std::mem::take(&mut self.is_escaped), byte) {
-                        (true, ESCAPED_END) => END,
-                        (true, ESCAPED_ESCAPE) => ESCAPE,
-                        (true, _) => return Err(Lost),
-                        (false, ESCAPE) => {
-                            self.is_escaped = true;
-                            continue;
-                        }
-                        (false, END) => {
-                            // Between two packets there can be one or two of them.
-                            if !self.bytes.is_empty() {
-                                packet(&self.bytes);
-                                self.bytes.clear();
-                            }
-                            continue;
-                        }
-                        (false, byte) => byte,
-                    };
-                    if self.bytes.len() == MAX_PACKET {
-                        return Err(Lost);
-                    }
-                    self.bytes.push(byte);
-                }
+                _ => {}
             }
         }
         Ok(())

@@ -119,8 +119,6 @@ async fn answers_and_news_go_to_the_feedback_port() {
 /// In the name of a controller, somebody asks for the whole state a thousand times a second.
 #[test]
 fn a_forged_address_makes_no_flood() {
-    let (news, _) = watch::channel(0);
-    let state = Mutex::new(Arc::new(State::default()));
     let outputs = |volume| {
         let output = |index| Output {
             id: format!("o{index}"),
@@ -133,7 +131,7 @@ fn a_forged_address_makes_no_flood() {
             ..State::default()
         })
     };
-    struct Big(Mutex<Arc<State>>, watch::Sender<u64>);
+    struct Big(Mutex<Arc<State>>);
     impl Router for Big {
         fn state(&self) -> Arc<State> {
             Arc::clone(&self.0.lock().unwrap())
@@ -142,8 +140,8 @@ fn a_forged_address_makes_no_flood() {
             Ok(())
         }
     }
-    let router = Big(state, news);
-    *router.0.lock().unwrap() = outputs(0.0);
+    let router = Arc::new(Big(Mutex::new(outputs(0.0))));
+    let teller = Teller::new(Arc::clone(&router) as Arc<dyn Router>);
     let sender = Sender {
         address: "192.168.1.20".parse().unwrap(),
         access: Access::default(),
@@ -158,8 +156,8 @@ fn a_forged_address_makes_no_flood() {
     let (mut sent, mut names) = (Vec::new(), 0);
     for ms in 0..12_000_u32 {
         let now = begin + Duration::from_millis(ms.into());
-        remote.session.take(&ask, 0, &router);
-        while let Some(packet) = remote.next(&router, now) {
+        remote.session.take(&ask, 0, &teller);
+        while let Some(packet) = remote.next(&teller, now) {
             names += u32::from(
                 parse(&packet).unwrap()[0].messages[0]
                     .address
@@ -183,13 +181,13 @@ fn a_forged_address_makes_no_flood() {
         *router.0.lock().unwrap() = outputs(f32::from(step) / 64.0);
         remote.session.notice();
         now += Duration::from_millis(10);
-        while remote.next(&router, now).is_some() {}
+        while remote.next(&teller, now).is_some() {}
     }
     let mut wakes = 0;
     while let Some(at) = remote.wakes_at() {
         wakes += 1;
         now = now.max(at);
-        while let Some(packet) = remote.next(&router, now) {
+        while let Some(packet) = remote.next(&teller, now) {
             last.push(packet);
         }
     }

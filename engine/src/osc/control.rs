@@ -8,7 +8,7 @@
 use super::{matches, parse, Arg, Message};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 /// More than that in one message is rather a mistake in its pattern.
@@ -137,6 +137,43 @@ pub enum Access {
 
 type Value = Vec<Arg<'static>>;
 
+/// Everything that can be told about one state. Made once for all who listen, with each
+/// message as it is sent.
+#[derive(Default)]
+struct Told {
+    /// By address. Titles are apart, for those who may not have them.
+    packets: BTreeMap<String, Vec<u8>>,
+    titles: BTreeMap<String, Vec<u8>>,
+}
+
+/// Keeps what was made for the state that is there now.
+pub struct Teller {
+    router: Arc<dyn Router>,
+    last: Mutex<Option<(Arc<State>, Arc<Told>)>>,
+}
+
+impl Teller {
+    pub fn new(router: Arc<dyn Router>) -> Self {
+        let last = Mutex::default();
+        Self { router, last }
+    }
+
+    fn router(&self) -> &dyn Router {
+        &*self.router
+    }
+
+    fn told(&self) -> Arc<Told> {
+        let state = self.router.state();
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, told)) = last.as_ref().filter(|(of, _)| Arc::ptr_eq(of, &state)) {
+            return Arc::clone(told);
+        }
+        let told = Arc::new(Told::new(&state));
+        *last = Some((state, Arc::clone(&told)));
+        told
+    }
+}
+
 /// One sender: a computer over UDP, or one TCP connection. It never answers by itself: what it
 /// has to say is collected until somebody asks for it, so that many requests are one answer.
 pub struct Session {
@@ -148,7 +185,7 @@ pub struct Session {
     /// Something can have changed since `told`.
     has_news: bool,
     /// What it was told last, whether it subscribed or only asked once.
-    told: BTreeMap<String, Value>,
+    told: Option<Arc<Told>>,
     /// The first one since the last answer.
     refusal: Option<Vec<u8>>,
     /// Bundles that are not due yet, the earliest first, with their size in memory.
@@ -162,15 +199,19 @@ struct Later {
 }
 
 /// What has to be told to somebody who knows the first ones.
-fn changes(told: &BTreeMap<String, Value>, values: &BTreeMap<String, Value>) -> Vec<Vec<u8>> {
-    let gone = told.keys().filter(|address| !values.contains_key(*address));
-    let gone = gone.filter_map(|address| Some((address, value_when_gone(address)?)));
-    let changed = values
+fn changes(
+    told: &BTreeMap<String, Vec<u8>>,
+    packets: &BTreeMap<String, Vec<u8>>,
+    out: &mut Vec<Vec<u8>>,
+) {
+    let gone = told
+        .keys()
+        .filter(|address| !packets.contains_key(*address));
+    out.extend(gone.filter_map(|address| Some(write(address, value_when_gone(address)?))));
+    let changed = packets
         .iter()
-        .filter(|(address, value)| told.get(*address) != Some(value));
-    gone.map(|(address, value)| write(address, value))
-        .chain(changed.map(|(address, value)| write(address, value.clone())))
-        .collect()
+        .filter(|(address, packet)| told.get(*address) != Some(packet));
+    out.extend(changed.map(|(_, packet)| packet.clone()));
 }
 
 impl Session {
@@ -181,7 +222,7 @@ impl Session {
             is_subscribed: false,
             wants_all: false,
             has_news: false,
-            told: BTreeMap::new(),
+            told: None,
             refusal: None,
             later: VecDeque::new(),
         }
@@ -198,7 +239,7 @@ impl Session {
 
     /// Without having been told the whole state, changes alone would only confuse.
     fn has_changes(&self) -> bool {
-        self.is_subscribed && self.has_news && !self.told.is_empty()
+        self.is_subscribed && self.has_news && self.told.is_some()
     }
 
     /// The router has another state.
@@ -212,7 +253,7 @@ impl Session {
     }
 
     /// Takes a packet. `now` is the time as in NTP.
-    pub fn take(&mut self, packet: &[u8], now: u64, router: &dyn Router) {
+    pub fn take(&mut self, packet: &[u8], now: u64, teller: &Teller) {
         let Some(bundles) = parse(packet) else {
             self.refuse("", "packet_invalid");
             return;
@@ -221,7 +262,7 @@ impl Session {
             match bundle.time.filter(|time| *time > now) {
                 None => {
                     for message in &bundle.messages {
-                        self.run(message.address, &message.args, router);
+                        self.run(message.address, &message.args, teller.router());
                     }
                 }
                 Some(time) if time - now > MAX_AHEAD << 32 => self.refuse("", "too_far_ahead"),
@@ -251,11 +292,11 @@ impl Session {
     }
 
     /// Carries out what is due by now.
-    pub fn run_due(&mut self, now: u64, router: &dyn Router) {
+    pub fn run_due(&mut self, now: u64, teller: &Teller) {
         while self.next_due().is_some_and(|due| due <= now) {
             let later = self.later.pop_front().expect("one is due");
             for (address, args) in later.messages {
-                self.run(&address, &args, router);
+                self.run(&address, &args, teller.router());
             }
         }
     }
@@ -269,20 +310,25 @@ impl Session {
 
     /// All that there is to say now: a refusal, and the whole state if it was asked for and
     /// `may_tell_all`, or else what has changed.
-    pub fn answer(&mut self, router: &dyn Router, may_tell_all: bool) -> Vec<Vec<u8>> {
+    pub fn answer(&mut self, teller: &Teller, may_tell_all: bool) -> Vec<Vec<u8>> {
         let mut packets = Vec::from_iter(self.refusal.take());
         let tells_all = self.wants_all && may_tell_all;
         if !tells_all && !self.has_changes() {
             return packets;
         }
         if tells_all {
-            self.told.clear();
+            self.told = None;
             self.wants_all = false;
         }
         self.has_news = false;
-        let values = values(&router.state(), self.with_titles);
-        packets.extend(changes(&self.told, &values));
-        self.told = values;
+        let news = teller.told();
+        let before = self.told.replace(Arc::clone(&news)).unwrap_or_default();
+        if !Arc::ptr_eq(&before, &news) {
+            changes(&before.packets, &news.packets, &mut packets);
+            if self.with_titles {
+                changes(&before.titles, &news.titles, &mut packets);
+            }
+        }
         packets
     }
 
@@ -356,59 +402,62 @@ fn flag(is_on: bool) -> Value {
     vec![Arg::Int(is_on.into())]
 }
 
-/// All addresses that tell something, with their values.
-fn values(state: &State, with_titles: bool) -> BTreeMap<String, Value> {
-    let mut values = BTreeMap::new();
-    let mut add = |address: String, value: Value| {
-        values.insert(address, value);
-    };
-    for input in &state.inputs {
-        let at = format!("/cassist/input/{}", input.id);
-        add(format!("{at}/name"), vec![text(&input.name)]);
-        add(format!("{at}/state"), vec![text(input.state)]);
-        // For a lamp in a button.
-        add(format!("{at}/playing"), flag(input.state == "playing"));
-        if with_titles {
-            let title = input.title.as_deref().unwrap_or_default();
-            add(format!("{at}/title"), vec![text(title)]);
+impl Told {
+    fn new(state: &State) -> Self {
+        let mut told = Self::default();
+        let Self { packets, titles } = &mut told;
+        let mut add = |address: String, value: Value| {
+            let packet = write(&address, value);
+            packets.insert(address, packet);
+        };
+        for input in &state.inputs {
+            let at = format!("/cassist/input/{}", input.id);
+            add(format!("{at}/name"), vec![text(&input.name)]);
+            add(format!("{at}/state"), vec![text(input.state)]);
+            // For a lamp in a button.
+            add(format!("{at}/playing"), flag(input.state == "playing"));
+            let title = text(input.title.as_deref().unwrap_or_default());
+            let address = format!("{at}/title");
+            let packet = write(&address, vec![title]);
+            titles.insert(address, packet);
         }
-    }
-    let ends = state.outputs.iter().map(|output| {
-        let is_available = Some(output.is_available);
-        (
-            "output",
-            &output.id,
-            &output.name,
-            output.volume,
-            is_available,
-        )
-    });
-    let groups = state.groups.iter();
-    let groups = groups.map(|group| ("group", &group.id, &group.name, group.volume, None));
-    for (kind, id, name, volume, is_available) in ends.chain(groups) {
-        let at = format!("/cassist/{kind}/{id}");
-        add(format!("{at}/name"), vec![text(name)]);
-        if let Some(is_available) = is_available {
-            add(format!("{at}/available"), flag(is_available));
-            let routes = state.routes.iter().filter(|route| route.to == *id);
-            let mut sources: Value = routes.map(|route| text(&route.from)).collect();
-            if sources.is_empty() {
-                sources.push(text(""));
+        let ends = state.outputs.iter().map(|output| {
+            let is_available = Some(output.is_available);
+            (
+                "output",
+                &output.id,
+                &output.name,
+                output.volume,
+                is_available,
+            )
+        });
+        let groups = state.groups.iter();
+        let groups = groups.map(|group| ("group", &group.id, &group.name, group.volume, None));
+        for (kind, id, name, volume, is_available) in ends.chain(groups) {
+            let at = format!("/cassist/{kind}/{id}");
+            add(format!("{at}/name"), vec![text(name)]);
+            if let Some(is_available) = is_available {
+                add(format!("{at}/available"), flag(is_available));
+                let routes = state.routes.iter().filter(|route| route.to == *id);
+                let mut sources: Value = routes.map(|route| text(&route.from)).collect();
+                if sources.is_empty() {
+                    sources.push(text(""));
+                }
+                add(format!("{at}/source"), sources);
             }
-            add(format!("{at}/source"), sources);
+            if let Some(volume) = volume {
+                add(format!("{at}/volume"), vec![Arg::Float(volume)]);
+            }
         }
-        if let Some(volume) = volume {
-            add(format!("{at}/volume"), vec![Arg::Float(volume)]);
+        for route in &state.routes {
+            let at = format!("/cassist/route/{}/{}", route.from, route.to);
+            add(format!("{at}/on"), flag(true));
+            add(format!("{at}/mute"), flag(route.is_muted));
+            let gain = f32::from(route.gain) / 10.0;
+            add(format!("{at}/gain"), vec![Arg::Float(gain)]);
         }
+        told
     }
-    for route in &state.routes {
-        let at = format!("/cassist/route/{}/{}", route.from, route.to);
-        add(format!("{at}/on"), flag(true));
-        add(format!("{at}/mute"), flag(route.is_muted));
-        let gain = f32::from(route.gain) / 10.0;
-        add(format!("{at}/gain"), vec![Arg::Float(gain)]);
-    }
-    values
 }
 
 /// So that a lamp goes out when its input, output or route is removed.
