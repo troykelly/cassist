@@ -148,6 +148,50 @@ sorting. No runtime or network overhead is added to cassist. Regression tests
 construct WAVs in memory, covering known signed offsets, misses, false candidates,
 clipping, discontinuities, drift and recovery. They provide no hardware evidence.
 
+## Two real speakers and one microphone
+
+`microphone.py` measures how far apart two real speakers play, for example a Cast speaker and one
+of ours. **It was never used with a real microphone or speaker.** Its tests use made-up recordings
+with noise, an echo that is louder than the direct sound, and a recorder that runs fast.
+
+It needs Python, `arecord` or a recording, and one microphone. **No sound is stored:** `listen` keeps
+only times, and `read` deletes the recording once the result is safe, unless you say `--keep-sound`.
+
+1. Write the track, and play it on both speakers through the real engine:
+   `python3 -B tools/sync-lab/microphone.py track chirps.wav`
+2. Give **one** output a correction of exactly +100 ms. For our speaker program that is `--later 100`.
+   Its chirps then always come second, which tells the speakers apart. The result takes the 100 ms
+   out again. Give both outputs no other correction, or name it in the report.
+3. Measure the distance from the microphone to each speaker, to 3 cm. 34 cm are 1 ms. Do not move
+   anything after that.
+4. When both have played together for a moment, start this in a quiet room. It takes 61 minutes:
+
+```sh
+python3 -B tools/sync-lab/microphone.py listen --device plughw:CARD=mic \
+  --result new-result.json --distance-cm 150 148
+```
+
+The first distance is that of the speaker without the correction. For a file from a phone, first
+`ffmpeg -i recording.m4a -ac 1 -ar 48000 recording.wav`, then `read recording.wav` with the same options.
+Delete the file from the phone yourself.
+
+**The limits are in `limits.py`. They were fixed on 24 December 2026, before any run, and are never
+loosened after one:**
+
+| | Limit |
+| --- | --- |
+| Floor, needed to publish | At most 5 ms apart for 95 % of the chirps, never above 15 ms, one hour after joining |
+| No slow drift | The middle of the last ten minutes is at most 1 ms from that of the first ten |
+| Goal | At most 1 ms apart for 95 % |
+
+- A chirp that was not heard from both speakers counts as failed.
+- The uncertainty counts against us: a limit is `kept` only if it is kept with it. It is 0.3 ms for
+  the chirp, which is an estimate, plus the error of both distances: 0.47 ms at 3 cm each.
+- The pauses between the chirps are all different. So a speaker that is late by whole chirps
+  is found and refused, and not taken for one in sync.
+- It says nothing about how it sounds, about other places in the room, or about the sound between
+  two chirps. A difference in one speaker's own delay is part of the result, and that is intended.
+
 ## Two speaker programs on one computer
 
 `run_speakers.py` plays numbered clicks through the real player and two real speaker
