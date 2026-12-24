@@ -199,11 +199,25 @@ service stays off. Local playback does not need it.
 
 ## Bounds and interoperability
 
-One control thread and one current-thread reactor run off the render path. At
-most 17 accepted connections can have application work concurrently: nine app
-sockets, and eight shorter ones, so that sockets never keep a pairing out. At
-most 32 accept attempts are made in any rolling second. Excess demand waits in the bounded
-OS listen backlog; transport errors/timeouts are possible without an HTTP
+One control thread and one current-thread reactor run off the render path.
+
+Nine app sockets are possible. Connections that have proved nothing yet do not count among
+them, and have places of their own, so sockets never keep a pairing out:
+
+- 64 for the network, and 8 for this computer, which others cannot take. Every connection is
+  accepted at once, and at most 32 handshakes a second begin for each group.
+- One address holds at most 6 without a request, before or after the handshake. A further one
+  ends one of its own.
+- If all are taken, a silent one ends, of the address that holds the most. An address at
+  which a paired device opened an app socket in the last 30 days goes before others.
+- Once a request has begun to arrive, its connection is never ended for another one, or a
+  client could not know whether its pairing code was used. At most 8 of these for each address.
+
+A place is never a right. **Known limits:** many addresses that send slow requests can fill the
+64 places for 5 seconds each; then new connections are closed. Nobody is known after a restart. Accepting itself has no
+limit, so a very fast flood costs CPU; that is not measured.
+
+After failures of accept, at most 32 attempts are made in any rolling second. Transport errors/timeouts are possible without an HTTP
 reply. There is no unbounded application accept queue. A five-second monotonic
 deadline covers TLS and HTTP including the upgrade response; ordinary HTTP also
 finishes its response and TLS shutdown in this budget. Idle authority maintenance runs once

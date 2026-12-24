@@ -14,7 +14,6 @@ mod keepalive;
 mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
-#[allow(dead_code, reason = "connected with the listener on all addresses")]
 mod places;
 mod plain_http;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
@@ -51,11 +50,14 @@ pub(crate) use sessions::SourceRef;
 use std::{
     io,
     net::{SocketAddr, TcpListener},
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll},
     thread::{self, JoinHandle},
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{oneshot, watch, Notify},
     task::JoinSet,
     time::{self, Instant},
@@ -63,12 +65,7 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
-/// Requests that are not an app socket, or not yet. Each ends within
-/// `CONNECTION_DEADLINE`.
-const SHORT_CONNECTIONS: usize = 8;
-/// App sockets can stay for days. They must not use up the places that a pairing
-/// needs, so they come on top.
-const MAX_CONNECTIONS: usize = ws::MAX_SOCKETS + SHORT_CONNECTIONS;
+/// For the handshake and the first request together. App sockets can stay for days.
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open connection counts as a use of its pairing. Requests count by
@@ -172,6 +169,8 @@ fn local_wave_projection_has_only_bounded_pcm_metadata() {
 
 struct State {
     identity: Identity,
+    /// Connections that have proved nothing yet.
+    places: Mutex<places::Places>,
     instance: String,
     authority: Mutex<LanAuthority>,
     output_wake: Arc<Notify>,
@@ -225,6 +224,7 @@ impl State {
         authority.set_output_notify(Arc::clone(&output_wake));
         Ok(Self {
             identity,
+            places: Mutex::default(),
             instance: URL_SAFE_NO_PAD.encode(instance),
             sessions: catalog
                 .map(|catalog| sessions::Sessions::new(catalog, instance).map(Mutex::new))
@@ -256,6 +256,12 @@ impl State {
         let key = Zeroizing::new(key);
         let (identity, _tls) = Identity::configure(address, origin, leaf, &key)?;
         Self::new(identity, Some(catalog), None, None)
+    }
+
+    fn places(&self) -> MutexGuard<'_, places::Places> {
+        self.places
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn authority(&self) -> Result<MutexGuard<'_, LanAuthority>, PairingError> {
@@ -780,6 +786,71 @@ fn worker_main(
     worker_runtime.block_on(work)
 }
 
+/// The place of one connection until it ends or proves itself.
+struct Place<'a> {
+    state: &'a State,
+    id: places::Id,
+}
+
+impl Place<'_> {
+    fn begins(&self) -> Option<Instant> {
+        self.state.places().begins(self.id, Instant::now())
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.state.places().leave(self.id);
+    }
+}
+
+/// Notes the first byte of a request before anybody can use it.
+struct FirstByte<'a, S> {
+    stream: &'a mut S,
+    place: Option<&'a Place<'a>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for FirstByte<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        std::task::ready!(Pin::new(&mut *self.stream).poll_read(cx, buffer))?;
+        if buffer.filled().len() > before {
+            if let Some(place) = self.place.take() {
+                if !place.state.places().asks(place.id) {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FirstByte<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.stream).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.stream).poll_shutdown(cx)
+    }
+}
+
+impl<S: keepalive::Connection> keepalive::Connection for FirstByte<'_, S> {
+    fn keep_alive(&self) -> io::Result<()> {
+        self.stream.keep_alive()
+    }
+}
+
 async fn run(
     listener: impl Accept,
     tls: TlsAcceptor,
@@ -801,6 +872,7 @@ async fn run(
     // position in front of the constructed JoinSet and output fence guard.
     let release = release;
     let mut admissions = Admissions::new();
+    let mut waiting = std::collections::HashMap::<places::Id, tokio::task::AbortHandle>::new();
     let mut maintenance = time::interval(MAINTENANCE_INTERVAL);
     maintenance.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut next_use = Instant::now();
@@ -839,14 +911,13 @@ async fn run(
                 result.map_err(|_| io::Error::other("local connection task failed"))?;
             }
             _ = time::sleep_until(deferred.unwrap_or(now)), if deferred.is_some() => {},
-            incoming = listener.next_socket(), if deferred.is_none() && tasks.len() < MAX_CONNECTIONS => {
+            incoming = listener.next_socket(), if deferred.is_none() => {
                 let accepted = Instant::now();
-                admissions.record(accepted);
                 let socket = match incoming {
                     Ok(socket) => socket,
                     // Accept can fail for one connection. Ending the worker
                     // would discard every grant and bearer.
-                    Err(error) => match Failure::of(&error) {
+                    Err(error) => match (admissions.record(accepted), Failure::of(&error)).1 {
                         Failure::Connection => continue,
                         Failure::Resources => {
                             admissions.pause(accepted);
@@ -860,22 +931,41 @@ async fn run(
                 if socket.set_nodelay(true).is_err() {
                     continue;
                 }
+                let (Ok(peer), Ok(own)) = (socket.peer_addr(), socket.local_addr()) else {
+                    continue;
+                };
+                // Everybody is accepted at once, so that nobody queues behind a flood.
+                let answer = state.places().arrive(peer.ip(), own.ip(), accepted);
+                let places::Answer::Take { id, ends } = answer else { continue };
+                if let Some(other) = ends.and_then(|ends| waiting.remove(&ends)) {
+                    other.abort();
+                }
                 let tls = tls.clone();
                 let state = Arc::clone(&state);
-                tasks.spawn(async move {
+                let task = tasks.spawn(async move {
+                    let place = Place { state: &state, id };
                     let result = time::timeout_at(accepted + CONNECTION_DEADLINE, async {
-                        let Ok(mut stream) = tls.accept(socket).await else { return None };
-                        if state.identity.accepts_sni(stream.get_ref().1.server_name()) {
-                            if let Ok(Some(admission)) = http::serve(&mut stream, &state).await {
-                                return Some((stream, admission));
-                            }
+                        while let Some(turn) = place.begins() {
+                            time::sleep_until(turn).await;
                         }
-                        None
+                        let mut stream = tls.accept(socket).await.ok()?;
+                        if !state.identity.accepts_sni(stream.get_ref().1.server_name()) {
+                            return None;
+                        }
+                        state.places().speaks(id);
+                        let mut first = FirstByte { stream: &mut stream, place: Some(&place) };
+                        let admission = http::serve(&mut first, &state).await.ok()??;
+                        Some((stream, admission))
                     }).await;
                     if let Ok(Some((stream, admission))) = result {
+                        state.places().proved(peer.ip(), Instant::now());
+                        // From here on, it counts among the app sockets.
+                        drop(place);
                         ws::serve(stream, &state, admission).await;
                     }
                 });
+                waiting.retain(|_, task| !task.is_finished());
+                waiting.insert(id, task);
             }
         }
     }

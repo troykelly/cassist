@@ -26,11 +26,13 @@ use tokio::time::Instant;
 /// connected do not count, however many there are.
 const WAITING: usize = 64;
 const HERE: usize = 8;
-/// Silent ones of one address. Browsers open some connections before they need them.
+/// Of one address without a request, before or after the handshake. Browsers open some
+/// connections before they need them.
 const SILENT_EACH: usize = 6;
 /// With a request on its way. A further one of the same address is refused.
 const ASKING_EACH: usize = 8;
-/// Handshakes begun in a second, for each group by itself: the signature costs CPU.
+/// Handshakes begun in a second, for each group by itself: the signature costs CPU. More
+/// than that wait for their turn.
 const RATE: usize = 32;
 const SECOND: Duration = Duration::from_secs(1);
 /// How long and how many addresses of paired devices are remembered, only in memory.
@@ -77,8 +79,13 @@ pub(super) enum Answer {
     Refuse,
 }
 
-#[derive(Default)]
+fn is_here(peer: IpAddr, own: IpAddr) -> bool {
+    peer.is_loopback() || peer == own
+}
+
 pub(super) struct Places {
+    /// Whether the sender is this computer. Only tests replace it.
+    pub(super) is_here: fn(IpAddr, IpAddr) -> bool,
     /// In the order of their arrival.
     waiting: Vec<Place>,
     known: HashMap<IpAddr, Instant>,
@@ -86,20 +93,29 @@ pub(super) struct Places {
     next: u64,
 }
 
+impl Default for Places {
+    fn default() -> Self {
+        Self {
+            is_here,
+            waiting: Vec::new(),
+            known: HashMap::new(),
+            begun: HashMap::new(),
+            next: 0,
+        }
+    }
+}
+
 impl Places {
     /// `own` is the address of this computer that the connection came to.
     pub(super) fn arrive(&mut self, peer: IpAddr, own: IpAddr, now: Instant) -> Answer {
         let (address, own) = (peer.to_canonical(), own.to_canonical());
-        let group = if address.is_loopback() || address == own {
+        let group = if (self.is_here)(address, own) {
             Group::Here
         } else if self.is_known(address, now) {
             Group::Known
         } else {
             Group::Other
         };
-        if !self.may_begin(group, now) {
-            return Answer::Refuse;
-        }
         let ends = match self.victim(address, group) {
             Ok(ends) => ends,
             Err(()) => return Answer::Refuse,
@@ -165,7 +181,10 @@ impl Places {
         at.is_some_and(|at| now.saturating_duration_since(*at) < REMEMBERED)
     }
 
-    fn may_begin(&mut self, group: Group, now: Instant) -> bool {
+    /// Call this before the handshake. `Some` says when to ask again: too many of the
+    /// same group have begun within a second. It keeps its place meanwhile.
+    pub(super) fn begins(&mut self, id: Id, now: Instant) -> Option<Instant> {
+        let group = self.waiting.iter().find(|place| place.id == id)?.group;
         let begun = self.begun.entry(group).or_default();
         while begun
             .front()
@@ -173,23 +192,24 @@ impl Places {
         {
             begun.pop_front();
         }
-        let may = begun.len() < RATE;
-        if may {
+        if begun.len() < RATE {
             begun.push_back(now);
+            return None;
         }
-        may
+        begun.front().map(|at| *at + SECOND)
     }
 
     /// Who has to go for a new one, or nobody. `Err` if there is no place for it.
     fn victim(&self, address: IpAddr, group: Group) -> Result<Option<Id>, ()> {
         let is_here = group == Group::Here;
         let own = || {
-            let silent = |place: &&Place| place.stage == Stage::Silent;
-            let places = self.waiting.iter().filter(silent);
+            let is_idle = |place: &&Place| place.stage != Stage::Asking;
+            let places = self.waiting.iter().filter(is_idle);
             places.filter(|place| place.address == address)
         };
         if !is_here && own().count() >= SILENT_EACH {
-            return Ok(own().next().map(|place| place.id));
+            let first = own().min_by_key(|place| place.stage);
+            return Ok(first.map(|place| place.id));
         }
         // The two parts never take a place from each other.
         let part = || {
@@ -250,6 +270,21 @@ mod tests {
             now += SECOND / 16;
             let (_, ends) = take(&mut places, at(66), now);
             assert_ne!(ends, Some(quiet));
+        }
+        assert_eq!(places.waiting.len(), 1 + SILENT_EACH);
+    }
+
+    /// The handshake alone must not buy more places.
+    #[test]
+    fn who_only_shakes_hands_holds_no_more_than_who_is_silent() {
+        let mut now = Instant::now();
+        let mut places = Places::default();
+        let (new, _) = take(&mut places, at(7), now);
+        for _ in 0..500 {
+            now += SECOND / 100;
+            let (id, ends) = take(&mut places, at(66), now);
+            assert_ne!(ends, Some(new));
+            places.speaks(id);
         }
         assert_eq!(places.waiting.len(), 1 + SILENT_EACH);
     }
@@ -339,11 +374,17 @@ mod tests {
         let mut now = Instant::now();
         let mut places = full(&mut now);
         now += SECOND;
-        // Strangers use up their rate.
-        while places.arrive(at(66), OWN.into(), now) != Answer::Refuse {}
+        // Strangers use up their rate, and one has to wait for a second at most.
+        let waiting: Vec<_> = places.waiting.iter().map(|place| place.id).collect();
+        for (number, id) in waiting.into_iter().enumerate() {
+            let again = places.begins(id, now);
+            assert_eq!(again, (number >= RATE).then_some(now + SECOND));
+        }
         for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "192.168.1.20"] {
             let (_, ends) = take(&mut places, peer.parse().unwrap(), now);
             assert_eq!(ends, None, "{peer}");
+            let id = places.waiting.last().unwrap().id;
+            assert_eq!(places.begins(id, now), None);
         }
         // Its own connections take places only from each other.
         let strangers = |places: &Places| {
