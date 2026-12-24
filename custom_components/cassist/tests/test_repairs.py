@@ -26,7 +26,7 @@ from custom_components.cassist import (
 )
 from custom_components.cassist._local_transport import IdentityMismatch
 from custom_components.cassist._words import PAIRED, moment, place
-from custom_components.cassist.const import DOMAIN
+from custom_components.cassist.const import DOMAIN, GUIDE
 from custom_components.cassist.runtime import Access
 from custom_components.cassist.storage import PairingFile, Recovery, StorageFailed
 from custom_components.cassist.tests import router_fixture
@@ -56,7 +56,7 @@ class RepairsTest(RouterCase):
         flow.context = {"issue_id": issue.issue_id}
         form = await flow.async_step_init({"issue_id": issue.issue_id})
         self.assertEqual((form["type"], form["step_id"]), (FlowResultType.FORM, "confirm"))
-        self.assertEqual(form["description_placeholders"], issue.translation_placeholders)
+        self.assertEqual(form["description_placeholders"], {**(issue.translation_placeholders or {}), "guide": GUIDE})
         return flow
 
     async def not_confirmed(self, **options):

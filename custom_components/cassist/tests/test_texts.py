@@ -13,6 +13,7 @@ from packaging.requirements import Requirement
 
 from custom_components.cassist import errors
 from custom_components.cassist._words import ADD, PAIRED, moment, place
+from custom_components.cassist.const import GUIDE
 
 HERE = Path(__file__).parents[1]
 STRINGS = json.loads((HERE / "strings.json").read_text(encoding="utf-8"))
@@ -87,25 +88,39 @@ class TextsTest(unittest.TestCase):
 
     def test_whoever_is_sent_to_the_web_page_is_told_of_the_warning(self):
         """Always the whole sentence, and with the address wherever Home Assistant knows one."""
-        begin = "Your browser will probably warn you, because it cannot check that this is really your Cassist. "
-        continue_only = begin + "Continue only if you are at home, trust the people in your network, and the address is exactly "
-        look = ("ask the person who installed Cassist. To continue, look for “Advanced” or “Show Details”, "
-                "then “Proceed”, “Continue” or “visit this website”.")
-        known = continue_only + "{address}. If not, do not continue: " + look
-        unknown = continue_only + (
-            "the one that Cassist showed after the installation. If you do not have that address, do not continue: ") + look
+        long = "Your browser will probably warn you, because it cannot check that this is really your Cassist. Continue"
+        short = "If your browser warns you, continue"
+        only = " only if you are at home, trust the people in your network, and the address is exactly "
+        ask = "do not continue: ask the person who installed Cassist. "
+        known = "{address}. If not, " + ask
+        unknown = "the one that Cassist showed after the installation. If you do not have that address, " + ask
+        look = "To continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”."
+        # Short only where the address is that of a pairing, whose key was checked, or none is named.
+        # After an uncertain pairing, nobody knows whether it was checked.
+        brief = {"pairing_not_deleted", "pairing_orphaned", "pairings_unreadable"}
         sent = {path: text for path, text in every_text(STRINGS) if "**Paired devices**" in text}
         self.assertEqual(len(sent), 10)
         for path, text in sent.items():
             with self.subTest(path):
-                self.assertEqual(text.count(begin), 1)
-                self.assertIn(known if "{page}" in text else unknown, text)
+                is_brief = path.startswith("/issues/") and path.split("/")[2] in brief
+                begin = short if is_brief else long
+                self.assertEqual((text.count(long), text.count(short)), (not is_brief, is_brief))
+                self.assertIn(
+                    begin + only + (known if "{page}" in text else unknown) + ("[How to go on]({guide})" if is_brief else look), text)
                 self.assertFalse("remove" in text.lower() and "Leave" not in text and "issues" in path)
                 # The warning comes when the page opens, so it stands before that.
                 steps = min((text.find(one) for one in ("\n1. ", "Open {page}") if one in text), default=len(text))
                 self.assertTrue("step/user" in path or text.index(begin) < steps)
                 if "{when}" in text:
                     self.assertIn("If the time is not known, or several entries fit, remove none", text)
+
+    def test_the_link_leads_to_a_place_in_the_guide(self):
+        page, _, place_there = GUIDE.partition("#")
+        manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(page, manifest["documentation"])
+        guide = (HERE.parents[1] / "docs/home-assistant.md").read_text(encoding="utf-8")
+        places = [line.lstrip("# ").lower().replace(" ", "-") for line in guide.splitlines() if line.startswith("#")]
+        self.assertEqual(places.count(place_there), 1)
 
     def test_a_time_is_never_guessed(self):
         self.assertEqual(moment(None), {"when": "at a time that Home Assistant does not know"})

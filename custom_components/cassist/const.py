@@ -9,6 +9,9 @@ CONF_PAIRING = "pairing"
 # Placeholders in strings.json. They are commands, so they are never translated.
 EXAMPLE_ADDRESS = "https://192.0.2.10:8443"
 
+# Where the guide names the buttons of the browsers. Never a page of Cassist itself, which is behind the warning.
+GUIDE = "https://github.com/troykelly/cassist/blob/main/docs/home-assistant.md#if-your-browser-warns-you"
+
 REQUEST_SECONDS = 5
 RECONNECT_SECONDS = (2, 4, 8, 16, 32, 60)
 # After a message that this version cannot read: only an update helps then.

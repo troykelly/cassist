@@ -10,7 +10,7 @@
         },
         "data_description": {
           "address": "Copy it from Cassist's web page, for example `{example_address}`.",
-          "code": "Paste the whole code that you have just made. Never enter a code that somebody sent you. It is long because it also proves that this is your Cassist."
+          "code": "Paste the whole code. Use only a code that you have just made yourself. It is long because it also proves that this is your Cassist."
         },
         "submit": "Pair"
       },
@@ -28,7 +28,7 @@
         },
         "data_description": {
           "address": "Copy it from Cassist's web page, for example `{example_address}`.",
-          "code": "Paste the whole code that you have just made. Never enter a code that somebody sent you. It is long because it also proves that this is your Cassist."
+          "code": "Paste the whole code. Use only a code that you have just made yourself. It is long because it also proves that this is your Cassist."
         },
         "submit": "Pair again"
       },
@@ -41,7 +41,7 @@
         },
         "data_description": {
           "address": "Copy it from Cassist's web page, for example `{example_address}`.",
-          "code": "Paste the whole code that you have just made. Never enter a code that somebody sent you. It is long because it also proves that this is your Cassist."
+          "code": "Paste the whole code. Use only a code that you have just made yourself. It is long because it also proves that this is your Cassist."
         },
         "submit": "Pair again"
       }
@@ -115,7 +115,7 @@
         "step": {
           "confirm": {
             "title": "Check for old pairings",
-            "description": "Home Assistant could not read its saved pairings with Cassist, so it does not know which of them are still there. The file with those pairings is `{file}` in the `.storage` folder of Home Assistant, unless it has been deleted since. Backups may contain a copy too. An old key stops working when its pairing is removed.\n\nYour browser will probably warn you, because it cannot check that this is really your Cassist. Continue only if you are at home, trust the people in your network, and the address is exactly the one that Cassist showed after the installation. If you do not have that address, do not continue: ask the person who installed Cassist. To continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”.\n\nFor each computer that plays:\n\n1. Open Cassist's web page and go to **Settings**, **Paired devices**.\n2. Remove an entry that says it is Home Assistant only if it was not used for some days. Leave the others: they may be in use.\n3. When this is done, or if there is none, select **Done**.\n\nIf this browser cannot open the list, use a browser that can change the setup. If you have none, leave the list as it is and select **Done**: a pairing ends by itself 90 days after its last use.",
+            "description": "Home Assistant could not read its saved pairings with Cassist, so it does not know which of them are still there. The file with those pairings is `{file}` in the `.storage` folder of Home Assistant, unless it has been deleted since. Backups may contain a copy too. An old key stops working when its pairing is removed.\n\nIf your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly the one that Cassist showed after the installation. If you do not have that address, do not continue: ask the person who installed Cassist. [How to go on]({guide})\n\nFor each computer that plays:\n\n1. Open Cassist's web page and go to **Settings**, **Paired devices**.\n2. Remove an entry that says it is Home Assistant only if it was not used for some days. Leave the others: they may be in use.\n3. When this is done, or if there is none, select **Done**.\n\nIf this browser cannot open the list, use a browser that can change the setup. If you have none, leave the list as it is and select **Done**: a pairing ends by itself 90 days after its last use.",
             "submit": "Done"
           }
         }
@@ -127,7 +127,7 @@
         "step": {
           "confirm": {
             "title": "Check for old pairings",
-            "description": "Home Assistant found saved keys for a Cassist that is no longer set up here, and deleted them. The pairings may still be in Cassist. Backups of Home Assistant may still contain the keys. A key stops working when its pairing is removed.\n\nYour browser will probably warn you, because it cannot check that this is really your Cassist. Continue only if you are at home, trust the people in your network, and the address is exactly the one that Cassist showed after the installation. If you do not have that address, do not continue: ask the person who installed Cassist. To continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”.\n\nFor each computer that plays:\n\n1. Open Cassist's web page and go to **Settings**, **Paired devices**.\n2. Remove an entry that says it is Home Assistant only if it was not used for some days. Leave the others: they may be in use.\n3. When this is done, or if there is none, select **Done**.\n\nIf this browser cannot open the list, use a browser that can change the setup. If you have none, leave the list as it is and select **Done**: a pairing ends by itself 90 days after its last use.",
+            "description": "Home Assistant found saved keys for a Cassist that is no longer set up here, and deleted them. The pairings may still be in Cassist. Backups of Home Assistant may still contain the keys. A key stops working when its pairing is removed.\n\nIf your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly the one that Cassist showed after the installation. If you do not have that address, do not continue: ask the person who installed Cassist. [How to go on]({guide})\n\nFor each computer that plays:\n\n1. Open Cassist's web page and go to **Settings**, **Paired devices**.\n2. Remove an entry that says it is Home Assistant only if it was not used for some days. Leave the others: they may be in use.\n3. When this is done, or if there is none, select **Done**.\n\nIf this browser cannot open the list, use a browser that can change the setup. If you have none, leave the list as it is and select **Done**: a pairing ends by itself 90 days after its last use.",
             "submit": "Done"
           }
         }
@@ -139,7 +139,7 @@
         "step": {
           "confirm": {
             "title": "Remove the old pairing",
-            "description": "{name} was removed, but Home Assistant could not delete its saved key. The key stops working when its pairing is removed.\n\nYour browser will probably warn you, because it cannot check that this is really your Cassist. Continue only if you are at home, trust the people in your network, and the address is exactly {address}. If not, do not continue: ask the person who installed Cassist. To continue, look for “Advanced” or “Show Details”, then “Proceed”, “Continue” or “visit this website”.\n\n1. Open {page} and go to **Settings**, **Paired devices**.\n2. Remove the entry that says it is Home Assistant and was paired {when}. Leave all others. If the time is not known, or several entries fit, remove none: a pairing ends by itself 90 days after its last use.\n3. Then select **Done**.\n\nIf this browser cannot open the list, use a browser that can change the setup. If you have none, leave the list as it is and select **Done**: a pairing ends by itself 90 days after its last use.",
+            "description": "{name} was removed, but Home Assistant could not delete its saved key. The key stops working when its pairing is removed.\n\nIf your browser warns you, continue only if you are at home, trust the people in your network, and the address is exactly {address}. If not, do not continue: ask the person who installed Cassist. [How to go on]({guide})\n\n1. Open {page} and go to **Settings**, **Paired devices**.\n2. Remove the entry that says it is Home Assistant and was paired {when}. Leave all others. If the time is not known, or several entries fit, remove none: a pairing ends by itself 90 days after its last use.\n3. Then select **Done**.\n\nIf this browser cannot open the list, use a browser that can change the setup. If you have none, leave the list as it is and select **Done**: a pairing ends by itself 90 days after its last use.",
             "submit": "Done"
           }
         }

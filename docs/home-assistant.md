@@ -209,6 +209,7 @@ the code. When the titles and rooms look right, [pair again](#pair-again) with "
 check that this is really your Cassist. Continue only if you are at home, trust the people in
 your network, and the address is exactly the one that Cassist showed after the installation.
 If you do not have that address, do not continue: ask the person who installed Cassist.
+[How to go on](#if-your-browser-warns-you)
 
 1. Open Cassist's web page. Its address is the one that Cassist showed after the installation.
    Your browser may have it as a bookmark. If you do not have the address, ask the person who
@@ -236,6 +237,15 @@ If your browser closed or lost its connection while Cassist was being added, loo
 **Settings > Devices & services > Cassist**. If Cassist is there but does not work, open the
 upper three dots beside its name and select **Reload**. If it is not there, add it again with a
 new code. If a repair says that a pairing may be left, do what it says.
+
+### If your browser warns you
+
+Continue only if you are at home, trust the people in your network, and the address is exactly
+the one that Cassist showed after the installation. If you do not have that address, do not
+continue: ask the person who installed Cassist.
+
+The buttons differ. Look for "Advanced" or "Show Details", then "Proceed", "Continue" or "visit
+this website". If your browser has no such button, use another one.
 
 ## Pair again
 
