@@ -77,7 +77,7 @@ class Router(unittest.TestCase):
 
     def test_only_a_wait_has_a_time(self):
         for case in EXAMPLES['errors']['answer']['valid']:
-            self.assertEqual(case['body']['retryAfterMs'] is not None, case['body']['code'] in ('rate_limited', 'unavailable'))
+            self.assertEqual('retryAfterMs' in case['body'], case['body']['code'] in ('rate_limited', 'unavailable'))
 
     def test_the_description_itself(self):
         for _, _, part, _ in self.parts():
@@ -145,6 +145,15 @@ class Router(unittest.TestCase):
         self.assertIn('resync', answers['changes']['properties'])
         self.assertIn('interrupted', answers['remove_address']['required'])
 
+    def test_each_operation_has_the_errors_of_its_kind(self):
+        errors = {name: set(one['errors']) for name, one in DOC['operations'].items()}
+        self.assertEqual(errors['transport'], errors['transport'] & errors['apply'])  # A command alone, or in a list.
+        self.assertLessEqual({'stale_track', 'not_active', 'output_in_use'}, errors['transport'])
+        for name, one in DOC['operations'].items():
+            self.assertEqual('too_large' in errors[name], (one['http'] or {}).get('method') == 'post', name)
+        self.assertEqual(DOC['defs']['place']['maxLength'], 12)
+        self.assertIn('resumed', DOC['operations']['watch']['answer']['properties'])
+
     def test_no_list_can_grow_past_a_message(self):
         output = DOC['defs']['output']['properties']['members']['anyOf']
         self.assertEqual([one.get('maxItems') for one in output if one.get('type') == 'array'], [200])
@@ -159,6 +168,31 @@ class Router(unittest.TestCase):
         self.assertEqual(DOC['messages']['watchEvent'], DOC['operations']['watch']['event'])
         self.assertEqual(DOC['messages']['request']['properties']['op']['enum'], [f'router.{name}' for name in DOC['operations']])
         self.assertEqual(DOC['operations']['changes']['answer']['required'], ['at'])
+
+    def test_a_change_has_the_fields_of_the_whole(self):
+        for name in ('input', 'bus', 'output', 'group', 'route'):
+            whole, change = DOC['defs'][name], DOC['defs'][f'{name}Change']
+            self.assertEqual(change['required'], ['id'])
+            for field in set(whole['properties']) - {'whole', 'player'}:
+                self.assertEqual(whole['properties'][field], change['properties'][field], f'{name}.{field}')
+            self.assertEqual(set(whole['properties']) - {'whole'}, set(change['properties']) - {'whole'}, name)
+        self.assertEqual(DOC['defs']['playerChange'], {**DOC['defs']['player'], 'required': []})
+        for name, always in {'input': {'health', 'state'}, 'output': {'health', 'connection', 'revision'}, 'bus': {'state', 'revision'}, 'group': {'revision'}, 'route': {'state'}}.items():
+            self.assertLessEqual({'id', *always}, set(DOC['defs'][name]['required']), name)
+        self.assertEqual(DOC['defs']['health']['required'], ['state'])
+
+    def test_the_paths_and_the_limits(self):
+        paths = {name: (one['http'] or {}).get('path') for name, one in DOC['operations'].items()}
+        self.assertEqual(paths, {'state': '/v1/router/state', 'changes': '/v1/router/changes', 'watch': None, 'browse': '/v1/router/library', 'details': '/v1/router/details', 'log': '/v1/router/log', 'apply': '/v1/router/apply',
+                                 'transport': '/v1/router/transport', 'output': '/v1/router/output', 'addresses': '/v1/router/addresses', 'allow_address': '/v1/router/addresses/allow', 'remove_address': '/v1/router/addresses/remove'})
+        self.assertEqual({name for name, one in DOC['operations'].items() if (one['http'] or {}).get('method') == 'get'}, {'state', 'changes', 'browse', 'details', 'log', 'addresses'})
+        self.assertEqual((DOC['operations']['changes']['request']['properties']['timeoutMs']['maximum'], DOC['messages']['request']['properties']['timeoutMs']['maximum']), (55000, 60000))
+        for one in DOC['defs']['change']['oneOf']:
+            for field in ('outputs', 'add', 'take'):
+                self.assertEqual(one['properties'].get(field, {}).get('maxItems', 200), 200, field)
+        for name in ('apply', 'transport', 'output'):
+            self.assertEqual(DOC['operations'][name]['request']['dependentRequired'], {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId']})
+        self.assertEqual(DOC['operations']['watch']['answer']['dependentRequired'], {'resumed': ['from']})
 
     def test_every_change_refuses_an_unknown_field(self):
         for case in EXAMPLES['apply']['request']['valid']:
