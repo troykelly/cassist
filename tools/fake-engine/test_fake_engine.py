@@ -1192,7 +1192,8 @@ class Wire(unittest.TestCase):
             with self.assertRaises((http.client.HTTPException, ConnectionError)):
                 self.send('request', wish)
             self.assertEqual(any(one['kind'] == 'player' for one in self.server.engine.state().get('inputs', [])), done)
-        self.assertTrue(self.send('request', wish)[1]['body']['repeated'])
+        again = self.send('request', wish)[1]
+        self.assertEqual((again['body']['repeated'], again['change']), (True, self.server.engine.count))
 
     def test_a_page_has_a_limit_but_not_for_stop(self):
         self.begin_page()

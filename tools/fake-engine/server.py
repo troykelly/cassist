@@ -496,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
             self.engine.tick()
             before = self.engine.count
             good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'))
-            change = {'change': self.engine.count - self.engine.start} if self.engine.count != before else {}
+            change = {'change': self.engine.count - self.engine.start} if self.engine.count != before or good and answer.get('repeated') else {}
         self.reply(200, {'body': answer, **change}) if good else self.problem(answer)
 
     def too_many(self, who, most):
