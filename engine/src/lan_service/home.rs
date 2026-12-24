@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Who is at home, and may talk to the listener at all. Decided before TLS, from what this
+//! computer knows about its own network, and never from anything that a client says.
+//!
+//! - **Private IPv4 and unique local IPv6:** home if the sender is in a network that is
+//!   directly connected to a card of this computer.
+//! - **Link-local:** home on the card that it came in by.
+//! - **Public IPv6:** many phones prefer it at home. It counts only within a directly
+//!   connected prefix of 64 bits or longer, if the connection came to an address of that
+//!   same card, and the card has a private address and no public IPv4 address. On a rented
+//!   server, a directly connected public network belongs to strangers.
+//! - **Public IPv4 neighbours** never count, for the same reason.
+//! - **Tunnels, mobile cards and bridges that hold only containers** never count. Neither
+//!   does anything behind a router, until the owner adds that network.
+//!
+//! Being at home allows nothing but a handshake. Every request still needs its pairing.
+//!
+//! Known limit: a rented server whose card has a private IPv4 address and a public IPv6
+//! network, but no public IPv4 address, looks like a home. Its neighbours could then try a
+//! handshake.
+
+use crate::cards::{Card, Cards};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Network {
+    address: IpAddr,
+    length: u8,
+}
+
+impl Network {
+    /// `None` if the prefix is longer than the address.
+    pub(super) fn new(address: IpAddr, length: u8) -> Option<Self> {
+        (length <= bits(address)).then_some(Self { address, length })
+    }
+
+    fn contains(&self, other: IpAddr) -> bool {
+        // The bits that belong to a single computer.
+        let host = u32::from(bits(self.address) - self.length);
+        let same = |own: u128, other: u128| own.checked_shr(host) == other.checked_shr(host);
+        match (self.address, other) {
+            (IpAddr::V4(own), IpAddr::V4(other)) => {
+                same(u32::from(own).into(), u32::from(other).into())
+            }
+            (IpAddr::V6(own), IpAddr::V6(other)) => same(own.into(), other.into()),
+            _ => false,
+        }
+    }
+}
+
+fn bits(address: IpAddr) -> u8 {
+    match address {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    }
+}
+
+/// Private IPv4 or unique local IPv6.
+pub(super) fn is_private(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => address.is_private(),
+        IpAddr::V6(address) => address.is_unique_local(),
+    }
+}
+
+/// Reached from the internet, or not known to be anything else. What providers use between
+/// their customers counts too.
+fn is_public(address: Ipv4Addr) -> bool {
+    !address.is_private()
+        && !address.is_link_local()
+        && !address.is_loopback()
+        && !address.is_unspecified()
+}
+
+/// Why somebody is not let in, for the owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// The network of this computer could not be read yet.
+    Unknown,
+    /// A network that is not directly connected, and that the owner did not add.
+    OtherNetwork,
+    /// A neighbour with a public IPv6 address, but the card has a public IPv4 address.
+    PublicCard,
+}
+
+/// `added` are the networks of the owner. `own` is the address of this computer that the
+/// connection came to.
+pub(super) fn admit(
+    cards: &Cards,
+    added: &[Network],
+    peer: SocketAddr,
+    own: SocketAddr,
+) -> Result<(), Refused> {
+    let (sender, reached) = (peer.ip().to_canonical(), own.ip().to_canonical());
+    // Its own addresses are never those of another computer: it would not get the answer.
+    if sender.is_loopback() || sender == reached {
+        return Ok(());
+    }
+    if added.iter().any(|network| network.contains(sender)) {
+        return Ok(());
+    }
+    let cards = cards.as_deref().ok_or(Refused::Unknown)?;
+    let mut local = cards.iter().filter(|card| card.local);
+    let found = match sender {
+        IpAddr::V6(address) if address.is_unicast_link_local() => {
+            let scope = match peer {
+                SocketAddr::V6(peer) => peer.scope_id(),
+                SocketAddr::V4(_) => 0,
+            };
+            scope != 0 && local.any(|card| card.index == scope)
+        }
+        IpAddr::V4(address) => {
+            (address.is_private() || address.is_link_local())
+                && local.any(|card| is_connected(card, sender))
+        }
+        IpAddr::V6(address) if address.is_unique_local() => {
+            local.any(|card| is_connected(card, sender))
+        }
+        IpAddr::V6(_) => {
+            let has_reached = |card: &&Card| card.addresses.iter().any(|a| a.address == reached);
+            let card = local
+                .filter(has_reached)
+                .find(|card| is_connected(card, sender));
+            let Some(card) = card else {
+                return Err(Refused::OtherNetwork);
+            };
+            if has_public_v4(card) {
+                return Err(Refused::PublicCard);
+            }
+            card.addresses.iter().any(|own| is_private(own.address))
+        }
+    };
+    found.then_some(()).ok_or(Refused::OtherNetwork)
+}
+
+/// IPv6 only within 64 bits or longer: a wider one is the network of a provider.
+fn is_connected(card: &Card, sender: IpAddr) -> bool {
+    card.networks.iter().any(|network| {
+        let is_home_sized = network.address.is_ipv4() || network.length >= 64;
+        is_home_sized
+            && network.length > 0
+            && Network::new(network.address, network.length)
+                .is_some_and(|network| network.contains(sender))
+    })
+}
+
+/// Some servers have it as a single address, so without a network.
+fn has_public_v4(card: &Card) -> bool {
+    let addresses = card.addresses.iter().map(|own| own.address);
+    let networks = card.networks.iter().map(|network| network.address);
+    addresses.chain(networks).any(|address| match address {
+        IpAddr::V4(address) => is_public(address),
+        IpAddr::V6(_) => false,
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::cards;
+
+    /// Cards with their own addresses, as `NAME ADDRESS/LENGTH`. Those with an index are
+    /// real. Each address brings its network, but for a single one and link-local IPv6.
+    pub(in crate::lan_service) fn cards(own: &[(&str, &str)]) -> Cards {
+        let mut found: Vec<Card> = Vec::new();
+        for (name, text) in own {
+            let (index, local) = match *name {
+                "eth0" => (2, true),
+                "wlan0" => (3, true),
+                "eth0.20" => (4, true),
+                "lo" => (1, false),
+                _ => (9, false),
+            };
+            let (address, length) = text.split_once('/').unwrap();
+            let address: IpAddr = address.parse().unwrap();
+            let length: u8 = length.parse().unwrap();
+            let at = found.iter().position(|card| card.name == *name);
+            let at = at.unwrap_or_else(|| {
+                found.push(Card {
+                    index,
+                    name: (*name).into(),
+                    local,
+                    up: 1,
+                    addresses: Vec::new(),
+                    networks: Vec::new(),
+                });
+                found.len() - 1
+            });
+            found[at].addresses.push(cards::Address {
+                address,
+                length,
+                temporary: false,
+                deprecated: false,
+                up: 1,
+            });
+            let is_link = matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local());
+            if length < bits(address) && !is_link {
+                let host = u32::from(bits(address) - length);
+                let network = match address {
+                    IpAddr::V4(v4) => {
+                        IpAddr::V4((u32::from(v4) & u32::MAX.checked_shl(host).unwrap_or(0)).into())
+                    }
+                    IpAddr::V6(v6) => IpAddr::V6(
+                        (u128::from(v6) & u128::MAX.checked_shl(host).unwrap_or(0)).into(),
+                    ),
+                };
+                found[at].networks.push(cards::Network {
+                    address: network,
+                    length,
+                });
+            }
+        }
+        Some(found.into())
+    }
+
+    fn check(cards: &Cards, added: &[&str], peer: &str, own: &str) -> Result<(), Refused> {
+        let address = |text: &str| -> SocketAddr {
+            text.parse()
+                .unwrap_or_else(|_| SocketAddr::new(text.parse().unwrap(), 5000))
+        };
+        let added: Vec<_> = added
+            .iter()
+            .map(|text| {
+                let (address, length) = text.split_once('/').unwrap();
+                Network::new(address.parse().unwrap(), length.parse().unwrap()).unwrap()
+            })
+            .collect();
+        admit(cards, &added, address(peer), address(own))
+    }
+
+    const OTHER: Result<(), Refused> = Err(Refused::OtherNetwork);
+
+    #[test]
+    fn an_ordinary_home() {
+        let home = cards(&[
+            ("lo", "127.0.0.1/8"),
+            ("eth0", "192.168.1.20/24"),
+            ("eth0", "2001:db8:1:2::20/64"),
+            ("eth0", "fe80::20/64"),
+        ]);
+        let v4 = "192.168.1.20";
+        for (peer, own, expected) in [
+            ("192.168.1.77", v4, Ok(())),
+            ("::ffff:192.168.1.77", "::ffff:192.168.1.20", Ok(())),
+            ("127.0.0.1", "127.0.0.1", Ok(())),
+            ("::1", "::1", Ok(())),
+            (v4, v4, Ok(())),
+            ("2001:db8:1:2::77", "2001:db8:1:2::20", Ok(())),
+            ("[fe80::77%2]:5000", "[fe80::20%2]:8443", Ok(())),
+            // Another card, or none.
+            ("[fe80::77%3]:5000", "[fe80::20%2]:8443", OTHER),
+            ("[fe80::77]:5000", "[fe80::20%2]:8443", OTHER),
+            // Behind a router, however private.
+            ("192.168.2.77", v4, OTHER),
+            ("10.0.0.1", v4, OTHER),
+            ("fd00::77", "2001:db8:1:2::20", OTHER),
+            // From outside.
+            ("203.0.113.9", v4, OTHER),
+            ("::ffff:203.0.113.9", "::ffff:192.168.1.20", OTHER),
+            ("2001:db8:1:3::77", "2001:db8:1:2::20", OTHER),
+            ("2001:db8:9::1", "2001:db8:1:2::20", OTHER),
+        ] {
+            assert_eq!(check(&home, &[], peer, own), expected, "{peer}");
+        }
+    }
+
+    /// The provider changes the prefix. The old one may stay for a while.
+    #[test]
+    fn a_new_prefix_counts_as_soon_as_it_is_known() {
+        let v4 = ("eth0", "192.168.1.20/24");
+        let before = cards(&[v4, ("eth0", "2001:db8:1:2::20/64")]);
+        let after = cards(&[v4, ("eth0", "2001:db8:7:7::20/64")]);
+        let (peer, own) = ("2001:db8:7:7::77", "2001:db8:7:7::20");
+        assert_eq!(check(&before, &[], peer, own), OTHER);
+        assert_eq!(check(&after, &[], peer, own), Ok(()));
+        assert_eq!(check(&after, &[], "2001:db8:1:2::77", own), OTHER);
+    }
+
+    #[test]
+    fn a_rented_server_has_no_home() {
+        let (v6, neighbour) = ("2001:db8:1:2::20", "2001:db8:1:2::77");
+        let network = ("eth0", "2001:db8:1:2::20/64");
+        let only_v6 = cards(&[network]);
+        assert_eq!(check(&only_v6, &[], neighbour, v6), OTHER);
+        // Also if the card has a private address too, and however its public one is written.
+        for public in ["203.0.113.20/24", "203.0.113.20/32", "100.64.3.4/32"] {
+            let server = cards(&[network, ("eth0", "10.0.0.5/16"), ("eth0", public)]);
+            let refused = check(&server, &[], neighbour, v6);
+            assert_eq!(refused, Err(Refused::PublicCard), "{public}");
+            assert_eq!(check(&server, &[], "203.0.113.77", "203.0.113.20"), OTHER);
+            // Its private and link-local neighbours count as before.
+            assert_eq!(check(&server, &[], "10.0.9.9", "10.0.0.5"), Ok(()));
+            assert_eq!(
+                check(&server, &[], "[fe80::7%2]:1", "[fe80::1%2]:1"),
+                Ok(())
+            );
+            assert_eq!(check(&server, &[], "127.0.0.1", "127.0.0.1"), Ok(()));
+        }
+        // A private network on another card does not help the public one.
+        let two = cards(&[network, ("wlan0", "10.0.0.5/16")]);
+        assert_eq!(check(&two, &[], neighbour, v6), OTHER);
+        assert_eq!(check(&two, &[], "10.0.9.9", "10.0.0.5"), Ok(()));
+        // A wider prefix is the network of a provider.
+        let wide = cards(&[("eth0", "192.168.1.20/24"), ("eth0", "2001:db8::20/48")]);
+        assert_eq!(check(&wide, &[], "2001:db8:0:9::1", "2001:db8::20"), OTHER);
+    }
+
+    #[test]
+    fn two_cards_vlans_and_containers() {
+        let home = cards(&[
+            ("eth0", "192.168.1.20/24"),
+            ("eth0", "2001:db8:1:2::20/64"),
+            ("eth0.20", "192.168.20.1/24"),
+            ("wlan0", "192.168.9.20/24"),
+            ("wlan0", "2001:db8:1:9::20/64"),
+            ("docker0", "172.17.0.1/16"),
+        ]);
+        for peer in ["192.168.1.7", "192.168.20.7", "192.168.9.7"] {
+            assert_eq!(check(&home, &[], peer, "192.168.1.20"), Ok(()), "{peer}");
+        }
+        assert_eq!(check(&home, &[], "192.168.21.7", "192.168.1.20"), OTHER);
+        // A container, until the owner adds its network.
+        let (container, bridge) = ("172.17.0.2", "172.17.0.1");
+        assert_eq!(check(&home, &[], container, bridge), OTHER);
+        assert_eq!(check(&home, &["172.17.0.0/16"], container, bridge), Ok(()));
+        // A public sender only at the card that it is connected to.
+        let sender = "2001:db8:1:9::7";
+        assert_eq!(check(&home, &[], sender, "2001:db8:1:9::20"), Ok(()));
+        assert_eq!(check(&home, &[], sender, "2001:db8:1:2::20"), OTHER);
+    }
+
+    #[test]
+    fn tunnels_count_only_if_the_owner_adds_them() {
+        let home = cards(&[("wg0", "10.8.0.1/24"), ("wg0", "fd08::1/64")]);
+        assert_eq!(check(&home, &[], "10.8.0.7", "10.8.0.1"), OTHER);
+        assert_eq!(check(&home, &[], "fd08::7", "fd08::1"), OTHER);
+        let added = ["10.8.0.0/24", "192.168.50.0/24"];
+        assert_eq!(check(&home, &added, "10.8.0.7", "10.8.0.1"), Ok(()));
+        assert_eq!(check(&home, &added, "192.168.50.3", "10.8.0.1"), Ok(()));
+        assert_eq!(check(&home, &added, "10.9.0.7", "10.8.0.1"), OTHER);
+    }
+
+    #[test]
+    fn nothing_known_means_nobody_else() {
+        let unknown = Err(Refused::Unknown);
+        assert_eq!(check(&None, &[], "192.168.1.7", "192.168.1.20"), unknown);
+        assert_eq!(check(&None, &[], "127.0.0.1", "127.0.0.1"), Ok(()));
+        assert_eq!(
+            check(&cards(&[]), &[], "192.168.1.7", "192.168.1.20"),
+            OTHER
+        );
+        assert!(Network::new([0, 0, 0, 0].into(), 33).is_none());
+        // A route for everything is no neighbourhood.
+        let odd = cards(&[("eth0", "192.168.1.20/0")]);
+        assert_eq!(check(&odd, &[], "10.1.1.1", "192.168.1.20"), OTHER);
+    }
+}

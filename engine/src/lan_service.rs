@@ -5,6 +5,9 @@
 //! handle. Authenticate the operator and out-of-band handoff before calling it.
 
 mod accept;
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "connected in the next step")]
+mod home;
 mod http;
 mod identity;
 mod keepalive;
