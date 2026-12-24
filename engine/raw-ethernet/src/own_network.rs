@@ -7,8 +7,11 @@ use std::{ffi::c_int, io, os::fd::AsFd};
 /// connected to, and multicast groups, never a router. The kernel ignores the option for
 /// IPv6, so that is refused.
 ///
-/// By itself this only prevents mistakes: whoever has the socket can take it back with
-/// `setsockopt`. It is a limit for a process that may not make that call.
+/// "Directly" is what the routing table says: a route without a router, such as the default
+/// one of a link between two computers, counts too.
+///
+/// By itself this only prevents mistakes. It is a limit for a process that may call neither
+/// `setsockopt`, which takes it back, nor `sendmsg`, which can name a router for each packet.
 pub fn stay_in_own_network(socket: impl AsFd) -> io::Result<()> {
     // A second descriptor of the same socket.
     let fd = socket.as_fd().try_clone_to_owned()?;
