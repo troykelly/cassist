@@ -6,7 +6,8 @@
 //! the few calls that need it are here. It needs `CAP_NET_RAW`.
 //!
 //! Beside that, `netlink` hears from the kernel which interfaces, addresses and routes there
-//! are. It is here for the same reason, and needs no right.
+//! are, and `stay_in_own_network` keeps an ordinary socket away from routers. They are here for
+//! the same reason, and need no right.
 
 #![cfg(target_os = "linux")]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -21,7 +22,9 @@ use std::{
 };
 
 pub mod netlink;
+mod own_network;
 mod pass;
+pub use own_network::stay_in_own_network;
 pub use pass::{receive_descriptor, send_descriptor};
 
 pub type Mac = [u8; 6];

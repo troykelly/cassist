@@ -151,7 +151,7 @@ fn first(bytes: &[u8]) -> Option<(Message<'_>, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::Read,
@@ -207,11 +207,11 @@ mod tests {
     /// Many changes fill the sockets of the other tests too, which then miss their own.
     static CHANGES: Mutex<()> = Mutex::new(());
 
-    fn alone() -> MutexGuard<'static, ()> {
+    pub(crate) fn alone() -> MutexGuard<'static, ()> {
         CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn ip(lines: &str) {
+    pub(crate) fn ip(lines: &str) {
         let mut child = Command::new("ip")
             .args(["-batch", "-"])
             .stdin(Stdio::piped())
