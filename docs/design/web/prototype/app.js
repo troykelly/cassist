@@ -15,7 +15,7 @@ export const ui = { tab: q('tab', 'home'), show: q('show'), sel: q('sel'), first
 document.documentElement.dataset.theme = q('theme', matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 if (Q.has('dir')) document.documentElement.dir = q('dir');
 export const $ = (s, el = document) => el.querySelector(s);
-export const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+export const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 export const bdi = (s) => `<bdi>${esc(s)}</bdi>`;   // a name keeps its own direction and moves nothing beside it
 export const clock = (s) => `${s >= 3600 ? `${Math.floor(s / 3600)}:` : ''}${String(Math.floor(s / 60) % 60).padStart(s >= 3600 ? 2 : 1, '0')}:${String(s % 60).padStart(2, '0')}`;
 export const db = (g) => `${g > 0 ? '+' : g < 0 ? '−' : ''}${Math.abs(g / 10)} dB`;
