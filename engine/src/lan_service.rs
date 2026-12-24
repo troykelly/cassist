@@ -15,6 +15,8 @@ mod library;
 #[cfg(target_os = "linux")]
 mod pairing;
 mod places;
+#[cfg(all(test, target_os = "linux"))]
+mod places_tests;
 mod plain_http;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // The player needs Linux.
 mod player;

@@ -19,15 +19,15 @@ use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
 /// One synthetic player: its identity, address and pairing directory. They stay
 /// the same when the service restarts.
-struct Fixture {
+pub(in crate::lan_service) struct Fixture {
     path: PathBuf,
     listener: TcpListener,
-    leaf: CertificateDer<'static>,
+    pub(in crate::lan_service) leaf: CertificateDer<'static>,
     key: Vec<u8>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(in crate::lan_service) fn new() -> Self {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();
         let path = std::env::temp_dir().join(format!(
@@ -183,7 +183,7 @@ fn issue(service: &LocalService, acl: AccessList) -> PairingHandoff {
     service.issue_grant(Permission::Control, acl).unwrap()
 }
 
-fn player(service: &LocalService) -> PairingHandoff {
+pub(in crate::lan_service) fn player(service: &LocalService) -> PairingHandoff {
     issue(service, AccessList::for_local_player())
 }
 
@@ -193,7 +193,11 @@ fn narrow(service: &LocalService) -> PairingHandoff {
     issue(service, acl)
 }
 
-fn redeem_request(service: &LocalService, grant: &str, nonce: u8) -> String {
+pub(in crate::lan_service) fn redeem_request(
+    service: &LocalService,
+    grant: &str,
+    nonce: u8,
+) -> String {
     let nonce = URL_SAFE_NO_PAD.encode([nonce; 32]);
     let body = serde_json::json!({"grant": grant, "retryNonce": nonce}).to_string();
     format!(
@@ -227,7 +231,7 @@ fn get(service: &LocalService, path: &str, token: &str) -> u16 {
     status(&exchange(service, &request))
 }
 
-fn upgrade_request(service: &LocalService, token: &str) -> String {
+pub(in crate::lan_service) fn upgrade_request(service: &LocalService, token: &str) -> String {
     format!(
         "GET /v1/app HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
@@ -248,7 +252,7 @@ fn parts(error: &io::Error) -> &PairingShutdownError {
     error.get_ref().unwrap().downcast_ref().unwrap()
 }
 
-fn secret(grant: &PairingHandoff) -> String {
+pub(in crate::lan_service) fn secret(grant: &PairingHandoff) -> String {
     let envelope: Value = serde_json::from_slice(&grant.envelope).unwrap();
     envelope["grant"].as_str().unwrap().to_owned()
 }
@@ -882,14 +886,14 @@ async fn outcome_and_state(socket: &mut Socket, id: u32, state: &str) -> Value {
 }
 
 /// A real player with one file, and the runtime that belongs to it.
-struct RealPlayer {
+pub(in crate::lan_service) struct RealPlayer {
     fixture: crate::local_player::fixture::Fixture,
     runtime: tokio::runtime::Runtime,
     link: PlayerLink,
 }
 
 impl RealPlayer {
-    fn new() -> Self {
+    pub(in crate::lan_service) fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -905,7 +909,10 @@ impl RealPlayer {
     }
 
     /// As the process with the player does it.
-    fn start(&self, fixture: &Fixture) -> Result<LocalService, PairingStartError> {
+    pub(in crate::lan_service) fn start(
+        &self,
+        fixture: &Fixture,
+    ) -> Result<LocalService, PairingStartError> {
         LocalService::start_with_pairings(
             fixture.listener.try_clone().unwrap(),
             &format!("https://{}", fixture.address()),

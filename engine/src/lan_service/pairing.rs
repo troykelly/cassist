@@ -30,7 +30,7 @@ use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Redemptions that may wait for the disk at once. A disk that hangs keeps this
 /// many threads, and the connections stay free for everything else.
