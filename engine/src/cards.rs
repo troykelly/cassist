@@ -6,9 +6,10 @@
 //! engine; later in the service that opens all sockets.
 
 use cassist_raw_ethernet::netlink::{messages, Message, Netlink, Received};
+use nix::time::ClockId;
 use std::{
     collections::HashMap,
-    io,
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::fd::{AsFd, AsRawFd, RawFd},
     sync::Arc,
@@ -17,7 +18,7 @@ use std::{
 use tokio::{
     io::{unix::AsyncFd, Interest},
     sync::watch,
-    time::{sleep, sleep_until, timeout, Instant},
+    time::{sleep, timeout, timeout_at, Instant},
 };
 
 /// `None` until the first list could be read. After that the last one stays, also if reading
@@ -66,7 +67,8 @@ pub fn card_of(cards: &[Card], address: IpAddr) -> Option<&Card> {
     cards.iter().find(has)
 }
 
-/// Changes come in groups. An address that is gone and back at once must not look gone.
+/// Changes come in groups. An address that moves, for example to a new bridge, is away for up
+/// to 35 ms (measured), and must not look gone.
 const SETTLE: Duration = Duration::from_millis(100);
 /// A card that never comes to rest is not read more often.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -75,6 +77,9 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// After an error, longer each time.
 const RETRY: Duration = Duration::from_secs(1);
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
+
+/// Two clocks are never read at the same moment.
+const SLEPT: Duration = Duration::from_millis(100);
 
 /// More than that is no home, and no list for others to work with.
 const MOST_CARDS: usize = 64;
@@ -132,6 +137,12 @@ async fn follow(tell: &watch::Sender<Cards>, mut news: io::Result<News>) {
     }
 }
 
+/// How long this computer has slept so far: only one of the two clocks goes on meanwhile.
+fn asleep() -> Option<Duration> {
+    let read = |clock: ClockId| Some(Duration::from(clock.now().ok()?));
+    read(ClockId::CLOCK_BOOTTIME)?.checked_sub(read(ClockId::CLOCK_MONOTONIC)?)
+}
+
 struct Socket(Netlink);
 
 impl AsRawFd for Socket {
@@ -165,6 +176,7 @@ impl News {
     }
 
     async fn follow(&mut self, tell: &watch::Sender<Cards>) -> io::Result<()> {
+        let mut slept = asleep();
         loop {
             let begin = Instant::now();
             if !self.reader.is_asking() && self.reader.is_old {
@@ -182,11 +194,37 @@ impl News {
             }
             while !self.reader.is_old {
                 self.socket.readable().await?.clear_ready();
+                // Nothing wakes this up only because the computer woke up. But then the kernel
+                // tells much, also what is not new otherwise.
+                if let (Some(now), Some(before)) = (asleep(), slept) {
+                    if now > before + SLEPT {
+                        self.reader.lose();
+                    }
+                    slept = Some(now);
+                }
                 self.take()?;
             }
-            sleep(SETTLE).await;
-            sleep_until(begin + PAUSE).await;
+            self.calm(begin + PAUSE).await?;
         }
+    }
+
+    /// Waits until nothing new has come for a moment, and at least until `earliest`. But not for
+    /// ever: a card that never comes to rest is read all the same.
+    async fn calm(&mut self, earliest: Instant) -> io::Result<()> {
+        let latest = Instant::now() + PAUSE;
+        let mut calm = Instant::now() + SETTLE;
+        while let Ok(ready) =
+            timeout_at(calm.max(earliest).min(latest), self.socket.readable()).await
+        {
+            ready?.clear_ready();
+            self.reader.is_old = false;
+            self.take()?;
+            if self.reader.is_old {
+                calm = Instant::now() + SETTLE;
+            }
+            self.reader.is_old = true;
+        }
+        Ok(())
     }
 
     fn ask(&mut self) -> io::Result<()> {
@@ -263,6 +301,7 @@ struct Reader {
     /// an address that comes back after it was forgotten here.
     stamp: u64,
     cards: HashMap<u32, (Link, u64)>,
+    modems: HashMap<u32, (String, bool)>,
     owns: HashMap<(u32, IpAddr), (Own, u64)>,
 }
 
@@ -280,6 +319,8 @@ struct Link {
     is_on: bool,
     /// How often its link came up.
     ups: u32,
+    /// Leads to a mobile network, though it can call itself Ethernet.
+    is_modem: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,6 +396,10 @@ impl Reader {
 
     fn answer(&mut self, message: &Message<'_>) -> io::Result<Next> {
         let body = message.body;
+        // An answer that broke off ends with an error number.
+        if message.kind == DONE && number::<4>(body, 0).is_some_and(|code| code != [0; 4]) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         match (message.kind, self.asked) {
             (NEW_LINK, Some(GET_LINK)) => self.links.extend(link(body)),
             (NEW_ADDRESS, Some(GET_ADDRESS)) => self.addresses.extend(own(body)),
@@ -395,7 +440,13 @@ impl Reader {
     /// Whether anything is new.
     fn see_link(&mut self, link: Link) -> bool {
         let before = self.cards.get(&link.index);
-        if before.is_some_and(|(before, _)| *before == link) {
+        let is_known = |before: &Link| {
+            let mut link = link.clone();
+            // Only a whole list knows it.
+            link.is_modem = before.is_modem;
+            *before == link
+        };
+        if before.is_some_and(|(before, _)| is_known(before)) {
             return false;
         }
         let up = match before {
@@ -429,6 +480,20 @@ impl Reader {
     fn list(&mut self) -> io::Result<Vec<Card>> {
         let mut links = std::mem::take(&mut self.links);
         links.sort_unstable_by_key(|link| link.index);
+        for link in &mut links {
+            // Only for those that nothing else speaks against, and once for each.
+            if link.is_ethernet && link.kind.is_empty() {
+                let known = self
+                    .modems
+                    .get(&link.index)
+                    .filter(|(name, _)| *name == link.name);
+                link.is_modem = known.map_or_else(|| is_modem(&link.name), |(_, is)| *is);
+                self.modems
+                    .insert(link.index, (link.name.clone(), link.is_modem));
+            }
+        }
+        self.modems
+            .retain(|index, _| links.iter().any(|link| link.index == *index));
         for link in &links {
             self.see_link(link.clone());
         }
@@ -502,11 +567,34 @@ impl Reader {
     }
 }
 
+/// Netlink does not tell this. If it cannot be read, the card is taken for an ordinary one:
+/// most are, and otherwise its owner would be locked out.
+fn is_modem(name: &str) -> bool {
+    // The kernel allows neither in a name. Checked, since it becomes a path.
+    if name.is_empty() || name.starts_with('.') || name.contains('/') {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/sys/class/net/{name}/uevent")) {
+        Ok(text) => is_wwan(&text),
+        Err(error) => {
+            // Once for each card. Not `eprintln`, which panics if nobody takes it.
+            let text =
+                format!("cannot tell whether {name:?} is a modem, taking it as none: {error}");
+            let _ = writeln!(io::stderr(), "cassist: network card: {text}");
+            false
+        }
+    }
+}
+
+fn is_wwan(uevent: &str) -> bool {
+    uevent.lines().any(|line| line == "DEVTYPE=wwan")
+}
+
 /// By the kernel's kind: tunnels can call themselves Ethernet too. What is not known is not
 /// local.
 fn is_local(link: &Link, links: &[Link], depth: u8) -> bool {
     // Cards can stand on each other, but not for ever.
-    if !link.is_ethernet || depth > 4 {
+    if !link.is_ethernet || link.is_modem || depth > 4 {
         return false;
     }
     let is = |other: &Link| is_local(other, links, depth + 1);
@@ -572,6 +660,7 @@ fn link(body: &[u8]) -> Option<Link> {
         above: None,
         is_on: u32::from_ne_bytes(number(body, 8)?) & 1 != 0,
         ups: 0,
+        is_modem: false,
     };
     let mut is_elsewhere = false;
     for (kind, value) in parts(body.get(16..)?) {

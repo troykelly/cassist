@@ -268,6 +268,8 @@ fn only_a_real_card_or_something_on_one_is_local() {
             is(30, "bridge", 0, 31),
             is(31, "bridge", 0, 30),
             is(32, "ipvlan", 1, 0),
+            is(33, "vxlan", 1, 0),
+            is(34, "geneve", 1, 0),
         ]
         .iter()
         .map(|is| a_link(is, true))
@@ -284,6 +286,31 @@ fn only_a_real_card_or_something_on_one_is_local() {
     for card in world.list() {
         assert_eq!(card.local, card.index < 20, "{card:?}");
     }
+}
+
+#[test]
+fn a_modem_is_not_at_home() {
+    assert!(is_wwan("DEVTYPE=wwan\nINTERFACE=wwan0\nIFINDEX=3\n"));
+    for text in [
+        "",
+        "INTERFACE=eth0\nIFINDEX=3\n",
+        "DEVTYPE=wlan\n",
+        "INTERFACE=DEVTYPE=wwan\n",
+    ] {
+        assert!(!is_wwan(text), "{text}");
+    }
+    for name in ["", ".", "..", "../lo", "lo/x", "no-such-card"] {
+        assert!(!is_modem(name), "{name}");
+    }
+    let mut world = home();
+    let first = world.list();
+    // It is asked for once, and stays known until the card is another one.
+    world.reader.modems.insert(3, ("card3".to_owned(), true));
+    let second = world.list();
+    assert!(first[0].local && !second[0].local);
+    assert_eq!(first[0].up, second[0].up);
+    world.change(NEW_LINK, &a_link(&REAL, true));
+    assert!(!world.reader.is_old);
 }
 
 #[test]
@@ -425,6 +452,9 @@ fn wrong_messages_neither_panic_nor_go_on_for_ever() {
     let mut world = home();
     world.reader.ask();
     assert!(world.say(ERROR, 0, &[0xff; 20]).is_err());
+    // An answer that broke off is no list.
+    world.reader.ask();
+    assert!(world.say(DONE, PART, &(-90_i32).to_ne_bytes()).is_err());
 }
 
 fn ip_tool(lines: &str) {
@@ -484,17 +514,51 @@ async fn the_kernel_tells_every_change() {
     let quiet = timeout(Duration::from_millis(1500), cards.changed()).await;
     assert!(quiet.is_err(), "{:?}", cards.borrow());
 
-    // Gone and back at once, as when an address is renewed. No list in between lacks it. The
-    // two changes are two commands, so that a reader in a hurry could see the state between.
-    for _ in 0..5 {
+    // As when the address moves to a new bridge: something else changes first, then the address
+    // is gone for a moment (up to 35 ms were measured), then it is back. No list lacks it. One
+    // program does all, so that starting others takes no time; a slow moment does not count.
+    let mut fair = 0;
+    for round in 0..20 {
         sleep(PAUSE).await;
-        ip_tool("addr del 198.51.100.1/24 dev cards-a\n");
-        ip_tool("addr add 198.51.100.1/24 dev cards-a\n");
+        let mut child = Command::new("ip")
+            .args(["-batch", "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let first = [("addr add 203.0.113.50/24 dev cards-a\n", 80), ("", 0)];
+        let begin = Instant::now();
+        for (line, wait) in [
+            // Every other time the address itself is the first to change.
+            first[round % 2],
+            ("addr del 198.51.100.1/24 dev cards-a\n", 40),
+            ("addr add 198.51.100.1/24 dev cards-a\n", 0),
+        ] {
+            input.write_all(line.as_bytes()).unwrap();
+            sleep(Duration::from_millis(wait)).await;
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let is_fair = begin.elapsed() < Duration::from_millis(160);
         let told = timeout(Duration::from_secs(5), cards.changed()).await;
         told.unwrap().unwrap();
         let list = cards.borrow_and_update().clone().unwrap();
-        assert!(card_of(&list, own).is_some(), "it looked gone");
+        if is_fair {
+            fair += 1;
+            assert!(card_of(&list, own).is_some(), "it looked gone");
+        }
+        if round % 2 == 0 {
+            sleep(PAUSE).await;
+            ip_tool("addr del 203.0.113.50/24 dev cards-a\n");
+            sleep(PAUSE).await;
+            cards.borrow_and_update();
+        }
+        if fair == 4 {
+            break;
+        }
     }
+    assert_eq!(fair, 4, "this computer is too busy to tell");
+    sleep(PAUSE * 2).await;
     let after = cards.borrow_and_update().clone().unwrap();
     let again = card_of(&after, own).unwrap();
     assert_ne!(again.addresses[0].up, up);
