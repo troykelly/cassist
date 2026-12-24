@@ -228,6 +228,13 @@ class Microphone(unittest.TestCase):
         self.assertGreater(result['not_heard'][1], 4)
         self.assertNotEqual(result['limits']['never'], 'kept')
 
+    def test_a_quiet_second_speaker_under_the_first_one_gets_no_proof(self):
+        # Only its echo is in place, in the first part or just before the stop.
+        for name, way, times in (('early', lambda number: 0.15 if number < 50 else 100, (0, 53.5)),
+                                 ('late', lambda number: 100 if number < 56 else 0.15, (58, 70))):
+            with self.subTest(name):
+                self.refuse(room(90, way, levels=(0.3, 0.12), echoes=((), ((99.85, 2, *times),))))
+
     def test_a_fan_that_starts_costs_no_proof(self):
         sound = room(90, lambda _: 100.4)
         generator = random.Random(9)
@@ -255,6 +262,43 @@ class Microphone(unittest.TestCase):
         # Its own echo is 7 times louder, 9 ms later. That must not be taken for the speaker.
         sound = room(68, lambda _: 91, levels=(0.3, 0.05), echoes=((), ((9, 7),)))
         self.refuse(sound)
+
+    def test_the_first_speaker_is_compared_without_the_noise_and_within_its_limits(self):
+        tones = len(microphone.TONES)
+
+        def rows(level, noise=0.0):
+            return [([level + noise] * tones, [noise] * tones)] * 9
+
+        after = microphone.middle(rows(100.0))
+        for level, noise, is_alone in ((100, 0, True), (100, 400, True), (140, 0, True),
+                                       (160, 0, False), (60, 0, False)):
+            self.assertEqual(microphone.is_alone(rows(level, noise), after), is_alone, (level, noise))
+        # One frequency is enough, wherever the two chirps lie.
+        row, hiss = rows(100.0)[0]
+        self.assertFalse(microphone.is_alone([([200.0, *row[1:]], hiss)] * 9, after))
+
+    def test_only_what_the_first_speaker_never_made_counts_as_vanished(self):
+        wide = len(microphone.WIDE)
+
+        def around(**heard):
+            piece = [20.0] * wide
+            for ms, level in {'first': (0, 10000), **heard}.values():
+                piece[ms * RATE // 1000 - microphone.WIDE.start] = float(level)
+            return microphone.Around([piece] * 5)
+
+        alone, most = around(), [0.0] * wide
+        both = around(second=(100, 6000), echo=(30, 1000))
+
+        def proves(after, most=most):
+            return microphone.is_second_speaker(alone, most, both, after, 100 * RATE // 1000, 0.6)
+
+        # The echo at 30 ms is gone too. Only if the first one made it before, that says nothing.
+        self.assertFalse(proves(around()))
+        known = list(most)
+        for at in range(31 * RATE // 1000 - 100, 31 * RATE // 1000):
+            known[at - microphone.WIDE.start] = 0.1
+        self.assertTrue(proves(around(), known))
+        self.assertFalse(proves(around(left=(100, 1500)), known), 'only turned down')
 
     def test_nonsense_in_the_options_is_refused(self):
         heard = [(number, 48000 * number, 48000 * number + 4800) for number in range(30)]
