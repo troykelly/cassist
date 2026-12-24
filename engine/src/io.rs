@@ -4,8 +4,8 @@
 //! The engine is a router. Inputs and outputs exist on their own, and routes lead from any
 //! input to any outputs, or nowhere. Each input and each output counts its own frames, in
 //! its own format and at its own speed; the core keeps how they belong together. All times
-//! here are nanoseconds of `CLOCK_MONOTONIC` on this computer, as in
-//! [`crate::broadcast_clock`]. Whoever has another clock converts it.
+//! here are [`RawTime`]: `CLOCK_MONOTONIC_RAW` of this computer, which no time
+//! service bends. Whoever has another clock converts it.
 //!
 //! Each has two sides. [`Input`] and [`Output`] belong to the renderer alone. **There,
 //! nothing waits,** and nothing takes a lock that any other thread takes: network, files and
@@ -14,12 +14,15 @@
 
 mod kinds;
 mod registry;
+mod time;
 
 pub use registry::{InputKind, Opened, OutputKind, Registry};
+pub use time::RawTime;
 
 use crate::broadcast_clock::Domain;
 use serde_json::Value;
 use std::{
+    net::IpAddr,
     num::{NonZeroU16, NonZeroU32},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -134,7 +137,7 @@ pub enum SamplesMut<'a> {
 /// When something was, as well as it is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Moment {
-    pub ns: u64,
+    pub at: RawTime,
     /// The true time is at most so far away.
     pub error_ns: u64,
 }
@@ -206,9 +209,9 @@ pub struct Line {
     /// The number of a frame of this output. It only grows, over all lines.
     pub first: u64,
     /// When that frame is to be heard. A correction by the owner is in it already.
-    pub due_ns: u64,
+    pub due: RawTime,
     /// The same moment, exactly, in the time of the shared clock, if the output has such a
-    /// one. Count on from here for the time stamps in packets: `due_ns` follows a
+    /// one. Count on from here for the time stamps in packets: `due` follows a
     /// measurement and wobbles. Always `None` with [`Clock::Media`]: that output takes its
     /// time stamps from its stream.
     pub reference_ns: Option<u64>,
@@ -223,7 +226,7 @@ pub struct Block<'a> {
     /// nothing with AES3.
     pub first: u64,
     /// When the first frame is to be heard, as well as it is known now.
-    pub due_ns: u64,
+    pub due: RawTime,
     pub samples: Samples<'a>,
 }
 
@@ -303,7 +306,7 @@ pub enum Fact {
     /// reason), `first_sound` (`value` in milliseconds since it was opened), or a `state`,
     /// `volume` or `rate` as the device says it.
     Event {
-        at_ns: u64,
+        at: RawTime,
         word: Reason,
         /// As in [`Listener::id`], if it concerns only one.
         listener: Option<u64>,
@@ -315,6 +318,34 @@ pub enum Fact {
 /// Most events that a kind keeps until they are fetched. After that the oldest goes, and
 /// counts as `events_dropped`.
 pub const MAX_EVENTS: usize = 64;
+
+/// Somebody who sends to an input, or tries to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Sender {
+    pub address: IpAddr,
+    /// This one is heard now.
+    pub is_heard: bool,
+    /// The owner has allowed it, or the settings name it.
+    pub is_known: bool,
+    /// How long ago it last sent something.
+    pub last_ms: u64,
+}
+
+/// Without the address, which must not get into a log.
+impl std::fmt::Debug for Sender {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            is_heard,
+            is_known,
+            last_ms,
+            ..
+        } = self;
+        write!(
+            formatter,
+            "Sender {{ is_heard: {is_heard}, is_known: {is_known}, last_ms: {last_ms}, .. }}"
+        )
+    }
+}
 
 /// The side for everybody but the renderer: the API, and whatever shows a state. May take a
 /// lock for a moment, but only `apply` may wait.
@@ -337,6 +368,9 @@ pub trait Control: Send + Sync {
     fn report(&self, _each: &mut dyn FnMut(Fact)) -> bool {
         false
     }
+    /// For an input that takes sound from the network: at most 4 that have sent to it lately.
+    /// Only for clients that may change the setup, and never in reports or logs.
+    fn senders(&self, _each: &mut dyn FnMut(Sender)) {}
     /// The next thing that somebody did at the other end, once. Only the core calls this.
     fn command(&self) -> Option<Command> {
         None
