@@ -212,7 +212,8 @@ impl From<Refusal> for Answer {
                 "503 Service Unavailable",
                 "unavailable",
                 "The engine cannot answer now.",
-                "Try again later.",
+                "For a change: ask with the same requestId what became of it. Otherwise try again \
+                 later.",
             ),
         };
         let later = matches!(refusal, Refusal::TooMany | Refusal::Unavailable);
