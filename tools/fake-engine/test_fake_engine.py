@@ -605,6 +605,8 @@ class Rules(unittest.TestCase):
     # A step up never jumps
 
     def volume(self, id, percent, **more):
+        if 'from' in more and 'expect' not in more:  # As a client does it: a step up says both.
+            more['expect'] = {one: self.state()['outputs'][one]['revision'] for one in more['from']}
         return self.ask('output', {'id': id, 'percent': percent, **more})
 
     def volumes(self, *ids):
@@ -634,6 +636,12 @@ class Rules(unittest.TestCase):
         self.engine.meanwhile = [{'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 10}]  # News that a held slider does not show.
         self.assertEqual(self.volume('out-kitchen', 75, **{'from': {'out-kitchen': 70}})['code'], 'stale')
         self.assertEqual(self.volumes('out-kitchen'), [10])
+
+    def test_a_step_down_that_somebody_undercut(self):
+        self.volume('out-kitchen', 80)
+        self.engine.meanwhile = [{'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 10}]
+        told = self.volume('out-kitchen', 60, onlyDown=True)
+        self.assertEqual(told, {'changed': False, 'volumes': {'out-kitchen': 10}}, 'quieter than asked: a client goes on from 10')
 
     def test_one_room_of_a_group_was_turned_down(self):
         group = self.two(40, 20)
@@ -692,12 +700,12 @@ class Rules(unittest.TestCase):
     def test_louder_only_for_what_was_seen(self):
         self.ask('output', {'id': 'out-kitchen', 'percent': 40})
         seen = {'out-kitchen': self.state()['outputs']['out-kitchen']['revision']}
-        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 45, 'expect': seen}))
-        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 50, 'expect': seen}), 'all steps of one movement have the same')
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 45, 'expect': seen, 'from': {'out-kitchen': 40}}))
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 50, 'expect': seen, 'from': {'out-kitchen': 45}}), 'all steps of one movement have the same')
         self.engine.meanwhile = [{'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}]
-        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 60, 'expect': seen})['code'], 'stale')
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 60, 'expect': seen, 'from': {'out-kitchen': 50}})['code'], 'stale')
         self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 50)
-        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 30, 'expect': seen}), 'nobody gets louder')
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 30, 'expect': seen, 'from': {'out-kitchen': 50}}), 'nobody gets louder')
 
     def test_a_stop_names_the_rooms_that_are_silent_now(self):
         player, _ = self.made()
