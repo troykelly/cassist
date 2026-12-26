@@ -564,12 +564,16 @@
     {"note": "Nothing", "body": {"notices": []}},
     {"note": "Somebody opens too many connections", "body": {"notices": [{"id": "n-3", "kind": "flooded", "time": 1798000000000, "address": "192.0.2.66"}, {"id": "n-4", "kind": "flooded", "time": 1798000000000}]}},
     {"note": "A browser moved to the name of the owner", "body": {"notices": [{"id": "n-5", "kind": "browser_moved", "time": 1798000000000, "pairing": "p-3"}]}},
+    {"note": "Nobody gets in over two network cards", "body": {"notices": [{"id": "n-6", "kind": "network_card_unclear", "time": 1798000000000, "cards": ["eth1", "eth2"]}]}},
+    {"note": "Only the computer itself gets in, and no card can be named", "body": {"notices": [{"id": "n-7", "kind": "home_network_unknown", "time": 1798000000000, "cards": []}]}},
     {"note": "An update did not work", "body": {"notices": [{"id": "0123456789abcdef0123456789abcdef", "kind": "update_went_back", "time": 1798000000000, "from": "26.1.1", "to": "26.1.0", "cause": "crashed"}]}},
     {"note": "It restarted too often", "body": {"notices": [{"id": "0123456789abcdef0123456789abcdef", "kind": "update_went_back", "time": 1798000000000, "from": "26.1.1", "to": "26.1.0", "cause": "restarts"}]}},
     {"note": "A cause and a kind that nobody knows yet are no fault", "body": {"notices": [{"id": "0123456789abcdef0123456789abcdef", "kind": "update_went_back", "time": 1798000000000, "from": "26.1.1", "to": "26.1.0", "cause": "synthetic_cause"}, {"id": "n-9", "kind": "synthetic_kind", "time": 1798000000000}]}}
    ],
    "invalid": [
-    {"note": "When it was noticed is always said", "rule": "schema", "body": {"notices": [{"id": "n-1", "kind": "restored"}]}}
+    {"note": "When it was noticed is always said", "rule": "schema", "body": {"notices": [{"id": "n-1", "kind": "restored"}]}},
+    {"note": "The names are a list, not a sentence", "rule": "schema", "body": {"notices": [{"id": "n-6", "kind": "network_card_unclear", "time": 1798000000000, "cards": "eth1 and eth2"}]}},
+    {"note": "A name has no sign that turns the text round", "rule": "schema", "body": {"notices": [{"id": "n-6", "kind": "network_card_unclear", "time": 1798000000000, "cards": ["eth1\u202e"]}]}}
    ]
   }
  },

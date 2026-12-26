@@ -1331,6 +1331,17 @@ later engine breaks no older app.
   computer itself, as those behind a proxy do. **It can be forged,** and a client says so. It goes
   by itself 10 minutes after the last refused connection and after a restart. `setupAt` changes only
   when it begins and ends. No address stands in `health`, `state` or `log`.
+- `home_network_unknown`, `network_card_unclear`: Cassist listens on all addresses, but cannot tell
+  who is at home, so it lets devices in only where it can. The first: it does not know the home
+  network, and only the computer that it runs on gets in. The second: nobody gets in over the
+  network cards in `cards`; over the others they do. At most one of the two at a time, and the first
+  one wins.
+  - `cards` has the names of those cards, 0 to 64 plain texts from the system, such as `eth1`. A
+    client shows them only as text. If the list is empty, it names none.
+  - It comes and goes by itself; `setupAt` changes then, and when `cards` changes. Nobody confirms
+    it: `confirm_notice` answers `changed: false`, and it stays.
+  - With `home_network_unknown`, a device on another computer loses its connection after 30 seconds.
+    So mostly only a browser on the computer itself sees this notice.
 - `update_went_back`: an update did not work, and Cassist went back `to` the version before by
   itself. `from` is the one that failed. `cause`: `crashed`, `not_ready` or `restarts` ("Cassist
   restarted too often after the update"). It is an open word; for one that it does not know, a
