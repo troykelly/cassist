@@ -726,7 +726,8 @@ A `401` can be untrue for a while: if the clock of the computer Cassist runs on 
 ahead for a night, the pairings end. **From the version with the clock repair on, they come
 back once the clock is right again. An engine before that soon saves that they ended, and
 then they stay ended:** a try after such a `401` cannot succeed any more, and the device
-has to be paired again. In both cases a client keeps the credential, says that access has ended, and may try the same one again:
+has to be paired again. In both cases a client keeps the credential, says that access
+has ended, and may try the same one again:
 
 - **By itself** one hour after the last try, plus a random 0 to 50%, and only for 14 days
   after the first of these answers. A longer `Retry-After` counts more. The client stores
