@@ -639,7 +639,7 @@ class Engine(lines.Setup, listing.Listing):
             wishes = self._wishes(changes)
             ask, keep = asked['ask'] or age > AGE_MS and any(kind != 'quiet' for kind, _ in wishes), asked['requestId'] and not body.get('check')
             content, now = json.dumps([operation, body], sort_keys=True), self.clock()
-            wished = now - age / 1000
+            wished, self.wish_age = now - age / 1000, age
             line = line and (line[0], line[1] - told)
             if keep:
                 if asked['engineInstance'] != self.instance:
@@ -709,6 +709,8 @@ class Engine(lines.Setup, listing.Listing):
                 mute = change.get('mute', False if action == 'fade' and 'gain' in change else None)  # A fade to a gain is heard.
                 values = {(name, route['id']) for route in ends for name, one in (('gain', change.get('gain')), ('mute', mute)) if one is not None}
                 louder = mute is False or any(route['gain'] < change.get('gain', -900) for route in ends)
+            if action == 'sleep' and change['afterMs'] is not None:
+                wishes.append(('add', {change['input']}))  # Whoever did something with this player since is awake.
             if values:
                 wishes.append(('value' if louder else 'quiet', values))
             if action in ('enqueue', 'moveQueued'):

@@ -54,6 +54,8 @@ class Listing:
         if one.get('_book') and one.get('_jumped') and one['player']['track']:
             self._keep(one, self._position(one))
         entry = one['_list'][at]
+        if at < one['_at'] or one['_over']:
+            one['_revision'] = self._number('q')  # What was played is there again.
         one.update(_at=at, _over=False, _files=[], _book=entry['book'], _back=None, _anchor=None)
         if not entry['book']:
             return self._begin(one, at)
@@ -75,6 +77,7 @@ class Listing:
             if repeat == 'off' or alone and (one['_book'] or not natural):  # `next` on a single file always stops, also if it repeats.
                 self._stop(one)
                 one['_over'] = True
+                self._changed_list(one)
                 return
             at = 0
         if at < 0:
@@ -110,17 +113,19 @@ class Listing:
         one['player']['queue'] = {'position': min(position, length), 'length': length, 'truncated': False, 'item': one['_list'][min(one['_at'], len(one['_list']) - 1)]['item'], 'revision': one['_revision']}
 
     def _shuffle(self, one, on):
-        """The present one becomes the first, and all others follow. Without shuffle, everything is in its own order again."""
+        """What is begun stays in front, and all others follow. Without shuffle, everything is in its own order again."""
         if not one['_list']:
             return
-        here = one['_list'][min(one['_at'], len(one['_list']) - 1)]
+        at = min(one['_at'], len(one['_list']) - 1)
+        front = one['_list'][at:max(self._begun(one), at + 1)]
+        others = [entry for entry in one['_list'] if entry not in front]
         if on:
-            others = [entry for entry in one['_list'] if entry is not here]
             random.shuffle(others)
-            one['_list'] = [here, *others]
+            one['_at'] = 0
         else:
-            one['_list'].sort(key=lambda entry: entry['order'])
-        one['_at'] = one['_list'].index(here)
+            others.sort(key=lambda entry: entry['order'])
+            one['_at'] = sum(entry['order'] < front[0]['order'] for entry in others)
+        one['_list'] = [*others[:one['_at']], *front, *others[one['_at']:]]
         self._changed_list(one)
 
     # Sleep
@@ -152,25 +157,28 @@ class Listing:
         start = 0
         if 'cursor' in body:
             revision, _, place = body['cursor'].partition('.')
-            if revision != one['_revision'] or not place.isascii() or not place.isdigit():
+            if revision != one['_revision'] or not place:
                 self.refuse('cursor_expired', 'cursor')
-            start = int(place)
-        begun, rest = self._begun(one), [] if one['_over'] else one['_list'][one['_at']:]
+            start = next((number for number, entry in enumerate(one['_list']) if entry['item'] == place), 0)
+        start = max(start, one['_at'])  # A title may have begun since the page before.
+        begun, rest = self._begun(one), [] if one['_over'] else one['_list'][start:]
         items = [{'item': entry['item'], 'title': entry['song'][2], 'kind': 'book' if entry['book'] else 'track',
-                  **({'begun': True} if one['_at'] + start + place < begun else {}), **({'artist': AUTHORS[entry['book']]} if entry['book'] else {} if entry['song'][0] == 'url' else {'durationMs': self.LENGTH_MS})}
-                 for place, entry in enumerate(rest[start:start + PAGE])]
-        return {'input': one['id'], 'revision': one['_revision'], 'items': items, **({'nextCursor': f"{one['_revision']}.{start + PAGE}"} if start + PAGE < len(rest) else {})}
+                  **({'begun': True} if start + place < begun else {}), **({'artist': AUTHORS[entry['book']]} if entry['book'] else {} if entry['song'][0] == 'url' else {'durationMs': self.LENGTH_MS})}
+                 for place, entry in enumerate(rest[:PAGE])]
+        return {'input': one['id'], 'revision': one['_revision'], 'items': items, **({'nextCursor': f"{one['_revision']}.{rest[PAGE]['item']}"} if PAGE < len(rest) else {})}
 
     def do_search(self, body, client, name):
         """Waits without the lock. A new search of the same client ends its old one."""
         text, now = plain(body['text']), time.monotonic()
+        if not text:
+            self.refuse('invalid_request', 'text')
         source, mine = body.get('source'), self.searches.get(client)
         if source not in (None, FOLDERS[0], SERVER[0]):
             self.refuse('not_found', 'source', source)
         if not source or not mine or mine['text'] != text:
-            mine = self.searches[client] = {'text': text, 'ready': now + self.search_slow}
+            mine = self.searches[client] = {'text': text, 'ready': now + self.search_slow, 'ticket': object()}
             self.lock.notify_all()
-        ticket = mine['ticket'] = object()
+        ticket = mine['ticket']
         end = now + (4 if source == SERVER[0] else 0 if source else 1)
         while source != FOLDERS[0] and time.monotonic() < min(end, mine['ready']):
             self.lock.wait(min(end, mine['ready']) - time.monotonic())
@@ -227,14 +235,14 @@ class Changes:
         else:
             one = self.listed(change)
         new, at = self.engine.entries(source, self.source(source)), change['at']
-        if len(one['_list']) + len(new) > MOST:
+        if (0 if one['_over'] else len(one['_list']) - one['_at']) + len(new) > MOST:
             self.engine.refuse('queue_full', 'source', source['id'])
+        if (old := len(one['_list']) + len(new) - MOST) > 0:  # What was played longest ago is forgotten.
+            one['_list'], one['_at'] = one['_list'][old:], max(0, one['_at'] - old)
         silent = one['state'] in ('stopped', 'failed')
         empty = silent and (one['_over'] or not one['_list'])
         begun = self.engine._begun(one)
         place = one['_at'] + (not silent) if at == 'now' and not empty else begun if at == 'next' else len(one['_list'])
-        if at == 'now' and not silent and place < begun:
-            pass  # What was prepared to follow is played after it.
         one['_list'][place:place] = new
         if not one['player']['modes']['shuffle']:
             for number, entry in enumerate(one['_list']):
@@ -320,4 +328,4 @@ class Changes:
         elif one['state'] not in ('playing', 'starting'):
             self.engine.refuse('not_active', 'action', one['id'])
         else:
-            one['player']['sleep'] = {'until': self.engine.clock() + after / 1000}
+            one['player']['sleep'] = {'until': self.engine.clock() + (after - self.engine.wish_age) / 1000}

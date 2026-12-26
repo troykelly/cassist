@@ -1324,6 +1324,77 @@ class Lists(Rules):
         self.do('shuffle', on=False)
         self.assertEqual(self.titles(), ['2 Harbor notes', '3 Quiet orbit'])
 
+    def test_a_list_that_grows_again_has_a_new_revision(self):
+        self.now += 1
+        seen = [self.list()['revision']]
+        for action, count in (('next', 2), ('previous', 3), ('next', 2), ('next', 1)):
+            self.do(action)
+            seen.append(self.list()['revision'])
+            self.assertEqual(len(self.titles()), count)
+        self.assertEqual((seen[0] == seen[1], seen[1] == seen[2], seen[2] == seen[3] == seen[4]), (True, False, True))
+        self.do('repeat', mode='all')
+        self.do('next')
+        self.assertEqual((len(self.titles()), self.list()['revision'] in seen), (3, False))
+        self.do('repeat', mode='off')
+        last = self.list()['revision']
+        for _ in range(3):
+            self.do('next')
+        self.assertEqual((self.titles(), self.list()['revision'] == last, self.one()['player']['queue']['revision'] == last), ([], False, False))
+        self.do('play')
+        self.assertEqual(len(self.titles()), 3)
+
+    def test_shuffle_leaves_what_is_prepared(self):
+        for _ in range(5):
+            self.add('tide')
+        self.do('next')
+        self.now += 175
+        first, second = self.list()['items'][:2]
+        self.assertTrue(second['begun'])
+        self.do('shuffle', on=True)
+        self.assertEqual(self.list()['items'][:2], [first, second])
+        self.assertEqual([one.get('begun', False) for one in self.list()['items'][2:]], [False] * 16)  # Also what was played before.
+        self.do('shuffle', on=False)
+        self.assertEqual((self.list()['items'][:2], len(self.titles())), ([first, second], 17))
+
+    def test_a_title_begins_between_two_pages(self):
+        for _ in range(30):
+            self.add('tide')
+        all_ = [one['item'] for one in self.list()['items']]
+        first = self.list()
+        self.now += 181
+        self.one()
+        second = self.ask('queue', {'input': 'in-1', 'cursor': first['nextCursor']})
+        self.assertEqual(len(all_ + [one['item'] for one in second['items']]), 93)
+        self.assertEqual(len(set(all_ + [one['item'] for one in second['items']])), 93)
+
+    def test_next_in_a_stopped_player_is_the_very_first(self):
+        self.do('next')
+        self.do('stop')
+        self.add('n1', 'next')
+        self.assertEqual(self.titles(), ['1 First signal', '2 Harbor notes', '3 Quiet orbit'])
+        self.do('play')
+        self.assertEqual(self.one()['player']['track']['title'], '1 First signal')
+
+    def test_what_was_played_does_not_fill_the_list(self):
+        for _ in range(340):
+            self.add('tide')
+        for _ in range(5):
+            self.do('next')
+        self.assertNotIn('code', self.add('night'))
+        self.assertNotIn('code', self.add('tide'))
+        self.assertEqual(self.one()['player']['queue']['length'], 1024)
+        self.assertEqual(self.one()['player']['track']['title'], '3 Quiet orbit')
+
+    def test_a_late_timer_does_not_beat_somebody_who_is_awake(self):
+        late = {'requestId': 'r1', 'engineInstance': self.engine.instance, 'ageMs': 5000}
+        self.now += 60
+        for action in ('pause', 'resume'):
+            self.ask('transport', {'input': 'in-1', 'action': action}, client='client-2')
+        self.assertEqual(self.do('sleep', afterMs=60_000, **late)['code'], 'newer_command')
+        self.now += 60
+        self.assertNotIn('code', self.do('sleep', afterMs=60_000, **{**late, 'requestId': 'r2', 'ageMs': 8000}))
+        self.assertEqual(self.one()['player']['sleep'], {'leftMs': 52_000})
+
     def test_stop_keeps_the_list_and_a_restart_does_not(self):
         self.do('next')
         self.do('stop')
@@ -1471,6 +1542,14 @@ class Lists(Rules):
         self.assertEqual((first['src-folders']['state'], first['src-server']['state']), ('done', 'searching'))
         self.assertEqual(self.search('synthetic', source='src-server')['src-server']['state'], 'done')
         self.assertLess(time.monotonic() - begun, 1.9)  # The first search went on; it was not begun anew.
+        got = []
+        waits = threading.Thread(target=lambda: got.append(self.search('orbit')))
+        waits.start()
+        time.sleep(0.2)
+        self.search('orbit', source='src-folders')  # The same text: it ends nothing.
+        waits.join(3)
+        self.assertEqual([one['src-server']['state'] for one in got], ['searching'])
+        self.assertEqual(self.ask('search', {'text': '  '})['code'], 'invalid_request')
         self.engine.search_slow, got = 30, []
         old = threading.Thread(target=lambda: got.append(self.ask('search', {'text': 'early'})))
         old.start()
