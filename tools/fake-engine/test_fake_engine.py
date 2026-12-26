@@ -946,6 +946,253 @@ class Rules(unittest.TestCase):
             self.assertEqual(answer.get('code'), code, url)
 
 
+class Lines(Rules):
+    """Section 13. The rules of `Rules` do not run again here."""
+
+    def lines(self):
+        return {one['id']: one for one in self.ask('lines', {})['lines']}
+
+    def add(self, **more):
+        return self.ask('add_line', {'kind': 'vban', 'direction': 'input', 'name': 'Synthetic desk', 'settings': {'sender': '192.0.2.10'}, **more})
+
+    def camera(self, **settings):
+        return self.ask('add_line', {'kind': 'synthetic_camera', 'direction': 'input', 'name': 'Synthetic door', 'settings': {'url': 'rtsp://192.0.2.31/a', **settings}})
+
+    def codes(self, answer):
+        self.assertEqual(answer['code'], 'fields_invalid')
+        return {one.get('key'): one['code'] for one in answer['fields']}
+
+    def test_the_kinds_pass_their_own_check(self):
+        for kind in self.ask('line_kinds', {})['kinds']:
+            fields = {one['key']: one for one in kind['fields']}
+            for field in fields.values():
+                self.assertIn(field['type'], API['words']['field.type'])
+                self.assertFalse(field.get('keepsSecret') and (field['type'] in ('address', 'text', 'long_text') or field['key'] in ('port', 'way')), field)
+            wanted = {key: one['example'] for key, one in fields.items() if one.get('required') and 'default' not in one}
+            found, _ = self.engine.faults(kind, wanted, {}, {}, [])
+            self.assertEqual(found, [], kind['label'])
+
+    def test_every_output_and_line_input_is_a_line(self):
+        self.apply(play())
+        self.assertEqual(set(self.lines()), {'in-studio', *self.state()['outputs']})
+
+    def test_add_and_change(self):
+        at = self.engine.setup_at()
+        one = self.add()
+        self.assertEqual((one['line']['settings'], one['line']['waitingFor'][:23], self.state()['inputs'][one['id']]['state']), ({'sender': '192.0.2.10'}, 'Waiting for sound from ', 'waiting'))
+        self.assertNotEqual(self.engine.setup_at(), at)
+        again = self.add(name='Another name')
+        self.assertEqual((again['code'], again['id']), ('already_there', one['id']))
+        self.assertEqual(self.add(settings={'sender': '192.0.2.10', 'stream': 'Stream1'})['code'], 'already_there')  # The default, written out.
+        old = one['line']['revision']
+        new = self.ask('change_line', {'id': one['id'], 'revision': old, 'settings': {'delay': 100}})['line']
+        self.assertEqual(new['settings'], {'sender': '192.0.2.10', 'delay': 100})
+        stale = self.ask('change_line', {'id': one['id'], 'revision': old, 'settings': {'delay': 200}})
+        self.assertEqual((stale['code'], stale['current']['line']), ('stale', new))
+        self.assertNotIn('delay', self.ask('change_line', {'id': one['id'], 'revision': new['revision'], 'settings': {'delay': None}})['line']['settings'])
+
+    def test_every_wrong_field_at_once_and_nothing_is_changed(self):
+        before = self.ask('state', {}), self.lines()
+        answer = self.add(settings={'delay': 1, 'channels': 65, 'stream': 'x' * 17, 'colour': 'blue'})
+        self.assertEqual(self.codes(answer), {'sender': 'missing', 'delay': 'too_small', 'channels': 'too_large', 'stream': 'too_long', None: 'unknown'})
+        self.assertNotIn('colour', json.dumps(answer))
+        self.assertEqual(self.codes(self.add(settings={'sender': 'kitchen', 'channels': 'many'})), {'sender': 'not_an_address', 'channels': 'wrong_type'})
+        self.assertEqual(self.add(settings={'sender': '192.0.2.10', 'channels': 'as_sender'}, check=True), {'changed': False})
+        self.assertEqual((self.ask('state', {}), self.lines()), before)
+        self.assertEqual(self.ask('add_line', {'kind': 'milan', 'direction': 'output', 'name': 'A'})['code'], 'kind_unavailable')
+        self.assertEqual(self.ask('add_line', {'kind': 'cast_device', 'direction': 'output', 'name': 'A'})['code'], 'kind_unavailable')
+
+    def test_a_field_that_goes_with_a_choice(self):
+        ask = lambda **more: self.ask('add_line', {'kind': 'rtp', 'direction': 'input', 'name': 'A', 'settings': {'url': 'rtsp://192.0.2.30/a', **more}})
+        self.assertEqual(self.codes(ask(way='tcp', port=6000)), {'port': 'not_now'})
+        self.assertEqual(self.codes(ask(way='other')), {'way': 'not_a_choice'})
+        one = ask(port=6000)
+        self.assertNotIn('port', self.ask('change_line', {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'way': 'tcp'}})['line']['settings'])
+
+    def test_a_question_to_the_person(self):
+        body = {'kind': 'rtp', 'direction': 'input', 'name': 'A', 'settings': {'url': 'rtsp://192.0.2.30/a?channel=1'}}
+        first = self.ask('add_line', body)
+        self.assertEqual((self.codes(first), first['fields'][0]['confirm']), ({'url': 'hidden_part'}, 'hidden_part'))
+        self.assertNotIn('channel=1', json.dumps(first))
+        one = self.ask('add_line', {**body, 'confirm': ['hidden_part']})
+        self.assertEqual(one['line']['warnings'], ['hidden_part'])
+        change = {'id': one['id'], 'revision': one['line']['revision']}
+        self.assertEqual(self.codes(self.ask('change_line', {**change, 'settings': {'url': 'rtsp://192.0.2.30/a?channel=2'}})), {'url': 'hidden_part'})  # Each other address asks again.
+        self.assertNotIn('code', self.ask('change_line', {**change, 'settings': {'way': 'tcp'}}))
+        word = 'SYNTHETIC-1'
+        login = self.ask('add_line', {**body, 'settings': {'url': f'rtsp://{"me"}:{word}{chr(64)}192.0.2.30/a'}})
+        self.assertEqual((self.codes(login), 'confirm' in login['fields'][0], word in json.dumps(login)), ({'url': 'no_passwords_yet'}, False, False))
+
+    def test_a_secret_never_comes_back(self):
+        mark = 'SYNTHETIC-SECRET-1'
+        one = self.camera(password=mark)
+        self.assertEqual(one['line']['secrets'], ['password'])
+        change = lambda **more: self.ask('change_line', {'id': one['id'], 'revision': self.lines()[one['id']]['revision'], **more})
+        answers = [one, change(name='Another name'), change(settings={'delay': 90}), change(enabled=False), change(enabled=True)]
+        self.assertEqual(answers[-1]['line']['secrets'], ['password'])  # None of these forgets it.
+        self.assertEqual(answers[2]['line']['settings']['delay'], 90)
+        moved = change(settings={'url': 'rtsp://192.0.2.32/a'})
+        self.assertEqual(self.codes(moved), {'password': 'secret_needed'})
+        answers += [moved, change(settings={'user': 'someone'}), change(settings={'url': 'rtsp://192.0.2.32/a', 'password': mark}), change(settings={'password': None})]
+        self.assertEqual(self.codes(answers[-3]), {'password': 'secret_needed'})
+        self.assertNotIn('secrets', answers[-1]['line'])
+        everything = [*answers, self.ask('lines', {}), self.ask('state', {}), self.ask('log', {}), self.ask('details', {'id': one['id']})]
+        self.assertNotIn(mark, json.dumps(everything))
+
+    def test_a_secret_that_is_made_is_said_once(self):
+        one = self.camera(token=None)
+        made = one['made']['token']
+        self.assertGreater(len(made), 20)
+        self.assertNotIn(made, json.dumps([one['line'], self.ask('lines', {}), self.ask('state', {}), self.ask('log', {})]))
+        again = self.ask('change_line', {'id': one['id'], 'revision': one['line']['revision'], 'settings': {'token': None}})
+        self.assertNotEqual(again['made']['token'], made)
+        self.assertNotEqual(again['line']['revision'], one['line']['revision'])
+
+    def test_what_sounds_is_not_ended_by_accident(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-studio'})
+        for id in ('in-studio', 'out-studio'):
+            seen = {'id': id, 'revision': self.lines()[id]['revision']}
+            self.assertEqual(self.ask('change_line', {**seen, 'enabled': False, 'check': True}), {'changed': False, 'interrupts': [id]})
+            self.assertEqual(self.ask('change_line', {**seen, 'enabled': False})['code'], 'in_use')
+            self.assertEqual(self.ask('remove_line', seen)['code'], 'in_use')
+            self.assertNotIn('code', self.ask('change_line', {**seen, 'name': f'Another {id}'}))
+        self.assertEqual(self.state()['inputs']['in-studio']['state'], 'playing')
+
+    def test_switched_off_and_on(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-studio'})
+        change = lambda **more: self.ask('change_line', {'id': 'out-studio', 'revision': self.lines()['out-studio']['revision'], 'ifBusy': 'replace', **more})
+        change(enabled=False)
+        out, route, = self.state()['outputs']['out-studio'], *self.state()['routes'].values()
+        self.assertEqual((out['available'], out['reason'], route['state'], route['reason']), (False, 'switched_off', 'waiting', 'switched_off'))
+        change(enabled=True)
+        self.assertEqual([one['state'] for one in self.state()['routes'].values()], ['playing'])
+        self.assertEqual(change(enabled=True)['changed'], False)
+
+    def test_removed(self):
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-studio'}, {'kind': 'createGroup', 'name': 'G', 'outputs': ['out-studio']})
+        gone = {'id': 'out-studio', 'revision': self.lines()['out-studio']['revision']}
+        self.assertEqual(self.ask('remove_line', {**gone, 'check': True}), {'changed': False, 'interrupts': ['out-studio']})
+        self.assertEqual(self.ask('remove_line', {**gone, 'ifBusy': 'replace'}), {'interrupts': ['out-studio']})
+        state = self.state()
+        self.assertEqual((state['routes'], state['groups'], 'out-studio' in state['outputs']), ({}, {}, False))
+        self.assertEqual(self.ask('remove_line', gone)['code'], 'not_found')
+
+    def test_found_devices_are_offered(self):
+        self.assertNotIn('offersWaiting', self.ask('state', {}))
+        self.engine.offers = json.loads(json.dumps(fake.lines.OFFERS))
+        self.assertTrue(self.ask('state', {})['offersWaiting'])
+        before = set(self.state()['outputs'])
+        one = self.ask('add_line', {'offer': 'of-1'})
+        self.assertEqual((one['line']['name'], set(self.state()['outputs']) - before), ('Synthetic hall', {one['id']}))
+        self.assertEqual((self.ask('add_line', {'offer': 'of-1'})['code'], self.ask('add_line', {'offer': 'of-9'})['code']), ('already_there', 'not_found'))
+        self.assertEqual(self.ask('leave_offer', {'offer': 'of-2', 'left': True}), {})
+        self.assertEqual(self.ask('leave_offer', {'offer': 'of-2', 'left': True}), {'changed': False})
+        self.assertEqual(self.ask('leave_offer', {'offer': 'of-4', 'left': True})['code'], 'unsupported')
+        self.assertTrue(self.ask('state', {})['offersWaiting'])
+        self.ask('add_line', {'offer': 'of-4'})
+        self.assertNotIn('offersWaiting', self.ask('state', {}))  # The twin of the first one does not count.
+        self.ask('remove_line', {'id': one['id'], 'revision': self.lines()[one['id']]['revision']})
+        self.assertTrue(self.ask('state', {})['offersWaiting'])
+
+    def test_searching_finds_one_more_and_is_news(self):
+        self.assertNotIn('looking', self.ask('offers', {}))
+        self.assertTrue(self.ask('offers', {'look': True})['looking'])
+        at = self.ask('state', {})['at']
+        self.now += 3
+        news = self.ask('changes', {'at': at, 'timeoutMs': 0})
+        self.assertEqual((news['offersWaiting'], 'setupAt' in news), (True, True))
+        self.now += 30
+        self.assertNotIn('looking', self.ask('offers', {}))
+
+    def test_settings_that_cannot_be_kept(self):
+        self.engine.kept = 'not_reachable'
+        self.assertEqual(self.ask('state', {})['settingsKept'], 'not_reachable')
+        self.assertEqual([self.add()['code'], self.ask('add_folder', {'path': '/srv/music'})['code'], self.ask('remove_line', {'id': 'in-studio', 'revision': self.lines()['in-studio']['revision']})['code']], ['settings_not_kept'] * 3)
+        self.assertEqual(self.add(check=True), {'changed': False})
+        self.assertNotIn('code', self.apply(play()))  # Music goes on.
+        self.engine.kept, self.engine.secrets_work = None, False
+        self.assertEqual(self.camera(password='SYNTHETIC-SECRET-1')['code'], 'secret_not_kept')
+        self.assertNotIn('code', self.camera())
+
+    def test_music_folders(self):
+        look = lambda path, **more: self.ask('look_in_folder', {'path': path, **more})
+        self.assertEqual([look(path)['code'] for path in ('/', '/etc', '/srvs', '/srv/../etc', '/srv/', '/srv//music', '/srv/none', '/srv/closed', '/media/drive')],
+                         ['place_not_allowed'] * 6 + ['folder_missing', 'not_readable', 'not_reachable'])
+        page, names = look('/srv/many'), []
+        while True:
+            names += [one['name'] for one in page['folders']]
+            if 'nextCursor' not in page:
+                break
+            page = look('/srv/many', cursor=page['nextCursor'])
+        self.assertEqual((len(names), len(set(names)), page['music']), (450, 450, 'not_sure'))
+        self.assertEqual([one['name'] for one in look('/srv', find='MUS')['folders']], ['music'])
+        one = self.ask('add_folder', {'path': '/srv/music'})
+        self.assertEqual([self.ask('add_folder', {'path': path}).get('id') for path in ('/srv/music', '/srv/music/Early tide', '/srv')], [one['id']] * 3)
+        self.assertNotIn('code', self.ask('add_folder', {'path': '/srv/books', 'books': True}))
+        self.assertEqual([(one['name'], one.get('added', False)) for one in look('/srv')['folders']], [('books', True), ('closed', False), ('many', False), ('music', True)])
+        self.assertEqual(self.ask('change_folder', {'id': one['id'], 'books': False}), {'changed': False})
+        self.assertEqual(self.ask('change_folder', {'id': one['id'], 'name': 'Songs'}), {})
+        self.assertEqual([(one['name'], one.get('books', False)) for one in self.ask('folders', {})['folders']], [('Songs', False), ('books', True)])
+        self.assertEqual(self.ask('remove_folder', {'id': one['id']}), {})
+        self.assertEqual(self.ask('remove_folder', {'id': one['id']})['code'], 'not_found')
+
+    def test_with_control_only_one_kind_of_notice(self):
+        self.engine.notes = [{'id': 'n-1', 'kind': 'update_went_back', 'time': 1, 'cause': 'crashed'}, {'id': 'n-2', 'kind': 'setup_code_made', 'time': 1}, {'id': 'n-3', 'kind': 'synthetic_kind', 'time': 1}]
+        self.assertEqual(len(self.ask('notices', {})['notices']), 3)
+        self.engine.right = 'control'
+        self.assertEqual([one['id'] for one in self.ask('notices', {})['notices']], ['n-1'])
+        wrong = [self.ask('confirm_notice', {'id': id}) for id in ('n-2', 'n-3', 'n-9')]
+        self.assertEqual([{**one, 'id': None} for one in wrong], [{**wrong[2], 'id': None}] * 3)
+        self.assertEqual((self.ask('confirm_notice', {'id': 'n-1'}), self.ask('confirm_notice', {'id': 'n-1'})), ({}, {'changed': False}))
+        self.assertEqual((self.ask('notices', {})['notices'], len(self.ask('notices', {}, 'client-2')['notices'])), ([], 1))
+        self.engine.right = 'view'
+        self.assertEqual((self.ask('notices', {})['code'], self.ask('confirm_notice', {'id': 'n-1'})['code'], self.ask('lines', {})['code']), ('forbidden',) * 3)
+
+    def test_only_setup_sees_the_lines(self):
+        self.engine.right = 'control'
+        for operation in lines_of_setup():
+            self.assertEqual(self.ask(operation, {})['code'], 'forbidden', operation)
+
+    def test_a_start_that_waits_for_a_room(self):
+        self.apply(play())
+        begin = lambda: self.engine.pretend('in-1', starting=['out-kitchen'])
+        begin()
+        one = self.state()['inputs']['in-1']
+        self.assertEqual((one['state'], one['waitsFor'], one['startsInMs'], self.engine.data['outputs']['out-kitchen']['connection']), ('starting', ['out-kitchen'], None, 'idle'))
+        self.assertEqual([one['state'] for one in self.state()['routes'].values()], ['waiting'])
+        self.now += 60
+        self.assertEqual(self.state()['inputs']['in-1']['player']['track']['positionMs'], 0)
+        self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'start_now'}), {})
+        self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'start_now'}), {'changed': False})
+        self.assertEqual((self.state()['inputs']['in-1']['state'], self.state()['inputs']['in-1']['waitsFor']), ('playing', None))
+        for action, state in (('pause', 'paused'), ('stop', 'stopped')):
+            self.ask('transport', {'input': 'in-1', 'action': 'play'})
+            begin()
+            self.ask('transport', {'output': 'out-kitchen', 'action': action})
+            one = self.state()['inputs']['in-1']
+            self.assertEqual((one['state'], one['waitsFor']), (state, None))
+
+    def test_a_volume_that_was_not_known(self):
+        self.engine.pretend('out-kitchen', volume=35, volumeUnread=True, exactSync='cannot')
+        out = self.state()['outputs']['out-kitchen']
+        self.assertEqual((out['volume'], out['volumeUnread'], out['exactSync']), (35, True, 'cannot'))
+        self.assertEqual(self.ask('output', {'id': 'out-kitchen', 'percent': 35}), {})
+        self.assertFalse(self.state()['outputs']['out-kitchen']['volumeUnread'])
+        self.engine.pretend('out-kitchen', volumeUnread=True)
+        self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-garden']})
+        group, = self.state()['groups']
+        self.ask('output', {'id': group, 'percent': 60})
+        self.assertFalse(self.state()['outputs']['out-kitchen']['volumeUnread'])
+
+
+for name in [name for name in dir(Rules) if name.startswith('test_') and name not in vars(Lines)]:
+    setattr(Lines, name, None)
+
+
+def lines_of_setup():
+    return [name for name in fake.lines.LOOKED if API['operations'][name]['right'] == 'setup']
+
+
 class Client:
     def __init__(self, port, headers=(), path='/v1/app'):
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=5)
@@ -1047,6 +1294,26 @@ class Wire(unittest.TestCase):
         self.assertLess(len(json.dumps(event)), 150)
         view.take(event)
         self.assertEqual(view.lists, self.truth())
+
+    def test_what_everybody_is_told_of_the_setup(self):
+        self.begin()
+        self.assertEqual(self.http('POST', '/fake/found', {'works': True})[0].status, 200)
+        client = self.connect()
+        client.request('watch', {})
+        first = client.read()['body']
+        self.assertEqual((first['offersWaiting'], 'settingsKept' in first), (True, False))
+        client.acknowledge(first)
+        self.http('POST', '/fake/settings', {'kept': 'not_reachable'})
+        event = client.until(lambda one: one['type'] == 'watchEvent')
+        self.assertEqual((event['offersWaiting'], event['settingsKept'], 'setupAt' in event), (True, 'not_reachable', True))
+        client.acknowledge(event)
+        self.http('POST', '/fake/found', {'works': False})
+        self.http('POST', '/fake/settings', {'kept': None})
+        event = client.until(lambda one: one['type'] == 'watchEvent' and 'settingsKept' not in one)
+        self.assertNotIn('offersWaiting', event)
+        self.assertEqual(self.http('POST', '/fake/notice', {'kind': 'No word'})[0].status, 400)
+        self.http('POST', '/fake/notice', {'kind': 'update_went_back', 'cause': 'restarts', 'from': '26.1.1', 'to': '26.1.0'})
+        self.assertEqual(self.http('GET', '/v1/router/notices')[1]['notices'][0]['cause'], 'restarts')
 
     def test_a_slow_client_gets_only_the_end_and_whole(self):
         self.begin()

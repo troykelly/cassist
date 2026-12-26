@@ -6,6 +6,7 @@
 """
 import argparse
 import base64
+import copy
 import hashlib
 import json
 import secrets
@@ -20,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+import lines
 import schema
 from model import AGE_MS, API, LISTS, RIGHTS, Delay, Engine, Refused, call
 
@@ -119,8 +121,7 @@ class Watch:
             while rest and (size := size + len(json.dumps(rest[0][2])) + 20) < PART:
                 where, name, one = rest.pop(0)
                 part.setdefault(where, {}).setdefault(name, []).append(one)
-            if 'setupAt' in news:
-                part['setupAt'] = news.pop('setupAt')
+            part.update({name: news.pop(name) for name in ('setupAt', 'offersWaiting', 'settingsKept') if name in news})
             if rest:
                 part['more'] = True
             yield part
@@ -140,7 +141,7 @@ class Watch:
             head = {'at': engine.at(self.lists)}
             if self.sequence < 0:
                 news = engine.whole_since(self.count, self.lists)
-                news.setdefault('setupAt', engine.setup_at())
+                news = {**news, **engine.beside()}
                 if self.resumed:
                     head.update({'from': self.began, 'resumed': True})
             else:
@@ -563,6 +564,23 @@ class Handler(BaseHTTPRequestHandler):
                 if body['what'] not in ('request', 'answer') or type(times) is not int or not 0 <= times <= 100:
                     return self.error('invalid_request')
                 self.server.lose = [body['what']] * times
+            elif self.path == '/fake/found':
+                with self.engine.lock:
+                    self.engine.offers = copy.deepcopy(lines.OFFERS) if body['works'] is True else {}
+                    self.engine._new_setup()
+            elif self.path == '/fake/settings':
+                if body['kept'] is not None and schema.problem({'$ref': '#/defs/word'}, body['kept'], API['defs']):
+                    return self.error('invalid_request')
+                with self.engine.lock:
+                    self.engine.kept, self.engine.secrets_work = body['kept'], body.get('secrets', True) is True
+                    self.engine._new_setup()
+            elif self.path == '/fake/notice':
+                note = {'id': secrets.token_hex(16), 'time': int(time.time() * 1000), **{key: body[key] for key in ('kind', 'cause', 'from', 'to') if key in body}}
+                if schema.problem(API['operations']['notices']['answer'], {'notices': [note]}, API['defs']):
+                    return self.error('invalid_request')
+                with self.engine.lock:
+                    self.engine.notes.append(note)
+                    self.engine._new_setup()
             elif self.path == '/fake/pretend':
                 self.engine.pretend(**body)
             else:

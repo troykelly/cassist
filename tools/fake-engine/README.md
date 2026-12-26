@@ -29,7 +29,10 @@ Send these with `POST` and a JSON body. They are not part of the API.
 
 | Path | Body | What happens |
 | --- | --- | --- |
-| `/fake/pretend` | `{"id": "out-kitchen", "available": false}` | The speaker is gone. Also `other_app`, `volume`, `sync` and `syncInSeconds`; for an input, `sending`. |
+| `/fake/pretend` | `{"id": "out-kitchen", "available": false}` | The speaker is gone. Also `other_app`, `volume`, `sync`, `syncInSeconds`, `exactSync` and `volumeUnread`; for an input, `sending`; for a player with a track, `"starting": ["out-kitchen"]` with or without `startsInMs`, and `[]` when it is heard. |
+| `/fake/found` | `{"works": true}` | Speakers and other devices are found in the network: `offers` has them, and `offersWaiting` is true. `look` finds one more after 3 seconds. `false`: nothing is found. |
+| `/fake/settings` | `{"kept": "not_reachable"}` | Settings cannot be kept, until `null` comes. With `"secrets": false`, only secrets cannot. |
+| `/fake/notice` | `{"kind": "update_went_back", "cause": "crashed", "from": "26.1.1", "to": "26.1.0"}` | One more notice. Any other `kind` is seen only with `setup`. |
 | `/fake/fail` | `{"code": "no_capacity"}` | The next request gets this error and changes nothing. |
 | `/fake/disconnect` | `{}` | Every WebSocket and every stream is cut, without a word. |
 | `/fake/resync` | `{}` | Every watch ends with `resync_required`. |
@@ -54,7 +57,8 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 - Browsers: one address only, so `move` is always `move_not_possible` and `arrive` `code_not_valid`. All codes give the same right. Of the limits it holds the 4 streams, 32 tries for a code, 24 requests and 16 `browse` in any second; not the 4 requests at a time and not those for each address.
 - `setupMissing` never comes.
 - The page gets the same `Content-Security-Policy` as from the engine, so inline scripts and styles do not work here either.
-- Not there yet: the setup of Cassist (section 12). Its operations are `unsupported_operation`, except those for addresses.
+- Not there yet: the setup of Cassist (section 12). Its operations are `unsupported_operation`, except those for addresses and notices.
+- Lines, offers and folders (section 13) are made up and live only in memory. A kind called `synthetic_camera` has secrets; no engine has it. Nothing is opened, so no line ever has a `problem`. A folder that was added does not appear in `browse`. In `/srv`, the folder `closed` cannot be read and `many` has 450 folders; `/media/drive` does not answer.
 
 A wrong request with a good `id` gets `invalid_request` or `unknown_field`, as at the engine. A wrong `id`, `type`, `watchAck` or `watchClose` ends the connection, and a message of more than 8 KiB does it with 1009. A client that reads nothing holds up the others for up to about 20 seconds. It serves no file or folder whose name begins with a dot.
 
