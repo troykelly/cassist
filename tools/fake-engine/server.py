@@ -269,6 +269,12 @@ class Stream(Watch):
             self.engine.lock.notify_all()
 
 
+def says_stop(operation, body):
+    """Whether something in this request is a Stop. Its form may still be wrong."""
+    changes = body.get('changes') if operation == 'apply' else [body] if operation == 'transport' else []
+    return isinstance(changes, list) and any(isinstance(one, dict) and one.get('action') == 'stop' for one in changes)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     trusted = False  # Whether this request of a browser passed every check. Only then its connection stays open.
@@ -508,8 +514,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.browser() != client:
                 self.trusted = False
                 return self.error('not_paired')  # Removed a moment ago.
-            stops = stop or operation == 'apply' and any(one.get('action') == 'stop' for one in what.get('changes', []) if isinstance(one, dict)) if isinstance(what.get('changes', []), list) else stop
-            if stops and 'stream' not in body and not what.get('ask') and not what.get('check') and (client, what.get('requestId')) not in self.engine.requests:
+            fresh = not what.get('ask') and not what.get('check') and (client, what.get('requestId')) not in self.engine.requests
+            if fresh and 'stream' not in body and says_stop(operation, what):
                 self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
             self.engine.tick()
             before = self.engine.count
