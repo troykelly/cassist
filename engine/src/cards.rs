@@ -536,8 +536,8 @@ struct Link {
     has_link: bool,
     /// How often its link came up.
     ups: u32,
-    /// To a mobile network or another place, though it calls itself Ethernet and has no kind.
-    /// For one without a kind: what its folder below /sys says.
+    /// Only for one without a kind: what its folder below /sys says. `Unclear` until it was asked,
+    /// so that a mistake here shuts the door and never opens it.
     device: Seen,
 }
 
@@ -668,8 +668,8 @@ impl Reader {
 
     /// Whether anything is new.
     fn see_link(&mut self, mut link: Link) -> bool {
-        // Only a whole list knows it, and never needs it from here.
-        link.device = Seen::Home;
+        // Only a whole list knows it. It is no change of the card, so it is not compared here.
+        link.device = Seen::Unclear;
         let before = self.cards.get(&link.index);
         if before.is_some_and(|(before, _)| *before == link) {
             return false;
@@ -991,7 +991,7 @@ fn link(body: &[u8]) -> Option<Link> {
         is_on: u32::from_ne_bytes(number(body, 8)?) & 1 != 0,
         has_link: u32::from_ne_bytes(number(body, 8)?) & 0x1_0000 != 0,
         ups: 0,
-        device: Seen::Home,
+        device: Seen::Unclear,
     };
     let mut is_elsewhere = false;
     for (kind, value) in parts(body.get(16..)?) {

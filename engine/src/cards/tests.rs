@@ -412,6 +412,19 @@ fn only_what_the_kernel_says_about_this_very_card_counts() {
 }
 
 #[test]
+fn nothing_is_at_home_before_it_was_judged() {
+    // As a message brings it, and as a change keeps it.
+    let new = link(&a_link(&REAL, true)).unwrap();
+    assert_eq!(new.device, Seen::Unclear);
+    assert_eq!(see(&new, std::slice::from_ref(&new), 0), Seen::Unclear);
+    let mut world = home();
+    assert_eq!(judged(&world.list()), [(3, true, false)]);
+    world.change(NEW_LINK, &a_link(&REAL, false));
+    let (kept, _) = &world.reader.cards[&3];
+    assert_eq!(see(kept, std::slice::from_ref(kept), 0), Seen::Unclear);
+}
+
+#[test]
 fn a_kind_that_nobody_knows_stays_unclear_and_is_not_asked_again() {
     let mut world = home();
     world.reader.about = About(|_| Ok("DEVTYPE=new\nINTERFACE=card3\nIFINDEX=3\n".to_owned()));
