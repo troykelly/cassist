@@ -1306,31 +1306,55 @@
       },
       "description": "Players whose present music would stop, in every room that hears them."
      },
-     "routes": {
-      "type": "object",
-      "properties": {
-       "made": {
-        "type": "array",
-        "items": {
+     "began": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/id"
+      },
+      "description": "Only with forUndo: the routes that this list began."
+     },
+     "ended": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
          "$ref": "#/defs/id"
+        },
+        "from": {
+         "$ref": "#/defs/id"
+        },
+        "to": {
+         "$ref": "#/defs/id"
+        },
+        "gain": {
+         "$ref": "#/defs/gain"
+        },
+        "mute": {
+         "type": "boolean"
         }
        },
-       "ended": {
-        "type": "array",
-        "items": {
-         "$ref": "#/defs/id"
-        }
-       }
+       "required": [
+        "id",
+        "from",
+        "to"
+       ]
       },
-      "required": [],
-      "description": "Every route that this list began or ended. An Undo takes back only these."
+      "description": "Only with forUndo: the routes that this list ended, as they were."
      },
      "revisions": {
       "type": "object",
       "additionalProperties": {
        "$ref": "#/defs/at"
       },
-      "description": "The new revision of each input, output and bus that this list changed."
+      "description": "Only with forUndo: the new revision of each input, output and bus that this list changed."
+     },
+     "silenced": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/id"
+      },
+      "description": "Outputs in which a stop ended what was heard. Nothing is heard there afterwards."
      },
      "saved": {
       "$ref": "#/defs/word",

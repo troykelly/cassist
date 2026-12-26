@@ -258,16 +258,16 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 - **Several clients:** `expect: {ID: REVISION}` for the inputs, outputs, buses and groups that a
   client has looked at. If somebody changed one, all is refused with `stale`. **A `revision`
   changes** when a route to it begins or ends, or its gain or mute changes; that of a group, when
-  its name or outputs change; that of an input, when a route from it begins or ends, when a command
-  changes its `state`, or when it gets another source. Volume, name of an output, health, position
-  and the next title do not count. **While a fade runs, the moving `gain` is no news and changes no
-  `revision`; its begin and its end are and do.** An id of anything else is `invalid_request`. A
-  change in the kitchen does not refuse one in the bedroom. **A tap that can stop or change sound
-  carries what the person saw:** the input, and the rooms and buses that he was shown. So "Stop Song
-  A?" ends no room that somebody added meanwhile, and new music does not reach one. **A plain `stop`
-  or `pause` without a question never carries `expect`:** silence is not refused. After `stale` a
-  client shows the new state and lets the person choose again; it never sends the tap again by
-  itself.
+  its name or outputs change; that of an input, when the rooms that it reaches change, also through
+  buses, when a command changes its `state`, or when it gets another source. Volume, name of an
+  output, health, position, the next title, `next`, `previous` and the end of the list do not count.
+  **While a fade runs, the moving `gain` is no news and changes no `revision`; its begin and its end
+  are and do.** An id of anything else is `invalid_request`. A change in the kitchen does not refuse
+  one in the bedroom. **Whatever makes sound start, move or get louder carries what the person
+  saw:** the input, and the rooms and buses that he was shown. So new music on a player does not
+  reach a room that somebody added meanwhile. **A plain `stop`, turning down and muting never carry
+  `expect`:** silence is not refused. A Stop after a question that named the rooms carries it, and
+  after `stale` the client asks anew, with the rooms of now. It never sends a tap again by itself.
 - **State, not steps:** a route that exists, an `unroute` of one that is gone, a pause or a stop
   while nothing plays, `cancel_preparing` without anything to cancel: a success with
   `changed: false`. `resume`, `next`, `previous` and `seek` without a track are `not_active`.
@@ -497,10 +497,12 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   is left out in the same way. `warning` is `{code, message}` with a fixed sentence. `id`: for
   `playHere` the player; for `create...` what was made; for `route`, `setRoute`, `unroute` and
   `fade` the route; for `enqueue`, `moveQueued` and `dequeue` the player; for `crossfade` the new
-  route; else what was named. For changes of routes on a group it is null. **`routes: {made: [ids],
-  ended: [ids]}`** names every route that this list began or ended, and `revisions: {ID: REVISION}`
-  has the new ones of all inputs, outputs and buses that it changed. Both are left out if empty. An
-  Undo takes back only these, with `expect` from these `revisions`.
+  route; else what was named. For changes of routes on a group it is null. **With `forUndo: true`**
+  the answer also has `began: [route ids]`, `ended: [{id, from, to, gain, mute}]` and `revisions:
+  {ID: REVISION}`, the new ones of all inputs, outputs and buses that the list changed. An Undo
+  takes back only these, with `expect` from these `revisions`. **`silenced: [output ids]`** always
+  names the outputs in which a `stop` ended what was heard, and nothing is heard afterwards; left
+  out if there is none. A repeat has it too. `transport` has the same.
 - A new `delayMs`, `forMs`, `syncInSeconds`, position or `leftMs` of a fade is no news if only time
   has passed. **A jump of the position is news:** a seek, a pause, a stall (section 11). `setupAt`
   in `state`, `changes` and `watch` is opaque and changes when the setup changed: whoever has that
