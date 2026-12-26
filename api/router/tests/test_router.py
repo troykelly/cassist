@@ -731,7 +731,7 @@ class Router(unittest.TestCase):
 
     def test_what_cannot_be_read_is_no_end_of_a_song(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
-        for rule in ('never takes that for the end of a song', '**nothing starts by itself when the drive is back:**', '**The third such song in a row stops the player,**', 'Cassist plays nothing of it at the old place.'):
+        for rule in ('never takes that for the end of a song', '**nothing starts by itself when the drive is back:**', '**The third in a row stops the player,**', 'nothing of it is played at the old place', 'is never skipped', '**Two reasons at once:** this one goes before `no_output`', 'It has no `reason` until somebody presses Play'):
             self.assertIn(rule, text)
         words = ('library_gone', 'library_changed', 'library_io', 'path_refused', 'permission_denied', 'file_damaged', 'file_changed')
         self.assertLessEqual({*words, 'not_found'}, set(DOC['words']['reason']))

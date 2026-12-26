@@ -6056,13 +6056,13 @@
   },
   "permission_denied": {
    "status": 409,
-   "message": "Cassist may not read the music folder any more. Choose it again in the settings.",
-   "next": "Somebody with the setup right chooses the music folder again."
+   "message": "Cassist may not read this music. The rights of the folder or the file have to be changed on the computer Cassist runs on.",
+   "next": "Somebody changes the rights on that computer. Then press Play."
   },
   "file_damaged": {
    "status": 409,
    "message": "This file is damaged.",
-   "next": "Go on with next."
+   "next": "Go on with next if there is one, or let the person choose something else."
   },
   "file_changed": {
    "status": 409,
