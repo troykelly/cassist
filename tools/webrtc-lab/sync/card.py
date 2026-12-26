@@ -12,7 +12,8 @@ PPM makes the card too fast, as every real one is by a bit.
 import array, fcntl, json, os, pathlib, signal, sys, time
 
 raw = lambda: time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-BLOCK = 48  # frames, so what the pipe says about its filling is wrong by 1 ms at most
+NOMINAL = int(os.environ.get("CARD_RATE", "48000"))
+BLOCK = NOMINAL // 1000  # frames, so what the pipe says about its filling is wrong by 1 ms at most
 
 
 def witness(folder):
@@ -40,7 +41,7 @@ def main():
     if not beside:
         witness(folder)
     pipe = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
-    rate = 48_000 * (1 + (float(sys.argv[3]) if len(sys.argv) > 3 else 0) / 1e6)
+    rate = NOMINAL * (1 + (float(sys.argv[3]) if len(sys.argv) > 3 else 0) / 1e6)
     fcntl.fcntl(pipe, 1031, 16384)  # F_SETPIPE_SZ, 43 ms
     stopped, late, empty, rest = [], [], [], b""
     signal.signal(signal.SIGTERM, lambda *_: stopped.append(1))

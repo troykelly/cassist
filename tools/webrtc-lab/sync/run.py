@@ -7,7 +7,7 @@
 
 Without CARD, what the browser says about its output is believed. With CARD=PIPE, the sound itself is
 measured, as it leaves for the virtual sound card (see card.py). PPM is how much too fast that card is.
-HINT is the latencyHint of the page, as JSON. CHROMIUM is another program than `chromium`. With SANDBOX, it keeps its sandbox.
+HINT is the latencyHint of the page, as JSON. CARD_RATE is the rate of the card. CHROMIUM is another program than `chromium`. With SANDBOX, it keeps its sandbox.
 """
 import array, http.server, json, math, operator, os, pathlib, secrets, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, urllib.parse
 
@@ -173,8 +173,11 @@ def say(folder):
     print(json.dumps(result))
 
 
-SHAPE = [math.sin(math.tau * (500 * t + 7500 / 0.02 * t * t / 2)) * math.sin(math.pi * i / 960)
-         for i, t in ((i, i / 48000) for i in range(960))]
+# Frames of the card in a second, and of a chirp.
+NOMINAL = int(os.environ.get("CARD_RATE", "48000"))
+CHIRP = NOMINAL // 50
+SHAPE = [math.sin(math.tau * (500 * t + 7500 / 0.02 * t * t / 2)) * math.sin(math.pi * i / CHIRP)
+         for i, t in ((i, i / NOMINAL) for i in range(CHIRP))]
 
 
 # So much of a chirp must be there for its place to count.
@@ -184,15 +187,15 @@ POWER = sum(one * one for one in SHAPE)
 
 def chirps(sound, first_middle, step):
     """The place of the chirp near each expected place, or None, and how much of it is there: 1 is all."""
-    match = lambda at: sum(map(operator.mul, sound[at:at + 960], SHAPE))
+    match = lambda at: sum(map(operator.mul, sound[at:at + CHIRP], SHAPE))
     middle = first_middle
-    while middle + 25000 < len(sound):
-        first = max(0, int(middle) - 24000)
-        part = sound[first:int(middle) + 24000]
+    while middle + NOMINAL // 2 + 1000 < len(sound):
+        first = max(0, int(middle) - NOMINAL // 2)
+        part = sound[first:int(middle) + NOMINAL // 2]
         best, whole = None, 0
         if max(max(part), -min(part)) > 3000:
             peak = first + max(range(len(part)), key=lambda at: abs(part[at]))
-            best = max(range(max(0, peak - 1000), min(peak + 100, len(sound) - 960)), key=match)
+            best = max(range(max(0, peak - 1000), min(peak + 100, len(sound) - CHIRP)), key=match)
             whole = match(best) / POWER / 16000
         yield middle, best, whole
         middle += step
@@ -229,14 +232,14 @@ def heard(folder, line, ways):
     start, rate = card["start_ns"], card["rate"]
     load = lambda name: array.array("h", (folder / name).read_bytes())
     at = lambda place: start + place / rate * 1e9
-    # The reference has one chirp every 48000 frames, however late it began.
+    # The reference has one chirp every second of the card, however late it began.
     sound = load("reference.raw")
     begin = next((place for place, one in enumerate(sound) if abs(one) > 3000), None)
     if begin is None:
         return {"error": "no reference"}
-    places = [best for _, best, _ in chirps(sound, begin + 2 * 48000, 48000)]
+    places = [best for _, best, _ in chirps(sound, begin + 2 * NOMINAL, NOMINAL)]
     slips = [(before, after) for before, after in zip(places, places[1:])
-             if None in (before, after) or abs(after - before - 48000) > 24]
+             if None in (before, after) or abs(after - before - NOMINAL) > NOMINAL // 2000]
     unsure = lambda place: any((before or 0) <= place <= (after or math.inf) for before, after in slips)
     # What the sound server said about the same chirps.
     said = json.loads((folder / "reference.json").read_text())
@@ -249,10 +252,10 @@ def heard(folder, line, ways):
         wrong.append(error - 1000 if error > 500 else error)
     witness = json.loads((folder / "witness.json").read_text())
     result = {"reference": {"chirps": len(places), "slips": len(slips),
-                            "largest_step_frames": max((abs(b - a - 48000) for a, b in zip(places, places[1:]) if a and b), default=None),
+                            "largest_step_frames": max((abs(b - a - NOMINAL) for a, b in zip(places, places[1:]) if a and b), default=None),
                             "server_said_too_late_by": spread(wrong)},
               "reader": {"over_5_ms_late": len(card["late"]), "worst_late_ms": round(max((ms for _, ms in card["late"]), default=0), 1),
-                         "empty_while_playing": sum(places[0] < block * 48 for block in card["empty"]) if places[0] else None},
+                         "empty_while_playing": sum(places[0] < block * NOMINAL // 1000 for block in card["empty"]) if places[0] else None},
               "witness": {"over_4_ms": len(witness["late"]), "worst_ms": round(max((ms for _, ms in witness["late"]), default=0), 1),
                           "slow_work": len(witness["slow"])}}
     for way in ways:
