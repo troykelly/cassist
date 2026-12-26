@@ -282,6 +282,7 @@
     {"note": "The same request again", "body": {"results": [{"id": "rt-9"}], "repeated": true}},
     {"note": "Only checked: this would end", "body": {"changed": false, "results": [{"id": "out-kitchen"}], "wouldEnd": ["rt-1"], "wouldInterrupt": []}},
     {"note": "Accepted, with a warning", "body": {"results": [{"id": "rt-9", "warning": {"code": "members_unknown", "message": "This speaker group may contain a speaker that already plays this."}}]}},
+    {"note": "The disk refuses: a new player and its route hold until the next start", "body": {"results": [{"id": "in-player-9"}], "saved": "not_on_disk"}},
     {"note": "Only checked: no route would end, but the music of a player", "body": {"changed": false, "results": [{"id": "in-player-1"}], "wouldEnd": [], "wouldInterrupt": ["in-player-1"]}}
    ],
    "invalid": [

@@ -64,7 +64,8 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
   to the first two; fewer into more go channel by channel, and the rest is silent; **more into fewer
   is refused** with `format_unsupported`, so that nothing is ever mixed down by accident.
 - **Ids** have one form, `[A-Za-z0-9_-]{1,64}`, are opaque, and are kept over a restart, except
-  those of temporary inputs.
+  those of temporary inputs and of what was made with `saved: "not_on_disk"` (section 3). None is
+  ever given twice.
 - **No fixed number** of anything, except 200 outputs in a group; `no_capacity` says when the
   computer cannot do more, and nothing that runs is ended for it. For now, a sound has at most 8
   channels; more is refused, not cut.
@@ -493,10 +494,13 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     add them."
   - `settingsKept`, only if something is wrong: `newer_format`, `damaged_on_trial` or
     `not_reachable`. **The engine then works from memory, and settings are lost at its next start.**
-    Music, volumes and routes go on, new routes too. Whatever would make a new player, bus or group
-    is refused with `settings_not_kept`, also a `playHere` that needs a new player, and so is what
-    section 13 changes. Every client says so as long as it lasts; it can come and go while the
-    engine runs.
+    Music, volumes and routes go on. New routes, temporary inputs such as an announcement, and the
+    player that a `playHere` needs are still made, with ids that need no disk. The answer then has
+    `saved: "not_on_disk"`, once for the whole list: it holds now, and can be gone after a restart.
+    A client says so once: "Not saved. This can be gone after Cassist restarts." Only lasting set-up
+    is refused with `settings_not_kept`: a `createInput` that is not temporary, `createBus`,
+    `createGroup`, and what section 13 changes. Every client says so as long as it lasts; it can
+    come and go while the engine runs.
 - **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
   more}`. A new one begins with an empty list. The first message without `more` comes when
   everything was sent that existed at its beginning; from then on, both ends of every route are
@@ -570,9 +574,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     answers, **but keeps their ids** for the 10 minutes, at least 8,192: only such an id gets
     `outcome_unknown`. A new id is always taken, or gets `rate_limited` if even the ids are full; a
     `stop` is taken even then. **A `stop` whose id the engine can no longer judge, because old ids
-    had to go, is carried out** and never gets `outcome_unknown`: in doubt it is silent, and a
-    repeated old one can stop once more. This is only for `stop`, never with another
-    `engineInstance`. An `ask` for such an id does nothing either, and gets `outcome_unknown`.
+    had to go, is carried out if it comes without `ageMs` and without a delay:** then it is a new
+    press. With one of them it can be the repeat of an old one, and gets `outcome_unknown`, so that
+    it cannot silence new music. This is only for `stop`, never with another `engineInstance`. An
+    `ask` for such an id does nothing either, and gets `outcome_unknown`.
   - A slider sends at most 10 values a second, and always the newest. Its steps need no `requestId`,
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
