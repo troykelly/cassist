@@ -465,8 +465,9 @@ class Router(unittest.TestCase):
         saved = [case['body']['saved'] for case in EXAMPLES['apply']['answer']['valid'] if 'saved' in case['body']]
         self.assertEqual(set(saved), {'not_on_disk', 'still_saving'})
         self.assertLessEqual(set(saved), set(DOC['words']['saved']))
-        for name in ('route', 'routeChange'):
-            self.assertIn('could not save', DOC['defs'][name]['properties']['temporary']['description'])
+        for name in ('route', 'routeChange', 'input', 'inputChange'):
+            self.assertIn('could not save', DOC['defs'][name]['properties']['notOnDisk']['description'])
+        self.assertNotIn('temporary', DOC['defs']['route']['properties'])  # That word means only that somebody wanted it so.
         self.assertIn('settings_not_kept', DOC['operations']['apply']['errors'])
 
     def test_an_agent_turns_on_nothing_that_nobody_asked_for(self):
@@ -486,6 +487,41 @@ class Router(unittest.TestCase):
             self.assertIn(word, rule)
         silent = [route for case in EXAMPLES['state']['answer']['valid'] for route in case['body'].get('routes', []) if route.get('reason') == 'silent_after_crash']
         self.assertEqual([(route['state'], route.get('mute', False)) for route in silent], [('waiting', False)] * 2)
+
+    def test_a_tap_carries_what_the_person_saw(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**Whatever makes sound start, move or get louder carries what the person saw:**', text)
+        self.assertIn('**A plain `stop`, turning down and muting never carry `expect`:** silence is not refused.', text)
+        for name in ('input', 'output', 'bus', 'group'):
+            self.assertIn('revision', DOC['defs'][name]['required'], name)
+        for name in ('apply', 'output'):
+            self.assertIn('stale', DOC['operations'][name]['errors'])
+            self.assertIn('expect', DOC['operations'][name]['request']['properties'])
+        for name in ('apply', 'transport'):
+            self.assertIn('silenced', DOC['operations'][name]['answer']['properties'])
+        for name in ('apply', 'transport', 'output'):
+            self.assertIn('never put in a newer one', DOC['operations'][name]['request']['properties']['engineInstance']['description'].lower())
+        for case in EXAMPLES['apply']['request']['valid']:  # No example teaches a plain Stop to carry it.
+            kinds = {(one['kind'], one.get('action')) for one in case['body']['changes']}
+            if kinds == {('transport', 'stop')}:
+                self.assertNotIn('expect', case['body'], case['note'])
+
+    def test_a_secret_never_travels_without_its_destination(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**A secret never travels without its destination.**', text)
+        self.assertIn('nothing is stored, neither the secret nor anything else', text)
+        for old in ('goes along again', 'secretFor'):
+            self.assertNotIn(old, text)
+        self.assertIn('missing', DOC['words']['field.error'])
+        self.assertIn('fields_invalid', DOC['operations']['change_line']['errors'])
+
+    def test_the_silence_after_a_crash_ends_only_by_a_command_of_now(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('ends it, and only with a `requestId` and the present `engineInstance`,**', text)
+        said = DOC['warnings']['still_silent_after_crash']
+        self.assertIn('If the person asked for this sound', said)
+        for word in ('requestId', 'engineInstance'):  # An own script learns from it what was missing.
+            self.assertIn(word, said)
 
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():

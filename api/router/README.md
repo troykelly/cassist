@@ -342,7 +342,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     one member then ends the route to the group, so all its rooms are silent, with the warning
     `whole_group`, and a client says so. If they are not known, and such a group plays now, but is
     not itself the `output`: the warning `may_still_play`. An answer has one warning;
-    `may_still_play` goes before the others, and `not_saved_yet` comes last.
+    `may_still_play` goes before the others, then `still_silent_after_crash`, and `not_saved_yet`
+    comes last.
   - **`pause` while something is in `preparing`** is accepted, also for a stopped player: `copying`
     becomes `held`.
   - **`next` and `previous` name the track** that the person saw, `trackInstance`, and how many
@@ -434,7 +435,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   outputs whose volume Cassist applies itself: for a device with a volume of its own, what it
   reports counts, and until then the volume is null. **Cassist never raises the volume of a device
   by itself.**
-- `output`: `percent` (volume of an output or a group), or `correctionMs`. Outside
+- `output`: `percent` (volume of an output or a group), or `correctionMs`. With `percent` it takes
+  `expect` for this output or group only. A slider that goes up carries the `revision` that was
+  shown when the finger went down, in every step; one that goes down never does. Outside
   `correctionRange` it is `invalid_request`; if that is null, `unsupported`.
 - **Volume of a group:** the volume of its loudest output. Setting it changes all in proportion: 40
   and 20 become 60 and 30. The engine remembers the proportion, also at 0, so nothing is lost by
@@ -500,9 +503,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   route; else what was named. For changes of routes on a group it is null. **With `forUndo: true`**
   the answer also has `began: [route ids]`, `ended: [{id, from, to, gain, mute}]` and `revisions:
   {ID: REVISION}`, the new ones of all inputs, outputs and buses that the list changed. An Undo
-  takes back only these, with `expect` from these `revisions`. **`silenced: [output ids]`** always
-  names the outputs in which a `stop` ended what was heard, and nothing is heard afterwards; left
-  out if there is none. A repeat has it too. `transport` has the same.
+  takes back only these, with `expect` from these `revisions`. In `stale`, `current` has for an
+  input its `state`, `outputs` (the rooms that it reaches) and `revision`. **`silenced: [output
+  ids]`** always names the outputs in which a `stop` ended what was heard, and nothing is heard
+  afterwards; left out if there is none. A repeat has it too. `transport` has the same.
 - A new `delayMs`, `forMs`, `syncInSeconds`, position or `leftMs` of a fade is no news if only time
   has passed. **A jump of the position is news:** a seek, a pause, a stall (section 11). `setupAt`
   in `state`, `changes` and `watch` is opaque and changes when the setup changed: whoever has that
@@ -712,21 +716,25 @@ longer *lead*). The design:
   route as muted by somebody. It says: "Cassist ended unexpectedly, and turning something off may
   not have been saved. So this is silent until you turn it on.", with one button that sends an
   ordinary `route` for this pair.
-  - **Only a new command that sends exactly this line there ends it,** whoever sends it, a person or
-    an automation: a `route` for this pair, a `route` of the line to a group with this room, for
-    each room of the group, or a `crossfade` with the line as `in`, at its `to`. It also counts
-    behind a `setRoutes` in the same list: a client in which a person or an automation chooses what
-    a room plays always sends both, for each live line that was chosen, and only for a choice that
-    is made now. It does not first look whether the line is silent, because right after a restart
-    its picture can be old; if it is not silent, the `route` changes nothing. It must have been
-    wished after this start of the engine, and a `route` with `mute: true` does not count. Nothing
-    else ends it: no `setRoute`, also not with `mute: false`, no `setRoutes`, no `setGroup`, no
-    volume, no command for another line or room, and no further restart. An `unroute` takes the
-    silent route away; if a person or an automation then sends the line there anew, that is an
-    ordinary route and is heard. After it, a route that somebody had muted is still muted, and a
-    client says so. If the line goes into a bus, the pair is line and bus, so the reason stands at
-    that route and the button at the room sends it: the line comes back in every room of that bus,
-    and a client says so before the tap.
+  - **Only a new command that sends exactly this line there ends it, and only with a `requestId` and
+    the present `engineInstance`,** whoever sends it, a person or an automation: a `route` for this
+    pair, a `route` of the line to a group with this room, for each room of the group, or a
+    `crossfade` with the line as `in`, at its `to`. It also counts behind a `setRoutes` in the same
+    list: a client in which a person or an automation chooses what a room plays always sends both,
+    for each live line that was chosen, and only for a choice that is made now. It does not first
+    look whether the line is silent, because right after a restart its picture can be old; if it is
+    not silent, the `route` changes nothing. It must have been wished after this start of the
+    engine, and a `route` with `mute: true` does not count. Nothing else ends it: no `setRoute`,
+    also not with `mute: false`, no `setRoutes`, no `setGroup`, no volume, no command for another
+    line or room, and no further restart. An `unroute` takes the silent route away; if a person or
+    an automation then sends the line there anew, that is an ordinary route and is heard. A command
+    that wanted sound and left the line silent, because one of the two was missing or it is older
+    than this start, is a success with the warning `still_silent_after_crash`; `changed` is false
+    unless something else was changed, such as the gain. So a script of one's own over HTTP needs
+    both too. After it, a route that somebody had muted is still muted, and a client says so. If the
+    line goes into a bus, the pair is line and bus, so the reason stands at that route and the
+    button at the room sends it: the line comes back in every room of that bus, and a client says so
+    before the tap.
   - **No client sends a `route` by itself,** neither after a reconnect nor after a new
     `engineInstance`: it shows what `state` says. The engine cannot tell such a `route` from the
     wish of a person. An AI agent sends it only if the person asked for that sound in the
@@ -1433,10 +1441,10 @@ later engine breaks no older app.
   addresses, but lets devices in only where it knows that they are at home. The first: it cannot
   tell what the home network is, and only the computer that it runs on gets in. The second: it has
   read its network cards, and none of them is at home, for example in a container or on a rented
-  server; again only the computer itself gets in. The third: it cannot tell what some network cards
-  are, and refuses connections over them. That can also shut out devices on another card in the same
-  network. The usual rules for networks at home hold everywhere all the same. At most one of the
-  three at a time, in this order.
+  server; again only the computer itself gets in. The third: it cannot tell whether everybody on
+  some network cards is at home, and refuses connections over them. That can also shut out devices
+  on another card in the same network. The usual rules for networks at home hold everywhere all the
+  same. At most one of the three at a time, in this order.
   - `cards` is always there with these three kinds: the names of such cards, 0 to 64 plain texts
     from the system, such as `eth1`. It is only to show, as text; who gets in never depends on it,
     and it need not name them all. If the list is empty, a client names none.
@@ -1684,11 +1692,19 @@ confirm}]`.
 - **Never marked `keepsSecret`, whatever a kind says:** address, port, path, the part after the `?`,
   user name, protocol, encryption or its checking, network card. `name`, `enabled` and `startOn` are
   no settings and forget nothing.
-- **A `change_line` with a secret also has `secretFor`:** the settings without `keepsSecret` as the
-  person SAW them while typing it; what was left open is left out. The client never fills it in from
-  `current` when it sends. If it differs from what would be in force after the change, or is
-  incomplete, the answer is `stale` with the whole line in `current`; nothing is stored and nothing
-  is sent. Without it: `invalid_request`. `add_line` needs none, because both are typed into one form.
+- **A secret never travels without its destination.** A `change_line` that carries a secret has, in
+  the same `settings`, also every setting of this kind without `keepsSecret`; one that was left open
+  is `null`. The engine stores all of it in one step. If one is missing: `fields_invalid`, which
+  names each of them with `missing`, and nothing is stored, neither the secret nor anything else. A
+  client that does not know such a key says "Update this app". `revision` is compared first. The
+  values are those that the person SAW while typing; a client never fills them in from a newer
+  `current`, because no engine can notice that. A `null` for a secret that is made carries none and
+  needs nothing.
+- **What stands for a hidden part of an address is a mark, never a value.** An
+  address that comes back with it, or cut short by it, is refused with `hidden_part` at the field:
+  "Paste the whole address again." The hidden part is a secret itself: to change only the password,
+  a person types both again, and a new address without a password forgets both. A client says beside
+  the field: "This address may hold a password, so Cassist does not show all of it."
 - With `make`, `null` means "make a new one". It comes back once, in `made`, only in this
   one answer, with `Cache-Control: no-store`. If that answer is lost, `change_line` makes another.
   Such a secret can be replaced, and goes only with its line.

@@ -1171,6 +1171,10 @@
       "minItems": 1,
       "maxItems": 100
      },
+     "forUndo": {
+      "type": "boolean",
+      "description": "The answer then names what this list began and ended, for an Undo."
+     },
      "expect": {
       "type": "object",
       "additionalProperties": {
@@ -1190,7 +1194,7 @@
      },
      "engineInstance": {
       "$ref": "#/defs/id",
-      "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
+      "description": "The engineInstance of the state that the person or the agent SAW. Never put in a newer one for an older wish. Only together with requestId."
      },
      "byHand": {
       "const": true,
@@ -1511,7 +1515,7 @@
      },
      "engineInstance": {
       "$ref": "#/defs/id",
-      "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
+      "description": "The engineInstance of the state that the person or the agent SAW. Never put in a newer one for an older wish. Only together with requestId."
      },
      "byHand": {
       "const": true,
@@ -1857,6 +1861,13 @@
      "changed": {
       "type": "boolean"
      },
+     "silenced": {
+      "type": "array",
+      "items": {
+       "$ref": "#/defs/id"
+      },
+      "description": "Outputs in which a stop ended what was heard. Nothing is heard there afterwards."
+     },
      "warning": {
       "anyOf": [
        {
@@ -2161,6 +2172,17 @@
      "id": {
       "$ref": "#/defs/id"
      },
+     "expect": {
+      "type": "object",
+      "additionalProperties": {
+       "$ref": "#/defs/at"
+      },
+      "maxProperties": 1,
+      "propertyNames": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+      },
+      "description": "Only with percent, for a slider that goes up: this output or group and the revision that was shown when the finger went down."
+     },
      "percent": {
       "type": "integer",
       "minimum": 0,
@@ -2179,7 +2201,7 @@
      },
      "engineInstance": {
       "$ref": "#/defs/id",
-      "description": "The engineInstance that state showed when you first sent this. Only together with requestId."
+      "description": "The engineInstance of the state that the person or the agent SAW. Never put in a newer one for an older wish. Only together with requestId."
      },
      "ageMs": {
       "type": "integer",
@@ -2240,6 +2262,7 @@
     "path": "/v1/router/output"
    },
    "errors": [
+    "stale",
     "invalid_request",
     "unknown_field",
     "forbidden",
@@ -6558,6 +6581,7 @@
  },
  "warnings": {
   "live_goes_on": "Live sound cannot be paused, and is still heard there.",
+  "still_silent_after_crash": "This line is still silent after a crash, and nothing was turned on. If the person asked for this sound, read state and send the route again with a new requestId and its engineInstance.",
   "not_saved_yet": "The sound is off, but this is not saved yet. After a power cut it could start again.",
   "members_unknown": "This speaker group may contain a speaker that already plays this.",
   "may_still_play": "A speaker group whose members are not known is playing. If this room is in it, it may still play.",
@@ -7063,6 +7087,13 @@
     "removable": {
      "type": "boolean"
     },
+    "notOnDisk": {
+     "type": "boolean",
+     "description": "Cassist could not save this, so it is gone after a restart. Not for what was meant to be temporary."
+    },
+    "revision": {
+     "$ref": "#/defs/at"
+    },
     "temporary": {
      "type": "boolean"
     },
@@ -7232,7 +7263,8 @@
     "name",
     "kind",
     "state",
-    "health"
+    "health",
+    "revision"
    ]
   },
   "bus": {
@@ -7596,9 +7628,9 @@
       }
      ]
     },
-    "temporary": {
+    "notOnDisk": {
      "type": "boolean",
-     "description": "Cassist could not save this route, so it is gone after a restart. Not for the route of an input that was meant to be temporary."
+     "description": "Cassist could not save this, so it is gone after a restart. Not for what was meant to be temporary."
     },
     "whole": {
      "const": true,
@@ -9411,6 +9443,13 @@
     "removable": {
      "type": "boolean"
     },
+    "notOnDisk": {
+     "type": "boolean",
+     "description": "Cassist could not save this, so it is gone after a restart. Not for what was meant to be temporary."
+    },
+    "revision": {
+     "$ref": "#/defs/at"
+    },
     "temporary": {
      "type": "boolean"
     },
@@ -9873,9 +9912,9 @@
     "state": {
      "$ref": "#/defs/word"
     },
-    "temporary": {
+    "notOnDisk": {
      "type": "boolean",
-     "description": "Cassist could not save this route, so it is gone after a restart. Not for the route of an input that was meant to be temporary."
+     "description": "Cassist could not save this, so it is gone after a restart. Not for what was meant to be temporary."
     },
     "reason": {
      "anyOf": [
