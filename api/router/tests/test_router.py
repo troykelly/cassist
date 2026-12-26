@@ -357,11 +357,12 @@ class Router(unittest.TestCase):
         good = [one for _, _, _, cases in self.parts() for one in commands(cases['valid'])]
         self.assertGreater(len(good), 8)
         for one in good:
-            self.assertIn('ageMs', one, one)
+            self.assertNotEqual('ageMs' in one, 'check' in one, one)
         without = [step for case in EXAMPLES['repeats']['engine'] for step in case['steps'] if 'requestId' in step['body'] and 'ageMs' not in step['body']]
         self.assertEqual([(step['gives'], step.get('warns')) for step in without], [('done', 'age_missing'), ('invalid_request', None), ('repeated', None)])
         text = ' '.join((ROOT / 'README.md').read_text().split())
         for rule in ('**`ageMs`, the time since the wish, goes with every `requestId`:** 0 at the first try', '**If it is missing, only what makes it quieter is done,**',
+                     '**If two times are the same, the one from the last row counts as the newer one,**', 'if one of them is refused, the whole list is.**', '**The engine also compares the whole before and after:**',
                      '**What must always act, a stop, a mute or a lower level, is sent alone.**', '**The aim: a mistake of a client can only make it quieter, never louder.**', 'Two limits are known.'):
             self.assertIn(rule, text)
         for gone in ('order of sending wins', 'and was wished before it'):
