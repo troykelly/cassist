@@ -7,6 +7,7 @@
 //! yet.**
 
 pub mod clock;
+pub mod connection;
 pub mod pairing;
 pub mod rules;
 pub mod wire;

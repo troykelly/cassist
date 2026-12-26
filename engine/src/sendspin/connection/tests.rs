@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{
+    super::{
+        rules::Active,
+        wire::{
+            client::{self, Message as FromClient, SourceCommand},
+            pair, server,
+            server::Message as FromServer,
+            Activity, Bytes, Codec, Format, Handshake, Roles, StreamFormat, What,
+        },
+    },
+    *,
+};
+use std::collections::VecDeque;
+
+const ALL: &[Role] = &[
+    Role::Player,
+    Role::Source,
+    Role::Artwork,
+    Role::Visualizer,
+    Role::Metadata,
+];
+
+fn active(activities: &[Activity], roles: &[Role]) -> Active {
+    Active {
+        activities: Set::of(activities),
+        roles: Set::of(roles),
+    }
+}
+
+fn playing() -> Active {
+    active(&[Activity::Playback], ALL)
+}
+
+fn state(is_available: bool, has_all: bool) -> FromClient {
+    let format = client::State {
+        available: is_available,
+        ..Default::default()
+    };
+    if !has_all {
+        return FromClient::State(format);
+    }
+    FromClient::State(client::State {
+        player: Some(client::Player {
+            volume: None,
+            muted: None,
+            output_delay_ms: 0,
+            required_lead_time_ms: 0,
+            min_buffer_ms: 0,
+            supported_commands: Set::default(),
+            format: None,
+            multichannel_group: None,
+        }),
+        source: Some(client::Source {
+            signal: client::Signal::Present,
+            supported_commands: None,
+            name: None,
+        }),
+        artwork: Some(super::super::wire::Artwork {
+            channels: Vec::new(),
+        }),
+        visualizer: Some(client::Visualizer {
+            types: Set::default(),
+            rate_max: 1,
+            spectrum: None,
+        }),
+        ..format
+    })
+}
+
+fn pcm() -> StreamFormat {
+    StreamFormat {
+        format: Format {
+            codec: Codec::Pcm,
+            channels: 2,
+            sample_rate: 48_000,
+            bit_depth: 16,
+        },
+        header: None,
+    }
+}
+
+fn open() -> FromClient {
+    FromClient::StreamStart(client::StreamStart {
+        source: Some(pcm()),
+    })
+}
+
+fn close() -> FromClient {
+    FromClient::StreamEnd(client::StreamEnd { roles: None })
+}
+
+fn hello_of_client() -> FromClient {
+    FromClient::Hello(client::Hello {
+        name: Default::default(),
+        device_info: None,
+        supported_roles: Roles::of(ALL),
+        player: None,
+        visualizer: None,
+        supported_pair_methods: pair::Methods::default(),
+        unpaired_access: client::Access { enabled: false },
+    })
+}
+
+fn handshake() -> Handshake {
+    Handshake {
+        data: Bytes(Vec::new()),
+    }
+}
+
+/// A server whose client is there and has told everything.
+fn ready() -> Server {
+    let mut server = Server::new();
+    server.take(Some(&hello_of_client())).unwrap();
+    assert!(server.activate(playing()));
+    server.take(Some(&state(true, true))).unwrap();
+    server
+}
+
+#[test]
+fn a_client_has_to_keep_the_order_at_the_beginning() {
+    let time = FromClient::Time(client::Time {
+        client_transmitted: 1,
+    });
+    let mut server = Server::new();
+    // Not even unknown messages may come before the first activation.
+    assert_eq!(server.clone().take(None).unwrap_err().what, What::Sequence);
+    assert!(server.clone().take(Some(&time)).is_err());
+    assert!(!server.activate(playing()), "there is no hello yet");
+    // Only a goodbye.
+    let bye = FromClient::Goodbye(client::Goodbye { reason: None });
+    assert!(server.clone().take(Some(&bye)).is_ok());
+
+    server.take(Some(&hello_of_client())).unwrap();
+    assert!(server.clone().take(Some(&hello_of_client())).is_err());
+    assert!(server.clone().take(Some(&time)).is_err());
+    assert!(!server.may_tell(Role::Metadata) && !server.start(Stream::Player));
+    assert!(server.activate(playing()));
+    assert!(server.take(Some(&time)).is_ok() && server.take(None).is_ok());
+    assert!(server.take(Some(&hello_of_client())).is_err());
+}
+
+#[test]
+fn a_stream_waits_for_the_client() {
+    let mut server = Server::new();
+    server.take(Some(&hello_of_client())).unwrap();
+    server.activate(playing());
+    assert!(!server.start(Stream::Player), "nothing was told");
+    assert!(!server.may_tell(Role::Metadata) && !server.may_command(Role::Player));
+    server.take(Some(&state(true, false))).unwrap();
+    assert!(server.may_tell(Role::Metadata));
+    assert!(!server.start(Stream::Player), "its own state is missing");
+    server.take(Some(&state(false, true))).unwrap();
+    assert!(!server.start(Stream::Player), "it is not there");
+    server.take(Some(&state(true, false))).unwrap();
+    assert!(server.start(Stream::Player) && server.is_streaming(Stream::Player));
+    assert!(!server.end(Set::of(&[Stream::Artwork])), "it never began");
+    assert!(!server.end(Set::default()));
+
+    // Without playback only pictures go on, and the others have to end first.
+    assert!(server.start(Stream::Artwork));
+    let quiet = active(&[], ALL);
+    assert_eq!(server.to_end(quiet), Set::of(&[Stream::Player]));
+    assert!(!server.activate(quiet));
+    assert!(server.end(Set::of(&[Stream::Player])));
+    assert!(server.activate(quiet) && server.is_streaming(Stream::Artwork));
+    assert!(!server.start(Stream::Player) && !server.start_source());
+
+    // A role that comes back tells its state again.
+    let mut server = ready();
+    assert!(server.activate(active(&[Activity::Playback], &[Role::Source])));
+    assert!(server.activate(playing()));
+    assert!(!server.start(Stream::Player));
+    assert!(server.start_source(), "this one was there all the time");
+    server.take(Some(&state(true, true))).unwrap();
+    assert!(server.start(Stream::Player));
+}
+
+#[test]
+fn a_source_comes_only_if_it_was_asked() {
+    let mut server = ready();
+    assert_eq!(server.take(Some(&open())).unwrap_err().what, What::Sequence);
+    let mut server = ready();
+    assert!(server.take_audio().is_err());
+    assert!(server.start_source());
+    server.take(Some(&open())).unwrap();
+    assert!(server.source_is_open() && server.take_audio().is_ok());
+    // Another format, without a new start.
+    server.take(Some(&open())).unwrap();
+    server.take(Some(&close())).unwrap();
+    assert!(server.take_audio().is_err());
+    assert!(server.take(Some(&open())).is_err(), "each start opens one");
+
+    // It declines, and may not come after that.
+    let mut server = ready();
+    server.start_source();
+    server.take(Some(&close())).unwrap();
+    assert!(server.take(Some(&open())).is_err());
+
+    // Its answer to an old start arrives after the role is gone: to be borne.
+    let mut server = ready();
+    server.start_source();
+    assert!(server.activate(active(&[], &[])));
+    assert!(server.take(Some(&open())).is_ok() && server.take_audio().is_ok());
+    // Not while it says that it is not there.
+    server.take(Some(&state(false, false))).unwrap();
+    assert!(server.take_audio().is_err());
+}
+
+#[test]
+fn a_new_handshake_has_its_own_order() {
+    let mut server = ready();
+    assert!(server.start(Stream::Player));
+    assert!(server.begin_handshake() && !server.begin_handshake());
+    // What the client sent before is still good, but nothing goes out.
+    assert!(server.take(Some(&state(true, true))).is_ok());
+    assert!(!server.may_tell(Role::Metadata) && !server.is_streaming(Stream::Player));
+    assert!(!server.activate(playing()));
+    let answer = FromClient::Handshake(handshake());
+    server.take(Some(&answer)).unwrap();
+    assert!(server.clone().take(Some(&state(true, true))).is_err());
+    assert!(server.activate(playing()));
+    // Streams and states went on all the time.
+    assert!(server.is_streaming(Stream::Player) && server.may_tell(Role::Metadata));
+    assert!(server.take(Some(&answer)).is_err(), "nobody asked for one");
+}
+
+#[test]
+fn pairings_are_counted_since_the_last_handshake() {
+    let pair = active(&[Activity::Pairing], &[]);
+    let init = FromClient::PairInit(pair::ClientInit {
+        pairing_index: 1,
+        commit_b: None,
+    });
+    let mut server = Server::new();
+    server.take(Some(&hello_of_client())).unwrap();
+    server.activate(active(&[], &[]));
+    // Before the first one it is a fault, not an old one.
+    assert!(server.expect().is_pairing);
+    assert!(server.clone().take(Some(&init)).is_err());
+    server.activate(pair);
+    server.activate(pair);
+    assert_eq!(server.pairing_index(), 2);
+    assert!(server.expect().is_pairing && server.take(Some(&init)).is_ok());
+    server.activate(active(&[], &[]));
+    assert!(!server.expect().is_pairing, "late ones are left out");
+    server.begin_handshake();
+    let answer = FromClient::Handshake(handshake());
+    server.take(Some(&answer)).unwrap();
+    assert_eq!(server.pairing_index(), 0);
+}
+
+fn activation(next: Active) -> FromServer {
+    FromServer::Activate(server::Activate {
+        activities: next.activities,
+        active_roles: Some(Roles {
+            known: next.roles,
+            ..Default::default()
+        }),
+        pairing: next
+            .activities
+            .has(Activity::Pairing)
+            .then_some(pair::Choice {
+                method: pair::Method::StaticCode,
+                format: None,
+            }),
+    })
+}
+
+fn hello_of_server() -> FromServer {
+    FromServer::Hello(server::Hello {
+        name: Default::default(),
+        languages: None,
+        source: None,
+    })
+}
+
+fn asks_source(command: SourceCommand) -> FromServer {
+    FromServer::Command(server::Command {
+        source: Some(command),
+        ..Default::default()
+    })
+}
+
+fn joined() -> Client {
+    let mut client = Client::new(true);
+    client.take(Some(&hello_of_server())).unwrap();
+    client.take(Some(&activation(playing()))).unwrap();
+    assert_eq!(client.apply(playing()).tell, Set::of(ALL));
+    assert!(client.tell(true, 1));
+    client
+}
+
+#[test]
+fn a_client_waits_for_the_server_and_for_its_clock() {
+    let mut client = Client::new(true);
+    assert!(client.clone().take(None).is_err() && !client.may_send());
+    assert!(client.clone().take(Some(&activation(playing()))).is_err());
+    client.take(Some(&hello_of_server())).unwrap();
+    assert!(client.clone().take(Some(&hello_of_server())).is_err());
+    assert!(!client.tell(true, 1));
+    client.take(Some(&activation(playing()))).unwrap();
+    client.apply(playing());
+    assert!(client.may_send() && !client.tell(true, 0) && client.tell(true, 1));
+    // Later states do not wait: the filter lasts as long as the connection.
+    assert!(client.tell(true, 0));
+
+    client
+        .take(Some(&FromServer::Handshake(handshake())))
+        .unwrap();
+    assert!(!client.may_send() && client.clone().take(None).is_err());
+    client.take(Some(&activation(playing()))).unwrap();
+    assert!(client.may_send());
+}
+
+#[test]
+fn a_client_streams_its_source_only_while_it_is_wanted() {
+    let start = asks_source(SourceCommand::Start);
+    let stop = asks_source(SourceCommand::Stop(None));
+    let mut client = joined();
+    assert!(!client.open_source() && !client.end_source());
+    client.take(Some(&start)).unwrap();
+    client.take(Some(&stop)).unwrap();
+    assert!(!client.open_source(), "taken back");
+    client.take(Some(&start)).unwrap();
+    client.take(Some(&start)).unwrap();
+    assert!(client.open_source() && client.source_is_open());
+    // Another start while it runs is no promise for later.
+    client.take(Some(&start)).unwrap();
+    assert!(!client.tell(false, 1), "first the stream has to end");
+    assert!(client.end_source() && !client.open_source());
+    assert!(client.tell(false, 1));
+    client.take(Some(&start)).unwrap();
+    assert!(!client.source_is_wanted(), "it is not there");
+    assert!(client.tell(true, 1) && !client.open_source());
+
+    // Without playback, or without the role, it ends.
+    for next in [
+        active(&[], ALL),
+        active(&[Activity::Playback], &[Role::Player]),
+    ] {
+        let mut client = joined();
+        client.take(Some(&start)).unwrap();
+        assert!(client.open_source());
+        assert!(client.apply(next).end_source && !client.source_is_open());
+        assert!(!client.open_source());
+    }
+}
+
+#[test]
+fn what_an_activation_takes_away_is_cleared() {
+    let mut client = joined();
+    let start = FromServer::StreamStart(server::StreamStart {
+        player: Some(pcm()),
+        artwork: Some(super::super::wire::Artwork {
+            channels: Vec::new(),
+        }),
+        ..Default::default()
+    });
+    client.take(Some(&start)).unwrap();
+    assert!(client.is_streaming(Stream::Player));
+    let applied = client.apply(active(&[], &[Role::Player, Role::Artwork]));
+    let gone = [Role::Player, Role::Source, Role::Visualizer, Role::Metadata];
+    assert_eq!(applied.clear, Set::of(&gone));
+    assert!(client.is_streaming(Stream::Artwork) && !client.is_streaming(Stream::Player));
+    let end = FromServer::StreamEnd(server::StreamEnd { roles: None });
+    client.take(Some(&end)).unwrap();
+    assert!(!client.is_streaming(Stream::Artwork));
+}
+
+/// Both sides do anything that they may, while messages are on their way in both directions.
+/// Neither ever finds a fault in the other, and no sound of a source comes unasked.
+#[test]
+fn at_random_two_honest_sides_never_quarrel() {
+    let mut dice = 0x5eed_u64;
+    let mut throw = |sides: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % sides
+    };
+    /// A message, or sound of the source.
+    #[allow(clippy::large_enum_variant, reason = "only a test")]
+    enum Sent {
+        Message(FromClient),
+        Sound,
+    }
+    let (mut opened, mut sounds, mut handshakes) = (0, 0, 0);
+    for _ in 0..500 {
+        let mut server = Server::new();
+        let mut client = Client::new(true);
+        let mut down: VecDeque<FromServer> = [hello_of_server()].into();
+        let mut up: VecDeque<Sent> = VecDeque::new();
+        for _ in 0..300 {
+            match throw(12) {
+                0..=2 => {
+                    let Some(message) = down.pop_front() else {
+                        continue;
+                    };
+                    client.take(Some(&message)).expect("the server is honest");
+                    match message {
+                        FromServer::Hello(_) => up.push_back(Sent::Message(hello_of_client())),
+                        FromServer::Handshake(noise) => {
+                            up.push_back(Sent::Message(FromClient::Handshake(noise)));
+                        }
+                        FromServer::Activate(activate) => {
+                            let next = Active {
+                                activities: activate.activities,
+                                roles: activate.active_roles.unwrap().known,
+                            };
+                            if client.apply(next).end_source {
+                                up.push_back(Sent::Message(close()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                3..=5 => match up.pop_front() {
+                    Some(Sent::Message(message)) => {
+                        server.take(Some(&message)).expect("the client is honest");
+                    }
+                    Some(Sent::Sound) => {
+                        server.take_audio().expect("the sound was asked for");
+                        sounds += 1;
+                    }
+                    None => {}
+                },
+                6 => {
+                    let next = match throw(3) {
+                        0 => playing(),
+                        1 => active(&[], ALL),
+                        _ => active(&[Activity::Playback], &[Role::Player]),
+                    };
+                    let ends = server.to_end(next);
+                    if !ends.is_empty() && server.end(ends) {
+                        let roles = Some(ends);
+                        down.push_back(FromServer::StreamEnd(server::StreamEnd { roles }));
+                    }
+                    if server.activate(next) {
+                        down.push_back(activation(next));
+                    }
+                }
+                7 if server.start_source() => {
+                    down.push_back(asks_source(SourceCommand::Start));
+                }
+                8 if server.may_command(Role::Source) => {
+                    down.push_back(asks_source(SourceCommand::Stop(None)));
+                }
+                9 if throw(4) == 0 && server.begin_handshake() => {
+                    handshakes += 1;
+                    down.push_back(FromServer::Handshake(handshake()));
+                }
+                10 if client.source_is_open() => {
+                    if throw(3) > 0 {
+                        up.push_back(Sent::Sound);
+                    } else if client.end_source() {
+                        up.push_back(Sent::Message(close()));
+                    }
+                }
+                10 if client.source_is_wanted() => {
+                    if throw(4) == 0 && client.end_source() {
+                        up.push_back(Sent::Message(close()));
+                    } else if client.open_source() {
+                        opened += 1;
+                        up.push_back(Sent::Message(open()));
+                    }
+                }
+                11 => {
+                    let is_available = throw(4) > 0;
+                    if client.tell(is_available, 1) {
+                        up.push_back(Sent::Message(state(is_available, true)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // So that this does not pass because nothing happens.
+    assert!(
+        opened > 100 && sounds > 100 && handshakes > 100,
+        "{opened} {sounds} {handshakes}"
+    );
+}

@@ -3,7 +3,7 @@
 [Sendspin](https://github.com/Sendspin/spec) is an open protocol of the Open Home Foundation for music in several
 rooms. Cassist is to speak it in both directions, as server and as client
 ([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are its messages
-([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)), the rules about who may do what ([`rules`](src/sendspin/rules.rs)), the course of a pairing ([`pairing`](src/sendspin/pairing.rs)). Nothing in the engine uses them,** and nothing was tried with another
+([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)), the rules about who may do what ([`rules`](src/sendspin/rules.rs)), the course of a pairing ([`pairing`](src/sendspin/pairing.rs)), the order of a connection ([`connection`](src/sendspin/connection.rs)). Nothing in the engine uses them,** and nothing was tried with another
 program yet.
 
 **Edition:** the specification at commit `ab78a8fbfb7d55c72010c25ccbffebe814371fed`, 24 December 2026. That is
@@ -69,3 +69,9 @@ same form.
   after somebody opens a new window at the device.
 - **Refused:** a key that everybody knows, a device that changes its part of the code after it saw ours, and answers in the
   wrong order. Late answers to an old pairing are left out.
+
+## The order of a connection
+
+Which message may come and go at which moment, for both sides: the beginning, a new handshake, streams, and a source that
+sends only while it was asked. One test lets two honest sides act at random, with messages that cross: neither may ever find
+a fault in the other.
