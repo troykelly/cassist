@@ -169,7 +169,8 @@ object! {
         need track_progress: i64 = nearest,
         /// In milliseconds. 0 if it has no end, or nobody knows it.
         need track_duration: i64 = nearest,
-        /// In thousandths. 0 while paused.
+        /// In thousandths. 0 while paused. Like all here it can be at the end of its range, so whoever
+        /// calculates a position has to limit it.
         need playback_speed: i64 = nearest,
     }
 }

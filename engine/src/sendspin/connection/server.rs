@@ -63,6 +63,9 @@ pub struct Server {
     asked: Vec<(u32, Active)>,
     /// What the client had for certain before the first of these.
     before: Active,
+    /// A handshake came before the answer to a pairing, and the answer is lost. So nobody knows what
+    /// is active at the client, until we send an activation that it cannot refuse.
+    is_unsure: bool,
 }
 
 impl Server {
@@ -82,6 +85,7 @@ impl Server {
             source_is_wanted: false,
             asked: Vec::new(),
             before: Active::default(),
+            is_unsure: false,
         }
     }
 
@@ -125,6 +129,7 @@ impl Server {
             (Phase::Handshake, Some(Message::Handshake(_))) => {
                 self.phase = Phase::NewKeys;
                 self.pairings = 0;
+                self.is_unsure |= !self.asked.is_empty();
                 self.asked.clear();
                 return Ok(());
             }
@@ -239,11 +244,14 @@ impl Server {
     /// lost the role, so it would not tell its state again, and if we never hear the refusal, we
     /// would wait for that for ever. If a role has to go, as with new keys that allow none, first
     /// send an activation without a pairing: no key forbids that, and no client can refuse it so.
+    /// The same after a handshake that came before the answer to a pairing. Send the two directly
+    /// after each other: in between, the connection counts as idle, and another server could take
+    /// its place.
     pub fn activate(&mut self, next: Active) -> bool {
         let may = matches!(self.phase, Phase::Greeted | Phase::Active | Phase::NewKeys);
         let pairs = next.activities.has(Activity::Pairing);
         let takes_away = !self.active.roles.without(next.roles).is_empty();
-        if !may || !self.to_end(next).is_empty() || pairs && takes_away {
+        if !may || !self.to_end(next).is_empty() || pairs && (takes_away || self.is_unsure) {
             return false;
         }
         self.phase = Phase::Active;
@@ -257,6 +265,7 @@ impl Server {
             // This one cannot be refused, so it says alone what is active now. The client has kept
             // the state of each role that it had, and so have we, as no pairing takes one away.
             self.asked.clear();
+            self.is_unsure = false;
         }
         // Whoever comes back has to tell its state again.
         self.told = self.told.both(self.active.roles).both(next.roles);

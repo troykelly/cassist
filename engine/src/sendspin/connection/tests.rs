@@ -368,6 +368,15 @@ fn a_refusal_that_nobody_hears_costs_no_state() {
     assert!(server.activate(active(&[], &[])) && server.activate(bare));
     assert_eq!(server.pairing_index(), 1);
 
+    // Two that are refused, with a handshake between them: we must not go back to the first one.
+    let mut server = ready();
+    assert!(server.activate(pair) && server.begin_handshake());
+    server.take(Some(&answer)).unwrap();
+    assert!(!server.activate(pair), "nobody knows what the client has");
+    assert!(server.activate(playing()) && server.activate(pair));
+    server.take(Some(&refuse)).unwrap();
+    assert_eq!(server.active(), playing());
+
     // A role that came with the pairing goes with it.
     let mut server = ready();
     let few = active(&[Activity::Playback], &[Role::Player]);
@@ -580,6 +589,7 @@ fn at_random_two_honest_sides_never_quarrel() {
         Sound,
     }
     let (mut opened, mut sounds, mut unwanted, mut handshakes) = (0, 0, 0, 0);
+    let (mut refusals, mut unheard) = (0, 0);
     for _ in 0..2_000 {
         let mut server = Server::new();
         let mut client = Client::new(true);
@@ -587,7 +597,13 @@ fn at_random_two_honest_sides_never_quarrel() {
         let mut up: VecDeque<Sent> = VecDeque::new();
         // Kept apart from what is tested.
         let mut is_wanted = false;
+        // Since a handshake began, as a refusal can get lost in it.
+        let mut is_unsure = false;
         for _ in 0..300 {
+            // Once all has arrived, both sides think the same, also after refusals that crossed.
+            if down.is_empty() && up.is_empty() && !is_unsure {
+                assert_eq!(server.active(), client.active());
+            }
             match throw(12) {
                 0..=2 => {
                     let Some(message) = down.pop_front() else {
@@ -606,8 +622,25 @@ fn at_random_two_honest_sides_never_quarrel() {
                                 activities: activate.activities,
                                 roles: activate.active_roles.unwrap().known,
                             };
+                            let pairs = next.activities.has(Activity::Pairing);
+                            let pairing_index = client.pairing_index();
+                            if pairs && throw(2) == 0 {
+                                let abort = pair::ClientAbort {
+                                    pairing_index,
+                                    reason: Some(pair::AbortReason::MethodNotSupported),
+                                };
+                                up.push_back(Sent::Message(FromClient::PairAbort(abort)));
+                                continue;
+                            }
                             if client.apply(next).end_source {
                                 up.push_back(Sent::Message(close()));
+                            }
+                            if pairs {
+                                let pending = pair::Pending {
+                                    pairing_index,
+                                    message: None,
+                                };
+                                up.push_back(Sent::Message(FromClient::PairPending(pending)));
                             }
                         }
                         _ => {}
@@ -621,6 +654,13 @@ fn at_random_two_honest_sides_never_quarrel() {
                         if matches!(message, FromClient::State(ref state) if !state.available) {
                             is_wanted = false;
                         }
+                        if matches!(message, FromClient::PairAbort(_)) {
+                            refusals += 1;
+                            unheard += u32::from(read.is_none());
+                            // Nobody plays any more if nobody did before the pairing.
+                            is_wanted &= server.active().activities.has(Activity::Playback)
+                                && server.active().roles.has(Role::Source);
+                        }
                     }
                     Some(Sent::Sound) => {
                         let sound = server.take_audio().expect("the sound was asked for");
@@ -631,9 +671,11 @@ fn at_random_two_honest_sides_never_quarrel() {
                     None => {}
                 },
                 6 => {
-                    let next = match throw(3) {
+                    let next = match throw(5) {
                         0 => playing(),
                         1 => active(&[], ALL),
+                        2 => active(&[Activity::Pairing], ALL),
+                        3 => active(&[Activity::Pairing, Activity::Playback], ALL),
                         _ => active(&[Activity::Playback], &[Role::Player]),
                     };
                     let ends = server.to_end(next);
@@ -642,6 +684,7 @@ fn at_random_two_honest_sides_never_quarrel() {
                         down.push_back(FromServer::StreamEnd(server::StreamEnd { roles }));
                     }
                     if server.activate(next) {
+                        is_unsure &= next.activities.has(Activity::Pairing);
                         is_wanted &=
                             next.activities.has(Activity::Playback) && next.roles.has(Role::Source);
                         down.push_back(activation(next));
@@ -659,6 +702,8 @@ fn at_random_two_honest_sides_never_quarrel() {
                 }
                 9 if throw(4) == 0 && server.begin_handshake() => {
                     handshakes += 1;
+                    // Until the next activation that nobody can refuse.
+                    is_unsure = true;
                     down.push_back(FromServer::Handshake(handshake()));
                 }
                 10 if client.source_is_open() => {
@@ -691,4 +736,5 @@ fn at_random_two_honest_sides_never_quarrel() {
         opened > 100 && sounds > 100 && unwanted > 100 && handshakes > 100,
         "{opened} {sounds} {unwanted} {handshakes}"
     );
+    assert!(refusals > 100 && unheard > 10, "{refusals} {unheard}");
 }
