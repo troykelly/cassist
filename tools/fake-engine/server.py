@@ -186,6 +186,7 @@ class Watch:
         """Confirms everything up to this sequence."""
         with self.engine.lock:
             if type(sequence) is int:
+                self.behind = self.behind or self.full() and self.count != self.engine.count  # Before the other thread has seen it.
                 self.unread = [one for one in self.unread if one[0] > sequence]
                 self.engine.lock.notify_all()
 
