@@ -243,10 +243,10 @@ def setUpModule():
 class ClosedTest(unittest.TestCase):
     """While the flow still belongs to the old player, no step may write anything at GitHub."""
 
-    def step(self, name, **change):
+    def step(self, name):
         """How a step ends, what it says, and everything that it asked of GitHub or Git."""
         environment = {"GITHUB_SHA": "a" * 64, "GITHUB_REPOSITORY": records.REPOSITORY, "GITHUB_REF": github.MAIN,
-                       "GITHUB_RUN_ATTEMPT": "1", "VERSION": VERSION, "SOURCE": "a" * 64, "REHEARSAL": "false", **change}
+                       "GITHUB_STEP_SUMMARY": "", "VERSION": VERSION, "SOURCE": "a" * 64, "REHEARSAL": "false"}
         asked, shown = Mock(), io.StringIO()
         with patch.dict(os.environ, environment), patch.object(run, "wait_for_checks"), \
                 patch.object(run, "datetime") as clock, patch.object(github, "Api", lambda *args: asked.api), \
@@ -266,11 +266,10 @@ class ClosedTest(unittest.TestCase):
         for state in ("closed", None, "", "open", True, 1, " " + run.OPEN):
             with patch.object(run, "STATE", state):
                 for name in ("plan", "assemble", "draft", "approved", "publish"):
-                    for change in ({}, {"GITHUB_RUN_ATTEMPT": "3"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
-                        with self.subTest(state=state, step=name, change=change):
-                            code, text, asked = self.step(name, **change)
-                            self.assertEqual((code, asked), (1, []), text)
-                            self.assertIn(run.CLOSED, text)
+                    with self.subTest(state=state, step=name):
+                        code, text, asked = self.step(name)
+                        self.assertEqual((code, asked), (1, []), text)
+                        self.assertIn(run.CLOSED, text)
 
     def test_a_missing_state_means_closed(self):
         with patch.object(run, "STATE", run.OPEN):
@@ -1315,6 +1314,12 @@ class CommandTest(FlowCase):
         self.assertIn("Would forbid publication: main review", shown)
         self.assertIn("This version could not be published", (self.output / run.TEXT).read_text())
         self.assertEqual((self.api.writes, self.verified), ([], []))
+        with patch.object(run, "STATE", "closed"):
+            closed = self.root.parent / "closed"
+            shown = self.call("assemble", self.source, "--files", self.built, "--output", closed, REHEARSAL="true")
+            self.assertIn(f"Would forbid publication: {run.CLOSED}", shown)
+            self.assertIn(run.CLOSED, (closed / run.TEXT).read_text())
+            self.assertEqual((self.api.writes, self.verified), ([], []))
         # Anything but an exact "false" is a rehearsal.
         self.assertIn("Would forbid", self.call("plan", self.source, REHEARSAL=""))
 

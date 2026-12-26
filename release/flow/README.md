@@ -1,7 +1,8 @@
 # Release workflow
 
-> **Closed.** Every step refuses, by `STATE` in [`run.py`](run.py), unless it says exactly that it is
-> open. Only a rehearsal runs; it writes no tag, draft or signature. The flow still
+> **Closed.** Every step that prepares, signs, keeps a draft or publishes refuses, unless `STATE` in
+> [`run.py`](run.py) says exactly that the flow is open. Only a rehearsal runs, and says so; it writes no
+> tag, draft or signature. The flow still
 > builds, tests and describes the old player with a sound card, which Cassist will not ship. It opens
 > when each of those release tests has a counterpart for the router that fails on a planted fault.
 
