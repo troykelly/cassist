@@ -820,6 +820,16 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
             self.assert_abort(await self.pair(entry), "reconfigure_successful")
         self.assertEqual(await PairingFile(self.hass).leftovers({entry.data[CONF_PAIRING]}), [])
 
+    async def test_pairing_again_whatever_the_dates_of_the_certificate(self):
+        entry = await self.added()
+        for days in ((-800, -1), (1, 801)):
+            with self.subTest(days=days):
+                await self.engine.renew(days)
+                before, sent = entry.data[CONF_PAIRING], self.engine.pairings
+                self.assert_abort(await self.pair(entry), "reconfigure_successful")
+                self.assertNotEqual(entry.data[CONF_PAIRING], before)
+                self.assertEqual(self.engine.pairings, sent + 1)
+
     async def test_second_window_ends_when_one_has_paired_again(self):
         entry = await self.added()
         self.engine.upgrade = "503"

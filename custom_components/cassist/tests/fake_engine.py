@@ -183,7 +183,7 @@ class FakeEngine:
     """See the module text."""
 
     def __init__(self) -> None:
-        key = standard_key()
+        key = self._key = standard_key()
         self._context = server_context(leaf(key, "127.0.0.1"), key)
         spki = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
         self.pin = b64(hashlib.sha256(spki).digest())
@@ -247,6 +247,14 @@ class FakeEngine:
     @property
     def connections(self) -> int:
         return len(self._open)
+
+    async def renew(self, days: tuple[int, int]) -> None:
+        """A new certificate with the same key and address, valid only on these days, counted from now."""
+        port = self._server.sockets[0].getsockname()[1]
+        self._server.close()
+        await self.drop()
+        self._context = server_context(leaf(self._key, "127.0.0.1", days), self._key)
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", port, ssl=self._context)
 
     @property
     def watching(self) -> bool:

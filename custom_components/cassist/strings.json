@@ -59,7 +59,7 @@
       "invalid_code": "This code is not complete. Copy all of it and paste it again.",
       "code_refused": "The player did not accept this code. It is wrong, too old or already used. Get a new one with the command above.",
       "cannot_reach": "No answer from this address. Check that the music computer is on, the player is running and both are on your network. The code was not used, so you can paste it again.",
-      "not_confirmed": "Could not confirm that this is your player, so nothing was sent to it. Check that the code and the address come from the same player.",
+      "not_confirmed": "Could not confirm that this is your player, so nothing was sent to it. Get a new code from the player and try again. If it happens again, another device may have this address.",
       "other_player": "This code is from a different player. If you set up the player again from the start, remove it from Home Assistant and add it as new.",
       "still_closed": "Still no answer. Check the music computer, then try again.",
       "still_no_access": "Still no access. Try again in a few minutes.",
