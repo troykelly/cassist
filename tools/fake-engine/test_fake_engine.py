@@ -579,6 +579,109 @@ class Rules(unittest.TestCase):
         self.engine.meanwhile = [{'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'mix'}]
         self.assertNotIn('code', self.apply({'kind': 'transport', 'input': player, 'action': 'stop'}), 'a plain Stop is never refused')
 
+    def test_what_happens_by_itself_changes_no_revision_of_an_input(self):
+        player, seen = self.made()
+        for _ in range(20):  # Until the folder has run out.
+            self.now += 400
+            one = self.state()['inputs'][player]
+        self.assertEqual((one['state'], one['revision']), ('stopped', seen[player]))
+
+    # What could not be saved, and what is silent after a crash
+
+    def test_while_the_disk_refuses(self):
+        self.engine.kept = 'not_reachable'
+        for change in ({'kind': 'createBus', 'name': 'B'}, {'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen']}, {'kind': 'createInput', 'inputKind': 'player', 'name': 'P'}):
+            self.assertEqual(self.apply(change)['code'], 'settings_not_kept')
+        answer = self.apply(play())
+        player = answer['results'][0]['id']
+        self.assertEqual(answer['saved'], 'not_on_disk')
+        self.assertEqual(self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'})['saved'], 'not_on_disk')
+        now = self.state()
+        self.assertEqual([route['notOnDisk'] for route in now['routes'].values()], [True, True])
+        self.assertEqual((now['inputs'][player]['notOnDisk'], now['inputs'][player]['temporary']), (True, False))
+        self.assertNotIn('saved', self.apply({'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 20}))
+        self.engine.kept = None
+        self.assertEqual(self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'}), {'changed': False, 'results': [{'changed': False, 'id': self.way('in-studio', 'out-living')['id']}], 'saved': 'not_on_disk'})
+        self.assertNotIn('saved', self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'replace'}), 'the new one is saved, and it ends the player that is not')
+        self.engine.restart()
+        self.assertEqual(self.heard('out-living'), [])
+        self.assertNotIn(player, self.state()['inputs'])
+        self.assertEqual(self.heard('out-kitchen'), ['in-studio'])
+
+    def way(self, source, to):
+        return next(one for one in self.state()['routes'].values() if (one['from'], one['to']) == (source, to))
+
+    def wish(self, *changes, **more):
+        self.wishes = getattr(self, 'wishes', 0) + 1
+        return self.apply(*changes, requestId=f'wish-{self.wishes}', engineInstance=self.engine.instance, **more)
+
+    def plain(self):
+        """No Cast speakers here: after a restart they are not taken for a live line anyway, which is another reason."""
+        for one in self.engine.data['outputs'].values():
+            one['kind'] = 'aes67'
+
+    def test_silent_after_a_crash(self):
+        self.plain()
+        on = {'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}
+        self.apply(on, {**on, 'to': 'out-living', 'mute': True})
+        self.engine.restart()
+        self.assertEqual(self.way('in-studio', 'out-kitchen')['state'], 'playing', 'an ordinary restart silences nothing')
+        self.engine.restart(crash=True)
+        self.now += 1
+        silent = self.way('in-studio', 'out-kitchen')
+        self.assertEqual((silent['state'], silent['reason'], silent['mute']), ('waiting', 'silent_after_crash', False))
+        for change in ({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-kitchen', 'mute': False}, {'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-studio']},
+                       {'kind': 'setVolume', 'output': 'out-kitchen', 'percent': 50}, {**on, 'mute': True}, {'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-kitchen', 'mute': False, 'gain': -10}):
+            self.assertNotIn('code', self.wish(change))
+            self.assertEqual(self.way('in-studio', 'out-kitchen')['reason'], 'silent_after_crash', change)
+        warned = self.apply(on)
+        self.assertEqual((warned['changed'], warned['results'][0]['warning']['code']), (False, 'still_silent_after_crash'))
+        self.assertNotIn('warning', self.wish({'kind': 'setRoutes', 'to': 'out-kitchen', 'from': ['in-studio']}, on)['results'][1])
+        self.assertEqual((self.way('in-studio', 'out-kitchen')['state'], self.way('in-studio', 'out-living')['reason']), ('playing', 'silent_after_crash'), 'this route alone')
+        self.wish({**on, 'to': 'out-living'})
+        muted = self.way('in-studio', 'out-living')
+        self.assertEqual((muted['state'], muted['mute'], muted['reason']), ('playing', True, None), 'what somebody muted is still muted')
+
+    def test_a_wish_from_before_the_crash_ends_no_silence(self):
+        self.plain()
+        on = {'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}
+        self.apply(on)
+        self.now += 20
+        self.engine.restart(crash=True)
+        self.now += 1
+        late = self.wish(on, ageMs=5000)
+        self.assertEqual((late['changed'], late['results'][0]['warning']['code']), (False, 'still_silent_after_crash'))
+        self.assertEqual(self.way('in-studio', 'out-kitchen')['reason'], 'silent_after_crash')
+        self.assertNotIn('warning', self.wish(on, ageMs=500)['results'][0])
+
+    def test_no_list_goes_round_the_silence(self):
+        self.plain()
+        on, off = {'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'}, {'kind': 'unroute', 'from': 'in-studio', 'to': 'out-kitchen'}
+        self.apply(on)
+        self.engine.restart(crash=True)
+        self.now += 1
+        self.apply(off, on)
+        self.assertEqual(self.way('in-studio', 'out-kitchen')['reason'], 'silent_after_crash')
+        answer = self.wish(off, forUndo=True)
+        self.assertEqual(answer['ended'][0]['reason'], 'silent_after_crash')
+        self.apply(on)
+        self.assertEqual(self.way('in-studio', 'out-kitchen')['state'], 'playing', 'made anew by a second command, it is an ordinary route')
+
+    def test_silent_after_a_crash_through_a_mix_and_a_group(self):
+        self.plain()
+        self.apply({'kind': 'createBus', 'name': 'Synthetic mix', 'ref': 'b'}, {'kind': 'route', 'from': 'in-studio', 'to': 'ref:b'}, {'kind': 'route', 'from': 'ref:b', 'to': 'out-kitchen'},
+                   {'kind': 'createGroup', 'name': 'G', 'outputs': ['out-living', 'out-garden']}, {'kind': 'route', 'from': 'in-studio', 'to': 'out-living'}, {'kind': 'route', 'from': 'in-studio', 'to': 'out-garden'})
+        bus, group = next(iter(self.state()['buses'])), next(iter(self.state()['groups']))
+        self.engine.restart(crash=True)
+        self.now += 1
+        self.assertEqual(self.state()['buses'][bus]['state'], 'stopped')
+        self.assertEqual((self.way(bus, 'out-kitchen')['state'], self.way(bus, 'out-kitchen')['reason']), ('waiting', None))
+        self.assertEqual(self.way('in-studio', bus)['reason'], 'silent_after_crash')
+        self.wish({'kind': 'route', 'from': 'in-studio', 'to': bus})
+        self.assertEqual(self.way(bus, 'out-kitchen')['state'], 'playing')
+        self.wish({'kind': 'route', 'from': 'in-studio', 'to': group})
+        self.assertEqual({self.way('in-studio', room)['reason'] for room in ('out-living', 'out-garden')}, {None})
+
     def test_an_undo_takes_back_only_its_own(self):
         player, _ = self.made()
         answer = self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'replace'}, forUndo=True)

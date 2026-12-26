@@ -165,6 +165,7 @@ class Engine(lines.Setup, listing.Listing):
         self.made_for, self.changed_at, self.gone_at, self.requests, self.history = {}, {}, {}, {}, []
         self.right, self.pages, self.snapshots = 'setup', {}, {}
         self.start = 0  # The count at the start of this engine.
+        self.began, self.of_now = clock(), False
         self.addresses, self.refused, self.setup = {}, [], (0, 1)  # The count and the number of the last change of the setup.
         self.fail = None  # An error that the next request gets, for tests.
         self.meanwhile = []  # What somebody else does just before the next change is carried out, for tests.
@@ -416,6 +417,8 @@ class Engine(lines.Setup, listing.Listing):
             if out and out['kind'] == 'cast_device':  # One that another app has used is taken only by a person. One that was missing comes back by itself.
                 route['_lost'] = bool(out.get('_other') or route.get('_lost'))
                 route['reason'] = route['reason'] or ('not_taken' if route['_lost'] else None)
+            if route.get('_held'):
+                route['reason'] = 'silent_after_crash'
         for one in list(data['inputs'].values()) if end else ():
             if one['kind'] == 'url' and one['state'] == 'playing' and not any(True for _ in self._reaches(data, one['id'])):
                 # Its speaker is missing. It waits, from the tap or from the loss on, and nothing is fetched meanwhile.
@@ -444,10 +447,11 @@ class Engine(lines.Setup, listing.Listing):
                 bus['state'] = 'playing' if any(self._sounds(data, route) for route in data['routes'].values() if route['to'] == bus['id']) else 'stopped'
         for route in data['routes'].values():
             starts = data['inputs'].get(route['from'], {}).get('state') == 'starting'
-            route['state'] = 'playing' if self._sounds(data, route) else 'waiting' if route['reason'] or starts else 'stopped'
-            route['_heard'] = route['state'] == 'playing' or route.get('_heard', False) and route['reason'] == 'unreachable'
+            silent = data['buses'].get(route['from'], {}).get('state') == 'stopped'
+            route['state'] = 'playing' if self._plays(data, route) else 'waiting' if route['reason'] or starts or silent else 'stopped'
+            route['_heard'] = self._sounds(data, route) or route.get('_heard', False) and route['reason'] == 'unreachable'
         for out in data['outputs'].values():
-            busy = any(route['to'] == out['id'] and route['state'] == 'playing' for route in data['routes'].values())
+            busy = any(route['to'] == out['id'] and self._sounds(data, route) for route in data['routes'].values())
             if out['available'] and not out.get('_other'):
                 out['connection'] = ('connected' if out['kind'] != 'multicast' else 'sending') if busy else 'idle'
         for group in data['groups'].values():
@@ -471,8 +475,13 @@ class Engine(lines.Setup, listing.Listing):
 
     @staticmethod
     def _sounds(data, route):
+        return Engine._plays(data, route) and not route['mute']
+
+    @staticmethod
+    def _plays(data, route):
+        """Something comes along this route, also if somebody has muted it."""
         source = data['inputs'].get(route['from']) or data['buses'][route['from']]
-        return source['state'] == 'playing' and not route['mute'] and route['reason'] is None
+        return source['state'] == 'playing' and route['reason'] is None
 
     # Reading
 
@@ -651,6 +660,7 @@ class Engine(lines.Setup, listing.Listing):
             content, now = json.dumps([operation, body], sort_keys=True), self.clock()
             wished, self.wish_age = now - age / 1000, age
             line = line and (line[0], line[1] - told)
+            self.of_now = bool(asked['requestId']) and wished >= self.began  # Only such a command brings back what is silent after a crash.
             if keep:
                 if asked['engineInstance'] != self.instance:
                     raise Refused('outcome_unknown')
@@ -802,7 +812,8 @@ class Engine(lines.Setup, listing.Listing):
                     refused.change = place
                     raise
                 self._settle(new, place == len(changes) - 1)
-                results.append({'changed': new != before, 'id': id, 'warning': warning, **({'volumes': batch.volumes} if batch.volumes else {})})
+                silent = (warning or {}).get('code') == 'still_silent_after_crash'  # Then only what others can see counts.
+                results.append({'changed': any(visible(one) != visible(before[where].get(id_, {})) for where in LISTS for id_, one in new[where].items()) if silent else new != before, 'id': id, 'warning': warning, **({'volumes': batch.volumes} if batch.volumes else {})})
                 ends = change.get('from'), change.get('to') or change.get('output')
                 seen += batch.touched or [{'kind': change['kind'], 'id': id, **{key: batch.id(one) if isinstance(one, str) else None for key, one in zip(('from', 'to'), ends)}}]
         except Refused:
@@ -824,6 +835,11 @@ class Engine(lines.Setup, listing.Listing):
         if changed:
             self.history.append({'at': self.at(), 'time': int(time.time() * 1000), 'client': client, 'clientName': name, 'operation': operation, 'changes': seen})
         answer = {**done(changed), 'results': [short(one) for one in results]}
+        named = {refs.get(one.removeprefix('ref:'), one) for change in changes for one in change.values() if isinstance(one, str)} | {one['id'] for one in results}
+        named |= {room for id in named if id in new['groups'] for room in new['groups'][id]['outputs']}
+        if any(one['notOnDisk'] and one['id'] in named for one in new['inputs'].values()) or any(one['notOnDisk'] and (one['id'] in named or {one['from'], one['to']} <= named) for one in new['routes'].values()) \
+                or self.kept and any(one['temporary'] and id not in was['inputs'] for id, one in new['inputs'].items()):
+            answer['saved'] = 'not_on_disk'
         if any(change.get('action') == 'stop' for change in changes):
             silent = [id for id in was['outputs'] if self._sound(was, id) and not self._sound(new, id)]
             answer |= {'silenced': silent} if silent else {}
@@ -835,7 +851,7 @@ class Engine(lines.Setup, listing.Listing):
 
     @staticmethod
     def _sound(data, id):
-        return any(route['to'] == id and route['state'] == 'playing' for route in data['routes'].values())
+        return any(route['to'] == id and Engine._sounds(data, route) for route in data['routes'].values())
 
     @staticmethod
     def _reached(data, id):
@@ -946,10 +962,19 @@ class Engine(lines.Setup, listing.Listing):
         track['positionMs'] = self._position(one)
         one.update(state='starting' if waits or after else 'playing', reason=None, waitsFor=waits or None, startsInMs=after, _since=self.clock())
 
-    def restart(self):
-        """As the text says: routes stay, live lines go on, players stop, a requestId is forgotten."""
+    def restart(self, crash=False):
+        """As the text says: routes stay, live lines go on, players stop, a requestId is forgotten. `crash`: something that
+        makes live sound quieter was not saved yet, so every live line stays silent until somebody wants it."""
         with self.lock:
             new = copy.deepcopy(self.data)
+            for id in [id for id, route in new['routes'].items() if route['notOnDisk']]:
+                del new['routes'][id]
+            for one in [one for one in new['inputs'].values() if one['notOnDisk']]:
+                Batch(self, new, {}, '', '').drop(one['id'])
+            for route in new['routes'].values():
+                if crash and route['from'] in new['inputs'] and not new['inputs'][route['from']]['player']:
+                    route['_held'] = True
+            self.began = self.clock()
             for one in list(new['inputs'].values()):
                 if one['temporary']:
                     Batch(self, new, {}, '', '').drop(one['id'])
@@ -1048,6 +1073,9 @@ class Batch(listing.Changes):
             route = {'id': self.engine._new('rt'), 'from': source['id'], 'to': to['id'], 'media': ['audio'], 'gain': 0, 'mute': False, 'fade': None,
                      'state': 'stopped', 'reason': None, 'notOnDisk': False}
             self.data['routes'][route['id']] = route
+            route['notOnDisk'] = bool(self.engine.kept) and not source.get('temporary')
+            before = next((one for one in self.engine.data['routes'].values() if one['from'] == source['id'] and one['to'] == to['id']), {})
+            route['_held'] = before.get('_held', False)  # Taken away and made anew in one list: it was silent before, and stays so.
         if settings:
             self.still(route, both='gain' not in settings)
         route.update(settings, _lost=False)
@@ -1075,7 +1103,21 @@ class Batch(listing.Changes):
 
     # One method for each kind of change
 
+    def wake(self, id):
+        """Somebody wants exactly this line exactly here. False: it is silent after a crash, and this wish may be older."""
+        route = self.data['routes'][id]
+        if route.get('_held') and self.engine.of_now:
+            route['_held'] = False
+        return not route.get('_held')
+
+    def lasts(self):
+        """Only lasting set-up is refused while the disk is."""
+        if self.engine.kept:
+            raise Refused('settings_not_kept')
+
     def createInput(self, change):
+        if not change.get('temporary') and change['inputKind'] != 'announcement':
+            self.lasts()
         if 'url' in change.get('source', {}):
             self.source(change['source'])
         one = self.player(change['name'], temporary=change.get('temporary', False) or change['inputKind'] == 'announcement')
@@ -1087,12 +1129,14 @@ class Batch(listing.Changes):
         return one['id']
 
     def createBus(self, change):
+        self.lasts()
         id = self.engine._new('bus')
         self.data['buses'][id] = {'id': id, 'name': change['name'], 'media': ['audio'], 'channels': change.get('channels', 2), 'createdBy': self.name,
                                   'state': 'stopped', 'reason': None, 'revision': 'r0'}
         return id
 
     def createGroup(self, change):
+        self.lasts()
         for one in change['outputs']:
             if one not in self.data['outputs']:
                 raise Refused('not_found', 'outputs', one)
@@ -1159,6 +1203,8 @@ class Batch(listing.Changes):
                 elif target['members'] and any(self.between(source['id'], member) for member in target['members']):
                     raise Refused('group_member', 'to', one)
             ids.append(self.connect(source, target, **settings))
+            if not change.get('mute') and not self.wake(ids[-1]):
+                warning = {'code': 'still_silent_after_crash', 'message': API['warnings']['still_silent_after_crash']}
         return None if to['id'] in self.data['groups'] else ids[0], warning
 
     def named(self, change):
@@ -1236,6 +1282,7 @@ class Batch(listing.Changes):
         if not own:
             own = self.player(self.title(f"{to['name']} player"))
             self.engine.made_for[to['id']] = own['id']
+            own['notOnDisk'] = bool(self.engine.kept)
         for one in rooms:
             self.connect(own, self.data['outputs'][one])
         if 'source' in change:
@@ -1311,6 +1358,7 @@ class Batch(listing.Changes):
             if not old:
                 raise Refused('not_found', 'out', source['id'])
             id = self.connect(new, self.data['buses'].get(one) or self.data['outputs'][one])
+            self.wake(id)
             route = self.data['routes'][id]
             # It begins when the new sound is there. Until then, the old one stays.
             route['_cross'] = {'out': old['id'], 'in': (route['gain'], change['ms'], change.get('curve', 'equal_power'), None if there else (None,))}

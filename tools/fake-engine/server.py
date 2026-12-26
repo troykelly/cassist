@@ -545,7 +545,7 @@ class Handler(BaseHTTPRequestHandler):
         """Only the fake has this: what a home does by itself."""
         try:
             if self.path == '/fake/restart':
-                self.engine.restart()
+                self.engine.restart(body.get('crash') is True)
                 self.server.sessions |= self.server.leaving  # What was not saved is as before.
                 self.server.leaving.clear()
                 self.server.code, self.server.repeats = None, {}  # They live only in the engine that runs.

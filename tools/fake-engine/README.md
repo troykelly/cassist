@@ -33,7 +33,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/search` | `{"slow": 3}` | The server answers a search after so many seconds, so the first answer has `searching`. With `"many": true`, both sources have more than 20 for "synthetic". |
 | `/fake/sleep` | `{"works": false}` | An engine without a sleep timer: `sleep` is in no `can`. |
 | `/fake/found` | `{"works": true}` | Speakers and other devices are found in the network: `offers` has them, and `offersWaiting` is true. `look` finds one more after 3 seconds. `false`: nothing is found. With `"moved": true`, one of them has another address, and so another `offer`. |
-| `/fake/settings` | `{"kept": "not_reachable"}` | Settings cannot be kept, until `null` comes. With `"secrets": false`, only secrets cannot. |
+| `/fake/settings` | `{"kept": "not_reachable"}` | Settings cannot be kept, until `null` comes. New routes and the player of a `playHere` are made all the same, with `notOnDisk`, and are gone after `/fake/restart`; lasting set-up is refused. With `"secrets": false`, only secrets cannot. |
 | `/fake/notice` | `{"kind": "update_went_back", "cause": "crashed", "from": "26.1.1", "to": "26.1.0"}` | One more notice. Any other `kind` is seen only with `setup`. |
 | `/fake/meanwhile` | `{"changes": [{"kind": "route", "from": "in-studio", "to": "out-kitchen", "ifBusy": "mix"}]}` | Somebody else does this just before the next `apply`, `transport` or `output` is carried out: between the picture and the tap. Once. If it cannot be done, the next request gets that error. |
 | `/fake/fail` | `{"code": "no_capacity"}` | The next request gets this error and changes nothing. |
@@ -46,7 +46,7 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | `/fake/end` | `{"code": "moved"}` | Every stream of a browser ends with this word, for example `taken_over`, `moved` or `removed`. The pairing stays. |
 | `/fake/silent` | `{}` | The streams that are open now stay open, but nothing comes any more, not even `alive`. |
 | `/fake/lose` | `{"what": "answer", "times": 1}` | The next requests under `/v1/browser/`, also `pair` and `session` but not `watch`, are carried out, but their answer is lost and the connection ends. With `request`, they are not carried out. A browser may send such a request again by itself: `times` says how many are lost. |
-| `/fake/restart` | `{}` | The engine starts again: every connection is cut, players are stopped, live lines go on, `change` begins at 0, and a code is gone. Browsers stay paired, also one whose removal was not saved. |
+| `/fake/restart` | `{}` | With `"crash": true`, something that makes live sound quieter was not saved: every live line is `silent_after_crash`. The engine starts again: every connection is cut, players are stopped, live lines go on, `change` begins at 0, and a code is gone. Browsers stay paired, also one whose removal was not saved. |
 
 To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and four seconds later `"sync": "in_sync"`. The fake does not move on by itself. A crossfade begins when the new sound plays; until then, the old one stays. Pause and Stop by room follow the table in section 3 of the API text; nothing is slow here, so there is never a waiting `play`.
 
