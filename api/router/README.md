@@ -46,6 +46,9 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
 - `player`: null, or `track`, `queue`, `modes`, `tags`, `preparing`, `skipped` as section 11 says,
   and `sleep` (section 3). A book can be copied while something else still plays.
 - `can`: what works now, so that nobody has to guess.
+- **`available` says only whether the device is there and switched on.** One that another app uses
+  is there: `available` stays true, with the reason `other_app`. A client shows it as "in use" and
+  offers no start there, because `playHere` would be `output_in_use`.
 - `connection` can be `sending`, if nobody can know whether somebody listens. `listeners` is a
   number or null.
 - `members`, for a group that somebody made elsewhere, such as a Google speaker group: null (it is
@@ -378,7 +381,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   | --- | --- | --- |
   | `skip` | `track`: show Previous and Next. `time`: show Back and Forward by `skipSeconds`, which send `byMs`. A word that is not known: `track` | `track` |
   | `skipSeconds` | always 30 for now | 30 |
-  | `keepsPlace` | the engine keeps its place, and can write it down | false |
+    | `keepsPlace` | the engine keeps its place, and can write it down | false |
+  | `partOf` | the title of the book, or of the podcast. `title` is that of the file, such as "Chapter 1", so a client shows `partOf` as the heading and `title` below it. Untrusted text, like every title | null: none, or not known |
   | `canGoBack` | `seek` with `back` works | false |
   | `placeBefore` | about where that is in the whole book, for "Back to 3:12:40"; null: "Back to where you were" | null |
 
@@ -564,7 +568,7 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     `stop` is taken even then. **A `stop` whose id the engine can no longer judge, because old ids
     had to go, is carried out** and never gets `outcome_unknown`: in doubt it is silent, and a
     repeated old one can stop once more. This is only for `stop`, never with another
-    `engineInstance`, and `ask` does nothing here either.
+    `engineInstance`. An `ask` for such an id does nothing either, and gets `outcome_unknown`.
   - A slider sends at most 10 values a second, and always the newest. Its steps need no `requestId`,
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
@@ -1129,17 +1133,18 @@ keeps others out, and is checked before anything is read from the cookie or coun
   apart by more than 2 seconds begins its stream anew before it sends; a `stop` goes at once,
   without both. **A `stop` that names no stream ends every stream of this browser, before it is
   carried out,** with `resync_required`: so an older `play` that is still under way there counts as
-  too old, and starts nothing after it. The same for an `apply` with such a `stop`. Only a Stop that
-  the engine sees for the first time does this, never a repeated one or one with `ask`. Each tab
-  then begins its stream anew. **A page sends a `requestId` with every `apply`, `transport` and
-  `output`,** because a browser may send a `POST` a second time by itself if a kept connection
-  breaks. Only the steps of a slider go without: they are always absolute values, never "5 more", so
-  a repeated one does no harm. **The limits are those of WebSocket, counted for each paired browser,
-  all its tabs together:** 4 open requests, one more place for a `stop` and one for a `search`, 16
-  `browse` and 24 requests in any second; a `stop` is free of the last. More gets `rate_limited`.
-  The engine works on one for at most 5 seconds, then it answers `deadline_exceeded`; a page waits 8
-  before it says that nothing came. A slider has at most one step on its way. A connection for
-  requests rests at least 60 seconds before the engine closes it.
+  too old, and starts nothing after it. The same for an `apply` with such a `stop`. This does not
+  hold for a Stop that was carried out before, for one with `ask` or `check`, and for one with an
+  old `engineInstance`. Each tab then begins its stream anew. **A page sends a `requestId` with
+  every `apply`, `transport` and `output`,** because a browser may send a `POST` a second time by
+  itself if a kept connection breaks. Only the steps of a slider go without: they are always
+  absolute values, never "5 more", so a repeated one does no harm. **The limits are those of
+  WebSocket, counted for each paired browser, all its tabs together:** 4 open requests, one more
+  place for a `stop` and one for a `search`, 16 `browse` and 24 requests in any second; a `stop` is
+  free of the last. More gets `rate_limited`. The engine works on one for at most 5 seconds, then it
+  answers `deadline_exceeded`; a page waits 8 before it says that nothing came. A slider has at most
+  one step on its way. A connection for requests rests at least 60 seconds before the engine closes
+  it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
@@ -1470,17 +1475,27 @@ here.
   else changes meanwhile.
 - `startOn`: where an input begins when its sender begins. Null, which is the default: nothing
   sounds by itself. At an output it is `invalid_request`.
-  - It never interrupts: if something plays there, it does not begin.
-  - **A `stop` in a room pauses it there,** for each line that sounds there at that moment or is on
-    its way there. The line then stays silent there, also if its sender breaks off and comes back,
-    or something else is played there meanwhile. A line that was silent at that moment, such as a
-    doorbell, is not touched: its next start is a new event.
-  - The pause ends with a `route` or `setRoutes` that brings the line there, with a new `startOn` or
-    `enabled: true` for it, or when its sender was away for 10 minutes without a break. It holds
-    over a restart of the engine, and the 10 minutes then begin anew.
+  - It never interrupts: if something plays, starts or is paused there, it does not begin. A player
+    that is only stopped does not hold it up; its route stays, so whoever plays it then hears both.
+  - **Two times count here: 30 seconds and 10 minutes.** Up to 30 seconds after its sender broke
+    off, a line still counts as sounding at a Stop. After 10 minutes without its sender, its next
+    start is a new event. So a doorbell that rang 5 minutes before a Stop is heard at its next ring.
+  - **A `stop` in a room pauses it there,** for each line that sounds there at that moment, also
+    through a bus, or is on its way there.  So is one whose sender broke off less than those 30
+    seconds ago. Of a group, or of several rooms at once, it is paused in every room of that Stop,
+    if it sounds in one of them. The line then stays silent there, also if its sender breaks off and
+    comes back, or something else is played there meanwhile. A line that was silent at that moment,
+    such as a doorbell, is not touched: its next start is a new event. An `unroute` pauses nothing.
+  - The pause ends with whatever brings the line there, such as a `route`, also through a bus and
+    also from an automation, but never one that was wished before the Stop or is the repeat of such
+    a one; with `startOn` or `enabled: true` in a `change_line` for it, also if the value stays the
+    same; or when its sender was away for those 10 minutes without a break. A line that is switched
+    off, or has new settings and no sender yet, counts as away. It holds over a restart of the
+    engine, and the 10 minutes then begin anew.
   - **Everybody with `view` sees it:** `pausedByStop` at the input names the outputs. A client says
-    "Paused by Stop" there, with one button that sends an ordinary `route` of this input to this
-    output. The end is news like any other; no client counts the 10 minutes.
+    there "Stopped here. It no longer begins by itself.", with one button that sends an ordinary
+    `route` of this input to this output. The end is news like any other; no client counts the 10
+    minutes.
 - `show` is what has to be typed into the other device. Never a secret.
 - An address at home is checked again at each connection, because a name can point somewhere else
   later.

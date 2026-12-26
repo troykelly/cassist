@@ -57,7 +57,7 @@ class Engine:
         elif kind == 'routes':
             entry.update(self.random.choice(({'mute': True}, {'mute': False}, {'gain': self.random.randrange(-900, 121)}, {'fade': None}, {'fade': {'to': None, 'leftMs': 5, 'curve': 'linear'}})), revision=f'r{self.random.random()}')
         elif kind == 'inputs':
-            part = self.random.choice(({'track': None}, {'track': {'trackInstance': self.number, 'title': 'x', 'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None}}, {'tags': None},
+            part = self.random.choice(({'track': None}, {'track': {'trackInstance': self.number, 'title': 'x', 'partOf': None, 'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None}}, {'tags': None},
                                        {'tags': {'title': 'y', 'artist': None, 'album': None}}, {'queue': {'position': 1, 'length': 2, 'truncated': False, 'item': None, 'revision': None}}, {'queue': {'position': 1, 'length': 2, 'truncated': False, 'item': 'i1', 'revision': 'q1'}}, {'sleep': None}, {'sleep': {'leftMs': 60000}}, {'preparing': {'id': 'b', 'title': 'z', 'state': 'copying', 'percent': None, 'error': None, 'heldBy': None}},
                                        {'preparing': {'id': 'b', 'title': 'z', 'state': 'failed', 'percent': None, 'error': 'source_no_space', 'heldBy': [{'input': 'i1', 'title': 'x'}]}}))
             entry['player'] = {**entry['player'], **part}
