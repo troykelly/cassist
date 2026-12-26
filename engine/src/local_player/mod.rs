@@ -345,6 +345,24 @@ impl Scratch {
         Self::below(&std::env::temp_dir())
     }
 
+    /// A backup into memory is refused, and on some systems `/tmp` is in memory.
+    fn on_disk() -> Self {
+        let program = std::env::current_exe().unwrap();
+        // The last one is below the target folder of Cargo.
+        let places = [
+            std::env::temp_dir(),
+            "/var/tmp".into(),
+            program.parent().unwrap().to_owned(),
+        ];
+        let is_on_disk = |place: &&PathBuf| {
+            std::fs::File::open(place).is_ok_and(|place| !backup::spool::in_memory(&place))
+        };
+        let place = places.iter().find(is_on_disk);
+        Self::below(place.unwrap_or_else(|| {
+            panic!("this test needs a folder on a disk, but these are in memory: {places:?}")
+        }))
+    }
+
     /// As the runtime folder of a user is.
     pub(crate) fn in_memory() -> Self {
         Self::below(std::path::Path::new("/dev/shm"))

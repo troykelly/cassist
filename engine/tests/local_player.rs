@@ -232,11 +232,32 @@ struct Fixture {
     _serial: MutexGuard<'static, ()>,
 }
 
+/// For the files of a test. A backup into memory is refused, and on some systems `/tmp` is in
+/// memory.
+fn folder_on_disk() -> PathBuf {
+    use nix::sys::statfs::{statfs, TMPFS_MAGIC};
+    let program = std::env::current_exe().unwrap();
+    // The last one is below the target folder of Cargo.
+    let places = [
+        std::env::temp_dir(),
+        "/var/tmp".into(),
+        program.parent().unwrap().to_owned(),
+    ];
+    let is_on_disk = |place: &&PathBuf| {
+        statfs(place.as_path()).is_ok_and(|found| found.filesystem_type() != TMPFS_MAGIC)
+    };
+    let place = places.iter().find(is_on_disk);
+    let place = place.unwrap_or_else(|| {
+        panic!("this test needs a folder on a disk, but these are in memory: {places:?}")
+    });
+    place.clone()
+}
+
 impl Fixture {
     /// Prepares directories and stubs without starting a server.
     fn idle() -> Self {
         let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let root = std::env::temp_dir().join(format!(
+        let root = folder_on_disk().join(format!(
             "cassist-player-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

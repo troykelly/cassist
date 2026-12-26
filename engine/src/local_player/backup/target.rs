@@ -125,7 +125,7 @@ mod tests {
 
     #[test]
     fn a_finished_file_is_whole_and_shut() {
-        let scratch = Scratch::new();
+        let scratch = Scratch::on_disk();
         let path = scratch.0.join("player.backup");
         let archive = Archive {
             time: 1_782_864_000,
@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn a_failed_one_is_removed() {
-        let scratch = Scratch::new();
+        let scratch = Scratch::on_disk();
         let path = scratch.0.join("player.backup");
         drop(Target::new(&path).unwrap());
         assert!(!path.exists());
