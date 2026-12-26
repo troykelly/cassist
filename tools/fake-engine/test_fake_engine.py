@@ -456,6 +456,56 @@ class Rules(unittest.TestCase):
         both = self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-garden', 'mute': True})
         self.assertEqual((code(both), both['saved']), (['not_guarded_yet'], 'not_on_disk'), 'whatever `saved` says')
 
+    def test_the_drive_goes_and_comes_back(self):
+        self.apply(play())
+        self.now += 20
+        one = lambda: self.state()['inputs']['in-1']
+        act = lambda action, **more: self.ask('transport', {'input': 'in-1', 'action': action, **more})
+        track = one()['player']['track']['trackInstance']
+        self.engine.lose_music('library_gone')
+        self.now += 60
+        here = one()
+        self.assertEqual((here['state'], here['reason'], here['player']['track']['trackInstance'], here['player']['track']['positionMs'] // 1000), ('paused', 'library_gone', track, 20))
+        self.assertIn('resume', here['can'])
+        self.assertEqual(act('resume')['code'], 'library_gone')
+        self.assertEqual(self.apply(play('out-garden'))['code'], 'library_gone', 'nothing new either')
+        self.engine.lose_music(None)
+        self.assertEqual(one()['state'], 'paused', 'nothing starts by itself')
+        self.assertNotIn('code', act('resume'))
+        self.assertEqual((one()['state'], one()['reason'], one()['player']['track']['positionMs'] // 1000), ('playing', None, 20))
+
+    def test_whoever_paused_finds_out_at_play(self):
+        self.apply(play())
+        self.ask('transport', {'input': 'in-1', 'action': 'pause'})
+        self.engine.lose_music('library_io')
+        self.assertIsNone(self.state()['inputs']['in-1']['reason'])
+        before = self.engine.count
+        self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'resume'}, 'other')['code'], 'library_io')
+        self.assertEqual((self.state()['inputs']['in-1']['reason'], self.engine.count > before), ('library_io', True), 'everybody sees it, as news')
+        self.assertNotEqual(self.ask('transport', {'input': 'in-1', 'action': 'stop'}).get('changed'), False)
+        self.assertEqual((self.state()['inputs']['in-1']['state'], self.state()['inputs']['in-1']['reason']), ('stopped', None))
+        self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'play'})['code'], 'library_io')
+
+    def test_a_song_that_cannot_be_played(self):
+        act = lambda action, **more: self.ask('transport', {'input': 'in-1', 'action': action, **more})
+        for word in ('file_damaged', 'file_missing', 'file_changed'):
+            self.setUp()
+            self.apply(play())
+            self.now += 20
+            self.engine.pretend('in-1', file=word)
+            one = self.state()['inputs']['in-1']
+            self.assertEqual((one['state'], one['reason'], 'resume' in one['can'], 'next' in one['can']), ('paused', word, False, True))
+            self.assertEqual(act('resume')['code'], word)
+            answer = act('play')
+            self.assertEqual(answer.get('code'), None if word == 'file_changed' else word)
+            if word == 'file_changed':
+                self.assertLess(self.state()['inputs']['in-1']['player']['track']['positionMs'], 1000, 'from its start')
+                continue
+            title = one['player']['track']['title']
+            self.assertNotIn('code', act('next'))
+            one = self.state()['inputs']['in-1']
+            self.assertEqual((one['state'], one['reason'], one['player']['track']['title'] != title), ('playing', None, True))
+
     def test_a_disk_that_is_slow(self):
         self.engine.disk_slow = True
         self.assertNotIn('saved', self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'}))

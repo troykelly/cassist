@@ -583,6 +583,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == '/fake/disk':
                 self.server.disk = body['works'] is True
                 self.engine.disk_slow = 'not_guarded' if body.get('guarded') is False else body.get('slow') is True
+            elif self.path == '/fake/library':
+                self.engine.lose_music(body['lost'])
             elif self.path == '/fake/lose':
                 times = body.get('times', 1)
                 if body['what'] not in ('request', 'answer') or type(times) is not int or not 0 <= times <= 100:

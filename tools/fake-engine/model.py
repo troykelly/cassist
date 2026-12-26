@@ -34,6 +34,8 @@ LENGTH_MS, CHAPTER_MS = 180_000, 1_200_000
 MINUTE = 60_000
 KEEP_SECONDS = 600
 NEAR = 2  # Percent points that are only rounding. A measurement may change it.
+DRIVE = ('library_gone', 'library_changed', 'library_io', 'path_refused', 'permission_denied')  # Then `resume` helps, once the drive is back.
+FILE = ('file_damaged', 'file_changed', 'file_missing')  # Then only another song, or this one from its start.
 NOW_MS = 100  # A client needs a moment to send what somebody taps.
 WAY_SECONDS, AGE_MS = 5, 10_000  # So long a request may be on its way, and so old a wish may still be carried out.
 COUNTED = {'play', 'pause', 'resume', 'stop', 'next', 'previous', 'seek', 'cancel_preparing', 'start_now', 'playHere', 'crossfade', 'route', 'unroute', 'setRoutes', 'setGroup', 'remove'}
@@ -170,6 +172,7 @@ class Engine(lines.Setup, listing.Listing):
         self.late = None  # Why the command that is being carried out is late, if it is.
         self.addresses, self.refused, self.setup = {}, [], (0, 1)  # The count and the number of the last change of the setup.
         self.fail = None  # An error that the next request gets, for tests.
+        self.library, self.found = None, None  # Why no music can be read, and which player has just found out, for tests.
         self.disk_slow = False  # The disk has not answered in time, for tests.
         self.meanwhile = []  # What somebody else does just before the next change is carried out, for tests.
         self.slow = 0  # So many seconds the answer of the next change takes, for tests.
@@ -475,6 +478,9 @@ class Engine(lines.Setup, listing.Listing):
             one['can'] = ['stop'] if one['state'] == 'playing' else ['play']
             return
         one['can'] = (['play'] if one['_source'] else []) + {'starting': ['pause', 'stop', 'start_now'], 'playing': ['pause', 'stop', 'next', 'previous', 'seek'], 'paused': ['resume', 'stop', 'next', 'previous', 'seek']}.get(one['state'], []) + ['repeat', 'shuffle']
+        if one['state'] == 'paused' and one['reason'] in DRIVE + FILE:
+            gone = [] if one['_list'] and one['_at'] + 1 < len(one['_list']) else ['next']
+            one['can'] = [name for name in one['can'] if name not in gone and (name != 'resume' or one['reason'] in DRIVE)]
         one['can'] += ['sleep'] if one['_sleeps'] and one['state'] in ('playing', 'starting') else []
 
     @staticmethod
@@ -711,8 +717,13 @@ class Engine(lines.Setup, listing.Listing):
                             mine[where] = wished, line, silent
             except Refused as refused:
                 answer = refused
+                if self.found and not body.get('check'):  # Nothing is done, but everybody sees why now.
+                    new = copy.deepcopy(self.data)
+                    new['inputs'][self.found[0]]['reason'] = self.found[1]
+                    self._settle(new)
+                    self._commit(new, self.data)
             finally:
-                self.late = None
+                self.late = self.found = None
             if keep and not (isinstance(answer, Refused) and answer.code == 'invalid_request' and answer.field == 'ageMs'):
                 self.requests[key] = now, content, answer, now + self.slow
                 self.slow = 0
@@ -996,7 +1007,13 @@ class Engine(lines.Setup, listing.Listing):
                     out['volume'], out['_wanted'] = min(100, round(round(out['_wanted'] / out['_steps']) * out['_steps'])), None
             else:
                 one = new['inputs'][id]
-                if 'starting' in change:
+                if 'file' in change:  # What is wrong with the song that plays, or None: it is well again.
+                    if not one['player'] or change['file'] not in (None, *FILE):
+                        raise TypeError('file')
+                    one['_file'] = change['file']
+                    if change['file']:
+                        self._unread(one, change['file'])
+                elif 'starting' in change:
                     if not one['player'] or not one['player']['track'] or not isinstance(change['starting'], list) or set(change['starting']) - set(new['outputs']):
                         raise TypeError('starting')
                     self.starting(one, change['starting'], change.get('startsInMs'))
@@ -1010,6 +1027,28 @@ class Engine(lines.Setup, listing.Listing):
                         self.by_itself(new, one)
             self._settle(new)
             self._commit(new, self.data)
+
+    def lose_music(self, word):
+        """The drive with the music is lost, with this word, or is back: None. Nothing starts by itself then."""
+        if word not in (None, *DRIVE):
+            raise TypeError('lost')
+        with self.lock:
+            self.tick()
+            self.library, new = word, copy.deepcopy(self.data)
+            for one in new['inputs'].values():
+                if word and one['kind'] == 'player' and 'url' not in (one['_source'] or {'url': None}):
+                    self._unread(one, word)
+            self._settle(new)
+            self._commit(new, self.data)
+
+    def _unread(self, one, word):
+        """As the Pause of a person, with a reason. One that is paused already finds out only at the next Play."""
+        if one['state'] not in ('playing', 'starting') or not one['player']['track']:
+            return
+        one['player']['track']['positionMs'] = self._position(one)
+        one.update(state='paused', reason=word, waitsFor=None, startsInMs=None)
+        if (one['player']['preparing'] or {}).get('state') == 'copying':
+            one['player']['preparing'] = {**one['player']['preparing'], 'state': 'held'}
 
     def by_itself(self, new, one):
         """A line whose sender begins, with `startOn`. It never interrupts, and not where somebody pressed Stop."""
@@ -1400,7 +1439,10 @@ class Batch(listing.Changes):
         return songs
 
     def start(self, one, source):
-        songs, one['_source'] = self.source(source), {name: value for name, value in source.items() if name != 'begin'}
+        songs = self.source(source)
+        if self.engine.library and 'url' not in source:  # Looked at before the old sound ends.
+            raise Refused(self.engine.library, 'source', one['id'])
+        one['_source'], one['_file'] = {name: value for name, value in source.items() if name != 'begin'}, None
         one['state'], one['reason'] = 'playing', None
         self.take(one)
         self.engine._stop(one)
@@ -1545,6 +1587,8 @@ class Batch(listing.Changes):
             return one['id']
         if action == 'play' and (change.get('source') or one['state'] in ('stopped', 'failed')):
             if not change.get('source') and one['_list'] and 'url' not in (one['_source'] or {}):
+                if self.engine.library:
+                    raise Refused(self.engine.library, 'action', one['id'])
                 self.begin_with(one, 0 if one['_over'] else one['_at'])
                 return one['id']
             if not (source := change.get('source') or one['_source']):
@@ -1556,6 +1600,7 @@ class Batch(listing.Changes):
             if one['state'] == 'starting':
                 return one['id']  # It begins already.
             if one['state'] == 'paused':
+                self.readable(one, action)
                 one['state'], one['reason'], one['_since'] = 'playing', None, self.engine.clock()
             self.take(one)  # Also if it counts as playing: a person asks, so look again whether the speakers are free.
         elif action == 'start_now':
@@ -1587,6 +1632,16 @@ class Batch(listing.Changes):
             self.seek(one, change)
         return one['id']
 
+    def readable(self, one, action=None):
+        """Refuses if the music cannot be read. Of a changed file only its start can be played, by `play`."""
+        library = self.engine.library if 'url' not in (one['_source'] or {'url': None}) else None
+        word = library or one.get('_file')
+        if word == 'file_changed' and action == 'play' and one['reason'] == word:
+            one['player']['track']['positionMs'], one['_file'] = 0, None
+        elif word:
+            self.engine.found = one['id'], word
+            raise Refused(word, 'action', one['id'])
+
     def skip(self, one, change):
         """From the track that the person saw. It makes only the steps from there that were not made yet."""
         track, way, seen = one['player']['track'], 1 if change['action'] == 'next' else -1, change.get('trackInstance')
@@ -1604,6 +1659,10 @@ class Batch(listing.Changes):
                 break
             again = way < 0 and not step and self.engine._position(one) > 3000
             self.engine._step(one, 0 if again else way)
+        if one['state'] == 'paused' and one['reason'] in DRIVE + FILE and way > 0:  # A person pressed it, so the next song plays.
+            one['_file'] = None
+            lost = self.engine.library if 'url' not in one['_source'] else None
+            one['state'], one['reason'], one['_since'] = 'paused' if lost else 'playing', lost, self.engine.clock()
         track = one['player']['track']
         if book and track and book == (one['_book'], one['_at']):
             self.engine._jumped(one, whole)
