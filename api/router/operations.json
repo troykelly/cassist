@@ -2456,12 +2456,12 @@
            "type": "null"
           }
          ],
-         "description": "Only to show, as far as known: right to about a day, and wrong if the clock of that computer was wrong then. Null: never used, or that clock was not set."
+         "description": "Only to show: the last use for which the engine trusted its clock. The real one can be later. Null: none is known. Never say by it that a device is not used."
         },
         "endsAfterDays": {
          "type": "integer",
          "minimum": 0,
-         "maximum": 3650,
+         "maximum": 90,
          "description": "About so many days without use are left, rounded down; 0 is less than one. Compute no date from it."
         },
         "connected": {
