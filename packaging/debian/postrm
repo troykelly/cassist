@@ -5,7 +5,7 @@
 set -e
 
 # What Cassist makes in its two folders with secrets, and beside them.
-IDENTITY="key.der certificate.der certificate.old web.json web.tmp backup.time backup.tmp volume volume.tmp new.tmp"
+IDENTITY="key.der certificate.der certificate.old addresses.der networks.json web.json web.tmp backup.time backup.tmp volume volume.tmp new.tmp"
 PAIRINGS="controllers.json controllers.json.tmp restore.mark restore.new"
 SETTINGS="may-make-key router.json router.tmp"
 
@@ -38,20 +38,27 @@ inside() {
         fi
     done
 }
+# engine PLACE IDENTITY PAIRINGS: such a folder of the engine, and the lists that were set aside in it.
+engine() {
+    if ! inside "$1"; then return; fi
+    chmod u+rwx "$1"
+    # shellcheck disable=SC2086 # Lists of names.
+    folder "$1/identity" $2
+    for old in "$1/pairings" "$1"/pairings-old-[0-9]*-[0-9]*; do
+        # shellcheck disable=SC2086
+        folder "$old" $3
+        rmdir "$old" 2>/dev/null || :
+    done
+    rmdir "$1/identity" 2>/dev/null || :
+    rmdir "$1" 2>/dev/null || :
+}
 state=/var/lib/cassist/state
 cache=/var/cache/cassist
 if [ "$1" = purge ] && inside /var/lib/cassist "$state"; then
-    if inside "$state/engine"; then
-        chmod u+rwx "$state/engine"
-        # shellcheck disable=SC2086 # Lists of names.
-        folder "$state/engine/identity" $2
-        # shellcheck disable=SC2086
-        folder "$state/engine/pairings" $3
-        rmdir "$state/engine/identity" "$state/engine/pairings" 2>/dev/null || :
-    fi
+    # What "begin-anew" has set aside holds keys and paired devices too.
+    for place in "$state/engine" "$state"/engine-old-[0-9]*-[0-9]*; do engine "$place" "$2" "$3"; done
     # shellcheck disable=SC2086
     folder "$state" $4
-    rmdir "$state/engine" 2>/dev/null || :
 fi
 if inside "$cache" "$cache/books"; then
     folder "$cache/books" new.part
@@ -63,7 +70,7 @@ if inside "$cache" "$cache/books"; then
     rmdir "$cache/books" 2>/dev/null || :
 fi
 if inside /run/cassist /run/cassist/cassist; then
-    folder /run/cassist/cassist volume volume.tmp
+    folder /run/cassist/cassist volume volume.tmp stop-not-saved stop-not-saved.new
     for path in /run/cassist/cassist/player.sock /run/cassist/cassist/confirm-* /run/cassist/cassist/backup-*; do
         if [ ! -L "$path" ] && { [ -S "$path" ] || [ -f "$path" ]; }; then rm -f "$path" || :; fi
     done
@@ -99,19 +106,28 @@ left() {
 
 # Whether anything of that kind is left. Behind a link or on another disk nobody has looked.
 key_words() {
-    for place in /var/lib/cassist /var/lib/cassist/state /var/lib/cassist/state/engine \
-        /var/lib/cassist/state/engine/identity /var/lib/cassist/state/engine/pairings; do
-        if [ -L "$place" ] || mountpoint -q "$place"; then
-            echo "Cassist's settings, paired devices and key may still be there."
-            return
-        fi
+    state=/var/lib/cassist/state
+    still=
+    for place in /var/lib/cassist "$state" "$state/engine" "$state"/engine-old-[0-9]*-[0-9]*; do
+        for part in "$place" "$place/identity" "$place/pairings" "$place"/pairings-old-[0-9]*-[0-9]*; do
+            if [ -L "$part" ] || mountpoint -q "$part"; then
+                echo "Cassist's settings, paired devices and key may still be there."
+                return
+            fi
+            case "$part" in
+            */identity) names=$IDENTITY ;;
+            */pairings | */pairings-old-*) names=$PAIRINGS ;;
+            "$state") names=$SETTINGS ;;
+            *) names= ;;
+            esac
+            if left "$part" "$names"; then still=yes; fi
+        done
     done
-    left /var/lib/cassist/state "$SETTINGS" || left /var/lib/cassist/state/engine/identity "$IDENTITY" ||
-        left /var/lib/cassist/state/engine/pairings "$PAIRINGS" || {
+    if [ -n "$still" ]; then
+        echo "Cassist's settings, paired devices or key are still there."
+    else
         echo "Cassist's settings, paired devices and key are deleted."
-        return
-    }
-    echo "Cassist's settings, paired devices or key are still there."
+    fi
 }
 
 # Before the purge: whether the key is somewhere else, such as on a disk that is not there now.

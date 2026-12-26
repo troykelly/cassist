@@ -18,14 +18,17 @@ limited() {
         --landlock-rule "path-beneath:$change:/var/tmp" \
         --landlock-rule path-beneath:write-file:/dev "$@"
 }
-if [ $# = 0 ]; then
-    # Not our folders: one that is missing would look like a kernel that cannot do it.
-    if setpriv --landlock-access "fs:$change" --landlock-rule "path-beneath:$change:/" true 2>/dev/null; then exit 0; fi
-else
-    # First exactly what is used then: an older kernel can have Landlock, but not all of these rights.
+# Whether this kernel can do that at all, whatever is with our folders.
+able() {
+    setpriv --landlock-access "fs:$change" --landlock-rule "path-beneath:$change:/" true 2>/dev/null
+}
+# First exactly what is used then: an older kernel can have Landlock, but not all of these rights.
+if [ $# != 0 ]; then
     if why=$(limited command true 2>&1); then limited exec "$@"; fi
-    echo "Not limited to its own folders: $why" >&2
+    echo "Cassist runs without the limit to its own folders: $why" >&2
 fi
 # Some kernels have no Landlock, such as that of Raspberry Pi OS. The music plays all the same.
-echo "This computer's kernel cannot stop Cassist from writing on drives plugged in later. Mount them read-only." >&2
+if ! able; then
+    echo "This computer's kernel cannot stop Cassist from writing on drives plugged in later. Mount them read-only." >&2
+fi
 [ $# = 0 ] || exec "$@"

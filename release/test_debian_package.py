@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from pathlib import Path
+import ast
 import re
 import subprocess
 import tempfile
@@ -27,12 +28,14 @@ FILES = {
     "var/lib/cassist": ["installed"],
     "var/lib/cassist/state": ["may-make-key", "router.json", "router.tmp"],
     "var/lib/cassist/state/engine/identity": [
-        "key.der", "certificate.der", "certificate.old", "web.json", "web.tmp", "backup.time", "backup.tmp", "volume",
+        "key.der", "certificate.der", "certificate.old", "addresses.der", "networks.json", "web.json", "web.tmp",
+        "backup.time", "backup.tmp", "volume",
         "volume.tmp", "new.tmp"],
     "var/lib/cassist/state/engine/pairings": [
         "controllers.json", "controllers.json.tmp", "restore.mark", "restore.new"],
     "var/cache/cassist/books": ["new.part", "0a" * 32],
-    "run/cassist/cassist": ["player.sock", "volume", "volume.tmp", "confirm-0123", "backup-0123"]}
+    "run/cassist/cassist": [
+        "player.sock", "volume", "volume.tmp", "stop-not-saved", "stop-not-saved.new", "confirm-0123", "backup-0123"]}
 
 
 def unit(name):
@@ -236,6 +239,48 @@ class FileTests(unittest.TestCase):
         # It never ran, so there is no key.
         self.assertEqual(self.remove(f"rm -r {state}/engine/*"), ("", []))
 
+    @unittest.skipIf(subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
+                                    capture_output=True).returncode, "needs a mount namespace")
+    def test_what_begin_anew_has_set_aside_is_deleted_too(self):
+        state = "./var/lib/cassist/state"
+        copies = [f"{state}/{name}" for name in (
+            "engine-old-20261226-1", "engine-old-20261226-12", "engine/pairings-old-20270101-3")]
+        make = (f"chmod 700 {state}/engine; cp -r {state}/engine {copies[0]}; cp -r {state}/engine {copies[1]}; "
+                f"cp -r {state}/engine/pairings {copies[1]}/pairings-old-20261225-1; "
+                f"cp -r {state}/engine/pairings {copies[2]}; chmod 0 {copies[0]}; chmod 400 {copies[1]} {state}/engine")
+        self.assertEqual(self.remove(make), ("", []))
+        for name, more, kept, words in (
+                ("a foreign file", f"echo x >{copies[2]}/photo", f"{copies[2]}/photo", "are deleted."),
+                ("a link for a key", f"chmod 700 {copies[1]}; rm {copies[1]}/identity/key.der; echo x >secret; "
+                 f"ln -s $PWD/secret {copies[1]}/identity/key.der", f"{copies[1]}/identity/key.der",
+                 "are still there."),
+                ("a link of that name", f"mkdir other; echo x >other/controllers.json; "
+                 f"ln -s $PWD/other {state}/engine-old-20261226-2", "./other/controllers.json", "may still be there."),
+                ("a disk of that name", f"mkdir -p other/identity {state}/engine-old-20261226-2; "
+                 f"echo x >other/identity/key.der; mount --bind other {state}/engine-old-20261226-2",
+                 "./other/identity/key.der", "may still be there."),
+                ("a name like it", f"mkdir {state}/engine-old-mine; echo x >{state}/engine-old-mine/key.der",
+                 f"{state}/engine-old-mine/key.der", "are deleted.")):
+            with self.subTest(name):
+                said, left = self.remove(f"{make}; {more}")
+                self.assertIn(kept, left)
+                self.assertIn(words, said)
+
+    def test_the_private_installer_knows_the_same_files(self):
+        """Two lists of one thing. So a file that somebody adds to one of them is not forgotten in the other."""
+        text = (SOURCE.parents[1] / "tools/private-install/private_install.py").read_text()
+        found = re.search(r"(?ms)^LAN_FILES = (\{.*?\})\n", text)
+        if not found:
+            self.skipTest("this private installer has no such list yet: it comes with bundle E")
+        installer = {folder: set(names) for folder, names in ast.literal_eval(re.sub("#.*", "", found[1])).items()}
+        ours = {folder: set(re.search(rf'(?m)^{folder.upper()}="(.*)"$', (SOURCE / "postrm").read_text())[1].split())
+                for folder in installer}
+        # That engine does not write them, and that installer comes with its own engine.
+        only_here = {"identity": {"addresses.der", "networks.json"} - installer["identity"], "pairings": set()}
+        self.assertEqual({folder: names - only_here[folder] for folder, names in ours.items()}, installer)
+        self.assertEqual({f"var/lib/cassist/state/engine/{folder}": sorted(names) for folder, names in ours.items()},
+                         {folder: sorted(names) for folder, names in FILES.items() if "/engine/" in folder})
+
     def test_every_file_that_the_engine_makes_is_known(self):
         """Each constant of the engine that names one must be in FILES, in its folder. So a new one is noticed."""
         engine = SOURCE.parents[1] / "engine/src"
@@ -366,7 +411,7 @@ class FileTests(unittest.TestCase):
                     Path(scratch, "setpriv").chmod(0o755)
                     done = subprocess.run(["sh", SOURCE / "root/usr/lib/cassist/start", *words], capture_output=True,
                                           text=True, env={"PATH": f"{scratch}:/usr/bin:/bin"})
-                    reason = "Not limited to its own folders: setpriv: landlock\n" if words else ""
+                    reason = "Cassist runs without the limit to its own folders: setpriv: landlock\n" if words else ""
                     self.assertEqual((done.returncode, done.stdout, done.stderr), (0, out, reason + said))
         self.assertIn('if [ "$word" = status ]; then /usr/lib/cassist/start; fi',
                       (SOURCE / "root/usr/bin/cassist").read_text())
@@ -378,6 +423,13 @@ class FileTests(unittest.TestCase):
         self.assertFalse(Path("/var/lib/cassist/state").exists())
         done = subprocess.run(["sh", SOURCE / "root/usr/lib/cassist/start"], capture_output=True, text=True)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        # A start has the true reason in the log then, and no word about the kernel.
+        done = subprocess.run(["sh", SOURCE / "root/usr/lib/cassist/start", "echo", "it runs"], capture_output=True,
+                              text=True)
+        self.assertEqual((done.returncode, done.stdout), (0, "it runs\n"))
+        self.assertIn("without the limit to its own folders: ", done.stderr)
+        self.assertIn("/var/lib/cassist/state", done.stderr)
+        self.assertNotIn("kernel", done.stderr)
 
     def test_systemd_waits_for_no_word_that_cannot_reach_it(self):
         """The unit hides /run. Without that one socket, systemd would end a healthy engine, or never see it start."""
