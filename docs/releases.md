@@ -5,6 +5,14 @@ It specifies requirements, not capabilities of the scaffold. Building and instal
 from a checkout on your own computer or a test machine is neither a deployment nor a
 publication.
 
+**One exception, decided by the owner on 26 December 2026:** the customer portal's staging
+Worker may be deployed to `staging.cassist.app` without a GitHub Release. This covers only
+that Worker on only that host, only through the workflow
+[`portal-staging.yml`](../.github/workflows/portal-staging.yml) from the head of `main` after the
+workflow Scaffold passed there, with test data and Stripe test mode only, and with rollback. The
+same workflow may take the address away at any time, also when `main` is not green. Every other
+deployment, preview, production and publication stays under the rules below.
+
 ## Authority and distribution
 
 Merges to `main` build, test and validate the complete candidate. They do not
@@ -30,8 +38,8 @@ checks this. [`release/flow`](../release/flow/README.md#three-test-jobs) also de
 test jobs with the real player ran on exactly this commit, with no test skipped. A job
 that did not run counts as failed.
 
-**The owner approves changes to what decides about a release**, and no other daily
-changes. [`release/flow/start.py`](../release/flow/start.py) has the one list of these files, and
+**The owner approves changes to what decides about a release**, and to the portal's staging
+site, and no other daily changes. GitHub enforces that only once the ruleset for `main` demands it. [`release/flow/start.py`](../release/flow/start.py) has the one list of these files, and
 `.github/CODEOWNERS` must name the same. A release stops if the lists differ, if a listed
 file is missing, if other release code would be loaded, or if a listed file changed between
 the source commit and the record's merge. These checks are part of that code. Someone who
