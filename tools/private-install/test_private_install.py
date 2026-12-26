@@ -2723,11 +2723,46 @@ os.{0} = broken
         self.assertIn(f'    {folder}/identity/photo00', said)
         self.assertIn('    and 5 more', said)
         self.assertNotIn('photo20', said)
+        # It stops counting in the middle of a huge folder, and gives no number then.
+        with unittest.mock.patch.object(private_install.Installer, 'list_limit', 30):
+            for number in range(40):
+                (folder / f'identity/photo{number:02}').write_text('mine')
+            self.assertEqual(len(self.installer().lowest(folder)), 30)
+            said, *truth = words()
+        self.assertEqual(truth, [True, False])
+        self.assertIn('    and many more', said)
         (folder / 'identity/key.der').rename(folder / 'identity/old')
         (folder / 'identity/key.der').symlink_to('old')
         said, *truth = words()
         self.assertEqual(truth, [False, True])
         self.assertIn(f'    {folder}/identity/key.der\n    {folder}/identity/old', said)
+        # A list for information never stops the uninstall.
+        shut = folder / 'identity/shut'
+        shut.mkdir(mode=0)
+        try:
+            tool = self.installer()
+            tool.uninstall(delete_pairings=True)
+        finally:
+            shut.chmod(0o700)
+        self.assertIn(f'    {shut}', '\n'.join(tool.output))
+        self.assertIn('The player was removed.', tool.output[-1])
+        # Nor one that can be listed but not entered, nor folders in each other without end.
+        self.load_world('with lan')
+        (shut / 'inner').mkdir(parents=True)
+        shut.chmod(0o400)
+        deep = os.open(folder / 'identity', os.O_RDONLY)
+        for _ in range(1200):  # Too long for one path.
+            os.mkdir('deep', dir_fd=deep)
+            deep, above = os.open('deep', os.O_RDONLY, dir_fd=deep), deep
+            os.close(above)
+        os.close(deep)
+        try:
+            tool = self.installer()
+            tool.uninstall(delete_pairings=True)
+        finally:
+            shut.chmod(0o700)
+        self.assertIn(f'    {shut}/inner', '\n'.join(tool.output))
+        self.assertIn('The player was removed.', tool.output[-1])
 
     def test_every_file_of_the_player_is_known(self):
         engine = Path(private_install.__file__).resolve().parents[2] / 'engine/src'

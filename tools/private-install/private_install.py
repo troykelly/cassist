@@ -864,8 +864,9 @@ class Mounts(list):
 
 class Installer:
     poll_seconds = 1.0
-    health_seconds = 75.0  # On a busy computer, the player can take up to 33 until it answers.
+    health_seconds = 75.0  # On a very busy computer, the player can take up to 55 until it is healthy.
     stable_seconds = 10.0
+    list_limit = 10_000  # Of what is left after an uninstall. Then it gives up counting.
     # For network control, once the player has been healthy for stable_seconds. Its look at other programs and its
     # first trial of ffmpeg's limits are over by then. If that trial was too slow, the player waits 1 second and
     # repeats it for up to 60, and may then take 20 to open the pairings and the port. It does all that from its
@@ -3882,10 +3883,7 @@ class Installer:
             os.rmdir(folder)
             self.say('Deleted the key and the paired devices of network control.')
             return
-        # Links are not followed, and nothing is mounted here.
-        found = [Path(above, name) for above, folders, files in os.walk(folder)
-                 for name in (*files, *(one for one in folders if os.path.islink(Path(above, one))
-                                        or not os.listdir(Path(above, one))))]
+        found = self.lowest(folder)
         if any(os.path.lexists(folder / name / file) for name, files in LAN_FILES.items() for file in files):
             self.say(f'Not all is deleted in {shown(str(folder))}: the key or the paired devices of network control '
                      'may still be there. What is left is not as the player makes it:')
@@ -3895,7 +3893,29 @@ class Installer:
         for path in sorted(found)[:20]:
             self.say(f'    {shown(str(path))}')
         if len(found) > 20:
-            self.say(f'    and {len(found) - 20} more')
+            many = 'many' if len(found) >= self.list_limit else len(found) - 20
+            self.say(f'    and {many} more')
+
+    def lowest(self, folder):
+        """The files in it, and the folders that are empty or cannot be read. Follows no link.
+
+        Only for information, so it never fails, and gives up counting in a huge folder.
+        """
+        found, folders = [], [folder]
+        while folders:
+            place, nothing = folders.pop(), True
+            try:
+                with os.scandir(place) as entries:
+                    for entry in entries:
+                        (folders if entry.is_dir(follow_symlinks=False) else found).append(place / entry.name)
+                        nothing = False
+                        if len(found) + len(folders) >= self.list_limit:
+                            return found + folders
+            except OSError:
+                pass
+            if nothing:
+                found.append(place)
+        return found
 
     def delete_named(self, above, folder, names):
         """Delete these files in this folder of an open one, and then the folder, if nothing else is in it."""
