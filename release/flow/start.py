@@ -104,6 +104,10 @@ def check_top(root, commit):
     wrong = sorted(name for name in names if name.split(".")[0] in sys.stdlib_module_names
                    or name in TOOLS or name.removesuffix(".toml") in TOOLS)
     require(not wrong, f"at the top of the repository, a tool could load this by its name: {', '.join(wrong)}")
+    # Git would write other bytes into the checkout than the commit has, and call it unchanged. The build runs from there.
+    everything = git(root, "ls-tree", "-r", "-z", "--name-only", commit).decode().split("\0")[:-1]
+    attributes = [path for path in everything if path.split("/")[-1] == ".gitattributes"]
+    require(not attributes, f"Git could change files while it writes them out: {', '.join(attributes)}")
 
 
 def check_list(root, commit):

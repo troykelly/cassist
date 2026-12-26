@@ -106,6 +106,13 @@ class StartTest(unittest.TestCase):
                 self.refused_before(self.commit({path: PLANTED}), f"a tool could load this by its name: {path.split('/')[0]}$")
                 self.do("reset", "--quiet", "--hard", "HEAD^")
 
+    def test_git_must_write_out_exactly_the_bytes_of_the_commit(self):
+        for path in (".gitattributes", "release/.gitattributes", "engine/src/.gitattributes"):
+            with self.subTest(path=path):
+                self.refused_before(self.commit({path: "none text\n"}),
+                                    f"change files while it writes them out: {path}$")
+                self.do("reset", "--quiet", "--hard", "HEAD^")
+
     def test_working_copy_is_never_loaded(self):
         for path in ("release/versions.py", "release/flow/run.py", "release/flow/start.py", "release/versions/__init__.py"):
             (self.root / path).parent.mkdir(exist_ok=True)

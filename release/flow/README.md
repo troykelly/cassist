@@ -76,9 +76,12 @@ nothing at the top of the repository can stand in for something else:
   program adds the repository to the end of the path, finds `release/` there, and takes it away
   again. Python tries some names that Linux does not have, and would find those there too.
 - `RUSTUP_TOOLCHAIN` names the compiler, so that no `rust-toolchain` file chooses another one.
-  `release/rights/engine.py` refuses every configuration of cargo.
+  `release/rights/engine.py` refuses every configuration file of cargo, and its environment
+  variables but for the linker.
 - The first step also refuses a commit that has such a name at the top: a module of Python, `.cargo`
-  or `rust-toolchain`. `bin/check` asks the same of every change.
+  or `rust-toolchain`. It refuses a `.gitattributes` in any folder too: with it, Git could write
+  other bytes into the checkout than the commit has, and call them unchanged. `bin/check` asks the same of
+  every change.
 
 The build also runs the whole engine source of the approved commit, which is not on this list.
 
