@@ -8,13 +8,13 @@ use super::{
     Archive,
 };
 use crate::{
-    lan::{PairedController, Permission},
+    lan::{last_used, PairedController},
     local_player::{
         identity::{
             self,
             restore::{pairings_of, Restore, Restored},
         },
-        owner::{date, unix_now},
+        owner::{access, date, unix_now},
         protocol::current_user,
     },
 };
@@ -187,13 +187,17 @@ pairings. Those in the folder can be newer:\n
                 _ => String::from("The key and these pairings are back:\n\n"),
             };
             for entry in listed {
-                let access = if entry.permission == Permission::Control {
-                    "control"
-                } else {
-                    "view only"
-                };
                 let paired = date(entry.paired_at_unix_seconds);
-                let _ = writeln!(text, "ID {}, {access}, paired {paired} UTC", entry.number);
+                let used = date(last_used(
+                    entry.paired_at_unix_seconds,
+                    entry.expires_at_unix_seconds,
+                ));
+                let _ = writeln!(
+                    text,
+                    "ID {}, {}, paired {paired} UTC, last used about {used} UTC",
+                    entry.number,
+                    access(entry.permission)
+                );
             }
             text.push_str(
                 "\
@@ -256,9 +260,9 @@ newer one. Then run this again."
         "backup_file_damaged" => "This backup is damaged. Use another copy of it, or another one.",
         "backup_pairings_newer" => {
             "\
-The pairings in this backup are from a newer version of the player. Install that
-version or a newer one, and run this again. Or choose --without-pairings: the
-key comes back, and you pair every device again."
+The pairings in this backup are from another version of the player, and this one
+cannot read them. Choose --without-pairings: the key comes back, and you pair
+every device again. Or restore it with the version that made it."
         }
         "backup_pairings_damaged" => {
             "\

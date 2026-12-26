@@ -212,6 +212,7 @@ impl Rig {
             file: File::open(path).unwrap(),
             format: Format::Flac,
             label: "synthetic".into(),
+            origin: None,
         }
     }
 
@@ -240,6 +241,7 @@ impl Rig {
                     _ => Format::Flac,
                 },
                 label: path.to_owned(),
+                origin: None,
             })
         })
     }
@@ -2081,6 +2083,7 @@ fn every_playback_has_its_own_instance() {
         file: track.file.try_clone().unwrap(),
         format: track.format,
         label: track.label.clone(),
+        origin: None,
     };
     player.play(track).unwrap();
     assert_new(true);
@@ -2633,6 +2636,7 @@ fn a_length_alone_wakes_a_watcher_even_if_threads_were_short() {
             file: File::open(&path).unwrap(),
             format: Format::Wav,
             label: "tone".into(),
+            origin: None,
         };
         player.play(track).unwrap();
     };

@@ -159,9 +159,10 @@ fn pair(new_key: bool, clock_warning: bool) -> Value {
     }}})
 }
 
-fn entry(number: u32, control: bool, paired_at: u64, expires_at: u64, latest: bool) -> Value {
+fn entry(number: u32, right: &str, paired_at: u64, expires_at: u64, latest: bool) -> Value {
     json!({
-        "number": number, "control": control, "pairedAt": paired_at,
+        "number": number, "right": right, "name": "", "claims": null,
+        "used": true, "pairedAt": paired_at,
         "expiresAt": expires_at, "latestCode": latest,
     })
 }
@@ -180,7 +181,7 @@ fn removal(number: Option<u32>, found: bool, saved: &str) -> Value {
 
 /// `unpair` first asks for the list, to say which pairing it was.
 fn unpair(id: &str, answer: &Value) -> (Option<i32>, String, String) {
-    let list = paired(&[entry(3, true, FUTURE, FUTURE, false)], &[]);
+    let list = paired(&[entry(3, "control", FUTURE, FUTURE, false)], &[]);
     run_raw(&["unpair", id], vec![line(&list), line(answer)])
 }
 
@@ -193,7 +194,7 @@ A device that you pair sees the names of your music folders and files, and the
 title, artist and album in each file that plays. If you connected a
 music server, it also sees the titles there.
 {control}
-A pairing usually lasts 30 days.
+A pairing ends 90 days after its last use.
 
 Enter this address on the device:
 
@@ -217,6 +218,13 @@ The code works once, within 5 minutes. Do not share it with anyone else.
         accepted(&["pair", "--view-only"], &answer),
         expected("It cannot control the player.")
     );
+    assert_eq!(
+        accepted(&["pair", "--setup"], &answer),
+        expected(
+            "It can also control the player, change the whole setup, pair other devices and
+remove them."
+        )
+    );
 }
 
 #[test]
@@ -230,6 +238,126 @@ state folder. If that folder is lost, pair those devices again.
 ",
     );
     assert!(key.is_some() && key < stdout.find(&code()), "{stdout}");
+}
+
+fn pair_browser(code: &str) -> Value {
+    json!({"lan": {"pairbrowser": {
+        "address": ADDRESS, "code": code, "expiresInSeconds": 300,
+        "fingerprint": fingerprint(),
+    }}})
+}
+
+fn fingerprint() -> String {
+    ["AB"; 32].join(":")
+}
+
+fn browser_warning() -> String {
+    format!(
+        "\
+Your browser will probably warn you, because it cannot check that this is really
+your Cassist. Continue only if you are at home, trust the people in your network,
+and the address is exactly {ADDRESS}.
+Then look for “Advanced” or “Show Details”, then “Proceed”,
+“Continue” or “visit this website”.
+To be sure, compare the SHA-256 fingerprint of the certificate:
+{}
+",
+        fingerprint()
+    )
+}
+
+/// The installation reads the output, and shows the rest as it is.
+#[test]
+fn the_first_setup_prints_only_the_code() {
+    const FIRST: [&str; 3] = ["pair", "--browser", "--first-setup"];
+    let (status, stdout, stderr) = run(&FIRST, &pair_browser("AB2C-D3EF"));
+    assert_eq!((status, stdout.as_str()), (Some(0), "AB2C-D3EF\n"));
+    assert_eq!(
+        stderr,
+        format!(
+            "\
+This code lets the first browser change everything, also the setup. Do not share it.
+Open {ADDRESS} in a browser at home, and enter the code there.
+The code works once, within 5 minutes.
+Type a code only if you have just made one yourself.
+
+{}",
+            browser_warning()
+        )
+    );
+    let (status, stdout, stderr) = run(&FIRST, &json!({"error": "not_first_setup"}));
+    assert_eq!((status, stdout.as_str()), (Some(3), ""));
+    assert_eq!(
+        stderr,
+        "\
+Devices were paired here before, so this is not the first set-up. No code was made.
+For a code that may also change the setup, run:
+cassist-engine player pair --browser --setup
+"
+    );
+    // One moment decides who was the first, so nobody is told yet that it is too late.
+    let (status, stdout, stderr) = run(&FIRST, &json!({"error": "pairing_now"}));
+    assert_eq!((status, stdout.as_str()), (Some(1), ""));
+    assert!(stderr.starts_with("Another device is being paired just now. No code was made.\n"));
+    // Nothing odd reaches the terminal as a fingerprint.
+    let mut odd = pair_browser("AB2C-D3EF");
+    odd["lan"]["pairbrowser"]["fingerprint"] = "\u{1b}[2J".into();
+    let (status, _, stderr) = run(&FIRST, &odd);
+    assert!(status == Some(0) && !stderr.contains("fingerprint"));
+    // A store that cannot be read is never a first set-up, and no odd code is printed.
+    for answer in [
+        json!({"error": "lan_failed", "reason": "pairing_store_damaged"}),
+        json!({"error": "lan_failed", "reason": "pairing_store_unsupported_version"}),
+        json!({"error": "lan_starting"}),
+        json!({"error": "clock_not_set"}),
+        pair_browser("AB2CD3EF"),
+        pair_browser("AB2C-D3E"),
+        pair_browser("ab2c-d3ef"),
+        pair_browser(""),
+        pair(false, false),
+    ] {
+        let (status, stdout, _) = run(&FIRST, &answer);
+        assert_eq!((status, stdout.as_str()), (Some(1), ""), "{answer}");
+    }
+}
+
+#[test]
+fn a_browser_code_comes_with_its_address_and_right() {
+    let shown = accepted(&["pair", "--browser"], &pair_browser("AB2C-D3EF"));
+    assert_eq!(
+        shown,
+        format!(
+            "\
+A browser that you pair sees the names of your music folders and files, and what
+plays.
+It can also control the player.
+A pairing ends 90 days after its last use.
+
+Open this address in the browser:
+
+{ADDRESS}
+
+{}
+Then enter this code:
+
+AB2C-D3EF
+
+The code works once, within 5 minutes. It ends the browser code before it.
+Do not share it with anyone else.
+Type a code only if you have just made one yourself.
+",
+            browser_warning()
+        )
+    );
+}
+
+#[test]
+fn a_full_list_says_who_can_use_a_browser_code() {
+    let mut full = pair_browser("AB2C-D3EF");
+    full["lan"]["pairbrowser"]["full"] = true.into();
+    let (status, stdout, stderr) = run(&["pair", "--browser"], &full);
+    assert!(status == Some(0) && stdout.contains("AB2C-D3EF"));
+    assert!(stderr.starts_with("There is no free place for another device: 32 are paired."));
 }
 
 #[test]
@@ -249,11 +377,23 @@ fn a_wrong_clock_gives_no_code() {
 
 #[test]
 fn requests_say_what_was_asked() {
-    let cases: [(&[&str], Value); 3] = [
-        (&["pair"], json!({"command": "pair", "viewOnly": false})),
+    let cases: [(&[&str], Value); 6] = [
+        (&["pair"], json!({"command": "pair", "right": "control"})),
+        (
+            &["pair", "--setup"],
+            json!({"command": "pair", "right": "setup"}),
+        ),
         (
             &["pair", "--view-only"],
-            json!({"command": "pair", "viewOnly": true}),
+            json!({"command": "pair", "right": "view"}),
+        ),
+        (
+            &["pair", "--browser"],
+            json!({"command": "pairbrowser", "right": "control", "firstOnly": false}),
+        ),
+        (
+            &["pair", "--browser", "--first-setup"],
+            json!({"command": "pairbrowser", "right": "setup", "firstOnly": true}),
         ),
         (&["paired"], json!({"command": "paired"})),
     ];
@@ -282,19 +422,19 @@ fn requests_say_what_was_asked() {
 #[test]
 fn paired_shows_age_and_time_left() {
     let entries = [
-        entry(12, true, PAST, FUTURE, true),
+        entry(12, "control", PAST, FUTURE, true),
         // A wrong clock can cause both of these.
-        entry(3, false, FUTURE, PAST, false),
+        entry(3, "view", FUTURE, PAST, false),
     ];
     let stdout = accepted(&["paired"], &paired(&entries, &[]));
     let lines: Vec<_> = stdout.lines().collect();
     assert_eq!(lines[0], "Pairings, newest first:");
     assert!(lines[3].starts_with("12  control    "), "{stdout}");
-    assert!(lines[3].contains(" days ago (2020-09-13 UTC)   in "));
-    assert!(lines[3].ends_with(" days (2096-10-02 UTC)"));
+    assert!(lines[3].contains(" days ago (2020-09-13 UTC)"));
+    assert!(lines[3].contains("  in ") && lines[3].ends_with(" days"));
     assert_eq!(
         lines[4],
-        "3   view only  in the future (2096-10-02 UTC)   ended (2020-09-13 UTC)"
+        "3   view only  in the future (2096-10-02 UTC)   in the future    ended"
     );
 }
 
@@ -306,11 +446,10 @@ fn paired_shows_none_and_thirty_two() {
     );
     let highest = u32::MAX;
     let all: Vec<_> = (0..32)
-        .map(|index| entry(highest - index, true, PAST, FUTURE, false))
+        .map(|index| entry(highest - index, "control", PAST, FUTURE, false))
         .collect();
     let stdout = accepted(&["paired"], &paired(&all, &["pairing_no_place"]));
-    let rows =
-        |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC)   in ");
+    let rows = |line: &&str| line.contains("  control    ") && line.contains(" (2020-09-13 UTC) ");
     assert_eq!(stdout.lines().filter(rows).count(), 32);
     assert!(stdout.ends_with(
         "
@@ -730,11 +869,21 @@ fn wrong_arguments_show_the_right_ones() {
     let home = Home::new();
     let table: [(&[&[&str]], &str); 3] = [
         (
-            &[&["pair", "--view"], &["pair", "--view-only", "x"]],
+            &[
+                &["pair", "--view"],
+                &["pair", "--view-only", "x"],
+                &["pair", "--first-setup"],
+                &["pair", "--browser", "--first-setup", "x"],
+            ],
             "\
-This command takes no other options than --view-only. Run one of these:
+This command does not take these options. Run one of these:
 cassist-engine player pair
 cassist-engine player pair --view-only
+cassist-engine player pair --setup
+With --setup, the device can also change the setup and remove other devices.
+For a web browser, put --browser before the other option:
+cassist-engine player pair --browser
+cassist-engine player pair --browser --setup
 ",
         ),
         (

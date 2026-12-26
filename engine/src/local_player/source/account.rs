@@ -67,7 +67,7 @@ const BAD_CA: Problem = "The file after --ca has no usable certificates in PEM f
 const NO_ROOTS: Problem = "\
 This computer's list of trusted certificates was not found. Install the package
 ca-certificates, or name your own with --ca.";
-const EXISTS: Problem = "The account file exists already. Choose another name.";
+pub(super) const EXISTS: Problem = "The account file exists already. Choose another name.";
 const NOT_SAVED: Problem = "The account file could not be written. Nothing was saved.";
 const NO_MODES: Problem = "\
 This disk or user cannot close a file, so the API key would lie open. Choose

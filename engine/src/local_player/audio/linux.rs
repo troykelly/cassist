@@ -29,8 +29,8 @@ use super::{
     process::{Decoder, Output, DECODER_TOKEN, OUTPUT_TOKEN},
     queue::Queue,
     speakers::Speakers,
-    Config, Error, Folder, Format, Modes, Opener, Percent, QueueStatus, Repeat, Sink, State,
-    Status, Tags, Track,
+    Config, Error, Folder, Format, Modes, Opener, Origin, Percent, QueueStatus, Repeat, Sink,
+    State, Status, Tags, Track,
 };
 use crate::{
     session::{Limits, Session},
@@ -990,11 +990,12 @@ impl Owner {
         // From here on, a failure only leaves the length unknown.
         self.measured = self.instances;
         if let Ok(file) = source.track.file.try_clone() {
-            self.spawn_measurer(file, source.track.format, self.instances);
+            let origin = source.track.origin.clone();
+            self.spawn_measurer(file, source.track.format, origin, self.instances);
         }
     }
 
-    fn spawn_measurer(&self, file: File, format: Format, instance: u64) {
+    fn spawn_measurer(&self, file: File, format: Format, origin: Option<Origin>, instance: u64) {
         let measuring = Measuring {
             slot: Some(Arc::clone(&self.measurers)),
             wake: Arc::clone(&self.wake),
@@ -1015,7 +1016,10 @@ impl Owner {
                 if let (Some(duration), Some(board)) = (duration, board.upgrade()) {
                     board.set_duration(instance, duration);
                 }
-                let tags = length::tags(&file, format);
+                let mut tags = length::tags(&file, format);
+                if let Some(origin) = origin {
+                    tags = origin.complete(tags);
+                }
                 if let Some(board) = board.upgrade() {
                     board.set_tags(instance, tags);
                 }

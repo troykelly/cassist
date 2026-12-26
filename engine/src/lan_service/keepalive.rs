@@ -21,11 +21,27 @@ pub(super) trait Connection: AsyncRead + AsyncWrite + Unpin {
     /// Turns the probes on. After an error some of it may be set, which does no
     /// harm, but then the player extension must not be negotiated.
     fn keep_alive(&self) -> io::Result<()>;
+
+    /// Whether the other side is this computer itself. No other one can have a TCP
+    /// connection from one of our own addresses. In doubt, no.
+    fn is_from_here(&self) -> bool;
+}
+
+fn from_here(socket: &TcpStream) -> bool {
+    let (Ok(other), Ok(own)) = (socket.peer_addr(), socket.local_addr()) else {
+        return false;
+    };
+    let (other, own) = (other.ip().to_canonical(), own.ip().to_canonical());
+    other.is_loopback() || other == own
 }
 
 impl Connection for TlsStream<TcpStream> {
     fn keep_alive(&self) -> io::Result<()> {
         configure(self.get_ref().0)
+    }
+
+    fn is_from_here(&self) -> bool {
+        from_here(self.get_ref().0)
     }
 }
 
@@ -46,6 +62,10 @@ impl Connection for TcpStream {
     fn keep_alive(&self) -> io::Result<()> {
         configure(self)
     }
+
+    fn is_from_here(&self) -> bool {
+        from_here(self)
+    }
 }
 
 /// Memory has no probes, like a platform that cannot set them.
@@ -53,6 +73,10 @@ impl Connection for TcpStream {
 impl Connection for tokio::io::DuplexStream {
     fn keep_alive(&self) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn is_from_here(&self) -> bool {
+        false
     }
 }
 
@@ -75,4 +99,17 @@ pub(super) fn configured(socket: &TcpStream) -> Option<bool> {
         .keepalive()
         .unwrap()
         .then_some(probes == expected && timeout)
+}
+
+/// Decides only whose tries are counted together.
+#[tokio::test]
+async fn only_a_connection_from_this_computer_counts_as_one() {
+    let (near, far) = tokio::io::duplex(1);
+    assert!(!near.is_from_here() && !far.is_from_here());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address);
+    let (client, accepted) = tokio::join!(client, listener.accept());
+    let (_client, accepted) = (client.unwrap(), accepted.unwrap().0);
+    assert!(accepted.is_from_here());
 }
