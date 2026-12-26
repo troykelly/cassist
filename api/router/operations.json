@@ -2537,6 +2537,7 @@
     "cancelled",
     "unsupported_operation",
     "clock_changed",
+    "clock_jumps",
     "code_waiting",
     "no_private_address",
     "too_large"
@@ -6134,6 +6135,11 @@
    "status": 503,
    "message": "Cassist is checking the computer's clock. This takes up to ten minutes.",
    "next": "Wait for retryAfterMs, then ask again. It can grow in the meantime."
+  },
+  "clock_jumps": {
+   "status": 503,
+   "message": "The clock of the computer Cassist runs on keeps jumping.",
+   "next": "Check its time setting: its time server and its battery. Then ask again."
   },
   "no_access_now": {
    "status": 503,
