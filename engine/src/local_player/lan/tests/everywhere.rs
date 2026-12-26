@@ -2,7 +2,7 @@
 //! The service on every address, with a made-up list of cards. Only this computer itself
 //! connects here, so who is refused is tested elsewhere.
 use super::*;
-use crate::cards::{Address, Card, Network};
+use crate::cards::{Address, Card, Network, Seen};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 
 fn cards(addresses: &[(&str, bool)]) -> Cards {
@@ -16,7 +16,6 @@ fn cards(addresses: &[(&str, bool)]) -> Cards {
     let card = Card {
         index: 2,
         name: "eth0".into(),
-        local: true,
         up: 1,
         addresses: addresses.collect(),
         networks: vec![Network {
@@ -24,6 +23,7 @@ fn cards(addresses: &[(&str, bool)]) -> Cards {
             length: 24,
         }],
         elsewhere: Vec::new(),
+        seen: Seen::Home,
     };
     Some([card].into())
 }
@@ -208,7 +208,7 @@ fn every_address_has_its_own_certificate_and_follows_the_network() {
             .await;
             assert_eq!(
                 seen(&lan.pair(Permission::Control)),
-                json!({"error": "no_private_address"})
+                json!({"error": "no_home_network"})
             );
             assert_eq!(state(&lan), "running");
             assert!(
@@ -496,6 +496,34 @@ fn a_renewal_that_could_not_be_saved_is_saved_later() {
     });
 }
 
+/// The pauses between two tries get longer, but a new address does not wait for that.
+#[test]
+fn a_change_of_the_network_ends_the_long_pauses_after_a_failure() {
+    let home = home();
+    block_on(async {
+        let (lan, tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            until("the first save", || !*lan.unsaved.borrow()).await;
+            fs::create_dir(home.path("identity/new.tmp")).unwrap();
+            tell.send_replace(cards(&[("192.168.1.20", false), ("10.0.0.7", false)]));
+            // By now, a pause takes more than a second.
+            sleep(Duration::from_millis(1500)).await;
+            assert!(*lan.unsaved.borrow());
+            tell.send_replace(cards(&[("192.168.1.20", false), ("10.0.0.8", false)]));
+            let new: IpAddr = [10, 0, 0, 8].into();
+            until("the new address", || {
+                service(&lan).shown().iter().any(|(own, _)| *own == new)
+            })
+            .await;
+            fs::remove_dir(home.path("identity/new.tmp")).unwrap();
+            let soon = Duration::from_millis(1000);
+            until_within(soon, "the save", || !*lan.unsaved.borrow()).await;
+        })
+        .await;
+    });
+}
+
 /// The first change after a start without a network still knows the address from before.
 #[test]
 fn a_start_without_a_network_keeps_the_address_for_new_devices() {
@@ -544,6 +572,32 @@ fn status_says_that_the_network_is_unknown_until_it_is_known_again() {
             assert_eq!(reason(&lan), None);
             until("the address", || lan.report().unwrap().address.is_some()).await;
             assert!(seen(&lan.pair(Permission::Control))["lan"]["pair"].is_object());
+            // The same if the list is there, but no card in it could be judged.
+            let at_home = cards(&[("192.168.1.20", false)]).unwrap()[0].clone();
+            let mut unclear = at_home.clone();
+            (unclear.name, unclear.seen) = ("eth1".into(), Seen::Unclear);
+            tell.send_replace(Some([at_home, unclear.clone()].into()));
+            // One of two: whoever comes over the other one is locked out, and the owner is told.
+            assert_eq!(reason(&lan).as_deref(), Some("network_card_unclear"));
+            assert_eq!(lan.report().unwrap().cards, ["eth1"]);
+            assert!(seen(&lan.pair(Permission::Control))["lan"]["pair"].is_object());
+            tell.send_replace(Some([unclear].into()));
+            assert_eq!(lan.report().unwrap().cards, ["eth1"]);
+            assert_eq!(reason(&lan).as_deref(), Some("home_network_unknown"));
+            assert_eq!(
+                seen(&lan.pair(Permission::Control)),
+                json!({"error": "home_network_unknown"})
+            );
+            // Everything is known, and nothing is a home.
+            tell.send_replace(Some(Vec::new().into()));
+            assert_eq!(reason(&lan).as_deref(), Some("no_home_network"));
+            assert_eq!(state(&lan), "running");
+            assert_eq!(
+                seen(&lan.pair_browser(Permission::Control, false)),
+                json!({"error": "no_home_network"})
+            );
+            tell.send_replace(cards(&[("192.168.1.20", false)]));
+            assert_eq!(reason(&lan), None);
             assert!(
                 Arc::ptr_eq(&before, &service(&lan)),
                 "it was never restarted"

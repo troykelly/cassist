@@ -800,6 +800,13 @@ The player cannot read the network of this computer now, so no device can be pai
 It tries again by itself. Wait a minute. Then run this again."
                 .into()
         }
+        "no_home_network" => {
+            return "\
+Cassist finds no home network on this computer, so no other device could connect.
+No code was made. Cassist's guide says what to do: look for no_home_network in
+local-player.md."
+                .into()
+        }
         "no_private_address" => {
             return "\
 This computer has no private address in your home network now, so no device can be
@@ -852,6 +859,30 @@ The player cannot read the network of this computer, so it does not know which
 devices are at home. It tries again by itself, at least once a minute.
 If this stays, look at the player's own messages.";
 
+/// What the player found instead of a home network, in words.
+fn no_home(saw: &[String]) -> String {
+    let mut text = "\
+Network control of this player is on, but no other device can connect.
+Cassist finds no home network on this computer, so only this computer can connect.\n"
+        .to_owned();
+    // A word that this version does not know is left out.
+    for (word, found) in [
+        ("virtual", "a virtual cable, as in a container"),
+        ("tunnel", "a VPN or a virtual machine"),
+        ("mobile", "a mobile connection"),
+        (
+            "public_address",
+            "only a public address, as on a rented server",
+        ),
+    ] {
+        if saw.iter().any(|saw| saw == word) {
+            let _ = writeln!(text, "It found: {found}.");
+        }
+    }
+    text.push_str("Cassist's guide says what to do: look for no_home_network in local-player.md.");
+    text
+}
+
 /// Network control in words, for `status`.
 pub(super) fn lan_status(lan: &LanReport) -> String {
     let address = lan.address.as_deref().filter(|address| is_address(address));
@@ -859,6 +890,7 @@ pub(super) fn lan_status(lan: &LanReport) -> String {
         "running" if lan.reason.as_deref() == Some("home_network_unknown") => {
             HOME_UNKNOWN.to_owned()
         }
+        "running" if lan.reason.as_deref() == Some("no_home_network") => no_home(&lan.saw),
         "running" => "Network control of this player is on.".into(),
         "starting" => "\
 Network control of this player is still starting.
@@ -871,6 +903,20 @@ Wait a few seconds. Then run this again."
             unknown(other)
         ),
     };
+    // One line for each. The system chose the name.
+    for card in lan.cards.iter().filter(|name| is_plain(name)) {
+        let _ = write!(
+            text,
+            "\nCassist cannot tell what kind of network card this is, so no other device gets in\n\
+             over it: {card}."
+        );
+    }
+    if lan.reason.as_deref() == Some("network_card_unclear") {
+        text.push_str(
+            "\nDevices on another card in the same network can be shut out too, for example if\n\
+             this computer uses a cable and Wi-Fi at once.",
+        );
+    }
     // It chose this name itself, so show nothing that could control a terminal.
     if let Some(program) = lan.program.as_deref().filter(|name| is_plain(name)) {
         let _ = write!(text, "\nThe name of that program is: {program}");

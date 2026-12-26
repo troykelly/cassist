@@ -170,7 +170,7 @@ fn neighbour(
     sender: IpAddr,
     reached: IpAddr,
 ) -> Result<(), Refused> {
-    let mut local = cards.iter().filter(|card| card.local);
+    let mut local = cards.iter().filter(|card| card.is_local());
     let found = match sender {
         IpAddr::V6(address) if address.is_unicast_link_local() => {
             let scope = match peer {
@@ -226,7 +226,7 @@ pub(super) fn shuts_out_neighbours(cards: &Cards) -> bool {
     let mut local = cards.iter().flat_map(|cards| cards.iter());
     local.any(|card| {
         let mut networks = card.networks.iter();
-        card.local
+        card.is_local()
             && has_public_v4(card)
             && card.addresses.iter().any(|own| is_private(own.address))
             && networks.any(|network| is_global(network.address) && network.length >= 64)
@@ -268,11 +268,15 @@ pub(super) mod tests {
                 found.push(Card {
                     index,
                     name: (*name).into(),
-                    local,
                     up: 1,
                     addresses: Vec::new(),
                     networks: Vec::new(),
                     elsewhere: Vec::new(),
+                    seen: if local {
+                        cards::Seen::Home
+                    } else {
+                        cards::Seen::Tunnel
+                    },
                 });
                 found.len() - 1
             });

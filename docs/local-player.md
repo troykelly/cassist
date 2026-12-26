@@ -148,6 +148,21 @@ them when they change. It then lets in only this computer and devices in your ho
 network, not in that of a container. This is only for a player that you start by hand: the
 installer's service cannot see the network cards, so it would let in nobody else.
 
+**If `status` says `no_home_network`:** the player knows the network of this computer, but none
+of it is a home. So nobody else can connect. What to do depends on where it runs:
+
+- **In a container:** let the container use the network of its computer, with Docker for example
+  `--network host`. If it must keep a network of its own, name the one address that your devices
+  use, such as `--lan-address 10.0.3.5:8443`. Neither was tried in a real LXC container.
+- **Only a VPN, virtual machines or a mobile connection:** connect the computer to your home
+  network, by cable or Wi-Fi. If your devices reach it only through your own VPN, name its
+  address in the VPN in the same way.
+- **On a rented server:** Cassist is made for a computer in your home. Do not open it to the
+  Internet.
+
+With one named address, the player lets in everybody who can reach that address, so never do this
+with one that strangers reach. If the address changes, start the player with the new one.
+
 Use this computer's own private address, and a port from 1024 up. `ip -4 address` lists
 its addresses.
 

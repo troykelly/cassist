@@ -31,9 +31,8 @@ pub struct Card {
     /// The kernel's number. Another one if the card is removed and comes back.
     pub index: u32,
     pub name: String,
-    /// A real card, or a VLAN, bond, bridge or the like on one. Not a tunnel, and nothing that
-    /// only containers or virtual machines are behind.
-    pub local: bool,
+    /// What it is, also in words for the owner. Who gets in is decided by `is_local` alone.
+    pub seen: Seen,
     /// Another number each time the card may have been away, however briefly: its link was
     /// lost, or it was switched off. Only "the same or not" means something.
     pub up: u64,
@@ -46,7 +45,33 @@ pub struct Card {
     pub elsewhere: Vec<Network>,
 }
 
+/// What a card is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// The only one that is local.
+    Home,
+    /// A cable or a stand-in that is only software, or a bridge with nothing else in it: of
+    /// containers and virtual machines.
+    Virtual,
+    /// Of the kind "tun" are VPNs, and virtual machines too. The kernel does not tell them apart.
+    Tunnel,
+    Mobile,
+    Loopback,
+    /// Known not to be at home, and none of these. For example a car's CAN bus.
+    Other,
+    /// It could be local, but what it is, or one that it stands on, is not known here. What
+    /// cannot be known is not at home, and the owner is told.
+    Unclear,
+}
+
 impl Card {
+    /// A real card, or a VLAN, bond, bridge or the like on one. Not a tunnel, and nothing that
+    /// only containers or virtual machines are behind. No field of its own, so that it can never
+    /// say something else than `seen`.
+    pub fn is_local(&self) -> bool {
+        self.seen == Seen::Home
+    }
+
     /// The network of this card that has this address, unless the way there is another one.
     pub fn network_of(&self, address: IpAddr) -> Option<&Network> {
         let leads_elsewhere = self.elsewhere.iter().any(|part| part.has(address));
@@ -110,6 +135,10 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// After an error, longer each time.
 const RETRY: Duration = Duration::from_secs(1);
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
+/// While the kind of a card cannot be read, it is asked again, longer each time. Otherwise a
+/// short fault would keep everybody out until something else changes.
+const UNCLEAR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+const LONGEST_UNCLEAR: Duration = Duration::from_secs(600);
 /// So long an old list still counts.
 const TRUST: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 
@@ -223,6 +252,39 @@ fn has_slept(before: Option<Duration>, now: Option<Duration>) -> bool {
     matches!((before, now), (Some(before), Some(now)) if now > before + SLEPT)
 }
 
+/// When to ask again although nothing has changed.
+#[derive(Default)]
+struct Again {
+    /// Set only while a card is unclear. So there is no timer otherwise.
+    at: Option<Instant>,
+    wait: Duration,
+}
+
+impl Again {
+    fn after_a_list(&mut self, unclear: Unclear, now: Instant) {
+        if unclear != Unclear::StillThere {
+            // A new one does not wait as long as those that stay unclear.
+            *self = Self::default();
+        }
+        if unclear != Unclear::None && self.at.is_none_or(|at| at <= now) {
+            // A change in between does not put it off.
+            self.wait = (self.wait * 2).clamp(UNCLEAR, LONGEST_UNCLEAR);
+            self.at = Some(now + self.wait);
+        }
+    }
+}
+
+/// Whether there are cards whose kind is not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Unclear {
+    #[default]
+    None,
+    /// The same as in the list before, or fewer.
+    StillThere,
+    /// One that was not among them.
+    New,
+}
+
 struct Socket(Netlink);
 
 impl AsRawFd for Socket {
@@ -266,6 +328,7 @@ impl News {
 
     async fn follow(&mut self, tell: &watch::Sender<Cards>) -> io::Result<Infallible> {
         let mut slept = asleep();
+        let mut again = Again::default();
         loop {
             let begin = Instant::now();
             if !self.reader.is_asking() && self.reader.is_old {
@@ -282,8 +345,18 @@ impl News {
                     }
                 }
             }
+            again.after_a_list(self.reader.unclear, Instant::now());
             while !self.reader.is_old {
-                self.ready().await?;
+                match again.at {
+                    Some(at) => match timeout_at(at, self.ready()).await {
+                        Ok(ready) => ready?,
+                        Err(_) => {
+                            self.reader.is_old = true;
+                            break;
+                        }
+                    },
+                    None => self.ready().await?,
+                }
                 // Nothing wakes this up only because the computer woke up. But then the kernel
                 // tells much, also what is not new otherwise.
                 let now = asleep();
@@ -393,6 +466,11 @@ const REPLACED: u16 = 0x100;
 /// A question for all that there is.
 const ALL: u16 = 0x301;
 
+const ETHERNET: u16 = 1;
+/// Of modems.
+const RAW_IP: u16 = 519;
+const LOOPBACK: u16 = 772;
+
 const IPV4: u8 = 2;
 const IPV6: u8 = 10;
 
@@ -418,9 +496,24 @@ struct Reader {
     /// an address that comes back after it was forgotten here.
     stamp: u64,
     cards: HashMap<u32, (Link, u64)>,
-    /// By their number: the name, and whether it leads elsewhere.
-    elsewhere: HashMap<u32, (String, bool)>,
+    /// By their number: the name, and what it is, if that could be read.
+    devices: HashMap<u32, (String, Option<Seen>)>,
     owns: HashMap<Key, (Own, u64)>,
+    /// By the last list.
+    unclear: Unclear,
+    about: About,
+    /// Cards that the computer with the tests does not have: each of its own can have a kind.
+    #[cfg(test)]
+    made_up: Vec<Link>,
+}
+
+/// What the kernel says about a card in its folder below `/sys`.
+struct About(fn(&str) -> io::Result<String>);
+
+impl Default for About {
+    fn default() -> Self {
+        Self(|name| std::fs::read_to_string(format!("/sys/class/net/{name}/uevent")))
+    }
 }
 
 /// A card can have the same address twice, with two lengths.
@@ -430,7 +523,8 @@ type Key = (u32, IpAddr, u8);
 struct Link {
     index: u32,
     name: String,
-    is_ethernet: bool,
+    /// What its frames are, by the numbers of linux/if_arp.h.
+    carries: u16,
     /// What the kernel calls the kind of a card that is only software. Empty for a real one.
     kind: String,
     /// The card below this one, for example that of a VLAN.
@@ -443,7 +537,8 @@ struct Link {
     /// How often its link came up.
     ups: u32,
     /// To a mobile network or another place, though it calls itself Ethernet and has no kind.
-    leads_elsewhere: bool,
+    /// For one without a kind: what its folder below /sys says.
+    device: Seen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,7 +669,7 @@ impl Reader {
     /// Whether anything is new.
     fn see_link(&mut self, mut link: Link) -> bool {
         // Only a whole list knows it, and never needs it from here.
-        link.leads_elsewhere = false;
+        link.device = Seen::Home;
         let before = self.cards.get(&link.index);
         if before.is_some_and(|(before, _)| *before == link) {
             return false;
@@ -609,21 +704,44 @@ impl Reader {
 
     fn list(&mut self) -> Vec<Card> {
         let mut links = std::mem::take(&mut self.links);
+        #[cfg(test)]
+        links.extend(self.made_up.iter().cloned());
         links.sort_unstable_by_key(|link| link.index);
+        self.unclear = Unclear::None;
         for link in &mut links {
             // Only for those that nothing else speaks against, and once for each.
-            if link.is_ethernet && link.kind.is_empty() {
+            if link.carries == ETHERNET && link.kind.is_empty() {
                 let known = self
-                    .elsewhere
+                    .devices
                     .get(&link.index)
                     .filter(|(name, _)| *name == link.name);
-                link.leads_elsewhere =
-                    known.map_or_else(|| leads_elsewhere(&link.name), |(_, does)| *does);
-                self.elsewhere
-                    .insert(link.index, (link.name.clone(), link.leads_elsewhere));
+                let is = match known {
+                    Some((_, Some(is))) => Some(*is),
+                    // What could not be read is asked again with each list, but said only once.
+                    known => device(link.index, &link.name, &self.about)
+                        .inspect_err(|error| {
+                            if known.is_none() {
+                                log(&format!(
+                                    "cannot tell what {:?} is, so nobody there is at home: {error}",
+                                    link.name
+                                ));
+                            }
+                        })
+                        .ok(),
+                };
+                if is.is_none() {
+                    let is_new = !matches!(known, Some((_, None)));
+                    self.unclear = match self.unclear {
+                        Unclear::New => Unclear::New,
+                        _ if is_new => Unclear::New,
+                        _ => Unclear::StillThere,
+                    };
+                }
+                link.device = is.unwrap_or(Seen::Unclear);
+                self.devices.insert(link.index, (link.name.clone(), is));
             }
         }
-        self.elsewhere
+        self.devices
             .retain(|index, _| links.iter().any(|link| link.index == *index));
         for link in &links {
             self.see_link(link.clone());
@@ -644,10 +762,11 @@ impl Reader {
             .iter()
             .filter_map(|link| {
                 let (_, up) = self.cards.get(&link.index)?;
+                let seen = see(link, &links, 0);
                 Some(Card {
                     index: link.index,
                     name: link.name.clone(),
-                    local: is_local(link, &links, 0),
+                    seen,
                     up: *up,
                     addresses: Vec::new(),
                     networks: Vec::new(),
@@ -676,7 +795,11 @@ impl Reader {
                 card.networks.push(route.network);
             }
         }
-        let local: HashSet<u32> = cards.iter().filter(|c| c.local).map(|c| c.index).collect();
+        let local: HashSet<u32> = cards
+            .iter()
+            .filter(|c| c.is_local())
+            .map(|c| c.index)
+            .collect();
         for card in &mut cards {
             // The lasting ones first, and the networks that we have an address in.
             card.addresses
@@ -691,12 +814,12 @@ impl Reader {
                 .sort_by_key(|network| !own.iter().any(|own| network.has(own.address)));
             card.networks.truncate(MOST_NETWORKS);
             card.networks.sort_unstable();
-            if card.local {
+            if card.is_local() {
                 find_elsewhere(card, &routes, &local);
             }
         }
         // A computer with many containers has many cards, but few of its own.
-        cards.sort_by_key(|card| (!card.local, card.index));
+        cards.sort_by_key(|card| (!card.is_local(), card.index));
         cards.truncate(MOST_CARDS);
         cards.sort_unstable_by_key(|card| card.index);
         cards
@@ -726,53 +849,96 @@ fn find_elsewhere(card: &mut Card, routes: &[Route], local: &HashSet<u32>) {
     }
 }
 
-/// Netlink does not tell this. If it cannot be read, the card is taken for an ordinary one:
-/// most are, and otherwise its owner would be locked out.
-fn leads_elsewhere(name: &str) -> bool {
+/// Netlink does not tell this of a card without a kind. An error if nothing is known: whoever
+/// hides these files must not open the door to a modem's network.
+fn device(index: u32, name: &str, about: &About) -> io::Result<Seen> {
     // The kernel allows neither in a name. Checked, since it becomes a path.
     if name.is_empty() || name.starts_with('.') || name.contains('/') {
-        return false;
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    match std::fs::read_to_string(format!("/sys/class/net/{name}/uevent")) {
-        Ok(text) => is_special(&text),
-        Err(error) => {
-            // Once for each card.
-            log(&format!(
-                "cannot tell what {name:?} is, taking it for an ordinary one: {error}"
-            ));
-            false
-        }
-    }
+    device_of(&about.0(name)?, index, name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it says nothing about this card",
+        )
+    })
 }
 
-/// An ordinary card says nothing. Wi-Fi says so, and in some kernels a port of a built-in switch.
-/// Others are modems (`wwan`), tunnels (`l2tpeth`), Bluetooth and whatever comes.
-fn is_special(uevent: &str) -> bool {
-    let mut kinds = uevent
-        .lines()
-        .filter_map(|line| line.strip_prefix("DEVTYPE="));
-    kinds.any(|kind| !matches!(kind, "wlan" | "dsa"))
+/// The text must name this very card, by its name and its number. The kernel always writes both.
+/// But a hidden file can be empty, and after a change of names, or in another network namespace,
+/// it can be about another card.
+fn device_of(uevent: &str, index: u32, name: &str) -> Option<Seen> {
+    let one = |word: &str| {
+        let mut values = uevent.lines().filter_map(|line| line.strip_prefix(word));
+        let first = values.next();
+        // Said twice is not known either.
+        values.next().is_none().then_some(first)
+    };
+    if one("INTERFACE=")? != Some(name) || one("IFINDEX=")? != Some(&index.to_string()) {
+        return None;
+    }
+    Some(match one("DEVTYPE=")? {
+        // An ordinary card says nothing. Wi-Fi does, and in some kernels a port of a built-in
+        // switch.
+        None | Some("wlan" | "dsa") => Seen::Home,
+        Some("wwan") => Seen::Mobile,
+        Some("l2tpeth") => Seen::Tunnel,
+        Some("bluetooth") => Seen::Other,
+        Some(_) => Seen::Unclear,
+    })
 }
 
-/// By the kernel's kind: tunnels can call themselves Ethernet too. What is not known is not
-/// local.
-fn is_local(link: &Link, links: &[Link], depth: u8) -> bool {
-    // Cards can stand on each other, but not for ever.
-    if !link.is_ethernet || link.leads_elsewhere || depth > 4 {
-        return false;
-    }
-    let is = |other: &Link| is_local(other, links, depth + 1);
+/// By the kernel's kind, which nobody can choose for a card: a VPN that looks like Ethernet, as
+/// that of ZeroTier or OpenVPN with "tap", is of the kind "tun" all the same. Most tunnels are no
+/// Ethernet at all, such as WireGuard, Tailscale and PPP, so new ones raise no alarm either.
+fn see(link: &Link, links: &[Link], depth: u8) -> Seen {
+    // Whether it carries Ethernet or not.
     match link.kind.as_str() {
-        // The second is a port of a switch that is built in.
-        "" | "dsa" => true,
-        "vlan" | "macvlan" => {
-            let below = links.iter().find(|other| Some(other.index) == link.below);
-            below.is_some_and(is)
+        "veth" | "netkit" | "dummy" | "ifb" | "vrf" | "ipvlan" | "ipvtap" | "macvtap" => {
+            return Seen::Virtual
         }
-        "bridge" | "bond" | "team" => links
+        "tun" | "wireguard" | "ovpn" | "ppp" | "ipip" | "sit" | "gre" | "ip6tnl" | "ip6gre"
+        | "vti" | "vti6" | "xfrm" | "gretap" | "ip6gretap" | "erspan" | "ip6erspan" | "vxlan"
+        | "geneve" | "amt" => return Seen::Tunnel,
+        "wwan" | "rmnet" => return Seen::Mobile,
+        _ => {}
+    }
+    match link.carries {
+        ETHERNET => {}
+        LOOPBACK => return Seen::Loopback,
+        RAW_IP => return Seen::Mobile,
+        _ => return Seen::Other,
+    }
+    // Cards can stand on each other, but not for ever.
+    if depth > 4 {
+        return Seen::Unclear;
+    }
+    let of = |other: &Link| see(other, links, depth + 1);
+    match link.kind.as_str() {
+        "" => link.device,
+        // A port of a switch that is built in.
+        "dsa" => Seen::Home,
+        // The one below can be in another network namespace. Then nothing is known about it.
+        "vlan" | "macvlan" => links
             .iter()
-            .any(|other| other.above == Some(link.index) && is(other)),
-        _ => false,
+            .find(|other| Some(other.index) == link.below)
+            .map_or(Seen::Unclear, of),
+        // One port that is at home is enough, whatever the others are. Without any, or with those
+        // of containers and virtual machines alone, there is nobody of the home.
+        "bridge" | "bond" | "team" => {
+            let mut all = Seen::Virtual;
+            for port in links.iter().filter(|other| other.above == Some(link.index)) {
+                match of(port) {
+                    Seen::Home => return Seen::Home,
+                    Seen::Unclear => all = Seen::Unclear,
+                    _ => {}
+                }
+            }
+            all
+        }
+        // Such as "openvswitch", "macsec" or "batadv": a home can stand on these, but they do not
+        // tell here.
+        _ => Seen::Unclear,
     }
 }
 
@@ -818,14 +984,14 @@ fn link(body: &[u8]) -> Option<Link> {
     let mut link = Link {
         index: u32::from_ne_bytes(number(body, 4)?),
         name: String::new(),
-        is_ethernet: u16::from_ne_bytes(number(body, 2)?) == 1,
+        carries: u16::from_ne_bytes(number(body, 2)?),
         kind: String::new(),
         below: None,
         above: None,
         is_on: u32::from_ne_bytes(number(body, 8)?) & 1 != 0,
         has_link: u32::from_ne_bytes(number(body, 8)?) & 0x1_0000 != 0,
         ups: 0,
-        leads_elsewhere: false,
+        device: Seen::Home,
     };
     let mut is_elsewhere = false;
     for (kind, value) in parts(body.get(16..)?) {

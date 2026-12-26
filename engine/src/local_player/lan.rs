@@ -66,6 +66,11 @@ const NO_PRIVATE_ADDRESS: &str = "no_private_address";
 /// The network cards cannot be read now, so only this computer gets in. It is tried again
 /// all the time.
 const HOME_UNKNOWN: &str = "home_network_unknown";
+/// The network cards were read, and none of them is at home. So only this computer gets in.
+const NO_HOME: &str = "no_home_network";
+/// Nobody can tell what kind one of the cards is, so only this computer gets in over it. That
+/// can stay, if it is of a kind that the reader of the cards does not know.
+const CARD_UNCLEAR: &str = "network_card_unclear";
 /// The networks that the owner added could not be read.
 const NETWORKS_LOST: &str = "home_networks_lost";
 const PUBLIC_CARD: &str = "This computer has a public address, so devices with only a public \
@@ -661,6 +666,8 @@ impl Off {
             address: None,
             fingerprint: None,
             last_backup: None,
+            cards: Vec::new(),
+            saw: Vec::new(),
         })
     }
 }
@@ -1307,8 +1314,11 @@ impl Lan {
             // Something can stay wrong for ever, such as a file that nobody may read. So the
             // pauses get longer.
             if failed.is_some() {
-                let _ = timeout(pause, changed).await;
-                pause = (pause * 2).min(LONGEST_SAVE_PAUSE);
+                pause = match timeout(pause, changed).await {
+                    // Perhaps a new address, which must not wait for an old trouble.
+                    Ok(()) => self.timing.look_again,
+                    Err(_) => (pause * 2).min(LONGEST_SAVE_PAUSE),
+                };
                 continue;
             }
             pause = self.timing.look_again;
@@ -1549,14 +1559,21 @@ impl Lan {
         latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether only this computer gets in, because nobody knows its networks. The reader of
+    /// Whether only this computer gets in, because nobody knows who is at home. The reader of
     /// the cards goes on trying, so this ends without a restart.
     fn is_home_unknown(&self, running: &Running) -> bool {
         running.service.local_addr().ip().is_unspecified()
             && self
                 .cards
                 .get()
-                .is_none_or(|cards| cards.borrow().is_none())
+                .is_none_or(|cards| addresses::is_home_unknown(&cards.borrow()))
+    }
+
+    /// Whether only this computer gets in, because none of its networks is a home.
+    fn has_no_home(&self, running: &Running) -> bool {
+        let is_everywhere = running.service.local_addr().ip().is_unspecified();
+        let mut cards = self.cards.get().filter(|_| is_everywhere).into_iter();
+        cards.any(|cards| addresses::has_no_home(&cards.borrow()))
     }
 
     /// `None` once the player shuts down.
@@ -1569,7 +1586,7 @@ impl Lan {
         let mut address = known
             .filter(|address| !address.ip().is_unspecified())
             .map(|address| format!("https://{address}"));
-        let mut fingerprint = None;
+        let (mut fingerprint, mut cards, mut saw) = (None, Vec::new(), Vec::new());
         let (state, reason) = match &*self.lock() {
             Phase::Starting => ("starting", None),
             Phase::Failed(category) => ("failed", Some(self.explain(category).to_owned())),
@@ -1578,8 +1595,21 @@ impl Lan {
                 None => {
                     fingerprint = running.service.certificate_fingerprint();
                     address = running.service.handoff_origin();
-                    let unknown = self.is_home_unknown(running);
-                    ("running", unknown.then(|| HOME_UNKNOWN.to_owned()))
+                    if let Some(known) = self.cards.get() {
+                        cards = addresses::unclear(&known.borrow());
+                    }
+                    let reason = if self.is_home_unknown(running) {
+                        Some(HOME_UNKNOWN)
+                    } else if self.has_no_home(running) {
+                        if let Some(known) = self.cards.get() {
+                            let words = addresses::saw(&known.borrow());
+                            saw = words.into_iter().map(str::to_owned).collect();
+                        }
+                        Some(NO_HOME)
+                    } else {
+                        (!cards.is_empty()).then_some(CARD_UNCLEAR)
+                    };
+                    ("running", reason.map(str::to_owned))
                 }
             },
             Phase::Stopped => return None,
@@ -1593,6 +1623,8 @@ impl Lan {
             address,
             fingerprint,
             last_backup: None,
+            cards,
+            saw,
         })
     }
 
@@ -1770,6 +1802,9 @@ impl Lan {
         }
         if self.is_home_unknown(running) {
             return Err(HOME_UNKNOWN.into());
+        }
+        if self.has_no_home(running) {
+            return Err(NO_HOME.into());
         }
         if service.handoff_origin().is_none() {
             return Err(NO_PRIVATE_ADDRESS.into());

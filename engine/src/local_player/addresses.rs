@@ -2,7 +2,8 @@
 //! Which addresses of this computer the LAN service answers to, and which one it gives to
 //! new devices.
 
-use crate::cards::{Card, Cards};
+use super::owner::is_plain;
+use crate::cards::{Card, Cards, Seen};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Each needs a certificate. More than that is no home.
@@ -89,6 +90,67 @@ pub(super) fn reachable(cards: &Cards, shown: &[IpAddr]) -> Vec<Reachable> {
         .collect()
 }
 
+/// Whether nobody knows who is at home: there is no list, or no card is at home and at least
+/// one could not be judged. A computer that only has a tunnel is no such case.
+pub(super) fn is_home_unknown(cards: &Cards) -> bool {
+    cards.as_deref().is_none_or(|cards| {
+        !cards.iter().any(|card| card.is_local()) && cards.iter().any(is_unclear)
+    })
+}
+
+/// Whether it is known that no card is at home: this computer has only tunnels, virtual cards
+/// or a public address. So nobody else gets in, unless the owner added a network.
+pub(super) fn has_no_home(cards: &Cards) -> bool {
+    let is_private = |address: IpAddr| match address {
+        IpAddr::V4(address) => address.is_private() || address.is_link_local(),
+        IpAddr::V6(address) => address.is_unique_local(),
+    };
+    let has_home = || {
+        let mut own = local(cards).flat_map(|card| &card.addresses);
+        own.any(|own| is_private(own.address))
+    };
+    cards.is_some() && !is_home_unknown(cards) && !has_home()
+}
+
+/// What this computer has in place of a home, for the owner: fixed words, each once.
+pub(super) fn saw(cards: &Cards) -> Vec<&'static str> {
+    let mut words: Vec<_> = cards
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|card| match card.seen {
+            Seen::Virtual => Some("virtual"),
+            Seen::Tunnel => Some("tunnel"),
+            Seen::Mobile => Some("mobile"),
+            // Without an address, a card tells the owner nothing.
+            Seen::Home => (!card.addresses.is_empty()).then_some("public_address"),
+            Seen::Loopback | Seen::Other | Seen::Unclear => None,
+        })
+        .collect();
+    words.sort_unstable();
+    words.dedup();
+    words
+}
+
+/// The names of the cards that could not be judged. Only this computer gets in over them.
+/// Linux allows signs in a name that could control a terminal or turn text round. Each of
+/// them becomes `?`, so that the card is still named.
+pub(super) fn unclear(cards: &Cards) -> Vec<String> {
+    let cards = cards.as_deref().unwrap_or_default().iter();
+    let unclear = cards.filter(|card| is_unclear(card));
+    let shown = |c: char| match is_plain(c.encode_utf8(&mut [0; 4])) {
+        true => c,
+        false => '?',
+    };
+    unclear
+        .map(|card| card.name.chars().map(shown).collect())
+        .collect()
+}
+
+fn is_unclear(card: &Card) -> bool {
+    card.seen == Seen::Unclear
+}
+
 /// The address for new devices: the one from before if it is still there, else private
 /// IPv4, else unique local IPv6.
 pub(super) fn own(cards: &Cards, listener: IpAddr, before: Option<IpAddr>) -> Option<IpAddr> {
@@ -108,13 +170,13 @@ pub(super) fn own(cards: &Cards, listener: IpAddr, before: Option<IpAddr>) -> Op
 
 fn local(cards: &Cards) -> impl Iterator<Item = &Card> + Clone {
     let cards = cards.as_deref().unwrap_or_default();
-    cards.iter().filter(|card| card.local)
+    cards.iter().filter(|card| card.is_local())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cards::Address;
+    use crate::cards::{Address, Seen};
 
     const EVERYTHING: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 
@@ -129,11 +191,11 @@ mod tests {
         Card {
             index: 2,
             name: "eth0".into(),
-            local,
             up: 1,
             addresses: addresses.iter().map(address).collect(),
             networks: Vec::new(),
             elsewhere: Vec::new(),
+            seen: if local { Seen::Home } else { Seen::Tunnel },
         }
     }
 
@@ -222,6 +284,51 @@ mod tests {
         ];
         assert_eq!(found(&["127.0.0.1", "192.168.1.20"]), expected);
         assert_eq!(found(&["192.168.1.20", "2001:db8::9"]).len(), 3);
+    }
+
+    #[test]
+    fn says_when_nobody_can_tell_who_is_at_home() {
+        let unclear_card = || Card {
+            seen: Seen::Unclear,
+            ..card(false, &[("192.168.1.20", false, false)])
+        };
+        let at_home = card(true, &[("192.168.1.21", false, false)]);
+        let tunnel = card(false, &[("10.8.0.1", false, false)]);
+        assert!(is_home_unknown(&None));
+        assert!(is_home_unknown(&cards(&[unclear_card()])));
+        assert!(is_home_unknown(&cards(&[tunnel.clone(), unclear_card()])));
+        assert!(!is_home_unknown(&cards(&[unclear_card(), at_home])));
+        assert!(!is_home_unknown(&cards(std::slice::from_ref(&tunnel))));
+        assert!(!is_home_unknown(&cards(&[])));
+        // Known, and no home.
+        let of = |addresses: &[(&str, bool, bool)]| cards(&[card(true, addresses), tunnel.clone()]);
+        assert!(has_no_home(&cards(&[])) && has_no_home(&cards(std::slice::from_ref(&tunnel))));
+        assert!(has_no_home(&of(&[("203.0.113.9", false, false)])));
+        assert!(has_no_home(&of(&[
+            ("2001:db8::9", false, false),
+            ("fe80::1", false, false)
+        ])));
+        for home in ["192.168.1.21", "169.254.7.7", "fd00::7"] {
+            assert!(!has_no_home(&of(&[(home, false, false)])), "{home}");
+        }
+        assert_eq!(
+            saw(&of(&[("203.0.113.9", false, false)])),
+            ["public_address", "tunnel"]
+        );
+        assert_eq!(saw(&of(&[])), ["tunnel"]);
+        assert!(saw(&None).is_empty());
+        // Not known is something else.
+        assert!(!has_no_home(&None) && !has_no_home(&cards(&[unclear_card()])));
+        assert_eq!(
+            unclear(&cards(&[card(true, &[]), unclear_card()])),
+            ["eth0"]
+        );
+        assert!(unclear(&None).is_empty());
+        let odd = Card {
+            name: "e\u{1b}[2J\u{202e}0".into(),
+            ..unclear_card()
+        };
+        assert_eq!(unclear(&cards(&[odd])), ["e?[2J?0"]);
     }
 
     #[test]

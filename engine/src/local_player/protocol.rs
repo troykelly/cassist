@@ -293,7 +293,8 @@ pub(super) struct LanReport {
     /// although `--state` was given.
     pub(super) state: String,
     /// With `failed` and `off`: the category, as with `lan_failed`. With `running` only
-    /// `home_network_unknown`: then no other device gets in for now.
+    /// `home_network_unknown` and `no_home_network`: then no other device gets in, or
+    /// `network_card_unclear`: then none does over `cards`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<String>,
     /// Only with `state_directory_unclear`: the program that is in the way.
@@ -309,6 +310,13 @@ pub(super) struct LanReport {
     /// Absent if the player could not look in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_backup: Option<LastBackup>,
+    /// The names of network cards whose kind nobody can tell. Nobody gets in over them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) cards: Vec<String>,
+    /// Only with `no_home_network`: what the player found instead, as `virtual`, `tunnel`,
+    /// `mobile` and `public_address`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) saw: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

@@ -983,6 +983,27 @@ If this stays, look at the player's own messages.
 ",
         ),
         (
+            json!({"state": "running", "reason": "no_home_network",
+                   "saw": ["public_address", "tunnel", "new_word"]}),
+            "\
+Network control of this player is on, but no other device can connect.
+Cassist finds no home network on this computer, so only this computer can connect.
+It found: a VPN or a virtual machine.
+It found: only a public address, as on a rented server.
+Cassist's guide says what to do: look for no_home_network in local-player.md.
+",
+        ),
+        (
+            json!({"state": "running", "reason": "network_card_unclear", "cards": ["eth1"]}),
+            "\
+Network control of this player is on.
+Cassist cannot tell what kind of network card this is, so no other device gets in
+over it: eth1.
+Devices on another card in the same network can be shut out too, for example if
+this computer uses a cable and Wi-Fi at once.
+",
+        ),
+        (
             json!({"state": "starting"}),
             "\
 Network control of this player is still starting.
