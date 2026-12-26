@@ -316,9 +316,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 ## 3. Transport, volume, news
 
 - `transport`: an `input` and an `action`: `play` (with `source`, or without it: the same as
-  `resume`), `pause`, `resume`, `next`, `previous`, `stop`, `seek`, `repeat`, `shuffle`,
-  `cancel_preparing`. A live input cannot be stopped or paused; Stop in one room ends its route to
-  that room.
+  `resume`, but see section 5 for a song that cannot be read), `pause`, `resume`, `next`,
+  `previous`, `stop`, `seek`, `repeat`, `shuffle`, `cancel_preparing`. A live input cannot be
+  stopped or paused; Stop in one room ends its route to that room.
   - **`pause` and `stop` by room:** they take `output` (an output or a group) in place of `input`,
     for an automation or a remote that means a room. The engine works out what is there and carries
     it out in one step, after the commands that it accepted before. So a request never reaches a
@@ -885,6 +885,36 @@ longer *lead*). The design:
   - This holds only for a route that was heard, and until the sound ends, somebody stops, pauses or
     changes it, or the engine restarts. If another app takes the device meanwhile, the route waits
     with `other_app`, and does not come back by itself.
+- **When the music itself cannot be read,** the player never takes that for the end of a song. It is
+  `paused` with a `reason`, keeps its list and its song, and stands at the place that was last
+  **heard**. It does not run on through the album, and **nothing starts by itself when the drive is
+  back:** somebody presses Play.
+  - **The drive, or the way to it, is lost:** at once. `resume` is in `can`. If it is still lost
+    then, `resume` is refused with the same word, and nothing changes; otherwise it goes on at that
+    place.
+  - **Only one file is bad or missing:** it is skipped, as always, and `skipped` names it with
+    `file_damaged` or `not_found`. **The third such song in a row stops the player,** with the word
+    of that one, or with one for the drive if that turns out to be lost. A song that was heard to
+    its real end begins the count anew. `file_damaged` is a file that ends too early or cannot be
+    decoded.
+  - **The file is another one now,** after a long pause or when a drive has come back:
+    `file_changed`. Cassist plays nothing of it at the old place.
+  - In these last two cases `resume` is not in `can`, since trying again does not help: it is
+    refused with the same word, or with `not_active` if the file is missing. `next` goes on in the
+    list, and `play` without a `source` begins this song from its start: only here is it not the
+    same as `resume`.
+
+    | `reason` | A client says | `resume` in `can` |
+    | --- | --- | --- |
+    | `library_gone` | "The drive or folder with the music is gone. Connect it, then press Play." | yes |
+    | `library_changed` | "This song is not on the drive that is connected now." | yes |
+    | `library_io` | "The drive does not answer." | yes |
+    | `path_refused` | "Cassist cannot open the music folder any more. Choose it again in the settings." | yes |
+    | `permission_denied` | "Cassist may not read the music folder any more. Choose it again in the settings." | yes |
+    | `file_damaged` | "This file is damaged." | no |
+    | `file_changed` | "This file has changed. Play it again from the start." | no |
+    | `not_found` | "This file is gone." | no |
+
 - A live input that stops sending is `waiting`. Its sound comes back by itself with the sender, once
   its clock is locked.
 - **Temporary inputs** go when they have ended, 60 seconds after they failed (so that their client

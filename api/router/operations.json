@@ -1428,7 +1428,14 @@
     "already_begun",
     "queue_full",
     "settings_not_kept",
-    "not_removable"
+    "not_removable",
+    "library_gone",
+    "library_changed",
+    "library_io",
+    "path_refused",
+    "permission_denied",
+    "file_damaged",
+    "file_changed"
    ],
    "agents": true
   },
@@ -1941,7 +1948,14 @@
     "newer_command",
     "too_large",
     "output_in_use",
-    "output_unavailable"
+    "output_unavailable",
+    "library_gone",
+    "library_changed",
+    "library_io",
+    "path_refused",
+    "permission_denied",
+    "file_damaged",
+    "file_changed"
    ],
    "agents": true
   },
@@ -6020,6 +6034,41 @@
    "message": "This was not created here, or not by a client.",
    "next": "Change it in the setup."
   },
+  "library_gone": {
+   "status": 409,
+   "message": "The drive or folder with the music is gone. Connect it, then press Play.",
+   "next": "Ask the person to connect the drive, and then to press Play."
+  },
+  "library_changed": {
+   "status": 409,
+   "message": "This song is not on the drive that is connected now.",
+   "next": "Ask the person to connect the right drive, or go on with next."
+  },
+  "library_io": {
+   "status": 409,
+   "message": "The drive does not answer.",
+   "next": "Ask the person to look at the drive, and then to press Play."
+  },
+  "path_refused": {
+   "status": 409,
+   "message": "Cassist cannot open the music folder any more. Choose it again in the settings.",
+   "next": "Somebody with the setup right chooses the music folder again."
+  },
+  "permission_denied": {
+   "status": 409,
+   "message": "Cassist may not read the music folder any more. Choose it again in the settings.",
+   "next": "Somebody with the setup right chooses the music folder again."
+  },
+  "file_damaged": {
+   "status": 409,
+   "message": "This file is damaged.",
+   "next": "Go on with next."
+  },
+  "file_changed": {
+   "status": 409,
+   "message": "This file has changed. Play it again from the start.",
+   "next": "Play it from the start with play, or go on with next. Ask the person first."
+  },
   "not_active": {
    "status": 409,
    "message": "Nothing is playing there.",
@@ -6397,7 +6446,12 @@
    "switched_off",
    "no_exact_sync",
    "device_loads_nothing",
-   "silent_after_crash"
+   "silent_after_crash",
+   "library_gone",
+   "library_changed",
+   "path_refused",
+   "file_damaged",
+   "file_changed"
   ],
   "sync": [
    "joining",

@@ -729,6 +729,17 @@ class Router(unittest.TestCase):
         for date in ('pairedAt', 'lastUsed'):
             self.assertIn({'type': 'null'}, one['properties'][date]['anyOf'])
 
+    def test_what_cannot_be_read_is_no_end_of_a_song(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('never takes that for the end of a song', '**nothing starts by itself when the drive is back:**', '**The third such song in a row stops the player,**', 'Cassist plays nothing of it at the old place.'):
+            self.assertIn(rule, text)
+        words = ('library_gone', 'library_changed', 'library_io', 'path_refused', 'permission_denied', 'file_damaged', 'file_changed')
+        self.assertLessEqual({*words, 'not_found'}, set(DOC['words']['reason']))
+        for operation in ('transport', 'apply'):  # `resume` with `expect` goes in an `apply`.
+            self.assertLessEqual({*words, 'not_active'}, set(DOC['operations'][operation]['errors']), operation)
+        for word in words:  # What the player shows and what a refused Play says is one sentence.
+            self.assertIn(f'| `{word}` | "{DOC["errors"][word]["message"]}" |', text)
+
     def test_the_order_of_a_search(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         places = [text.index(f'`{word}`', text.index('one order for all sources')) for word in DOC['words']['search.match']]
