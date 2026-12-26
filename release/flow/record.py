@@ -20,7 +20,8 @@ ENGINES = {"engine-linux-amd64": ("amd64", "x86_64-unknown-linux-gnu"),
            "engine-linux-arm64": ("arm64", "aarch64-unknown-linux-gnu")}
 # Job name in release.yml: what it tests. The runs of each, with minimums, are in hosted-tests.json.
 HOSTED = {"integration_with_player": "Home Assistant integration against the real player",
-          "installed_player": "End to end with the installed player"}
+          "installed_player": "End to end with the installed player",
+          "going_back": "Update from the release before, and going back by itself"}
 # True until both jobs take the archives of the release. Then remove this.
 OWN_ENGINE = ("Both tests with the real player build their own player from the same commit. "
               "So they do not test the player files listed above.")
@@ -28,10 +29,14 @@ OWN_ENGINE = ("Both tests with the real player build their own player from the s
 CHECKS = {"check": "player, libraries, licences of the source code and tools, on Linux",
           "macos": "player on a Mac", "receiver": "screens of the Cast receiver, in Chrome"}
 EXPECTED_TESTS = "release/flow/hosted-tests.json"
-PREVIOUS = ("version", "commit", "player_protocol", "pairing_format")
+# Every store of the engine, by the word that `--on-trial` uses, and the source with the number of its format.
+STORES = {"pairings": "engine/src/lan/persist.rs", "web": "engine/src/acme/store.rs",
+          "router": "engine/src/router/state/kept.rs", "book-places": "engine/src/router/state/places.rs"}
+PREVIOUS = ("version", "commit", "player_protocol", "pairing_format", "formats")
 NOTES = ("summary", "audience", "tested", "not_tested", "limits", "licences")
 RECORD = ("version", "channel", "commit", "previous", "targets", "not_included", "player_protocol",
-          "pairing_format", "hosted_tests", "main_ahead", "run", "checks", "notes", "files")
+          "pairing_format", "formats", "engines", "never_below", "hosted_tests", "main_ahead", "run", "checks",
+          "notes", "files")
 MAX_FILE = 256 * 1024**2
 MAX_JSON = 1024**2
 MAX_TEXT = 60_000  # GitHub is said to accept 65,536 characters in a pull request.
@@ -63,8 +68,7 @@ def sums(files):
 
 # The files themselves. They are only read, never started.
 
-def engine_blockers(name, data, version, commit, target):
-    """Check an engine archive, and return what in it forbids publication."""
+def unpack(name, data):
     folder, found = name.removesuffix(".tar"), {}
     try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
@@ -78,6 +82,19 @@ def engine_blockers(name, data, version, commit, target):
     except (tarfile.TarError, EOFError) as error:
         raise Invalid(f"{name}: not a readable archive") from error
     require({"release.json", "cassist-engine"} <= found.keys(), f"{name}: a file is missing")
+    return found
+
+
+def engine_sums(files, version, targets):
+    """The checksum of each engine itself. A kept engine is known by it, not by that of its archive."""
+    names = file_names(version, targets)
+    return {target: sha256(unpack(names[target], files[names[target]])["cassist-engine"])
+            for target in sorted(names.keys() & ENGINES.keys())}
+
+
+def engine_blockers(name, data, version, commit, target):
+    """Check an engine archive, and return what in it forbids publication."""
+    found = unpack(name, data)
     about = decode(found["release.json"], f"{name} release.json")
     schema(about, ("version", "commit", "target", "sha256", "network_control", "installer_sha256"),
            f"{name} release.json")
@@ -155,6 +172,47 @@ def pairing_format(storage):
     return int(number[1])
 
 
+def store_format(name, source):
+    """The number of the format in which the engine writes this store."""
+    found = re.findall(r"(?m)^(?:pub(?:\([a-z:]+\))? )?const VERSION: u(?:8|16|32|64) = ([1-9][0-9]{0,5});", source)
+    require(len(found) == 1, f"cannot read the format of the store {name}")
+    return int(found[0])
+
+
+def _formats(value, label):
+    require(isinstance(value, dict) and bool(value)
+            and all(re.fullmatch(r"[a-z]+(-[a-z]+)*", name) for name in value), f"{label}: invalid names of stores")
+    for name, number in value.items():
+        _number(number, 1, f"{label}: {name}")
+
+
+def public_engines(entries):
+    """The list of every engine that was released, for the package. One line: checksum, processor, version, formats.
+
+    Give it every record in release/releases/ of the release's own commit, also that of a deleted release.
+    The formats are the words of `--on-trial`: every store of the new engine, with 0 if that engine does not have it.
+    """
+    entries, lines = list(entries), []
+    sums = [value for entry in entries for value in entry["engines"].values()]
+    # At home the whole list would be refused, and nobody could go back.
+    require(len(sums) == len(set(sums)), "two releases have the same engine. Prepare the new one from another commit")
+    for entry in sorted(entries, key=lambda entry: Version.parse(entry["version"])):
+        gone = entry["formats"].keys() - STORES.keys()
+        require(not gone, f"{entry['version']} has a store that this release does not know: {', '.join(sorted(gone))}")
+        formats = ",".join(f"{name}={entry['formats'].get(name, 0)}" for name in STORES)
+        lines += [f"{entry['engines'][target]} {ENGINES[target][0]} {entry['version']} {formats}\n"
+                  for target in sorted(entry["engines"])]
+    return "".join(lines).encode()
+
+
+def check_never_below(version, lowest, earlier):
+    """The lowest version that this one may go back to. It is decided for each release, and it never falls."""
+    lowest = Version.parse(lowest)
+    require(lowest == version or lowest in earlier, "never_below: no public release has this version")
+    require(all(Version.parse(entry["never_below"]) <= lowest for entry in earlier.values()),
+            "never_below: lower than in an earlier release")
+
+
 def _protocol(value, label):
     object_keys(value, ("subprotocol", "local_player"), label)
     require(all(isinstance(part, str) and re.fullmatch(r"[a-z0-9.]{1,64}", part) for part in value.values()),
@@ -169,7 +227,7 @@ def _number(value, least, label):
     require(type(value) is int and value >= least, f"{label}: invalid number")
 
 
-# The two test jobs that must run on the released commit
+# The three test jobs that must run on the released commit
 
 def parse_expected_tests(data):
     """{job: {output suffix: {name, minimum}}}. A minimum is None until a real run has confirmed it."""
@@ -252,12 +310,25 @@ def summary_of(record):
 # The record
 
 def check_notes(notes, version):
-    schema(notes, ("version", *NOTES), "release notes")
+    schema(notes, ("version", "never_below", *NOTES), "release notes")
     require(notes["version"] == str(version), "release/notes.json is for another version")
     for part in NOTES:
         require(isinstance(notes[part], list) and 0 < len(notes[part]) <= 40, f"release notes: {part} is empty or too long")
-        require(all(isinstance(line, str) and line.isprintable() and line == line.strip() and 0 < len(line) <= 400
-                    and not set(line) & set("<>|") for line in notes[part]), f"release notes: unusable line in {part}")
+        require(all(_usable(line) for line in notes[part]), f"release notes: unusable line in {part}")
+    lowest = notes["never_below"]
+    object_keys(lowest, ("decided_for", "version", "reason"), "never_below")
+    require(lowest["decided_for"] == str(version), "never_below: decided for another version. Decide it anew")
+    require(_usable(lowest["reason"]), "never_below: no usable reason")
+    try:
+        allowed = Version.parse(lowest["version"]) <= Version.parse(str(version))
+    except (TypeError, ValueError) as error:
+        raise Invalid("never_below: invalid version") from error
+    require(allowed, "never_below: newer than this release")
+
+
+def _usable(line):
+    return (isinstance(line, str) and line.isprintable() and line == line.strip() and 0 < len(line) <= 400
+            and not set(line) & set("<>|"))
 
 
 def encode(record):
@@ -281,6 +352,9 @@ def parse(data):
     require(not set(record["targets"]) & set(record["not_included"]), "release record: a target is in both lists")
     _protocol(record["player_protocol"], "release record protocol")
     _number(record["pairing_format"], 1, "pairing format")
+    _formats(record["formats"], "formats")
+    object_keys(record["engines"], set(record["targets"]) & ENGINES.keys(), "engines")
+    require(all(match(HEX, value) for value in record["engines"].values()), "engines: invalid checksum")
     previous = record["previous"]
     if previous is not None:
         object_keys(previous, PREVIOUS, "previous release")
@@ -293,6 +367,9 @@ def parse(data):
         require(older, "the previous release is not older")
         _number(previous["pairing_format"], 1, "previous pairing format")
         require(previous["pairing_format"] <= record["pairing_format"], "the pairing format went back to an older one")
+        _formats(previous["formats"], "previous formats")
+        for name, number in previous["formats"].items():
+            require(number <= record["formats"].get(name, 0), f"the format of {name} went back to an older one")
     object_keys(record["hosted_tests"], HOSTED, "hosted tests")
     for job, result in record["hosted_tests"].items():
         _check_hosted(job, result, record["commit"])
@@ -303,6 +380,7 @@ def parse(data):
     require(isinstance(record["checks"], list) and bool(record["checks"])
             and record["checks"] == sorted(CHECKS), "release record: invalid checks")
     check_notes(record["notes"], version)
+    require(record["never_below"] == record["notes"]["never_below"]["version"], "release record: another never_below")
     files = record["files"]
     object_keys(files, file_names(version, record["targets"]).values(), "release files")
     for name, row in files.items():
@@ -316,8 +394,17 @@ def parse(data):
 def parse_old(data):
     """Only what a later release needs. The rules for new records may have changed since."""
     record = decode(data, "earlier release record")
-    object_keys(record, ("version", "commit", "targets", "player_protocol", "pairing_format"),
+    object_keys(record, ("version", "commit", "targets", "player_protocol", "pairing_format", "formats", "engines",
+                         "never_below"),
                 "earlier release record", extra=True)
+    try:
+        Version.parse(record["version"]), Version.parse(record["never_below"])
+    except (TypeError, ValueError) as error:
+        raise Invalid("earlier release record: invalid version") from error
+    # A step of root reads the list that is made from these.
+    _formats(record["formats"], "earlier release record")
+    object_keys(record["engines"], set(record["targets"]) & ENGINES.keys(), "earlier engines")
+    require(all(match(HEX, value) for value in record["engines"].values()), "earlier engines: invalid checksum")
     return record
 
 
@@ -389,6 +476,18 @@ def _going_back(record):
             "before the update.")
 
 
+def _engine_back(record):
+    """What happens at home if the new engine fails after the update."""
+    previous, lowest = record["previous"], record["notes"]["never_below"]
+    if previous is None:
+        return "This is the first release, so there is no older version to go back to."
+    if Version.parse(previous["version"]) < Version.parse(lowest["version"]):
+        return (f"**An update from {previous['version']} or an older version cannot go back by itself.** "
+                f"Cassist never goes back below {lowest['version']}: {lowest['reason']}")
+    return ("If the new version does not work after the update, Cassist goes back by itself to the version that worked "
+            f"before, if it could keep a copy of it, but never below {lowest['version']}: {lowest['reason']}")
+
+
 def _files_table(record):
     names = {name: target for target, name in file_names(record["version"], record["targets"]).items()}
     rows = [f"| `{name}` | {_name(names[name])} | {row['size']:,} | `{row['sha256']}` |"
@@ -438,6 +537,10 @@ def release_notes(record, repository=REPOSITORY):
 ## Not tested
 
 {_list(notes['not_tested'])}
+
+## If the update fails
+
+{_engine_back(record)}
 
 ## Player and integration together
 
@@ -511,6 +614,10 @@ A {kind}. {_version_text(record)} {offer}
 {_list(notes['summary'])}
 
 {_files_table(record)}{_going_back(record)}
+
+## If the update fails at somebody's home
+
+{_engine_back(record)}
 
 ## Who it is for
 

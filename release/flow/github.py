@@ -227,7 +227,7 @@ def published(api, git, commit):
         require(target is not None and target[0] == "commit", "a public release has no direct tag")
         data = git.file("refs/remotes/origin/main", records.path_of(version), missing=True)
         entry = None if data is None else records.parse_old(data)
-        recorded = entry is not None and entry["commit"] == target[1]
+        recorded = entry is not None and (entry["version"], entry["commit"]) == (str(version), target[1])
         if recorded:
             on_main[version] = entry
         found.append(authority.Published(str(version), target[1], recorded, git.contains(commit, target[1])))

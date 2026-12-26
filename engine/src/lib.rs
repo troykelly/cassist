@@ -14,12 +14,16 @@ pub mod artwork;
 pub mod audiobookshelf;
 mod bounded_queue;
 pub mod broadcast_clock;
+#[cfg(target_os = "linux")]
+pub mod cards;
 pub mod cast_discovery;
 pub mod dns_sd;
 pub mod emby;
 pub mod fanout;
 pub mod file_source;
 pub mod graph;
+#[cfg(target_os = "linux")]
+pub(crate) mod guard;
 pub mod io;
 pub mod lan;
 pub mod lan_service;

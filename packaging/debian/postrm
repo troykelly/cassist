@@ -1,0 +1,150 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Deletes only what Cassist itself has made, by its name. Never through a link, and never on
+# another disk or anything else that is mounted in our folders. What stays is named.
+set -e
+
+# What Cassist makes in its two folders with secrets, and beside them.
+IDENTITY="key.der certificate.der certificate.old addresses.der networks.json web.json web.tmp backup.time backup.tmp volume volume.tmp new.tmp"
+PAIRINGS="controllers.json controllers.json.tmp restore.mark restore.new"
+SETTINGS="may-make-key router.json router.tmp"
+
+# As the service's own account, so that a program that has taken it over can lead nothing astray.
+forget() {
+    if ! id _cassist >/dev/null 2>&1; then
+        echo "The user _cassist is gone, so nothing was deleted."
+        return
+    fi
+    LC_ALL=C setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs \
+        perl - "$1" "$IDENTITY" "$PAIRINGS" "$SETTINGS" <<'SCRIPT'
+# The shell finds a folder anew by its name at each step, and somebody could put a link there in
+# between. So this holds each folder itself, and reaches what is in it only from there.
+use strict;
+use Fcntl qw(O_DIRECTORY O_NOFOLLOW);
+use constant O_PATH => 010000000;    # Of Linux, on x86-64 and ARM64. It needs no right to read.
+my ($how, @lists) = @ARGV;
+my ($identity, $pairings, $settings) = map { [split] } @lists;
+# What "begin-anew" sets aside: a date, "-", and a number, with nothing behind it. An owner's own copy
+# can have a name much like it, and must stay.
+my $dated = '[0-9]{8}-[1-9][0-9]*';
+
+# The number of the mount that a folder is in. Another one for each disk and each bind mount.
+sub mount_of {
+    open my $about, '<', '/proc/self/fdinfo/' . fileno $_[0] or return 0;
+    return (map { /^mnt_id:\s*([0-9]+)/ } <$about>)[0] || 0;
+}
+
+# The folder NAME in the folder PARENT. Nothing if it is a link or in another mount.
+sub below {
+    my ($parent, $name) = @_;
+    $parent && chdir $parent && sysopen my $here, $name, O_PATH | O_DIRECTORY | O_NOFOLLOW or return;
+    return unless mount_of($here) && mount_of($here) == mount_of($parent);
+    my $mode = (stat $here)[2] & 07777;
+    # The engine closes its folders. This name leads to the folder that is held, not to a new one.
+    chmod $mode | 0700, '/proc/self/fd/' . fileno $here if ($mode & 0700) != 0700;
+    return $here;
+}
+
+# What is in a folder.
+sub names {
+    chdir $_[0] && opendir my $list, '.' or return;
+    return grep { !/^\.\.?\z/ } readdir $list;
+}
+
+# Deletes these files in a folder, by name or by the form of the name. Not what is a link or a folder.
+sub delete_files {
+    my ($here, @files) = @_;
+    my @names = map { my $file = $_; ref $file ? grep { /$file/ } names($here) : $file } @files;
+    chdir $here or return;
+    for my $name (@names) {
+        lstat $name;
+        unlink $name if -f _ || -S _;
+    }
+}
+
+# Deletes these files in the folder NAME of PARENT, and the folder if nothing else is in it.
+sub clear {
+    my ($parent, $name, @files) = @_;
+    my $here = below($parent, $name) or return;
+    delete_files($here, @files);
+    rmdir $name if chdir $parent;
+}
+
+# A folder of the engine, with the lists of pairings that were set aside in it.
+sub clear_engine {
+    my ($parent, $name) = @_;
+    my $here = below($parent, $name) or return;
+    clear($here, 'identity', @$identity);
+    # "pairings-old" is what the engine's own messages tell an owner to make by hand.
+    clear($here, $_, @$pairings) for grep { /^pairings(-old(-$dated)?)?\z/ } names($here);
+    rmdir $name if chdir $parent;
+}
+
+# These are root's own.
+sub top { sysopen my $here, $_[0], O_PATH | O_DIRECTORY or return; return $here; }
+
+if ($how eq 'purge' and my $state = below(below(top('/var/lib'), 'cassist'), 'state')) {
+    clear_engine($state, $_) for grep { /^engine(-old-$dated)?\z/ } names($state);
+    delete_files($state, @$settings);
+}
+my $cache = below(top('/var/cache'), 'cassist');
+clear($cache, 'books', qr/^(new\.part|[0-9a-f]{64})\z/);
+my $run = below(top('/run/'), 'cassist');
+if (my $here = below($run, 'cassist')) {
+    clear($here, 'helpers');
+    delete_files($here, qw(volume volume.tmp stop-not-saved stop-not-saved.new player.sock), qr/^(confirm|backup)-/);
+    rmdir 'cassist' if chdir $run;
+}
+SCRIPT
+}
+
+# Others have chosen these names. Nothing in them may steer the administrator's terminal.
+# Each ends with a zero byte, and becomes one line, whatever is in it.
+plain() {
+    LC_ALL=C tr -c '[:print:]\000' '?' | tr '\000' '\n'
+}
+
+# The folder itself is in one that belongs to root.
+empty() {
+    if [ -L "$1" ]; then
+        echo "Not deleted: $1 is a link to $(readlink -z "$1" | plain). $2"
+    elif [ -d "$1" ] && ! rmdir "$1" 2>/dev/null; then
+        echo "Not deleted, because something is there that Cassist did not make, or another disk: $1. $2"
+        find "$1" -xdev -mindepth 1 \( ! -type d -o -empty \) -printf '  %p\0' | head -z -n 20 | plain
+    fi
+}
+
+# Before the purge: whether the key is somewhere else, such as on a disk that is not there now.
+away() {
+    for place in /var/lib/cassist /var/lib/cassist/state /var/lib/cassist/state/engine; do
+        if [ -L "$place" ] || mountpoint -q "$place"; then return 1; fi
+    done
+    [ ! -e /var/lib/cassist/state/engine/identity ] && [ ! -e /var/lib/cassist/state/may-make-key ]
+}
+
+case "$1" in
+remove)
+    [ ! -d /run/systemd/system ] || systemctl daemon-reload
+    forget remove
+    empty /run/cassist ""
+    empty /var/cache/cassist ""
+    rm -f /var/lib/cassist/installed
+    ;;
+purge)
+    # The user stays, so that nobody else ever gets its number.
+    AWAY=
+    if away; then AWAY=yes; fi
+    forget purge
+    # Whatever is left can hold them, also under another name. So nothing is called deleted then.
+    KEY="Cassist's settings, paired devices and key may still be there."
+    empty /run/cassist ""
+    empty /var/cache/cassist ""
+    [ -L /var/lib/cassist ] || empty /var/lib/cassist/state "$KEY"
+    [ -L /var/lib/cassist ] || rm -f /var/lib/cassist/installed
+    if [ -L /var/lib/cassist ] || [ ! -e /var/lib/cassist/state ]; then empty /var/lib/cassist "$KEY"; fi
+    if [ -n "$AWAY" ]; then
+        echo "The folder with the key was not there. If it is on another disk, it is still on that disk."
+    fi
+    deb-systemd-helper purge cassist.target >/dev/null
+    ;;
+esac

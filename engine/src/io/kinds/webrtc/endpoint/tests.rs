@@ -978,11 +978,16 @@ fn keeps_to_the_rules_of_http() {
 /// Of the thread of an endpoint: how often it slept, and its time on a CPU in ns.
 fn work_of_thread(port: u16) -> (u64, u64) {
     let name = format!("webrtc-{port}\n");
-    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
-    let folder = tasks
-        .map(|task| task.unwrap().path())
-        .find(|task| std::fs::read_to_string(task.join("comm")).unwrap() == name)
-        .unwrap();
+    // Threads of other tests end meanwhile. One that is gone is not the one looked for, and the
+    // list can then miss another one, so it is read again.
+    let folder = (0..10)
+        .find_map(|_| {
+            std::fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|task| Some(task.ok()?.path()))
+                .find(|task| std::fs::read_to_string(task.join("comm")).is_ok_and(|text| text == name))
+        })
+        .expect("the thread of the endpoint");
     let status = std::fs::read_to_string(folder.join("status")).unwrap();
     let sleeps = status
         .lines()

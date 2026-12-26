@@ -13,8 +13,8 @@ use super::{
     pairing, Identity, State,
 };
 use crate::lan::{
-    BrowserAt, Claim, ClockSample, Introduction, Kind, PairingError, PairingReceipt, Permission,
-    Secret, Typist,
+    BrowserAt, Claim, ClockSample, ControllerId, Introduction, Kind, PairingError, PairingReceipt,
+    Permission, Secret, Typist,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -63,6 +63,8 @@ pub(super) struct Answer {
         allow(dead_code, reason = "each connection still has one request")
     )]
     pub(super) may_stay: bool,
+    /// The browser that showed a valid cookie, or was just paired.
+    pub(super) for_whom: Option<ControllerId>,
 }
 
 impl Answer {
@@ -101,6 +103,7 @@ impl Answer {
             headers,
             body: serde_json::to_vec(body).expect("plain fields"),
             may_stay: false,
+            for_whom: None,
         }
     }
 }
@@ -238,6 +241,7 @@ impl From<Refusal> for Answer {
             headers: Zeroizing::new(headers.into()),
             body: body.to_string().into_bytes(),
             may_stay: false,
+            for_whom: None,
         }
     }
 }
@@ -475,6 +479,7 @@ impl Head {
         match authority.authenticate_as(now, cookie, &kind) {
             Ok(user) => Ok(Answer {
                 may_stay: true,
+                for_whom: Some(user.controller_id()),
                 ..Answer::good(&Session::new(user.permission()), Some(cookie))
             }),
             Err(crate::lan::AccessError::Unauthenticated) => {
@@ -537,7 +542,10 @@ impl Session {
 
 fn paired(receipt: &PairingReceipt) -> Answer {
     let session = Session::new(receipt.permission);
-    Answer::good(&session, Some(&receipt.access_token))
+    Answer {
+        for_whom: Some(receipt.controller_id),
+        ..Answer::good(&session, Some(&receipt.access_token))
+    }
 }
 
 /// Serde's derive also takes an array for an object.

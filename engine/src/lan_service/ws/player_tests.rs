@@ -2022,7 +2022,7 @@ fn one_connection_stays_free_of_watches() {
         let (_, pair) = pair_with(&rig.service, nonce, AccessList::for_local_player());
         Admission::new(state, pair.access_token, false, false, false)
     };
-    let mut watching: Vec<_> = (100..108)
+    let mut watching: Vec<_> = (100..99 + MAX_SOCKETS as u8)
         .map(|nonce| {
             let admission = connect(nonce).ok().unwrap();
             let place = state
@@ -2033,7 +2033,10 @@ fn one_connection_stays_free_of_watches() {
         })
         .collect();
     rig.connect(async |peer| {
-        assert!(matches!(connect(108), Err(Problem::RateLimited)));
+        assert!(matches!(
+            connect(99 + MAX_SOCKETS as u8),
+            Err(Problem::RateLimited)
+        ));
         peer.request(1, "localplayer.watch", "{}").await;
         peer.code(1, "rate_limited").await;
         peer.command(2, "stop").await;
@@ -2047,30 +2050,33 @@ fn one_connection_stays_free_of_watches() {
 
 /// A session watch may be silent as well, so it takes one of the same seats.
 #[test]
-fn a_ninth_connection_gets_no_session_watch() {
+fn the_last_connection_gets_no_session_watch() {
     use crate::lan_service::active_fence_tests::pair_with;
+    const LAST: usize = MAX_SOCKETS - 1;
     let (rig, _events) = Rig::with(Permission::Control, engine());
     let state: &State = &rig.service.state;
     let connect = |nonce: u8| {
         let (_, pair) = pair_with(&rig.service, nonce, engine());
         Admission::new(state, pair.access_token, true, false, false)
     };
-    let connections: Vec<_> = (100..109).map(|n| connect(n).ok().unwrap()).collect();
+    let connections: Vec<_> = (100..100 + MAX_SOCKETS as u8)
+        .map(|n| connect(n).ok().unwrap())
+        .collect();
     let watch = |n: usize| ActiveWatch::register(state, &connections[n], WatchScope::List {});
-    let mut open: Vec<_> = (0..8).map(|n| watch(n).ok().unwrap().0).collect();
-    assert!(matches!(watch(8), Err(Problem::RateLimited)));
+    let mut open: Vec<_> = (0..LAST).map(|n| watch(n).ok().unwrap().0).collect();
+    assert!(matches!(watch(LAST), Err(Problem::RateLimited)));
     // One that has a seat can have its second watch.
     drop(watch(0).ok().unwrap());
     // This one had not started, so nothing is kept for it.
     drop(open.pop());
-    assert!(watch(8).is_ok());
+    assert!(watch(LAST).is_ok());
     // A registration that fails gives its seat back.
     let gone = WatchScope::Detail {
         session_id: "A".repeat(22),
     };
-    let failed = ActiveWatch::register(state, &connections[8], gone);
+    let failed = ActiveWatch::register(state, &connections[LAST], gone);
     assert!(matches!(failed, Err(Problem::NotFound)));
-    assert!(watch(7).is_ok());
+    assert!(watch(LAST - 1).is_ok());
 }
 
 /// For both kinds of watch, from the connection to the revocation.
@@ -2086,19 +2092,21 @@ fn a_kept_seat_waits_for_its_controller_and_holds_no_connection() {
             let id = ControllerId::parse(&URL_SAFE_NO_PAD.encode([n; 16])).unwrap();
             app.watches().open(id, 0)
         };
-        let _others: Vec<_> = (0..7).map(|n| open(n).unwrap()).collect();
+        let _others: Vec<_> = (0..MAX_SOCKETS as u8 - 2)
+            .map(|n| open(n).unwrap())
+            .collect();
         for _ in 0..2 {
             rig.connect(async |peer| {
                 peer.request(1, op, body).await;
                 assert_eq!(peer.json().await["type"], "result", "{op}");
             });
-            assert!(open(8).is_none(), "{op}: the seat is kept");
+            assert!(open(200).is_none(), "{op}: the seat is kept");
             let connections = app.0.lock().unwrap();
             assert!(connections.iter().all(Option::is_none), "{op}");
         }
         rig.revoke();
         assert!(
-            open(8).is_some(),
+            open(200).is_some(),
             "{op}: nothing is kept after a revocation"
         );
     }

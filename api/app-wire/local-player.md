@@ -74,7 +74,7 @@ complete new snapshot. The [session watch rules](session-watch.md#register-and-p
 apply unchanged to registration, sequence numbers, acknowledgement, the 10 second
 acknowledgement limit, coalescing to one event per second, and `watchClose`. One
 player watch is allowed per connection. At most
-[eight connections](#connections-and-vanished-clients) of an engine can have a watch, and
+[32 connections](#connections-and-vanished-clients) of an engine can have a watch, and
 the existing limit of four watches per controller also applies. Excess gets
 `rate_limited`.
 
@@ -408,12 +408,12 @@ library, not for the contents of a file. It carries no meaning and grants nothin
   until it is forgotten. All of them go when the controller is revoked or expires.
 - The stored names take at most 2 MiB per controller. The engine stores a folder's path
   once, not with each item, and forgets identifiers sooner if this limit is reached.
-- Identifiers are kept for at most nine controllers, one for each connection, and take at
-  most 12 MiB for all of them. To make room, the engine first forgets those of a
+- Identifiers are kept for at most 33 controllers, one for each connection, and take at
+  most 36 MiB for all of them. To make room, the engine first forgets those of a
   controller without a connection, longest unused first. If that is not enough, connected
   controllers lose the ones that they have not received or used for longest, but not from
   the newest 1 MiB of each. So each keeps at least the whole list that it received last,
-  unless it has used many older ones since. The limits of 1 MiB and 12 MiB include
+  unless it has used many older ones since. The limits of 1 MiB and 36 MiB include
   the engine's own memory for each identifier.
 - So other controllers never make a browse fail with `unavailable`. They can only make an
   older identifier unknown.
@@ -502,9 +502,9 @@ The [base bounds](README.md#bounds-and-lifecycle) apply. In addition:
 | Commands handed over and unanswered per controller | One command and, after it, one `stop`. They count until the player itself answers, also after `unknown` and across reconnects. Meanwhile a further `stop` waits, and any other command gets `rate_limited` |
 | Block after an unknown outcome | Ends after 60 seconds at the latest if the watch stays live and no command is sent |
 | Time left at handover | 500 ms or more |
-| Identifiers | 4,096 per controller, for nine controllers, and 12 MiB in total |
+| Identifiers | 4,096 per controller, for 33 controllers, and 36 MiB in total |
 | Names stored with identifiers | 2 MiB per controller |
-| App connections | 9 per engine, at most 8 of them with a watch of any kind |
+| App connections | 33 per engine, at most 32 of them with a watch of any kind. So every device that can be paired has a place |
 | Held lists | One per connection, 320 KiB, for 5 minutes |
 
 All numbers are plain unsigned decimal integers, without fraction or exponent. A
@@ -548,7 +548,7 @@ client, the private socket or startup, and must not reach the wire.
 | `list_truncated` | never | no error; sets `truncated` | never |
 | `malformed_request`, `request_too_large`, `request_timed_out` | never | never | never |
 | `invalid_arguments`, `invalid_response`, `client_io`, `busy`, `player_starting`, `not_running`, `wrong_user` | never | never | never |
-| `already_running`, `library_unavailable`, `source_cache_unavailable`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
+| `already_running`, `library_unavailable`, `source_cache_unavailable`, `source_user_refused`, `unsupported_device`, `shutdown_incomplete` | never | never | never |
 | `runtime_directory_missing`, `runtime_directory_refused`, `socket_refused`, `socket_unavailable`, `user_unavailable` | never | never | never |
 | `lan_address_invalid`, `lan_address_not_private`, `lan_port_refused` | never | never | never |
 | `announce_card_unknown`, `announce_failed`, `announce_needs_ipv4`, `announce_needs_lan_address`, `announce_not_on_loopback`, `announce_several_addresses` | never | never | never |
@@ -566,7 +566,7 @@ client, the private socket or startup, and must not reach the wire.
 | `pairing_store_unavailable`, `pairing_store_unsafe_directory`, `pairing_store_unsafe_file`, `pairing_store_unsupported_version`, `pairing_stored_clock_ahead` | never | never | never |
 | `pairing_capacity`, `pairing_clock_ahead`, `pairing_failed`, `pairing_no_place`, `pairing_now`, `not_first_setup`, `pairing_save_failed` | never | never | never |
 | `pairing_save_invalid`, `pairing_save_no_space`, `pairing_save_too_large`, `pairing_save_unknown` | never | never | never |
-| `certificate_renewing`, `clock_behind`, `clock_not_set`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
+| `certificate_renewing`, `clock_behind`, `clock_not_set`, `no_private_address`, `home_networks_lost`, `home_network_unknown`, `network_card_unclear`, `no_home_network`, `restart_needed`, `save_failed`, `storage_full` | never | never | never |
 | `storage_slow`, `unsaved_removal`, `owner_not_confirmed`, `state_directory_not_closed`, `lan_helpers_not_protected` | never | never | never |
 | `state_directory_entered`, `state_directory_not_ready`, `state_directory_opened`, `state_directory_unclear`, `state_directory_check_slow`, `lan_sound_not_direct` | never | never | never |
 | `confirmation_unavailable`, `lan_lock_unavailable` | never | never | never |
@@ -620,17 +620,17 @@ network itself still answers for the old connection. Every client must
 [answer a ping](https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2), and must accept
 eight in 60 seconds.
 
-An engine has places for nine connections, and at most eight of them can have a watch,
+An engine has places for 33 connections, and at most 32 of them can have a watch,
 of the player or of [sessions](session-watch.md). A further watch gets `rate_limited`,
 but a client without a watch can still browse. It can also command, unless an
 [unknown outcome](#unknown-outcomes) blocks it: then only a user's `stop` is allowed.
 This keeps silent clients from holding
 the last place: without a watch, a connection closes after 60 seconds without application
-traffic. If all nine places are taken, an upgrade gets `429`. A place is then free again
+traffic. If all 33 places are taken, an upgrade gets `429`. A place is then free again
 after about a minute, or later if every client without a watch keeps sending. Pairing
 needs no such place. A client that is already connected can always send `stop`.
 
-When the watch of a client ends, the engine keeps its seat among the eight for 5 seconds.
+When the watch of a client ends, the engine keeps its seat among the 32 for 5 seconds.
 So a client that is still connected can register again at once, as after an unknown
 outcome. After a lost connection, the 5 seconds start when the engine notices the loss,
 which can be long before or after the client does. So any attempt to reconnect, even the
@@ -688,9 +688,9 @@ had a live watch is not retried.
   or HTTP.
 - After each successful upgrade, check the hello, register one watch, and replace all
   old state with its snapshot. Never replay a command, event, acknowledgement or cursor.
-- **Stop**, and wait for the user or trusted local administration, on: `401`; a wrong
-  certificate, origin or pin; an upgrade reply or hello that breaks the base protocol;
-  a missing echo; `not_found`; or when the user disables the player. Exception: a client
+- **Stop**, and wait for the user or trusted local administration, on: `401`, see
+  [below](#after-a-401); a wrong certificate, origin or pin; an upgrade reply or hello
+  that breaks the base protocol; a missing echo; `not_found`; or when the user disables the player. Exception: a client
   that may follow a new address does not stop because of a wrong certificate or pin. It
   has sent nothing, and goes on under the delays above, or less often. It tells the owner
   that another device answers at this address, or that this Cassist has a new key and
@@ -713,11 +713,25 @@ new address.
 
 An engine that keeps its pairings across restarts must answer `503` with `Retry-After`,
 and **never `401`**, while it is still loading them or cannot read them. It cannot know
-then that a bearer is wrong, and `401` would make every client stop for good. A client
+then that a bearer is wrong, and `401` would tell every owner that the pairing has ended. A client
 that gets `503` keeps its credential and follows the delays above.
 
 The pin and the bearer prove the engine, not the instance. If either fails, the client
 adopts nothing, and stops unless the exception above applies.
+
+#### After a 401
+
+A `401` means that access has ended: the pairing was removed, was lost, or was not used for
+too long. The client says so and leads to a new pairing. **No timer tries the same
+credential again.** The client keeps the pairing until a person removes it or pairs anew.
+A person may ask for one more try, at most once a minute, and a client that is started or
+opened tries once: a removal that was never saved is undone when the engine restarts, and
+then the same credential works again. Such a try makes the whole check of the certificate
+first, and sends nothing to an address with another key.
+
+If the clock of the computer Cassist runs on is far ahead, pairings can end too early. Once
+the engine has saved that, which it does soon, they do not come back when the clock is
+right, and the devices have to be paired again.
 
 A connection that never had a player watch gives no permission to reconnect.
 Reconnecting to refresh a position, or to keep a connection busy, is polling and
@@ -849,7 +863,7 @@ These do not block the contract, but clients should know them:
   out of a listing.
 - An engine forgets all pairings when it restarts, unless it was started with a store
   for them. The player's own process uses such a store if its owner turns network
-  control on. Without one, a client gets `401` after a restart, stops and must be paired
+  control on. Without one, a client gets `401` after a restart, and must be paired
   again. Stored pairings must follow the `503` rule [above](#reconnection), and keep the
   local-player right too: a restored pairing without it gets `not_found`, which also
   stops the client. Only then does reconnection survive an engine restart.

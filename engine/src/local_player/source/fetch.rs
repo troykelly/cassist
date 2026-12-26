@@ -4,7 +4,7 @@
 //! Everything goes into a folder with another name first. The folder gets its own
 //! name only once all of it is there and on the disk.
 
-use super::{explain, plain, Problem};
+use super::{explain, plain, removal, Problem};
 use crate::{
     audiobookshelf::{Client, Error, Originals, Target},
     local_player::{library::MAX_NAME, owner::is_plain},
@@ -50,12 +50,16 @@ struct Staging(Option<PathBuf>);
 pub(in crate::local_player) const LABEL: &str = ".cassist-label.json";
 pub(super) const INCOMPLETE: &str = ".cassist-incomplete-";
 
+/// For a folder that is not a copy yet, or none any more.
+pub(super) fn incomplete_name() -> Option<String> {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).ok()?;
+    Some(format!("{INCOMPLETE}{:016x}", u64::from_ne_bytes(random)))
+}
+
 impl Staging {
     fn new(parent: &Path) -> Result<Self, Problem> {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).map_err(|_| NO_FOLDER)?;
-        let name = format!("{INCOMPLETE}{:016x}", u64::from_ne_bytes(random));
-        let path = parent.join(name);
+        let path = parent.join(incomplete_name().ok_or(NO_FOLDER)?);
         std::fs::create_dir(&path).map_err(|_| NO_FOLDER)?;
         Ok(Self(Some(path)))
     }
@@ -78,8 +82,10 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = std::fs::remove_dir_all(path);
+        let Some(path) = &self.0 else { return };
+        let name = path.file_name().and_then(|name| name.to_str());
+        if let Some((parent, name)) = path.parent().zip(name) {
+            removal::remove(parent, name);
         }
     }
 }

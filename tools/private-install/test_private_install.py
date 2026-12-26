@@ -101,7 +101,7 @@ pairing_store_damaged pairing_store_in_use pairing_store_invalid_identity pairin
 pairing_store_unavailable pairing_store_unsafe_directory pairing_store_unsafe_file pairing_store_unsupported_version pairing_stored_clock_ahead
 pairing_capacity pairing_clock_ahead pairing_failed pairing_no_place pairing_save_failed
 pairing_save_invalid pairing_save_no_space pairing_save_too_large pairing_save_unknown
-certificate_renewing clock_behind clock_not_set restart_needed save_failed storage_full
+certificate_renewing clock_behind clock_not_set no_private_address home_networks_lost home_network_unknown network_card_unclear no_home_network restart_needed save_failed storage_full
 storage_slow unsaved_removal owner_not_confirmed state_directory_not_closed lan_helpers_not_protected state_directory_entered state_directory_opened state_directory_unclear state_directory_check_slow state_directory_not_ready not_first_setup pairing_now lan_sound_not_direct
 confirmation_unavailable lan_lock_unavailable
 decoder_limits output_limits lan_helpers_slow lan_helpers_unclear lan_key_unprotected
@@ -111,7 +111,7 @@ backup_disk_in_memory backup_file_missing backup_file_unreadable backup_inside_s
 backup_pairings_damaged backup_pairings_newer
 address_changed identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
 speakers_address_refused speakers_or_device speakers_unavailable
-source_cache_unavailable source_unavailable source_no_space
+source_cache_unavailable source_user_refused source_unavailable source_no_space
 '''.split())
 # Found by the same search, but not error names: states, a warning from "list", an
 # instruction to serde, two words in the list of pairings, and the two kinds of helper.
@@ -126,6 +126,8 @@ NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake
               'control', 'setup', 'never',
               # Why Home Assistant's page made a code, and a user's id that is not written.
               'first', 'lost', 'unknown',
+              # What "status" found in place of a home network.
+              'virtual', 'tunnel', 'mobile', 'public_address',
               # A format of ffmpeg.
               'pcm_f32le'}
 ENGINE = r'''#!/bin/sh
@@ -1381,7 +1383,7 @@ class PrivateInstallTest(unittest.TestCase):
             self.assertTrue((self.state / 'active').exists())
 
     def test_the_wait_for_network_control_covers_one_slow_trial(self):
-        source = (Path(private_install.__file__).resolve().parents[2] / 'engine/src/local_player/lan.rs').read_text()
+        source = (Path(private_install.__file__).resolve().parents[2] / 'engine/src/guard/lan.rs').read_text()
         limits = [re.findall(rf'(?m)^{words} Duration::from_secs\((\d+)\)[;,]$', source) for words in (
             '    first_pause:', 'const LATER_CHECK_LIMIT: Duration =', '    patience:')]
         self.assertEqual([len(found) for found in limits], [1, 1, 1])
@@ -2553,10 +2555,10 @@ os.{0} = broken
 
     def test_the_words_for_the_launcher_are_those_of_the_player(self):
         """The stand-in and LIMITS copy them. This says only that the copy is right, not that the player works."""
-        source = (Path(private_install.__file__).parents[2] / 'engine/src/local_player/confine.rs').read_text()
+        source = (Path(private_install.__file__).parents[2] / 'engine/src/guard/confine.rs').read_text()
 
         def value(name):
-            found, = re.findall(rf'^(?:pub\(super\) )?const {name}: [^=]+= "?([^";]+)"?;$', source, re.M)
+            found, = re.findall(rf'^(?:pub\((?:super|crate)\) )?const {name}: [^=]+= "?([^";]+)"?;$', source, re.M)
             return found
         self.assertEqual([value(name) for name in (
             'MODE', 'DECODER', 'OUTPUT', 'NO_LIFELINE', 'NOT_POSSIBLE', 'NOT_CONFINED', 'NOT_STARTED')],
@@ -2723,16 +2725,54 @@ os.{0} = broken
         self.assertIn(f'    {folder}/identity/photo00', said)
         self.assertIn('    and 5 more', said)
         self.assertNotIn('photo20', said)
+        # It stops counting in the middle of a huge folder, and gives no number then.
+        with unittest.mock.patch.object(private_install.Installer, 'list_limit', 30):
+            for number in range(40):
+                (folder / f'identity/photo{number:02}').write_text('mine')
+            self.assertEqual(len(self.installer().lowest(folder)), 30)
+            said, *truth = words()
+        self.assertEqual(truth, [True, False])
+        self.assertIn('    and many more', said)
         (folder / 'identity/key.der').rename(folder / 'identity/old')
         (folder / 'identity/key.der').symlink_to('old')
         said, *truth = words()
         self.assertEqual(truth, [False, True])
         self.assertIn(f'    {folder}/identity/key.der\n    {folder}/identity/old', said)
+        # A list for information never stops the uninstall.
+        shut = folder / 'identity/shut'
+        shut.mkdir(mode=0)
+        try:
+            tool = self.installer()
+            tool.uninstall(delete_pairings=True)
+        finally:
+            shut.chmod(0o700)
+        self.assertIn(f'    {shut}', '\n'.join(tool.output))
+        self.assertIn('The player was removed.', tool.output[-1])
+        # Nor one that can be listed but not entered, nor folders in each other without end.
+        self.load_world('with lan')
+        (shut / 'inner').mkdir(parents=True)
+        shut.chmod(0o400)
+        name = 'deep' * 60
+        deep = os.open(folder / 'identity', os.O_RDONLY)
+        for _ in range(20):  # Too long for one path. Not deeper: deleting it needs an open file for each level.
+            os.mkdir(name, dir_fd=deep)
+            deep, above = os.open(name, os.O_RDONLY, dir_fd=deep), deep
+            os.close(above)
+        os.close(deep)
+        with self.assertRaisesRegex(OSError, 'File name too long'):
+            os.stat(folder / 'identity' / '/'.join([name] * 20))
+        try:
+            tool = self.installer()
+            tool.uninstall(delete_pairings=True)
+        finally:
+            shut.chmod(0o700)
+        self.assertIn(f'    {shut}/inner', '\n'.join(tool.output))
+        self.assertIn('The player was removed.', tool.output[-1])
 
     def test_every_file_of_the_player_is_known(self):
         engine = Path(private_install.__file__).resolve().parents[2] / 'engine/src'
-        for folder, sources in (('identity', ('local_player/identity.rs', 'acme/store.rs')),
-                                ('pairings', ('local_player/identity/restore.rs',))):
+        for folder, sources in (('identity', ('guard/identity.rs', 'acme/store.rs')),
+                                ('pairings', ('guard/identity/restore.rs',))):
             found = {name for path in sources for name in
                      re.findall(r'(?m)^const \w+: &str = "([a-z][a-z.-]*)";', (engine / path).read_text())}
             self.assertEqual(found, set(private_install.LAN_FILES[folder]), folder)
@@ -3385,9 +3425,9 @@ print('all as expected')'''
         self.assertTrue(self.installer().status())
 
     def test_busy_answers_match_the_player(self):
-        source = Path(private_install.__file__).parents[2] / 'engine/src/local_player'
+        source = Path(private_install.__file__).parents[2] / 'engine/src'
         names = set()
-        for path in source.rglob('*.rs'):
+        for path in [*(source / 'local_player').rglob('*.rs'), *(source / 'guard').rglob('*.rs')]:
             if path.name == 'tests.rs':
                 continue
             text = re.sub(r'(?ms)^#\[cfg\(test\)\]\nmod \w+ \{$.*?^\}$', '', path.read_text())
@@ -5186,6 +5226,8 @@ print('all as expected')'''
 
     def test_a_release_folder_that_others_can_change_is_named(self):
         folder = self.release_folder()
+        for path in (folder, *folder.iterdir()):  # As unpacked, whatever umask this runs with.
+            path.chmod(path.stat().st_mode & ~0o022)
         folder.chmod(0o755)
         self.assertNotIn('Warning', '\n'.join(self.install(self.from_release(folder)).output))
         for path, mode in ((folder, 0o777), (folder / 'cassist-engine', 0o775), (folder / 'install', 0o757)):
