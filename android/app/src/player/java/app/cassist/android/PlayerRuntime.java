@@ -57,6 +57,7 @@ final class PlayerRuntime {
     // A year. More could overflow the clock, and then there would be no delay at all.
     private static final long LONGEST_MILLIS = 365L * 86_400_000;
     private static final long EARLY_NANOS = 2_000_000_000L;
+    private static final long REFUSED_NANOS = 60_000_000_000L;
     private static final int MAX_PAGES = 16;
     // A watch may be tried again after these. not_found ends access; every other code means "update needed".
     private static final Set<String> WATCH_RETRY_CODES = Set.of(
@@ -105,6 +106,8 @@ final class PlayerRuntime {
     /** The end of the time that the engine asked for. Nothing may try earlier, not even the user. */
     private Long engineNotBefore;
     private Long lastEarly;
+    /** The last 401. Nobody asks again within a minute of it. */
+    private Long lastRefused;
 
     // Commands.
     /** The engine said so, and no later snapshot allows control. */
@@ -203,6 +206,11 @@ final class PlayerRuntime {
             if (!started || trying) return;
             switch (access) {
                 case NO_ANSWER, NOT_CONFIRMED, UPDATE_NEEDED -> askedFrom = access;
+                case REMOVED -> {
+                    // It can come from a wrong clock there, and then the same pairing works again: "After a 401" in local-player.md.
+                    if (lastRefused != null && now() - lastRefused < REFUSED_NANOS) return;
+                    askedFrom = access;
+                }
                 case WAITING -> {
                     if (lastEarly != null && now() - lastEarly < EARLY_NANOS) return;
                     lastEarly = now();
@@ -433,8 +441,9 @@ final class PlayerRuntime {
                 case NOT_CONFIRMED -> { end(Access.NOT_CONFIRMED); return; }
                 case UPDATE_NEEDED -> { end(Access.UPDATE_NEEDED); return; }
                 case UNAUTHORIZED -> {
-                    // Nobody says why. The pairing can also end early if a clock was wrong.
-                    end(around.wallMillis().getAsLong() >= endsAtMillis ? Access.EXPIRED : Access.REMOVED);
+                    // Nobody says why, and only the engine knows the end: this phone never looks at a date for it.
+                    lastRefused = now();
+                    end(Access.REMOVED);
                     return;
                 }
                 case UNAVAILABLE -> retryAfter = refused.retryAfterMs;

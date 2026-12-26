@@ -49,11 +49,10 @@
     <string name="remove_title">Remove Cassist from this phone?</string>
     <string name="remove_text">This phone forgets Cassist. The music does not stop.\n\nCassist may keep the pairing. Somebody who may change its settings can remove it on Cassist’s web page, under the paired devices. Cassist’s guide shows how. If you are not sure which one it is, leave it. It ends by itself.</string>
     <string name="options_title">Settings</string>
-    <string name="options_text">Address: %1$s\nThe approval ends on %2$s. To go on after that, pair again.</string>
-    <string name="expired_title">Approval has ended</string>
-    <string name="expired_text">The approval for this phone has ended. The music does not stop. To use the player again, pair with a new code.</string>
-    <string name="removed_title">Access no longer works</string>
-    <string name="removed_text">The player no longer accepts this phone. The pairing may have been removed or reset. To use the player again, pair with a new code.</string>
+    <string name="options_text">Address: %1$s\n\nThe pairing ends 90 days after this phone last used Cassist.</string>
+    <string name="removed_title">No access to Cassist now</string>
+    <!-- One text with Home Assistant (ha-media, ha-screens-ux, 26 December). Each has its own way to try again. -->
+    <string name="removed_text">Cassist does not accept this device now. Its pairing may have been removed or lost, or not used for 90 days. Or the clock of the computer Cassist runs on is wrong. Check that clock first. If it was wrong, set it right, then choose <b>Try again</b>. Pair again only if that does not help.</string>
     <string name="not_confirmed_title">Cannot confirm your Cassist</string>
     <!-- One text with Home Assistant, read by ha-screens-ux and browser-pairing-review. The harmless ways come first, because a
          false device could otherwise get somebody to remove the true Cassist. -->

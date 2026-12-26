@@ -391,7 +391,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void finalAnswersStopForGood() {
-        Object[][] cases = {{Refusal.UNAUTHORIZED, 0L, Access.REMOVED}, {Refusal.UNAUTHORIZED, 86_400_000L, Access.EXPIRED},
+        Object[][] cases = {{Refusal.UNAUTHORIZED, 0L, Access.REMOVED}, {Refusal.UNAUTHORIZED, 86_400_000L, Access.REMOVED},
                 {Refusal.UPDATE_NEEDED, 0L, Access.UPDATE_NEEDED}, {Refusal.NOT_CONFIRMED, 0L, Access.NOT_CONFIRMED}};
         for (Object[] one : cases) {
             live();
@@ -408,11 +408,28 @@ public final class PlayerRuntimeTest extends PlayerFixture {
             assertEquals(attempts, openings.size());
             access((Access) one[2]);
             nothingLeft();
-            boolean canTry = one[0] != Refusal.UNAUTHORIZED;
             player.retry();
-            assertEquals(attempts + (canTry ? 1 : 0), openings.size());
-            if (canTry) goLive();
+            assertEquals("a person may always ask", attempts + 1, openings.size());
+            goLive(); // Also after a 401: the clock there was wrong.
         }
+    }
+
+    @Test public void afterARefusalAPersonAsksAtMostOnceAMinute() {
+        live();
+        link.lose();
+        advance(delay());
+        refuse(Refusal.UNAUTHORIZED, 0);
+        int attempts = openings.size();
+        advance(59_999);
+        player.retry();
+        assertEquals(attempts, openings.size());
+        access(Access.REMOVED);
+        advance(1);
+        player.retry();
+        assertEquals(attempts + 1, openings.size());
+        refuse(Refusal.UNAUTHORIZED, 0);
+        player.retry();
+        assertEquals("the minute begins anew", attempts + 1, openings.size());
     }
 
     @Test public void anUnknownWatchErrorMeansUpdateNeeded() {

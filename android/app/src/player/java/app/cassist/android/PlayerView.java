@@ -23,9 +23,7 @@ record PlayerView(Access access, Player.Snapshot snapshot, Folder folder, boolea
         LIVE,
         /** Lost, or the player asked the app to wait. The app tries again by itself. */
         WAITING,
-        /** The time of the pairing is over. */
-        EXPIRED,
-        /** The pairing or its right was taken away. */
+        /** The engine does not accept this phone now. It does not say why. */
         REMOVED,
         /** Something answered, but it is not proven to be the paired player. */
         NOT_CONFIRMED,
