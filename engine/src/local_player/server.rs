@@ -13,7 +13,7 @@ use super::{
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     remote::RemotePlayer,
-    volume::{Memory, Saved},
+    volume::{self, Memory, Saved},
     ServeOptions,
 };
 use crate::lan_service::PlayerLink;
@@ -400,16 +400,13 @@ async fn serve(
         runtime.clone(),
         lan.as_ref().and_then(|lan| lan.folder()).as_ref(),
     ));
-    let remembered = {
-        let memory = Arc::clone(&memory);
-        spawn_blocking(move || memory.load(state_volume))
-    };
-    let remembered = timeout(IO_LIMIT, remembered).await;
-    let remembered = remembered.ok().and_then(Result::ok);
-    let (volume, from) = remembered.unwrap_or_else(|| Saved::Unread.start());
+    let noted = Arc::clone(&memory);
+    let (volume, from) = start_volume(move || noted.noted(), state_volume, IO_LIMIT).await;
     if from == VolumeFrom::Choice {
         memory.found(volume);
     }
+    // The first command of this player, so nothing can sound before it, however long it takes. It
+    // is refused only if the thread that makes the sound has ended.
     if let Ok(mut set) = player.hand_over(Command::StartVolume(volume, from)) {
         let _ = timeout(COMMAND_LIMIT, set.finished()).await;
     }
@@ -474,6 +471,18 @@ async fn serve(
         Ok(Ok(())) => result,
         _ => Err("shutdown_incomplete"),
     }
+}
+
+/// `noted` reads the runtime directory. If it takes longer or fails, what the state folder says
+/// still counts as far as it is quiet.
+async fn start_volume(
+    noted: impl FnOnce() -> Saved + Send + 'static,
+    state: Saved,
+    limit: Duration,
+) -> (Percent, VolumeFrom) {
+    let runtime = timeout(limit, spawn_blocking(noted)).await;
+    let runtime = runtime.ok().and_then(Result::ok);
+    volume::resolve(runtime.unwrap_or(Saved::Unread), state)
 }
 
 /// Whoever changes it.
@@ -1058,6 +1067,40 @@ mod tests {
             assert!(path.exists());
             drop(socket);
             assert!(!path.exists());
+        });
+    }
+
+    /// It is quieter than, or as loud as, what is known. Nothing of it counts as a choice, so it
+    /// is not saved.
+    #[test]
+    fn a_volume_that_does_not_come_in_time_hides_no_quieter_one() {
+        let saved = |percent: u8| Saved::Volume(percent.try_into().unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (state, wanted) in [
+                (saved(0), 0),
+                (saved(10), 10),
+                (saved(90), 35),
+                (Saved::Never, 35),
+                (Saved::Unread, 35),
+            ] {
+                let wanted = (wanted.try_into().unwrap(), VolumeFrom::Unread);
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let late = move || {
+                    let _ = held.recv();
+                    Saved::Volume(Percent::FULL)
+                };
+                let limit = Duration::from_millis(20);
+                assert_eq!(start_volume(late, state, limit).await, wanted);
+                drop(release);
+                let fails = || panic!("as a job that ends without an answer");
+                assert_eq!(start_volume(fails, state, IO_LIMIT).await, wanted);
+            }
+            let in_time = start_volume(move || saved(40), saved(10), IO_LIMIT).await;
+            assert_eq!(in_time, saved(40).start());
         });
     }
 
