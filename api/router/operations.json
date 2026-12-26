@@ -1308,7 +1308,7 @@
      },
      "saved": {
       "$ref": "#/defs/word",
-      "description": "Left out: saved. not_on_disk: what is new holds now, and can be gone after a restart."
+      "description": "Left out: saved. not_on_disk: what is new holds now, and is gone after a restart."
      },
      "repeated": {
       "type": "boolean"
