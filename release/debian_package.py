@@ -22,7 +22,7 @@ BUILT = {"cassist-engine": ("usr/lib/cassist/cassist-engine", 0o755),
          "LICENSE": ("usr/share/doc/cassist/copyright", 0o644),
          "THIRD-PARTY-NOTICES.txt": ("usr/share/doc/cassist/THIRD-PARTY-NOTICES.txt", 0o644),
          "rust-sbom.json": ("usr/share/doc/cassist/rust-sbom.json", 0o644)}
-PROGRAMS = {"usr/bin/cassist", "usr/lib/cassist/check-state"}  # Of the files below packaging/debian/root.
+PROGRAMS = {"usr/bin/cassist", "usr/lib/cassist/check-state", "usr/lib/cassist/start"}  # Below packaging/debian/root.
 MAX_FILE = 64 * 1024**2
 
 

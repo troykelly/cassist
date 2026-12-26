@@ -11,16 +11,7 @@ Type=exec
 User=_cassist
 Group=_cassist
 ExecStartPre=/usr/lib/cassist/check-state
-# ProtectSystem= below does not hold for a drive that is mounted later: Cassist could write on it. So
-# the engine and all its helpers may change files only in these folders, whatever is mounted when.
-ExecStart=/usr/bin/setpriv --no-new-privs --landlock-access fs:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate \
-    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/var/lib/cassist/state \
-    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/var/cache/cassist \
-    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/run/cassist \
-    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/tmp \
-    --landlock-rule path-beneath:write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate:/var/tmp \
-    --landlock-rule path-beneath:write-file:/dev \
-    /usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state/engine --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
+ExecStart=/usr/lib/cassist/start /usr/lib/cassist/cassist-engine player serve --state /var/lib/cassist/state/engine --lan-listener systemd --ffmpeg /usr/bin/ffmpeg
 Restart=always
 RestartSec=1
 RestartSteps=5
@@ -50,6 +41,7 @@ Environment=XDG_RUNTIME_DIR=/run/cassist
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
+# Not for a drive that is mounted later: see "start".
 ProtectSystem=strict
 # Nothing of the computer's other services, such as D-Bus. The lines with "-" are for names of
 # other computers, and for drives that a desktop has mounted.

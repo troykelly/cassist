@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# start PROGRAM ...: the engine and all that it starts may change files only in these folders,
+# whatever is mounted when. ProtectSystem= of the unit does not hold for a drive that is mounted
+# later: Cassist could write on it.
+set -eu
+change=write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate
+if setpriv --landlock-access fs:make-sym true 2>/dev/null; then
+    exec setpriv --no-new-privs --landlock-access "fs:$change" \
+        --landlock-rule "path-beneath:$change:/var/lib/cassist/state" \
+        --landlock-rule "path-beneath:$change:/var/cache/cassist" \
+        --landlock-rule "path-beneath:$change:/run/cassist" \
+        --landlock-rule "path-beneath:$change:/tmp" \
+        --landlock-rule "path-beneath:$change:/var/tmp" \
+        --landlock-rule path-beneath:write-file:/dev "$@"
+fi
+# Some kernels have no Landlock, such as that of Raspberry Pi OS. The music plays all the same.
+echo "This computer's kernel cannot stop Cassist from writing on drives plugged in later. Mount them read-only." >&2
+exec "$@"

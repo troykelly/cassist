@@ -34,6 +34,9 @@ if [ "$(id -u)" != 0 ]; then
     exit 1
 fi
 set -- "$engine" player "$@"
+if [ "$word" = status ] && ! setpriv --landlock-access fs:make-sym true 2>/dev/null; then
+    echo "This computer's kernel cannot stop Cassist from writing on drives plugged in later. Mount them read-only." >&2
+fi
 # A decoder that a music file has taken over runs as "_cassist" too. So nobody gets a code as that
 # user, and nothing that runs as that user can type into the administrator's terminal: setsid.
 if [ "$user" = _cassist ]; then

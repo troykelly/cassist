@@ -38,7 +38,7 @@ FILES = {
 def unit(name):
     """{key: [values]} of a unit. Every line must be one that systemd reads."""
     found = {}
-    for line in (SOURCE / "root/usr/lib/systemd/system" / name).read_text().replace("\\\n", " ").splitlines():
+    for line in (SOURCE / "root/usr/lib/systemd/system" / name).read_text().splitlines():
         if line and line[0] not in "#[":
             key, value = line.split("=", 1)
             found.setdefault(key, []).append(value)
@@ -252,8 +252,11 @@ class FileTests(unittest.TestCase):
     def test_every_path_is_the_same_everywhere(self):
         service = unit("cassist.service")
         self.assertEqual(len(service["ExecStart"]), 1)
-        words = service["ExecStart"][0].split()
-        words = words[words.index("/" + BUILT["cassist-engine"][0]):]
+        first, *words = service["ExecStart"][0].split()
+        self.assertEqual(first, "/usr/lib/cassist/start")
+        may = re.findall(r'"path-beneath:\$change:(\S+)"', (SOURCE / f"root{first}").read_text())
+        self.assertEqual(may, [f"/var/lib/{service['StateDirectory'][0]}", f"/var/cache/{service['CacheDirectory'][0]}",
+                               service["BindPaths"][0], "/tmp", "/var/tmp"])
         self.assertEqual("/" + BUILT["cassist-engine"][0], words[0])
         state = words[words.index("--state") + 1]
         # systemd changes the mode of its StateDirectory at each start, and makes it if it is missing.
@@ -288,7 +291,8 @@ class FileTests(unittest.TestCase):
         # An IPC space of its own is not enough: the calls themselves are refused, as in the private installer.
         refused = {name for line in service["SystemCallFilter"] if line[0] == "~" for name in line[1:].split()}
         self.assertLessEqual({"shmget", "shmat", "semget", "msgget", "mq_open"}, refused)
-        # Homes are closed. All else is read-only, so music below /srv, /mnt and /media can be read.
+        # Homes are closed. Music below /srv, /mnt and /media can be read. Of the system nothing can be written,
+        # but that does not hold for a drive that is mounted later. For those there is "start".
         self.assertEqual((service["ProtectHome"], service["ProtectSystem"]), (["yes"], ["strict"]))
         self.assertIn("/run/media", " ".join(service["BindReadOnlyPaths"]).split())
         hidden = " ".join(service.get("InaccessiblePaths", []) + service["TemporaryFileSystem"])
@@ -309,9 +313,7 @@ class FileTests(unittest.TestCase):
                      or subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
                                        capture_output=True).returncode, "needs Landlock and a mount namespace")
     def test_nothing_is_written_on_a_drive_that_comes_later(self):
-        """Runs the start line of the unit, with a small program in place of the engine."""
-        words = unit("cassist.service")["ExecStart"][0].split()
-        words = words[:words.index("/" + BUILT["cassist-engine"][0])]
+        """Runs "start" itself, with a small program in place of the engine."""
         own = "var/lib/cassist/state", "var/cache/cassist", "run/cassist", "tmp", "var/tmp"
         program = """
             until [ -e ready ]; do sleep 0.05; done
@@ -327,13 +329,14 @@ class FileTests(unittest.TestCase):
             done
             """
         seen = {}
-        for name, before in (("with", words), ("without", [])):
+        for name, before in (("with", "sh ./start"), ("without", "")):
             with tempfile.TemporaryDirectory() as scratch:
                 for folder in (*own, "media"):
                     Path(scratch, folder).mkdir(parents=True, exist_ok=True)
-                before = [re.sub(r":/(var|run|tmp)", rf":{scratch}/\1", word) for word in before]
+                start = (SOURCE / "root/usr/lib/cassist/start").read_text()
+                Path(scratch, "start").write_text(re.sub(r":/(var|run|tmp)", rf":{scratch}/\1", start))
                 script = f"""
-                    OWN="{' '.join(own)}" {' '.join(before)} sh -c '{program}' & child=$!
+                    OWN="{' '.join(own)}" {before} sh -c '{program}' & child=$!
                     sleep 0.3; mkdir media/drive; mount -t tmpfs -o mode=0777 trial media/drive
                     echo x >media/drive/song; : >ready; wait $child; umount media/drive"""
                 done = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-ec", script],
@@ -345,6 +348,18 @@ class FileTests(unittest.TestCase):
                                         **dict.fromkeys(changes, "no")})
         self.assertEqual({seen["without"][name] for name in ("read", "new", "change", "cut", "folder", "link", "pipe",
                                                              "rename")}, {"yes"})
+
+    def test_a_kernel_without_landlock_starts_it_all_the_same_and_says_so(self):
+        said = "This computer's kernel cannot stop Cassist from writing on drives plugged in later."
+        with tempfile.TemporaryDirectory() as scratch:
+            Path(scratch, "setpriv").write_text("#!/bin/sh\necho 'setpriv: landlock: not supported' >&2\nexit 1\n")
+            Path(scratch, "setpriv").chmod(0o755)
+            done = subprocess.run(["sh", SOURCE / "root/usr/lib/cassist/start", "echo", "it runs", "a  b"],
+                                  capture_output=True, text=True, env={"PATH": f"{scratch}:/usr/bin:/bin"})
+        self.assertEqual((done.returncode, done.stdout), (0, "it runs a  b\n"))
+        self.assertTrue(done.stderr.startswith(said), done.stderr)
+        self.assertIn(done.stderr, (SOURCE / "root/usr/bin/cassist").read_text().replace(' >&2', "").replace(
+            '    echo "', "").replace('"\n', "\n"))
 
     def test_there_is_no_sound_card(self):
         """Decided by the owner: Cassist does not play to local speakers."""
