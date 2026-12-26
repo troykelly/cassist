@@ -1239,6 +1239,64 @@ class Lines(Rules):
                 self.ask('change_line', {'id': id, 'revision': self.lines()[id]['revision'], **way})
             self.assertIsNone(self.paused(id), way)
 
+    def test_a_line_that_is_heard_through_a_bus(self):
+        id = self.begins()
+        mix, = (one['id'] for one in self.apply({'kind': 'createBus', 'name': 'Mix'})['results'])
+        self.apply({'kind': 'unroute', 'from': id, 'to': 'out-kitchen'})
+        self.assertIsNone(self.paused(id))
+        self.apply({'kind': 'route', 'from': id, 'to': mix}, {'kind': 'route', 'from': mix, 'to': 'out-kitchen'})
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertEqual((self.paused(id), self.again(id)), (['out-kitchen'], []))
+        self.apply({'kind': 'route', 'from': mix, 'to': 'out-kitchen'})  # The line still goes into it.
+        self.assertIsNone(self.paused(id))
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen'})
+        self.assertEqual(self.paused(id), ['out-kitchen'], 'another line')
+        self.apply({'kind': 'unroute', 'from': id, 'to': mix}, {'kind': 'route', 'from': mix, 'to': 'out-kitchen', 'ifBusy': 'mix'})
+        self.assertEqual(self.paused(id), ['out-kitchen'], 'a bus without the line')
+        self.apply({'kind': 'route', 'from': id, 'to': mix})  # Into the bus, and so into the room.
+        self.assertIsNone(self.paused(id))
+
+    def test_stop_on_a_group_reaches_every_room(self):
+        self.apply({'kind': 'createGroup', 'name': 'G', 'outputs': ['out-kitchen', 'out-garden']})
+        group, = self.state()['groups']
+        id = self.add(startOn=group)['id']
+        self.engine.pretend(id, sending=True)
+        self.assertEqual((self.heard('out-kitchen'), self.heard('out-garden')), ([id], [id]))
+        self.apply({'kind': 'unroute', 'from': id, 'to': 'out-garden'})
+        self.ask('transport', {'output': group, 'action': 'stop'})
+        self.assertEqual(self.paused(id), ['out-garden', 'out-kitchen'])
+        self.ask('remove_line', {'id': 'out-garden', 'revision': self.lines()['out-garden']['revision']})
+        self.assertEqual(self.paused(id), ['out-kitchen'])
+
+    def test_what_holds_a_line_up(self):
+        self.apply(play())
+        for action, begins in (('pause', False), ('stop', True)):
+            self.ask('transport', {'input': 'in-1', 'action': action})
+            id = self.begins(name=action, settings={'sender': '192.0.2.10' if begins else '192.0.2.11'})
+            self.assertEqual(id in self.heard('out-kitchen'), begins, action)
+
+    def test_switched_off_counts_as_away(self):
+        id = self.begins()
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        change = lambda **more: self.ask('change_line', {'id': id, 'revision': self.lines()[id]['revision'], **more})
+        self.assertNotIn('changed', change(enabled=True))  # It was on already, but this ends the pause.
+        self.assertEqual(change(enabled=True)['changed'], False)
+        self.assertEqual(self.again(id), [id])
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        change(enabled=False)
+        self.now += 599
+        self.assertEqual(self.paused(id), ['out-kitchen'])
+        self.now += 1
+        self.assertIsNone(self.paused(id))
+
+    def test_a_chapter_names_its_book(self):
+        self.apply(play(source='novel'))
+        track = self.state()['inputs']['in-1']['player']['track']
+        self.assertEqual((track['title'], track['partOf']), ('Chapter 1', 'Synthetic novel'))
+        self.apply(play(ifBusy='replace'))
+        self.assertIsNone(self.state()['inputs']['in-1']['player']['track']['partOf'])
+
     def test_a_restart_does_not_end_it_and_a_silent_line_is_not_touched(self):
         id = self.begins()
         self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
@@ -1251,6 +1309,11 @@ class Lines(Rules):
         self.assertIsNone(self.paused(id))
         self.engine.pretend(id, sending=True)
         self.engine.pretend(id, sending=False)
+        self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})
+        self.assertEqual(self.paused(id), ['out-kitchen'])  # It broke off a moment ago.
+        self.assertEqual(self.again(id, 600), [id])
+        self.engine.pretend(id, sending=False)
+        self.now += 30
         self.ask('transport', {'output': 'out-kitchen', 'action': 'stop'})  # The doorbell was silent then.
         self.assertIsNone(self.paused(id))
         self.assertEqual(self.again(id), [id])
@@ -2255,9 +2318,9 @@ class Wire(unittest.TestCase):
         self.assertEqual(send('stop', stream=new, sentMs=2)[0].status, 200)
         self.assertEqual(len(self.server.streams()), 1)
         engine = {'engineInstance': self.server.engine.instance}
-        for more in ({'requestId': 'r1', **engine, 'ask': True}, {'requestId': 'r2', **engine}):
+        for more in ({'requestId': 'r2', **engine, 'ask': True}, {'requestId': 'r3', 'engineInstance': 'another'}, {'requestId': 'r2', **engine, 'ageMs': 2000}):
             self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', **more}})
-            self.assertEqual(len(self.server.streams()), 1 if 'ask' in more else 0)  # Whoever only asks ends nothing.
+            self.assertEqual(len(self.server.streams()), 0 if 'ageMs' in more else 1, more)  # Whoever only asks ends nothing, but the Stop after the question does.
         self.line(self.stream('a'))
         self.assertTrue(self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', 'requestId': 'r2', **engine}})[1]['body']['repeated'])
         self.assertEqual(len(self.server.streams()), 1)  # Nor does a repeated one.

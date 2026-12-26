@@ -285,6 +285,8 @@ class Setup:
                     route['_lost'] = True  # As after a restart: no speaker is taken by itself.
         else:
             new['inputs'][id].update(state='waiting', reason='no_sender' if on else 'switched_off')
+            new['inputs'][id].setdefault('_away', None)
+            new['inputs'][id]['_away'] = new['inputs'][id]['_away'] or self.clock()
 
     def line(self, body):
         """The line of a change, if the client has seen it as it is now."""
@@ -314,14 +316,15 @@ class Setup:
             return {'changed': False, **({'interrupts': falls} if falls else {})}
         if falls and body.get('ifBusy') != 'replace':
             self.refuse('in_use', 'ifBusy', id)
-        before, new = self.show_line(id), copy.deepcopy(self.data)
+        before, new, ended = self.show_line(id), copy.deepcopy(self.data), False
         line.update(settings=settings, turn=line['turn'] + sent, secrets=secret, startOn=body.get('startOn', line['startOn']))
         new['inputs' if line['direction'] == 'input' else 'outputs'][id]['name'] = body.get('name', before['name'])
         if line['direction'] == 'input' and ('startOn' in body or body.get('enabled')):
+            ended = bool(new['inputs'][id]['pausedByStop'])
             new['inputs'][id]['pausedByStop'] = None
         self.switch(new, id, on)
         if opens and line['direction'] == 'input' and on:
-            new['inputs'][id].update(state='waiting', reason='no_sender')
+            new['inputs'][id].update(state='waiting', reason='no_sender', _away=new['inputs'][id].get('_away') or self.clock())
         self._settle(new)
         self._revise(new)
         self._commit(new, self.data)
@@ -329,7 +332,7 @@ class Setup:
         if changed := shown['revision'] != before['revision']:
             self._new_setup()
             self._note(client, name, 'change_line', id, 'line')
-        return {**self.done(changed), 'line': shown, **({'made': made} if made else {}), **({'interrupts': falls} if falls else {})}
+        return {**self.done(changed or ended), 'line': shown, **({'made': made} if made else {}), **({'interrupts': falls} if falls else {})}
 
     def do_remove_line(self, body, client, name):
         self.can_keep(body)
@@ -351,6 +354,8 @@ class Setup:
         for other in self.lines.values():
             if other['startOn'] == id:
                 other['startOn'] = None
+        for one in new['inputs'].values():
+            one['pausedByStop'] = [room for room in one['pausedByStop'] or [] if room != id] or None
         for offer in self.offers.values():
             if offer.get('line') == id:
                 del offer['line']

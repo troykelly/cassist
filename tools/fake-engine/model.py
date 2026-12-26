@@ -39,6 +39,7 @@ QUIET = {'pause', 'stop', 'cancel_preparing', 'unroute', 'remove'}
 PAGE, PAGE_SECONDS = 48 * 1024, 30
 SNAPSHOTS = 50  # So far back, only changed fields are sent.
 WAIT_SECONDS = 12 * 3600  # So long the address of a stream waits for a speaker that is missing.
+BREAK_SECONDS = 30  # A sender that broke off so short a time before a Stop still counts as sounding.
 AWAY_SECONDS = 600  # So long a sender is away before its next start is a new event.
 GRACE_SECONDS = 10  # So long a lost speaker pauses nothing.
 DIGITS = '0123456789abcdefghijklmnopqrstuvwxyz'
@@ -281,7 +282,7 @@ class Engine(lines.Setup, listing.Listing):
             one['_at'] = place
         self.tracks += 1
         length = CHAPTER_MS if one.get('_book') else None if songs[place][0] == 'url' and one['kind'] != 'announcement' else LENGTH_MS
-        one['player']['track'] = {**reader.INSIDE['track'], 'trackInstance': self.tracks, 'title': songs[place][2], 'positionMs': position, 'durationMs': length}
+        one['player']['track'] = {**reader.INSIDE['track'], 'trackInstance': self.tracks, 'title': songs[place][2], 'partOf': one['_list'][one['_at']]['song'][2] if one.get('_book') else None, 'positionMs': position, 'durationMs': length}
         if one.get('_book'):
             one['_files'] = [*one.get('_files', []), self.tracks]
             one['player']['track'].update(skip='time', keepsPlace=True)
@@ -876,7 +877,8 @@ class Engine(lines.Setup, listing.Listing):
         batch = Batch(self, new, {}, '', '')
         rooms = new['groups'][line['startOn']]['outputs'] if line['startOn'] in new['groups'] else [line['startOn']]
         for id in rooms:
-            if id in new['outputs'] and id not in (one['pausedByStop'] or []) and not batch.lasting(id):
+            busy = any(source['state'] in ('playing', 'starting', 'paused') for source in batch.sources_of(id) if not source['temporary']) if id in new['outputs'] else True
+            if not busy and id not in (one['pausedByStop'] or []):
                 batch.connect(one, new['outputs'][id], wished=False)
 
     def starting(self, one, waits, after=None):
@@ -975,8 +977,6 @@ class Batch(listing.Changes):
             self.end(others)
 
     def connect(self, source, to, wished=True, **settings):
-        if wished and source.get('pausedByStop') and to['id'] in source['pausedByStop']:
-            source['pausedByStop'] = [one for one in source['pausedByStop'] if one != to['id']] or None  # Somebody wants it there again.
         channels = (source['channels'], to['channels'])
         if None not in channels and channels[0] > channels[1] and channels[0] != 1:
             raise Refused('format_unsupported', 'to', to['id'])
@@ -990,6 +990,10 @@ class Batch(listing.Changes):
         if settings:
             self.still(route, both='gain' not in settings)
         route.update(settings, _lost=False)
+        if wished:  # Somebody wants it there again, also through a bus.
+            there = {to['id'], *(one['to'] for one in self.onward(to['id']))}
+            for one in self.sources(source['id']):
+                one['pausedByStop'] = [id for id in one['pausedByStop'] or [] if id not in there] or None
         return route['id']
 
     def leads(self, start, end):
@@ -1282,8 +1286,8 @@ class Batch(listing.Changes):
                         route['gain'] = max(one for one in (fade['from'], fade['to'], -900) if one is not None)
                 elif stop:
                     self.touch(route)
-                    if direct and not direct['player']:
-                        self.hush(direct, to)
+                    for one in sources:
+                        self.hush(one, ends)
                     self.end([route])
                     if to in whole:
                         warnings.append('whole_group')
@@ -1303,12 +1307,13 @@ class Batch(listing.Changes):
             warnings.insert(0, 'may_still_play')
         return None, {'code': warnings[0], 'message': API['warnings'][warnings[0]]} if warnings else None
 
-    def hush(self, one, room):
+    def hush(self, one, stopped):
         """A line that begins here by itself stays silent, until somebody wants it here again."""
         begins = self.engine.lines.get(one['id'], {}).get('startOn')
         rooms = self.data['groups'][begins]['outputs'] if begins in self.data['groups'] else [begins]
-        if one['state'] == 'playing' and room in rooms and room not in (one['pausedByStop'] or []):
-            one['pausedByStop'] = [*(one['pausedByStop'] or []), room]
+        sounds = one['state'] == 'playing' or one.get('_away') is not None and self.engine.clock() - one['_away'] < BREAK_SECONDS
+        if not one['player'] and sounds:
+            one['pausedByStop'] = sorted({*(one['pausedByStop'] or []), *(stopped & set(rooms))}) or None
 
     def ends_in_a_room(self, id):
         return any(route['to'] in self.data['outputs'] or self.ends_in_a_room(route['to']) for route in self.data['routes'].values() if route['from'] == id)
