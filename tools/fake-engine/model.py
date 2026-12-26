@@ -847,6 +847,7 @@ class Engine(lines.Setup, listing.Listing):
     def _run(self, changes, client, name, operation, check=False, undo=False):
         keep = self.number, self.tracks, dict(self.made_for)
         new, refs, results, seen = copy.deepcopy(self.data), {}, [], []
+        quieter = []  # For each change, whether it made live sound quieter.
         try:
             for place, change in enumerate(changes):
                 before = copy.deepcopy(new)
@@ -857,6 +858,7 @@ class Engine(lines.Setup, listing.Listing):
                     refused.change = place
                     raise
                 self._settle(new, place == len(changes) - 1)
+                quieter.append(self._quieter(before, new))
                 silent = (warning or {}).get('code') == 'still_silent_after_crash'  # Then only what others can see counts.
                 results.append({'changed': any(visible(one) != visible(before[where].get(id_, {})) for where in LISTS for id_, one in new[where].items()) if silent else new != before, 'id': id, 'warning': warning, **({'volumes': batch.volumes} if batch.volumes else {})})
                 ends = change.get('from'), change.get('to') or change.get('output')
@@ -890,6 +892,11 @@ class Engine(lines.Setup, listing.Listing):
             answer['saved'] = 'not_on_disk'
         elif self.disk_slow and changed and self._quieter(was, new):
             answer['saved'] = 'still_saving'
+        if operation == 'apply' and changed and self.disk_slow == 'not_guarded':
+            # Not even the note in memory: at the first result that made live sound quieter and has no warning before it in rank.
+            free = [one for one, less in zip(answer['results'], quieter) if less and 'warning' not in one]
+            if free:
+                free[0]['warning'] = {'code': 'not_guarded_yet', 'message': API['warnings']['not_guarded_yet']}
         if any(change.get('action') == 'stop' for change in changes):
             silent = [id for id in was['outputs'] if self._sound(was, id) and not self._sound(new, id)]
             answer |= {'silenced': silent} if silent else {}

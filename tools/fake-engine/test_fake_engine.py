@@ -433,6 +433,19 @@ class Rules(unittest.TestCase):
             else:
                 self.assertEqual(self.way('in-studio', 'out-living')['gain'], level if end == 'held' else end)
 
+    def test_an_apply_says_that_a_crash_alone_could_bring_it_back(self):
+        self.engine.disk_slow = 'not_guarded'
+        on = {'kind': 'route', 'from': 'in-studio', 'to': 'out-living'}
+        code = lambda answer: [(one.get('warning') or {}).get('code') for one in answer['results']]
+        self.assertEqual(code(self.apply(on)), [None], 'nothing got quieter')
+        down = self.apply({'kind': 'rename', 'id': 'out-garden', 'name': 'Synthetic garden'}, {'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'gain': -30}, {'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True})
+        self.assertEqual((code(down), down['saved']), ([None, 'not_guarded_yet', None], 'still_saving'), 'once, at the first that made it quieter')
+        self.assertEqual(code(self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True})), [None], 'it was so already')
+        self.engine.kept = 'not_reachable'
+        self.apply({**on, 'to': 'out-garden'})
+        both = self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-garden', 'mute': True})
+        self.assertEqual((code(both), both['saved']), (['not_guarded_yet'], 'not_on_disk'), 'whatever `saved` says')
+
     def test_a_disk_that_is_slow(self):
         self.engine.disk_slow = True
         self.assertNotIn('saved', self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'}))
