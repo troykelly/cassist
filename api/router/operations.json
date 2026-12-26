@@ -1270,6 +1270,18 @@
           }
          ]
         },
+        "volumes": {
+         "type": "object",
+         "additionalProperties": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+         },
+         "propertyNames": {
+          "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+         },
+         "description": "Only for setVolume. What each output was set to. A device can report something else later."
+        },
         "warning": {
          "anyOf": [
           {
@@ -2175,6 +2187,18 @@
      "id": {
       "$ref": "#/defs/id"
      },
+     "from": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 100
+      },
+      "propertyNames": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+      },
+      "description": "For a step up: for each output the volume that Cassist last told this client. Refused with stale if one is quieter now. Never with onlyDown."
+     },
      "onlyDown": {
       "type": "boolean",
       "description": "For a step down: no room gets louder by it, also if somebody turned it down meanwhile. Never with expect."
@@ -2257,6 +2281,18 @@
     "properties": {
      "changed": {
       "type": "boolean"
+     },
+     "volumes": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 100
+      },
+      "propertyNames": {
+       "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+      },
+      "description": "What each output was set to. A device can report something else later."
      },
      "repeated": {
       "type": "boolean"
@@ -9124,6 +9160,18 @@
       "output": {
        "$ref": "#/defs/idOrRef"
       },
+      "from": {
+       "type": "object",
+       "additionalProperties": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100
+       },
+       "propertyNames": {
+        "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"
+       },
+       "description": "For a step up: for each output the volume that Cassist last told this client. Refused with stale if one is quieter now. Never with onlyDown."
+      },
       "onlyDown": {
        "type": "boolean",
        "description": "For a step down: no room gets louder by it."
@@ -9219,6 +9267,11 @@
     },
     "revision": {
      "$ref": "#/defs/at"
+    },
+    "volume": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 100
     },
     "line": {
      "$ref": "#/defs/line"

@@ -515,11 +515,23 @@ class Router(unittest.TestCase):
         self.assertIn('every bus that leads to one of them, also an empty one', text)
         self.assertIn('stays silent, unless a `route` or a `crossfade` in this list fulfils', text)
         for case in EXAMPLES['output']['request']['valid']:
-            self.assertFalse(case['body'].get('onlyDown') and 'expect' in case['body'], case['note'])
+            self.assertFalse(case['body'].get('onlyDown') and {'expect', 'from'} & set(case['body']), case['note'])
+            self.assertEqual('expect' in case['body'], 'from' in case['body'], case['note'])  # A step up has both.
         volume, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'setVolume']
         self.assertIn('onlyDown', volume['properties'])
         self.assertIn('hidden_part_missing', DOC['words']['field.error'])
         self.assertNotIn('hidden_part_missing', DOC['words']['field.confirm'])  # Nobody can say yes to it.
+
+    def test_a_step_up_never_jumps(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('never the number that it asked for', 'News counts only once the client shows it to the person', 'quieter now by more than 2',
+                     'at most one step up under way for each output', 'they drop the steps up that still wait'):
+            self.assertIn(rule, text)
+        for name in ('from', 'onlyDown', 'expect'):
+            self.assertIn(name, DOC['operations']['output']['request']['properties'])
+        schema({'$ref': '#/defs/current'}, {'routes': [], 'volume': 10, 'revision': 'k-1'})
+        self.assertIn('volumes', DOC['operations']['output']['answer']['properties'])
+        self.assertIn('volumes', DOC['operations']['apply']['answer']['properties']['results']['items']['properties'])
 
     def test_a_secret_never_travels_without_its_destination(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
