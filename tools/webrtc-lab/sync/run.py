@@ -7,7 +7,7 @@
 
 Without CARD, what the browser says about its output is believed. With CARD=PIPE, the sound itself is
 measured, as it leaves for the virtual sound card (see card.py). PPM is how much too fast that card is.
-CHROMIUM is another program than `chromium`. With SANDBOX, it keeps its sandbox.
+HINT is the latencyHint of the page, as JSON. CHROMIUM is another program than `chromium`. With SANDBOX, it keeps its sandbox.
 """
 import array, http.server, json, math, operator, os, pathlib, secrets, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, urllib.parse
 
@@ -112,7 +112,8 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     settings = {"way": way, "seconds": seconds, "token": token, "whep": f"http://127.0.0.1:{whep}/whep",
-                "target": int(os.environ.get("TARGET", "200")), "quiet": "QUIET" in os.environ}
+                "target": int(os.environ.get("TARGET", "200")), "quiet": "QUIET" in os.environ,
+                "hint": json.loads(os.environ.get("HINT", '"playback"'))}
     if loss != "0":
         # One for each connection, with the same dice, so each way loses by the same rule.
         relays = {one: lab.Relay(whep, float(loss.rstrip("b")), loss.endswith("b")) for one in ("own", "buffer")}
