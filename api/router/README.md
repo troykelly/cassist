@@ -662,11 +662,11 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
       group, and the known members of a Google speaker group and that group itself.
     - Greater and smaller: than the present value when it arrives, for a group, than the volume of
-      the group. **While a newer fade there goes down, also the `out` side of a crossfade, an older
-      `gain` or `fade` for that route is never the last row and gets `newer_command`:** it could
-      only stop or delay what is getting quieter. `onlyDown`, `mute: true` and taking away are done
-      all the same. A `route`, a `play` and a `resume` count as starting sound, also where they
-      change nothing.
+      the group. **While a fade there goes down, also the `out` side of a crossfade, another `gain`
+      or `fade` for that route is never the last row,** for it could stop or delay what is getting
+      quieter: an older one gets `newer_command`, and one without `ageMs` is `invalid_request`.
+      `onlyDown`, a `mute: true` that holds at once, and taking away are done all the same. A
+      `route`, a `play` and a `resume` count as starting sound, also where they change nothing.
     - **Every change in a list, and every part of a change, is held against each row that it belongs
       to; if one of them is refused, the whole list is.** Only if all of it belongs to the last row,
       it counts as that; changes that touch no sound, such as `rename`, do not matter there. **The
