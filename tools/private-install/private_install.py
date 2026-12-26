@@ -13,6 +13,7 @@ import errno
 import fcntl
 import hashlib
 import ipaddress
+import itertools
 import json
 import os
 from pathlib import Path
@@ -61,6 +62,12 @@ LAN_FILES = {  # What the player makes in its state folder. A test compares this
                  'new.tmp'),
     'pairings': ('controllers.json', 'controllers.json.tmp', 'restore.mark', 'restore.new')}
 LAN_FOLDERS = set(LAN_FILES)
+# A list of paired devices that was put aside, by begin-anew or by hand as the player's own messages say it. Any other
+# name is an owner's own copy. The Debian package deletes the same names.
+PUT_ASIDE = re.compile(r'pairings-old(-[0-9]{8}-[1-9][0-9]*)?\Z')
+OLD_LIST = 'pairing_store_old_version'  # The player's word for a list that only earlier versions could read.
+BEGIN_ANEW = ('The list of paired devices is from an earlier version, and this one cannot read it. It was not changed, '
+              'and the music plays. To begin a new list, run begin-anew. Then pair every device again.')
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
 # As release/versions.py reads and writes them: YYYY.MM.DD.N, or a preview of that. This
 # file is alone in a release, so it cannot use that module; a test compares the two.
@@ -665,6 +672,11 @@ def recorded_lan(entry):
 def recorded_key(entry):
     """The state folder that the player guards while network control is off, or None: see EMPTY."""
     return entry.get('key') if entry else None
+
+
+def is_lan_folder(name):
+    """Whether the player or begin-anew makes a folder of this name in the state folder."""
+    return name in LAN_FOLDERS or bool(PUT_ASIDE.match(name))
 
 
 def state_folders(entry):
@@ -3526,6 +3538,193 @@ class Installer:
                  'example with a reservation in your router. This tool does not change a firewall. To pair a device, '
                  'run: cassist-engine player pair')
 
+    def begin_anew(self):
+        """Put a list of paired devices aside that the installed version cannot read, and let the player make a new one.
+
+        Nothing is deleted, and the key stays. Only for that one reason: a list that can be read, one of a newer
+        version and one that is damaged need another answer.
+        """
+        self.linux_only()
+        before = self.load()
+        if before['pending'] != UNINSTALL:
+            self.settle()
+        state = self.installed()
+        active = state['active']
+        folder = next(iter(state_folders(active) or self.lan_folders()), None)
+        is_old = folder and self.may_be_old(active, folder)
+        if not is_old and before['pending'] and before['pending'] == before['active'] and self.newest_aside(folder):
+            self.say(f'The old list was put aside already, as {shown(self.newest_aside(folder))}. Run status to see '
+                     'whether network control runs. To pair a device, run: cassist-engine player pair')
+            return
+        not_old = ('The list of paired devices is not from an earlier version, or that is not known now. So nothing '
+                   'was changed. Run status to see what is wrong. To remove one device: '
+                   'cassist-engine player unpair ID')
+        if not is_old:
+            raise Refused(not_old)
+        self.preflight(active)
+        self.refuse_silent_music(active)
+        self.refuse_mounts(folder)
+        with self.locked():
+            self.guard()
+            self.unchanged(state)
+            self.recover()
+            self.say('The player is stopped for a moment, and with it the music.')
+            # Known before anything moves, so that whatever happens then can be told and undone.
+            there, day = os.listdir(folder), time.strftime('%Y%m%d', time.gmtime())
+            aside = next(name for name in (f'pairings-old-{day}-{number}' for number in itertools.count(1))
+                         if name not in there)
+            is_done, reason = False, 'it was interrupted'
+            self.save(pending=active)  # So that the next run starts the player again if this one is killed.
+            try:
+                self.step('begin-anew started')
+                self.halt()
+                if not recorded_lan(active) and not self.has_old_version(folder):
+                    raise Refused(not_old)
+                self.move_list(folder, 'pairings', aside)
+                self.step('list put aside')
+                failure = self.start_again(active)
+                if not failure and self.lan_verdict(active)[0]:
+                    failure = self.lan_failure(active)
+                if failure:
+                    raise Failed(failure)
+                self.save(pending=None)
+                is_done = True
+            except (Failed, Refused, OSError) as error:
+                reason = self.blocked(error) if isinstance(error, OSError) else ' '.join(
+                    getattr(error, 'problems', [str(error)]))
+            finally:
+                if not is_done:  # Also after Ctrl+C, wherever it came.
+                    with shielded():
+                        outcome = self.take_back(active, folder, aside)
+                    self.say(outcome)
+            if not is_done:
+                raise Failed(f'No new list was begun: {reason.rstrip(".")}. Run status.')
+        self.say(f'The old list was put aside as {shown(str(Path(folder) / aside))}. Nothing in it was changed. Do not '
+                 'put it back: a device that you removed could come back.')
+        if not self.lan_verdict(active)[0]:
+            self.say('Network control is off. To turn it on: lan on --address ADDRESS')
+            return
+        self.say('Network control runs again, and no device is paired. To pair one, run: cassist-engine player pair')
+
+    def halt(self):
+        """Stop the player, and be sure of it, so that nobody uses the state folder."""
+        self.stop_socket()  # First, or a connection could start the player again.
+        self.systemctl('stop', UNIT, timeout=120)
+        self.confirm_stopped()
+        if self.hand_started():
+            raise Failed('A player that this tool did not start is running. Stop it first.')
+
+    def start_again(self, entry):
+        """Returns why the player does not run as before, or ''."""
+        self.apply(entry)
+        reason = self.healthy(entry)
+        self.save(unit_digest=RESTART_DUE if reason else self.units_digest())
+        return reason
+
+    def take_back(self, entry, folder, aside):
+        """After a failure: the list has its old name again, and the player runs as before. Says how that went.
+
+        What is where is told by the names in the folder, which can be read in a closed one too, and by nothing else.
+        If network control did run for a moment, a device that was paired in it is lost.
+        """
+        def is_aside():
+            try:
+                return aside in os.listdir(folder)
+            except OSError:
+                return True  # Better one warning too many.
+        self.save(pending=entry)
+        why = ''
+        try:
+            if is_aside():
+                self.halt()
+                self.step('list goes back')
+                self.move_list(folder, aside, 'pairings')
+        except (Failed, Refused, OSError) as error:
+            why = self.blocked(error) if isinstance(error, OSError) else str(error)
+        try:  # In any case, as the music must go on.
+            reason = self.start_again(entry)
+            self.save(pending=None)
+        except (Failed, Refused, OSError) as error:
+            reason = self.blocked(error) if isinstance(error, OSError) else str(error)
+        left = is_aside()
+        text = (f'That did not work, and it could not be undone: {why} The old list is unchanged, but still at '
+                f'{shown(str(Path(folder) / aside))}. Its name was "pairings".' if left else
+                'That did not work, so it was undone. The old list is where it was.')
+        return text + (f' The player did not start again properly: {reason}' if reason else
+                       ' The player runs.' if left else ' The player runs as before.')
+
+    def may_be_old(self, entry, folder):
+        """Whether the installed player refuses the list for its age. Only the player itself knows what it can read."""
+        if recorded_lan(entry):
+            deadline = self.clock() + self.lan_seconds
+            while True:  # It looks only some time after its start.
+                _, _, report = self.probe(entry, self.status_seconds)
+                lan = report.get('lan')
+                lan = lan if isinstance(lan, dict) else {}
+                if lan.get('state') in ('running', 'failed') or self.clock() >= deadline:
+                    return lan.get('reason') == OLD_LIST
+                self.sleep(self.poll_seconds)
+        # Without network control it never looks. Then the word shows that it is a player that refuses such lists. What
+        # is in the list can be read only once the player has stopped: until then its folder must stay closed.
+        try:
+            return 'pairings' in os.listdir(folder) and OLD_LIST.encode() in self.binary(entry).read_bytes()
+        except OSError:
+            return False
+
+    def has_old_version(self, folder):
+        """Whether the list says so itself: 3 was the last version before those that this word is about."""
+        try:
+            with self.opened(folder) as fd:
+                file = os.open('pairings/controllers.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                               dir_fd=fd)
+                with os.fdopen(file, 'rb') as stream:
+                    version = json.loads(stream.read(1 << 20)).get('version')
+        except (OSError, ValueError, AttributeError):
+            return False
+        return type(version) is int and 1 <= version <= 3
+
+    def newest_aside(self, folder):
+        """The last list that was put aside, or ''."""
+        try:  # The names can be read in a closed folder too.
+            names = [name for name in os.listdir(folder) if PUT_ASIDE.match(name)] if folder else []
+        except OSError:
+            return ''
+        return str(Path(folder) / max(names, key=lambda name: (len(name), name))) if names else ''
+
+    @contextmanager
+    def opened(self, folder):
+        """The closed state folder, open for its owner only as long as this lasts. Never through a link.
+
+        Only while no player runs, and the lock says so once more: a hostile music file could otherwise reach the key.
+        """
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid():
+                raise Failed(f'{shown(str(folder))} is not a folder of yours.')
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Failed(f'{shown(str(folder))} is in use. Stop the program that uses it.') from None
+            os.fchmod(fd, 0o700)
+            try:
+                yield fd
+            finally:
+                os.fchmod(fd, stat.S_IMODE(info.st_mode))
+        finally:
+            os.close(fd)
+
+    def move_list(self, folder, name, new):
+        """Rename the list, in one step, so that it is always whole. Only a new list of the player gives way to it."""
+        with self.opened(folder) as fd:
+            if new == 'pairings' and new in os.listdir(fd):
+                self.delete_named(fd, new, LAN_FILES['pairings'])
+            if new in os.listdir(fd):
+                raise Failed('The new list holds something that is not from the player.' if new == 'pairings' else
+                             f'{shown(str(Path(folder) / new))} exists already.')
+            os.rename(name, new, src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+
     def require_protection(self):
         """The key depends on what the unit hides, so nothing about the installed service may be in doubt."""
         problems = []
@@ -3729,6 +3928,8 @@ class Installer:
         if report.get('state') == 'running':
             return ['The player says that network control runs, but it cannot be reached. Try again. If this stays, '
                     f'run, which stops the music for a moment: {again}']
+        if report.get('reason') == OLD_LIST:
+            return [BEGIN_ANEW]
         if report.get('state') in ('starting', 'failed', 'off') and self.explained.strip():
             return [shown(line) for line in self.explained.strip().splitlines()]
         return ['The player did not say that network control runs '
@@ -3793,7 +3994,7 @@ class Installer:
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                     or stat.S_IMODE(info.st_mode) not in (0o700, 0o400)):
                 problems.append(f'{shown(str(folder))} exists, but is not a private folder of yours.')
-            elif set(os.listdir(folder)) - LAN_FOLDERS:
+            elif not all(map(is_lan_folder, os.listdir(folder))):
                 problems.append(f'{shown(str(folder))} holds files that are not from the player. Move them away.')
         except FileNotFoundError:
             pass
@@ -3837,6 +4038,11 @@ class Installer:
                 reason = (f'{SOCKET} failed. For details: journalctl --user -u {SOCKET}' if failed else
                           'network control does not run '
                           f'({shown(str(shown_lan.get("reason") or "no answer yet"))})')
+                if final and shown_lan.get('reason') == OLD_LIST:
+                    if needed:
+                        return f'network control does not run. {BEGIN_ANEW} After that, run this command again'
+                    self.say(f'Network control does not run now. {BEGIN_ANEW}')
+                    return ''
                 if needed:
                     return reason
                 self.say(f'The player runs, but without network control: {reason}. Run status.')
@@ -3868,14 +4074,14 @@ class Installer:
                 raise Failed(f'{shown(str(folder))} is in use. Stop the program that uses it. '
                              'Nothing was deleted.') from None
             os.fchmod(fd, 0o700)
-            names = sorted(LAN_FOLDERS & set(os.listdir(fd)))
+            names = sorted(filter(is_lan_folder, os.listdir(fd)))
             for name in names:
                 if os.path.islink(f'/proc/self/fd/{fd}/{name}'):
                     raise Failed(f'{shown(str(folder / name))} is a link, which the player never makes. Remove it '
                                  'yourself if you do not need it. Nothing was deleted.')
             self.step('delete pairings')
             for name in names:
-                self.delete_named(fd, name, LAN_FILES[name])
+                self.delete_named(fd, name, LAN_FILES.get(name, LAN_FILES['pairings']))
             os.fsync(fd)
             left = os.listdir(fd)
         finally:
@@ -3884,8 +4090,11 @@ class Installer:
             os.rmdir(folder)
             self.say('Deleted the key and the paired devices of network control.')
             return
-        found = self.lowest(folder)
-        if any(os.path.lexists(folder / name / file) for name, files in LAN_FILES.items() for file in files):
+        found, is_whole = self.lowest(folder)
+        ours = {file for files in LAN_FILES.values() for file in files}
+        # Also in an owner's own copy, under whatever name. What was not looked at may be one of them.
+        if not is_whole or any(path.name in ours for path in found) or any(
+                os.path.lexists(folder / name / file) for name in names for file in ours):
             self.say(f'Not all is deleted in {shown(str(folder))}: the key or the paired devices of network control '
                      'may still be there. What is left is not as the player makes it:')
         else:
@@ -3898,11 +4107,11 @@ class Installer:
             self.say(f'    and {many} more')
 
     def lowest(self, folder):
-        """The files in it, and the folders that are empty or cannot be read. Follows no link.
+        """The files in it, and the folders that are empty or cannot be read. Follows no link. And whether that is all.
 
         Only for information, so it never fails, and gives up counting in a huge folder.
         """
-        found, folders = [], [folder]
+        found, folders, is_whole = [], [folder], True
         while folders:
             place, nothing = folders.pop(), True
             try:
@@ -3911,12 +4120,12 @@ class Installer:
                         (folders if entry.is_dir(follow_symlinks=False) else found).append(place / entry.name)
                         nothing = False
                         if len(found) + len(folders) >= self.list_limit:
-                            return found + folders
+                            return found + folders, False
             except OSError:
-                pass
+                is_whole = False
             if nothing:
                 found.append(place)
-        return found
+        return found, is_whole
 
     def delete_named(self, above, folder, names):
         """Delete these files in this folder of an open one, and then the folder, if nothing else is in it."""
@@ -4234,7 +4443,7 @@ class Installer:
         entries = [state[key] for key in ('active', 'previous', 'pending') if isinstance(state[key], dict)]
         folders = dict.fromkeys(folder for entry in entries for folder in state_folders(entry))
         try:  # Also after network control was turned off and forgotten.
-            if usual.is_dir() and not usual.is_symlink() and set(os.listdir(usual)) <= LAN_FOLDERS:
+            if usual.is_dir() and not usual.is_symlink() and all(map(is_lan_folder, os.listdir(usual))):
                 folders[str(usual)] = None
         except OSError:
             pass
@@ -4305,6 +4514,7 @@ def parser():
     turn_on.add_argument('--address', required=True, help='for example 192.168.1.20')
     turn_on.add_argument('--port', type=int, help=f'if not given: the one used last, or {LAN_PORT}')
     actions.add_parser('off', help='close the port, and keep the paired devices')
+    commands.add_parser('begin-anew', help='after an update that cannot read the list of paired devices: put it aside')
     return result
 
 
@@ -4330,7 +4540,7 @@ def main(argv=None, installer=None):
     handlers = {number: signal.signal(number, stop) for number in SIGNALS}
     try:
         installer = installer or Installer(home_of_this_tool())
-        return 1 if getattr(installer, command)(**args) is False else 0
+        return 1 if getattr(installer, command.replace('-', '_'))(**args) is False else 0
     except Refused as error:
         print('Not done:', *(f'- {problem}' for problem in error.problems), sep='\n', file=sys.stderr)
         return 2

@@ -247,7 +247,8 @@ impl State {
         let mut instance = [0; 16];
         getrandom::fill(&mut instance)
             .map_err(|_| io::Error::other("local entropy unavailable"))?;
-        let authority = ClockSample::now()
+        let authority = identity
+            .now()
             .and_then(LanAuthority::start)
             .map_err(|_| io::Error::other("local authority initialization failed"))?;
         // Player controllers need stored pairings, so there is no player here.
@@ -454,6 +455,11 @@ impl State {
         })
     }
 
+    /// The time that decides here. Take it with the authority locked, as the newest one wins.
+    fn now(&self) -> Result<ClockSample, PairingError> {
+        self.identity.now()
+    }
+
     fn close_outputs(&self) {
         self.authority
             .lock()
@@ -467,10 +473,13 @@ impl State {
             .authority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refresh = self.maintain_locked(&mut authority, output_alarm, ClockSample::now());
+        let refresh = self.maintain_locked(&mut authority, output_alarm, self.now());
         drop(authority);
         #[cfg(target_os = "linux")]
-        pairing::check_certificate(self);
+        {
+            pairing::check_certificate(self);
+            pairing::save_new_date(self);
+        }
         // Also frees what a stored revocation has removed since the last time.
         self.app.identifiers().sweep();
         refresh
@@ -483,9 +492,7 @@ impl State {
         sample: Result<ClockSample, PairingError>,
     ) -> bool {
         match sample {
-            Ok(now)
-                if !self.authority.is_poisoned() && self.identity.valid_at(now.unix_seconds) =>
-            {
+            Ok(now) if !self.authority.is_poisoned() => {
                 let expiry = if output_alarm {
                     authority.maintain(now).map(|()| true)
                 } else {
@@ -519,7 +526,7 @@ impl State {
             return;
         };
         let Ok(now) = sample() else { return };
-        if self.identity.valid_at(now.unix_seconds) && authority.maintain(now).is_ok() {
+        if authority.maintain(now).is_ok() {
             self.app
                 .each_open(|id, revision| authority.use_binding(id, revision));
         }
@@ -800,11 +807,8 @@ impl LocalService {
 
     /// The present time, if a code can be used now. Call it with the authority locked.
     fn may_issue(&self) -> Result<ClockSample, PairingError> {
-        let now = ClockSample::now()?;
-        if self.is_terminated()
-            || self.worker.as_ref().is_none_or(JoinHandle::is_finished)
-            || !self.state.identity.valid_at(now.unix_seconds)
-        {
+        let now = self.state.now()?;
+        if self.is_terminated() || self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
             return Err(PairingError::Unavailable);
         }
         Ok(now)
@@ -887,7 +891,10 @@ impl LocalService {
             .state
             .authority()
             .map_err(|_| crate::lan::AccessError::Unavailable)?;
-        let now = ClockSample::now().map_err(|_| crate::lan::AccessError::Unavailable)?;
+        let now = self
+            .state
+            .now()
+            .map_err(|_| crate::lan::AccessError::Unavailable)?;
         let result = authority.replace_binding(now, id, permission, acl);
         self.state
             .app
@@ -1218,7 +1225,7 @@ async fn run(
                 // No timer of its own: this one wakes anyway.
                 if now >= next_use {
                     next_use = now + state.use_interval;
-                    state.count_open_connections(ClockSample::now);
+                    state.count_open_connections(|| state.now());
                 }
             },
             _ = async { match expiry {

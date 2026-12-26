@@ -71,19 +71,17 @@ OUTCOMES = {
         'lan_address_missing', 'lan_storage_slow', 'lan_listener_failed', 'lan_port_in_use', 'lan_process_not_protected', 'lan_service_ended',
         'lan_failed', 'lan_off', 'lan_starting',
         'pairing_store_damaged', 'pairing_store_in_use', 'pairing_store_invalid_identity', 'pairing_store_other_identity', 'pairing_store_too_large',
-        'pairing_store_unavailable', 'pairing_store_unsafe_directory', 'pairing_store_unsafe_file', 'pairing_store_unsupported_version', 'pairing_stored_clock_ahead',
-        'pairing_capacity', 'pairing_clock_ahead', 'pairing_failed', 'pairing_no_place', 'pairing_now', 'not_first_setup', 'pairing_save_failed',
+        'pairing_store_unavailable', 'pairing_store_unsafe_directory', 'pairing_store_unsafe_file', 'pairing_store_unsupported_version', 'pairing_store_old_version',
+        'pairing_capacity', 'pairing_failed', 'pairing_no_place', 'pairing_now', 'not_first_setup', 'pairing_save_failed',
         'pairing_save_invalid', 'pairing_save_no_space', 'pairing_save_too_large', 'pairing_save_unknown',
-        'certificate_renewing', 'clock_behind', 'clock_not_set', 'no_private_address', 'home_networks_lost', 'home_network_unknown', 'network_card_unclear', 'no_home_network', 'restart_needed', 'save_failed', 'storage_full',
+        'no_private_address', 'home_networks_lost', 'home_network_unknown', 'network_card_unclear', 'no_home_network', 'restart_needed', 'save_failed', 'storage_full',
         'storage_slow', 'unsaved_removal', 'owner_not_confirmed', 'state_directory_not_closed', 'lan_helpers_not_protected',
         'state_directory_entered', 'state_directory_opened', 'state_directory_unclear', 'state_directory_check_slow', 'state_directory_not_ready', 'lan_sound_not_direct',
         'confirmation_unavailable', 'lan_lock_unavailable',
         'decoder_limits', 'lan_helpers_slow', 'lan_helpers_unclear', 'lan_key_unprotected',
-        'backup_file_damaged', 'backup_file_newer', 'backup_file_unknown', 'restore_key_exists', 'restore_other_begun', 'restore_pairings_present', 'restore_unfinished',
-        'backup_disk_failed', 'backup_disk_full', 'backup_disk_without_modes', 'backup_file_exists', 'backup_folder_missing',
-        'backup_folder_refused', 'backup_not_made', 'backup_pairings_not_saved', 'backup_spool_failed', 'backup_spool_not_in_memory',
-        'backup_disk_in_memory', 'backup_file_missing', 'backup_file_unreadable', 'backup_inside_state', 'restore_clock_wrong', 'restore_folder_not_empty', 'backup_not_noted',
-        'backup_pairings_damaged', 'backup_pairings_newer',
+        'restore_key_exists', 'restore_other_begun', 'restore_pairings_present', 'restore_unfinished',
+        'backup_spool_failed', 'backup_spool_not_in_memory',
+        'restore_folder_not_empty',
         'address_changed', 'identity_key_created', 'lan_service_failed', 'pairing_directory_in_use', 'pairing_save_unconfirmed',
         ), NEVER),
 }
@@ -324,7 +322,9 @@ class LocalPlayer(unittest.TestCase):
         used = set()
         source = ROOT.parents[1] / 'engine/src'
         for path in [*(source / 'local_player').rglob('*.rs'), *(source / 'guard').rglob('*.rs')]:
-            if path.name != 'tests.rs':
+            # Those of a backup are no part of the program yet: see `local_player/backup.rs`.
+            is_dormant = path.parent.name == 'backup' and path.name != 'spool.rs'
+            if path.name != 'tests.rs' and not is_dormant:
                 source = path.read_text().split('mod tests {')[0]
                 used |= set(re.findall(r'"([a-z]+(?:_[a-z0-9]+)+|busy|internal)"', source))
         # An instruction to serde, a format of ffmpeg, and what `status` found in place of a home.

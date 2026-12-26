@@ -2,7 +2,7 @@
 use super::{http::Problem, State};
 use crate::{
     audiobookshelf as abs, emby,
-    lan::{Authenticated, ClockSample, ControllerId, InvalidScope, Operation, Secret},
+    lan::{Authenticated, ControllerId, InvalidScope, Operation, Secret},
     session_control::valid_id,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -879,7 +879,7 @@ pub(super) async fn nested_children(
             .project(id, &provider, &configured.alias)
         })
         .collect();
-    let now = ClockSample::now()?;
+    let now = state.now()?;
     library.page(
         PageQuery {
             view,
@@ -958,7 +958,7 @@ async fn podcast_page(
             .project(id, &provider, &configured.alias)
         })
         .collect();
-    let now = ClockSample::now()?;
+    let now = state.now()?;
     library.page(
         PageQuery {
             view,
@@ -1206,10 +1206,7 @@ pub(super) async fn dispatch_scoped(
 ) -> Result<LibraryReply, Problem> {
     let (library, view, account, scope, after, children, at) = {
         let mut authority = state.authority()?;
-        let now = ClockSample::now()?;
-        if !state.identity.valid_at(now.unix_seconds) {
-            return Err(Problem::Unavailable);
-        }
+        let now = state.now()?;
         let user = authority.authenticate(now, bearer)?;
         let view = View::new(&user, binding.map(|(_, _, connection)| connection))?;
         if binding.is_some_and(|(controller, revision, _)| {
@@ -1301,10 +1298,7 @@ pub(super) async fn dispatch_scoped(
     .await
     .map_err(|_| Problem::Unavailable);
     let mut authority = state.authority()?;
-    let now = ClockSample::now()?;
-    if !state.identity.valid_at(now.unix_seconds) {
-        return Err(Problem::Unavailable);
-    }
+    let now = state.now()?;
     let user = authority.authenticate(now, bearer)?;
     check_view(&user, view, configured)?;
     check_deadline()?;
@@ -1332,10 +1326,7 @@ fn recheck(
     configured: &LibraryAccount,
 ) -> Result<Instant, Problem> {
     let mut authority = state.authority()?;
-    let now = ClockSample::now()?;
-    if !state.identity.valid_at(now.unix_seconds) {
-        return Err(Problem::Unavailable);
-    }
+    let now = state.now()?;
     check_view(&authority.authenticate(now, bearer)?, view, configured)?;
     Ok(now.monotonic)
 }

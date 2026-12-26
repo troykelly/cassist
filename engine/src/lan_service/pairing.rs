@@ -7,6 +7,7 @@ use super::{
     ws, Identity, LocalService, PlayerLink, State, WebName, ANSWER_TIME,
 };
 use crate::cards::Cards;
+use crate::clock::{Time, Trust};
 use crate::lan::{
     AccessReason, AccessRefused, AccessState, BrowserCode, ClockSample, CodeFrom, CodeRefused,
     ControllerId, GrantId, LanAuthority, PairedController, PairingError, PairingStore, Permission,
@@ -59,11 +60,19 @@ const KEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// free. Well inside the ten seconds that the player has to shut down.
 const STOP_WAIT: Duration = Duration::from_secs(3);
 
+/// What the thread below is woken for.
+enum Wake {
+    /// Something is due that must not wait for its next look.
+    Look,
+    Stop,
+}
+
 /// The thread that retries unsaved removals and makes the last save. It is the
 /// only one to do either, so at most one such save waits for the disk.
 /// Dropping this ends the thread without a save.
 pub(super) struct Keeper {
-    stop: mpsc::Sender<()>,
+    /// The only strong one, so that dropping it ends the thread.
+    wake: Arc<mpsc::Sender<Wake>>,
     /// Never locked. A bare receiver would keep `LocalService` from being
     /// shared between threads.
     stopped: Mutex<mpsc::Receiver<Result<(), StoreError>>>,
@@ -72,7 +81,11 @@ pub(super) struct Keeper {
 impl Keeper {
     fn start(state: &Arc<State>, interval: Duration) -> io::Result<Self> {
         let state = Arc::clone(state);
-        let (stop, stopping) = mpsc::channel();
+        let (wake, woken) = mpsc::channel();
+        let wake = Arc::new(wake);
+        if let Some(pairings) = &state.pairings {
+            let _ = pairings.keeper.set(Arc::downgrade(&wake));
+        }
         let (result, stopped) = mpsc::channel();
         thread::Builder::new()
             .name("cassist-pairing-keeper".into())
@@ -82,20 +95,20 @@ impl Keeper {
                 };
                 let store = &pairings.store;
                 loop {
-                    match stopping.recv_timeout(interval) {
+                    match woken.recv_timeout(interval) {
                         // A failure stays due, and the next pass tries again.
-                        Err(RecvTimeoutError::Timeout) => {
-                            let _ = store.maintain(&state.authority, ClockSample::now);
+                        Err(RecvTimeoutError::Timeout) | Ok(Wake::Look) => {
+                            let _ = store.maintain(&state.authority, || state.now());
                             pairings.confirm_removals(&state);
                         }
                         Err(RecvTimeoutError::Disconnected) => return,
-                        Ok(()) => break,
+                        Ok(Wake::Stop) => break,
                     }
                 }
-                let _ = result.send(store.stop(&state.authority, ClockSample::now));
+                let _ = result.send(store.stop(&state.authority, || state.now()));
             })?;
         Ok(Self {
-            stop,
+            wake,
             stopped: Mutex::new(stopped),
         })
     }
@@ -105,7 +118,7 @@ impl Keeper {
     /// `service` is how the service itself ended.
     pub(super) fn stop(self, state: &Arc<State>, service: io::Result<()>) -> io::Result<()> {
         let end = Instant::now() + STOP_WAIT;
-        let _ = self.stop.send(());
+        let _ = self.wake.send(Wake::Stop);
         let stopped = self.stopped.into_inner();
         let stopped = stopped.unwrap_or_else(PoisonError::into_inner);
         let save = match stopped.recv_timeout(STOP_WAIT) {
@@ -198,13 +211,9 @@ pub(super) struct Pairings {
     failed_pairing: Mutex<Option<RedeemError>>,
     /// Opens the directory again by its path, to check that a restart finds a save.
     reopen: std::sync::OnceLock<Box<Reopen>>,
-    /// Told while the certificate is not valid by the clock.
+    keeper: std::sync::OnceLock<Weak<mpsc::Sender<Wake>>>,
+    /// The certificate does not fit the clock, and that is believed.
     unfit: Notify,
-    /// The certificate begins later than now, although the clock can be right.
-    early: Notify,
-    /// Tests set this, as they cannot change the clock.
-    #[cfg(test)]
-    pretend_unfit: std::sync::atomic::AtomicBool,
     /// How long the thread of a pairing goes on after its result is known.
     #[cfg(test)]
     stays: Mutex<Duration>,
@@ -217,21 +226,33 @@ pub(super) fn needs_a_new_start(state: &State) -> bool {
     state.pairings.is_some() && state.authority.is_poisoned()
 }
 
-/// Called with the regular maintenance. Requests are refused while the
-/// certificate is not valid, for example if it was made while the clock was
-/// ahead. Only a new start can replace it.
+/// Called with the regular maintenance. The first date of a process has counted the time off.
+/// It is saved now, or a power cut would lose that. If the save fails, it stays due.
+pub(super) fn save_new_date(state: &State) {
+    let Some(pairings) = &state.pairings else {
+        return;
+    };
+    if state
+        .authority()
+        .is_ok_and(|mut authority| authority.take_new_date())
+    {
+        if let Some(keeper) = pairings.keeper.get().and_then(Weak::upgrade) {
+            let _ = keeper.send(Wake::Look);
+        }
+    }
+}
+
+/// Called with the regular maintenance. Nobody is refused for the dates of the certificate.
+/// This only asks for a new one, for those who look at them.
 pub(super) fn check_certificate(state: &State) {
     if let Some(pairings) = &state.pairings {
-        if !pairings.certificate_fits(state) {
-            pairings.unfit.notify_one();
-        }
-        let from = state.identity.validity().0;
-        let is_early = ClockSample::now().is_ok_and(|now| {
-            now.unix_seconds >= crate::BUILT
-                && i64::try_from(now.unix_seconds).is_ok_and(|now| now < from)
+        let (from, until) = state.identity.validity();
+        let is_unfit = state.now().is_ok_and(|now| {
+            now.trust == Trust::Believed
+                && !i64::try_from(now.unix_seconds).is_ok_and(|now| (from..=until).contains(&now))
         });
-        if is_early {
-            pairings.early.notify_one();
+        if is_unfit {
+            pairings.unfit.notify_one();
         }
     }
 }
@@ -254,17 +275,6 @@ impl Pairings {
         if let Some(reopen) = self.reopen.get().filter(|_| waits(state)) {
             let _ = self.place_of(state, reopen());
         }
-    }
-
-    fn certificate_fits(&self, state: &State) -> bool {
-        #[cfg(test)]
-        if self
-            .pretend_unfit
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return false;
-        }
-        ClockSample::now().is_ok_and(|now| state.identity.valid_at(now.unix_seconds))
     }
 
     fn note_pairing(&self, result: Result<(), RedeemError>) {
@@ -397,7 +407,7 @@ fn start_or_join(
     run(state, slot, move |state, pairings| {
         let redeemed = pairings.store.redeem(
             &state.authority,
-            ClockSample::now,
+            || state.now(),
             &save.request.grant,
             &save.request.retry_nonce,
             &save.request.introduction,
@@ -430,7 +440,6 @@ impl From<RedeemError> for Problem {
             // nonce find out.
             RedeemError::NotSaved(error) if error.left_the_old() => Self::NotSaved,
             RedeemError::NotSaved(_) => Self::Unavailable,
-            RedeemError::ClockBehind => Self::Unavailable,
         }
     }
 }
@@ -451,7 +460,7 @@ pub(super) async fn end_own(
     let slot = free_slot(&pairings.revokes);
     let started = slot.and_then(|slot| {
         run(state, slot, move |state, pairings| {
-            let saved = pairings.store.save_now(&state.authority, ClockSample::now);
+            let saved = pairings.store.save_now(&state.authority, || state.now());
             let found = match (saved, pairings.reopen.get()) {
                 (Err(error), _) => RevocationSave::NotSaved(Some(error)),
                 (Ok(()), Some(reopen)) => pairings.place_of(state, reopen()),
@@ -493,10 +502,11 @@ pub struct PairingHealth {
     /// saves by itself. If this stays above zero while `saving_for` is `None`,
     /// opening the directory again hangs, which is a storage fault too.
     pub waiting: usize,
-    /// New pairings are refused until the clock is corrected.
-    pub clock_behind: bool,
+    /// Since when the player was off, by the clock, if that was long. If the owner has put
+    /// back an old copy of the folder, devices that were removed since can be back.
+    pub was_off_since: Option<u64>,
     /// Why the last pairing failed on this side, until one succeeds, for
-    /// example a full disk, a wrong clock or no free place.
+    /// example a full disk or no free place.
     pub failed_pairing: Option<RedeemError>,
 }
 
@@ -605,6 +615,7 @@ impl LocalService {
             directory,
             player,
             Arc::default(),
+            Time::new(crate::clock::SETTLED),
             &Arc::default(),
             |_| TcpListener::bind(address),
         )
@@ -629,6 +640,7 @@ impl LocalService {
             directory,
             player,
             Arc::default(),
+            Time::new(crate::clock::SETTLED),
             &Arc::default(),
             |_| Ok(listener),
         )
@@ -650,11 +662,12 @@ impl LocalService {
         directory: OwnedFd,
         player: Option<&PlayerLink>,
         web: Arc<WebName>,
+        time: Time,
         removals: &Arc<Removals>,
         listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
-        let (identity, tls) = Identity::configure_with(address, origin, leaf, &key, web)?;
+        let (identity, tls) = Identity::configure_with(address, origin, leaf, &key, web, time)?;
         let state = open(identity, directory, given(player), removals)?;
         let pairings = state.pairings.as_ref();
         let moved_with = pairings.and_then(|pairings| pairings.store.moved_with());
@@ -675,13 +688,14 @@ impl LocalService {
         directory: OwnedFd,
         player: Option<&PlayerLink>,
         web: Arc<WebName>,
+        time: Time,
         removals: &Arc<Removals>,
         listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     ) -> Result<Self, PairingStartError> {
         let key = Zeroizing::new(key);
         let certified = everywhere.certified;
         let origin = format!("https://{certified}");
-        let (identity, tls) = Identity::configure_with(certified, &origin, leaf, &key, web)?;
+        let (identity, tls) = Identity::configure_with(certified, &origin, leaf, &key, web, time)?;
         let identity = identity.everywhere(&tls);
         identity.show(everywhere.leaves, everywhere.own)?;
         let player = given(player);
@@ -750,35 +764,13 @@ impl LocalService {
         (identity.own_address(), identity.own_validity())
     }
 
-    /// Whether the certificate is valid now. If not, every request is refused.
-    pub(crate) fn certificate_fits(&self) -> bool {
-        let pairings = self.state.pairings.as_ref();
-        pairings.is_none_or(|pairings| pairings.certificate_fits(&self.state))
-    }
-
-    /// Returns once the certificate is not valid. That can take a second to
-    /// notice. Start the service again then, with a new one for the same key.
+    /// Returns once the certificate begins later than now, or has ended, by a clock that is
+    /// believed. Browsers warn of it then. That can take a second to notice.
     pub(crate) async fn certificate_unfit(&self) {
         match &self.state.pairings {
             Some(pairings) => pairings.unfit.notified().await,
             None => std::future::pending().await,
         }
-    }
-
-    /// Returns once the certificate begins later than now: it was made while the clock
-    /// was ahead, and devices refuse it. That can take a second to notice.
-    pub(crate) async fn certificate_early(&self) {
-        match &self.state.pairings {
-            Some(pairings) => pairings.early.notified().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pretend_certificate_unfit(&self) {
-        let pairings = self.state.pairings.as_ref().unwrap();
-        let unfit = &pairings.pretend_unfit;
-        unfit.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether paired devices can use the player. Until then, give nobody a
@@ -885,14 +877,14 @@ impl LocalService {
         release
     }
 
-    /// As if the clock had been this far ahead until now.
+    /// As if the computer had slept for this long just now. It counts for a week at most.
     #[cfg(test)]
-    pub(crate) fn pretend_clock_was_ahead(&self, by: Duration) {
+    pub(crate) fn pretend_to_sleep(&self, time: Duration) {
         // Sampled under the lock, or the service might read a later time first.
         let mut authority = self.state.authority().unwrap();
-        let mut ahead = ClockSample::now().unwrap();
-        ahead.unix_seconds += by.as_secs();
-        authority.maintain(ahead).unwrap();
+        let mut now = self.state.now().unwrap();
+        now.running += time;
+        authority.maintain(now).unwrap();
     }
 
     /// Each save stops once it has begun, until the result is dropped.
@@ -919,10 +911,6 @@ impl LocalService {
     /// be read, or that the service failed and must be started again.
     pub fn pairing_health(&self) -> Result<PairingHealth, PairingError> {
         let pairings = self.pairings()?;
-        let clock_behind = pairings
-            .store
-            .clock_behind(&self.state.authority, ClockSample::now)
-            .map_err(|_| PairingError::Unavailable)?;
         let failed_pairing = *pairings
             .failed_pairing
             .lock()
@@ -937,7 +925,7 @@ impl LocalService {
             saving_for: saving_since.map(|since| since.elapsed()),
             restart_needed,
             waiting: (REDEEM_SLOTS + REVOKE_SLOTS).saturating_sub(free),
-            clock_behind,
+            was_off_since: authority.was_off_since(),
             failed_pairing,
         })
     }
@@ -957,9 +945,8 @@ impl LocalService {
         let found = self.revoke_grant(id)?;
         Ok(
             self.save_revocation(pairings, found, reopen, move |state, store| {
-                store.revoke_grant(&state.authority, ClockSample::now, id, |authority| {
-                    close_sockets(state, authority);
-                })
+                let close = |authority: &LanAuthority| close_sockets(state, authority);
+                store.revoke_grant(&state.authority, || state.now(), id, close)
             }),
         )
     }
@@ -974,9 +961,8 @@ impl LocalService {
         let found = self.revoke_controller(id)?;
         Ok(
             self.save_revocation(pairings, found, reopen, move |state, store| {
-                store.revoke_controller(&state.authority, ClockSample::now, id, |authority| {
-                    close_sockets(state, authority);
-                })
+                let close = |authority: &LanAuthority| close_sockets(state, authority);
+                store.revoke_controller(&state.authority, || state.now(), id, close)
             }),
         )
     }
@@ -994,7 +980,7 @@ impl LocalService {
             self.save_revocation(pairings, false, reopen, move |state, store| {
                 Ok(Revocation {
                     found: false,
-                    saved: store.save_now(&state.authority, ClockSample::now),
+                    saved: store.save_now(&state.authority, || state.now()),
                 })
             }),
         )
@@ -1089,7 +1075,7 @@ fn open_at(
     if decoded.ok() != Some(pin.len()) {
         return Err(io::Error::other("invalid local identity pin").into());
     }
-    let now = ClockSample::now()?;
+    let now = identity.now()?;
     let (authority, store) = PairingStore::open_after(directory, origin, pin, now, removals)?;
     // One instance for the store, sessions and clients alike.
     let instance = store.instance();
@@ -1101,10 +1087,8 @@ fn open_at(
         saves: Mutex::default(),
         failed_pairing: Mutex::default(),
         reopen: std::sync::OnceLock::new(),
+        keeper: std::sync::OnceLock::new(),
         unfit: Notify::new(),
-        early: Notify::new(),
-        #[cfg(test)]
-        pretend_unfit: false.into(),
         #[cfg(test)]
         stays: Mutex::default(),
     });
