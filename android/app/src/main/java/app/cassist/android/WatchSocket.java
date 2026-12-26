@@ -321,8 +321,7 @@ final class WatchSocket implements AutoCloseable {
         String noAccess = null;
         if (code == 503 && "/problems/no_access_now".equals(problem.get("type"))) {
             title = "No access now";
-            WatchJson.fields(problem, "type", "title", "status", "noAccess");
-            noAccess = WatchJson.string(problem.get("noAccess"), "(?s).+"); // An open word.
+            noAccess = WatchJson.string(problem.get("noAccess"), "(?s).+"); // An open word, and a later engine may say more.
         } else WatchJson.fields(problem, "type", "title", "status");
         WatchJson.number(problem.get("status"), code, code);
         if (!title.equals(problem.get("title"))

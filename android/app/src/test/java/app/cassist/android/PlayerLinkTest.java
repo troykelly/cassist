@@ -571,7 +571,9 @@ public final class PlayerLinkTest {
     /** The exact bytes that the engine sends, shared with all clients. */
     @Test public void noAccessForNowIsAnOrdinary503() throws Exception {
         var engine = new Engine(valid);
-        Object all = WatchJson.parse(new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("../../api/app-wire/no-access-now.example.json")), StandardCharsets.UTF_8)).get("response");
+        var examples = WatchJson.parse(new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("../../api/app-wire/no-access-now.example.json")), StandardCharsets.UTF_8));
+        Object all = examples.get("response");
+        answer(engine, (String) examples.get("later"), Refusal.UNAVAILABLE, 60_000);
         answer(engine, (String) all, Refusal.UNAVAILABLE, 60_000);
         answer(engine, changed(all, "limit_unknown", "any_word_said"), Refusal.UNAVAILABLE, 60_000);
         for (String[] change : new String[][]{{"\"noAccess\"", "\"noaccess\""}, {"\"limit_unknown\"", "123456789012345"}, {"No access now", "No access yet"},
