@@ -493,11 +493,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     add them."
   - `settingsKept`, only if something is wrong: `newer_format`, `damaged_on_trial` or
     `not_reachable`. **The engine then works from memory, and settings are lost at its next start.**
-    What exists goes on: `stop`, `pause`, volumes, and `play` on the routes that are there. Nothing
-    new gets an id meanwhile, because none may ever be given twice. So whatever would make an input,
-    a bus, a group or a route is refused with `settings_not_kept`, also a `playHere` that needs one,
-    and so is what section 13 changes. Every client says so as long as it lasts; it can come and go
-    while the engine runs.
+    Music, volumes and routes go on, new routes too. Whatever would make a new player, bus or group
+    is refused with `settings_not_kept`, also a `playHere` that needs a new player, and so is what
+    section 13 changes. Every client says so as long as it lasts; it can come and go while the
+    engine runs.
 - **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
   more}`. A new one begins with an empty list. The first message without `more` comes when
   everything was sent that existed at its beginning; from then on, both ends of every route are
