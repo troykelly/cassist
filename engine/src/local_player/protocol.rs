@@ -5,6 +5,7 @@ use super::{
     audio::{Percent, Repeat},
     library::Listing,
 };
+use crate::lan::{Claim, Permission};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{DirBuilder, File, OpenOptions, Permissions},
@@ -17,11 +18,11 @@ use zeroize::Zeroizing;
 /// Largest request, including its newline.
 pub(super) const MAX_REQUEST: usize = 4_096;
 /// Largest response a client accepts. A full listing stays below this.
-pub(super) const MAX_RESPONSE: u64 = 1 << 20;
+pub(crate) const MAX_RESPONSE: u64 = 1 << 20;
 /// Limit for reading a request, and separately for writing its response.
 pub(super) const IO_LIMIT: Duration = Duration::from_secs(2);
 /// Limit for carrying out one command.
-pub(super) const COMMAND_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const COMMAND_LIMIT: Duration = Duration::from_secs(10);
 pub(super) const SOCKET: &str = "player.sock";
 
 #[derive(Deserialize, Serialize)]
@@ -31,7 +32,7 @@ pub(super) const SOCKET: &str = "player.sock";
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-pub(super) enum Request {
+pub(crate) enum Request {
     // Braces make serde refuse unknown fields here too.
     List {
         path: Option<String>,
@@ -62,7 +63,15 @@ pub(super) enum Request {
     },
     /// Asks for a one-time code that pairs one device over the network.
     Pair {
-        view_only: bool,
+        right: Permission,
+    },
+    /// The same for one browser. Its code is short, as a person types it.
+    #[serde(rename = "pairbrowser")]
+    PairBrowser {
+        right: Permission,
+        /// Only if no device was ever paired here. The player checks that in the step
+        /// that makes the code.
+        first_only: bool,
     },
     Paired {},
     /// `pairing` is a number of up to 10 digits, or a whole grant ID.
@@ -81,20 +90,20 @@ pub(super) enum Request {
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Response {
+pub(crate) struct Response {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) error: Option<String>,
+    pub(crate) error: Option<String>,
     /// Only with `lan_failed`: the category of what went wrong.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) reason: Option<String>,
+    pub(crate) reason: Option<String>,
     /// Only for `pair`, `paired` and `unpair`: older clients refuse it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) lan: Option<LanAnswer>,
+    pub(crate) lan: Option<LanAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) status: Option<StatusReport>,
+    pub(crate) status: Option<StatusReport>,
     /// For `play`, holds no entries: it only reports what a queue left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) listing: Option<Listing>,
+    pub(crate) listing: Option<Listing>,
 }
 
 /// The answer to `pair`, `paired` or `unpair`, under the name of that command.
@@ -105,7 +114,7 @@ pub(super) struct Response {
     rename_all_fields = "camelCase",
     deny_unknown_fields
 )]
-pub(super) enum LanAnswer {
+pub(crate) enum LanAnswer {
     Pair {
         /// `https://ADDRESS:PORT`, exactly as the code holds it.
         address: String,
@@ -114,6 +123,19 @@ pub(super) enum LanAnswer {
         /// The player made a new key, so every device must be paired again.
         new_key: bool,
         clock_warning: bool,
+    },
+    #[serde(rename = "pairbrowser")]
+    PairBrowser {
+        /// Where the browser has to go, as `https://ADDRESS:PORT`.
+        address: String,
+        code: PairCode,
+        expires_in_seconds: u64,
+        /// Of the certificate, as browsers show it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        /// Every place is taken, so only a browser that is paired already can use it.
+        #[serde(default)]
+        full: bool,
     },
     Paired {
         /// Newest first.
@@ -136,20 +158,25 @@ pub(super) enum LanAnswer {
 /// Times are in Unix seconds, by the clock of the player.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct PairingEntry {
-    pub(super) number: u32,
-    /// Whether it may control the player, or only view it.
-    pub(super) control: bool,
-    pub(super) paired_at: u64,
-    pub(super) expires_at: u64,
+pub(crate) struct PairingEntry {
+    pub(crate) number: u32,
+    pub(crate) right: Permission,
+    /// What the device calls itself. Only to show, and already safe for that.
+    pub(crate) name: String,
+    /// What it says it is. Nobody checked that.
+    pub(crate) claims: Option<Claim>,
+    /// Whether it was ever used since it was paired.
+    pub(crate) used: bool,
+    pub(crate) paired_at: u64,
+    pub(crate) expires_at: u64,
     /// Paired with the code that was issued last.
-    pub(super) latest_code: bool,
+    pub(crate) latest_code: bool,
 }
 
 /// Whether a removal will survive a restart.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RemovalSave {
+pub(crate) enum RemovalSave {
     /// Also if the pairing was gone already and everything was saved again.
     Saved,
     NotSaved,
@@ -163,20 +190,20 @@ pub(super) enum RemovalSave {
 }
 
 /// A pairing code: a secret until it is used or expires. Wiped when dropped.
-pub(super) struct PairCode(Zeroizing<String>);
+pub(crate) struct PairCode(Zeroizing<String>);
 
 impl PairCode {
     /// Longest accepted code. A real one has about 220 characters.
     const MAX: usize = 1_024;
 
     /// Takes unpadded base64url only, so printing it cannot control a terminal.
-    pub(super) fn new(code: Zeroizing<String>) -> Option<Self> {
+    pub(crate) fn new(code: Zeroizing<String>) -> Option<Self> {
         let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
         ((1..=Self::MAX).contains(&code.len()) && code.bytes().all(plain)).then_some(Self(code))
     }
 
     /// Only for the one place that prints it.
-    pub(super) fn reveal(&self) -> &str {
+    pub(crate) fn reveal(&self) -> &str {
         &self.0
     }
 }
@@ -199,7 +226,7 @@ impl<'de> Deserialize<'de> for PairCode {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct StatusReport {
+pub(crate) struct StatusReport {
     pub(super) state: String,
     pub(super) track: Option<String>,
     pub(super) rendered_position_ms: u64,
@@ -239,12 +266,22 @@ pub(super) struct StatusReport {
     /// Absent at 100, because an older client refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) volume: Option<Percent>,
+    /// Present, and true, if somebody may have set a volume that the player does not know,
+    /// until somebody sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) volume_unread: Option<bool>,
     /// Absent if off, for the same reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) repeat: Option<Repeat>,
     /// The same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) shuffle: Option<bool>,
+    /// Present, and `unavailable`, if the folder after `--source-cache` cannot be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_cache: Option<String>,
+    /// Only if the service for books is not asked, and why: `source_user_refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<String>,
     /// Present only if the player was started with network control, because an
     /// older client refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,35 +291,49 @@ pub(super) struct StatusReport {
 /// Whether paired devices can reach the player. Holds no secret.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct LanReport {
+pub(crate) struct LanReport {
     /// `starting`, `running` or `failed`. `off` only if a key may be in reach of helpers
     /// although `--state` was given.
-    pub(super) state: String,
-    /// Only with `failed` and `off`: the category, as with `lan_failed`.
+    pub(crate) state: String,
+    /// With `failed` and `off`: the category, as with `lan_failed`. With `running` only
+    /// `home_network_unknown` and `no_home_network`: then no other device gets in,
+    /// `no_private_address`: then no new one can be paired, or
+    /// `network_card_unclear`: then none does over `cards`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) reason: Option<String>,
+    pub(crate) reason: Option<String>,
     /// Only with `state_directory_unclear`: the program that is in the way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) program: Option<String>,
+    pub(crate) program: Option<String>,
     /// `https://ADDRESS:PORT`, if it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) address: Option<String>,
+    pub(crate) address: Option<String>,
     /// The SHA-256 of the player's own certificate, as browsers show it. Only with
     /// `running`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) fingerprint: Option<String>,
+    pub(crate) fingerprint: Option<String>,
     /// Absent if the player could not look in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) last_backup: Option<LastBackup>,
+    pub(crate) last_backup: Option<LastBackup>,
+    /// The names of network cards of which nobody can tell whether all behind them are at home.
+    /// No other device gets in over them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cards: Vec<String>,
+    /// Those of them that are a bridge, bond or team, each with the port that keeps it closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) closed: Vec<(String, String)>,
+    /// Only with `no_home_network`: what the player found instead, as `virtual`, `tunnel`,
+    /// `mobile` and `public_address`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) saw: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct LastBackup {
+pub(crate) struct LastBackup {
     /// In Unix seconds. Null if the player knows of none.
-    pub(super) time: Option<u64>,
+    pub(crate) time: Option<u64>,
     /// A device was paired or removed since, or a pairing has ended.
-    pub(super) pairings_changed: bool,
+    pub(crate) pairings_changed: bool,
 }
 
 /// Keeps null apart from an absent field.
@@ -298,7 +349,7 @@ pub(super) struct Skipped {
 }
 
 /// Finds the private socket directory, creating it only for the server.
-pub(super) fn socket_directory(create: bool) -> Result<PathBuf, &'static str> {
+pub(crate) fn socket_directory(create: bool) -> Result<PathBuf, &'static str> {
     const REFUSED: &str = "runtime_directory_refused";
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -352,7 +403,7 @@ fn open_directory(path: &Path) -> std::io::Result<File> {
 
 /// Reads this process's effective UID from the kernel's credentials for a
 /// socket pair, exactly as the peer check does.
-pub(super) fn current_user() -> Result<u32, &'static str> {
+pub(crate) fn current_user() -> Result<u32, &'static str> {
     let read = || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()

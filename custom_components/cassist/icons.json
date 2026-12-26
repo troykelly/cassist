@@ -6,9 +6,6 @@
       }
     },
     "sensor": {
-      "approval_ends": {
-        "default": "mdi:calendar-clock"
-      },
       "status": {
         "default": "mdi:alert-circle-outline",
         "state": {

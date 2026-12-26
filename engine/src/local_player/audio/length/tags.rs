@@ -62,6 +62,57 @@ impl Tags {
     }
 }
 
+/// What a music server says of the item that a file belongs to. Untrusted, too.
+#[derive(Clone)]
+pub(in crate::local_player) struct Origin {
+    pub(in crate::local_player) title: String,
+    /// Of a podcast. Otherwise it is a book.
+    pub(in crate::local_player) is_episode: bool,
+    /// The name of the file, unless it is the only one.
+    pub(in crate::local_player) part: Option<String>,
+}
+
+impl Origin {
+    /// Many clients show nothing but the title, so that of a book has to be in there.
+    pub(in crate::local_player::audio) fn complete(&self, mut tags: Tags) -> Tags {
+        const BETWEEN: &str = ": ";
+        const CUT: &str = "\u{2026}";
+        let Some(book) = usable(&self.title) else {
+            return tags;
+        };
+        if self.is_episode {
+            tags.title = Some(book);
+            return tags;
+        }
+        let part = self.part.as_deref();
+        // Many books have their own title in every file, which tells none apart.
+        let own = tags.title.take().filter(|title| *title != book);
+        let part = part.and_then(|name| own.or_else(|| usable(name)));
+        let names_it = |part: &str| {
+            let rest = part.strip_prefix(book.as_str());
+            rest.is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+        };
+        tags.title = Some(match part {
+            None => book.clone(),
+            Some(part) if names_it(&part) => part,
+            Some(part) => {
+                let room = MAX_VALUE.saturating_sub(BETWEEN.len() + part.len());
+                if book.len() <= room {
+                    format!("{book}{BETWEEN}{part}")
+                } else {
+                    let start = &book[..book.floor_char_boundary(room.saturating_sub(CUT.len()))];
+                    match start.trim_end() {
+                        "" => part,
+                        start => format!("{start}{CUT}{BETWEEN}{part}"),
+                    }
+                }
+            }
+        });
+        tags.album = Some(book);
+        tags
+    }
+}
+
 fn usable(text: &str) -> Option<String> {
     let hidden = |character: char| {
         character.is_control()

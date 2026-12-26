@@ -21,7 +21,6 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
-APPROVAL_ENDING = "approval_ending"
 NOT_CONFIRMED = "not_confirmed"
 UPDATE_NEEDED = "update_needed"
 NO_CONNECTION = "no_connection"

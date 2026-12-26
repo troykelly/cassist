@@ -1,0 +1,12 @@
+Package: cassist
+Version: {version}
+Architecture: {architecture}
+Maintainer: Aperim Pty Ltd <hello@aperim.com>
+Installed-Size: {size}
+Depends: ca-certificates, ffmpeg, libc6 (>= 2.36), libgcc-s1, systemd (>= 257)
+Section: sound
+Priority: optional
+Homepage: https://github.com/troykelly/cassist
+Description: audio router for the home, for speakers in sync
+ Cassist plays any input on any number of outputs, in sync: speakers,
+ streams and other programs. It is set up in the browser.

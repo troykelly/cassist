@@ -14,10 +14,6 @@ import android.view.WindowManager;
 import android.view.accessibility.AccessibilityManager;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
-import java.time.Instant;
-import java.time.ZoneId;
-import java.time.format.DateTimeFormatter;
-import java.time.format.FormatStyle;
 
 /** The window of the app. It chooses the screen; {@link Home} holds the state. */
 public class MainActivity extends Activity {
@@ -147,7 +143,6 @@ public class MainActivity extends Activity {
         int title = 0, text = 0;
         boolean again = false, renew = false;
         if (!home.retrying()) switch (view.access()) {
-            case EXPIRED -> { title = R.string.expired_title; text = R.string.expired_text; renew = true; }
             case REMOVED -> { title = R.string.removed_title; text = R.string.removed_text; renew = true; }
             case NOT_CONFIRMED -> { title = R.string.not_confirmed_title; text = R.string.not_confirmed_text; again = true; }
             case UPDATE_NEEDED -> { title = R.string.update_title; text = R.string.update_text; again = true; }
@@ -184,11 +179,9 @@ public class MainActivity extends Activity {
     }
 
     void options(PairingFile.Pairing pairing) {
-        String ends = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).format(
-                Instant.ofEpochSecond(Math.min(pairing.expiresAtUnixSeconds(), 253_402_300_799L)).atZone(ZoneId.systemDefault()));
         if (!fresh("options", R.layout.message, R.string.options_title)) return;
         screen = new MessageScreen(findViewById(android.R.id.content), R.string.options_title,
-                getString(R.string.options_text, pairing.origin(), ends))
+                getString(R.string.options_text, pairing.origin()))
                 .primary(R.string.back_to_player, home::back)
                 .other(R.string.pair_again, () -> home.go(Home.Page.PAIR))
                 .other(R.string.remove, () -> home.go(Home.Page.REMOVE));

@@ -159,7 +159,7 @@ async fn run(listener: impl Accept, site: Arc<Site>, mut stop: oneshot::Receiver
                 let accepted = Instant::now();
                 admissions.record(accepted);
                 let mut socket = match incoming {
-                    Ok(socket) => socket,
+                    Ok((socket, _)) => socket,
                     Err(error) => match Failure::of(&error) {
                         Failure::Connection => continue,
                         Failure::Resources => {

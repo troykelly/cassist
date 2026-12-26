@@ -964,7 +964,15 @@
         "required": ["grant", "retryNonce"],
         "properties": {
           "grant": {"$ref": "#/components/schemas/Secret"},
-          "retryNonce": {"$ref": "#/components/schemas/Secret"}
+          "retryNonce": {"$ref": "#/components/schemas/Secret"},
+          "name": {
+            "type": "string",
+            "description": "What the client calls itself, only to show to the owner. The engine takes out control and text-direction characters and cuts it to 128 bytes; no text makes a pairing fail. An older engine answers 400 to this field, without using up the grant."
+          },
+          "claims": {
+            "type": "string",
+            "description": "What the client says it is: app, home_assistant, browser, agent, script or other. Any other text counts as other. Only a claim: no right depends on it. An older engine answers 400 to this field, without using up the grant."
+          }
         }
       },
       "PairingResponse": {
@@ -977,6 +985,7 @@
           "accessToken": {"$ref": "#/components/schemas/Secret"},
           "tokenType": {"type": "string", "enum": ["Bearer"]},
           "permission": {"$ref": "#/components/schemas/Permission"},
+          "right": {"type": "string", "description": "Only there with the value setup, if the client may also change the setup. Then permission is control. Ignore any other value."},
           "expiresAtUnixSeconds": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
         }
       },
@@ -1002,6 +1011,7 @@
         "properties": {
           "engineInstance": {"$ref": "#/components/schemas/Id"},
           "permission": {"$ref": "#/components/schemas/Permission"},
+          "right": {"type": "string", "description": "Only there with the value setup, if the client may also change the setup. Then permission is control. Ignore any other value."},
           "features": {
             "type": "object",
             "additionalProperties": {"$ref": "#/components/schemas/FeatureState"},

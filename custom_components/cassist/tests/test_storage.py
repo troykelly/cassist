@@ -697,7 +697,7 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
                 await file.end_attempt(await file.begin_attempt(None))
                 self.path.unlink()
 
-    async def test_newer_file_is_kept_for_thirty_days_of_running(self):
+    async def test_newer_file_is_kept_for_ninety_days_of_running(self):
         content = self.content(version=2)
         self.put(content)
         day = 86400
@@ -712,13 +712,13 @@ class StorageTest(unittest.IsolatedAsyncioTestCase):
             await self.file.told(name)
             clock.time.return_value = 4_000_000_000  # a wrong clock proves nothing
             self.assertEqual((await self.file.recover()).again_in, 6 * 3600)
-            for days in (10, 19):  # each step counts once
+            for days in (10, 79):  # each step counts once
                 clock.monotonic.return_value += days * day
                 await self.file.recover()
             clock.monotonic.return_value = 7.0  # after a restart it starts anew
             again = self.restarted()
             await again.recover()
-            self.assertEqual(self.disk()["aside"][name]["age"], 29 * day)
+            self.assertEqual(self.disk()["aside"][name]["age"], 89 * day)
             clock.monotonic.return_value += day - 100
             self.assertEqual((await again.recover()).again_in, 100)
             self.assertTrue(kept.exists())

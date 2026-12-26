@@ -26,7 +26,9 @@ def fetch(url, path, size, digest, redirect=False):
     # The GitHub release asset redirects to its HTTPS download CDN. Digests
     # were independently matched to the identical existing repository pin.
     command = ["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--proto", "=https",
-               "--proto-redir", "=https", "--max-filesize", str(size), "--max-time", "40"]
+               "--proto-redir", "=https", "--max-filesize", str(size), "--max-time", "40",
+               # A short outage of the server is not our fault. The digest is checked afterwards.
+               "--retry", "5", "--retry-all-errors", "--retry-max-time", "90"]
     if redirect:
         command.extend(("--location", "--max-redirs", "3"))
     subprocess.run([*command, "--output", str(path), url], check=True)

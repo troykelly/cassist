@@ -71,11 +71,9 @@
     <string name="remove_title">Remove this player?</string>
     <string name="remove_text">This phone forgets the player. The music does not stop. The pairing stays on the player until you remove it there:\ncassist-engine player paired\ncassist-engine player unpair ID</string>
     <string name="options_title">Player settings</string>
-    <string name="options_text">Address: %1$s\nThe approval ends on %2$s. To go on after that, pair again.</string>
-    <string name="expired_title">Approval has ended</string>
-    <string name="expired_text">The approval for this phone has ended. The music does not stop. To use the player again, pair with a new code.</string>
-    <string name="removed_title">Access no longer works</string>
-    <string name="removed_text">The player no longer accepts this phone. The pairing may have been removed or reset. To use the player again, pair with a new code.</string>
+    <string name="options_text">Address: %1$s\nThis phone\'s approval ends 90 days after its last use.</string>
+    <string name="removed_title">Cassist no longer knows this phone</string>
+    <string name="removed_text">The approval may have been removed or reset, or this phone did not use Cassist for 90 days. The music does not stop. To use Cassist again, pair with a new code.</string>
     <string name="not_confirmed_title">Cannot confirm your player</string>
     <string name="not_confirmed_text">The device at the saved address did not prove that it is your player. Nothing was sent to it. Check the date and time on both devices. If the player has a new address, pair again.</string>
     <string name="update_title">Versions do not match</string>

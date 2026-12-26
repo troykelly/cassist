@@ -15,10 +15,12 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 from urllib.request import HTTPRedirectHandler, build_opener
 from zipfile import ZipFile
 
 
+PAUSES = (2, 5, 10, 20, 30)  # seconds; so a short outage of the server fails no run
 SDIST = "mock-open-1.4.0"
 MODULES = {
     "mock_open/__init__.py": "8a024030d9e5c9f83ce32fb17ca5b34baaf12b46a7c1648cbeccba82e36c8fb9",
@@ -63,8 +65,19 @@ class NoRedirect(HTTPRedirectHandler):
 def fetch(url, size, expected):
     # Each caller supplies one independently reviewed HTTPS origin and exact
     # byte count and digest. No redirects, credentials or arbitrary URL input.
-    with build_opener(NoRedirect()).open(url, timeout=20) as response:
-        data = response.read(size + 1)
+    for pause in (*PAUSES, None):
+        try:
+            with build_opener(NoRedirect()).open(url, timeout=20) as response:
+                data = response.read(size + 1)
+            if len(data) < size:  # the server hung up half way; Python does not say so
+                raise ConnectionError
+            break
+        except OSError as error:  # also a refusal by HTTP and a timeout
+            # What the server says for good does not get better by asking again.
+            if pause is None or getattr(error, "code", 503) not in (408, 425, 429, 500, 502, 503, 504):
+                raise
+            print(f"Download failed ({type(error).__name__}), next try in {pause} s: {url}", file=sys.stderr, flush=True)
+            time.sleep(pause)
     require(len(data) == size and digest(data) == expected)
     return data
 

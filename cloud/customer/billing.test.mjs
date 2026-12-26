@@ -3,10 +3,14 @@ import assert from 'node:assert/strict';
 import {createHmac} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
-import {billingMessage,billingSchema,createBilling,createStripeWebhook} from './billing.mjs';
+import {billingMessage,billingSchema,createBilling as make,createStripeWebhook} from './billing.mjs';
+import {billingPage,endPage} from './pages.mjs';
 import {createStripeEventVerifier} from './stripe-event.mjs';
 
+// Draws a page from each view, see draw.
+const createBilling=config=>{const billing=make(config);return Object.freeze({...billing,view(login) {const view=billing.view(login);draw(view);return view;}});};
 const start=1_800_000_000_000, minute=60_000, hour=60*minute, day=24*hour, origin='https://portal.invalid';
+// What a sign-in gives. The customer's own account is random and never the same as this.
 const account='A'.repeat(43), other='B'.repeat(43);
 const prices={month:['price_month','price_month_old'],year:'price_year'};
 // Nothing was ever paid on this one.
@@ -20,7 +24,7 @@ function setup(t,options={}) {
   let ms=start,serial=0,seconds=0;
   const s={calls:[],customers:new Map(),sessions:new Map(),subscriptions:[],charges:new Map(),keys:new Map(),problems:[],
     down:false,before:null,after:null,change:null,fail:null,
-    move(value){ms+=value;},ms:()=>ms,row:(who=account)=>db.prepare('SELECT * FROM billing WHERE account=?').get(who),
+    move(value){ms+=value;},ms:()=>ms,row:(who=account)=>db.prepare('SELECT * FROM billing WHERE login=?').get(who),
     count:path=>s.calls.filter(x=>x===path).length,
     open:()=>[...s.sessions.values()].filter(x=>x.status==='open').length,
     subscribe(who=account,plan='month',values={}) {
@@ -48,8 +52,9 @@ function setup(t,options={}) {
   function answer(method,path,query,form,key) {
     const [kind,name,action]=path.split('/');
     if (method==='POST' && path==='customers') {
-      const who=form.get('metadata[account]');only(form,{'metadata[account]':who});assert.match(who,/^[A-Za-z0-9_-]{43}$/);
-      const value={object:'customer',id:`cus_${++serial}`,livemode:false};s.customers.set(value.id,{who,value});return value;
+      const who=form.get('metadata[login]'), mine=form.get('metadata[account]');only(form,{'metadata[account]':mine,'metadata[login]':who,'metadata[login_version]':'1'});assert.match(who,/^[A-Za-z0-9_-]{43}$/);assert.match(mine,/^a_[A-Za-z0-9_-]{22}$/);
+      assert.equal(s.row(who).account,mine,'stored before Stripe hears of him');
+      const value={object:'customer',id:`cus_${++serial}`,livemode:false,metadata:{account:mine,login:who,login_version:'1'}};s.customers.set(value.id,{who,value});return value;
     }
     if (method==='GET' && kind==='customers') return s.customers.get(name).value;
     if (method==='GET' && path==='subscriptions') {
@@ -61,6 +66,21 @@ function setup(t,options={}) {
           lines:kept?.lines??s.lines(x),...newest}});
       })};
     }
+    if (method==='GET' && path==='invoices' && query.get('status')==='open') {
+      const subscription=query.get('subscription');only(query,{subscription,status:'open',limit:'100'});
+      const {latest_invoice:bill}=s.subscriptions.find(x=>x.id===subscription);
+      return {object:'list',has_more:false,data:bill?.status==='open'?[{amount_paid:0,...bill}]:[]};
+    }
+    if (method==='POST' && kind==='invoices' && action==='void') {
+      const item=s.subscriptions.find(x=>x.latest_invoice?.id===name);
+      if (item.latest_invoice.status!=='open') return 400;
+      item.latest_invoice.status='void';if (['past_due','unpaid'].includes(item.status)) item.status='active'; // As Stripe does.
+      return {object:'invoice',id:name,livemode:false,status:'void'};
+    }
+    if (method==='GET' && path==='invoice_payments' && query.get('expand[]')==='data.payment.payment_intent') {
+      const invoice=query.get('invoice');only(query,{invoice,limit:'100','expand[]':'data.payment.payment_intent'});
+      return {object:'list',has_more:false,data:[{object:'invoice_payment',livemode:false,invoice,payment:{payment_intent:{status:s.paying??'requires_payment_method'}}}]};
+    }
     if (method==='DELETE' && kind==='subscriptions') {
       const item=s.subscriptions.find(x=>x.id===name);
       if (item.status==='canceled') return 404;
@@ -70,7 +90,7 @@ function setup(t,options={}) {
       const price=form.get('line_items[0][price]'), customer=form.get('customer');
       only(form,{mode:'subscription',customer,'line_items[0][price]':price,'line_items[0][quantity]':'1',success_url:origin+'/billing',cancel_url:origin+'/billing'});
       assert.equal(s.customers.get(customer).value.deleted,undefined);
-      const value={object:'checkout.session',id:`cs_test_${++serial}`,customer,status:'open',livemode:false,price,url:`https://checkout.stripe.com/c/${serial}`};
+      const value={object:'checkout.session',id:`cs_test_${++serial}`,customer,status:'open',livemode:false,created:ms/1000,price,url:`https://checkout.stripe.com/c/${serial}`};
       s.sessions.set(value.id,value);return value;
     }
     if (kind==='checkout') {
@@ -139,10 +159,20 @@ function setup(t,options={}) {
   s.billing=createBilling(s.config);
   s.hint=(who=account)=>({mode:'sandbox',eventId:'evt_1',kind:'invoice.paid',customerId:s.row(who).customer,subscriptionId:'sub_x'});
   s.event=who=>s.billing.event(s.hint(who));
-  s.access=who=>s.billing.access(who??account);
+  s.access=(who=account)=>s.billing.access(s.billing.account(who));
   s.state=()=>s.billing.view(account).state;
   s.buyPaid=async(plan='month',values)=>{await s.billing.buy(account,plan==='old'?'month':plan);const item=s.subscribe(account,plan,values);await s.event();return item;};
   return s;
+}
+
+// Every view that these tests ever get must make a page, also after a failure.
+const drawn=new Set();
+function draw(view) {
+  const key=JSON.stringify([view.state,view.plan,!!view.failed,view.twice,view.end,!!view.other]);
+  if (drawn.has(key)) return;
+  drawn.add(key);
+  for (const [error,plan] of [[null,null],[{code:'unavailable'},null],[{code:'unavailable'},'year']]) assert.match(billingPage(view,'M'.repeat(43),error,plan),/<\/html>\n$/);
+  if (view.end) assert.match(endPage(view.end,'M'.repeat(43)),/<\/html>\n$/);
 }
 
 test('buying: only what Stripe confirms gives access, and the right price is sold',async t=>{
@@ -299,12 +329,12 @@ test('of several subscriptions the paid one of ours counts, the longest first, a
   const foreign=more({status:'past_due',latest_invoice:unpaidInvoice()}), ended=more({status:'canceled'},'year');
   for (const order of [[item,foreign,ended],[ended,foreign,item],[foreign,item,ended]]) {
     s.subscriptions.splice(0,9,...order);await s.event();
-    assert.deepEqual(s.billing.view(account),{state:'active',plan:'month',until:start+30*day,twice:true});
+    assert.deepEqual(s.billing.view(account),{state:'active',plan:'month',until:start+30*day,twice:'owed',end:'month'});
   }
   foreign.status='incomplete';
   for (const order of [[ended,foreign],[foreign,ended]]) {s.subscriptions.splice(0,9,...order);await s.event();assert.equal(s.state(),'confirming');}
   foreign.status='unpaid';
-  for (const order of [[ended,foreign],[foreign,ended]]) {s.subscriptions.splice(0,9,...order);await s.event();assert.deepEqual(s.billing.view(account),{state:'unpaid'});}
+  for (const order of [[ended,foreign],[foreign,ended]]) {s.subscriptions.splice(0,9,...order);await s.event();assert.deepEqual(s.billing.view(account),{state:'unpaid',end:'month'});}
   ended.status='active';foreign.status='active';foreign.latest_invoice.status='paid';
   for (const order of [[ended,foreign],[foreign,ended]]) {s.subscriptions.splice(0,9,...order);await s.event();assert.equal(s.billing.view(account).until,start+365*day);}
 });
@@ -478,7 +508,7 @@ test('a full refund of a finished period changes nothing; a dispute about it end
   // Bought twice: giving back the extra one ends that one only, whichever it is.
   for (const extra of ['month','year']) {
     const x=setup(t), keep=await x.buyPaid(extra==='month'?'year':'month'), twice=x.subscribe(account,extra);
-    const paidTwice=x.charge(twice,{refunded:true});await x.event();assert.equal(x.billing.view(account).twice,true);
+    const paidTwice=x.charge(twice,{refunded:true});await x.event();assert.equal(x.billing.view(account).twice,'renew');
     assert.equal(await event(x,paidTwice),true,extra);assert.equal(twice.status,'canceled');assert.equal(keep.status,'active');
     assert.equal(await x.access(),true);assert.equal(x.billing.view(account).twice,undefined);
   }
@@ -550,7 +580,7 @@ test('a declined change of plan leaves the paid time alone; a declined renewal e
     assert.equal(s.billing.view(account).failed,undefined);
     // The renewal is declined: nothing is paid for the new month.
     const u=setup(t), month=await u.buyPaid();u.move(30*day);u.renew(month,{status:'open'});month.status=status;await u.event();
-    assert.equal(await u.access(),true);assert.deepEqual(u.billing.view(account),{state:'renewing',plan:'month',until:start+30*day,failed:true});
+    assert.equal(await u.access(),true);assert.deepEqual(u.billing.view(account),{state:'renewing',plan:'month',until:start+30*day,failed:true,end:'month'});
     u.move(2*hour);assert.equal(await u.access(),false);assert.equal(u.state(),'unpaid');
     // Money back counts here as well.
     const w=setup(t), kept=await w.buyPaid('year'), first=w.charge(kept,{refunded:true});kept.status=status;
@@ -646,6 +676,149 @@ test('a button, a purchase and a check never take the answer of a question that 
   const w=setup(t);await w.billing.buy(account,'month');await w.access();w.move(-6*hour);w.subscribe();assert.equal(await w.access(),true);
 });
 
+test('one customer, one account: also with two tabs, a crash or a lost answer',async t=>{
+  const s=setup(t);await Promise.allSettled([s.billing.buy(account,'month'),s.billing.buy(account,'year')]);
+  assert.equal(s.customers.size,1);assert.equal(s.config.all('SELECT count(*) AS n FROM billing')[0].n,1);
+  const x=setup(t);x.after=path=>{if (path==='customers') throw Error('lost answer');};
+  await assert.rejects(x.billing.buy(account,'month'));const mine=x.billing.account(account);assert.match(mine,/^a_/);assert.equal(x.customers.size,1);
+  x.after=null;x.billing=createBilling(x.config); // as after a crash
+  await x.billing.buy(account,'month');assert.equal(x.customers.size,1);assert.equal(x.billing.account(account),mine);
+  await x.billing.buy(other,'month');assert.notEqual(x.billing.account(other),mine);
+  // A login is no account, and an account is no login.
+  assert.equal(await x.billing.access(account),false);assert.deepEqual(x.billing.view(mine),{state:'none'});
+  await assert.rejects(x.billing.buy(mine,'month'),TypeError);await assert.rejects(x.billing.manage(mine),TypeError);await assert.rejects(x.billing.refresh(mine),TypeError);
+});
+
+// A new card at Stripe's page pays every open bill, also of a plan cancelled for its end.
+const newCard=s=>s.subscriptions.filter(x=>x.latest_invoice?.status==='open').map(x=>{x.latest_invoice.status='paid';if (x.status!=='canceled') x.status='active';return x.id;});
+async function unpaid(t,...names) {
+  const s=setup(t);await s.billing.buy(account,'month');
+  const items=names.map(name=>{const item=s.subscribe(account,name.replace('+',''));if (name.endsWith('+')) return item;
+    item.items.data[0].current_period_end=(start+30*day)/1000;s.charge(item); // All with a month, so that both are over.
+    s.move(31*day);s.renew(item,{status:'open'});item.status='past_due';s.charge(item);s.move(-31*day);return item;});
+  if (!names.some(name=>name.endsWith('+'))) s.move(31*day);
+  await s.event();return {s,items};
+}
+
+test('unpaid plans end because he said so: the bill first, and no card pays for them after it',async t=>{
+  for (const [names,end,after] of [[['month'],'month',{state:'none'}],[['month','year'],'month,year',{state:'none'}],[['month','month'],'month,month',{state:'none'}]]) {
+    const {s,items}=await unpaid(t,...names);
+    const before=s.billing.view(account);assert.equal(before.state,'unpaid');assert.equal(before.end,end);assert.equal(before.twice,names.length>1?'owed':undefined);
+    if (names.length>1) {const calls=s.calls.length;await assert.rejects(s.billing.manage(account),{code:'two'});await assert.rejects(s.billing.buy(account,'month'),{code:'two'});assert.ok(!s.calls.slice(calls).some(x=>/billing_portal|POST checkout/.test(x)));}
+    assert.deepEqual(await s.billing.end(account,end),after);
+    assert.deepEqual(items.map(x=>[x.status,x.latest_invoice.status]),items.map(()=>['canceled','void']));assert.deepEqual(newCard(s),[]);assert.equal(await s.access(),false);
+    const made=s.calls.filter(x=>/void|DELETE/.test(x));assert.deepEqual(made.map(x=>/void/.test(x)),names.flatMap(()=>[true,false]),'void, then end, for each');
+    assert.match(await s.billing.buy(account,'month'),checkoutPage);
+  }
+});
+
+test('beside a paid plan only the unpaid one ends',async t=>{
+  const {s,items:[good,bad]}=await unpaid(t,'year+','month');bad.items.data[0].current_period_start=1;bad.items.data[0].current_period_end=s.ms()/1000-1;s.charges.clear();s.charge(good);
+  await s.event();const view=s.billing.view(account);assert.deepEqual([view.state,view.plan,view.twice,view.end],['active','year','owed','month']);assert.equal(view.failed,undefined);
+  assert.equal(await s.access(),true);const next=await s.billing.end(account,'month');assert.deepEqual([next.state,next.twice,next.end],['active',undefined,undefined]);
+  assert.deepEqual([good.status,bad.status],['active','canceled']);assert.equal(await s.access(),true);
+});
+
+test('nothing ends that he was not shown, that is paid, or that is being paid',async t=>{
+  const quiet=async(s,items,names,code)=>{const was=items.map(x=>[x.status,x.latest_invoice.status]), calls=s.calls.length;
+    await assert.rejects(s.billing.end(account,names),code);assert.deepEqual(items.map(x=>[x.status,x.latest_invoice.status]),was);assert.ok(!s.calls.slice(calls).some(x=>/void|DELETE/.test(x)));};
+  { const {s,items}=await unpaid(t,'month','month');await quiet(s,items,'month',{code:'changed'});await quiet(s,items,'month,year',{code:'changed'});
+    for (const bad of ['','week','month,','month month',null]) await quiet(s,items,bad,TypeError);await assert.rejects(s.billing.end(other,'month'),TypeError); }
+  { const {s,items}=await unpaid(t,'month');newCard(s);await quiet(s,items,'month',{code:'changed'});assert.equal(s.state(),'active','paid meanwhile: he sees it'); }
+  for (const paying of ['processing','requires_capture','succeeded']) {const {s,items}=await unpaid(t,'month');s.paying=paying;await quiet(s,items,'month',{code:'confirming'});assert.equal(s.state(),'unpaid');}
+  { const {s,items}=await unpaid(t,'month');items[0].latest_invoice.amount_paid=100;await quiet(s,items,'month',{code:'confirming'}); }
+  { const {s,items}=await unpaid(t,'month');items[0].items=null;await quiet(s,items,'month',/unreadable/); }
+  { const {s,items}=await unpaid(t,'month','month');items[1].status='incomplete';await quiet(s,items,'month',{code:'changed'}); }
+  { // Not one of our prices: he must not end here what he cannot see here.
+    const {s,items}=await unpaid(t,'month');items[0].items.data[0].price.id='price_other';await s.event();assert.equal(s.billing.view(account).end,undefined);await quiet(s,items,'month',{code:'changed'}); }
+  { // A declined change of plan: what was paid before still runs, so it cannot be ended here.
+    const s=setup(t);const item=await s.buyPaid();item.status='past_due';item.latest_invoice={object:'invoice',id:'in_change',status:'open',billing_reason:'subscription_update'};await s.event();
+    assert.deepEqual([s.state(),s.billing.view(account).end],['active',undefined]);await quiet(s,[item],'month',{code:'changed'}); }
+  { const s=setup(t);const item=await s.buyPaid();await quiet(s,[item],'month',{code:'changed'});assert.equal(s.billing.view(account).end,undefined); }
+});
+
+test('after a failure between bill and plan nothing is for sale, and Stripe finishes it without him',async t=>{
+  for (const [kind,fail] of Object.entries({
+    void:s=>{s.fail=path=>path.endsWith('/void')?500:undefined;}, lostVoid:s=>{s.after=path=>{if (path.endsWith('/void')) throw Error('lost');};},
+    end:s=>{s.fail=(path,method)=>method==='DELETE'?500:undefined;}, lostEnd:s=>{let n=0;s.fail=(path,method)=>path==='subscriptions' && n++>0?500:undefined;}})) {
+    const {s,items:[item]}=await unpaid(t,'month');fail(s);await assert.rejects(s.billing.end(account,'month'),{code:'unsure'},kind);
+    assert.deepEqual(s.billing.view(account),{state:'unsure'});assert.equal(await s.access(),false,kind);
+    // A lost answer is made good by the next step itself; so only the others must refuse it.
+    for (const act of [()=>s.billing.manage(account),...(kind.startsWith('lost')?[]:[()=>s.billing.buy(account,'year')])]) await assert.rejects(act(),{code:'unsure'},kind);
+    assert.equal(s.open(),0);Object.assign(s,{fail:null,after:null});s.billing=createBilling(s.config); // As after a crash.
+    if (kind==='end') {await s.billing.refresh(account);} else await s.event();
+    assert.equal(item.status,'canceled',kind);assert.deepEqual(s.billing.view(account),{state:'none'},kind);assert.deepEqual(newCard(s),[]);
+  }
+  { // Buying again finishes the end first. Stripe says yes, but the plan is still there: not certain.
+    const {s,items:[item]}=await unpaid(t,'month');s.fail=(path,method)=>method==='DELETE'?500:undefined;await assert.rejects(s.billing.end(account,'month'),{code:'unsure'});
+    s.fail=(path,method)=>method==='DELETE'?{object:'subscription',livemode:false,status:'canceled'}:undefined;await assert.rejects(s.billing.buy(account,'year'),{code:'unsure'});assert.equal(s.state(),'unsure');
+    s.fail=null;assert.match(await s.billing.buy(account,'year'),checkoutPage);assert.equal(item.status,'canceled');assert.equal(s.open(),1);
+  }
+  // Paid on Stripe's page between our reading and our void: that plan stays, and he sees it.
+  const {s,items:[item]}=await unpaid(t,'month');s.before=path=>{if (path.endsWith('/void')) newCard(s);};
+  await assert.rejects(s.billing.end(account,'month'),{code:'unsure'});s.before=null;await s.billing.refresh(account);assert.equal(item.status,'active');assert.equal(s.state(),'active');assert.equal(await s.access(),true);
+});
+
+test('whenever he pays while we end his plans, a plan that he paid for is never ended',async t=>{
+  let tried=0, stayed=0;
+  for (const names of [['month'],['month','month'],['month','year']]) for (let which=0;which<names.length;which++) for (let at=1;;at++) {
+    const {s,items}=await unpaid(t,...names), item=items[which];let calls=0, paid=false;
+    s.before=()=>{if (++calls===at && item.latest_invoice.status==='open') {item.latest_invoice.status='paid';if (item.status!=='canceled') item.status='active';paid=true;}};
+    await s.billing.end(account,s.billing.view(account).end).catch(()=>{});s.before=null;
+    if (calls<at) break;
+    if (!paid) continue;
+    tried++;assert.equal(item.status,'active',`${names} plan ${which} paid at call ${at}`);
+    for (let i=0;i<2;i++) await s.billing.refresh(account);
+    assert.notEqual(s.state(),'unsure');assert.equal(item.status,'active');assert.equal(await s.access(),true);stayed++;
+  }
+  assert.ok(tried>10 && stayed===tried,`${tried} moments`);
+});
+
+test('our own limit of calls does not break the end off halfway, and nothing is read twice for nothing',async t=>{
+  const {s,items}=await unpaid(t,'month','month');s.billing=createBilling({...s.config,elapsed:()=>0});
+  // Others have used up this second.
+  for (let i=0;i<10;i++) await s.billing.buy(String.fromCharCode(97+i).repeat(43),'month').catch(error=>assert.equal(error.code,'unavailable'));
+  await assert.rejects(s.billing.buy('z'.repeat(43),'month'),{code:'unavailable'});const calls=s.calls.length;
+  assert.deepEqual(await s.billing.end(account,'month,month'),{state:'none'});assert.ok(items.every(x=>x.status==='canceled'));
+  assert.ok(s.calls.length-calls<=20,s.calls.slice(calls).join(' '));
+});
+
+test('a void that Stripe does not confirm, or a new bill after the end, leaves it uncertain',async t=>{
+  const {s,items:[item]}=await unpaid(t,'month');s.change=(value,path)=>{if (path.endsWith('/void')) value.status='open';};
+  await assert.rejects(s.billing.end(account,'month'),{code:'unsure'});assert.ok(!s.calls.some(x=>x.startsWith('DELETE')));assert.equal(s.state(),'unsure');
+  s.change=null;await s.billing.refresh(account);assert.equal(item.status,'canceled');assert.equal(s.state(),'none');
+  const x=await unpaid(t,'month');x.s.after=path=>{if (path.startsWith('subscriptions/') && x.items[0].status==='canceled') x.items[0].latest_invoice={...x.items[0].latest_invoice,id:'in_new',status:'open'};};
+  await assert.rejects(x.s.billing.end(account,'month'),{code:'unsure'});assert.equal(x.s.state(),'unsure');
+});
+
+test('a customer deleted at Stripe while his plan is ending comes to an end, too',async t=>{
+  const {s}=await unpaid(t,'month');s.fail=(path,method)=>method==='DELETE'?500:undefined;await assert.rejects(s.billing.end(account,'month'),{code:'unsure'});
+  s.customers.get(s.row().customer).value.deleted=true;s.fail=path=>path==='subscriptions'?404:undefined;
+  await s.billing.refresh(account);assert.deepEqual(s.billing.view(account),{state:'none'});s.fail=null;assert.match(await s.billing.buy(account,'month'),checkoutPage);assert.equal(s.customers.size,2);
+});
+
+test('a paid plan with a price that is not ours is not called unpaid, and Stripe’s page stays open to him',async t=>{
+  const s=setup(t);await s.buyPaid('year');const item=s.subscribe(account,'month');item.items.data[0].price.id='price_other';await s.event();
+  const view=s.billing.view(account);assert.deepEqual([view.state,view.plan,view.twice,view.end],['active','year','renew',undefined]);assert.match(await s.billing.manage(account),/billing\.stripe\.com/);
+  item.latest_invoice.status='open';item.status='past_due';await s.event();assert.equal(s.billing.view(account).twice,'owed','with an open bill it is');
+});
+
+test('two tabs end the same plans once, and a plan with a void bill gives no access',async t=>{
+  const {s}=await unpaid(t,'month','month');const both=await Promise.allSettled([s.billing.end(account,'month,month'),s.billing.end(account,'month,month')]);
+  assert.deepEqual(both.map(x=>x.status),['fulfilled','rejected']);assert.equal(both[1].reason.code,'changed');assert.equal(s.calls.filter(x=>x.startsWith('DELETE')).length,2);
+  const y=await unpaid(t,'month');y.items[0].latest_invoice.status='void';y.items[0].status='active';await y.s.event();
+  assert.equal(y.s.state(),'unpaid');assert.equal(await y.s.access(),false);assert.equal(y.s.billing.view(account).end,'month');
+});
+
+test('two plans that renew are named until one is cancelled; then the one that goes on is shown',async t=>{
+  const s=setup(t);const month=await s.buyPaid('month'), year=s.subscribe(account,'year');await s.event();const view=()=>s.billing.view(account);
+  assert.equal(view().twice,'renew');year.cancel_at_period_end=true;await s.event();
+  assert.deepEqual(view(),{state:'active',plan:'month',until:start+30*day,other:start+365*day});assert.equal(await s.access(),true);
+  month.cancel_at_period_end=true;await s.event();assert.deepEqual(view(),{state:'ending',plan:'year',until:start+365*day,other:start+30*day});
+  year.cancel_at_period_end=false;await s.event();assert.deepEqual(view(),{state:'active',plan:'year',until:start+365*day,other:start+30*day});
+  assert.equal(await s.billing.buy(account,'month'),customerPage+s.row().customer,'no third one');
+});
+
 test('limits for one account: ten minutes, a day, and fewer questions the longer nothing changes',async t=>{
   const s=setup(t);let refused=0;
   const buy=i=>s.billing.buy(account,i%2?'month':'year');
@@ -654,7 +827,7 @@ test('limits for one account: ten minutes, a day, and fewer questions the longer
   for (const act of [()=>s.billing.manage(account),()=>s.billing.refresh(account)]) await assert.rejects(act(),/too many attempts/);
   assert.match(await s.billing.buy(other,'month'),checkoutPage);
   s.move(10*minute);for (let i=0;i<10;i++) await buy(i);
-  s.move(10*minute);await assert.rejects(buy(0),error=>/try again tomorrow/.test(billingMessage(error)));
+  s.move(10*minute);await assert.rejects(buy(0),error=>error.after>s.ms() && error.after<=s.ms()+day && /again in about (an hour|\d+ hours) \(after \d+ \w+ at \d\d:\d\d UTC/.test(billingMessage(error)));
   s.move(day-20*minute-1);await assert.rejects(buy(0));s.move(1);assert.match(await buy(0),checkoutPage);
   // Unpaid and in use the whole day, once a minute.
   const u=setup(t), item=await u.buyPaid('month',{status:'unpaid',latest_invoice:unpaidInvoice()}), q='GET subscriptions';let before=u.count(q);

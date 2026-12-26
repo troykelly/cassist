@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-Aperim-Commercial
+import {oldBrowserPage,pageHeaders} from './pages.mjs';
+
 const callbackPath='/_auth/callback', loginPath='/_auth/login', recoverPath='/_auth/recover';
-const names=Object.freeze({browser:'__Host-cassist-browser',transaction:'__Host-cassist-login',session:'__Host-cassist-session'});
+export const names=Object.freeze({browser:'__Host-cassist-browser',transaction:'__Host-cassist-login',session:'__Host-cassist-session'});
 const ttl=300_000, maxUrl=4096;
 const discardLimitMs=1000;
 const maxSessionTtlMs=86_400_000, maxRequestTimeoutMs=15_000;
@@ -23,17 +25,8 @@ export const ownPage=(request,origin)=>request.headers.get('origin')===origin &&
 // A browser without Sec-Fetch-Site is refused like a foreign page, but told so. The
 // text depends on the route only, never on cookies, so it discloses nothing. The
 // session cookie has an expiry time: closing the browser does not remove it.
-const oldBrowser=(request,origin)=>request.headers.get('origin')===origin && !request.headers.has('sec-fetch-site');
-const oldBrowserText=Object.freeze({
-  logout:['You have not been signed out','This browser is too old to sign out safely here. Update it and sign out again. To end the session on this device now, delete the cookies of this site in the settings of the browser. Otherwise it ends by itself, at the latest 24 hours after you signed in.'],
-  other:['This browser is too old','The Cassist portal needs a newer browser. Update it and try again. Cassist at home works without the portal.'],
-});
-function oldBrowserPage(kind) {
-  const [title,text]=oldBrowserText[kind==='logout'?'logout':'other'];
-  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title><h1>${title}</h1><p>${text}</p><p><a href="/">Back to the portal</a></p></html>`,
-    {status:403,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer',
-      'x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"}});
-}
+export const oldBrowser=(request,origin)=>request.headers.get('origin')===origin && !request.headers.has('sec-fetch-site');
+const refuseOldBrowser=signingOut=>new Response(oldBrowserPage(signingOut),{status:403,headers:pageHeaders()});
 
 function response(status,location,cookies=[]) {
   const headers=new Headers({'cache-control':'no-store','referrer-policy':'no-referrer'});
@@ -42,7 +35,7 @@ function response(status,location,cookies=[]) {
   return new Response(null,{status,headers});
 }
 const cookie=(name,value,age)=>`${name}=${value}; Max-Age=${age}; Path=/; Secure; HttpOnly; SameSite=Lax`;
-function cookies(header) {
+export function cookies(header) {
   const result=Object.create(null);
   if (header===null) return result;
   if (header.length>8192 || /[^\x20-\x7e]|,/.test(header)) return null;
@@ -134,7 +127,7 @@ function createPairActionHandler(config,ports) {
     try {
       const kind=pairKind(rawTarget);
       if (!kind || request.url!==origin+rawTarget || request.method!=='POST') return done();
-      if (oldBrowser(request,origin)) return oldBrowserPage(kind);
+      if (oldBrowser(request,origin)) return refuseOldBrowser(kind==='logout');
       if (!ownPage(request,origin)) return done();
       const action=kind==='status'?status:logout;
       // Only the trusted raw installer calls this capability. Its request-local
@@ -225,7 +218,7 @@ function createHandler(config,ports,admit,bootstrap=false,recovery=false) {
       const callback=url===redirect || url.startsWith(redirect+'?');
       if (!start && !callback) return response(404);
       if (request.method!==(start?'POST':'GET')) return recover?done():response(405);
-      if (start && oldBrowser(request,origin)) return oldBrowserPage('other');
+      if (start && oldBrowser(request,origin)) return refuseOldBrowser(false);
       if (start ? !ownPage(request,origin) : request.body!==null) return recover?done():response(403);
       const incoming=cookies(request.headers.get('cookie'));
       const recoveryMode=!!(recovery && (recover || callback && incoming?.[names.session]));

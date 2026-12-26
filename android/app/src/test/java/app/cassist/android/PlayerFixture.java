@@ -159,7 +159,7 @@ class PlayerFixture {
             player.stop();
             nothingLeft();
         }
-        player = new PlayerRuntime(opener(), around(), () -> wasLive++, wall + 86_400_000L, live);
+        player = new PlayerRuntime(opener(), around(), () -> wasLive++, live);
         player.observe(views::add);
         return player;
     }

@@ -17,7 +17,7 @@ export async function exercisePortalFetch() {
     }});
   if (await oidc.begin('A'.repeat(43))===null || seen.length) throw Error('the start of a sign-in needs no request');
   if (await oidc.complete(`${portal}/_auth/callback?state=${'S'.repeat(43)}&code=synthetic`,'A'.repeat(43))!==null) throw Error('a redirect was accepted');
-  const asked=[], row={account:'A'.repeat(43),customer:'cus_1',asked:1};
+  const asked=[], row={account:'A'.repeat(43),customer:'cus_1',asked:1,plans:'[]',ending:null};
   const billing=createBilling({all:()=>[row],now:Date.now,mode:'sandbox',secret:'sk_test_synthetic',prices:{month:'price_month',year:'price_year'},
     portal:'bpc_1',origin:portal,async fetch(url,options){
       try {const response=await fetch(url,options);asked.push(response.status);return response;}

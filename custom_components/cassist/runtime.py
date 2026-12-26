@@ -1,7 +1,7 @@
 """One player per entry: connection, commands, browsing and their limits.
 
 Nothing here polls. Each timer runs once: the next connection attempt, the
-live minute, the quiet minute, the reminder and the next volume. The rules are
+live minute, the quiet minute and the next volume. The rules are
 those of api/app-wire/local-player.md and player-volume.md.
 """
 
@@ -13,7 +13,6 @@ import random
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -40,7 +39,6 @@ from .const import (
     DOMAIN,
     LIVE_SECONDS,
     RECONNECT_SECONDS,
-    REMINDER_SECONDS,
     REQUEST_SECONDS,
     UPDATE_RETRY_SECONDS,
     WATCH_RETRY_CODES,
@@ -60,7 +58,6 @@ PLATFORMS = (Platform.BUTTON, Platform.MEDIA_PLAYER, Platform.SENSOR)
 IDLE_SECONDS = 60  # the engine closes a connection without a watch after this
 STOP_SECONDS = 10  # at most, before a removal or a failed setup goes on
 DAY = 86400
-LAST_DATE = 253402128000  # two days before the year 10000, so in every time zone
 _UNSURE = -1
 SILENT_SAVE_SECONDS = 3600  # shorter outages are not written to disk
 BROWSE_SECONDS = 20
@@ -85,7 +82,6 @@ class Access(StrEnum):
     CONNECTING = auto()
     LIVE = auto()
     WAITING = auto()
-    EXPIRED = auto()
     REMOVED = auto()
     NOT_CONFIRMED = auto()
     UPDATE_NEEDED = auto()
@@ -156,14 +152,12 @@ class PlayerRuntime:
         self.access = Access.CONNECTING
         self.snapshot: Snapshot | None = None
         self.copy_failed_last = False  # after the player itself failed, if that did too
-        self.expires = datetime.fromtimestamp(min(stored.expires, LAST_DATE), UTC)
         self.instance: str | None = None
         self._hass = hass
         self._entry = entry
         self._handle: str = entry.data[CONF_PAIRING]
         self._pairings = pairings
         self._credentials = stored.credentials
-        self._ends = stored.expires
         self._watched = stored.watched
         # Wall time, because an outage goes on while Home Assistant restarts.
         self._silent_since = stored.silent_since
@@ -351,7 +345,6 @@ class PlayerRuntime:
         """Make the one attempt that each setup permits."""
         if self._stopped or self._hass.is_stopping:
             return
-        self._check_reminder()
         self._start_attempt()
 
     async def _on_home_assistant_stop(self, _event: Event) -> None:
@@ -396,7 +389,7 @@ class PlayerRuntime:
     def remove_issues(self) -> None:
         """The repairs speak of a loaded entry; a reload raises them again."""
         for kind in (
-            issues.APPROVAL_ENDING, issues.NOT_CONFIRMED, issues.UPDATE_NEEDED, issues.NO_CONNECTION,
+            issues.NOT_CONFIRMED, issues.UPDATE_NEEDED, issues.NO_CONNECTION,
         ):
             issues.set_entry_issue(self._hass, self._entry, kind, False)
 
@@ -452,10 +445,7 @@ class PlayerRuntime:
                 self._end(Access.NOT_CONFIRMED)
                 return "not_confirmed"
             case client.ReauthenticationRequired():
-                # Nobody says why. A pairing can end before the saved date if
-                # a clock was wrong; the text for REMOVED allows for that.
-                over = self._around.wall() >= self._ends
-                self._end(Access.EXPIRED if over else Access.REMOVED)
+                self._end(Access.REMOVED)  # it ended or was removed; nobody says which
             case client.ProtocolFailure() if self._link is not None:
                 self._cannot_read(live=False)
             case NotNegotiated() | client.ProtocolFailure():
@@ -499,7 +489,6 @@ class PlayerRuntime:
         self._set_issue(issues.NO_CONNECTION, False)
         self._save_silence(None)
         self._drop_stale_reauth()
-        self._check_reminder()
         self._notify()
 
     def _lived(self) -> None:
@@ -558,7 +547,6 @@ class PlayerRuntime:
         self._set_issue(issues.NOT_CONFIRMED, access is Access.NOT_CONFIRMED)
         self._set_issue(issues.UPDATE_NEEDED, access is Access.UPDATE_NEEDED)
         self._set_issue(issues.NO_CONNECTION, False)  # it says "keeps trying"
-        self._check_reminder()
         self.ask_for_code()
         self._notify()
 
@@ -570,7 +558,7 @@ class PlayerRuntime:
         a few minutes, and only they. Each calls this once more when it ends.
         """
         self._windows.discard(closed)
-        if self.access not in (Access.EXPIRED, Access.REMOVED) or self._stopped:
+        if self.access is not Access.REMOVED or self._stopped:
             return
         open_now = [
             flow for source in (SOURCE_REAUTH, SOURCE_RECONFIGURE)
@@ -830,20 +818,7 @@ class PlayerRuntime:
         if not task.cancelled():
             task.exception()  # seen, even if the caller has gone
 
-    # Reminder and repairs
-
-    def _check_reminder(self) -> None:
-        self._cancel("reminder")
-        if self.access in (Access.EXPIRED, Access.REMOVED):
-            self._set_issue(issues.APPROVAL_ENDING, False)
-            return
-        left = self._ends - self._around.wall()
-        self._set_issue(issues.APPROVAL_ENDING, 0 < left <= REMINDER_SECONDS)
-        # After the end, "ends soon" is no longer true. Timers do not follow a
-        # changed clock or a suspended computer, so compare the dates again at
-        # least once a day. That reads nothing from the player.
-        wait = left - REMINDER_SECONDS if left > REMINDER_SECONDS else left
-        self._set_timer("reminder", min(wait, DAY) if wait > 0 else DAY, self._check_reminder)
+    # Repairs
 
     def _check_silence(self) -> None:
         """Say so if trying again has not helped for a day.

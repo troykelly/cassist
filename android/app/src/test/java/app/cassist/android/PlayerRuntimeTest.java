@@ -391,7 +391,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
     }
 
     @Test public void finalAnswersStopForGood() {
-        Object[][] cases = {{Refusal.UNAUTHORIZED, 0L, Access.REMOVED}, {Refusal.UNAUTHORIZED, 86_400_000L, Access.EXPIRED},
+        Object[][] cases = {{Refusal.UNAUTHORIZED, 0L, Access.REMOVED}, {Refusal.UNAUTHORIZED, 365 * 86_400_000L, Access.REMOVED},
                 {Refusal.UPDATE_NEEDED, 0L, Access.UPDATE_NEEDED}, {Refusal.NOT_CONFIRMED, 0L, Access.NOT_CONFIRMED}};
         for (Object[] one : cases) {
             live();

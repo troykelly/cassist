@@ -26,6 +26,7 @@ own, never tried against a program or device of others.
 | AES67 | Parts: packets, session descriptions and clock calculation |
 | RAVENNA, SMPTE ST 2110-30 and ST 2110-31, AVB / TSN, Milan | Not started, but for names of their clocks |
 | AMWA NMOS, JACK / NetJACK2, WebRTC, VBAN, Open Sound Control | Not started |
+| Sendspin, in and out | Not started |
 | **Next version** | |
 | NDI, Snapcast, SlimProto, UPnP / DLNA, Icecast, Shoutcast, AirPlay 1 and 2 | Not started |
 

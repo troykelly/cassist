@@ -72,7 +72,7 @@ class ConnectionTest(RuntimeCase):
         self.time.advance(20 * 86400)
         await self.idle()
         self.assertEqual((self.links, self.engine.commands), (1, []))
-        self.assertEqual(self.waits(), [86400])  # only the reminder
+        self.assertEqual(self.waits(), [])
 
     async def test_delays_grow_to_a_cap_with_a_random_part(self):
         await self.live()
@@ -180,9 +180,19 @@ class ConnectionTest(RuntimeCase):
         self.assertEqual(calls, [True])
         self.assertNotIn("synthetic-sensitive-detail", "".join(logs.output))
 
-    async def test_an_end_beyond_all_dates_is_shown_as_the_last_one(self):
-        player = await self.live(days=10**9)
-        self.assertEqual(player.expires.year, 9999)
+    async def test_only_the_engine_ends_a_pairing_never_the_saved_date(self):
+        """It stays valid while it is used, and the engine moves its end without a word."""
+        player = await self.live(days=-400)
+        self.time.advance(400 * 86400)
+        await self.idle()
+        self.assertEqual((player.access, self.issues(), self.links), (Access.LIVE, set(), 1))
+        self.reauth.assert_not_called()
+        self.engine.upgrade = "401"
+        await self.engine.drop()
+        await self.until(lambda: player.access is Access.WAITING)
+        self.time.advance(3)
+        await self.until(lambda: player.access is Access.REMOVED)
+        self.reauth.assert_called_once()
 
     async def test_the_delay_starts_over_only_after_a_live_minute(self):
         player = await self.live()
@@ -260,7 +270,6 @@ class ConnectionTest(RuntimeCase):
 
         cases = (
             ("401", None, 30, Access.REMOVED, set(), True),
-            ("401", None, -1, Access.EXPIRED, set(), True),
             ("no_echo", None, 30, Access.UPDATE_NEEDED, {"update_needed"}, False),
             ("double_echo", None, 30, Access.UPDATE_NEEDED, {"update_needed"}, False),
             ("accept", mismatch, 30, Access.NOT_CONFIRMED, {"not_confirmed"}, False),
@@ -839,8 +848,8 @@ class ConnectionTest(RuntimeCase):
         return player
 
     async def test_removal_after_a_failed_unload_still_ends_everything(self):
-        player = await self.failed_unload(days=6)
-        self.assertEqual(self.issues(), {"approval_ending"})
+        player = await self.failed_unload()
+        player._set_issue("no_connection", True)
         await self.remove()
         self.assertEqual(self.issues(), set())
         self.assertEqual((player._tasks, self.time.timers, player._link), (set(), [], None))
