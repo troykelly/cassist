@@ -19,15 +19,15 @@ use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
 /// One synthetic player: its identity, address and pairing directory. They stay
 /// the same when the service restarts.
-struct Fixture {
+pub(in crate::lan_service) struct Fixture {
     path: PathBuf,
-    listener: TcpListener,
+    pub(in crate::lan_service) listener: TcpListener,
     leaf: CertificateDer<'static>,
     key: Vec<u8>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(in crate::lan_service) fn new() -> Self {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).unwrap();
         let path = std::env::temp_dir().join(format!(
@@ -59,7 +59,7 @@ impl Fixture {
 
     /// Hands over a copy of the bound listener. Binding the port again could
     /// fail while a process that another test starts still holds a copy.
-    fn start(&self) -> Result<LocalService, PairingStartError> {
+    pub(in crate::lan_service) fn start(&self) -> Result<LocalService, PairingStartError> {
         let address = self.address();
         let origin = format!("https://{address}");
         let (identity, tls) =
@@ -155,13 +155,13 @@ fn only_a_service_with_a_store_uses_its_instance() {
 }
 
 /// One request through the real handler, over memory instead of TLS.
-fn exchange(service: &LocalService, request: &str) -> String {
+pub(in crate::lan_service) fn exchange(service: &LocalService, request: &str) -> String {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let (mut client, mut server) = duplex(16 * 1024);
+        let (mut client, mut server) = duplex(32 * 1024);
         client.write_all(request.as_bytes()).await.unwrap();
         http::serve(&mut server, &service.state).await.unwrap();
         drop(server);
@@ -262,6 +262,8 @@ fn start_save(
     let request = PairingRequest {
         grant: Secret::parse(&secret(grant)).unwrap(),
         retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([nonce; 32])).unwrap(),
+        introduction: crate::lan::Introduction::default(),
+        browser: None,
     };
     start_or_join(state, &Arc::new(request))
 }
@@ -682,7 +684,7 @@ fn a_revocation_between_the_save_and_the_reply_withholds_the_token() {
         .build()
         .unwrap();
     let response = runtime.block_on(async {
-        let (mut client, mut server) = duplex(16 * 1024);
+        let (mut client, mut server) = duplex(32 * 1024);
         client.write_all(request.as_bytes()).await.unwrap();
         {
             let mut serve = std::pin::pin!(http::serve(&mut server, &service.state));
@@ -898,7 +900,7 @@ struct RealPlayer {
 }
 
 impl RealPlayer {
-    fn new() -> Self {
+    pub(in crate::lan_service) fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1372,7 +1374,7 @@ const HEALTHY: PairingHealth = PairingHealth {
 };
 
 /// The health once no save runs any more.
-fn settled(service: &LocalService) -> PairingHealth {
+pub(in crate::lan_service) fn settled(service: &LocalService) -> PairingHealth {
     wait_for("all saves", || {
         service.pairing_health().unwrap().waiting == 0
     });
@@ -1435,7 +1437,7 @@ fn the_owner_sees_why_the_last_pairing_failed() {
 fn the_owner_sees_that_the_clock_stops_pairings() {
     let fixture = Fixture::new();
     let service = fixture.start().unwrap();
-    service.pretend_clock_was_ahead(Duration::from_secs(24 * 24 * 60 * 60));
+    service.pretend_clock_was_ahead(Duration::from_secs(84 * 24 * 60 * 60));
     assert!(service.pairing_health().unwrap().clock_behind);
     let grant = player(&service);
     assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
@@ -1650,4 +1652,228 @@ fn a_passed_listener_serves_again_after_a_shutdown() {
     let copy = fixture.listener.try_clone().unwrap();
     let result = start(copy, format!("https://127.0.0.1:{port}"));
     assert!(matches!(result, Err(PairingStartError::Listener(_))));
+}
+
+#[test]
+fn a_silent_connection_counts_as_a_use_until_it_is_told_to_close() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let grant = player(&service);
+    let bearer = Secret::parse(&pair(&service, &grant)).unwrap();
+    let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+    let ends = || service.paired_controllers().unwrap()[0].expires_at_unix_seconds;
+    let paired = ends();
+
+    let days = Duration::from_secs(10 * 24 * 60 * 60);
+    let later = |days: Duration| {
+        ClockSample::now().map(|mut now| {
+            now.unix_seconds += days.as_secs();
+            now
+        })
+    };
+    service
+        .state
+        .count_open_connections(|| Err(PairingError::Unavailable));
+    assert_eq!(ends(), paired);
+    service.state.count_open_connections(|| later(days));
+    assert!(ends() >= paired + days.as_secs());
+
+    let used = ends();
+    service.state.app.invalidate(|_, _| true);
+    service.state.count_open_connections(|| later(days * 2));
+    assert_eq!(ends(), used, "a connection that closes is no use");
+    drop(socket);
+}
+
+/// A client forgets its pairing after a 401, so only a token that is really not
+/// valid may get one.
+#[test]
+fn a_valid_token_never_gets_a_401_while_the_player_has_a_problem() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let token = pair(&service, &player(&service));
+    assert_eq!(upgrade(&service, &token), 101);
+    let unknown = Secret::parse(&URL_SAFE_NO_PAD.encode([7; 32])).unwrap();
+    assert_eq!(upgrade(&service, unknown.expose()), 401);
+
+    // The disk hangs.
+    let held = pairings(&service).store.hold_disk();
+    assert_ne!(upgrade(&service, &token), 401);
+    drop(held);
+    // A thread failed while it changed the pairings.
+    panic_holding(|| service.state.authority.lock().unwrap());
+    assert_eq!(upgrade(&service, &token), 503);
+    assert_eq!(upgrade(&service, unknown.expose()), 503);
+}
+
+/// The running service does it by itself, for a client that says nothing.
+#[test]
+fn the_service_counts_open_connections_by_itself() {
+    let fixture = Fixture::new();
+    let address = fixture.address();
+    let origin = format!("https://{address}");
+    let (identity, tls) =
+        Identity::configure(address, &origin, fixture.leaf.clone(), &fixture.key()).unwrap();
+    let mut state = open(identity, fixture.directory(), given(None)).unwrap();
+    Arc::get_mut(&mut state).unwrap().use_interval = Duration::from_millis(20);
+    let listener = fixture.listener.try_clone().unwrap();
+    let service = LocalService::listen_with_pairings(listener, state, tls).unwrap();
+
+    let bearer = Secret::parse(&pair(&service, &player(&service))).unwrap();
+    let socket = ws::Admission::new(&service.state, bearer, false, false, false).unwrap();
+    let ends = || service.paired_controllers().unwrap()[0].expires_at_unix_seconds;
+    let before = ends();
+    let days = Duration::from_secs(10 * 24 * 60 * 60);
+    service.pretend_clock_was_ahead(days);
+    wait_for("a use of the open connection", || ends() > before);
+    assert!(ends() >= before + days.as_secs());
+    drop(socket);
+}
+
+/// Another thread that uses the authority must never make a count look like a clock
+/// that goes back, because that closes every output.
+#[test]
+fn counting_beside_other_work_never_looks_like_a_broken_clock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let bearer = Secret::parse(&pair(&service, &player(&service))).unwrap();
+    let fence = Arc::new(crate::session::reservation::HandoffFence::default());
+    {
+        let mut authority = service.state.authority().unwrap();
+        let now = ClockSample::now().unwrap();
+        let later = now.monotonic + Duration::from_secs(3_600);
+        let user = authority.authenticate(now, &bearer).unwrap();
+        user.register_output(&fence, later, later).unwrap();
+    }
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let mut authority = service.state.authority().unwrap();
+                authority.maintain(ClockSample::now().unwrap()).unwrap();
+            }
+        });
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && !fence.revoked() {
+            service.state.count_open_connections(ClockSample::now);
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+    assert!(!fence.revoked(), "an output was closed");
+}
+
+/// A client may repeat a 429 as often as it likes, and keeps its code.
+#[test]
+fn a_429_never_hides_that_the_code_was_used() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let used = player(&service);
+    pair(&service, &used);
+    settled(&service);
+    let browser = service
+        .issue_browser_code(Permission::Control, false)
+        .ok()
+        .unwrap();
+    let host = service.address;
+    let enter = || {
+        let nonce = URL_SAFE_NO_PAD.encode([1; 32]);
+        let code: &str = &browser.code;
+        let body = serde_json::json!({"code": code, "retryNonce": nonce}).to_string();
+        let length = body.len();
+        exchange(
+            &service,
+            &format!(
+                "POST /v1/browser/pair HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+                 Content-Length: {length}\r\n\r\n{body}"
+            ),
+        )
+    };
+    let waiting = player(&service);
+    let slow = [player(&service), player(&service)];
+    let held = pairings(&service).store.hold_disk();
+    let saves = slow
+        .each_ref()
+        .map(|grant| start_save(&service.state, grant, 1).unwrap());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    // As if its save had ended between the look of the caller and this.
+    let again = |grant: &PairingHandoff| {
+        let request = Arc::new(PairingRequest {
+            grant: Secret::parse(&secret(grant)).unwrap(),
+            retry_nonce: Secret::parse(&URL_SAFE_NO_PAD.encode([1; 32])).unwrap(),
+            introduction: crate::lan::Introduction::default(),
+            browser: None,
+        });
+        runtime.block_on(redeem(&service.state, &request))
+    };
+    assert!(again(&used).is_ok(), "the caller then finds the receipt");
+    assert!(matches!(again(&waiting), Err(Problem::RateLimited)));
+    for _ in 0..3 {
+        assert_eq!(status(&redeem_grant(&service, &waiting, 1)), 429);
+        assert_eq!(status(&enter()), 429);
+    }
+    drop(held);
+    wait_for("the saves", || {
+        saves.iter().all(|save| save.borrow().is_some())
+            && pairings(&service).redeems.available_permits() == REDEEM_SLOTS
+    });
+    pair(&service, &waiting);
+    settled(&service);
+    assert_eq!(status(&enter()), 200);
+}
+
+/// The thread of a pairing that has failed lives a moment longer than its result. A new
+/// try in that moment is a new one, and is not told of the old failure.
+#[test]
+fn a_new_try_never_gets_the_result_of_one_that_has_ended() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    *pairings(&service).stays.lock().unwrap() = Duration::from_millis(200);
+    // The old thread still holds its slot, so it can be too much for a moment. That is true.
+    let again = |ask: &dyn Fn() -> String| loop {
+        let answer = ask();
+        if status(&answer) != 429 {
+            break answer;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let grant = player(&service);
+    let blocker = fixture.path.join("controllers.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    assert_eq!(status(&redeem_grant(&service, &grant, 1)), 503);
+    fs::remove_dir(&blocker).unwrap();
+    let answer = again(&|| redeem_grant(&service, &grant, 1));
+    assert_eq!(status(&answer), 201, "{answer}");
+
+    *pairings(&service).stays.lock().unwrap() = Duration::ZERO;
+    for _ in 1..crate::lan::MAX_PAIRINGS {
+        settled(&service);
+        pair(&service, &player(&service));
+    }
+    settled(&service);
+    *pairings(&service).stays.lock().unwrap() = Duration::from_millis(200);
+    let code = service.issue_browser_code(Permission::Control, false);
+    let code = code.ok().unwrap().code;
+    let host = service.address;
+    let enter = || {
+        let nonce = URL_SAFE_NO_PAD.encode([1; 32]);
+        let code: &str = &code;
+        let body = serde_json::json!({"code": code, "retryNonce": nonce}).to_string();
+        let length = body.len();
+        exchange(
+            &service,
+            &format!(
+                "POST /v1/browser/pair HTTP/1.1\r\nHost: {host}\r\nOrigin: https://{host}\r\n\
+                 Content-Length: {length}\r\n\r\n{body}"
+            ),
+        )
+    };
+    assert_eq!(status(&enter()), 409, "every place is taken");
+    assert!(service.revoke_grant(grant.id).unwrap());
+    let answer = again(&enter);
+    assert_eq!(status(&answer), 200, "{answer}");
 }

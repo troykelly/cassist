@@ -66,6 +66,11 @@ class Router(unittest.TestCase):
         for operation, sides in EXAMPLES.items():
             if operation == 'sequences':
                 continue
+            if operation == 'browser':
+                for name, parts in sides.items():
+                    for side, cases in parts.items():
+                        yield f'browser.{name}', side, DOC['browser'][name][side], cases
+                continue
             for side, cases in sides.items():
                 yield operation, side, self.part(operation, side), cases
 
@@ -82,7 +87,8 @@ class Router(unittest.TestCase):
     def test_the_description_itself(self):
         for _, _, part, _ in self.parts():
             Draft202012Validator.check_schema({'defs': DOC['defs'], **part})
-        self.assertEqual(set(DOC['operations']) | {'errors', 'messages', 'sequences'}, set(EXAMPLES))
+        self.assertEqual(set(DOC['operations']) | {'errors', 'messages', 'browser', 'sequences'}, set(EXAMPLES))
+        self.assertEqual(set(DOC['browser']), set(EXAMPLES['browser']))
 
     def test_every_example(self):
         for operation, side, part, cases in self.parts():
@@ -112,7 +118,7 @@ class Router(unittest.TestCase):
         self.assertEqual(DOC['words']['can.input'], DOC['operations']['transport']['request']['properties']['action']['enum'])
 
     def test_each_operation_names_its_errors(self):
-        self.assertEqual({code for one in DOC['operations'].values() for code in one['errors']}, set(DOC['errors']))
+        self.assertEqual({code for part in ('operations', 'browser') for one in DOC[part].values() for code in one['errors']}, set(DOC['errors']))
 
     def test_a_tool_can_do_without_the_rules_between_fields(self):
         """AI agents get no such rules, so each of these fields must say it in words."""
@@ -198,6 +204,38 @@ class Router(unittest.TestCase):
                 schema({'$ref': '#/defs/webUrl'}, url)
         for url in ('https://cassist.example.invalid', 'https://192.0.2.1:8443/', 'https://[2001:db8::1]:8443/a?b#c', 'https://ca.example.invalid?terms'):
             schema({'$ref': '#/defs/webUrl'}, url)
+
+    def test_the_way_in_for_browsers(self):
+        browser = DOC['browser']
+        self.assertEqual(set(browser), {'pair', 'session', 'leave', 'move', 'arrive', 'watch', 'request'})
+        for name, one in browser.items():
+            self.assertFalse(one['request']['additionalProperties'], name)
+        # The exact fields: a page never says what it may do or where it goes, and no answer shows a secret beside the ticket.
+        asked = {'pair': {'code', 'name', 'retryNonce'}, 'session': set(), 'leave': set(), 'move': {'to'}, 'arrive': {'ticket'},
+                 'watch': {'tab', 'at', 'engineInstance', 'lists', 'takeOver'}, 'request': {'op', 'body'}}
+        self.assertEqual({name: set(one['request']['properties']) for name, one in browser.items()}, asked)
+        told = {'pair': {'paired', 'right'}, 'move': {'url', 'ticket', 'leftMs'}, 'arrive': {'moved'}, 'request': {'body', 'change'}}
+        self.assertEqual({name: set(browser[name]['answer']['properties']) for name in told}, told)
+        self.assertEqual([set(one['properties']) for one in browser['session']['answer']['oneOf']], [{'paired'}, {'paired', 'right', 'saved'}])
+        self.assertEqual(browser['move']['request']['properties']['to']['enum'], ['name', 'number'])
+        for name in ('watch', 'move', 'request'):
+            self.assertIn('not_paired', browser[name]['errors'], name)
+        self.assertEqual(DOC['errors']['not_paired']['status'], 401)
+        self.assertEqual(set(DOC['words']['browser.watchEnd']), {'taken_over', 'replaced', 'resync_required', 'removed', 'moved', 'right_changed'})
+        event, alive, end = browser['watch']['line']['oneOf']
+        for part in (browser['watch']['answer'], event):
+            self.assertIn('change', part['required'])
+            self.assertNotIn('sequence', part['properties'])
+        self.assertEqual(set(event['properties']) - {'change'}, set(DOC['messages']['watchEvent']['properties']) - {'sequence'})
+        self.assertEqual((set(alive['properties']), set(end['properties'])), ({'type'}, {'type', 'code'}))
+        self.assertNotIn('change', browser['request']['answer']['required'])
+        apart = {'router.watch', 'router.changes', 'router.leave'}  # They have ways of their own here.
+        self.assertEqual(set(browser['request']['request']['properties']['op']['enum']), set(DOC['messages']['request']['properties']['op']['enum']) - apart)
+
+    def test_each_line_of_a_stream_has_one_meaning(self):
+        for case in EXAMPLES['browser']['watch']['line']['valid']:
+            self.assertEqual(sum(not list(Draft202012Validator({'defs': DOC['defs'], **one}).iter_errors(case['body'])) for one in DOC['browser']['watch']['line']['oneOf']), 1, case['note'])
+            self.assertNotIn('\n', json.dumps(case['body']))
 
     def test_a_secret_goes_only_in(self):
         def fields(part, path=''):
@@ -342,7 +380,7 @@ class Router(unittest.TestCase):
     def test_the_sentences_of_the_errors_hold_no_place_for_a_name(self):
         for code, texts in DOC['errors'].items():
             schema({'$ref': '#/defs/word'}, code)
-            self.assertIn(texts['status'], (400, 403, 404, 409, 410, 412, 413, 429, 503, 504, 507))
+            self.assertIn(texts['status'], (400, 401, 403, 404, 409, 410, 412, 413, 429, 503, 504, 507))
             for text in (texts['message'], texts['next']):
                 self.assertRegex(text, r'^[A-Z][^{}%<>]+[.]$')
 

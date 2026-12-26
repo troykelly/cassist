@@ -49,7 +49,8 @@ public final class HomeTest extends PlayerFixture {
     }
 
     private PairingFile.Pairing pairing(boolean live) {
-        return new PairingFile.Pairing("https://127.0.0.1:8443", secret('p'), secret('b'), "control", wall / 1000 + 86_400, 0, live);
+        // Its stored end is long past. Only the player decides whether it has ended.
+        return new PairingFile.Pairing("https://127.0.0.1:8443", secret('p'), secret('b'), "control", 1, 0, live);
     }
 
     @Before public void prepare() {

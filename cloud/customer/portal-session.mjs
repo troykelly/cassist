@@ -94,15 +94,23 @@ const recoveryInsertSql = `INSERT INTO portal_session(digest,browser,subject,ret
  ON CONFLICT DO NOTHING RETURNING 1 AS issued`;
 // The profile/time gate returns a row even for a missing or cleared pair.
 // A missing gate row is never evidence that the presented session is invalid.
-const statusSql = `SELECT ${primary} AS observed_at,
- (SELECT expires_at FROM portal_session WHERE digest=? AND browser=?) AS expires_at
- FROM portal_session_profile WHERE singleton=1 AND pin=? AND ${live}`;
+const statusSql = `SELECT ${primary} AS observed_at,expires_at,subject
+ FROM portal_session_profile LEFT JOIN portal_session ON digest=? AND browser=?
+ WHERE singleton=1 AND pin=? AND ${live}`;
 const logoutSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser=?
  AND expires_at>${primary} AND ${current} AND ${live} RETURNING 1 AS revoked`;
 // Only for a session whose cookie was never sent: its random ID is known to nobody
 // else, so its own digest is enough. Needs no clock; it can only take rights away.
 const discardSql = `UPDATE portal_session SET browser=NULL,subject=NULL WHERE digest=? AND browser IS NOT NULL
  AND ${current} RETURNING 1 AS discarded`;
+// The lasting name of a login. It leads to the customer's own account, see billing.mjs, and is
+// stored at Stripe, too. So it must never be made in another way. The website and the app are
+// clients of one group at Identity and get the same subject: the client is not part of it.
+export async function loginOf({environment,group,issuer,subject}) {
+  if (![environment,group,issuer,subject].every(part=>typeof part==='string' && part.length>0)) throw TypeError('incomplete login');
+  const value=encoder.encode(`cassist:login:v1:${JSON.stringify([environment,group,issuer,subject])}`);
+  return new Uint8Array(await crypto.subtle.digest('SHA-256',value)).toBase64({alphabet:'base64url',omitPadding:true});
+}
 async function discardSession(db,pin,sessionId) {
   try {
     if (!bearer(sessionId)) return false;
@@ -298,11 +306,11 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
   }
   function observe(session,binding,bounds) {
     const rows=query(db,statusSql,session,binding,p.pin,...bounds);
-    if (rows.length!==1 || Object.keys(rows[0]).length!==2) throw Error('unconfirmed session observation');
-    const {observed_at:observed,expires_at:expiry}=rows[0];
+    if (rows.length!==1 || Object.keys(rows[0]).length!==3) throw Error('unconfirmed session observation');
+    const {observed_at:observed,expires_at:expiry,subject}=rows[0];
     if (!time(observed) || observed<bounds[0] || observed>=bounds[1] ||
-        (expiry!==null && !time(expiry))) throw Error('invalid session observation');
-    return {observed,expiry};
+        (expiry===null)!==(subject===null) || (expiry!==null && !time(expiry))) throw Error('invalid session observation');
+    return {observed,expiry,subject};
   }
   function ineligible({observed,expiry},bounds) {
     if (expiry===null || expiry<=bounds[0]) return 'invalid';
@@ -319,11 +327,13 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
       const [session,binding]=await Promise.all([digest('session',sessionId),digest('browser',browser)]);
       const point=sample(guard), bounds=point && interval(guard,point);
       if (!bounds) return 'unavailable';
-      if (action==='status') {
+      if (action!=='logout') {
         const receipt=observe(session,binding,bounds);
         const after=sample(guard);
         if (!after) return 'unavailable';
-        return ineligible(receipt,bounds) ?? (receipt.expiry>after.wall+p.skewMs?'current':'unavailable');
+        const state=ineligible(receipt,bounds) ?? (receipt.expiry>after.wall+p.skewMs?'current':'unavailable');
+        if (action==='status' || state!=='current') return state;
+        return Object.freeze({login:await loginOf({...p,subject:receipt.subject})});
       }
       const outcome=transact(()=>{
         // Observe inside the same write transaction, including time after lock
@@ -367,6 +377,8 @@ export function bindLocalPortalSessions(db, input, {clock, prepareCompletion, pr
     ...(typeof prepareRecovery==='function'?{recoveryDigest,bindRecoveryCompletion,
       issueRecovery:(witness,proposal,context)=>issue(witness,proposal,context,true)}:{}),
     localStatusOutcome:(input,context)=>local('status',input,context),
+    // Whose session this is: {login}, or 'invalid' or 'unavailable'.
+    localLogin:(input,context)=>local('login',input,context),
     localLogoutOutcome:(input,context)=>local('logout',input,context),
     localStatus:async (input,context)=>await local('status',input,context)==='current',
     localLogout:async (input,context)=>await local('logout',input,context)==='revoked'});

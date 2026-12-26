@@ -651,14 +651,27 @@ async fn confirmed(
     shared: &Shared,
     request: &Request,
 ) -> Result<(), &'static str> {
-    let about_pairing = matches!(
-        request,
+    // Every command is named here, so that a new one cannot be forgotten.
+    let about_pairing = match request {
         Request::Pair { .. }
-            | Request::Paired {}
-            | Request::Unpair { .. }
-            | Request::Backup { .. }
-            | Request::BackedUp { .. }
-    );
+        | Request::PairBrowser { .. }
+        | Request::Paired {}
+        | Request::Unpair { .. }
+        | Request::Backup { .. }
+        | Request::BackedUp { .. } => true,
+        Request::List { .. }
+        | Request::Play { .. }
+        | Request::Pause {}
+        | Request::Resume {}
+        | Request::Stop {}
+        | Request::Next {}
+        | Request::Previous {}
+        | Request::Status {}
+        | Request::Seek { .. }
+        | Request::Volume { .. }
+        | Request::Repeat { .. }
+        | Request::Shuffle { .. } => false,
+    };
     // Without network control, all of them are refused anyway.
     if !about_pairing || shared.lan.is_none() {
         return Ok(());
@@ -764,7 +777,10 @@ async fn execute(
         Request::Volume { percent } => Command::Volume(percent),
         Request::Repeat { mode } => Command::Repeat(mode),
         Request::Shuffle { on } => Command::Shuffle(on),
-        Request::Pair { view_only } => return Ok(network(shared)?.pair(view_only)),
+        Request::Pair { right } => return Ok(network(shared)?.pair(right)),
+        Request::PairBrowser { right, first_only } => {
+            return Ok(network(shared)?.pair_browser(right, first_only))
+        }
         Request::Paired {} => return Ok(network(shared)?.paired().await),
         Request::Unpair { pairing } => return Ok(network(shared)?.unpair(&pairing).await),
         Request::Backup { file } => return Ok(network(shared)?.backup(file).await),

@@ -155,6 +155,7 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
+ "icu_normalizer",
  "idna",
  "log",
  "nix",

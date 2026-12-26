@@ -12,8 +12,10 @@ pub mod aes67_sdp;
 pub mod announcement;
 pub mod artwork;
 pub mod audiobookshelf;
+mod bounded_queue;
 pub mod broadcast_clock;
 pub mod cast_discovery;
+pub mod dns_sd;
 pub mod emby;
 pub mod fanout;
 pub mod file_source;
@@ -40,6 +42,7 @@ pub mod speaker;
 pub mod speaker_stream;
 pub mod telemetry;
 pub mod url_source;
+pub mod visibility;
 
 /// When this program was built, in Unix seconds. No clock before this can be right. A
 /// release passes the time of its commit, so that the same sources give the same
