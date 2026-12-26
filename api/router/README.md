@@ -1419,6 +1419,7 @@ never at each key.
 | `required`, `advanced` | `advanced` stands behind "More settings" |
 | `default` | The value that counts if the field is left out |
 | `min`, `max`, `unit`, `maxBytes`, `choices` | Limits. A network card or a clock is a `choice` that the engine fills in |
+| `note` at a choice | Shown beside that choice, before it is taken, never only in a help page: "Not proven. In long tests, packets of this length were lost." It can be taken all the same |
 | `form`, `example` | Of an address: `ip`, `ip_port` or `url` |
 | `special` | At a number: words in its place, such as `as_sender`. **No number has a secret meaning,** such as 0 for "as the sender" |
 | `onlyIf` | The field exists only if a choice has one of these values. One level only |
