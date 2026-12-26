@@ -356,8 +356,9 @@ one of them inside the folder is no danger there and changes nothing.
 
 The look can take up to 10 seconds if the computer is very busy, and only then does the music
 wait for it. If that is not enough, network control stays off, and `status` says so: start the
-player again when the computer is calm. While the player starts, every command answers that it
-is starting.
+player again when the computer is calm. Once your music folder has been opened, every command
+answers that the player is starting, until it is ready. Before that, for example while a network
+drive or a sleeping disk does not answer, a command still says that no player is running.
 
 A version of the player from before this change refuses a closed folder with
 `identity_unsafe_directory`: run `chmod 700` before you go back to it. That version runs

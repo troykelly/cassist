@@ -362,8 +362,9 @@ async fn serve(
 
     // Without network control, a passed listener is closed right here.
     let runtime = path.parent().ok_or("server_io")?.to_owned();
-    // The start can take many seconds on a busy computer. Until it is done, a command is
-    // told so, and not that there is no player.
+    // The start can take many seconds on a busy computer. From here until it is done, a
+    // command is told so. While `run` opens the library, which can hang with its disk, it
+    // still hears that there is no player.
     let socket = Arc::new(Socket::bind(path)?);
     let early = Arc::clone(&socket);
     let (ready, is_ready) = oneshot::channel::<()>();
