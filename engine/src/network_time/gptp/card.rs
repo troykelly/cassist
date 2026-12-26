@@ -138,7 +138,9 @@ mod tests {
                     );
                     assert!(unsure < 3_000, "{turn}: {unsure}");
                 }
-                None => assert!(turn < 20 || (300..320).contains(&turn), "{turn}"),
+                // It is read at every fifth turn, and speaks after twelve readings. After it was
+                // set, three readings in a row show that, and are the first ones of the new time.
+                None => assert!(turn < 60 || (300..365).contains(&turn), "{turn}"),
             }
         }
     }

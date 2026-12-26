@@ -14,12 +14,13 @@ use std::collections::VecDeque;
 const SECOND: u64 = 1_000_000_000;
 /// So long after the last question.
 const ASK_EVERY: u64 = SECOND;
-/// So many questions in a row without an answer, and the neighbour is gone.
+/// So many questions in a row may stay without an answer. With one more, the neighbour is gone.
 const LOST: u8 = 3;
 /// So many good answers in a row, and it belongs to the network.
 const PROVED: u8 = 2;
-/// If two neighbours answer, there is a switch between them that does not take part. Then this
-/// side stops asking for so long, as the standard wants.
+/// If two neighbours answer, there is a switch between them that does not take part. After so many
+/// questions in a row, this side stops asking for so long, as the standard wants.
+const CROWDED: u8 = 3;
 const CROWDED_FOR: u64 = 300 * SECOND;
 /// Answers that are kept to learn the speed, and the distances of which the middle one counts.
 const KEPT: usize = 8;
@@ -61,13 +62,16 @@ pub enum Link {
     NoAnswer,
     /// It answers, and is not proved yet. That takes some seconds.
     Proving,
-    /// It is further away than a cable can be. An ordinary switch lies between, or one of both
-    /// sides has no exact time stamps.
+    /// It is further away than a cable can be, or what it says is impossible, with a `delay_ns`
+    /// far below 0. An ordinary switch lies between, or one of both sides has no exact time stamps.
     TooFar {
         delay_ns: i64,
     },
     /// Several answer, so an ordinary switch lies between. It is asked again after five minutes.
     Several,
+    /// The network card is gone. If it comes back, or another one in its place, the follower needs
+    /// a new socket.
+    NoCard,
     Capable,
 }
 
@@ -75,6 +79,8 @@ pub(super) struct Peer {
     own: Port,
     /// The largest distance at which the neighbour is the next device and nothing lies between.
     most_delay_ns: i64,
+    /// The least that can be measured, a little below 0: both ends have their errors.
+    least_delay_ns: i64,
     sequence: u16,
     ask_at: u64,
     open: Option<Open>,
@@ -84,15 +90,25 @@ pub(super) struct Peer {
     kept: VecDeque<(i128, u64)>,
     delays: VecDeque<i64>,
     neighbour: Option<Neighbour>,
+    /// Who answered the last question: the first one, and whether others did too.
+    answered: Option<[u8; 8]>,
+    is_several: bool,
+    /// Questions in a row that several answered.
+    crowded: u8,
     is_crowded: bool,
+    /// Exchanges in a row that cannot be true.
+    odd: u8,
 }
 
 impl Peer {
-    /// `sequence` is any number. 800 ns is the usual `most_delay_ns` for copper.
-    pub(super) fn new(own: Port, most_delay_ns: i64, sequence: u16) -> Self {
+    /// `sequence` is any number. 800 ns is the usual `most_delay_ns` for copper. A time stamp can
+    /// be off by `unsure_ns`.
+    pub(super) fn new(own: Port, most_delay_ns: i64, unsure_ns: u64, sequence: u16) -> Self {
         Self {
             own,
             most_delay_ns,
+            // Four time stamps go into it, and then it is halved.
+            least_delay_ns: -i64::try_from(2 * unsure_ns).unwrap_or(i64::MAX),
             sequence,
             ask_at: 0,
             open: None,
@@ -101,7 +117,11 @@ impl Peer {
             kept: VecDeque::with_capacity(KEPT + 1),
             delays: VecDeque::with_capacity(KEPT + 1),
             neighbour: None,
+            answered: None,
+            is_several: false,
+            crowded: 0,
             is_crowded: false,
+            odd: 0,
         }
     }
 
@@ -110,11 +130,26 @@ impl Peer {
             _ if self.is_crowded => Link::Several,
             None => Link::NoAnswer,
             Some(known) if known.is_capable => Link::Capable,
-            Some(known) if known.delay_ns > self.most_delay_ns => Link::TooFar {
+            Some(known) if !self.is_near(known.delay_ns, false) => Link::TooFar {
                 delay_ns: known.delay_ns,
             },
             Some(_) => Link::Proving,
         }
+    }
+
+    /// Once it is near, it may be a little further away. That avoids changing back and forth.
+    fn is_near(&self, delay_ns: i64, was_near: bool) -> bool {
+        let more = if was_near { self.most_delay_ns / 8 } else { 0 };
+        (self.least_delay_ns..=self.most_delay_ns + more).contains(&delay_ns)
+    }
+
+    /// The cable or the card was away. Perhaps it leads to somebody else now.
+    pub(super) fn begin_anew(&mut self) {
+        if self.is_crowded {
+            self.is_crowded = false;
+            self.ask_at = 0;
+        }
+        self.crowded = 0;
     }
 
     pub(super) fn ask_at(&self) -> u64 {
@@ -132,6 +167,7 @@ impl Peer {
 
     fn forget(&mut self) {
         self.good = 0;
+        self.odd = 0;
         self.kept.clear();
         self.delays.clear();
         self.neighbour = None;
@@ -144,12 +180,27 @@ impl Peer {
         }
         if self.open.take().is_some() {
             self.unanswered = self.unanswered.saturating_add(1);
-            if self.unanswered >= LOST {
+            let known = self.neighbour.map(|known| known.clock);
+            // If only another one answered, the cable leads to that one now.
+            let is_other = !self.is_several && self.answered.is_some() && self.answered != known;
+            if self.unanswered > LOST || known.is_some() && is_other {
                 self.forget();
             }
         }
+        self.crowded = match std::mem::take(&mut self.is_several) {
+            true => self.crowded + 1,
+            false => 0,
+        };
+        self.answered = None;
+        self.is_crowded = self.crowded >= CROWDED;
+        if self.is_crowded {
+            self.forget();
+            self.unanswered = 0;
+            self.crowded = 0;
+            self.ask_at = now.saturating_add(CROWDED_FOR);
+            return None;
+        }
         self.ask_at = now + ASK_EVERY;
-        self.is_crowded = false;
         self.sequence = self.sequence.wrapping_add(1);
         self.open = Some(Open {
             sequence: self.sequence,
@@ -181,19 +232,24 @@ impl Peer {
             return;
         }
         let from = message.from;
+        if message.sequence == self.sequence && !self.is_crowded {
+            // Also once all is known: the other answer can come later.
+            let first = *self.answered.get_or_insert(from.clock);
+            self.is_several |= first != from.clock;
+        }
+        let known = self.neighbour;
+        if known.is_some_and(|known| !Self::is_from(&known, from)) {
+            // The one that is known counts as long as it answers.
+            return;
+        }
         let Some(open) = self.open_for(message.sequence) else {
             return;
         };
-        let known = open
+        let first = open
             .came
             .map(|came| came.1)
             .or(open.left.map(|left| left.0));
-        if known.is_some_and(|known| known != from) {
-            self.forget();
-            self.open = None;
-            self.unanswered = 0;
-            self.ask_at = now.saturating_add(CROWDED_FOR);
-            self.is_crowded = true;
+        if first.is_some_and(|first| first != from) {
             return;
         }
         match message.body {
@@ -221,14 +277,17 @@ impl Peer {
         };
         self.open = None;
         self.unanswered = 0;
-        // Another neighbour, or its clock or ours was set.
-        let is_same = self
-            .neighbour
-            .as_ref()
-            .is_none_or(|known| Self::is_from(known, port));
-        if !is_same || !self.is_steady(left, came) {
+        // A time stamp can be wrong once, and says nothing then. If it happens again, one of both
+        // clocks was set.
+        let is_possible = left >= arrived && came >= sent;
+        if !is_possible || !self.is_steady(left, came) {
+            self.odd += 1;
+            if self.odd == 1 && self.neighbour.is_some() {
+                return;
+            }
             self.forget();
         }
+        self.odd = 0;
         self.kept.push_back((left, came));
         if self.kept.len() > KEPT {
             self.kept.pop_front();
@@ -239,12 +298,9 @@ impl Peer {
         let held = held - held * i128::from(rate_ppb) / 1_000_000_000;
         let whole = i128::from(came) - i128::from(sent);
         let delay = i64::try_from((whole - held).div_euclid(2)).unwrap_or(i64::MAX);
-        let is_possible = held >= 0 && whole >= 0;
-        if is_possible {
-            self.delays.push_back(delay);
-            if self.delays.len() > KEPT {
-                self.delays.pop_front();
-            }
+        self.delays.push_back(delay);
+        if self.delays.len() > KEPT {
+            self.delays.pop_front();
         }
         let mut sorted: [i64; KEPT] = [i64::MAX; KEPT];
         for (to, delay) in sorted.iter_mut().zip(&self.delays) {
@@ -256,7 +312,8 @@ impl Peer {
             return;
         };
         let delay_ns = sorted[middle];
-        let is_near = is_possible && delay_ns <= self.most_delay_ns;
+        let was_near = self.neighbour.is_some_and(|known| known.is_capable);
+        let is_near = is_possible && self.is_near(delay_ns, was_near);
         self.good = match is_near {
             true => self.good.saturating_add(1),
             false => 0,
@@ -360,7 +417,7 @@ mod tests {
     }
 
     fn after(switch: &Switch, seconds: u64) -> Peer {
-        let mut peer = Peer::new(OWN, 800, u16::MAX - 2);
+        let mut peer = Peer::new(OWN, 800, 20, u16::MAX - 2);
         for second in 1..=seconds {
             exchange(&mut peer, switch, second * SECOND);
         }
@@ -385,7 +442,7 @@ mod tests {
     fn it_has_to_be_proved_first_and_what_is_far_away_never_is() {
         let one = after(&Switch { ppb: 0, ..USUAL }, 1).neighbour().unwrap();
         assert!(!one.is_capable);
-        assert_eq!(Peer::new(OWN, 800, 0).link(), Link::NoAnswer);
+        assert_eq!(Peer::new(OWN, 800, 20, 0).link(), Link::NoAnswer);
         let near = Switch { ppb: 0, ..USUAL };
         assert_eq!(after(&near, 1).link(), Link::Proving);
         assert_eq!(after(&near, 2).link(), Link::Capable);
@@ -408,6 +465,51 @@ mod tests {
         assert_eq!(after(&switch, 12).link(), Link::TooFar { delay_ns });
     }
 
+    /// It says that it held the question for far longer than the answer took.
+    #[test]
+    fn a_neighbour_with_impossible_times_is_not_near() {
+        let mut peer = Peer::new(OWN, 800, 20, 0);
+        for second in 1..20 {
+            let now = second * SECOND;
+            let asked = Message::read(&peer.ask(now).unwrap()).unwrap();
+            peer.sent(peer.sequence, now);
+            let one = answer(SWITCH, &asked, now);
+            let two = answer_follow_up(SWITCH, &asked, now + SECOND / 2);
+            peer.receive(&Message::read(&one).unwrap(), now + 1_000);
+            peer.receive(&Message::read(&two).unwrap(), now + 2_000);
+            assert_ne!(peer.link(), Link::Capable);
+        }
+        assert!(matches!(peer.link(), Link::TooFar { delay_ns } if delay_ns < -200_000_000));
+    }
+
+    /// At the edge, it does not change back and forth with each answer.
+    #[test]
+    fn once_it_is_near_it_may_be_a_little_further_away() {
+        let at = |way: u64| Switch { way, ..USUAL };
+        let mut peer = after(&at(790), 12);
+        for second in 13..60 {
+            exchange(&mut peer, &at(780 + second % 40), second * SECOND);
+            assert_eq!(peer.link(), Link::Capable);
+        }
+        (60..70).for_each(|second| exchange(&mut peer, &at(950), second * SECOND));
+        assert!(matches!(peer.link(), Link::TooFar { .. }));
+    }
+
+    #[test]
+    fn one_time_stamp_that_is_wrong_changes_nothing() {
+        for late in [5_000_000, 900_000_000] {
+            let mut peer = after(&USUAL, 12);
+            let asked = peer.ask(13 * SECOND).unwrap();
+            let (came, [answer, follow_up]) = USUAL.answers(&asked, 13 * SECOND);
+            peer.sent(peer.sequence, 13 * SECOND);
+            peer.receive(&answer, came + late);
+            peer.receive(&follow_up, came + late);
+            assert_eq!(peer.link(), Link::Capable);
+            exchange(&mut peer, &USUAL, 14 * SECOND);
+            assert_eq!(peer.link(), Link::Capable);
+        }
+    }
+
     #[test]
     fn without_answers_it_is_gone_and_one_that_waited_changes_nothing() {
         let mut peer = after(&USUAL, 12);
@@ -417,35 +519,59 @@ mod tests {
         };
         exchange(&mut peer, &late, 13 * SECOND);
         assert!(peer.neighbour().unwrap().is_capable);
-        for second in 14..=16 {
+        for second in 14..=17 {
             assert!(peer.neighbour().is_some());
             peer.ask(second * SECOND).unwrap();
             assert_eq!(peer.ask(second * SECOND + 1), None, "once a second");
         }
-        peer.ask(17 * SECOND).unwrap();
+        // The fourth without an answer.
+        peer.ask(18 * SECOND).unwrap();
         assert_eq!(peer.neighbour(), None);
     }
 
     #[test]
     fn two_neighbours_at_once_end_the_asking_for_five_minutes() {
-        let mut peer = after(&USUAL, 12);
-        let asked = peer.ask(13 * SECOND).unwrap();
         let other = Port {
             clock: [3; 8],
             number: 1,
         };
-        let (came, [one, _]) = USUAL.answers(&asked, 13 * SECOND);
-        let (_, [two, _]) = Switch {
+        let other = Switch {
             port: other,
             ..USUAL
+        };
+        let both = |peer: &mut Peer, now: u64| {
+            let asked = peer.ask(now).unwrap();
+            peer.sent(peer.sequence, now);
+            let (came, one) = USUAL.answers(&asked, now);
+            let (_, two) = other.answers(&asked, now);
+            // Whoever is first.
+            for message in [two[0], one[0], one[1], two[1]] {
+                peer.receive(&message, came);
+            }
+        };
+        let mut peer = after(&USUAL, 12);
+        // Once or twice can be somebody who only wants to disturb.
+        both(&mut peer, 13 * SECOND);
+        both(&mut peer, 14 * SECOND);
+        exchange(&mut peer, &USUAL, 15 * SECOND);
+        assert_eq!(peer.link(), Link::Capable);
+        for second in 16..19 {
+            both(&mut peer, second * SECOND);
+            assert_eq!(peer.link(), Link::Capable);
         }
-        .answers(&asked, 13 * SECOND);
-        peer.receive(&one, came);
-        peer.receive(&two, came);
+        assert_eq!(peer.ask(19 * SECOND), None);
         assert_eq!(peer.neighbour(), None);
         assert_eq!(peer.link(), Link::Several);
         assert_eq!(peer.ask(300 * SECOND), None);
-        assert!(peer.ask(314 * SECOND).is_some());
+        assert!(peer.ask(319 * SECOND).is_some());
+        assert_eq!(peer.link(), Link::NoAnswer);
+        // Then the cable is put somewhere else.
+        for second in 320..323 {
+            both(&mut peer, second * SECOND);
+        }
+        assert_eq!(peer.ask(323 * SECOND), None);
+        peer.begin_anew();
+        assert!(peer.ask(324 * SECOND).is_some());
     }
 
     #[test]
@@ -504,9 +630,12 @@ mod tests {
         ] {
             let mut peer = after(&USUAL, 12);
             exchange(&mut peer, &new, 13 * SECOND);
+            // Once can be a mistake.
+            assert!(Peer::is_from(&peer.neighbour().unwrap(), SWITCH));
+            exchange(&mut peer, &new, 14 * SECOND);
             let first = peer.neighbour().unwrap();
             assert!(!first.is_capable, "{first:?}");
-            for second in 14..26 {
+            for second in 15..27 {
                 exchange(&mut peer, &new, second * SECOND);
             }
             let found = peer.neighbour().unwrap();
@@ -520,7 +649,7 @@ mod tests {
     fn hostile_times_do_no_harm() {
         let most = i128::from(u64::MAX >> 16) * 1_000_000_000;
         for (arrived, left) in [(0, most), (most, 0), (0, 0), (most, most)] {
-            let mut peer = Peer::new(OWN, 800, 0);
+            let mut peer = Peer::new(OWN, 800, 20, 0);
             for second in 1..20 {
                 peer.ask(second * SECOND).unwrap();
                 peer.sent(peer.sequence, second * SECOND);

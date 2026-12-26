@@ -11,8 +11,10 @@ use std::collections::VecDeque;
 const BILLION: f64 = 1e9;
 /// Four seconds with 8 messages a second. Over that time, the speed of a crystal is steady.
 const KEPT: usize = 32;
-/// Before that, nothing is said.
-const LEAST: usize = 4;
+/// Before that (1.5 s), nothing is said: the first few can all be wrong in the same way.
+const LEAST: usize = 12;
+/// From here on, one that does not lie on the line is doubted.
+const CHECKED: usize = 4;
 /// So much can the speed change within the time that is looked at, in parts of a billion: a card
 /// that becomes warm. It is added to the error.
 const STEADY_PPB: f64 = 500.0;
@@ -110,7 +112,7 @@ impl Line {
             return Fits::Yes;
         }
         let point = (at, offset);
-        if let Some(fit) = self.fit.filter(|_| self.kept.len() >= LEAST) {
+        if let Some(fit) = self.fit.filter(|_| self.kept.len() >= CHECKED) {
             let since = at.wrapping_sub(fit.at) as f64;
             let allowed = 2.0 * (fit.off + 2.0 * unsure as f64);
             if fit.away(point).abs() > allowed + since * fit.rate_error() / BILLION {
@@ -219,9 +221,16 @@ mod tests {
         let jumped = |at| offset(at, 5_000) - 700_000;
         let fits = [55, 56, 57].map(|turn| line.add(turn * TURN, jumped(turn * TURN), 50));
         assert_eq!(fits, [Fits::No, Fits::No, Fits::Jump]);
-        line.add(58 * TURN, jumped(58 * TURN), 50);
-        let found = line.mapping(58 * TURN, 0).unwrap();
-        assert!(found.offset.abs_diff(jumped(58 * TURN)) <= 2 && line.is_certain());
+        assert_eq!(
+            line.mapping(57 * TURN, 0),
+            None,
+            "not known well enough yet"
+        );
+        for turn in 58..70 {
+            line.add(turn * TURN, jumped(turn * TURN), 50);
+        }
+        let found = line.mapping(69 * TURN, 0).unwrap();
+        assert!(found.offset.abs_diff(jumped(69 * TURN)) <= 2 && line.is_certain());
     }
 
     /// The speed of the other clock changes slowly, by 0.1 millionth in each second.

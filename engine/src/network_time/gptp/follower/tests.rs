@@ -213,6 +213,12 @@ fn silence_is_held_for_a_while_and_then_it_is_lost_and_comes_back_as_a_new_time(
     net.speaks = false;
     net.run(1);
     assert!(matches!(net.state(), State::Holding(source) if source == first));
+    // It comes back in time, and all goes on as before.
+    net.run(9);
+    net.speaks = true;
+    net.run(8);
+    assert_eq!(net.state(), State::Locked(first));
+    net.speaks = false;
     net.run(40);
     assert_eq!(net.state(), State::Lost);
     net.speaks = true;
@@ -222,7 +228,39 @@ fn silence_is_held_for_a_while_and_then_it_is_lost_and_comes_back_as_a_new_time(
     };
     assert_ne!(second.domain.time_base, first.domain.time_base);
     let status = net.follower.status();
-    assert_eq!((status.locks, status.unlocks), (2, 1));
+    assert_eq!((status.locks, status.unlocks), (3, 2));
+}
+
+#[test]
+fn without_announcements_for_a_moment_the_same_time_goes_on() {
+    let mut net = Net::new(300, 20_000, 0);
+    net.run(30);
+    let before = net.state();
+    net.announces = false;
+    net.run(6);
+    assert!(
+        matches!((net.state(), before), (State::Holding(now), State::Locked(then)) if now == then)
+    );
+    net.announces = true;
+    net.run(3);
+    assert_eq!(net.state(), before);
+}
+
+#[test]
+fn a_flood_of_questions_gets_few_answers() {
+    let mut net = Net::new(300, 0, 0);
+    let mut answers = 0;
+    for turn in 0..100_000_u64 {
+        let at = 100 * SECOND + turn * 20_000;
+        let asked = super::super::message::question(SWITCH, turn as u16);
+        let arrival = Arrival {
+            stamp: at,
+            local: at,
+        };
+        answers += u32::from(net.follower.receive(&asked, arrival, at).is_some());
+    }
+    // In two seconds.
+    assert!((20..=30).contains(&answers), "{answers}");
 }
 
 #[test]
@@ -270,6 +308,8 @@ fn what_strangers_and_circles_send_changes_nothing() {
         made_up::announce(stranger, 0xcc, &[[0xcc; 8]]),
         made_up::announce(SWITCH, 0xcc, &[[0xcc; 8], OWN.clock, SWITCH.clock]),
         made_up::announce(SWITCH, 1, &[]),
+        // Our own clock could be behind the end of what is looked at.
+        made_up::announce(SWITCH, 0xcc, &[[0xcc; 8]; 17]),
         made_up::sync(stranger, 5),
         made_up::follow_up(stranger, 5, 1, 0, (0, 9)),
     ] {
@@ -278,4 +318,22 @@ fn what_strangers_and_circles_send_changes_nothing() {
     assert_eq!(net.state(), before);
     net.run(10);
     assert_eq!(net.state(), before);
+    // Right behind each message of the neighbour, and with its number.
+    for _ in 0..80 {
+        let sequence = net.sequence;
+        net.turn();
+        let at = net.now + 6 * MS + 40_000;
+        let late = Arrival {
+            stamp: Net::card(at),
+            local: at,
+        };
+        for bytes in [
+            made_up::sync(SWITCH, sequence.wrapping_add(1)),
+            made_up::sync(stranger, sequence.wrapping_add(1)),
+            made_up::follow_up(stranger, sequence.wrapping_add(1), 7, 0, (0, 9)),
+        ] {
+            net.follower.receive(&bytes, late, at + 20_000);
+        }
+        assert_eq!(net.state(), before);
+    }
 }

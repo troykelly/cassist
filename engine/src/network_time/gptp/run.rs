@@ -2,9 +2,14 @@
 //! The thread of a gPTP follower on a raw Ethernet socket.
 
 use super::{
-    super::{date, run::End, Clock, REACH_NS},
+    super::{
+        date,
+        run::{End, Followed},
+        Clock, REACH_NS,
+    },
     follower::{Arrival, Follower, Settings, Status},
     message::{GROUP, PEER_BYTES, PROTOCOL},
+    peer::Link,
 };
 use crate::io::RawTime;
 use cassist_raw_ethernet::{Socket, Stamp};
@@ -17,10 +22,15 @@ use std::{
 };
 
 const ETHERNET: usize = 14;
-/// More than any message of a clock, and more than a card makes of a short frame.
-const FRAME: usize = 1_600;
+/// Enough for an announcement that passed 50 switches. A longer frame is lost, and none that is
+/// needed is so long.
+const FRAME: usize = 512;
+/// More than a card makes of a short frame.
+const OWN_FRAME: usize = 128;
 /// The state is looked at so often, even if nothing arrives.
 const TURN: Duration = Duration::from_millis(250);
+/// The same while there is nothing to look at.
+const IDLE: Duration = Duration::from_secs(1);
 /// While the time of a frame of ours is awaited, it is looked for so often.
 const FETCH: Duration = Duration::from_millis(1);
 /// Then it is given up, and the exchange is worth nothing.
@@ -75,22 +85,26 @@ pub(in super::super) fn follow(socket: Socket, settings: GptpSettings) -> io::Re
         follower,
         awaited: None,
         wait: Duration::MAX,
+        is_gone: false,
     };
     let (shared, status) = (Arc::clone(&clock.shared), Shown::default());
     clock.gptp = Some(Arc::clone(&status));
     thread::Builder::new()
         .name("network-time".into())
         .spawn(move || {
+            let shared = Followed(shared);
             while end.read().is_err() {
                 if runner.turn().is_err() {
-                    // The network card can be gone for a while.
+                    // The network card can be gone for a while, or the cable be out.
+                    runner.is_gone = true;
+                    runner.follower.begin_link_anew();
                     thread::sleep(RETRY);
                     let _ = runner.socket.join(GROUP);
                 }
                 let now = RawTime::now().ns();
                 let (state, mapping) = runner.follower.state(now);
-                shared.publish(state, mapping);
-                *status.lock().unwrap_or_else(PoisonError::into_inner) = runner.follower.status();
+                shared.0.publish(state, mapping);
+                *status.lock().unwrap_or_else(PoisonError::into_inner) = runner.status();
             }
         })?;
     Ok(clock)
@@ -103,6 +117,8 @@ struct Runner {
     awaited: Option<u64>,
     /// How long the socket waits, as it was told last.
     wait: Duration,
+    /// The last frame could not be sent, because there is no card or no cable.
+    is_gone: bool,
 }
 
 /// `None` for a time stamp of the card, whose clock is not followed yet.
@@ -114,6 +130,17 @@ fn local(stamp: Stamp) -> io::Result<Option<u64>> {
 }
 
 impl Runner {
+    fn status(&self) -> Status {
+        let status = self.follower.status();
+        match self.is_gone {
+            true => Status {
+                link: Link::NoCard,
+                ..status
+            },
+            false => status,
+        }
+    }
+
     fn send(&mut self, message: &[u8; PEER_BYTES]) -> io::Result<()> {
         // Up to the least length of a frame.
         let mut frame = [0; ETHERNET + PEER_BYTES];
@@ -126,6 +153,7 @@ impl Runner {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             result => result?,
         }
+        self.is_gone = false;
         self.awaited = Some(RawTime::now().ns());
         self.fetch()
     }
@@ -133,7 +161,7 @@ impl Runner {
     /// Takes the times of all of our frames that are known by now. What waits there takes its room
     /// from the frames that are received.
     fn fetch(&mut self) -> io::Result<()> {
-        let mut frame = [0; FRAME];
+        let mut frame = [0; OWN_FRAME];
         while let Some((length, stamp)) = self.socket.sent(&mut frame)? {
             self.awaited = None;
             let (Some(bytes), Some(at)) = (frame.get(ETHERNET..length), local(stamp)?) else {
@@ -152,11 +180,14 @@ impl Runner {
         if let Some(question) = self.follower.ask(now) {
             self.send(&question)?;
         }
-        self.awaited = self.awaited.filter(|since| now - since < FETCH_MOST_NS);
+        // It can have been sent after `now` was read.
+        let is_recent = |since: &u64| now.saturating_sub(*since) < FETCH_MOST_NS;
+        self.awaited = self.awaited.filter(is_recent);
         let until = Duration::from_nanos(self.follower.ask_at().saturating_sub(now));
+        let most = if self.follower.is_idle() { IDLE } else { TURN };
         let wait = match self.awaited {
             Some(_) => FETCH,
-            None => until.clamp(FETCH, TURN),
+            None => until.clamp(FETCH, most),
         };
         if wait != self.wait {
             self.socket.set_timeout(wait)?;
@@ -200,11 +231,22 @@ mod tests {
         assert!(command.args(words).status().unwrap().success());
     }
 
-    /// A made-up switch on the other end of a virtual cable. Its clock is that of this computer
-    /// plus a constant, and its times are those of the kernel, as ours.
     #[test]
     #[ignore = "needs a private network"]
     fn private_network_follows_a_neighbour_over_a_real_socket() {
+        follows_a_neighbour(None);
+    }
+
+    /// Its frames leave 5 ms after they were given to it, and so do their time stamps.
+    #[test]
+    #[ignore = "needs a private network"]
+    fn private_network_a_card_that_sends_late_is_no_trouble() {
+        follows_a_neighbour(Some("tc qdisc add dev here root netem delay 5ms"));
+    }
+
+    /// A made-up switch on the other end of a virtual cable. Its clock is that of this computer
+    /// plus a constant, and its times are those of the kernel, as ours.
+    fn follows_a_neighbour(before: Option<&str>) {
         const AHEAD: u64 = 1_800_000_000_000_000_000;
         let mut cards = std::process::Command::new("ip");
         let cards = cards.args(["-o", "link", "show", "up"]).output().unwrap();
@@ -212,6 +254,7 @@ mod tests {
         system("ip link add here type veth peer name there");
         system("ip link set here up");
         system("ip link set there up");
+        before.into_iter().for_each(system);
         let settings = GptpSettings {
             max_error_ns: 1_000_000,
             most_delay_ns: 1_000_000,
@@ -284,8 +327,12 @@ mod tests {
             }
         }
         let status = clock.gptp_status().unwrap();
-        println!("{asked_us} questions, at most {worst} ns off, {status:?}");
+        println!(
+            "{asked_us} questions, at most {worst} ns off, {:?}",
+            status.link
+        );
         assert!(asked_us > 10);
+        assert_eq!(status.link, Link::Capable);
         // We ask it as well, and it is answered.
         let asked = super::super::message::question(own, 77);
         send(&asked);
@@ -303,9 +350,25 @@ mod tests {
             }
         }
         assert!(got.len() == 2 && got[0] <= got[1], "{got:?}");
+        // The cable is out, and then in again.
+        system("ip link set there down");
+        let link = || clock.gptp_status().unwrap().link;
+        let wait_for = |wanted: fn(Link) -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !wanted(link()) {
+                assert!(Instant::now() < end, "{:?}", link());
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(|link| link != Link::Capable);
+        system("ip link set there up");
+        // Nobody answers any more in this test, but it asks again.
+        wait_for(|link| link == Link::NoAnswer);
+        system("ip link del here");
+        wait_for(|link| link == Link::NoCard);
         let weak = Arc::downgrade(&clock.shared);
         drop(clock);
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(Duration::from_millis(2_500));
         assert_eq!(weak.strong_count(), 0, "the thread ends");
     }
 }

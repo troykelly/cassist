@@ -18,6 +18,10 @@ const MISSED: u64 = 3;
 /// A clock that is gone is held so long, and until its error is so many times the largest one.
 const HOLD_MOST: u64 = 30 * SECOND;
 const HOLD_ERRORS: u64 = 5;
+/// Questions of the neighbour that are answered: so many at once, and one more after each of these
+/// times. It asks once a second.
+const ANSWERS: u64 = 8;
+const ANSWER_EVERY: u64 = SECOND / 10;
 
 /// From the exponent in a message, kept between 1/128 and 64 seconds.
 fn interval(exponent: i8) -> u64 {
@@ -69,6 +73,10 @@ pub(super) struct Follower {
     sync: Option<(u16, u64)>,
     /// The question that is answered, until the time of the answer is known.
     answered: Option<Message>,
+    /// When the allowance for answers will be, or was, full again.
+    answers_full: u64,
+    /// The grandmaster whose time the line has. It stays while the time is held.
+    followed: Option<[u8; 8]>,
     jumps: Option<u16>,
     line: Line,
     /// By how much the way to the neighbour can be wrong: it is measured there and back, and one
@@ -87,11 +95,18 @@ impl Follower {
         Self {
             own,
             settings,
-            peer: Peer::new(own, settings.most_delay_ns, sequence),
+            peer: Peer::new(
+                own,
+                settings.most_delay_ns,
+                settings.stamp_error_ns,
+                sequence,
+            ),
             announce: None,
             heard: None,
             sync: None,
             answered: None,
+            answers_full: 0,
+            followed: None,
             jumps: None,
             line: Line::default(),
             way: 0,
@@ -111,6 +126,16 @@ impl Follower {
 
     pub(super) fn ask_at(&self) -> u64 {
         self.peer.ask_at()
+    }
+
+    /// The cable or the card was away.
+    pub(super) fn begin_link_anew(&mut self) {
+        self.peer.begin_anew();
+    }
+
+    /// Nothing changes until a message comes or it is time for a question.
+    pub(super) fn is_idle(&self) -> bool {
+        self.announce.is_none() && self.locked.is_none()
     }
 
     /// One of our own frames left at `stamp`, by the clock of the time stamps. If it was an
@@ -144,6 +169,12 @@ impl Follower {
         }
         match message.body {
             Body::Question => {
+                // Somebody can send any number of them, and each answer is two frames.
+                let full = self.answers_full.max(now) + ANSWER_EVERY;
+                if full > now + ANSWERS * ANSWER_EVERY {
+                    return None;
+                }
+                self.answers_full = full;
                 self.answered = Some(message);
                 return Some(answer(self.own, &message, at.stamp));
             }
@@ -151,12 +182,15 @@ impl Follower {
                 self.peer.receive(&message, at.stamp);
             }
             Body::Announce(announce) => self.announced(&message, announce, now),
-            Body::Sync => self.sync = Some((message.sequence, at.local)),
+            Body::Sync => {
+                self.capable(message.from)?;
+                self.sync = Some((message.sequence, at.local));
+            }
             Body::FollowUp { time, jumps, .. } => {
+                let neighbour = self.capable(message.from)?;
                 let sync = self
                     .sync
                     .take_if(|(sequence, _)| *sequence == message.sequence);
-                let neighbour = self.capable(message.from)?;
                 if self
                     .jumps
                     .replace(jumps)
@@ -200,15 +234,18 @@ impl Follower {
         if self.capable(message.from).is_none() || announce.steps >= 255 {
             return;
         }
-        let way = &announce.path[..announce.path_length.min(announce.path.len())];
+        // One that is too long to be looked at could hide a circle.
+        let Some(way) = announce.path.get(..announce.path_length) else {
+            return;
+        };
         if announce.grandmaster == self.own.clock || way.contains(&self.own.clock) {
             // It comes back to us in a circle.
             return;
         }
-        let before = self.announce.map(|(before, ..)| before.grandmaster);
-        if before != Some(announce.grandmaster) {
-            self.jumps = None;
+        if self.followed != Some(announce.grandmaster) {
             self.begin_anew();
+            self.followed = Some(announce.grandmaster);
+            self.jumps = None;
         }
         self.was_found = true;
         self.announce = Some((announce, now, interval(message.interval)));
@@ -294,6 +331,7 @@ impl Follower {
             }
             // From here on, a jump could not be told from drift.
             self.begin_anew();
+            self.jumps = None;
         }
         let state = match self.source() {
             Some(source) => State::Settling(source),

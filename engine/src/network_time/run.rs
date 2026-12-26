@@ -79,7 +79,8 @@ fn follow_on(settings: Settings, ports: [u16; 2]) -> io::Result<Clock> {
         .name("network-time".into())
         .spawn(move || {
             let _end = end;
-            run(follower, sockets, settings.interface, ports[0], &shared);
+            let shared = Followed(shared);
+            run(follower, sockets, settings.interface, ports[0], &shared.0);
         })?;
     Ok(clock)
 }
@@ -104,6 +105,16 @@ impl End {
 impl Drop for End {
     fn drop(&mut self) {
         let _ = self.0.write(1);
+    }
+}
+
+/// Belongs to the thread that follows. If that ends by a fault of its own, nobody would say any
+/// more that the time is old.
+pub(super) struct Followed(pub(super) Arc<Shared>);
+
+impl Drop for Followed {
+    fn drop(&mut self) {
+        self.0.publish(State::Lost, None);
     }
 }
 

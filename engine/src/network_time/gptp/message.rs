@@ -136,7 +136,7 @@ impl Message {
     /// `bytes` begin after the Ethernet header, and can have padding behind them. `None` for
     /// another protocol or kind, and for a damaged message.
     pub(super) fn read(bytes: &[u8]) -> Option<Self> {
-        let [kind, version, high, low, domain, _, flags, ..] = *bytes else {
+        let [kind, version, high, low, domain, ..] = *bytes else {
             return None;
         };
         // The upper half of the first byte tells it from PTP.
@@ -144,16 +144,15 @@ impl Message {
             return None;
         }
         let bytes = bytes.get(..usize::from(u16::from_be_bytes([high, low])))?;
-        const TWO_STEPS: u8 = 2;
         let body = match kind & 0x0f {
-            // With one step, the time would be in the message itself. The first edition of the
-            // standard does not know that, and no one may send it unasked.
-            0 if flags & TWO_STEPS != 0 => Body::Sync,
+            // The flag for two steps is not looked at: the first edition of the standard ignores
+            // it. If somebody sends the time in the message itself, no follow-up comes.
+            0 => Body::Sync,
             2 => {
                 bytes.get(PEER_BYTES - 1)?;
                 Body::Question
             }
-            3 if flags & TWO_STEPS != 0 => Body::Answer {
+            3 => Body::Answer {
                 arrived: time(bytes, HEADER)?,
                 to: port(bytes, 44)?,
             },

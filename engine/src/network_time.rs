@@ -56,6 +56,8 @@ pub enum State {
     Searching,
     /// One was found, but it is not known well enough.
     Settling(Source),
+    /// It is known as well as was asked for. With gPTP, the error is no proved limit, see
+    /// [`Clock::follow_gptp`].
     Locked(Source),
     /// It was locked. Now it is not heard, or not exact enough, or a message contradicts it.
     /// Its time goes on at the last speed for a while. The error is an expectation then and
@@ -66,7 +68,7 @@ pub enum State {
 }
 
 /// A network time. The true one is at most `error_ns` away while the state is `Locked`, if the grandmaster is
-/// right. While it is `Holding`, that is an expectation.
+/// right. While it is `Holding`, that is an expectation, and with gPTP always.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Time {
     pub ns: u64,
@@ -102,6 +104,9 @@ impl Clock {
 
     /// Starts to follow the clock of AVB and Milan. `socket` is a raw one for the protocol
     /// 0x88F7, on the network card of the sound. Only one follower for each card.
+    ///
+    /// **Here `Locked` is no promise about the error.** It is an expectation, because nobody knows by
+    /// how much the time stamps of the kernel are off.
     pub fn follow_gptp(
         socket: cassist_raw_ethernet::Socket,
         settings: GptpSettings,

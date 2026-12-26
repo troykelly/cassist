@@ -142,28 +142,37 @@ neighbour over virtual network cards.
 
 - **It speaks only with the device at the other end of the cable.** It asks once a second how far that
   one is, and answers the same question. Only a neighbour that is near enough takes part, and only its time
-  counts. `GptpStatus::link` says `Capable`, or why not: `NoAnswer`, `Proving`, `TooFar` or `Several`. It can be
-  `Capable` without a grandmaster. **Without it, nothing may be reserved.**
+  counts. `GptpStatus::link` says `Capable`, or why not: `NoAnswer`, `Proving`, `TooFar`, `Several` or `NoCard`.
+  It can be `Capable` without a grandmaster. **Without it, nothing may be reserved.** One impossible time
+  stamp does not end it. A distance that comes near the limit may go beyond it by an eighth.
+- **If the network card is removed,** the follower needs a new socket, also if another card gets the same name.
+  If only the cable was out, it goes on by itself.
 - **A real AVB switch is not possible yet.** It normally takes a neighbour only up to 800 ns away. That needs
   time stamps made by the network card, and nothing switches those on yet. With the time stamps of the
   kernel used here, this computer seems to be several microseconds away. That follows from the way it is
   measured; no switch was at hand to try it.
-- **The grandmaster** is the one that the neighbour names. This is never a grandmaster itself.
-  `GptpStatus` has its identity and the way to it also before the lock, and counts locks and their ends.
+- **The grandmaster** is the one that the neighbour names. This is never a grandmaster itself. So with
+  two computers with Cassist on one cable and nothing else, there is no time, and so no sound over AVB.
+  `GptpStatus` has the identity and the way to it also before the lock, and counts locks and their ends.
 - **The time** is a straight line through the last four seconds of measurements. Three in a row that agree
   with each other and not with the line are a jump, and so is a new count of jumps from the grandmaster.
   Then `time_base` is new. Without messages for three of their intervals it is `Holding`, for 30 s at most.
+  If the same grandmaster comes back in that time, all goes on as before.
 - **The error** is made of the way to the neighbour, of what a time stamp can be off, and of the
   measurements that lie furthest from the line. How far the kernel's time stamps are off is set to 5 us.
-  **That is a guess.** So `error_ns` is no proved limit here, unlike above.
+  **That is a guess.** So `error_ns` is no proved limit here, unlike above. In a reviewer's simulation it was
+  never wrong with time stamps that were 1 us off. If one in four came 80 us late, 1 of 700 looks was wrong,
+  by up to 76 us.
+- **Anybody on the cable can send wrong messages,** and nothing in this protocol protects from that. Those of
+  others than the neighbour change nothing. Questions are answered at most ten times a second.
 
 | At most off, with a made-up neighbour | |
 | --- | --- |
 | Simulated, time stamps up to 40 ns off, 2 minutes | 33 ns |
 | Over virtual network cards with the kernel's time stamps, busy ARM64 machine, 11 runs of 15 s | 1.0 to 2.1 us in ten, 84 us in one |
 
-It needs a raw Ethernet socket. Whoever opens that needs a right, and the follower does not. It wakes about
-20 times a second, and once a millisecond for a moment after each frame that it sends.
+It needs a raw Ethernet socket. Whoever opens that needs a right, and the follower does not. A reviewer
+counted 10 wake-ups a second while it follows. Without a neighbour it is meant to be one or two.
 
 ## Rate adaptation
 
