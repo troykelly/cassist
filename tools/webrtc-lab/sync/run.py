@@ -70,7 +70,7 @@ def main():
     if way == "reference":
         return without_browser(folder, seconds)
     whip, whep, token = lab.free_port(), lab.free_port(), secrets.token_urlsafe(24)
-    got = threading.Event()
+    got, writing = threading.Event(), threading.Lock()
 
     class Page(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -97,7 +97,12 @@ def main():
             self.send_error(404)
 
         def do_POST(self):
-            (folder / "page.json").write_bytes(self.rfile.read(int(self.headers["Content-Length"])))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/state":
+                with writing, open(folder / "state.jsonl", "ab") as state:
+                    state.write(body + b"\n")
+                return self.give(b"{}")
+            (folder / "page.json").write_bytes(body)
             self.give(b"{}")
             got.set()
 
@@ -133,7 +138,7 @@ def main():
                                    stdout=open(folder / "chromium.log", "w"), stderr=subprocess.STDOUT)
         time.sleep(5)
         before, since = cpu_seconds(browser.pid), time.monotonic()
-        time.sleep(max(1, seconds - 6))
+        got.wait(max(1, seconds - 6))  # Earlier only if the page gave up.
         used = (cpu_seconds(browser.pid) - before) / (time.monotonic() - since)
         finished = got.wait(60)
     finally:

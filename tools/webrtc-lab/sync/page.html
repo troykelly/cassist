@@ -10,6 +10,10 @@ const settings = JSON.parse(decodeURIComponent(location.hash.slice(1)));
 const report = {agent: navigator.userAgent, ways: {}, outputs: [], clocks: [], notes: []};
 const wait = ms => new Promise(done => setTimeout(done, ms));
 const RATE = 48000;
+// At once and in a file, so that a run that goes wrong says where.
+const tell = (what, value) => fetch('/state', {method: 'POST', body: JSON.stringify({ms: Math.round(performance.now()), what, value})}).catch(() => {});
+addEventListener('error', event => tell('error', event.message));
+addEventListener('unhandledrejection', event => tell('rejection', String(event.reason)));
 
 // The engine's clock against performance.now(), in ms, with hard limits on both sides.
 const clock = {lower: -Infinity, upper: Infinity, at: 0,
@@ -28,15 +32,21 @@ const clock = {lower: -Infinity, upper: Infinity, at: 0,
   offset() { return (this.lower + this.upper) / 2; },
 };
 
-async function connect(peer, relay) {
+async function connect(peer, way, relay) {
+  for (const kind of ['iceGatheringState', 'iceConnectionState', 'connectionState'])
+    peer.addEventListener(kind.toLowerCase().replace('state', 'statechange'), () => tell(`${way} ${kind}`, peer[kind]));
+  peer.addEventListener('icecandidate', ({candidate}) => tell(`${way} own candidate`, candidate?.candidate ?? 'end'));
+  peer.addEventListener('icecandidateerror', event => tell(`${way} candidate error`, `${event.errorCode} ${event.errorText}`));
   const offer = await peer.createOffer();
   offer.sdp = offer.sdp.replace('useinbandfec=1', 'useinbandfec=1;stereo=1');
   await peer.setLocalDescription(offer);
   const reply = await fetch(settings.whep, {method: 'POST', body: peer.localDescription.sdp,
     headers: {'Content-Type': 'application/sdp', Authorization: `Bearer ${settings.token}`}});
+  tell(`${way} answer`, reply.status);
   if (reply.status !== 201) throw new Error(`${reply.status}`);
   let answer = await reply.text();
   if (relay) answer = answer.replace(/(a=candidate:.* udp \d+ [\d.]+ )\d+/g, `$1${relay}`);
+  tell(`${way} candidates of the engine`, answer.match(/a=candidate:.*/g));
   await peer.setRemoteDescription({type: 'answer', sdp: answer});
 }
 
@@ -75,17 +85,32 @@ function listen(context, sides, way) {
 
 async function main() {
   const context = new AudioContext({sampleRate: RATE, latencyHint: settings.hint ?? 'playback'});
+  tell('begins', navigator.userAgent);
   await context.audioWorklet.addModule('/worklet.js');
   await context.resume();
+  tell('audio', context.state);
   for (let i = 0; i < 10; i++) await clock.ask();
   // Each way has a side of its own, so both have the same computer, the same loss and the same output.
   const ways = settings.way === 'both' ? ['own', 'buffer'] : [settings.way];
   const sides = new ChannelMergerNode(context, {numberOfInputs: 2});
   sides.connect(context.destination);
   const all = ways.map(way => listen(context, sides, way));
-  for (const {way, peer} of all) await connect(peer, settings.relays?.[way]);
+  for (const {way, peer} of all) await connect(peer, way, settings.relays?.[way]);
   let line;
-  while (!line?.due_ns) { await wait(50); line = await (await fetch('/line')).json(); }
+  const latest = performance.now() + 20_000;
+  while (!line?.due_ns) {
+    if (performance.now() > latest) {
+      for (const {way, peer} of all) {
+        const kinds = ['local-candidate', 'remote-candidate', 'candidate-pair', 'transport'];
+        tell(`${way} at the end`, [peer.iceConnectionState, peer.connectionState,
+          ...[...(await peer.getStats()).values()].filter(one => kinds.includes(one.type))]);
+      }
+      await wait(500);
+      throw new Error('no listener was connected within 20 s, see state.jsonl');
+    }
+    await wait(50);
+    line = await (await fetch('/line')).json();
+  }
   report.line = line;
   // What the browser says about its output jumps by many ms on a busy computer, while the sound itself
   // runs evenly. So the middle of the last 5 seconds counts, not the last word.
