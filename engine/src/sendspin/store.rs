@@ -10,6 +10,9 @@
 //! then the key is used. So a power cut can leave a key without a mark, but never a mark without a
 //! key.
 //!
+//! One thing cannot be told: if somebody puts back old settings from a time before the key, and the
+//! file is lost as well, that looks like the very first start.
+//!
 //! Every change blocks on the disk. Keep it off threads for sound and for the network.
 
 #[cfg(test)]
@@ -182,6 +185,8 @@ impl Content {
                 .clone()
                 .all(|device| !matches!(&device.permit, Permit::Paired(key) if *key == open))
             && differ(self.own.iter().map(|own| own.line.as_str()).collect())
+            // Two with one key would be one client, and a server would throw one of them out.
+            && differ(self.own.iter().map(|own| own.key.0).collect())
             && self.own.iter().all(|own| {
                 own.pairing_psk != open
                     && own.key != self.key
@@ -306,7 +311,8 @@ pub fn open(
         folder,
         owner,
         content,
-        is_unsure: false,
+        // Whoever wrote it may not have come to the end. So the first change is written in any case.
+        is_unsure: true,
     };
     let is_marked = match (mark, engine) {
         // Without a mark that is known, the key goes on, since it is there. Nothing has to be
@@ -323,9 +329,8 @@ pub fn open(
     if is_marked {
         return Ok(Found::Store(store));
     }
-    // Whoever wrote it may not have come to the end: it can be there, and still be lost by a power
-    // cut. So it is written once more, as the mark must never come before the key.
-    store.is_unsure = true;
+    // It can be there, and still be lost by a power cut. So it is written once more, as the mark must
+    // never come before the key.
     store.make_sure()?;
     Ok(Found::Unmarked(Unmarked(store)))
 }
@@ -362,15 +367,17 @@ fn version_of(bytes: &[u8]) -> Option<u64> {
 /// would let the stolen keys go on in silence. It is safe on the disk when this returns. The
 /// blocks of the disk are not wiped.
 ///
-/// It goes by the two names alone: a link of that name goes too, but never what it points to.
+/// It goes by the two names alone: a link of that name goes too, but never what it points to. If one
+/// cannot be deleted, the other one still goes.
 pub fn destroy(folder: &OwnedFd) -> Result<(), Error> {
-    for name in [FILE, TEMPORARY] {
-        match unlinkat(folder, name, UnlinkatFlags::NoRemoveDir) {
-            Ok(()) | Err(Errno::ENOENT) => {}
-            Err(_) => return Err(Error::NotSaved),
-        }
-    }
-    fsync(folder).map_err(|_| Error::NotSaved)
+    let gone = [FILE, TEMPORARY].map(|name| {
+        let result = unlinkat(folder, name, UnlinkatFlags::NoRemoveDir);
+        matches!(result, Ok(()) | Err(Errno::ENOENT))
+    });
+    let is_safe = fsync(folder).is_ok();
+    (is_safe && gone == [true; 2])
+        .then_some(())
+        .ok_or(Error::NotSaved)
 }
 
 /// Removes what a crash has left behind, with all keys in it. Only an ordinary private file of this

@@ -75,6 +75,15 @@ impl Home {
         fs::set_permissions(self.file(), fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    /// The file as it is now. While it is held open, no new file can get its number.
+    fn held(&self) -> File {
+        File::open(self.file()).unwrap()
+    }
+
+    fn is_still(&self, held: &File) -> bool {
+        fs::metadata(self.file()).unwrap().ino() == held.metadata().unwrap().ino()
+    }
+
     fn text(&self) -> String {
         fs::read_to_string(self.file()).unwrap()
     }
@@ -228,6 +237,9 @@ fn what_only_a_fault_can_write_is_refused() {
     known.devices[0].permit = Permit::Paired(sentinel());
     let mut same = good.clone();
     same.own[0].key = secret(1);
+    let mut twins = good.clone();
+    twins.own.push(twins.own[0].clone());
+    twins.own[1].line = "b".into();
     let mut many = good.clone();
     many.own[0].servers = (0..=MAX_SERVERS as u8).map(server).collect();
     for (content, is_good) in [
@@ -235,6 +247,7 @@ fn what_only_a_fault_can_write_is_refused() {
         (double, false),
         (known, false),
         (same, false),
+        (twins, false),
         (many, false),
     ] {
         home.write(&serde_json::to_string(&content).unwrap());
@@ -296,7 +309,10 @@ fn after_a_theft_all_keys_go() {
     ));
     // Something that cannot go so is not called gone.
     fs::create_dir(home.file()).unwrap();
+    let left = home.0 .0.join(TEMPORARY);
+    fs::write(&left, "keys").unwrap();
     assert_eq!(destroy(&folder), Err(Error::NotSaved));
+    assert!(!left.exists(), "the other one goes all the same");
 }
 
 #[test]
@@ -318,16 +334,20 @@ fn a_change_that_cannot_be_saved_did_not_happen() {
 #[test]
 fn nothing_is_written_if_nothing_changes() {
     let home = Home::new();
-    let mut store = home.made();
+    home.made();
+    let mut store = home.again();
+    // Only the first time after a start, as nobody knows whether the last save came to its end.
+    let first = home.held();
+    store.forget(id(9)).unwrap();
+    assert!(!home.is_still(&first));
     store.approve(id(2), name("Kitchen"), true).unwrap();
-    let file = || fs::metadata(home.file()).unwrap().ino();
-    let before = file();
+    let before = home.held();
     store.approve(id(2), name("Kitchen"), true).unwrap();
     store.forget(id(9)).unwrap();
     store.rename(id(2), name("Kitchen")).unwrap();
-    assert_eq!(file(), before);
+    assert!(home.is_still(&before));
     store.rename(id(2), name("Hall")).unwrap();
-    assert_ne!(file(), before);
+    assert!(!home.is_still(&before));
 }
 
 #[test]
@@ -372,9 +392,9 @@ fn a_full_client_forgets_the_server_that_it_used_least() {
     assert_eq!(servers.len(), MAX_SERVERS);
     assert_eq!(servers[MAX_SERVERS - 2].id, id(0), "its use was written");
     // The last one again: nothing to write.
-    let before = fs::metadata(home.file()).unwrap().ino();
+    let before = home.held();
     store.used_own("a", id(100)).unwrap();
-    assert_eq!(fs::metadata(home.file()).unwrap().ino(), before);
+    assert!(home.is_still(&before));
     // All connected: refused, and nobody is lost.
     let all: Vec<Id> = servers.iter().map(|server| server.id).collect();
     assert_eq!(store.pair_own("a", server(101), &all), Err(Error::Full));
@@ -428,9 +448,9 @@ fn a_removal_is_never_only_in_memory() {
     store.forget(id(2)).unwrap();
     assert_eq!(home.again().trust(id(2)), Trust::Unknown);
     // Sure again: what changes nothing is not written.
-    let before = fs::metadata(home.file()).unwrap().ino();
+    let before = home.held();
     store.forget(id(2)).unwrap();
-    assert_eq!(fs::metadata(home.file()).unwrap().ino(), before);
+    assert!(home.is_still(&before));
 }
 
 /// Found in review: a key that is only just there may be gone after a power cut.
@@ -444,17 +464,13 @@ fn a_key_is_safe_before_anybody_may_mark_it() {
         failing(|| folder.create(secret(9)).err()),
         Some(Error::NotSaved)
     );
-    let before = fs::metadata(home.file()).unwrap().ino();
+    let before = home.held();
     let opened = failing(|| home.open_with(Mark::None).err());
     assert_eq!(opened, Some(Error::NotSaved));
     let Ok(Found::Unmarked(store)) = home.open_with(Mark::None) else {
         panic!("it has to be marked first");
     };
-    assert_ne!(
-        fs::metadata(home.file()).unwrap().ino(),
-        before,
-        "written once more"
-    );
+    assert!(!home.is_still(&before), "written once more");
     assert!(*store.marked().key() == secret(9));
 }
 
