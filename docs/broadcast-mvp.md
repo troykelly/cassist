@@ -31,6 +31,7 @@ row's rules and the shared gates that apply to it. A failure blocks Audio MVP.
 | [WebRTC](https://github.com/troykelly/cassist/issues/358) | WRTC-RX: an independent sender becomes a source | WRTC-TX: an independent receiver plays a programme |
 | [RTP / RTSP](https://github.com/troykelly/cassist/issues/17) | RTP-RX: play an independent RTP stream and an RTSP server's session | RTP-TX: send RTP and serve RTSP to an independent player |
 | [VBAN](https://github.com/troykelly/cassist/issues/359) | VBAN-RX: play an independent sender's stream | VBAN-TX: send to an independent receiver |
+| Sendspin | SEND-RX: as a server, take in an independent client's `source`; as a player, play what an independent server sends | SEND-TX: as a server, play to independent players in sync; as a `source`, be taken in by an independent server |
 | [OSC](https://github.com/troykelly/cassist/issues/360) | OSC-RX: an independent program controls the engine | OSC-TX: the engine reports to and controls an independent program |
 
 ## Discovery
@@ -107,6 +108,15 @@ These minimum product cases do not replace normative requirements:
 - **VBAN:** audio streams with their name, rate, channels and format. It has no
   common clock: measure the drift and adapt the rate, or report the output as
   not synchronised.
+- **Sendspin:** name the edition of the [specification](https://github.com/Sendspin/spec)
+  that is implemented. On 26 December 2026 it is 1.0.0-rc2, not final: follow its changes
+  until then. As a server, all roles that it demands: player, source, controller,
+  metadata, artwork, visualizer and color; both ways to connect, both cipher suites and
+  all three ways to pair. Find clients and be found by mDNS. Test with its
+  [conformance tools](https://github.com/Sendspin/conformance) and, for each direction,
+  with an implementation that shares no code with ours. Measure the sync with other
+  kinds of outputs too, not only between Sendspin players. Passing those tools is no
+  certification.
 - **OSC:** [OSC 1.0](https://opensoundcontrol.stanford.edu/spec-1_0.html) messages
   and bundles with time tags, and a documented address space. It has no sign-in, so
   it is off until a person turns it on for one interface.
