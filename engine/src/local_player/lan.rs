@@ -7,17 +7,20 @@
 //! log. The service can end and start again while the player runs.
 
 use super::{
+    announce::{self, Announced},
     audio::{self, try_limits, try_limits_again, Helpers, Limits, Trial},
     backup::{spool, Archive},
     identity::{self, Access, Folder},
     protocol::{LanAnswer, LanReport, LastBackup, PairCode, PairingEntry, RemovalSave, Response},
     server::thread_builder,
+    volume::Saved,
     LanListener, LanOptions,
 };
 use crate::{
     lan::{
-        AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused, GrantId,
-        PairedController, PairingError, Permission, RedeemError, GRANT_SECS, MAX_PAIRINGS,
+        last_used, AccessList, AccessReason, AccessRefused, AccessState, ClockSample, CodeRefused,
+        ControllerId, GrantId, PairedController, PairingError, Permission, RedeemError, Removals,
+        GRANT_SECS, MAX_PAIRINGS,
     },
     lan_service::{
         LocalService, PairingHealth, PairingRevocation, PairingShutdownError, PairingStartError,
@@ -91,6 +94,9 @@ pub(super) const NOT_FIRST: &str = "not_first_setup";
 const PAIRING_NOW: &str = "pairing_now";
 const IDENTITY_IN_USE: &str = "identity_in_use";
 const STORE_IN_USE: &str = "pairing_store_in_use";
+const SAVE_UNKNOWN: &str = "pairing_save_unknown";
+const SAVE_FAILED: &str = "pairing_save_failed";
+const SAVE_NO_SPACE: &str = "pairing_save_no_space";
 
 /// Between two connections that are closed at once: under 32 a second.
 const TURN_AWAY_PAUSE: Duration = Duration::from_millis(32);
@@ -111,6 +117,9 @@ struct Timing {
     /// How long the player waits at its start for each lock and for the state
     /// folder, and again if that is just being opened then.
     claim: Duration,
+    /// What the look at other programs may take beyond the two seconds that fit into the
+    /// rest of that wait.
+    longer_look: Duration,
     /// Before the first new attempt. Each further pause is twice as long.
     first_pause: Duration,
     longest_pause: Duration,
@@ -159,6 +168,7 @@ impl Clock {
 
 const TIMING: Timing = Timing {
     claim: Duration::from_secs(5),
+    longer_look: Duration::from_secs(8),
     first_pause: Duration::from_secs(1),
     longest_pause: Duration::from_secs(60),
     patience: Duration::from_secs(20),
@@ -185,6 +195,11 @@ fn may_pass(category: &str) -> bool {
             | STORED_CLOCK_AHEAD
             | IDENTITY_IN_USE
             | STORE_IN_USE
+            // The first save of a start. The disk can have room again a minute later, and
+            // a restart by hand would forget whom this player has removed.
+            | SAVE_UNKNOWN
+            | SAVE_FAILED
+            | SAVE_NO_SPACE
     )
 }
 
@@ -193,6 +208,8 @@ fn may_pass(category: &str) -> bool {
 struct System {
     /// Keeps the key out of core dumps, and away from debuggers.
     protect: fn() -> nix::Result<()>,
+    /// Makes sure that nobody else is inside the state folder.
+    settle: fn(identity::Unsettled) -> Result<Folder, identity::Error>,
     /// Whether `ffmpeg` works with its limits.
     try_limits: fn(&Path) -> Trial,
     /// The same beside the music, until it is done or the function says to give up.
@@ -205,6 +222,7 @@ struct System {
 
 const SYSTEM: System = System {
     protect: || nix::sys::prctl::set_dumpable(false),
+    settle: identity::Unsettled::settle,
     try_limits: |ffmpeg| try_limits(ffmpeg, CHECK_LIMIT),
     try_again: |ffmpeg, give_up| try_limits_again(ffmpeg, LATER_CHECK_LIMIT, give_up),
     now: || ClockSample::now().ok().map(|now| now.unix_seconds),
@@ -271,32 +289,45 @@ impl Log {
     }
 
     /// Whether somebody is surely inside, after one look of a running service. If nobody
-    /// knows, that is said once, until a look finds nobody again.
-    fn looked(&self, entered: Result<bool, identity::Error>, said: &mut bool) -> bool {
+    /// knows, that is said again only for another reason, or once a look has found nobody.
+    fn looked(&self, entered: Result<bool, identity::Error>, said: &mut Option<&str>) -> bool {
         match entered {
             Ok(entered) => {
-                *said = false;
+                *said = None;
                 return entered;
             }
-            Err(_) if *said => {}
-            Err(identity::Error::Unseen(program, number)) => self.unseen(program, number),
-            Err(error) => self.say(error.category()),
+            Err(error) if *said == Some(error.category()) => {}
+            Err(identity::Error::Unseen(program, number)) => {
+                *said = Some("state_directory_unclear");
+                self.unseen(program, number);
+            }
+            Err(error) => self.say_once(error.category(), said),
         }
-        *said = true;
         false
     }
 
     /// Home Assistant's page made a code that can change everything. Never the code.
     fn setup_code(&self, reason: AccessReason, user: &str) {
-        // It comes from outside, so it is written only in the form that it has there.
-        let known = (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_hexdigit());
-        let user = if known { user } else { "unknown" };
+        let user = known_user(user);
         let reason = match reason {
             AccessReason::First => "first",
             AccessReason::Lost => "lost",
         };
         let text = format!("setup_code_made: home_assistant, {reason}, user {user}");
         let _ = self.0.try_send(Line::Text(text));
+    }
+
+    /// Never the name of the device, which comes from outside.
+    fn removed(&self, id: ControllerId, user: &str) {
+        let (id, user) = (id.wire(), known_user(user));
+        let text = format!("device_removed: home_assistant, {id}, user {user}");
+        let _ = self.0.try_send(Line::Text(text));
+    }
+
+    fn say_once(&self, category: &'static str, said: &mut Option<&str>) {
+        if said.replace(category) != Some(category) {
+            self.say(category);
+        }
     }
 
     async fn flush(&self) {
@@ -310,6 +341,7 @@ impl Log {
 pub(super) struct Lan {
     source: Source,
     state: PathBuf,
+    announce: bool,
     owner: u32,
     timing: Timing,
     began: Instant,
@@ -333,6 +365,9 @@ pub(super) struct Lan {
     barrier: Option<File>,
     /// The state folder, or why there is none. Set by `claim`, and after that only given up.
     claimed: Mutex<Option<Claimed>>,
+    /// The volume in the state folder, read as soon as that is shut. So it is also known if the
+    /// folder cannot be used after that, for example because the look at other programs failed.
+    volume: Arc<OnceLock<Saved>>,
     /// The program that could not be looked at, for `status`.
     unseen: Arc<Mutex<Option<identity::Program>>>,
     /// How `ffmpeg` runs since `claim`.
@@ -344,6 +379,8 @@ pub(super) struct Lan {
     /// The owner's own name for this engine, with its certificate, for every start of the
     /// service.
     web: Arc<WebName>,
+    /// Whom any service of this process has removed, for the next one.
+    removals: Arc<Removals>,
     clock: Arc<Mutex<Clock>>,
 }
 
@@ -367,6 +404,8 @@ struct Running {
     /// Keeps other players away from the key.
     folder: Arc<Folder>,
     origin: String,
+    /// Only while the service runs, and with its own key.
+    announced: Option<Announced>,
 }
 
 impl Running {
@@ -383,6 +422,10 @@ impl Running {
 
     /// Blocks for a few seconds at most, unless the service itself hangs.
     fn shut_down(self, log: &Log) {
+        // First, so that nobody comes any more.
+        if let Some(announced) = self.announced {
+            announced.end();
+        }
         let Some(service) = Arc::into_inner(self.service) else {
             return log.say(UNAVAILABLE);
         };
@@ -440,6 +483,42 @@ impl Refusal {
             reason: Some(reason),
         }
     }
+}
+
+/// It comes from outside, so it is written only in the form that it has there.
+fn known_user(user: &str) -> &str {
+    let known = (1..=64).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_hexdigit());
+    if known {
+        user
+    } else {
+        "unknown"
+    }
+}
+
+/// One paired device, for the page in Home Assistant. Times are in Unix seconds.
+#[allow(dead_code, reason = "that page is not in the engine yet")]
+pub(crate) struct AccessDevice {
+    /// Never given to another device.
+    pub(crate) id: ControllerId,
+    /// The device chose it. Cleaned, and can be empty.
+    pub(crate) name: String,
+    pub(crate) right: Permission,
+    pub(crate) paired_at: u64,
+    /// `None` if it was never used.
+    pub(crate) last_used: Option<u64>,
+    /// It has no access any more, but a restart may bring it back.
+    pub(crate) removed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessRemoval {
+    Saved,
+    /// It has no access now. A restart may bring it back, so try again.
+    NotSaved,
+    /// The same, but the disk may still answer.
+    StillSaving,
+    /// There is no such device, and nothing is left to save about it.
+    Gone,
 }
 
 /// As the page in Home Assistant shows it, `XXXX-XXXX`.
@@ -555,10 +634,11 @@ impl Lan {
             (LanListener::None, _) => Source::Unusable(OFF),
         };
         let log = Log::start(io::stderr());
-        let state = options.state;
+        let (state, announce) = (options.state, options.announce);
         let mut lan = Self::with(source, state, owner, TIMING, SYSTEM, log);
         lan.barrier = identity::open_barrier(runtime).ok();
         lan.runtime = runtime.to_owned();
+        lan.announce = announce;
         Arc::new(lan)
     }
 
@@ -573,6 +653,7 @@ impl Lan {
         Self {
             source,
             state,
+            announce: false,
             owner,
             timing,
             began: Instant::now(),
@@ -585,11 +666,13 @@ impl Lan {
             looks: Arc::new(Semaphore::new(1)),
             barrier: None,
             claimed: Mutex::default(),
+            volume: Arc::default(),
             unseen: Arc::default(),
             limits: OnceLock::new(),
             ffmpeg: OnceLock::new(),
             phase: Mutex::new(Phase::Starting),
             web: Arc::default(),
+            removals: Arc::default(),
             clock: Arc::default(),
         }
     }
@@ -640,6 +723,7 @@ impl Lan {
         };
         let keep_barrier = keep.clone();
         let (unseen, log) = (Arc::clone(&self.unseen), self.log.clone());
+        let volume = Arc::clone(&self.volume);
         let claim = move || {
             let trial = (system.try_limits)(&ffmpeg);
             tried.work.store(trial == Trial::Work, Ordering::SeqCst);
@@ -670,7 +754,8 @@ impl Lan {
                         Ok(folder) => {
                             own.store(SHUT, Ordering::SeqCst);
                             keep(folder.lifeline().map_err(|_| STATE_NOT_READY)?);
-                            return folder.settle().map(Arc::new).map_err(|error| {
+                            let _ = volume.set(Saved::from(folder.volume()));
+                            return (system.settle)(folder).map(Arc::new).map_err(|error| {
                                 if let identity::Error::Unseen(program, number) = error {
                                     *lock(&unseen) = Some(program);
                                     log.unseen(program, number);
@@ -701,7 +786,11 @@ impl Lan {
             }
         };
         let mut claimed = pin!(on_a_thread(claim));
-        let mut result = timeout(limit + 2 * CHECK_LIMIT, &mut claimed).await;
+        let mut result = timeout(
+            limit + 2 * CHECK_LIMIT + self.timing.longer_look,
+            &mut claimed,
+        )
+        .await;
         if result.is_err() {
             // It ends at its next look, unless it has begun.
             turn(&step, TOO_LATE);
@@ -743,6 +832,12 @@ impl Lan {
     /// it is shut for every other. Do not keep it: network control can still give it up.
     pub(super) fn folder(&self) -> Option<Arc<Folder>> {
         self.claimed()?.ok()
+    }
+
+    /// The volume in the state folder. Call this after `claim`. A missing folder is no sign that
+    /// nobody ever set one: its disk may not be mounted.
+    pub(super) fn volume(&self) -> Saved {
+        self.volume.get().copied().unwrap_or(Saved::Unread)
     }
 
     fn claimed(&self) -> Option<Claimed> {
@@ -907,11 +1002,13 @@ impl Lan {
             given.recv().map_err(|_| gone())?
         };
         let (state, owner, system) = (self.state.clone(), self.owner, self.system);
+        let announce = self.announce;
         let claimed = self.claimed();
         let (log, moved_with) = (self.log.clone(), Arc::clone(&self.moved_with));
         // The thread can stay behind if the disk hangs.
         let player = Arc::clone(player);
         let web = Arc::clone(&self.web);
+        let removals = Arc::clone(&self.removals);
         let (clock, settled) = (Arc::clone(&self.clock), self.timing.settled);
         let mut started = pin!(on_a_thread(move || {
             (system.protect)().map_err(|_| NOT_PROTECTED)?;
@@ -945,7 +1042,16 @@ impl Lan {
             if is_unsettled && folder.has_ended(address.ip(), now) {
                 return Err(CLOCK_WRONG);
             }
-            open(folder, address, system.now, &player, web, listener, &log)
+            let mut running = open(
+                folder, address, system.now, &player, web, &removals, listener, &log,
+            )?;
+            if announce {
+                // Devices that are paired do not need it, so the service goes on without.
+                running.announced = Announced::start(address, running.service.pin())
+                    .map_err(|_| log.say(announce::FAILED))
+                    .ok();
+            }
+            Ok(running)
         }));
         let mut patience = pin!(sleep(self.timing.patience));
         let (mut slow, mut given) = (false, false);
@@ -1049,7 +1155,7 @@ impl Lan {
             return std::future::pending().await;
         };
         let mut search = None;
-        let mut said = false;
+        let mut said = None;
         while folder.is_untouched() {
             sleep(self.timing.look_again).await;
             // Somebody may have come in who could not be seen before. If that cannot
@@ -1058,13 +1164,15 @@ impl Lan {
             // above must not wait for it.
             let running = search.get_or_insert_with(|| {
                 let folder = Arc::clone(&folder);
-                Box::pin(on_a_thread(move || folder.is_entered()))
+                Box::pin(on_a_thread(move || folder.is_entered(identity::LATER_LOOK)))
             });
             let answer = timeout(SETTLE_WAIT, running.as_mut()).await;
             if let Ok(entered) = answer {
                 search = None;
-                if entered.is_ok_and(|entered| self.log.looked(entered, &mut said)) {
-                    return;
+                match entered {
+                    Ok(entered) if self.log.looked(entered, &mut said) => return,
+                    Ok(_) => {}
+                    Err(failed) => self.log.say_once(failed.category(), &mut said),
                 }
             }
         }
@@ -1238,6 +1346,70 @@ impl Lan {
             id: made.id,
             code: made.code,
             life: Duration::from_secs(GRANT_SECS),
+        })
+    }
+
+    /// The paired devices, newest first, for the page in Home Assistant. Also works when
+    /// every place is taken. Never waits for the disk.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) fn devices(&self) -> Result<Vec<AccessDevice>, AccessTrouble> {
+        let device = |entry: &PairedController, removed| AccessDevice {
+            id: entry.controller_id,
+            name: entry.name.clone(),
+            right: entry.permission,
+            paired_at: entry.paired_at_unix_seconds,
+            last_used: entry
+                .used
+                .then(|| last_used(entry.paired_at_unix_seconds, entry.expires_at_unix_seconds)),
+            removed,
+        };
+        let lists = self.with_service(|running| running.service.all_controllers().map_err(refusal));
+        let (removed, paired) = lists.map_err(AccessTrouble::from)?;
+        let removed = removed.iter().map(|entry| (entry, true));
+        let mut all: Vec<_> = removed
+            .chain(paired.iter().map(|entry| (entry, false)))
+            .collect();
+        // Each list is sorted already, but both together are not.
+        all.sort_by_key(|(entry, _)| std::cmp::Reverse(entry.number));
+        Ok(all
+            .iter()
+            .map(|(entry, gone)| device(entry, *gone))
+            .collect())
+    }
+
+    /// Ends the access of one device at once, and then saves that. `user` is as for
+    /// `make_access_code`. Repeating it saves again.
+    #[allow(dead_code, reason = "that page is not in the engine yet")]
+    pub(crate) async fn remove_device(
+        &self,
+        id: ControllerId,
+        user: &str,
+    ) -> Result<AccessRemoval, AccessTrouble> {
+        let end = Instant::now() + REMOVAL_WAIT;
+        let removal = self.with_service(|running| {
+            let service = &running.service;
+            let named = |entry: &PairedController| entry.controller_id == id;
+            let (removed, paired) = service.all_controllers().map_err(refusal)?;
+            let reopen = Self::reopen(running);
+            if paired.iter().any(named) {
+                let removal = service.revoke_controller_saved(id, reopen);
+                return removal.map(Some).map_err(refusal);
+            }
+            if removed.iter().any(named) {
+                return service.save_pairings(reopen).map(Some).map_err(refusal);
+            }
+            Ok(None)
+        });
+        let Some(removal) = removal.map_err(AccessTrouble::from)? else {
+            return Ok(AccessRemoval::Gone);
+        };
+        if removal.found {
+            self.log.removed(id, user);
+        }
+        Ok(match saved_by(removal, end).await {
+            RemovalSave::Saved => AccessRemoval::Saved,
+            RemovalSave::StillSaving => AccessRemoval::StillSaving,
+            _ => AccessRemoval::NotSaved,
         })
     }
 
@@ -1623,12 +1795,17 @@ fn unclaimed(state: &Path, owner: u32) -> Result<Arc<Folder>, &'static str> {
 
 /// Opens the key and the store, and starts the service. Blocks on the disk,
 /// without a limit.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each has its own type and meaning"
+)]
 fn open(
     folder: Arc<Folder>,
     address: SocketAddr,
     now: fn() -> Option<u64>,
     player: &PlayerLink,
     web: Arc<WebName>,
+    removals: &Arc<Removals>,
     listener: impl FnOnce(Option<u32>) -> io::Result<TcpListener>,
     log: &Log,
 ) -> Result<Running, &'static str> {
@@ -1652,13 +1829,20 @@ fn open(
         pairings,
         Some(player),
         web,
+        removals,
         listener,
     )
     .map_err(|error| start_category(&error))?;
+    let again = Arc::clone(&folder);
+    service.reopens_with(move || {
+        let found = again.find_pairings();
+        found.map_err(|error| io::Error::other(error.category()))
+    });
     Ok(Running {
         service: Arc::new(service),
         folder,
         origin,
+        announced: None,
     })
 }
 
@@ -1756,13 +1940,14 @@ fn no_look_that_fails_stays_silent() {
     let (lines, said) = mpsc::sync_channel(LOG_LINES);
     let log = Log(lines);
     let told = || said.try_iter().count();
-    for error in [
+    let errors = [
         Error::Entered,
         Error::LookTooSlow,
         Error::UnsafeDirectory,
         Error::Unavailable(nix::errno::Errno::EIO),
-    ] {
-        let mut known = false;
+    ];
+    for error in errors {
+        let mut known = None;
         assert!(!log.looked(Err(error), &mut known));
         assert_eq!(told(), 1, "{error:?}");
         // Once is enough, until a look finds nobody.
@@ -1773,4 +1958,17 @@ fn no_look_that_fails_stays_silent() {
         assert_eq!(told(), 1);
         assert!(log.looked(Ok(true), &mut known));
     }
+    // Another reason is news.
+    let mut known = None;
+    for error in errors {
+        assert!(!log.looked(Err(error), &mut known));
+    }
+    assert_eq!(told(), errors.len());
+}
+
+/// The look has its whole time beside everything else that a start waits for.
+#[test]
+fn a_start_waits_for_as_long_as_the_look_may_take() {
+    let fits = Duration::from_secs(2);
+    assert_eq!(TIMING.longer_look + fits, identity::START_LOOK);
 }

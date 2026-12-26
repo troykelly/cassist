@@ -650,7 +650,7 @@ async fn serve_browser<S: Connection>(
         let typist = if stream.is_from_here() {
             Typist::Here
         } else {
-            Typist::Network
+            Typist::Network(stream.sender())
         };
         break head.answer(state, typist, &bytes[start..end]).await;
     };

@@ -666,10 +666,17 @@ impl Core {
         if let Some(need) = self.needs.iter_mut().find(|n| n.id == id) {
             need.address = Some(address);
             self.cache.connected(id, need.instance.clone(), address);
+            // The list can show another server or address first now.
+            self.settle_at = Some(0);
         }
     }
 
     pub fn release(&mut self, id: u64) {
+        let was_connected = |need: &Need| need.id == id && need.address.is_some();
+        if self.needs.iter().any(was_connected) {
+            // The list can show another server or address first now.
+            self.settle_at = Some(0);
+        }
         self.needs.retain(|n| n.id != id);
         self.cache.release(id);
     }
@@ -912,7 +919,10 @@ impl Core {
                 if addresses.is_empty() {
                     continue;
                 }
-                addresses.sort_unstable();
+                // Anybody can add an address, so the one that answered comes first.
+                let used = self.cache.used_servers(at, instance).next();
+                let answered = used.map(|(.., address)| address);
+                addresses.sort_unstable_by_key(|ip| (Some(*ip) != answered, *ip));
                 addresses.dedup();
                 found.push(Found {
                     name,
@@ -940,8 +950,8 @@ impl Core {
     /// chance after their weight, but always the same one here (RFC 6763, section 5).
     fn server(&self, card: u32, instance: &Name) -> Option<(u16, &Name)> {
         // Where a stream is connected, nobody else gets in between by the name.
-        if let Some(used) = self.cache.used_server(card, instance) {
-            return Some(used);
+        if let Some((port, host, _)) = self.cache.used_servers(card, instance).next() {
+            return Some((port, host));
         }
         let mut servers: Vec<_> = self
             .cache

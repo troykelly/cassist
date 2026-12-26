@@ -25,6 +25,9 @@ pub(super) trait Connection: AsyncRead + AsyncWrite + Unpin {
     /// Whether the other side is this computer itself. No other one can have a TCP
     /// connection from one of our own addresses. In doubt, no.
     fn is_from_here(&self) -> bool;
+
+    /// The address of the other side, if it has one.
+    fn sender(&self) -> Option<std::net::IpAddr>;
 }
 
 fn from_here(socket: &TcpStream) -> bool {
@@ -42,6 +45,10 @@ impl Connection for TlsStream<TcpStream> {
 
     fn is_from_here(&self) -> bool {
         from_here(self.get_ref().0)
+    }
+
+    fn sender(&self) -> Option<std::net::IpAddr> {
+        self.get_ref().0.peer_addr().ok().map(|peer| peer.ip())
     }
 }
 
@@ -66,6 +73,10 @@ impl Connection for TcpStream {
     fn is_from_here(&self) -> bool {
         from_here(self)
     }
+
+    fn sender(&self) -> Option<std::net::IpAddr> {
+        self.peer_addr().ok().map(|peer| peer.ip())
+    }
 }
 
 /// Memory has no probes, like a platform that cannot set them.
@@ -77,6 +88,10 @@ impl Connection for tokio::io::DuplexStream {
 
     fn is_from_here(&self) -> bool {
         false
+    }
+
+    fn sender(&self) -> Option<std::net::IpAddr> {
+        None
     }
 }
 

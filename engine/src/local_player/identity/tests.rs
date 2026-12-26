@@ -1422,3 +1422,133 @@ fn a_look_that_ran_out_of_time_blames_nobody() {
     assert_eq!(drive.category(), "state_directory_unclear");
     assert_eq!(blamed(own, Error::LookTooSlow), Error::LookTooSlow);
 }
+
+/// Somebody opens the folder while the others are looked at, and comes in behind that. He
+/// may even close it again.
+#[test]
+fn a_folder_that_is_opened_during_the_look_is_not_used() {
+    let user = current_user().unwrap();
+    for closes_again in [false, true] {
+        let state = Synthetic::seeded();
+        let path = state.path("");
+        let open = || {
+            Folder::open(&path, user, Access::Closed, || true)
+                .unwrap()
+                .0
+        };
+        let settled = open().settle_after(|_| {
+            // Older kernels count this time in steps of up to 10 ms.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            if closes_again {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            Ok(false)
+        });
+        assert_eq!(settled.err(), Some(Error::NotClosed));
+        // Whoever only waits does no harm, however long.
+        assert!(open_when_free(&path, user, Access::Closed, || true)
+            .unwrap()
+            .0
+            .settle_after(|_| Ok(false))
+            .is_ok());
+    }
+}
+
+/// A backup reads the pairings while the service may be saving them. The file that was
+/// opened then has no name any more, which is no sign of a stranger.
+#[test]
+fn a_file_that_is_replaced_while_it_is_read_is_read_again() {
+    let state = Synthetic::in_memory();
+    let owner = current_user().unwrap();
+    let folder: OwnedFd = fs::File::open(state.path("")).unwrap().into();
+    let replace = |byte| replace_private(&folder, "new", "file", owner, &[byte; 64]);
+    replace(0).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..20_000_u32 {
+                replace(round.to_le_bytes()[0]).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let (mut reads, mut refused) = (0_u32, 0_u32);
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            reads += 1;
+            match read_private(&folder, "file", owner, 64) {
+                Ok(Some(bytes)) => {
+                    assert!(bytes.len() == 64 && bytes.iter().all(|b| *b == bytes[0]))
+                }
+                Ok(None) => panic!("the file was gone"),
+                Err(error) => {
+                    assert_eq!(error, Error::UnsafeFile);
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(refused, 0, "of {reads} reads");
+    });
+}
+
+#[test]
+fn a_file_without_a_name_is_opened_again_but_not_for_ever() {
+    let state = Synthetic::in_memory();
+    let path = state.path("file");
+    let nameless = || -> OwnedFd {
+        let file = fs::File::create(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        file.into()
+    };
+    let mut opened = 0;
+    let never = open_named(|| {
+        opened += 1;
+        Ok(Some(nameless()))
+    });
+    assert_eq!(never.map(drop), Err(Error::Unavailable(Errno::ESTALE)));
+    assert_eq!(opened, MOST_OPENED);
+
+    let mut opened = 0;
+    let found = open_named(|| {
+        opened += 1;
+        if opened < 3 {
+            return Ok(Some(nameless()));
+        }
+        Ok(Some(fs::File::create(&path).unwrap().into()))
+    });
+    assert_eq!(found.unwrap().unwrap().1.st_nlink, 1);
+    assert_eq!(opened, 3);
+
+    // Removed for good.
+    let mut files = [Some(nameless()), None].into_iter();
+    let gone = open_named(|| Ok(files.next().unwrap()));
+    assert!(gone.unwrap().is_none());
+}
+
+/// What comes in its place is checked like any other file.
+#[test]
+fn a_file_that_replaces_another_must_be_private_too() {
+    let state = Synthetic::in_memory();
+    let owner = current_user().unwrap();
+    let folder: OwnedFd = fs::File::open(state.path("")).unwrap().into();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    fs::write(state.path("file"), "open to all").unwrap();
+    state.mode("file", 0o644);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..5_000 {
+                fs::write(state.path("new"), "open to all").unwrap();
+                state.mode("new", 0o644);
+                fs::rename(state.path("new"), state.path("file")).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let read = read_private(&folder, "file", owner, 64);
+            // The second one if each try met a file that was just replaced.
+            let refused = [Error::UnsafeFile, Error::Unavailable(Errno::ESTALE)];
+            assert!(refused.contains(&read.map(drop).unwrap_err()));
+        }
+    });
+    let read = read_private(&folder, "file", owner, 64);
+    assert_eq!(read.map(drop), Err(Error::UnsafeFile));
+}

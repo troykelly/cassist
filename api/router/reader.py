@@ -22,7 +22,7 @@ PLAYER = {'track': None, 'queue': None, 'tags': None, 'preparing': None, 'skippe
 INSIDE = {
     'fade': {'to': None},
     'health': {'forMs': None, 'message': None},
-    'track': {'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None},
+    'track': {'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None},
     'queue': {'truncated': False},
     'modes': {'shuffle': False, 'applies': False},
     'tags': {'title': None, 'artist': None, 'album': None},

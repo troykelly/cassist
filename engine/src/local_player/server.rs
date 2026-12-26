@@ -3,7 +3,7 @@
 //! owner turned it on, runs beside it: see `lan.rs`.
 
 use super::{
-    audio::{Changes, Command, Error, Opener, Percent, Player, Repeat, State},
+    audio::{Changes, Command, Error, Opener, Percent, Player, Repeat, State, VolumeFrom},
     confirm::{self, Challenge},
     lan::{helpers_without_network_control, Lan, Off},
     library::{Library, Listing, Selection},
@@ -14,7 +14,7 @@ use super::{
     },
     remote::RemotePlayer,
     source::place,
-    volume::Memory,
+    volume::{self, Memory, Saved},
     ServeOptions,
 };
 use crate::lan_service::PlayerLink;
@@ -47,6 +47,10 @@ const LIBRARY_CALLS: usize = 4;
 /// A command that must not run beside a player has the same lock for a moment: see
 /// `backup::stopped`. That must not keep the music from starting.
 const LOCK_LIMIT: Duration = Duration::from_secs(2);
+/// For the answers that have begun when the player becomes ready.
+const FINISH_LIMIT: Duration = Duration::from_millis(200);
+/// What every command is told before the player is ready.
+const STARTING: &str = "player_starting";
 /// How long a client waits for the player to finish its command. After that the
 /// command may still take effect.
 const ANSWER_LIMIT: Duration = Duration::from_secs(4);
@@ -363,6 +367,13 @@ async fn serve(
 
     // Without network control, a passed listener is closed right here.
     let runtime = path.parent().ok_or("server_io")?.to_owned();
+    // The start can take many seconds on a busy computer. From here until it is done, a
+    // command is told so. While `run` opens the library, which can hang with its disk, it
+    // still hears that there is no player.
+    let socket = Arc::new(Socket::bind(path)?);
+    let early = Arc::clone(&socket);
+    let (ready, is_ready) = oneshot::channel::<()>();
+    let early = tokio::spawn(async move { say_starting(&early.listener, user, is_ready).await });
     let lan = options
         .lan
         .map(|options| Lan::new(options, passed, user, &runtime));
@@ -377,6 +388,8 @@ async fn serve(
     } else {
         options.audio.helpers = helpers_without_network_control(&runtime);
     }
+    // Without a folder there is nothing to read.
+    let state_volume = lan.as_ref().map_or(Saved::Never, |lan| lan.volume());
     // From here on, only `status` differs from a player without network control.
     let off = lan.as_ref().and_then(|lan| lan.off(&options.audio));
     let lan = lan.filter(|_| off.is_none());
@@ -393,18 +406,14 @@ async fn serve(
         runtime.clone(),
         lan.as_ref().and_then(|lan| lan.folder()).as_ref(),
     ));
-    let remembered = {
-        let memory = Arc::clone(&memory);
-        spawn_blocking(move || memory.load())
-    };
-    // The disk of the state folder can hang.
-    let remembered = timeout(IO_LIMIT, remembered).await;
-    let remembered = remembered.ok().and_then(Result::ok).flatten();
-    if let Some(found) = remembered {
-        memory.found(found);
+    let noted = Arc::clone(&memory);
+    let (volume, from) = start_volume(move || noted.noted(), state_volume, IO_LIMIT).await;
+    if from == VolumeFrom::Choice {
+        memory.found(volume);
     }
-    let remembered = remembered.unwrap_or(Percent::FULL);
-    if let Ok(mut set) = player.hand_over(Command::Volume(remembered)) {
+    // The first command of this player, so nothing can sound before it, however long it takes. It
+    // is refused only if the thread that makes the sound has ended.
+    if let Ok(mut set) = player.hand_over(Command::StartVolume(volume, from)) {
         let _ = timeout(COMMAND_LIMIT, set.finished()).await;
     }
     let changes = player.changes();
@@ -413,10 +422,13 @@ async fn serve(
         Arc::clone(&shared),
         changes,
         Arc::clone(&memory),
-        remembered,
+        (volume, from),
     ));
 
-    let result = match Socket::bind(path) {
+    // It still answers those that it has begun with, each within a moment.
+    drop(ready);
+    let _ = early.await;
+    let result = match Arc::into_inner(socket).ok_or("server_io") {
         Ok(socket) => {
             // On a task of its own, so that even a panic there ends nothing else.
             let network = lan.as_ref().map(|lan| {
@@ -454,11 +466,11 @@ async fn serve(
     let stop = spawn_blocking(move || {
         shared.preparing.forget();
         let player = lock_player(&shared).take();
-        let volume = player.as_ref().map(|player| player.status().volume);
+        let status = player.as_ref().map(Player::status);
         drop(player);
         // It may have changed just now.
-        if let Some(volume) = volume {
-            memory.end(volume);
+        if let Some(status) = status {
+            memory.end(status.volume, status.volume_from);
         }
     });
     match timeout_at(end, stop).await {
@@ -467,12 +479,24 @@ async fn serve(
     }
 }
 
+/// `noted` reads the runtime directory. If it takes longer or fails, what the state folder says
+/// still counts as far as it is quiet.
+async fn start_volume(
+    noted: impl FnOnce() -> Saved + Send + 'static,
+    state: Saved,
+    limit: Duration,
+) -> (Percent, VolumeFrom) {
+    let runtime = timeout(limit, spawn_blocking(noted)).await;
+    let runtime = runtime.ok().and_then(Result::ok);
+    volume::resolve(runtime.unwrap_or(Saved::Unread), state)
+}
+
 /// Whoever changes it.
 async fn remember_volume(
     shared: Arc<Shared>,
     mut changes: Changes,
     memory: Arc<Memory>,
-    mut noted: Percent,
+    mut noted: (Percent, VolumeFrom),
 ) {
     // When the state folder gets it. Each further change puts that off.
     let mut settled: Option<Instant> = None;
@@ -494,10 +518,8 @@ async fn remember_volume(
             }
             () = wait => false,
         };
-        let now = lock_player(&shared)
-            .as_ref()
-            .map(|player| player.status().volume);
-        let Some(now) = now else {
+        let now = lock_player(&shared).as_ref().map(Player::status);
+        let Some(now) = now.map(|status| (status.volume, status.volume_from)) else {
             return;
         };
         let memory = Arc::clone(&memory);
@@ -513,7 +535,7 @@ async fn remember_volume(
             }
         } else if now != noted {
             noted = now;
-            let noted = spawn_blocking(move || memory.note(now)).await;
+            let noted = spawn_blocking(move || memory.note(now.0)).await;
             let wait = if matches!(noted, Ok(true)) {
                 SETTLES
             } else {
@@ -592,6 +614,58 @@ impl Drop for Socket {
         if ours {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Runs until `ready` is dropped, and then finishes what it has begun with. Nothing of a
+/// request is carried out, or kept for later.
+async fn say_starting(listener: &UnixListener, user: u32, mut ready: oneshot::Receiver<()>) {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    loop {
+        while connections.try_join_next().is_some() {}
+        // As in `accept`: more than these wait, and none is closed without a word.
+        let permit = Arc::clone(&permits).acquire_owned();
+        let next = async {
+            let permit = permit.await.ok()?;
+            Some((listener.accept().await, permit))
+        };
+        let (accepted, permit) = tokio::select! {
+            biased;
+            _ = &mut ready => break,
+            next = next => match next {
+                Some(next) => next,
+                None => break,
+            },
+        };
+        match accepted {
+            Ok((stream, _)) => {
+                connections.spawn(async move {
+                    answer_starting(stream, user).await;
+                    drop(permit);
+                });
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    // One that says nothing must not hold up the player.
+    let finish = async { while connections.join_next().await.is_some() {} };
+    let _ = timeout(FINISH_LIMIT, finish).await;
+}
+
+async fn answer_starting(mut stream: UnixStream, user: u32) {
+    if !stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
+        return;
+    }
+    // Read all the same, or the answer could be lost with the connection.
+    let _ = timeout(IO_LIMIT, read_request(&mut stream)).await;
+    let response = Response {
+        error: Some(STARTING.to_owned()),
+        ..Response::default()
+    };
+    if let Ok(mut line) = serde_json::to_vec(&response) {
+        line.push(b'\n');
+        let _ = timeout(IO_LIMIT, stream.write_all(&line)).await;
     }
 }
 
@@ -903,6 +977,7 @@ fn report(player: &Player) -> StatusReport {
         error: status.error.map(str::to_owned),
         presentation: "unknown".to_owned(),
         volume: Some(status.volume).filter(|volume| *volume != Percent::FULL),
+        volume_unread: (status.volume_from == VolumeFrom::Unread).then_some(true),
         repeat: Some(status.modes.repeat).filter(|repeat| *repeat != Repeat::Off),
         shuffle: status.modes.shuffle.then_some(true),
         track_instance: status.instance,
@@ -959,6 +1034,85 @@ mod tests {
                     done = timeout(Duration::from_secs(20), body) => done.unwrap(),
                 }
             });
+    }
+
+    #[test]
+    fn every_command_is_told_that_the_player_is_starting() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join(SOCKET);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let starting = json!({ "error": STARTING });
+        let user = current_user().unwrap();
+        runtime.block_on(async {
+            let socket = Arc::new(Socket::bind(path.clone()).unwrap());
+            let early = Arc::clone(&socket);
+            let (ready, is_ready) = oneshot::channel::<()>();
+            let early =
+                tokio::spawn(async move { say_starting(&early.listener, user, is_ready).await });
+            // Some that say nothing do not keep the others waiting.
+            let mut silent = Vec::new();
+            for _ in 0..MAX_CONNECTIONS - 1 {
+                silent.push(UnixStream::connect(&path).await.unwrap());
+            }
+            for request in [
+                json!({ "command": "status" }),
+                json!({ "command": "play", "path": "a.flac" }),
+                json!({ "command": "pair", "viewOnly": false }),
+                json!("nonsense"),
+            ] {
+                let told = answer(send(&path, &request).await);
+                assert_eq!(timeout(IO_LIMIT, told).await.unwrap(), starting);
+            }
+            // The player takes over the same socket, and nobody finds none in between.
+            let begun = send(&path, &json!({ "command": "status" })).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(ready);
+            let handover = std::time::Instant::now();
+            early.await.unwrap();
+            assert!(handover.elapsed() < IO_LIMIT, "the silent ones held it up");
+            assert_eq!(answer(begun).await, starting);
+            let socket = Arc::into_inner(socket).unwrap();
+            assert!(path.exists());
+            drop(socket);
+            assert!(!path.exists());
+        });
+    }
+
+    /// It is quieter than, or as loud as, what is known. Nothing of it counts as a choice, so it
+    /// is not saved.
+    #[test]
+    fn a_volume_that_does_not_come_in_time_hides_no_quieter_one() {
+        let saved = |percent: u8| Saved::Volume(percent.try_into().unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (state, wanted) in [
+                (saved(0), 0),
+                (saved(10), 10),
+                (saved(90), 35),
+                (Saved::Never, 35),
+                (Saved::Unread, 35),
+            ] {
+                let wanted = (wanted.try_into().unwrap(), VolumeFrom::Unread);
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let late = move || {
+                    let _ = held.recv();
+                    Saved::Volume(Percent::FULL)
+                };
+                let limit = Duration::from_millis(20);
+                assert_eq!(start_volume(late, state, limit).await, wanted);
+                drop(release);
+                let fails = || panic!("as a job that ends without an answer");
+                assert_eq!(start_volume(fails, state, IO_LIMIT).await, wanted);
+            }
+            let in_time = start_volume(move || saved(40), saved(10), IO_LIMIT).await;
+            assert_eq!(in_time, saved(40).start());
+        });
     }
 
     #[test]

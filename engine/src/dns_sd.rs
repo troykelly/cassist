@@ -12,7 +12,7 @@ mod wire;
 pub use self::core::Direct;
 use self::core::{Core, Link, Outgoing, Place, To};
 use icu_normalizer::ComposingNormalizerBorrowed;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, InterfaceIndexOrAddress, Protocol, Socket, Type};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket},
@@ -77,6 +77,7 @@ pub struct Found {
     /// The network card where it was seen.
     pub card: u32,
     pub host: String,
+    /// The one that a stream is connected to comes first; see [`Needed::connected`].
     pub addresses: Vec<IpAddr>,
     pub port: u16,
     /// Keys in small letters.
@@ -407,8 +408,10 @@ pub struct Needed {
 impl Needed {
     /// The stream is connected to this address and port, and got it as this service. Call it
     /// only once the other side has really answered there, never with what the list says.
-    /// As long as the list agrees, the service does not have to go for others, and nobody
-    /// takes its place in the list by its name.
+    /// As long as the list agrees, the service does not have to go for others, and this
+    /// address comes first. Forged records can still end it in the list, as for every name in
+    /// multicast DNS, so the stream keeps its own address and never ends because of the list.
+    /// If streams are connected to two computers under one name, the list shows the first.
     pub fn connected(&self, address: SocketAddr) {
         let _ = self.commands.send(Command::Connected(self.id, address));
     }
@@ -433,36 +436,64 @@ impl Drop for Browser {
     }
 }
 
-struct Network {
-    name: String,
-    index: u32,
-    length: u8,
+/// A card, and the length of its network.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Network {
+    pub(crate) name: String,
+    pub(crate) index: u32,
+    pub(crate) length: u8,
 }
 
-/// The card with this address, as the system's table of routes says.
-fn network_of(address: Ipv4Addr) -> Option<Network> {
+/// The card with this address. Two cards can be in one network, such as cable and Wi-Fi at
+/// home, so the table of routes alone does not tell.
+pub(crate) fn network_of(address: Ipv4Addr) -> Option<Network> {
     let table = std::fs::read_to_string("/proc/net/route").ok()?;
-    let (name, length) = find_route(&table, address)?;
-    let path = std::path::Path::new("/sys/class/net").join(&name);
-    let index = std::fs::read_to_string(path.join("ifindex")).ok()?;
-    Some(Network {
-        name,
-        index: index.trim().parse().ok()?,
-        length,
-    })
+    let has_it = |name: &str| {
+        let path = std::path::Path::new("/sys/class/net").join(name);
+        let index = std::fs::read_to_string(path.join("ifindex")).ok()?;
+        let index = index.trim().parse().ok()?;
+        let same = on_one_card(address, InterfaceIndexOrAddress::Index(index)).ok()?;
+        same.then_some(index)
+    };
+    find_card(&table, address, has_it)
 }
 
-/// The nearest network without a router. Numbers are in the order of the computer.
-fn find_route(table: &str, address: Ipv4Addr) -> Option<(String, u8)> {
+/// Of the cards that `has_it` gives a number, the one with the nearest network without a
+/// router. Numbers in the table are in the order of the computer.
+fn find_card(
+    table: &str,
+    address: Ipv4Addr,
+    has_it: impl Fn(&str) -> Option<u32>,
+) -> Option<Network> {
     let own = u32::from_ne_bytes(address.octets());
     let networks = table.lines().skip(1).filter_map(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
         let number = |at: usize| u32::from_str_radix(fields.get(at)?, 16).ok();
         let (to, router, mask) = (number(1)?, number(2)?, number(7)?);
-        let ours = mask != 0 && router == 0 && own & mask == to;
-        ours.then(|| (fields[0].to_owned(), mask.count_ones() as u8))
+        if mask == 0 || router != 0 || own & mask != to {
+            return None;
+        }
+        Some(Network {
+            name: fields[0].to_owned(),
+            index: has_it(fields[0])?,
+            length: mask.count_ones() as u8,
+        })
     });
-    networks.max_by_key(|(_, length)| *length)
+    networks.max_by_key(|network| network.length)
+}
+
+/// Whether `other` is the card with `address`, or an address on it. A socket can join a group
+/// only once on each card, and the system says so the second time. Nothing is sent to do
+/// this: every computer listens to this group on each card anyway.
+pub(crate) fn on_one_card(address: Ipv4Addr, other: InterfaceIndexOrAddress) -> io::Result<bool> {
+    const ALL_HOSTS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.join_multicast_v4(&ALL_HOSTS, &address)?;
+    match socket.join_multicast_v4_n(&ALL_HOSTS, &other) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 impl Pair {
@@ -829,10 +860,29 @@ mod tests {
             eth0\t00000000\t010200C0\t0003\t0\t0\t0\t00000000\n\
             eth0\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\n\
             eth1\t000200C0\t00000000\t0001\t0\t0\t0\t80FFFFFF\n";
-        let find = |last| find_route(table, Ipv4Addr::new(192, 0, 2, last));
-        assert_eq!(find(9), Some(("eth1".into(), 25)));
-        assert_eq!(find(200), Some(("eth0".into(), 24)));
-        assert_eq!(find_route(table, Ipv4Addr::new(198, 51, 100, 1)), None);
+        let card = |name: &str, index, length| {
+            let name = name.to_owned();
+            Some(Network {
+                name,
+                index,
+                length,
+            })
+        };
+        let number = |name: &str| name.strip_prefix("eth")?.parse().ok();
+        let find = |last| find_card(table, Ipv4Addr::new(192, 0, 2, last), number);
+        assert_eq!(find(9), card("eth1", 1, 25));
+        assert_eq!(find(200), card("eth0", 0, 24));
+        let away = Ipv4Addr::new(198, 51, 100, 1);
+        assert_eq!(find_card(table, away, number), None);
+        // Cable and Wi-Fi in one network: the card that has the address counts, whichever
+        // comes last in the table.
+        let two = table.replace("80FFFFFF", "00FFFFFF");
+        for (name, index) in [("eth0", 0), ("eth1", 1)] {
+            let has_it = |asked: &str| (asked == name).then_some(index);
+            let found = find_card(&two, Ipv4Addr::new(192, 0, 2, 9), has_it);
+            assert_eq!(found, card(name, index, 24));
+        }
+        assert_eq!(find_card(&two, Ipv4Addr::new(192, 0, 2, 9), |_| None), None);
     }
 
     #[test]
