@@ -734,7 +734,8 @@ client keeps the credential, says that access has ended, and may try the same on
   clock that jumps ahead only at the client ends the 14 days too early; then the next point
   still helps.
 - **When a person opens the app or asks for it, and when the client starts,** also after the
-  14 days, but at most once a minute.
+  14 days, but at most once a minute. The client stores the time of its last try too, so
+  that one that starts again and again does not try each time.
 - Only for a pairing that has had a live player watch, and never while a person is
   entering a new code. An app on a phone tries only while it is in use, and never wakes up
   for this.
@@ -747,7 +748,8 @@ client keeps the credential, says that access has ended, and may try the same on
 - A try that works, a new pairing, or removing this one ends the tries and deletes the
   stored time.
 
-A device that was really removed stays refused. These tries cost one connection an hour.
+A device that was really removed stays refused. These tries cost one round an hour, which
+is up to three connections in a client that may follow a new address.
 
 A connection that never had a player watch gives no permission to reconnect.
 Reconnecting to refresh a position, or to keep a connection busy, is polling and
@@ -765,6 +767,7 @@ exception for this extension:
 | [App wire](README.md#authenticated-binding-before-hello), temporary refusal | Retrying, also by the Home Assistant client |
 | [App wire](README.md#bounds-and-lifecycle), `cancel` | Using the reply to a cancelled command |
 | [v1 API](../v1/README.md#bootstrap-and-authority), `engineInstance` | Adopting the instance of a restarted engine |
+| [Android routing](../../android/routing.md) | Trying again [after a 401](#after-a-401) by a timer |
 | [App transport](../../docs/ws-routing.md#select-exactly-one-route-per-app-and-engine) | An independent automation counts as a new decision |
 
 The exceptions apply only to a client and an engine that negotiated
@@ -879,8 +882,8 @@ These do not block the contract, but clients should know them:
   out of a listing.
 - An engine forgets all pairings when it restarts, unless it was started with a store
   for them. The player's own process uses such a store if its owner turns network
-  control on. Without one, a client gets `401` after a restart, stops and must be paired
-  again. Stored pairings must follow the `503` rule [above](#reconnection), and keep the
+  control on. Without one, a client gets `401` after a restart, and must be paired
+  again: the tries [after a 401](#after-a-401) cannot help there. Stored pairings must follow the `503` rule [above](#reconnection), and keep the
   local-player right too: a restored pairing without it gets `not_found`, which also
   stops the client. Only then does reconnection survive an engine restart.
 
