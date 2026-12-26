@@ -385,6 +385,10 @@ impl Head {
         let (grant, replaces) = {
             let mut authority = state.authority()?;
             let now = now(state)?;
+            // Before the limit: whoever has the nonce was paired already.
+            if let Some(receipt) = authority.lost_answer(now, &body.code.0, &nonce, &kind)? {
+                return Ok(paired(&receipt));
+            }
             let grant = authority.try_browser_code(now, typist, &body.code.0)?;
             if let Some(receipt) = authority.repeated(&grant, &nonce, &kind)? {
                 return Ok(paired(&receipt));

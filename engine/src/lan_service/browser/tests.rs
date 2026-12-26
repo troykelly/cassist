@@ -449,6 +449,32 @@ fn a_connection_that_is_not_from_here_uses_up_only_the_tries_of_the_network() {
         .is_ok());
 }
 
+/// The answer to a good code was lost, and the browser has no tries left in this second.
+#[test]
+fn a_lost_answer_is_given_again_before_the_limit_of_tries() {
+    let fixture = Fixture::new();
+    let service = fixture.start().unwrap();
+    let page = Page::new(&service);
+    let code = page.code(Permission::Control);
+    let first = page.pair(&code, 1, "");
+    assert_eq!(status(&first), 200);
+    let full = |nonce: u8, code: &str| {
+        // All in one second, however slow this computer is.
+        (0..200).any(|_| status(&page.pair("2222-2222", 9, "")) == 429)
+            && status(&page.pair(code, nonce, "")) == 429
+    };
+    // Somebody else with the right code learns nothing, not even that it was used.
+    assert!((0..50).any(|_| full(2, &code)));
+    // Nor does the browser itself with a wrong one.
+    assert!((0..50).any(|_| full(1, "3333-3333")));
+    for _ in 0..40 {
+        let again = page.pair(&code, 1, "");
+        assert_eq!(status(&again), 200, "{again}");
+        assert_eq!(cookie(&again), cookie(&first));
+    }
+    assert_eq!(service.paired_controllers().unwrap().len(), 1);
+}
+
 /// The access ends at once. The cookie stays until that is saved: it opens nothing, but only
 /// it tells who asks again.
 #[test]

@@ -1981,21 +1981,48 @@ mod durable {
                 (None, Some(address)) => self.address_tries.push((address, now.monotonic, 1)),
                 (None, None) => {}
             }
+            let grant = self.typed_grant(typed);
+            grant.ok_or(PairingError::InvalidGrant)
+        }
+
+        /// The grant that a typed code stands for, whether or not there is one.
+        fn typed_grant(&self, typed: &str) -> Option<Secret> {
             let mut letters = Zeroizing::new([0; CODE_LENGTH]);
             let mut length = 0;
             for byte in typed.bytes().filter(|byte| !matches!(byte, b' ' | b'-')) {
                 let letter = byte.to_ascii_uppercase();
-                let place = letters.get_mut(length).ok_or(PairingError::InvalidGrant)?;
+                let place = letters.get_mut(length)?;
                 if !CODE_LETTERS.contains(&letter) {
-                    return Err(PairingError::InvalidGrant);
+                    return None;
                 }
                 *place = letter;
                 length += 1;
             }
-            if length != CODE_LENGTH {
-                return Err(PairingError::InvalidGrant);
+            (length == CODE_LENGTH).then(|| self.code_grant(&letters))
+        }
+
+        /// The pairing that this code and nonce made within the last minute, for a browser
+        /// whose answer was lost. It is no try and has no limit, so a browser that has used
+        /// up its tries still gets its answer. Without the nonce, 256 random bits that only
+        /// the browser knows, nobody learns here whether the code is right, nor that it was
+        /// not even looked at.
+        pub(crate) fn lost_answer(
+            &mut self,
+            now: ClockSample,
+            typed: &str,
+            nonce: &Secret,
+            kind: &Kind,
+        ) -> Result<Option<PairingReceipt>, PairingError> {
+            self.maintain(now)?;
+            let nonces = self.receipts.iter().map(|receipt| &receipt.nonce_digest);
+            if find_digest(nonces, &nonce.digest()).is_none() {
+                return Ok(None);
             }
-            Ok(self.code_grant(&letters))
+            let Some(grant) = self.typed_grant(typed) else {
+                return Ok(None);
+            };
+            // Anything else ends as an ordinary try, with its limit.
+            Ok(self.repeated(&grant, nonce, kind).unwrap_or(None))
         }
 
         /// The pairing again that this grant and nonce made within the last minute, for
