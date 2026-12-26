@@ -7510,10 +7510,10 @@
       }
      ]
     },
-"temporary": {
- "type": "boolean",
- "description": "Cassist could not save this route, so it is gone after a restart. Not for the route of an input that was meant to be temporary."
-},
+    "temporary": {
+     "type": "boolean",
+     "description": "Cassist could not save this route, so it is gone after a restart. Not for the route of an input that was meant to be temporary."
+    },
     "whole": {
      "const": true,
      "description": "In watch and changes: this entry replaces what you have."
