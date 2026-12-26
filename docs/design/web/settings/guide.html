@@ -12,7 +12,7 @@
 <main class="guide">
 <h1>Cassist: guide</h1>
 <p>What to do if something does not work. This page needs no internet and no pairing.</p>
-<nav aria-label="Topics"><ul><li><a href="#warning">My browser shows a warning</a></li><li><a href="#address">I forgot the address of Cassist</a></li><li><a href="#lost-devices">I lost my phone or my browser</a></li><li><a href="#new-key">Somebody else may have a copy of Cassist</a></li><li><a href="#disk">The disk or the folder of Cassist is gone</a></li><li><a href="#updates">Update Cassist</a></li></ul></nav>
+<nav aria-label="Topics"><ul><li><a href="#warning">My browser shows a warning</a></li><li><a href="#no-home-network">No other device can connect</a></li><li><a href="#address">I forgot the address of Cassist</a></li><li><a href="#lost-devices">I lost my phone or my browser</a></li><li><a href="#new-key">Somebody else may have a copy of Cassist</a></li><li><a href="#disk">The disk or the folder of Cassist is gone</a></li><li><a href="#updates">Update Cassist</a></li></ul></nav>
 <h2 id="warning">My browser shows a warning</h2>
 <p>Your browser may warn you again, for example after a week. Continue only at home and only at the address that Cassist showed after the installation. Anywhere else, go back. With an address of your own, the warning goes away.</p>
 <p><b>What this means:</b> until Cassist has a certificate of its own domain, somebody who controls your home network could take a code or a connected browser. A browser on the computer Cassist runs on is safe from that.</p>
@@ -23,6 +23,13 @@
 <h3>Firefox</h3><p class="not">Read, not tried.</p><ol><li>Check the address at the top.</li><li>Tap <b>Advanced</b>.</li><li>Tap <b>Accept the Risk and Continue</b>.</li></ol>
 <p>On other websites, such a warning is a reason to leave. To make it go away: Settings, Secure address.</p>
 <p class="not">iPhones and iPads: expected to work, not tested.</p>
+<h2 id="no-home-network">No other device can connect</h2>
+<p>Cassist lets devices in only from a home network. If it finds none on the computer it runs on, only that computer can connect.</p>
+<h3>Cassist runs in a container</h3><p class="not">Read, not tried.</p><p>Let the container use the network of its computer. If it must keep a network of its own, let Cassist listen on one named address that your devices use.</p>
+<h3>The computer has only a VPN</h3><p class="not">Read, not tried.</p><p>Connect the computer to your home network. If your devices reach it only through your own VPN, let Cassist listen on its address there.</p>
+<h3>The computer has only a public address, for example a rented server</h3><p>Cassist is made for a computer at home. Do not open it to the internet. There is no step that makes this work, on purpose.</p>
+<p><b>Before you name an address:</b> everybody who can reach it may knock, although each device still needs its pairing. Never name one that strangers can reach. If the address changes, name the new one.</p>
+<p>The guide you installed Cassist from says how to name an address, on the computer Cassist runs on.</p>
 <h2 id="address">I forgot the address of Cassist</h2>
 <p>Look here first:</p><ul><li>in the Cassist app on a phone that is paired</li><li>in Home Assistant, on the page of the device Cassist</li><li>in the bookmarks of your browser</li><li>in the list of devices in your router</li></ul>
 <h2 id="lost-devices">I lost my phone or my browser</h2>
