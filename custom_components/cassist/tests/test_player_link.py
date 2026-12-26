@@ -27,7 +27,11 @@ from custom_components.cassist._player_types import (
     RequestFailed,
 )
 from custom_components.cassist.tests.fake_engine import EXAMPLES, HOLD, FakeEngine
-from custom_components.cassist.tests.loopback_fixture import NO_ACCESS_LATER, b64, no_access
+from custom_components.cassist.tests.loopback_fixture import (
+    NO_ACCESS_LATER,
+    b64,
+    no_access,
+)
 
 ROOT, FOLDER = "R" * 21 + "A", "F" * 21 + "A"
 TRACK, CURSOR = "T" * 21 + "A", "C" * 21 + "A"
