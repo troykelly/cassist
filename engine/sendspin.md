@@ -77,8 +77,12 @@ and X25519 from `curve25519-dalek`, as `ring` has no lasting keys for it.
 
 ## Pairing
 
-Both sides, in all three ways, as state machines. **The cryptography is not there yet:** the tests use a stand-in of the
-same form.
+Both sides, in all three ways, as state machines, and the cryptography behind a trait of its own
+([`cpace`](src/sendspin/pairing/cpace.rs)): CPace over Curve25519 with SHA-512, draft 21. It is our own code, as no crate has
+exactly that, on the arithmetic of `crypto-bigint` and `curve25519-dalek`. No branch and no index in it depends on the code,
+but nobody has measured its time. **Tests:** the numbers of the draft step by step, its points that must be refused, the map to
+the curve against a simple one, both published pairing tokens, and whole pairings with the right code, a wrong one, and
+somebody in between. Not tried with another program.
 
 - **The key leaves a device only sealed,** and only after the server has proven that it knows the code. Nobody in between
   gets it: each connection has another hash, which goes into the proof.

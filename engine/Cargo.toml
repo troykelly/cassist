@@ -9,6 +9,8 @@ publish = false
 # Single AES blocks for SRTP, which ring does not offer. ring does all other encryption.
 aes = "=0.8.4"
 base64 = "=0.22.1"
+# Constant-time arithmetic for the codes of Sendspin, which `rsa` has already.
+crypto-bigint = { version = "=0.7.12", default-features = false }
 # X25519 with lasting keys and any point, for Sendspin. ring has it only for keys of one use.
 curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["zeroize"] }
 # DTLS for str0m, with ring instead of the C library that it uses by default.

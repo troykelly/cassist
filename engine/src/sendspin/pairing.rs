@@ -5,9 +5,11 @@
 //! What a [`Fault`] means here: close the connection without a word, and store nothing.
 
 mod client;
+pub mod cpace;
 mod server;
 #[cfg(test)]
 mod tests;
+pub mod token;
 
 pub use client::{holds_output, Client, ClientStep, Window};
 pub use server::{Server, ServerStep};

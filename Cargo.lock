@@ -168,6 +168,7 @@ version = "0.0.0"
 dependencies = [
  "aes",
  "base64",
+ "crypto-bigint",
  "curve25519-dalek",
  "dimpl",
  "domain",
