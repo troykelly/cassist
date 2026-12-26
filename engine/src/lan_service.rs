@@ -394,6 +394,8 @@ impl State {
         let mut added = self.added.subscribe();
         let mut ends = None;
         loop {
+            // Whatever changes after this is noticed below.
+            cards.mark_unchanged();
             // Both answers come from one look at the list, or a change between them would
             // go unnoticed.
             let (found, is_added) = {

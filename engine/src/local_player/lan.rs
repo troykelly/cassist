@@ -117,6 +117,8 @@ const REMOVAL_WAIT: Duration = Duration::from_secs(5);
 const SLOW_SAVE: Duration = Duration::from_secs(3);
 /// Work that is only quick ends within this time.
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
+/// Between two tries to save the certificates of the addresses.
+const LONGEST_SAVE_PAUSE: Duration = Duration::from_secs(60 * 60);
 /// A clock before this was never set.
 const EARLIEST_CLOCK: u64 = crate::BUILT;
 
@@ -336,8 +338,8 @@ pub(super) struct Lan {
     networks: Arc<Mutex<Option<Networks>>>,
     /// One change at a time, until it is on the disk.
     changing: tokio::sync::Mutex<()>,
-    /// Whether a certificate in use could not be saved.
-    unsaved: AtomicBool,
+    /// Whether a certificate in use could not be saved. `follow_cards` tries it again.
+    unsaved: watch::Sender<bool>,
     /// The address that new devices got last, also while it is away.
     last_own: Arc<Mutex<Option<IpAddr>>>,
     /// Only if it listens on all addresses, and then for every start.
@@ -568,7 +570,7 @@ impl Lan {
             reachable: watch::Sender::default(),
             networks: Arc::default(),
             changing: tokio::sync::Mutex::default(),
-            unsaved: AtomicBool::default(),
+            unsaved: watch::Sender::default(),
             last_own: Arc::default(),
             cards: OnceLock::new(),
         }
@@ -1100,7 +1102,9 @@ impl Lan {
         // Also if this is aborted.
         let _quiet = Quiet(&self.reachable);
         // The start may not have been able to save them.
-        self.unsaved.store(true, Ordering::Relaxed);
+        self.unsaved.send_replace(true);
+        let mut unsaved = self.unsaved.subscribe();
+        let mut pause = self.timing.look_again;
         let mut cards = self.cards().clone();
         let (mut said, mut is_told) = (None, false);
         loop {
@@ -1121,9 +1125,18 @@ impl Lan {
                     std::future::pending::<()>().await;
                 }
             };
-            match failed {
-                Some(_) => drop(timeout(self.timing.look_again, changed).await),
-                None => changed.await,
+            // Something can stay wrong for ever, such as a file that nobody may read. So the
+            // pauses get longer.
+            if failed.is_some() {
+                let _ = timeout(pause, changed).await;
+                pause = (pause * 2).min(LONGEST_SAVE_PAUSE);
+                continue;
+            }
+            pause = self.timing.look_again;
+            tokio::select! {
+                () = changed => {}
+                // A renewal, which nothing else would repeat. This state has the sender.
+                _ = unsaved.wait_for(|is_unsaved| *is_unsaved) => {}
             }
         }
     }
@@ -1239,7 +1252,7 @@ impl Lan {
         // What is gone goes at once, whatever the disk does.
         let (count, own) = self.show_present(service, shown.clone())?;
         let is_same = count == wanted.len() && shown.len() == wanted.len();
-        let is_saved = !self.unsaved.load(Ordering::Relaxed);
+        let is_saved = !*self.unsaved.borrow();
         // `own` is in use already, as all addresses have their certificates.
         if is_same && is_saved && when == When::Change {
             if own.is_some() {
@@ -1267,7 +1280,7 @@ impl Lan {
         let (leaves, failed) = made
             .map_err(NoAnswer::category)?
             .map_err(identity::Error::category)?;
-        self.unsaved.store(failed.is_some(), Ordering::Relaxed);
+        self.unsaved.send_replace(failed.is_some());
         let (_, own) = self.show_present(service, leaves)?;
         if own.is_some() {
             self.note_own(service, before, own);

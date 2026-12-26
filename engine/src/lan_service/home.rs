@@ -139,7 +139,7 @@ pub(super) fn admit(
     own: SocketAddr,
 ) -> Result<By, Refused> {
     let (sender, reached) = (peer.ip().to_canonical(), own.ip().to_canonical());
-    // Its own addresses are never those of another computer: it would not get the answer.
+    // Nobody else can use the address that he calls: he would not get the answer.
     if sender.is_loopback() || sender == reached {
         return Ok(By::Itself);
     }
@@ -147,9 +147,15 @@ pub(super) fn admit(
     if added.iter().any(|network| network.contains(sender)) {
         return Ok(By::Added);
     }
+    // A link-local address belongs to one card. On another one, somebody else can have it, and
+    // gets the answer too.
+    let is_of_a_link = match sender {
+        IpAddr::V4(address) => address.is_link_local(),
+        IpAddr::V6(address) => address.is_unicast_link_local(),
+    };
     let is_ours = || {
         let mut own = cards.iter().flat_map(|card| &card.addresses);
-        own.any(|own| own.address == sender)
+        !is_of_a_link && own.any(|own| own.address == sender)
     };
     match neighbour(cards, peer, sender, reached) {
         Err(_) if is_ours() => Ok(By::Itself),
@@ -442,6 +448,29 @@ pub(super) mod tests {
         assert_eq!(
             check(&cards(&own), &[], "203.0.113.21", "192.168.1.20"),
             OTHER
+        );
+    }
+
+    /// On a card that is not at home, somebody takes the link-local address of another card.
+    #[test]
+    fn a_link_local_address_of_another_card_is_not_ours() {
+        let home = cards(&[
+            ("eth0", "192.168.1.20/24"),
+            ("eth0", "fe80::1/64"),
+            ("eth0", "169.254.3.4/32"),
+            ("docker0", "fe80::2/64"),
+            ("docker0", "172.17.0.1/16"),
+        ]);
+        for own in ["[fe80::2%9]:8443", "[fd00::1]:8443"] {
+            assert_eq!(check(&home, &[], "[fe80::1%9]:5000", own), OTHER, "{own}");
+        }
+        assert_eq!(check(&home, &[], "169.254.3.4", "172.17.0.1"), OTHER);
+        // This computer itself, and a neighbour at home.
+        let own = "[fe80::2%9]:8443";
+        assert_eq!(check(&home, &[], "[fe80::2%9]:5000", own), Ok(()));
+        assert_eq!(
+            check(&home, &[], "[fe80::7%2]:5000", "[fe80::1%2]:8443"),
+            Ok(())
         );
     }
 

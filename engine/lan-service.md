@@ -103,7 +103,9 @@ still needs its pairing.
   IPv4 address, else a unique local IPv6 one. Without any, there is no pairing code. If that
   address changed while the engine ran, a restart can go back to the older one while this
   computer still has both. Both work. If the older one is gone, the note `address_changed`
-  also appears for devices that were paired after the change and are fine.
+  also appears for devices that were paired after the change and are fine. It can also appear
+  for a device that was paired at the new address while that change was still being saved, and
+  it can be missing if an address goes away in the middle of a start.
 
 - With `0.0.0.0`, or if the kernel has no IPv6, only IPv4 addresses answer. A listener from
   systemd for IPv6 alone is refused.

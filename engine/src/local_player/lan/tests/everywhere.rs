@@ -298,10 +298,7 @@ fn a_paired_device_stays_paired_when_the_service_opens_all_addresses() {
             assert_eq!(said(), before + 1);
             fs::remove_dir(one.path("identity/new.tmp")).unwrap();
             let is_saved = || one.path("identity/addresses.der").exists();
-            until("the save", || {
-                is_saved() && !lan.unsaved.load(Ordering::Relaxed)
-            })
-            .await;
+            until("the save", || is_saved() && !*lan.unsaved.borrow()).await;
             assert_eq!(said(), before + 1);
             assert_eq!(numbers(&lan), [1]);
         })
@@ -460,6 +457,34 @@ fn the_service_resets_strangers_and_ends_open_connections() {
             lan.change_networks(|list| list.remove(id)).await.unwrap();
             let (_, is_over) = aside(move || ends_within(open, 1500)).await;
             assert!(is_over, "its network was removed");
+        })
+        .await;
+    });
+}
+
+/// No change of the cards comes to help, and a day later the new ones would look saved.
+#[test]
+fn a_renewal_that_could_not_be_saved_is_saved_later() {
+    let home = home();
+    block_on(async {
+        let (lan, _tell) = everywhere(&home, cards(&[("192.168.1.20", false)]));
+        with_running(&lan, async {
+            until_running(&lan).await;
+            let path = home.path("identity/addresses.der");
+            until("the first save", || path.exists() && !*lan.unsaved.borrow()).await;
+            let folder = match &*lan.lock() {
+                Phase::Running(running) => Arc::clone(&running.folder),
+                _ => panic!("not running"),
+            };
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(home.path("identity/new.tmp")).unwrap();
+            let running = service(&lan);
+            let renewed = lan.certify_all(&running, &folder, When::Renewal).await;
+            assert!(renewed.is_err());
+            drop(running);
+            assert!(!path.exists());
+            fs::remove_dir(home.path("identity/new.tmp")).unwrap();
+            until("the save", || path.exists() && !*lan.unsaved.borrow()).await;
         })
         .await;
     });
