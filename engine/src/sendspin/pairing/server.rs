@@ -12,6 +12,7 @@ use super::{
     },
     commitment, is_same, sentinel, Channel, Code, Crypto, Proof, Result, Sealed, Side, MAX_ROUNDS,
 };
+use zeroize::Zeroizing;
 
 /// How long the server waits for whatever comes next, also for somebody at the device.
 const PATIENCE: i64 = 5 * 60 * 1_000_000;
@@ -56,7 +57,7 @@ pub struct Server<C: Crypto> {
     state: State<C::Run>,
     round: u32,
     commit_b: Option<Raw<32>>,
-    nonce_a: [u8; 32],
+    nonce_a: Zeroizing<[u8; 32]>,
     code: Option<Code>,
     until: i64,
 }
@@ -80,7 +81,7 @@ impl<C: Crypto> Server<C> {
             state: State::Init,
             round: 0,
             commit_b: None,
-            nonce_a: [0; 32],
+            nonce_a: Zeroizing::default(),
             code: None,
             until: now.saturating_add(PATIENCE),
         })
@@ -121,8 +122,12 @@ impl<C: Crypto> Server<C> {
         ]
     }
 
-    /// The code that a person has given. `None` if nobody asked for one now.
+    /// The code that a person has given. `None` if nobody asked for one now. If it comes too late,
+    /// the pairing ends.
     pub fn enter(&mut self, code: Code, now: i64) -> Option<ServerStep> {
+        if let Some(over) = self.tick(now) {
+            return Some(over);
+        }
         if !matches!(self.state, State::Code) {
             return None;
         }
@@ -164,6 +169,10 @@ impl<C: Crypto> Server<C> {
         if self.is_over() {
             return Ok(Vec::new());
         }
+        // Too late, also if nobody has called `tick` in time.
+        if let Some(over) = self.tick(now) {
+            return Ok(vec![over]);
+        }
         // Whoever only says that it waits gets no more time for it.
         if !matches!(message, Message::PairPending(_)) {
             self.until = now.saturating_add(PATIENCE);
@@ -188,10 +197,9 @@ impl<C: Crypto> Server<C> {
                 Ok(self.begin_round())
             }
             (State::Auth(run), Message::PairAuth(auth)) => {
-                let sid = self.channel.sid(self.round);
                 let proof = self
                     .crypto
-                    .finish(run, Side::Server, &sid, auth.pake_msg_2)
+                    .finish(run, Side::Server, auth.pake_msg_2)
                     .ok_or(Fault::VALUE)?;
                 let confirm = ServerConfirm {
                     server_kc: proof.server_tag,
@@ -226,7 +234,7 @@ impl<C: Crypto> Server<C> {
             if !again {
                 self.nonce_a = self.crypto.random();
             }
-            let nonce_a = (!again).then_some(Raw(self.nonce_a));
+            let nonce_a = (!again).then_some(Raw(*self.nonce_a));
             steps.push(ServerStep::Send(server::Message::PairInit(ServerInit {
                 nonce_a,
             })));

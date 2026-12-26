@@ -41,14 +41,15 @@ pub struct Proof {
 
 /// The cryptography of pairing (§11.11, §11.12).
 pub trait Crypto {
-    /// One run: a secret number of our own, and what came from the code.
+    /// One run: a secret number of our own, what came from the code, and the `sid` of the run, so
+    /// that the end cannot get another one than the beginning.
     type Run;
 
-    fn random(&mut self) -> [u8; 32];
+    fn random(&mut self) -> Zeroizing<[u8; 32]>;
     /// Gives what the other side has to get, too.
     fn begin(&mut self, code: &[u8], sid: &[u8]) -> (Self::Run, Raw<32>);
     /// `None` for a share that no honest side sends.
-    fn finish(&self, run: Self::Run, side: Side, sid: &[u8], theirs: Raw<32>) -> Option<Proof>;
+    fn finish(&self, run: Self::Run, side: Side, theirs: Raw<32>) -> Option<Proof>;
     fn seal(&self, what: Sealed, sid: &[u8], key: &[u8; 64], open: &[u8; 32]) -> Raw<48>;
     /// `None` if it was not sealed with this key.
     fn unseal(&self, what: Sealed, sid: &[u8], key: &[u8; 64], sealed: Raw<48>) -> Option<Secret>;
@@ -100,6 +101,7 @@ impl Channel {
             .chain_update(nonce_a)
             .chain_update(nonce_b)
             .finalize();
+        let digest = Zeroizing::new(<[u8; 32]>::from(digest));
         Code(Zeroizing::new(match format {
             CodeFormat::QrCode => digest[..24].to_vec(),
             // The whole digest as one number, modulo a million.
@@ -120,12 +122,10 @@ pub struct Code(Zeroizing<Vec<u8>>);
 impl Code {
     /// What somebody typed. Spaces and hyphens do not count. `None` if it cannot be the code.
     pub fn typed(method: Method, text: &str) -> Option<Self> {
-        let digits: Zeroizing<Vec<u8>> = Zeroizing::new(
-            text.bytes()
-                .filter(|byte| !matches!(byte, b' ' | b'-'))
-                .take(9)
-                .collect(),
-        );
+        // With all its room from the beginning, as growing would leave digits behind.
+        let mut digits = Zeroizing::new(Vec::with_capacity(9));
+        let typed = text.bytes().filter(|byte| !matches!(byte, b' ' | b'-'));
+        digits.extend(typed.take(9));
         let length = match method {
             Method::DynamicCode => 6,
             Method::StaticCode => 8,

@@ -25,8 +25,14 @@ const MAX_STATIC: u32 = 5;
 /// Somebody has said here that a device may pair now (§11.8). One for each client. While it is
 /// open, or while a pairing that it let in runs, nothing of any server may be heard or seen:
 /// otherwise a server could show a code of its own.
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// **There is no copy of it,** as each copy would have a count of its own. Its time stands still
+/// while the computer sleeps: whoever wakes up has to [`close`](Self::close) it, and to cancel a
+/// pairing that runs.
+#[derive(Debug, Default)]
 pub struct Window {
+    /// Which one it is, as a pairing can last longer than the window that let it in.
+    number: u64,
     until: Option<i64>,
     /// The connection of the first pairing in it. No other one gets in.
     connection: Option<u64>,
@@ -36,15 +42,27 @@ pub struct Window {
 
 impl Window {
     /// A person has asked for it, in a place that no server reaches.
-    pub fn open(now: i64) -> Self {
-        Self {
+    /// It takes the place of the one before, with a new count.
+    pub fn open(&mut self, now: i64) {
+        *self = Self {
+            number: self.number + 1,
             until: Some(now.saturating_add(WINDOW)),
             ..Self::default()
-        }
+        };
+    }
+
+    /// A person does not want it any more.
+    pub fn close(&mut self) {
+        self.until = None;
     }
 
     pub fn is_open(&self, now: i64) -> bool {
         self.until.is_some_and(|until| now < until)
+    }
+
+    #[cfg(test)]
+    pub(super) fn counted(&self) -> (u32, u32) {
+        (self.rounds, self.tries)
     }
 
     fn is_exhausted(&self) -> bool {
@@ -108,6 +126,8 @@ pub struct Client<C: Crypto> {
     /// The fixed one, or the one for this pairing.
     code: Option<Code>,
     until: Option<i64>,
+    /// The window that let it in. None for the pairing PSK, which needs no window.
+    window: Option<u64>,
 }
 
 /// Whether the sound and the pictures of all servers have to wait (§11.8): while a window is open,
@@ -142,6 +162,7 @@ impl<C: Crypto> Client<C> {
             nonce_b: Zeroizing::default(),
             code,
             until: None,
+            window: None,
         };
         if !channel.fits(choice.method) {
             let steps = client.abort(AbortReason::MethodNotSupported);
@@ -173,12 +194,15 @@ impl<C: Crypto> Client<C> {
             return Vec::new();
         }
         let is_psk = self.choice.method == Method::Psk;
-        if !is_psk && !window.admits(self.connection, now) {
-            return Vec::new();
+        if !is_psk {
+            if !window.admits(self.connection, now) {
+                return Vec::new();
+            }
+            self.window = Some(window.number);
         }
         self.until = Some(now.saturating_add(ATTEMPT));
         let commit_b = (self.choice.method == Method::DynamicCode).then(|| {
-            *self.nonce_b = self.crypto.random();
+            self.nonce_b = self.crypto.random();
             commitment(&self.nonce_b)
         });
         let init = ClientInit {
@@ -219,10 +243,19 @@ impl<C: Crypto> Client<C> {
         }
     }
 
-    /// Somebody here does not want to go on.
-    pub fn cancel(&mut self) -> Vec<ClientStep> {
+    /// The window that let this pairing in, unless a person has opened a new one since: that one
+    /// is not for this pairing, so its count and its end are not touched from here.
+    fn own<'a>(&self, window: &'a mut Window) -> Option<&'a mut Window> {
+        (self.window == Some(window.number)).then_some(window)
+    }
+
+    /// Somebody here does not want to go on. The window closes, too (§11.8).
+    pub fn cancel(&mut self, window: &mut Window) -> Vec<ClientStep> {
         if self.is_over() {
             return Vec::new();
+        }
+        if let Some(window) = self.own(window) {
+            window.close();
         }
         self.abort(AbortReason::UserCancelled)
     }
@@ -240,7 +273,12 @@ impl<C: Crypto> Client<C> {
     }
 
     /// Takes a message about pairing. Others are not for here, and change nothing.
-    pub fn take(&mut self, message: Message, window: &mut Window) -> Result<Vec<ClientStep>> {
+    pub fn take(
+        &mut self,
+        message: Message,
+        window: &mut Window,
+        now: i64,
+    ) -> Result<Vec<ClientStep>> {
         let is_mine = matches!(
             message,
             Message::PairInit(_)
@@ -253,6 +291,11 @@ impl<C: Crypto> Client<C> {
         if !is_mine || self.is_over() {
             return Ok(Vec::new());
         }
+        // Too late, also if nobody has called `tick` in time.
+        let late = self.tick(now);
+        if !late.is_empty() {
+            return Ok(late);
+        }
         let state = std::mem::replace(&mut self.state, State::Over);
         match (state, message) {
             (_, Message::PairAbort(abort)) => {
@@ -261,7 +304,9 @@ impl<C: Crypto> Client<C> {
             }
             (State::Round, Message::PairInit(init)) => {
                 self.round += 1;
-                window.rounds += 1;
+                if let Some(window) = self.own(window) {
+                    window.rounds += 1;
+                }
                 let format = self.choice.format.ok_or(Fault::VALUE)?;
                 match (init.nonce_a, &self.code) {
                     (Some(nonce_a), None) => {
@@ -277,14 +322,16 @@ impl<C: Crypto> Client<C> {
             }
             (State::Auth, Message::PairAuth(auth)) => {
                 if self.choice.method == Method::StaticCode {
-                    window.tries += 1;
+                    if let Some(window) = self.own(window) {
+                        window.tries += 1;
+                    }
                 }
                 let sid = self.channel.sid(self.round);
                 let code = self.code.as_ref().ok_or(Fault::VALUE)?;
                 let (run, share) = self.crypto.begin(code.bytes(), &sid);
                 let proof = self
                     .crypto
-                    .finish(run, Side::Client, &sid, auth.pake_msg_1)
+                    .finish(run, Side::Client, auth.pake_msg_1)
                     .ok_or(Fault::VALUE)?;
                 self.state = State::Confirm(proof);
                 let auth = ClientAuth { pake_msg_2: share };
@@ -295,7 +342,9 @@ impl<C: Crypto> Client<C> {
                     return Ok(self.confirm(&proof));
                 }
                 let is_dynamic = self.choice.method == Method::DynamicCode;
-                if is_dynamic && !window.is_exhausted() {
+                // Without its window nobody counts, so there is no further round.
+                let may_retry = self.own(window).is_some_and(|one| !one.is_exhausted());
+                if is_dynamic && may_retry {
                     self.state = State::Round;
                     let retry = client::Message::PairRetry(Retry {});
                     return Ok(vec![ClientStep::Send(retry)]);
@@ -303,7 +352,9 @@ impl<C: Crypto> Client<C> {
                 Ok(self.abort(AbortReason::CodeMismatch))
             }
             (State::Finalize(key), Message::PairFinalize(_)) => {
-                *window = Window::default();
+                if let Some(window) = self.own(window) {
+                    window.close();
+                }
                 Ok(vec![ClientStep::Paired(key)])
             }
             _ => Err(Fault::SEQUENCE),
@@ -333,6 +384,6 @@ impl<C: Crypto> Client<C> {
     }
 
     fn new_key(&mut self) -> Secret {
-        Secret(self.crypto.random())
+        Secret(*self.crypto.random())
     }
 }

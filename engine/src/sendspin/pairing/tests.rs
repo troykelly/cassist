@@ -5,7 +5,7 @@
 use super::*;
 use crate::sendspin::wire::{
     client::Message as FromClient,
-    pair::{AbortReason, Choice, ClientFinalize},
+    pair::{AbortReason, Choice, ClientConfirm, ClientFinalize},
     server::Message as FromServer,
     What,
 };
@@ -25,30 +25,24 @@ fn hash(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 impl Crypto for Toy {
-    type Run = ([u8; 32], [u8; 32]);
+    type Run = ([u8; 32], [u8; 32], Vec<u8>);
 
-    fn random(&mut self) -> [u8; 32] {
+    fn random(&mut self) -> Zeroizing<[u8; 32]> {
         self.0 += 1;
-        [self.0; 32]
+        Zeroizing::new([self.0; 32])
     }
 
     fn begin(&mut self, code: &[u8], sid: &[u8]) -> (Self::Run, Raw<32>) {
-        let share = self.random();
-        ((hash(&[code, sid]), share), Raw(share))
+        let share = *self.random();
+        ((hash(&[code, sid]), share, sid.to_vec()), Raw(share))
     }
 
-    fn finish(
-        &self,
-        (secret, ours): Self::Run,
-        side: Side,
-        sid: &[u8],
-        theirs: Raw<32>,
-    ) -> Option<Proof> {
+    fn finish(&self, (secret, ours, sid): Self::Run, side: Side, theirs: Raw<32>) -> Option<Proof> {
         let (server, client) = match side {
             Side::Server => (ours, theirs.0),
             Side::Client => (theirs.0, ours),
         };
-        let part = |label: &[u8]| hash(&[label, &secret, sid, &server, &client]);
+        let part = |label: &[u8]| hash(&[label, &secret, &sid, &server, &client]);
         let twice = |label: &[u8]| {
             let mut all = [0; 64];
             all[..32].copy_from_slice(&part(label));
@@ -77,6 +71,12 @@ impl Crypto for Toy {
         let open = std::array::from_fn(|index| sealed.0[index] ^ pad[index]);
         (self.seal(what, sid, key, &open) == sealed).then_some(Secret(open))
     }
+}
+
+fn opened(now: i64) -> Window {
+    let mut window = Window::default();
+    window.open(now);
+    window
 }
 
 const CHANNEL: Channel = Channel {
@@ -191,7 +191,7 @@ impl Pair {
                 self.of_server(steps);
             } else if !self.to_client.is_empty() {
                 let message = self.to_client.remove(0);
-                let steps = self.client.take(message, &mut self.window)?;
+                let steps = self.client.take(message, &mut self.window, 0)?;
                 self.of_client(steps);
             } else {
                 return Ok(());
@@ -239,7 +239,7 @@ fn no_way_works_with_the_wrong_key() {
             let way = choice(method);
             let server = Server::new(Toy(100), channel, way, psk_for(method), 0);
             assert_eq!(server.is_some(), fits, "{key:?} {method:?}");
-            let mut window = Window::open(0);
+            let mut window = opened(0);
             let code = (method == Method::StaticCode).then(fixed);
             let (client, steps) =
                 Client::new(Toy(0), channel, way, 5, code, (&mut window, 0), None);
@@ -270,7 +270,7 @@ fn all_three_ways_end_with_the_same_key() {
     pair.run().unwrap();
     assert!(pair.is_paired());
 
-    let mut pair = Pair::new(choice(Method::StaticCode), Window::open(0), [CHANNEL; 2]);
+    let mut pair = Pair::new(choice(Method::StaticCode), opened(0), [CHANNEL; 2]);
     pair.run().unwrap();
     // Also after the time of the window, as long as the pairing runs.
     assert!(pair.holds_output(400 * SECOND) && !pair.is_paired());
@@ -280,7 +280,7 @@ fn all_three_ways_end_with_the_same_key() {
     assert!(!pair.window.is_open(1) && !pair.holds_output(1));
     // While it is open, also before anybody pairs.
     let nobody: Option<&Client<Toy>> = None;
-    assert!(holds_output(&Window::open(0), nobody, 1));
+    assert!(holds_output(&opened(0), nobody, 1));
     assert!(!holds_output(&Window::default(), nobody, 1));
 
     for format in [CodeFormat::Digits, CodeFormat::QrCode] {
@@ -288,7 +288,7 @@ fn all_three_ways_end_with_the_same_key() {
             method: Method::DynamicCode,
             format: Some(format),
         };
-        let mut pair = Pair::new(way, Window::open(0), [CHANNEL; 2]);
+        let mut pair = Pair::new(way, opened(0), [CHANNEL; 2]);
         pair.run().unwrap();
         let code = pair.shown[0].clone();
         let length = if format == CodeFormat::Digits { 6 } else { 24 };
@@ -341,7 +341,7 @@ fn what_people_type_is_read_kindly() {
 
 #[test]
 fn a_wrong_code_gets_another_round_with_the_same_code() {
-    let mut pair = Pair::new(choice(Method::DynamicCode), Window::open(0), [CHANNEL; 2]);
+    let mut pair = Pair::new(choice(Method::DynamicCode), opened(0), [CHANNEL; 2]);
     pair.run().unwrap();
     for _ in 0..3 {
         pair.enter(wrong()).unwrap();
@@ -352,7 +352,7 @@ fn a_wrong_code_gets_another_round_with_the_same_code() {
     assert!(pair.is_paired());
 
     // At most 20 rounds. After that nobody gets in until somebody opens a new window.
-    let mut pair = Pair::new(choice(Method::DynamicCode), Window::open(0), [CHANNEL; 2]);
+    let mut pair = Pair::new(choice(Method::DynamicCode), opened(0), [CHANNEL; 2]);
     pair.run().unwrap();
     for _ in 0..20 {
         pair.enter(wrong()).unwrap();
@@ -366,7 +366,7 @@ fn a_wrong_code_gets_another_round_with_the_same_code() {
 
 #[test]
 fn a_fixed_code_has_five_tries_in_a_window() {
-    let mut window = Window::open(0);
+    let mut window = opened(0);
     for index in 1..=5 {
         let channel = Channel { index, ..CHANNEL };
         let mut pair = Pair::new(choice(Method::StaticCode), window, [channel; 2]);
@@ -380,8 +380,8 @@ fn a_fixed_code_has_five_tries_in_a_window() {
     pair.run().unwrap();
     assert_eq!((pair.pending, pair.asked.len()), (1, 0));
     // Another connection does not get a new count.
-    window.free(5);
-    assert!(!window.admits(6, 1));
+    pair.window.free(5);
+    assert!(!pair.window.admits(6, 1));
 }
 
 /// Somebody in between has two connections, so two different hashes. Even with the code that the
@@ -393,7 +393,7 @@ fn somebody_in_between_gets_nothing() {
         ..CHANNEL
     };
     for method in [Method::DynamicCode, Method::StaticCode] {
-        let mut pair = Pair::new(choice(method), Window::open(0), [CHANNEL, other]);
+        let mut pair = Pair::new(choice(method), opened(0), [CHANNEL, other]);
         pair.run().unwrap();
         let code = pair.shown.first().cloned().unwrap_or_else(fixed);
         pair.enter(code).unwrap();
@@ -407,7 +407,7 @@ fn somebody_in_between_gets_nothing() {
 #[test]
 fn a_broken_promise_ends_it() {
     let mut server = server_on(CHANNEL, Method::DynamicCode);
-    let mut window = Window::open(0);
+    let mut window = opened(0);
     let way = choice(Method::DynamicCode);
     let (mut client, steps) = Client::new(Toy(0), CHANNEL, way, 5, None, (&mut window, 0), None);
     let Some(ClientStep::Send(FromClient::PairInit(mut init))) = steps.into_iter().next() else {
@@ -418,7 +418,7 @@ fn a_broken_promise_ends_it() {
     let mut code = None;
     for step in steps {
         if let ServerStep::Send(message) = step {
-            for step in client.take(message, &mut window).unwrap() {
+            for step in client.take(message, &mut window, 0).unwrap() {
                 if let ClientStep::Show(shown, _) = step {
                     code = Some(shown);
                 }
@@ -433,7 +433,7 @@ fn a_broken_promise_ends_it() {
         let mut to_server = Vec::new();
         for step in to_client.drain(..) {
             if let ServerStep::Send(message) = step {
-                to_server.extend(client.take(message, &mut window).unwrap());
+                to_server.extend(client.take(message, &mut window, 0).unwrap());
             }
         }
         for step in to_server {
@@ -459,14 +459,14 @@ fn without_a_window_a_device_only_says_that_it_waits() {
     assert!(!pair.client.is_running() && pair.client.until().is_none());
     // A code is not even taken before the device has begun.
     assert_eq!(pair.server.enter(wrong(), 0), None);
-    pair.window = Window::open(SECOND);
+    pair.window.open(SECOND);
     let steps = pair.client.look(&mut pair.window, SECOND);
     pair.of_client(steps);
     pair.run().unwrap();
     assert_eq!(pair.shown.len(), 1);
 
     // Only the first connection gets in, until it goes. After five minutes nobody does.
-    let mut window = Window::open(0);
+    let mut window = opened(0);
     assert!(window.admits(1, 0) && !window.admits(2, 0) && window.admits(1, 0));
     window.free(2);
     assert!(!window.admits(2, 0));
@@ -478,7 +478,7 @@ fn without_a_window_a_device_only_says_that_it_waits() {
 #[test]
 fn each_side_can_end_it_and_time_does_too() {
     let begin = || {
-        let mut pair = Pair::new(choice(Method::DynamicCode), Window::open(0), [CHANNEL; 2]);
+        let mut pair = Pair::new(choice(Method::DynamicCode), opened(0), [CHANNEL; 2]);
         pair.run().unwrap();
         pair
     };
@@ -497,8 +497,12 @@ fn each_side_can_end_it_and_time_does_too() {
     assert_eq!(pair.over.0, Some(Some(AbortReason::AttemptTimeout)));
     // What was still on its way is left out on both sides.
     let late = FromServer::PairAbort(super::super::wire::pair::ServerAbort { reason: None });
-    assert!(pair.client.take(late, &mut pair.window).unwrap().is_empty());
-    assert!(pair.client.cancel().is_empty() && pair.server.cancel().is_empty());
+    assert!(pair
+        .client
+        .take(late, &mut pair.window, 0)
+        .unwrap()
+        .is_empty());
+    assert!(pair.client.cancel(&mut pair.window).is_empty() && pair.server.cancel().is_empty());
 
     let mut pair = begin();
     let until = pair.server.until().unwrap();
@@ -585,7 +589,7 @@ fn at_random_nobody_gets_in_without_the_code() {
     };
     for round in 0..3_000_u64 {
         let method = [Method::DynamicCode, Method::StaticCode][(round % 2) as usize];
-        let mut pair = Pair::new(choice(method), Window::open(0), [CHANNEL; 2]);
+        let mut pair = Pair::new(choice(method), opened(0), [CHANNEL; 2]);
         let mut seen: Vec<FromClient> = Vec::new();
         for _ in 0..30 {
             match throw(5) {
@@ -599,7 +603,7 @@ fn at_random_nobody_gets_in_without_the_code() {
                 }
                 2 if !pair.to_client.is_empty() => {
                     let message = pair.to_client.remove(0);
-                    match pair.client.take(message, &mut pair.window) {
+                    match pair.client.take(message, &mut pair.window, 0) {
                         Ok(steps) => pair.of_client(steps),
                         Err(_) => break,
                     }
@@ -626,4 +630,135 @@ fn at_random_nobody_gets_in_without_the_code() {
             assert!(pair.keys.0.is_none() && pair.keys.1.is_none());
         }
     }
+}
+
+/// Found in review: a pairing touches only the window that let it in.
+#[test]
+fn a_pairing_leaves_the_windows_of_others_alone() {
+    let is_new = |window: &Window| window.is_open(301 * SECOND) && window.counted() == (0, 0);
+    // A pairing lasts longer than its window, and somebody opens a new one for another device.
+    for method in [Method::StaticCode, Method::DynamicCode] {
+        let mut pair = Pair::new(choice(method), opened(0), [CHANNEL; 2]);
+        pair.window.open(301 * SECOND);
+        pair.run().unwrap();
+        let typed = if method == Method::StaticCode {
+            Code::typed(method, "87654321").unwrap()
+        } else {
+            wrong()
+        };
+        pair.enter(typed).unwrap();
+        // Nobody counts for it any more, so there is no other round either.
+        assert_eq!(pair.over.1, Some(AbortReason::CodeMismatch), "{method:?}");
+        assert!(is_new(&pair.window), "{method:?}");
+
+        let mut pair = Pair::new(choice(method), opened(0), [CHANNEL; 2]);
+        pair.window.open(301 * SECOND);
+        pair.run().unwrap();
+        let code = pair.shown.first().cloned().unwrap_or_else(fixed);
+        pair.enter(code).unwrap();
+        assert!(pair.is_paired() && is_new(&pair.window), "{method:?}");
+
+        let mut pair = Pair::new(choice(method), opened(0), [CHANNEL; 2]);
+        pair.window.open(301 * SECOND);
+        assert!(!pair.client.cancel(&mut pair.window).is_empty());
+        assert!(is_new(&pair.window), "{method:?}");
+    }
+    // The pairing PSK needs no window.
+    let mut pair = Pair::new(choice(Method::Psk), opened(0), [CHANNEL; 2]);
+    pair.run().unwrap();
+    assert!(pair.is_paired() && pair.window.is_open(1));
+}
+
+/// Found in review: somebody at the device who does not want to go on wants no other try either.
+#[test]
+fn cancelling_at_the_device_closes_the_window() {
+    let mut pair = Pair::new(choice(Method::DynamicCode), opened(0), [CHANNEL; 2]);
+    let steps = pair.client.cancel(&mut pair.window);
+    pair.of_client(steps);
+    assert_eq!(pair.over.1, Some(AbortReason::UserCancelled));
+    assert!(!pair.window.is_open(1) && !pair.window.admits(5, 1));
+    // But not if the server ends it.
+    let mut pair = Pair::new(choice(Method::DynamicCode), opened(0), [CHANNEL; 2]);
+    let steps = pair.server.cancel();
+    pair.of_server(steps);
+    pair.run().unwrap();
+    assert!(pair.client.is_over() && pair.window.is_open(1));
+}
+
+/// Found in review: a message must not prolong what is over by its time.
+#[test]
+fn what_comes_too_late_ends_it_without_a_tick() {
+    let mut pair = Pair::new(choice(Method::DynamicCode), opened(0), [CHANNEL; 2]);
+    let message = pair.to_server.remove(0);
+    let steps = pair.server.take(message.clone(), 0).unwrap();
+    pair.of_server(steps);
+    let answer = pair.to_client.remove(0);
+    let steps = pair
+        .client
+        .take(answer, &mut pair.window, 120 * SECOND)
+        .unwrap();
+    assert!(matches!(
+        steps[..],
+        [
+            ClientStep::Send(FromClient::PairAbort(_)),
+            ClientStep::Over(AbortReason::AttemptTimeout)
+        ]
+    ));
+    let over = ServerStep::Over(Some(AbortReason::AttemptTimeout));
+    let until = pair.server.until().unwrap();
+    assert_eq!(pair.server.enter(wrong(), until), Some(over));
+    assert!(pair.server.is_over());
+
+    let mut server = server_on(CHANNEL, Method::DynamicCode);
+    let until = server.until().unwrap();
+    let over = ServerStep::Over(Some(AbortReason::AttemptTimeout));
+    assert_eq!(server.take(message, until), Ok(vec![over]));
+}
+
+/// A device that knows the typed code and keeps its promise, but whose number gives another code.
+/// Of the three checks of §11.6, only the last one finds that.
+#[test]
+fn a_code_that_does_not_come_from_the_numbers_is_refused() {
+    let mut toy = Toy(0);
+    let nonce_b = [3; 32];
+    let mut server = server_on(CHANNEL, Method::DynamicCode);
+    let begin = FromClient::PairInit(super::super::wire::pair::ClientInit {
+        pairing_index: 1,
+        commit_b: Some(commitment(&nonce_b)),
+    });
+    server.take(begin, 0).unwrap();
+    let Some(ServerStep::Send(FromServer::PairAuth(auth))) = server.enter(wrong(), 0) else {
+        panic!("no share");
+    };
+    let sid = CHANNEL.sid(1);
+    let (run, share) = toy.begin(wrong().bytes(), &sid);
+    let proof = toy.finish(run, Side::Client, auth.pake_msg_1).unwrap();
+    let auth = super::super::wire::pair::ClientAuth { pake_msg_2: share };
+    server.take(FromClient::PairAuth(auth), 0).unwrap();
+    let confirm = ClientConfirm {
+        client_kc: proof.client_tag,
+        wrapped_nonce_b: Some(toy.seal(Sealed::Nonce, &sid, &proof.key, &nonce_b)),
+    };
+    let fault = server.take(FromClient::PairConfirm(confirm), 0);
+    assert_eq!(fault.unwrap_err().what, What::Value);
+    assert!(server.is_over());
+}
+
+/// The proof of the client is wrong, and nothing else.
+#[test]
+fn a_wrong_proof_of_the_client_ends_it() {
+    let mut server = server_on(CHANNEL, Method::StaticCode);
+    server.take(init(1), 0).unwrap();
+    server.enter(fixed(), 0).unwrap();
+    let auth = super::super::wire::pair::ClientAuth {
+        pake_msg_2: Raw([4; 32]),
+    };
+    server.take(FromClient::PairAuth(auth), 0).unwrap();
+    let confirm = ClientConfirm {
+        client_kc: Raw([0; 64]),
+        wrapped_nonce_b: None,
+    };
+    let steps = server.take(FromClient::PairConfirm(confirm), 0).unwrap();
+    let mismatch = Some(AbortReason::CodeMismatch);
+    assert_eq!(steps.last(), Some(&ServerStep::Over(mismatch)));
 }

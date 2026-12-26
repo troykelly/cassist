@@ -126,16 +126,18 @@ pub struct Cpace(pub Suite);
 
 /// A secret number of our own, and what came from the code with it.
 pub struct Run {
+    sid: Vec<u8>,
     scalar: Zeroizing<[u8; 32]>,
     share: [u8; 32],
 }
 
 impl Run {
-    fn new(scalar: Zeroizing<[u8; 32]>, point: &[u8; 32]) -> Self {
+    fn new(scalar: Zeroizing<[u8; 32]>, point: &[u8; 32], sid: &[u8]) -> Self {
         // Never of a small group: the map above does not give such a point, except for an input
         // that nobody can find. Then all would be zero, and the other side refuses it.
         let share = multiply(&scalar, point).map_or([0; 32], |share| *share);
-        Self { scalar, share }
+        let sid = sid.to_vec();
+        Self { sid, scalar, share }
     }
 }
 
@@ -167,21 +169,20 @@ fn nonce() -> Nonce {
 impl Crypto for Cpace {
     type Run = Run;
 
-    fn random(&mut self) -> [u8; 32] {
-        let mut bytes = [0; 32];
+    fn random(&mut self) -> Zeroizing<[u8; 32]> {
+        let mut bytes = Zeroizing::new([0; 32]);
         // Without it nothing here is safe, and Linux always has it once it has started.
-        getrandom::fill(&mut bytes).expect("the system gives random numbers");
+        getrandom::fill(&mut *bytes).expect("the system gives random numbers");
         bytes
     }
 
     fn begin(&mut self, code: &[u8], sid: &[u8]) -> (Run, Raw<32>) {
-        let scalar = Zeroizing::new(self.random());
-        let run = Run::new(scalar, &generator(code, b"", sid));
+        let run = Run::new(self.random(), &generator(code, b"", sid), sid);
         let share = Raw(run.share);
         (run, share)
     }
 
-    fn finish(&self, run: Run, side: Side, sid: &[u8], theirs: Raw<32>) -> Option<Proof> {
+    fn finish(&self, run: Run, side: Side, theirs: Raw<32>) -> Option<Proof> {
         let shared = multiply(&run.scalar, &theirs.0)?;
         let (server, client) = match side {
             Side::Server => (&run.share, &theirs.0),
@@ -189,10 +190,10 @@ impl Crypto for Cpace {
         };
         let server = with_lengths(&[server, SERVER]);
         let client = with_lengths(&[client, CLIENT]);
-        let key = intermediate_key(sid, &shared, &server, &client);
+        let key = intermediate_key(&run.sid, &shared, &server, &client);
         let hash = Sha512::new()
             .chain_update(b"CPaceMac")
-            .chain_update(sid)
+            .chain_update(&run.sid)
             .chain_update(key.as_slice());
         let mac = Zeroizing::new(<[u8; 64]>::from(hash.finalize()));
         let mac = hmac::Key::new(hmac::HMAC_SHA512, &*mac);

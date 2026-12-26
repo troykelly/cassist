@@ -24,7 +24,7 @@ fn the_numbers_of_the_draft_come_out() {
     let point = generator(b"Password", context, &sid);
     let expected = hex("d04bf6d41f6a289632a2e929fa29bebd51092512a7829fdde7d314b62f05a73f");
     assert_eq!(*point, expected);
-    let of = |scalar: &str| Run::new(Zeroizing::new(hex(scalar)), &point);
+    let of = |scalar: &str| Run::new(Zeroizing::new(hex(scalar)), &point, b"");
     let a = of("21b4f4bd9e64ed355c3eb676a28ebedaf6d8f17bdc365995b319097153044080");
     let b = of("848b0779ff415f0af4ea14df9dd1d3c29ac41d836c7808896c4eba19c51ac40a");
     let share = hex("1d13c89278cdadd826f6d8d7f887701430f8380ddc17611cdd6dc989ce0c9f32");
@@ -108,7 +108,7 @@ fn points_that_give_nothing_secret_are_refused() {
             let mut crypto = Cpace(Suite::AesGcm);
             for side in [Side::Server, Side::Client] {
                 let (run, _) = crypto.begin(b"123456", b"sid");
-                assert!(crypto.finish(run, side, b"sid", Raw(hex(point))).is_none());
+                assert!(crypto.finish(run, side, Raw(hex(point))).is_none());
             }
         }
     }
@@ -169,8 +169,8 @@ fn only_the_same_code_gives_the_same_proof() {
         let mut run = |codes: [&[u8]; 2], sids: [&[u8]; 2]| {
             let (server, one) = crypto.begin(codes[0], sids[0]);
             let (client, two) = crypto.begin(codes[1], sids[1]);
-            let server = crypto.finish(server, Side::Server, sids[0], two).unwrap();
-            let client = crypto.finish(client, Side::Client, sids[1], one).unwrap();
+            let server = crypto.finish(server, Side::Server, two).unwrap();
+            let client = crypto.finish(client, Side::Client, one).unwrap();
             (server, client)
         };
         let (server, client) = run([b"123456"; 2], [b"one"; 2]);
@@ -225,7 +225,8 @@ fn pair(suite: Suite, hashes: [[u8; 32]; 2], typed: impl Fn(&Code) -> Code) -> [
         index: 1,
         key: KeyKind::Sentinel,
     });
-    let mut window = Window::open(0);
+    let mut window = Window::default();
+    window.open(0);
     let mut server = Server::new(Cpace(suite), ours, choice, None, 0).unwrap();
     let (mut client, mut up) = Client::new(
         Cpace(suite),
@@ -249,12 +250,14 @@ fn pair(suite: Suite, hashes: [[u8; 32]; 2], typed: impl Fn(&Code) -> Code) -> [
         }
         for step in down {
             match step {
-                ServerStep::Send(message) => up.extend(client.take(message, &mut window).unwrap()),
+                ServerStep::Send(message) => {
+                    up.extend(client.take(message, &mut window, 0).unwrap())
+                }
                 ServerStep::AskCode { .. } => rounds += 1,
                 ServerStep::Paired(key) => {
                     keys[0] = Some(key);
                     let done = Message::PairFinalize(ServerFinalize {});
-                    up.extend(client.take(done, &mut window).unwrap());
+                    up.extend(client.take(done, &mut window, 0).unwrap());
                 }
                 ServerStep::Pending(_) | ServerStep::Over(_) => {}
             }
@@ -264,7 +267,7 @@ fn pair(suite: Suite, hashes: [[u8; 32]; 2], typed: impl Fn(&Code) -> Code) -> [
                 return keys;
             }
             if let Some(ServerStep::Send(message)) = server.enter(typed(&code), 0) {
-                up.extend(client.take(message, &mut window).unwrap());
+                up.extend(client.take(message, &mut window, 0).unwrap());
             }
         }
         if up.is_empty() {
