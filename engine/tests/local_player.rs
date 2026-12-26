@@ -22,7 +22,7 @@ use std::{
     os::fd::OwnedFd,
     os::unix::{
         ffi::OsStringExt,
-        fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt},
+        fs::{symlink, DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -2335,6 +2335,64 @@ fn a_new_player_starts_in_the_middle_until_somebody_sets_a_volume() {
         (&shown["volume"], &shown["volumeUnread"]),
         (&json!(35), &json!(true))
     );
+}
+
+/// The volume in the runtime folder does not come in time, or is damaged behind a good
+/// beginning. In both cases a quieter one in the state folder counts, and nothing is saved, not
+/// at the end of the player either.
+#[test]
+fn a_volume_that_cannot_be_read_hides_no_quieter_one_and_is_not_saved() {
+    const DAMAGED: &str = "100             damaged";
+    let (mut fixture, _) = networked();
+    let file = fixture.runtime.join("cassist/volume");
+    for (saved, wanted) in [(0, 0), (10, 10), (90, 35)] {
+        for is_late in [true, false] {
+            fixture.accept(&["volume", &saved.to_string()]);
+            fixture.signal_server(Signal::SIGTERM);
+            fs::remove_file(&file).unwrap();
+            if is_late {
+                // Whoever opens it waits for somebody who writes.
+                let private = nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR;
+                nix::unistd::mkfifo(&file, private).unwrap();
+            } else {
+                fs::write(&file, DAMAGED).unwrap();
+            }
+            fixture.start();
+            let shown = fixture.status();
+            let is = (&shown["volume"], &shown["volumeUnread"]);
+            assert_eq!(is, (&json!(wanted), &json!(true)), "{saved} {is_late}");
+            fixture.signal_server(Signal::SIGTERM);
+            // Neither file has a new value: this one here, the other one at the next start.
+            if is_late {
+                assert!(fs::metadata(&file).unwrap().file_type().is_fifo());
+            } else {
+                assert_eq!(fs::read_to_string(&file).unwrap(), DAMAGED);
+            }
+            fs::remove_file(&file).unwrap();
+            fixture.start();
+            let shown = fixture.status();
+            let is = (&shown["volume"], shown.get("volumeUnread"));
+            assert_eq!(is, (&json!(saved), None), "{saved} {is_late}");
+        }
+    }
+    // The one in the state folder is damaged, and there is no other.
+    fixture.signal_server(Signal::SIGTERM);
+    fs::remove_file(&file).unwrap();
+    let state = fixture.path("state");
+    let set = |mode| fs::set_permissions(&state, fs::Permissions::from_mode(mode)).unwrap();
+    let kept = state.join("identity/volume");
+    set(0o700);
+    fs::write(&kept, DAMAGED).unwrap();
+    set(0o400);
+    fixture.start();
+    let shown = fixture.status();
+    let is = (&shown["volume"], &shown["volumeUnread"]);
+    assert_eq!(is, (&json!(35), &json!(true)));
+    fixture.signal_server(Signal::SIGTERM);
+    assert!(!file.exists());
+    set(0o700);
+    assert_eq!(fs::read_to_string(&kept).unwrap(), DAMAGED);
+    set(0o400);
 }
 
 #[test]

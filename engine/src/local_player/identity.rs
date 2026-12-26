@@ -12,7 +12,7 @@
 //! ring's own copies, here and in the TLS server, cannot be wiped.
 #![allow(dead_code, reason = "only Debug reads the errno in an error")]
 
-use super::{backup::stopped::Stopped, server::thread_builder};
+use super::{backup::stopped::Stopped, server::thread_builder, volume};
 use nix::{
     errno::Errno,
     fcntl::{fcntl, open, openat, renameat, AtFlags, FcntlArg, FdFlag, Flock, FlockArg, OFlag},
@@ -701,7 +701,7 @@ impl Folder {
     }
 
     pub(super) fn save_volume(&self, percent: u8) -> Result<(), Error> {
-        let text = format!("{percent}\n");
+        let text = volume::written(percent);
         replace_private(
             &self.identity,
             NEW_VOLUME,
@@ -713,14 +713,12 @@ impl Folder {
 
     /// `None` if none was ever saved.
     pub(super) fn volume(&self) -> Result<Option<u8>, Error> {
-        let Some(text) = self.read(VOLUME)? else {
+        let read = read_private(&self.identity, VOLUME, self.owner, volume::LONGEST)?;
+        let Some(content) = read else {
             return Ok(None);
         };
-        let number = std::str::from_utf8(&text).map(|text| text.trim_end().parse());
-        match number {
-            Ok(Ok(percent)) => Ok(Some(percent)),
-            _ => Err(Error::UnsafeFile),
-        }
+        let percent = volume::parse(&content).ok_or(Error::UnsafeFile)?;
+        Ok(Some(percent.get()))
     }
 
     /// The time of the last backup, and whether the pairings were changed since.
