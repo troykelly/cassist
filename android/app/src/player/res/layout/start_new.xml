@@ -13,6 +13,11 @@
         style="@style/Body"
         android:text="@string/new_other" />
 
+    <Button
+        android:id="@+id/scan_theirs"
+        style="@style/Pill.Primary"
+        android:text="@string/start_scan" />
+
     <TextView
         style="@style/Section"
         android:text="@string/new_self_title" />
@@ -182,7 +187,7 @@
 
     <Button
         android:id="@+id/scan"
-        style="@style/Pill.Primary"
+        style="@style/Pill"
         android:layout_marginTop="20dp"
         android:text="@string/start_scan" />
 

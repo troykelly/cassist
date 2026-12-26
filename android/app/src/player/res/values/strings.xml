@@ -135,7 +135,7 @@
     <string name="scan_hint">Hold the phone in front of the code on the other screen.</string>
     <string name="scan_only">The app uses the camera only to read the code. It saves no pictures.</string>
     <string name="scan_wrong">This is not a code for a phone. Choose “Add a phone” on Cassist’s web page, and scan the code shown there.</string>
-    <string name="scan_refused">This app may not use the camera</string>
+    <string name="scan_refused">The camera is not allowed for this app</string>
     <string name="scan_refused_text">Open the settings, choose Permissions, then Camera, and allow it. It is needed only to read the code.</string>
     <string name="scan_settings">Open settings</string>
     <string name="scan_broken">The camera does not work now</string>
@@ -186,7 +186,7 @@
     <string name="close">Close</string>
     <string name="new_title">New to Cassist?</string>
     <string name="new_other_title">Somebody else set up Cassist here?</string>
-    <string name="new_other">Ask that person to open Cassist, choose <b>Add a phone</b> and show you the code. Then scan it. You need nothing else on this page.</string>
+    <string name="new_other">Ask that person to open Cassist, choose <b>Add a phone</b> and show you the code. Then scan it here.</string>
     <string name="new_self_title">You set it up yourself?</string>
     <string name="new_install"><b>Cassist runs on a computer in your home.</b> If it is not installed yet, open this address on that computer:</string>
     <string name="new_code">At the end of the installation, Cassist shows an address and a short code.</string>
@@ -205,7 +205,7 @@
     <string name="paste_text">Is Cassist’s web page open in a browser on this phone? Choose <b>Add a phone</b> there, then <b>Copy the code</b>. Then come back here.</string>
     <string name="paste_label">The whole code from “Add a phone”</string>
     <string name="paste_now">Paste</string>
-    <string name="paste_only_own">Type a code only if you have just made one yourself.</string>
+    <string name="paste_only_own">Not the short code from the installation. Type a code only if you have just made one yourself.</string>
     <string name="paste_check">Check the code</string>
     <string name="paste_wrong">This code is not complete. Copy it again.</string>
     <string name="confirm_title">Pair this phone</string>

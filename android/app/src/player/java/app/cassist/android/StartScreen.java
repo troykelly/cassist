@@ -135,6 +135,9 @@ final class StartScreen {
             }
             case NEW -> {
                 click(R.id.about, () -> home.go(Home.Page.ABOUT));
+                click(R.id.scan_theirs, () -> start.open(Start.Page.SCAN));
+                visible(R.id.scan_theirs, Eye.there(activity));
+                icon(R.id.scan_theirs, R.drawable.ic_scan);
             }
             case ADDRESS -> {
                 Texts.show(activity.findViewById(R.id.address_label), words(R.string.address_label));
@@ -309,9 +312,9 @@ final class StartScreen {
         condition();
         Button button = activity.findViewById(R.id.steps_help);
         button.setStateDescription(activity.getString(helped ? R.string.opened : R.string.closed));
-        var arrow = Objects.requireNonNull(activity.getDrawable(R.drawable.ic_open)).mutate();
+        var arrow = Objects.requireNonNull(activity.getDrawable(helped ? R.drawable.ic_opened : R.drawable.ic_open)).mutate();
         arrow.setTint(button.getCurrentTextColor());
-        button.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, helped ? null : arrow, null);
+        button.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, arrow, null);
     }
 
     /** For everybody: also who opens the page as always can be warned, and would hand the session to a false Cassist. */
