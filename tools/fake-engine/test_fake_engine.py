@@ -363,12 +363,12 @@ class Rules(unittest.TestCase):
         self.plain()
         self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-living'})
         self.now += 100
-        self.engine.data['routes'][self.way('in-studio', 'out-living')['id']].update(reason='other_app', state='waiting')
+        self.engine.pretend('out-living', other_app=True)
         for more, code in (({'ageMs': 12_000}, 'not_received'), ({}, 'invalid_request')):
             self.assertEqual(self.apply({'kind': 'setRoutes', 'to': 'out-living', 'from': ['in-studio']}, requestId='r1', engineInstance=self.engine.instance, **more)['code'], code)
             self.engine.requests.clear()
 
-    def fading(self, **fade):
+    def fading_line(self, **fade):
         """The studio line in the living room, in the middle of a fade of ten seconds."""
         self.setUp()
         self.engine.real_fades = True
@@ -383,18 +383,18 @@ class Rules(unittest.TestCase):
         ids = {'requestId': 'r1', 'engineInstance': self.engine.instance}
         for change in ({'kind': 'setRoute', 'gain': -100}, {'kind': 'fade', 'gain': -200, 'ms': 60_000}, {'kind': 'fade', 'mute': True, 'ms': 60_000}):
             for more, code in (({'ageMs': 9000}, 'newer_command'), ({}, 'invalid_request')):
-                way = self.fading(gain=-200)
+                way = self.fading_line(gain=-200)
                 ids['engineInstance'] = self.engine.instance
                 self.assertEqual(self.apply({**change, 'from': 'in-studio', 'to': 'out-living'}, **ids, **more)['code'], code, change)
                 self.now += 5
                 self.assertEqual((way()['gain'], way()['fade']), (-200, None))
-        way = self.fading(gain=-200)
+        way = self.fading_line(gain=-200)
         self.assertNotIn('code', self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'mute': True}, **{**ids, 'engineInstance': self.engine.instance}, ageMs=9000))
         self.assertTrue(way()['mute'])
 
     def test_only_down_for_one_sound(self):
         down = lambda gain: self.apply({'kind': 'setRoute', 'from': 'in-studio', 'to': 'out-living', 'gain': gain, 'onlyDown': True})
-        way = self.fading(gain=-200)
+        way = self.fading_line(gain=-200)
         now = way()['gain']
         self.assertNotIn('code', down(0))
         self.assertAlmostEqual(way()['gain'], now, delta=1)
