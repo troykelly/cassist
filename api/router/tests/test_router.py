@@ -260,7 +260,7 @@ class Router(unittest.TestCase):
         for name, operation in DOC['operations'].items():
             for where in ('answer', 'event'):
                 self.assertFalse([field for field, one in fields(operation.get(where, {})) if isinstance(one, dict) and one.get('writeOnly')], name)
-        with_code = {name for name, one in DOC['operations'].items() for path, _ in fields(one['answer']) if path.endswith('.code') and name not in ('apply', 'transport', 'add_network', 'certificate')}
+        with_code = {name for name, one in DOC['operations'].items() for path, _ in fields(one['answer']) if path.endswith('.code') and name not in ('apply', 'transport', 'output', 'add_network', 'certificate')}
         self.assertEqual(with_code, {'make_code'})  # The others have the code of a warning or a problem.
         self.assertNotIn('code', DOC['operations']['certificate']['answer']['properties'])
         given = DOC['operations']['set_certificate']['request']['properties']
@@ -343,14 +343,41 @@ class Router(unittest.TestCase):
         for one in found:
             self.assertGreater(one.get('ageMs', 0), 0, one)
 
+    def test_every_id_comes_with_its_age(self):
+        """The forms let it be missing, because a Stop without it is still done. An example shows that only where it is meant."""
+        def commands(value):
+            if isinstance(value, dict):
+                if 'requestId' in value:
+                    yield value
+                for one in value.values():
+                    yield from commands(one)
+            elif isinstance(value, list):
+                for one in value:
+                    yield from commands(one)
+        good = [one for _, _, _, cases in self.parts() for one in commands(cases['valid'])]
+        self.assertGreater(len(good), 8)
+        for one in good:
+            self.assertIn('ageMs', one, one)
+        without = [step for case in EXAMPLES['repeats']['engine'] for step in case['steps'] if 'requestId' in step['body'] and 'ageMs' not in step['body']]
+        self.assertEqual([(step['gives'], step.get('warns')) for step in without], [('done', 'age_missing'), ('invalid_request', None), ('repeated', None)])
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('**`ageMs`, the time since the wish, goes with every `requestId`:** 0 at the first try', '**If it is missing, only what makes it quieter is done,**',
+                     '**What must always act, a stop, a mute or a lower level, is sent alone.**', '**The aim: a mistake of a client can only make it quieter, never louder.**', 'Two limits are known.'):
+            self.assertIn(rule, text)
+        for gone in ('order of sending wins', 'and was wished before it'):
+            self.assertNotIn(gone, text)
+
     def test_an_age_belongs_to_an_id(self):
         id = {'requestId': 'r', 'engineInstance': 'e'}
         for operation, body in {'transport': {'input': 'i1', 'action': 'play'}, 'output': {'id': 'o1', 'percent': 1}, 'apply': {'changes': [{'kind': 'unroute', 'route': 'r1'}]}}.items():
             part = DOC['operations'][operation]['request']
-            schema(part, {**body, **id, 'ageMs': 1})
+            schema(part, {**body, **id, 'ageMs': 0})
+            schema(part, {**body, **id})  # A Stop without it is still done.
             schema(part, {**body, **id, 'ageMs': 1, 'ask': True})
             with self.assertRaises(ValidationError):
                 schema(part, {**body, 'ageMs': 1})
+            with self.assertRaises(ValidationError):
+                schema(part, {**body, **id, 'ask': True})
         for more in ('ask', 'ageMs'):
             with self.assertRaises(ValidationError):
                 schema(DOC['operations']['apply']['request'], {'changes': [{'kind': 'unroute', 'route': 'r1'}], **id, more: True if more == 'ask' else 1, 'check': True})
@@ -368,6 +395,7 @@ class Router(unittest.TestCase):
                     body = json.loads(re.sub('"(@[a-z]+)"', lambda found: json.dumps(fill[found[1]]), json.dumps(step['body'])))
                     schema(DOC['operations'][step['op']]['request'], body)
                     self.assertIn(step['gives'], outcomes | set(DOC['operations'][step['op']]['errors']))
+                    self.assertIn(step.get('warns', 'age_missing'), DOC['warnings'])
                 self.assertIn(case['then']['state'], DOC['words']['input.state'])
                 self.assertLessEqual(set(case['then']), {'state', 'position', 'sameTrack', 'rooms', 'volume'})
         for case in EXAMPLES['repeats']['client']:
@@ -377,8 +405,11 @@ class Router(unittest.TestCase):
                 for step in case['steps'][:-1]:
                     kind, = set(step) - {'atMs'}
                     self.assertIn(kind, ('sends', 'hears', 'lost', 'connected', 'then', 'nothing'))
-                    if kind == 'sends' and step['atMs'] and 'ask' not in step['sends']:
-                        self.assertEqual(step['sends'], {'ageMs': step['atMs']})
+                    if kind == 'then':
+                        self.assertIn(step['then'], ('stop', 'pause', 'resume', 'step_up', 'volume'))
+                    if kind == 'sends':
+                        self.assertEqual(step['sends'], {'ageMs': step['atMs'], **({'ask': True} if 'ask' in step['sends'] else {})})
+                    if kind == 'sends' and 'ask' not in step['sends']:
                         self.assertLess(step['atMs'], 10_000)
                     if kind == 'hears':
                         self.assertIn(step['hears'], outcomes | set(DOC['errors']))
@@ -409,7 +440,7 @@ class Router(unittest.TestCase):
             for field in ('outputs', 'add', 'take'):
                 self.assertEqual(one['properties'].get(field, {}).get('maxItems', 200), 200, field)
         for name in ('apply', 'transport', 'output'):
-            self.assertEqual({key: value for key, value in DOC['operations'][name]['request']['dependentRequired'].items() if key not in ('expect', 'from')}, {'ask': ['requestId'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
+            self.assertEqual({key: value for key, value in DOC['operations'][name]['request']['dependentRequired'].items() if key not in ('expect', 'from')}, {'ask': ['requestId', 'ageMs'], 'requestId': ['engineInstance'], 'engineInstance': ['requestId'], 'ageMs': ['requestId']})
         self.assertEqual(DOC['operations']['watch']['answer']['dependentRequired'], {'resumed': ['from']})
 
     def test_every_change_refuses_an_unknown_field(self):
@@ -452,7 +483,7 @@ class Router(unittest.TestCase):
 
     def test_each_warning_has_its_fixed_sentence(self):
         seen = set()
-        for name in ('apply', 'transport', 'add_network'):
+        for name in ('apply', 'transport', 'output', 'add_network'):
             for case in EXAMPLES[name]['answer']['valid']:
                 for one in [case['body'], *case['body'].get('results', [])]:
                     if one.get('warning'):
@@ -519,6 +550,9 @@ class Router(unittest.TestCase):
             self.assertEqual('expect' in case['body'], 'from' in case['body'], case['note'])  # A step up has both.
         volume, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'setVolume']
         self.assertIn('onlyDown', volume['properties'])
+        route = {'changes': [{'kind': 'setRoute', 'route': 'r1', 'onlyDown': True}]}
+        with self.assertRaises(ValidationError):  # Down with what?
+            schema(DOC['operations']['apply']['request'], route)
         self.assertIn('hidden_part_missing', DOC['words']['field.error'])
         self.assertNotIn('hidden_part_missing', DOC['words']['field.confirm'])  # Nobody can say yes to it.
 
