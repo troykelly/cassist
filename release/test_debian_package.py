@@ -29,8 +29,7 @@ FILES = {
     "var/lib/cassist/state": ["may-make-key", "router.json", "router.tmp"],
     "var/lib/cassist/state/engine/identity": [
         "key.der", "certificate.der", "certificate.old", "addresses.der", "networks.json", "web.json", "web.tmp",
-        "backup.time", "backup.tmp", "volume",
-        "volume.tmp", "new.tmp"],
+        "sendspin.json", "sendspin.tmp", "backup.time", "backup.tmp", "volume", "volume.tmp", "new.tmp"],
     "var/lib/cassist/state/engine/pairings": [
         "controllers.json", "controllers.json.tmp", "restore.mark", "restore.new"],
     "var/cache/cassist/books": ["new.part", "0a" * 32],
@@ -331,13 +330,13 @@ class FileTests(unittest.TestCase):
         known = {name for names in FILES.values() for name in names}
         found = set()
         for path in ("guard/identity.rs", "guard/identity/restore.rs", "guard/confirm.rs", "acme/store.rs",
-                     "local_player/audio/frames/cache.rs", "local_player/protocol.rs",
+                     "sendspin/store.rs", "local_player/audio/frames/cache.rs", "local_player/protocol.rs",
                      "local_player/volume.rs", "local_player/backup/spool.rs"):
             if not (engine / path).exists():  # Before the move to "guard".
                 path = path.replace("guard/", "local_player/")
             found |= {name for name in re.findall(r'(?m)^(?:pub\([a-z:]+\) )?const \w+: &str = "([a-z][a-z.-]*)";',
                                                   (engine / path).read_text())}
-        self.assertGreaterEqual(len(found), 18)
+        self.assertGreaterEqual(len(found), 20)
         self.assertEqual({name for name in found if not any(one.startswith(name) for one in known)}, set())
 
     def test_every_path_is_the_same_everywhere(self):
