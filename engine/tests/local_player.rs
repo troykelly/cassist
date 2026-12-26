@@ -2419,10 +2419,9 @@ fn a_missing_state_folder_does_not_mean_that_nobody_set_a_volume() {
 #[test]
 fn a_failed_look_does_not_hide_the_volume() {
     let (mut fixture, _) = networked();
-    let network = |fixture: &Fixture, wanted: &str| {
-        fixture.wait(wanted, |fixture| fixture.status()["lan"]["state"] == wanted);
-    };
-    network(&fixture, "running");
+    fixture.wait("network control", |fixture| {
+        fixture.status()["lan"]["state"] == "running"
+    });
     fixture.accept(&["volume", "20"]);
     fixture.signal_server(Signal::SIGTERM);
     fs::remove_dir_all(fixture.runtime.join("cassist")).unwrap();
@@ -2436,13 +2435,16 @@ fn a_failed_look_does_not_hide_the_volume() {
         .unwrap();
     set(0o400);
     fixture.start();
-    network(&fixture, "failed");
+    // On a busy computer, the time runs out before that one is found. Another program can
+    // have the port for a moment, which is told first and tried again.
+    fixture.wait("the look to fail", |fixture| {
+        let reason = fixture.status()["lan"]["reason"].take();
+        let reason = reason.as_str().unwrap_or_default();
+        reason.starts_with("state_directory_")
+    });
     let shown = fixture.status();
     inside.kill().unwrap();
     inside.wait().unwrap();
-    // On a busy computer, the time runs out before that one is found.
-    let reason = shown["lan"]["reason"].as_str().unwrap();
-    assert!(reason.starts_with("state_directory_"), "{reason}");
     assert_eq!(
         (&shown["volume"], shown.get("volumeUnread")),
         (&json!(20), None)
