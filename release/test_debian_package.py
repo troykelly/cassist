@@ -139,11 +139,11 @@ class FileTests(unittest.TestCase):
                 self.assertTrue(path.read_text().startswith("#!/bin/sh\n# SPDX-License-Identifier: Apache-2.0\n"))
                 subprocess.run(["sh", "-n", path], check=True)
 
-    def remove(self, prepare="", how="purge"):
+    def remove(self, prepare="", how="purge", change=()):
         """Runs the script on made-up folders, where mounting is allowed. Gives its words and what stays."""
         script = (SOURCE / "postrm").read_text()
-        account = "setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs sh -s"
-        for old, new in ((account, "sh -s"), ("id _cassist", "true"), ("deb-systemd-helper", "true"),
+        account = "setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs \\\n"
+        for old, new in (*change, (account, ""), ("id _cassist", "true"), ("deb-systemd-helper", "true"),
                          ("systemctl", "true")):
             self.assertIn(old, script)
             script = script.replace(old, new)
@@ -156,7 +156,8 @@ class FileTests(unittest.TestCase):
                 mkdir run/cassist/cassist/helpers; chmod 400 var/lib/cassist/state/engine
                 foreign() {{ mkdir -p $1; echo x >$1/photo; echo x >$1/key.der; }}
                 """
-            words = f"cd {scratch}\n{made}\n{prepare}\n( set -- {how}\n{script}\n)\necho ==; find . -mindepth 1 | sort"
+            words = (f"cd {scratch}\n{made}\n{prepare}\n( set -- {how}\n{script}\n)\n"
+                     "[ ! -d other ] || stat -c '%n %a' other\necho ==; find . -mindepth 1 | sort")
             done = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-ec", words],
                                   capture_output=True, text=True)
             subprocess.run(["chmod", "-R", "u+rwx", scratch], check=True)
@@ -203,8 +204,8 @@ class FileTests(unittest.TestCase):
                 said, left = self.remove(prepare)
                 self.assertLessEqual({f"{kept}/photo", f"{kept}/key.der"}, set(left))
                 self.assertIn(words, said)
-                gone = "Cassist's settings, paired devices and key are deleted." in said
-                self.assertEqual(gone, name in ("a foreign file", "one inside"), said)
+                self.assertNotIn("are deleted", said)
+                self.assertEqual("may still be there." in said, name != "one at the cache", said)
                 if name == "one at the cache":  # The key's folder is gone, so there is nothing to say about it.
                     self.assertFalse([path for path in left if path.startswith(lib)], said)
                 if name == "a foreign file":
@@ -220,7 +221,39 @@ class FileTests(unittest.TestCase):
                     path = f"./{folder}/{name}"
                     said, left = self.remove(f"echo x >secret; rm {path}; ln -s $PWD/secret {path}")
                     self.assertIn(path, left)
-                    self.assertIn("paired devices or key are still there.", said)
+                    self.assertIn("paired devices and key may still be there.", said)
+                    self.assertNotIn("are deleted", said)
+        for name, prepare, kept in (
+                ("a renamed key", "mv identity/key.der identity/key.mine", "identity/key.mine"),
+                ("a renamed list", "mv pairings/controllers.json pairings/mine", "pairings/mine"),
+                ("a renamed folder", "mv identity mine", "mine/key.der")):
+            with self.subTest(name):
+                said, left = self.remove(f"chmod 700 {state}/engine; cd {state}/engine; {prepare}; cd -")
+                self.assertIn(f"{state}/engine/{kept}", left)
+                self.assertIn(f"{state[1:]}/engine/{kept}\n", said)
+                self.assertIn("may still be there.", said)
+                self.assertNotIn("are deleted", said)
+
+    @unittest.skipIf(subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
+                                    capture_output=True).returncode, "needs a mount namespace")
+    def test_a_link_that_comes_while_it_works_leads_it_nowhere(self):
+        """Somebody puts a link in the place of a folder, after that one was looked at and before it is changed."""
+        state = "var/lib/cassist/state"
+        for path, name in ((f"{state}/engine", "identity/key.der"), (f"{state}/engine/identity", "key.der"),
+                           (f"{state}/engine/pairings", "controllers.json"), (state, "router.json"),
+                           ("var/cache/cassist/books", "new.part"), ("run/cassist/cassist", "volume")):
+            for moment in ("    my $mode = ", "    return $here;\n"):
+                with self.subTest(path, moment=moment):
+                    said, left = self.remove(
+                        f"export HERE=$PWD SWAP={path}; mkdir -p other/identity; touch other/{name}; chmod 500 other",
+                        change=[(moment, "system 'cd $HERE; [ -L $SWAP ] || "
+                                 "[ $(readlink /proc/$PPID/fd/' . fileno($here) . ') != $PWD/$SWAP ] || "
+                                 "{ mv $SWAP moved; ln -s $PWD/other $SWAP; }';\n" + moment)])
+                    self.assertIn(f"./other/{name}", left)
+                    self.assertIn("./moved", left)  # So the link did come.
+                    self.assertNotIn(f"./moved/{name}", left)  # It has emptied the folder that it held.
+                    self.assertIn("other 500", said)
+                    self.assertIn("Not deleted", said)
                     self.assertNotIn("are deleted", said)
 
     @unittest.skipIf(subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"],
@@ -250,19 +283,20 @@ class FileTests(unittest.TestCase):
                 f"cp -r {state}/engine/pairings {copies[2]}; chmod 0 {copies[0]}; chmod 400 {copies[1]} {state}/engine")
         self.assertEqual(self.remove(make), ("", []))
         for name, more, kept, words in (
-                ("a foreign file", f"echo x >{copies[2]}/photo", f"{copies[2]}/photo", "are deleted."),
+                ("a foreign file", f"echo x >{copies[2]}/photo", f"{copies[2]}/photo", "may still be there."),
                 ("a link for a key", f"chmod 700 {copies[1]}; rm {copies[1]}/identity/key.der; echo x >secret; "
                  f"ln -s $PWD/secret {copies[1]}/identity/key.der", f"{copies[1]}/identity/key.der",
-                 "are still there."),
+                 "may still be there."),
                 ("a link of that name", f"mkdir other; echo x >other/controllers.json; "
                  f"ln -s $PWD/other {state}/engine-old-20261226-2", "./other/controllers.json", "may still be there."),
                 ("a disk of that name", f"mkdir -p other/identity {state}/engine-old-20261226-2; "
                  f"echo x >other/identity/key.der; mount --bind other {state}/engine-old-20261226-2",
                  "./other/identity/key.der", "may still be there."),
                 *((f"an owner's copy, {mine}", f"chmod 700 {state}/engine; cp -r {state}/engine {state}/{mine}",
-                   f"{state}/{mine}/identity/key.der", "are still there.") for mine in (
+                   f"{state}/{mine}/identity/key.der", "may still be there.") for mine in (
                        "engine-old", "engine-old-mine", "engine-old-20261226-1-copy", "engine-old-20261226-1.bak",
-                       "engine-old-2026-1", "engine-old-20261226-0", "engine-old-1x-2y", "engine-old-mine-old-20261226-1",
+                       "engine-old-2026-1", "engine-old-20261226-0", "engine-old-1x-2y",
+                       "engine-old-mine-old-20261226-1",
                        "'engine-old-20261226-1\nx'"))):
             with self.subTest(name):
                 said, left = self.remove(f"{make}; {more}")
@@ -274,7 +308,7 @@ class FileTests(unittest.TestCase):
                              ("", []), name)
         said, left = self.remove(f"cd {state}; chmod 700 engine; cp -r engine/pairings engine/pairings-old-copy; cd -")
         self.assertIn(f"{state}/engine/pairings-old-copy/controllers.json", left)
-        self.assertIn("are still there.", said)
+        self.assertIn("may still be there.", said)
 
     def test_the_private_installer_knows_the_same_files(self):
         """Two lists of one thing. So a file that somebody adds to one of them is not forgotten in the other."""

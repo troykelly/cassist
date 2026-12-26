@@ -8,9 +8,6 @@ set -e
 IDENTITY="key.der certificate.der certificate.old addresses.der networks.json web.json web.tmp backup.time backup.tmp volume volume.tmp new.tmp"
 PAIRINGS="controllers.json controllers.json.tmp restore.mark restore.new"
 SETTINGS="may-make-key router.json router.tmp"
-# Of the folders that "begin-anew" sets aside: a date, "-", and a number, with nothing behind it. An
-# owner's own copy can have a name much like it, and must stay.
-DATED='s/^(engine|pairings)-old-[0-9]{8}-[1-9][0-9]*$/yes/p'
 
 # As the service's own account, so that a program that has taken it over can lead nothing astray.
 forget() {
@@ -18,75 +15,86 @@ forget() {
         echo "The user _cassist is gone, so nothing was deleted."
         return
     fi
-    setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs sh -s "$1" "$IDENTITY" "$PAIRINGS" "$SETTINGS" "$DATED" <<'SCRIPT'
-# folder PLACE NAMES...: deletes these files in it, and it, if nothing else is in it.
-folder() {
-    place=$1
-    shift
-    if [ -L "$place" ] || [ ! -d "$place" ] || mountpoint -q "$place"; then
-        return
-    fi
-    chmod u+rwx "$place"
-    for name in "$@"; do
-        if [ -f "$place/$name" ] && [ ! -L "$place/$name" ]; then
-            rm -f "$place/$name" || :
-        fi
-    done
+    LC_ALL=C setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs \
+        perl - "$1" "$IDENTITY" "$PAIRINGS" "$SETTINGS" <<'SCRIPT'
+# The shell finds a folder anew by its name at each step, and somebody could put a link there in
+# between. So this holds each folder itself, and reaches what is in it only from there.
+use strict;
+use Fcntl qw(O_DIRECTORY O_NOFOLLOW);
+use constant O_PATH => 010000000;    # Of Linux, on x86-64 and ARM64. It needs no right to read.
+my ($how, @lists) = @ARGV;
+my ($identity, $pairings, $settings) = map { [split] } @lists;
+# What "begin-anew" sets aside: a date, "-", and a number, with nothing behind it. An owner's own copy
+# can have a name much like it, and must stay.
+my $dated = '[0-9]{8}-[1-9][0-9]*';
+
+# The number of the mount that a folder is in. Another one for each disk and each bind mount.
+sub mount_of {
+    open my $about, '<', '/proc/self/fdinfo/' . fileno $_[0] or return 0;
+    return (map { /^mnt_id:\s*([0-9]+)/ } <$about>)[0] || 0;
 }
-# inside PLACE...: whether each of these is a folder of ours.
-inside() {
-    for place in "$@"; do
-        if [ -L "$place" ] || [ ! -d "$place" ] || mountpoint -q "$place"; then
-            return 1
-        fi
-    done
+
+# The folder NAME in the folder PARENT. Nothing if it is a link or in another mount.
+sub below {
+    my ($parent, $name) = @_;
+    $parent && chdir $parent && sysopen my $here, $name, O_PATH | O_DIRECTORY | O_NOFOLLOW or return;
+    return unless mount_of($here) && mount_of($here) == mount_of($parent);
+    my $mode = (stat $here)[2] & 07777;
+    # The engine closes its folders. This name leads to the folder that is held, not to a new one.
+    chmod $mode | 0700, '/proc/self/fd/' . fileno $here if ($mode & 0700) != 0700;
+    return $here;
 }
-# is_dated PLACE FORM: whether "begin-anew" gives such a name.
-is_dated() { [ "$(printf '%s' "${1##*/}" | tr '\n' '?' | sed -nE "$2")" = yes ]; }
-# engine PLACE IDENTITY PAIRINGS FORM: such a folder of the engine, and the lists that were set aside in it.
-engine() {
-    if ! inside "$1"; then return; fi
-    chmod u+rwx "$1"
-    # shellcheck disable=SC2086 # Lists of names.
-    folder "$1/identity" $2
-    # The last one is what the engine's own messages tell an owner to make by hand.
-    for old in "$1/pairings" "$1"/pairings-old-* "$1/pairings-old"; do
-        case "$old" in */pairings | */pairings-old) ;; *) if ! is_dated "$old" "$4"; then continue; fi ;; esac
-        # shellcheck disable=SC2086
-        folder "$old" $3
-        rmdir "$old" 2>/dev/null || :
-    done
-    rmdir "$1/identity" 2>/dev/null || :
-    rmdir "$1" 2>/dev/null || :
+
+# What is in a folder.
+sub names {
+    chdir $_[0] && opendir my $list, '.' or return;
+    return grep { !/^\.\.?\z/ } readdir $list;
 }
-state=/var/lib/cassist/state
-cache=/var/cache/cassist
-if [ "$1" = purge ] && inside /var/lib/cassist "$state"; then
-    # What "begin-anew" has set aside holds keys and paired devices too.
-    engine "$state/engine" "$2" "$3" "$5"
-    for place in "$state"/engine-old-*; do
-        if is_dated "$place" "$5"; then engine "$place" "$2" "$3" "$5"; fi
-    done
-    # shellcheck disable=SC2086
-    folder "$state" $4
-fi
-if inside "$cache" "$cache/books"; then
-    folder "$cache/books" new.part
-    for path in "$cache/books/"*; do
-        name=${path##*/}
-        case "$name" in *[!0-9a-f]*) continue ;; esac
-        if [ ${#name} = 64 ]; then folder "$cache/books" "$name"; fi
-    done
-    rmdir "$cache/books" 2>/dev/null || :
-fi
-if inside /run/cassist /run/cassist/cassist; then
-    folder /run/cassist/cassist volume volume.tmp stop-not-saved stop-not-saved.new
-    for path in /run/cassist/cassist/player.sock /run/cassist/cassist/confirm-* /run/cassist/cassist/backup-*; do
-        if [ ! -L "$path" ] && { [ -S "$path" ] || [ -f "$path" ]; }; then rm -f "$path" || :; fi
-    done
-    rmdir /run/cassist/cassist/helpers 2>/dev/null || :
-    rmdir /run/cassist/cassist 2>/dev/null || :
-fi
+
+# Deletes these files in a folder, by name or by the form of the name. Not what is a link or a folder.
+sub delete_files {
+    my ($here, @files) = @_;
+    my @names = map { my $file = $_; ref $file ? grep { /$file/ } names($here) : $file } @files;
+    chdir $here or return;
+    for my $name (@names) {
+        lstat $name;
+        unlink $name if -f _ || -S _;
+    }
+}
+
+# Deletes these files in the folder NAME of PARENT, and the folder if nothing else is in it.
+sub clear {
+    my ($parent, $name, @files) = @_;
+    my $here = below($parent, $name) or return;
+    delete_files($here, @files);
+    rmdir $name if chdir $parent;
+}
+
+# A folder of the engine, with the lists of pairings that were set aside in it.
+sub clear_engine {
+    my ($parent, $name) = @_;
+    my $here = below($parent, $name) or return;
+    clear($here, 'identity', @$identity);
+    # "pairings-old" is what the engine's own messages tell an owner to make by hand.
+    clear($here, $_, @$pairings) for grep { /^pairings(-old(-$dated)?)?\z/ } names($here);
+    rmdir $name if chdir $parent;
+}
+
+# These are root's own.
+sub top { sysopen my $here, $_[0], O_PATH | O_DIRECTORY or return; return $here; }
+
+if ($how eq 'purge' and my $state = below(below(top('/var/lib'), 'cassist'), 'state')) {
+    clear_engine($state, $_) for grep { /^engine(-old-$dated)?\z/ } names($state);
+    delete_files($state, @$settings);
+}
+my $cache = below(top('/var/cache'), 'cassist');
+clear($cache, 'books', qr/^(new\.part|[0-9a-f]{64})\z/);
+my $run = below(top('/run/'), 'cassist');
+if (my $here = below($run, 'cassist')) {
+    clear($here, 'helpers');
+    delete_files($here, qw(volume volume.tmp stop-not-saved stop-not-saved.new player.sock), qr/^(confirm|backup)-/);
+    rmdir 'cassist' if chdir $run;
+}
 SCRIPT
 }
 
@@ -103,41 +111,6 @@ empty() {
     elif [ -d "$1" ] && ! rmdir "$1" 2>/dev/null; then
         echo "Not deleted, because something is there that Cassist did not make, or another disk: $1. $2"
         find "$1" -xdev -mindepth 1 \( ! -type d -o -empty \) -printf '  %p\0' | head -z -n 20 | plain
-    fi
-}
-
-# left FOLDER NAMES: whether one of these is in it.
-left() {
-    for name in $2; do
-        if [ -e "$1/$name" ] || [ -L "$1/$name" ]; then return 0; fi
-    done
-    return 1
-}
-
-# Whether anything of that kind is left. Behind a link or on another disk nobody has looked.
-key_words() {
-    state=/var/lib/cassist/state
-    still=
-    # Any name that begins like ours, also a copy that somebody else has made: a key can be in it.
-    for place in /var/lib/cassist "$state" "$state/engine" "$state"/engine-old*; do
-        for part in "$place" "$place/identity" "$place/pairings" "$place"/pairings-old*; do
-            if [ -L "$part" ] || mountpoint -q "$part"; then
-                echo "Cassist's settings, paired devices and key may still be there."
-                return
-            fi
-            case "$part" in
-            */identity) names=$IDENTITY ;;
-            */pairings | */pairings-old*) names=$PAIRINGS ;;
-            "$state") names=$SETTINGS ;;
-            *) names= ;;
-            esac
-            if left "$part" "$names"; then still=yes; fi
-        done
-    done
-    if [ -n "$still" ]; then
-        echo "Cassist's settings, paired devices or key are still there."
-    else
-        echo "Cassist's settings, paired devices and key are deleted."
     fi
 }
 
@@ -162,9 +135,8 @@ purge)
     AWAY=
     if away; then AWAY=yes; fi
     forget purge
-    KEY=$(key_words)
-    # Then nobody knows it, and the sentence at the end says so.
-    case "$AWAY$KEY" in yes*"are deleted.") KEY= ;; esac
+    # Whatever is left can hold them, also under another name. So nothing is called deleted then.
+    KEY="Cassist's settings, paired devices and key may still be there."
     empty /run/cassist ""
     empty /var/cache/cassist ""
     [ -L /var/lib/cassist ] || empty /var/lib/cassist/state "$KEY"
