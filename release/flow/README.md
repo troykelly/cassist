@@ -118,7 +118,7 @@ fails. The release provides what that needs:
 - **`never_below` in `release/notes.json`:** `version`, the lowest one that this release may go
   back to; `reason`, one plain sentence that helps no attacker; and `decided_for`, this
   version, so that nobody copies an old answer. It must be a public release or this one, and it never
-  falls. Raise it only for a hole that somebody without a pairing, a foreign file or stream can
+  falls, also if a release was deleted or never published. Raise it only for a hole that somebody without a pairing, a foreign file or stream can
   really use, by which a pairing that may only view gains more, or for a protection that the older engine
   would undo. If it lies above the release before, the texts say that this update cannot go back.
 - **`formats` in the record:** the number of the format of each store, read from the engine's
@@ -126,8 +126,8 @@ fails. The release provides what that needs:
   else: the file of the Home Assistant integration. A new store is added to `STORES` in
   [`record.py`](record.py).
 - **`engines` in the record:** the SHA-256 of each engine itself, not of its archive.
-- **The list of public engines,** which `public_engines` in `record.py` makes from the records
-  of all earlier releases, previews too. One line for each:
+- **The list of public engines,** which `public_engines` in `record.py` makes from every record in
+  `release/releases/` of the release's own commit, previews and deleted releases too. One line for each:
   `<SHA-256> <processor> <version> pairings=4,web=1,router=1,book-places=1`. `0` means that this
   engine does not have the store. A release is refused if a public release is missing in its own commit,
   or stands there with another engine or format. **No package has the list yet.**
@@ -135,7 +135,7 @@ fails. The release provides what that needs:
 ## Three test jobs
 
 Three test jobs must have run on exactly the released commit. **"Did not run" counts as
-failed.** A rehearsal runs them too.
+failed.** A rehearsal runs those that exist.
 
 | Job name in `release.yml` | Tests | Workflow |
 | --- | --- | --- |

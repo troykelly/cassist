@@ -881,16 +881,60 @@ class LaterReleaseTest(FlowCase):
             with self.subTest(lowest=lowest), self.assertRaisesRegex(Invalid, "no public release has this version"):
                 prepare(lowest)
         for text in (records.release_notes(prepare(VERSION)), records.pull_request(prepare(VERSION))):
-            self.assertIn(f"goes back by itself to the version that worked before, but never below {VERSION}: Repairs a hole.", text)
+            self.assertIn(f"goes back by itself to the version that worked before, if it could keep a copy of it, but never below {VERSION}: Repairs a hole.", text)
         raised = prepare("2026.12.24.1")
         for text in (records.release_notes(raised), records.pull_request(raised)):
-            self.assertIn(f"**An update from {VERSION} cannot go back by itself.**", text)
+            self.assertIn(f"**An update from {VERSION} or an older version cannot go back by itself.**", text)
         first = Version.parse(VERSION)
         with self.assertRaisesRegex(Invalid, "lower than in an earlier release"):
             records.check_never_below(Version.parse("2026.12.24.2"), VERSION, {
                 first: self.first, Version.parse("2026.12.24.1"): raised})
         with self.assertRaisesRegex(Invalid, "no public release has this version"):  # Read again before publication.
             run.check_past(self.api, self.git, {**raised, "never_below": "2026.12.23.1"})
+
+    def second(self, number=9):
+        """A second public release, which raises the limit to itself."""
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1", "2026.12.24.1"))})
+        self.api.green(self.source)
+        entry, files, _ = self.prepare("2026.12.24.1")
+        run.make_draft(self.api, entry, files)
+        self.publish(self.approve(entry, number=number))
+        return entry
+
+    def test_a_deleted_release_holds_its_limit(self):
+        self.second()
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.2", VERSION))})
+        self.api.green(self.source)
+        with self.assertRaisesRegex(Invalid, "lower than in an earlier release"):
+            self.prepare("2026.12.24.2")
+        gone = next(number for number, row in self.api.releases.items() if row["tag_name"] == "2026.12.24.1")
+        del self.api.releases[gone], self.api.tags["2026.12.24.1"]
+        with self.assertRaisesRegex(Invalid, "lower than in the record of 2026.12.24.1"):
+            self.prepare("2026.12.24.2")
+
+    def test_a_record_that_was_corrected_after_the_preparation(self):
+        entry, _, _ = self.prepare("2026.12.24.1")
+        run.check_past(self.api, self.git, entry)
+        path = records.path_of(VERSION)
+        self.commit({path: json.dumps({**self.first, "formats": {**FORMATS, "web": 2}})})
+        self.git.fetch_main()
+        with self.assertRaisesRegex(Invalid, "another release came between|list of public engines would be wrong"):
+            run.check_past(self.api, self.git, entry)
+        self.commit({path: json.dumps({**self.first, "engines": {**self.first["engines"], "engine-linux-arm64": "0" * 64}})})
+        self.git.fetch_main()
+        with self.assertRaisesRegex(Invalid, "list of public engines would be wrong"):
+            run.check_past(self.api, self.git, entry)
+
+    def test_earlier_records_are_checked_before_root_reads_the_list(self):
+        path, good = records.path_of(VERSION), self.first
+        line = "0" * 64 + "\n" + "1" * 64
+        for change, reason in (({"engines": {**good["engines"], "engine-linux-arm64": line}}, "invalid checksum"),
+                               ({"engines": {}}, "earlier engines: missing"), ({"formats": {"a b": 1}}, "invalid names of stores"),
+                               ({"version": "2026.12.23.1"}, "no matching record on main")):
+            self.source = self.commit({path: json.dumps({**good, **change})})
+            self.api.green(self.source)
+            with self.subTest(change=change), self.assertRaisesRegex(Invalid, reason):
+                self.prepare("2026.12.24.1")
 
     def test_target_of_an_earlier_release_is_missing_at_publication(self):
         entry, _, _ = self.prepare("2026.12.24.1")

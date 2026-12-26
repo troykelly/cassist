@@ -189,6 +189,7 @@ def _formats(value, label):
 def public_engines(entries):
     """The list of every engine that was released, for the package. One line: checksum, processor, version, formats.
 
+    Give it every record in release/releases/ of the release's own commit, also that of a deleted release.
     The formats are the words of `--on-trial`: every store of the new engine, with 0 if that engine does not have it.
     """
     lines = []
@@ -393,6 +394,10 @@ def parse_old(data):
     object_keys(record, ("version", "commit", "targets", "player_protocol", "pairing_format", "formats", "engines",
                          "never_below"),
                 "earlier release record", extra=True)
+    # A step of root reads the list that is made from these.
+    _formats(record["formats"], "earlier release record")
+    object_keys(record["engines"], set(record["targets"]) & ENGINES.keys(), "earlier engines")
+    require(all(match(HEX, value) for value in record["engines"].values()), "earlier engines: invalid checksum")
     return record
 
 
@@ -470,10 +475,10 @@ def _engine_back(record):
     if previous is None:
         return "This is the first release, so there is no older version to go back to."
     if Version.parse(previous["version"]) < Version.parse(lowest["version"]):
-        return (f"**An update from {previous['version']} cannot go back by itself.** "
+        return (f"**An update from {previous['version']} or an older version cannot go back by itself.** "
                 f"Cassist never goes back below {lowest['version']}: {lowest['reason']}")
     return ("If the new version does not work after the update, Cassist goes back by itself to the version that worked "
-            f"before, but never below {lowest['version']}: {lowest['reason']}")
+            f"before, if it could keep a copy of it, but never below {lowest['version']}: {lowest['reason']}")
 
 
 def _files_table(record):

@@ -101,7 +101,7 @@ def source_state(api, git, version, commit, blockers):
     if notes is None:
         notes = {"schema": 1, "version": str(version), **dict.fromkeys(records.NOTES, ["Text missing."]),
                  "never_below": {"decided_for": str(version), "version": str(version), "reason": "Text missing."}}
-    blockers.attempt(records.check_never_below, version, notes["never_below"]["version"], on_main)
+    blockers.attempt(check_never_below, git, version, notes["never_below"]["version"], on_main)
     return {"targets": sorted(included), "not_included": sorted(targets.keys() - included), "previous": previous,
             "player_protocol": protocol, "pairing_format": pairing, "formats": formats, "notes": notes,
             "expected_tests": expected}
@@ -117,6 +117,17 @@ def read_format(git, commit, name):
     source = git.file(commit, records.STORES[name], missing=True)
     require(source is not None, f"the source of the store {name} is not where release/flow/record.py says")
     return records.store_format(name, source.decode())
+
+
+def check_never_below(git, version, lowest, public):
+    """A release that was deleted, or approved and never published, holds its limit too."""
+    records.check_never_below(version, lowest, public)
+    for path in git.text("ls-tree", "-r", "--name-only", git.main(), "--", "release/releases/").splitlines():
+        if path.endswith(".json"):
+            entry = records.parse_old(git.file(git.main(), path))
+            require(Version.parse(entry["version"]) >= version
+                    or Version.parse(entry["never_below"]) <= Version.parse(lowest),
+                    f"never_below: lower than in the record of {entry['version']}")
 
 
 def check_list(git, commit, on_main):
@@ -135,7 +146,9 @@ def check_past(api, git, entry):
     require(entry["previous"] == records.summary_of(previous), "another release came between. Prepare a new version")
     require(released <= set(entry["targets"]), "a target of an earlier release is missing")
     version = Version.parse(entry["version"])
-    records.check_never_below(version, entry["never_below"], {old: row for old, row in on_main.items() if old < version})
+    earlier = {old: row for old, row in on_main.items() if old < version}
+    check_never_below(git, version, entry["never_below"], earlier)
+    check_list(git, entry["commit"], earlier)
 
 
 def read_expected_tests(git, commit):
