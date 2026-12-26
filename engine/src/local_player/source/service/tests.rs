@@ -174,6 +174,10 @@ fn followed(
     let listener = UnixListener::bind(&socket).unwrap();
     let service = thread::spawn(move || {
         let stream = listener.accept().unwrap().0;
+        // If the player never leaves, the test fails and does not hang.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
         let mut request = String::new();
         let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
         reader.read_line(&mut request).unwrap();
@@ -205,9 +209,9 @@ fn a_service_that_hangs_is_given_up() {
 #[test]
 fn a_slow_copy_is_not_given_up() {
     // Three times as long as the silence that is allowed.
-    let (result, told) = followed(Duration::from_secs(1), |mut stream| {
-        for part in 0..30 {
-            let sign: &[u8] = match part < 15 {
+    let (result, told) = followed(Duration::from_secs(2), |mut stream| {
+        for part in 0..60 {
+            let sign: &[u8] = match part < 30 {
                 true => b"{\"waiting\":{}}\n",
                 false => b"{\"percent\":0}\n",
             };

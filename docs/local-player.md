@@ -920,7 +920,8 @@ because the file is read from its start. On slow storage that can be too long, a
 is then skipped: use `--from-start`, or play one file. And if the file with that place and all
 files after it are damaged, the files before it are not tried.
 
-After an update, restart the player and the source service together.
+After an update, restart both the player and the source service. If only one of them is newer, your
+own music plays on, but books may be missing until both are.
 
 `play` copies the whole item first, which can take minutes for a long book, and then the
 player starts it. Ending the command ends the copy. Only one copy is made at a time.

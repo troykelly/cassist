@@ -135,7 +135,9 @@ enum Answer {
     Waiting {},
 }
 
-/// The answer as a player of that version can read it. `None` if there is nothing to say to it.
+/// The answer as a player of that version can read it. `None` if there is nothing to say to it,
+/// which only a [`Request::Follow`] may meet: anybody else would get no answer at all. So for a
+/// new kind that answers something else, send an old player the kind that comes closest.
 fn line(answer: &Answer, protocol: u64) -> Option<Vec<u8>> {
     let since = match answer {
         Answer::Text(_)
