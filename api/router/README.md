@@ -755,8 +755,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   same when the list takes effect. **A `stop` is carried out at once, also if the disk is slow.**
   Its answer waits at most 2 seconds until that is saved; after that it is a success with the
   warning `not_saved_yet`. If nothing could sound by itself after a restart, a `stop` has no
-  warning, also if it is not saved yet: the route can then be back, silent, with the level that was
-  last saved. **If the engine could not note in memory either that something is not
+  such warning, also if it is not saved yet: the route can then be back, silent, with the level that
+  was last saved. **If the engine could not note in memory either that something is not
   saved,** section 5 cannot help after a crash, and the word is `not_guarded_yet` in place of
   `not_saved_yet`. **An `apply` waits in the same way** if it makes live sound quieter: with `stop`,
   `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller `gain`. If that is not on the disk in
@@ -897,21 +897,26 @@ longer *lead*). The design:
     `next` by itself, `playHere` finds the player not idle, a song that was already fetched does not
     begin, and a speaker that comes back within its 10 seconds starts nothing. In a crossfade, `in`
     has then ended in another way: `out` goes on (section 2). If it is `out`, `in` goes on alone.
+    `stop` is no `changed: false` here: the player is `stopped`, the `reason` goes, and the list
+    stays.
   - **The drive, or the way to it, is lost:** the player stops when the sound that was read already
     is over. If a drive in the network just does not answer, that can take about 15 seconds of
     silence more. `resume` is in `can`. If it is still lost then, `resume` is refused with the same
     word; otherwise it goes on at that place.
-  - **Which word:** *the folder* here is the music folder that somebody added, not one inside it. It
-    cannot be found, or is empty and was not before, or the drive answers with an error when it is
-    read, as after a stick was pulled out: `library_gone`. It is there, but another one than before,
-    and the song is not in it: `library_changed`. The drive does not answer in time, as one in the
-    network without its cable: `library_io`. The way to it has a link in it now: `path_refused`.
+  - **Which word:** *the folder* here is the music folder that somebody added, not one inside it.
+    **It is looked at first, before the song.** It cannot be found, or is empty and was not before,
+    or the drive answers with an error when it is read, as after a stick was pulled out:
+    `library_gone`. So it is too if the song's own folder inside it is empty and was not before,
+    since another drive can be connected there. It is there, but another one than before, and the
+    song is not in it: `library_changed`. The drive does not answer in time, as one in the network
+    without its cable: `library_io`. The way to the folder has a link in it now: `path_refused`.
     Cassist may not open it: `permission_denied`.
-  - **Only one file is bad, missing or not allowed,** and the folder is well: it is skipped, as
-    always, and `skipped` names it with `file_damaged`, `file_missing` or `permission_denied`. After
-    an error, the engine reads the file once more at another place. If that works, only this file is
-    bad; if not, the drive is lost. `file_damaged` is a file that ends too early, cannot be decoded,
-    has such a bad spot, or is no ordinary file any more. **The third in a row stops the player,**
+  - **Only one file is bad, missing or not allowed,** and the folder is well and the same as before:
+    it is skipped, as always, and `skipped` names it with `file_damaged`, `file_missing` or
+    `permission_denied`. If reading an open file fails, the engine reads it once more at another
+    place. If that works, only this file is bad; if not, the drive is lost. `file_damaged` is a file
+    that ends too early, cannot be decoded, has such a bad spot, or is no ordinary file any more,
+    also a link in its place. **The third in a row stops the player,**
     with the word of that one; it stays the present song and is not in `skipped`. The same if the
     list ends before the third, and no song reached its real end since the first of them: also a
     list of one song. With `repeat` too, the list does not go round. This goes before `failed`, with
@@ -924,14 +929,16 @@ longer *lead*). The design:
     back, is never skipped: if it is missing, the player stays there with `file_missing`. If it is
     another file now: `file_changed`. **No kept place counts for another file,** also not after a
     `stop`, or when somebody chooses the book anew: it begins at the start of that file, and the
-    kept place stays until 5 seconds of it were heard. If Cassist could keep no mark of the file, it
-    begins from the start in the same way.
+    kept place stays until 5 seconds of it were heard. Cassist knows a file again by a mark that it
+    kept with the place. If it could keep no new one, an older mark counts, with its own place. Only
+    without any mark it begins from the start in the same way.
   - For `file_damaged`, `file_changed` and `file_missing`, `resume` is not in `can`, since trying
-    again does not help; it is refused with the same word. `next` goes on in the list, if there is a
-    next one. `play` without a `source` tries this song, or this part of a book, from its start: only
-    here is it not the same as `resume`. If that fails too, the player stays there. Otherwise a
-    person chooses something else. `stop` is no `changed: false` here: the player is `stopped`, the
-    `reason` goes, and the list stays.
+    again does not help; it is refused with the same word. `play` without a `source` tries this
+    song, or this part of a book, from its start: only here is it not the same as `resume`. If that
+    fails too, the player stays there. Otherwise a person chooses something else.
+  - **`next` after such a stop plays the next song,** whatever the reason is, since a person pressed
+    it: here it does not only choose it. It is in `can` if there is a next one. The song that is
+    left by it does not come into `skipped`.
   - **Two reasons at once:** this one goes before `no_output`, since no room can help. It stays
     until the music can be read or something else is played; then `no_output` shows, if it still
     holds. A `resume` is refused for the music first, and for the rooms after that.
@@ -942,7 +949,9 @@ longer *lead*). The design:
     in the same way if it finds something else than before, such as a changed file.
   - **Something new that somebody chooses** is looked at before the old sound ends: if its drive is
     lost, `play` and `playHere` are refused with the word, and what plays goes on. What Cassist can
-    never play is `not_playable`, as always.
+    never play is `not_playable`, and so is every refusal of a source that section 11 takes from the
+    older text and that has no code here, such as `unsupported_type`, `nothing_playable` or
+    `unsupported_kernel`. That too leaves alone what plays.
   - **What nobody can notice,** said openly: a cut-off raw AAC, an MP3 that states no length, and an
     M4A that was cut off and can still be decoded. They end like a whole song.
 
