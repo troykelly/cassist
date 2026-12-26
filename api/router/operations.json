@@ -5340,8 +5340,8 @@
   },
   "no_capacity": {
    "status": 409,
-   "message": "The computer cannot do more at the same time.",
-   "next": "Stop something else first. Do not try again by yourself."
+   "message": "There is no room for more.",
+   "next": "Remove something that is not needed any more, or stop something else first. Do not try again by yourself."
   },
   "lead_too_long": {
    "status": 409,

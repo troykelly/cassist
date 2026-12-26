@@ -478,7 +478,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - The engine keeps at least 256 answers for each client. If there are more, it drops the oldest
     answers, **but keeps their ids** for the 10 minutes, at least 8,192: only such an id gets
     `outcome_unknown`. A new id is always taken, or gets `rate_limited` if even the ids are full; a
-    `stop` is taken even then.
+    `stop` is taken even then. **A `stop` whose id the engine can no longer judge, because old ids
+    had to go, is carried out** and never gets `outcome_unknown`: in doubt it is silent, and a
+    repeated old one can stop once more. This is only for `stop`, never with another
+    `engineInstance`, and `ask` does nothing here either.
   - A slider sends at most 10 values a second, and always the newest. Its steps need no `requestId`,
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
@@ -494,7 +497,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   heard can follow later. For this the engine compares, within one connection or one stream of a
   browser, only what the client says: `sentMs` less `ageMs`. Over two connections the times of the
   wishes decide. **What makes it quieter is still always done,** also a `stop` that was sent before
-  a `play` and overtaken by it: in doubt it is silent. A `stop` in an `apply` does the same when the
+  a `play` and overtaken by it: in doubt it is silent. A `mute: false` from before a `stop` begins
+  nothing: in a stopped room it changes only the mute. A `stop` in an `apply` does the same when the
   list takes effect.
 
 ## 4. The aim for outputs
@@ -1040,15 +1044,17 @@ keeps others out, and is checked before anything is read from the cookie or coun
   apart by more than 2 seconds begins its stream anew before it sends; a `stop` goes at once,
   without both. **A `stop` that names no stream ends every stream of this browser, before it is
   carried out,** with `resync_required`: so an older `play` that is still under way there counts as
-  too old, and starts nothing after it. Each tab then begins its stream anew. **A page sends a
-  `requestId` with every `apply`, `transport` and `output`,** because a browser may send a `POST` a
-  second time by itself if a kept connection breaks. Only the steps of a slider go without: they are
-  always absolute values, never "5 more", so a repeated one does no harm. **The limits are those of
-  WebSocket, counted for each paired browser, all its tabs together:** 4 open requests and one more
-  place for a `stop`, 16 `browse` and 24 requests in any second; a `stop` is free of the last. More
-  gets `rate_limited`. The engine works on one for at most 5 seconds, then it answers
-  `deadline_exceeded`; a page waits 8 before it says that nothing came. A slider has at most one
-  step on its way. A connection for requests rests at least 60 seconds before the engine closes it.
+  too old, and starts nothing after it. The same for an `apply` with such a `stop`. Only a Stop that
+  the engine sees for the first time does this, never a repeated one or one with `ask`. Each tab
+  then begins its stream anew. **A page sends a `requestId` with every `apply`, `transport` and
+  `output`,** because a browser may send a `POST` a second time by itself if a kept connection
+  breaks. Only the steps of a slider go without: they are always absolute values, never "5 more", so
+  a repeated one does no harm. **The limits are those of WebSocket, counted for each paired browser,
+  all its tabs together:** 4 open requests and one more place for a `stop`, 16 `browse` and 24
+  requests in any second; a `stop` is free of the last. More gets `rate_limited`. The engine works
+  on one for at most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it says
+  that nothing came. A slider has at most one step on its way. A connection for requests rests at
+  least 60 seconds before the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
