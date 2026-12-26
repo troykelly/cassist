@@ -12,7 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,14 +41,22 @@ RULES = {
 }
 
 
-def notes(version=VERSION):
-    return {"schema": 1, "version": version, **{part: [f"Synthetic {part}."] for part in records.NOTES}}
+def notes(version=VERSION, lowest=VERSION, reason="Synthetic reason."):
+    return {"schema": 1, "version": version,
+            "never_below": {"decided_for": version, "version": lowest, "reason": reason}, **{part: [f"Synthetic {part}."] for part in records.NOTES}}
 
 
 HA = ("_2026_10_4", "_2026_12_2")
+FORMATS = {"pairings": 3, "web": 1, "router": 1, "book-places": 1}
 EXPECTED = {"installed_player": {"": {"name": "Debian 13", "minimum": 10}},
+            "going_back": {suffix: {"name": f"Debian 13{suffix}".replace("_", " "), "minimum": 10}
+                           for suffix in ("_amd64", "_arm64")},
             "integration_with_player": {suffix: {"name": f"Home Assistant {suffix[1:].replace('_', '.')}", "minimum": 10}
                                         for suffix in HA}}
+
+
+def store(number):
+    return f"const FILE: &str = \"x\";\npub const VERSION: u64 = {number};\n"
 
 
 def expected_file(jobs=EXPECTED):
@@ -62,9 +70,10 @@ def hosted(commit):
         **{f"tests_skipped{suffix}": "0" for suffix in runs}}} for job, runs in EXPECTED.items()}}
 
 
-def engine(version, commit, target, *, network_control=True, installer=b"synthetic installer", change=None, extra=None):
+def engine(version, commit, target, *, network_control=True, installer=b"synthetic installer", change=None, extra=None,
+           body=None):
     arch, rust = records.ENGINES[target]
-    folder, files = f"cassist-engine-{version}-linux-{arch}", {"cassist-engine": b"synthetic " + arch.encode()}
+    folder, files = f"cassist-engine-{version}-linux-{arch}", {"cassist-engine": (body or f"synthetic {commit}").encode() + arch.encode()}
     if installer is not None:
         files["install"] = installer
     about = {"schema": 1, "version": version, "commit": commit, "target": rust,
@@ -104,6 +113,7 @@ def with_build(jobs, version, files):
 
 def built(version, commit, **options):
     names = records.file_names(version, gate.ALWAYS)
+    # Like the real one, the made-up engine is another for each commit.
     files = {names[target]: engine(version, commit, target, **options) for target in records.ENGINES}
     return {**files, records.INTEGRATION: package(version)}
 
@@ -230,6 +240,55 @@ class GitHub(github.Api):
         return self.blobs[asset["id"]]
 
 
+STATE = run.STATE
+
+
+def setUpModule():
+    """The other tests here are about an open flow."""
+    opened = patch.object(run, "STATE", run.OPEN)
+    opened.start()
+    unittest.addModuleCleanup(opened.stop)
+
+
+class ClosedTest(unittest.TestCase):
+    """While the flow still belongs to the old player, no step may write anything at GitHub."""
+
+    def step(self, name):
+        """How a step ends, what it says, and everything that it asked of GitHub or Git."""
+        environment = {"GITHUB_SHA": "a" * 64, "GITHUB_REPOSITORY": records.REPOSITORY, "GITHUB_REF": github.MAIN,
+                       "GITHUB_STEP_SUMMARY": "", "VERSION": VERSION, "SOURCE": "a" * 64, "REHEARSAL": "false"}
+        asked, shown = Mock(), io.StringIO()
+        with patch.dict(os.environ, environment), patch.object(run, "wait_for_checks"), \
+                patch.object(run, "datetime") as clock, patch.object(github, "Api", lambda *args: asked.api), \
+                patch.object(github, "Git", lambda *args: asked.git), redirect_stderr(shown), redirect_stdout(shown), \
+                self.assertRaises(SystemExit) as end:
+            day = Version.parse(VERSION)
+            clock.now.return_value.timetuple.return_value = (day.year, day.month, day.day)
+            run.main([name])
+        return end.exception.code, shown.getvalue(), asked.mock_calls
+
+    def test_the_flow_is_closed(self):
+        self.assertNotEqual(STATE, run.OPEN)
+        self.assertIn("old player", run.CLOSED)
+
+    def test_every_step_refuses_before_it_asks_or_writes_anything(self):
+        # `plan` and `assemble` prepare, `approved` stands before the signing job, `draft` keeps, `publish` publishes.
+        for state in ("closed", None, "", "open", True, 1, " " + run.OPEN):
+            with patch.object(run, "STATE", state):
+                for name in ("plan", "assemble", "draft", "approved", "publish"):
+                    with self.subTest(state=state, step=name):
+                        code, text, asked = self.step(name)
+                        self.assertEqual((code, asked), (1, []), text)
+                        self.assertIn(run.CLOSED, text)
+
+    def test_a_missing_state_means_closed(self):
+        with patch.object(run, "STATE", run.OPEN):
+            del run.STATE
+            with self.assertRaisesRegex(Invalid, "releases are closed"):
+                run.require_open()
+            run.STATE = run.OPEN  # For the end of the patch.
+
+
 class FlowCase(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -245,7 +304,8 @@ class FlowCase(unittest.TestCase):
             "step.py": "pass\n", "release/notes.json": json.dumps(notes()),
             records.EXPECTED_TESTS: expected_file(),
             "release/inventory/targets.json": json.dumps(inventory), SCAFFOLD: "on: push\n",
-            WS: (ROOT / WS).read_text(), CLIENT: (ROOT / CLIENT).read_text(), STORAGE: "_VERSION = 1\n"})
+            WS: (ROOT / WS).read_text(), CLIENT: (ROOT / CLIENT).read_text(), STORAGE: "_VERSION = 1\n",
+            **{records.STORES[name]: store(number) for name, number in FORMATS.items()}})
         self.git = github.Git(self.root)
         waiting = patch.object(run.time, "sleep")
         waiting.start()
@@ -776,6 +836,138 @@ class LaterReleaseTest(FlowCase):
                 self.assertRaisesRegex(Invalid, "no matching record on main"):
             self.prepare("2026.12.24.1")
 
+    def test_the_list_of_public_engines_has_no_gap(self):
+        """The build reads the records of its own commit, so each public release must be in it."""
+        path = records.path_of(VERSION)
+        good = (self.root / path).read_text()
+        for change in (None, {"engines": {**self.first["engines"], "engine-linux-arm64": "0" * 64}},
+                       {"formats": {**FORMATS, "web": 2}}):
+            if change is None:
+                (self.root / path).unlink()
+            self.source = self.commit({} if change is None else {path: json.dumps({**json.loads(good), **change})})
+            self.commit({path: good})
+            self.api.green(self.source)
+            with self.subTest(change=change), self.assertRaisesRegex(Invalid, "list of public engines would be wrong"):
+                self.prepare("2026.12.24.1")
+
+    def test_the_recorded_engine_is_the_one_in_the_archive(self):
+        """At home a kept engine is known by this checksum alone."""
+        run.check_bytes(self.first, self.first_files)
+        wrong = {**self.first, "engines": {**self.first["engines"], "engine-linux-arm64": "0" * 64}}
+        with self.assertRaisesRegex(Invalid, "an engine is not the one of the release record"):
+            run.check_bytes(wrong, self.first_files)
+
+    def test_a_store_never_disappears_or_goes_back(self):
+        for change, reason in (({records.STORES["web"]: store(2)}, None), ({records.STORES["pairings"]: store(2)}, "pairings went back"),
+                               ({records.STORES["router"]: "const VERSION: u64 = 1;\n" * 2}, "cannot read the format of the store router")):
+            self.source = self.commit(change)
+            self.api.green(self.source)
+            with self.subTest(change=change):
+                if reason is None:
+                    self.assertEqual(self.prepare("2026.12.24.1")[0]["formats"], {**FORMATS, "web": 2})
+                else:
+                    with self.assertRaisesRegex(Invalid, reason):
+                        self.prepare("2026.12.24.1")
+        self.do("rm", "--quiet", records.STORES["router"])
+        self.source = self.commit({records.STORES["pairings"]: store(3)})
+        self.api.green(self.source)
+        with self.assertRaisesRegex(Invalid, "source of the store router is not where"):
+            self.prepare("2026.12.24.1")
+
+    def test_never_below_only_rises_and_names_a_public_release(self):
+        def prepare(lowest):
+            self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1", lowest, "Repairs a hole."))})
+            self.api.green(self.source)
+            return self.prepare("2026.12.24.1")[0]
+        for lowest in ("2026.12.23.1", "2026.12.24.1-preview.9"):
+            with self.subTest(lowest=lowest), self.assertRaisesRegex(Invalid, "no public release has this version"):
+                prepare(lowest)
+        for text in (records.release_notes(prepare(VERSION)), records.pull_request(prepare(VERSION))):
+            self.assertIn(f"goes back by itself to the version that worked before, if it could keep a copy of it, but never below {VERSION}: Repairs a hole.", text)
+        raised = prepare("2026.12.24.1")
+        for text in (records.release_notes(raised), records.pull_request(raised)):
+            self.assertIn(f"**An update from {VERSION} or an older version cannot go back by itself.**", text)
+        first = Version.parse(VERSION)
+        with self.assertRaisesRegex(Invalid, "lower than in an earlier release"):
+            records.check_never_below(Version.parse("2026.12.24.2"), VERSION, {
+                first: self.first, Version.parse("2026.12.24.1"): raised})
+        with self.assertRaisesRegex(Invalid, "no public release has this version"):  # Read again before publication.
+            run.check_past(self.api, self.git, {**raised, "never_below": "2026.12.23.1"})
+
+    def second(self, number=9):
+        """A second public release, which raises the limit to itself."""
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1", "2026.12.24.1"))})
+        self.api.green(self.source)
+        entry, files, _ = self.prepare("2026.12.24.1")
+        run.make_draft(self.api, entry, files)
+        self.publish(self.approve(entry, number=number))
+        return entry
+
+    def test_a_deleted_release_holds_its_limit(self):
+        self.second()
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.2", VERSION))})
+        self.api.green(self.source)
+        with self.assertRaisesRegex(Invalid, "lower than in an earlier release"):
+            self.prepare("2026.12.24.2")
+        gone = next(number for number, row in self.api.releases.items() if row["tag_name"] == "2026.12.24.1")
+        del self.api.releases[gone], self.api.tags["2026.12.24.1"]
+        with self.assertRaisesRegex(Invalid, "lower than in the record of 2026.12.24.1"):
+            self.prepare("2026.12.24.2")
+
+    def test_two_releases_never_have_the_same_engine(self):
+        """A checksum that stands twice on the list takes the way back from everybody."""
+        with self.assertRaisesRegex(Invalid, "two releases have the same engine"):
+            self.prepare("2026.12.24.1", body=f"synthetic {self.old}")
+        gone = next(iter(self.api.releases))  # Also if the older one was deleted.
+        del self.api.releases[gone], self.api.tags[VERSION]
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1", "2026.12.24.1"))})
+        self.api.green(self.source)
+        with self.assertRaisesRegex(Invalid, "two releases have the same engine"):
+            self.prepare("2026.12.24.1", body=f"synthetic {self.old}")
+        self.prepare("2026.12.24.1")
+
+    def test_a_record_that_was_corrected_after_the_preparation(self):
+        entry, _, _ = self.prepare("2026.12.24.1")
+        run.check_past(self.api, self.git, entry)
+        path = records.path_of(VERSION)
+        self.commit({path: json.dumps({**self.first, "formats": {**FORMATS, "web": 2}})})
+        self.git.fetch_main()
+        with self.assertRaisesRegex(Invalid, "another release came between|list of public engines would be wrong"):
+            run.check_past(self.api, self.git, entry)
+        self.commit({path: json.dumps({**self.first, "engines": {**self.first["engines"], "engine-linux-arm64": "0" * 64}})})
+        self.git.fetch_main()
+        with self.assertRaisesRegex(Invalid, "list of public engines would be wrong"):
+            run.check_past(self.api, self.git, entry)
+
+    def test_earlier_records_are_checked_before_root_reads_the_list(self):
+        path, good = records.path_of(VERSION), self.first
+        line = "0" * 64 + "\n" + "1" * 64
+        for change, reason in (({"engines": {**good["engines"], "engine-linux-arm64": line}}, "invalid checksum"),
+                               ({"engines": {}}, "earlier engines: missing"), ({"formats": {"a b": 1}}, "invalid names of stores"),
+                               ({"version": "2026.12.23.1"}, "no matching record on main")):
+            self.source = self.commit({path: json.dumps({**good, **change})})
+            self.api.green(self.source)
+            with self.subTest(change=change), self.assertRaisesRegex(Invalid, reason):
+                self.prepare("2026.12.24.1")
+
+    def test_a_bad_record_is_named_also_if_it_was_never_published(self):
+        path = "release/releases/2026.12.23.1.json"
+        for change, reason in (({"never_below": "x"}, "invalid version"), ({"version": 1}, "invalid version"),
+                               ({"engines": {}}, "earlier engines: missing")):
+            self.source = self.commit({path: json.dumps({**self.first, "version": "2026.12.23.1", **change})})
+            self.api.green(self.source)
+            with self.subTest(change=change), self.assertRaisesRegex(Invalid, f"^{re.escape(path)}: .*{reason}"):
+                self.prepare("2026.12.24.1")
+
+    def test_a_rehearsal_names_a_bad_record_beside_its_other_reasons(self):
+        path = "release/releases/2026.12.23.1.json"
+        self.source = self.commit({path: json.dumps({**self.first, "version": "2026.12.23.1", "engines": {}}),
+                                   "release/notes.json": "{}"})
+        self.api.green(self.source)
+        _, _, blockers = self.prepare("2026.12.24.1", rehearsal=True)
+        self.assertRegex(run.rehearsal_text(blockers), f"(?s){re.escape(path)}: earlier engines: missing")
+        self.assertRegex(run.rehearsal_text(blockers), "release notes: missing")
+
     def test_target_of_an_earlier_release_is_missing_at_publication(self):
         entry, _, _ = self.prepare("2026.12.24.1")
         run.check_past(self.api, self.git, entry)
@@ -815,7 +1007,7 @@ class ApprovedOnlyTest(FlowCase):
         super().setUp()
         self.first, self.files, self.merge = self.ready()
         self.api.releases.clear()  # Someone gave it up and deleted the draft.
-        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1"))})
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.1", "2026.12.24.1"))})
         self.api.green(self.source)
 
     def test_it_does_not_stop_later_ones_but_its_version_is_used(self):
@@ -832,7 +1024,7 @@ class ApprovedOnlyTest(FlowCase):
 
     def test_two_records_prepared_before_either_was_public(self):
         second, second_files, _ = self.prepare("2026.12.24.1")  # Says "first release".
-        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.2"))})
+        self.source = self.commit({"release/notes.json": json.dumps(notes("2026.12.24.2", "2026.12.24.2"))})
         self.api.green(self.source)
         third, third_files, _ = self.prepare("2026.12.24.2")  # Says so too.
         run.make_draft(self.api, second, second_files)
@@ -845,7 +1037,7 @@ class ApprovedOnlyTest(FlowCase):
 
 
 class HostedTestsTest(FlowCase):
-    """Two test jobs must have run on the released commit. "Did not run" counts as failed."""
+    """Three test jobs must have run on the released commit. "Did not run" counts as failed."""
 
     def refuse_each(self, reason, change):
         for name, title in records.HOSTED.items():
@@ -1253,6 +1445,13 @@ class CommandTest(FlowCase):
         self.assertIn("Would forbid publication: main review", shown)
         self.assertIn("This version could not be published", (self.output / run.TEXT).read_text())
         self.assertEqual((self.api.writes, self.verified), ([], []))
+        with patch.object(run, "STATE", "closed"):
+            closed = self.root.parent / "closed"
+            shown = self.call("assemble", self.source, "--files", self.built, "--output", closed, REHEARSAL="true")
+            self.assertIn(f"Would forbid publication: {run.CLOSED}", shown)
+            self.assertIn(run.CLOSED, (closed / run.TEXT).read_text())
+            self.assertEqual((self.api.writes, self.verified), ([], []))
+            self.assertEqual(self.output_value("record"), "")
         # Anything but an exact "false" is a rehearsal.
         self.assertIn("Would forbid", self.call("plan", self.source, REHEARSAL=""))
 

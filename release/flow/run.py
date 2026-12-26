@@ -26,6 +26,18 @@ Do this now:
 Until then, users must check each download with the attestation command in the release notes."""
 
 
+# The flow is open only if this is exactly OPEN. Missing, empty or anything else means closed.
+# Change it only when each release test of the old player has a counterpart for the router.
+OPEN = "open: the router has its own release tests"
+STATE = "closed"
+CLOSED = ("releases are closed: this flow builds, tests and describes the old player with a sound card, which "
+          "Cassist will not ship. It opens when the router has its own release tests")
+
+
+def require_open():
+    require(globals().get("STATE") == OPEN, CLOSED)
+
+
 class Blockers(list):
     """A rehearsal collects what would forbid publication. A real run stops at the first."""
 
@@ -83,11 +95,16 @@ def source_state(api, git, version, commit, blockers):
         for row in runs.values():
             if row["minimum"] is None:
                 blockers.add(f"{records.HOSTED[job]}, {row['name']}: no minimum number of tests is confirmed")
+    formats = {name: blockers.attempt(read_format, git, commit, name) for name in records.STORES}
+    blockers.attempt(check_list, git, commit, on_main)
     notes = blockers.attempt(read_notes, git, commit, version)
     if notes is None:
-        notes = {"schema": 1, "version": str(version), **dict.fromkeys(records.NOTES, ["Text missing."])}
+        notes = {"schema": 1, "version": str(version), **dict.fromkeys(records.NOTES, ["Text missing."]),
+                 "never_below": {"decided_for": str(version), "version": str(version), "reason": "Text missing."}}
+    blockers.attempt(check_never_below, git, version, notes["never_below"]["version"], on_main)
     return {"targets": sorted(included), "not_included": sorted(targets.keys() - included), "previous": previous,
-            "player_protocol": protocol, "pairing_format": pairing, "notes": notes, "expected_tests": expected}
+            "player_protocol": protocol, "pairing_format": pairing, "formats": formats, "notes": notes,
+            "expected_tests": expected}
 
 
 def check_workflows(git, commit):
@@ -96,12 +113,51 @@ def check_workflows(git, commit):
             "release. Prepare a new version")
 
 
+def read_format(git, commit, name):
+    source = git.file(commit, records.STORES[name], missing=True)
+    require(source is not None, f"the source of the store {name} is not where release/flow/record.py says")
+    return records.store_format(name, source.decode())
+
+
+def approved_before(git, version):
+    """Every older record on main, also of a release that was deleted, or approved and never published."""
+    paths = git.text("ls-tree", "-r", "--name-only", git.main(), "--", "release/releases/").splitlines()
+    entries = []
+    for path in paths:
+        if path.endswith(".json"):
+            try:
+                entries.append(records.parse_old(git.file(git.main(), path)))
+            except Invalid as error:
+                raise Invalid(f"{path}: {error}") from error
+    return [entry for entry in entries if Version.parse(entry["version"]) < version]
+
+
+def check_never_below(git, version, lowest, public):
+    records.check_never_below(version, lowest, public)
+    for entry in approved_before(git, version):
+        require(Version.parse(entry["never_below"]) <= Version.parse(lowest),
+                f"never_below: lower than in the record of {entry['version']}")
+
+
+def check_list(git, commit, on_main):
+    """The build makes the list of public engines from the records of its own commit. None may be missing there."""
+    for version, entry in sorted(on_main.items()):
+        data = git.file(commit, records.path_of(version), missing=True)
+        require(data is not None and records.public_engines([records.parse_old(data)]) == records.public_engines([entry]),
+                f"the source commit does not have the record of {version} as it is on main, so its list of public "
+                "engines would be wrong")
+
+
 def check_past(api, git, entry):
     """What the record says about earlier releases must still be true. Two may have been prepared at once."""
     _, on_main = github.published(api, git, entry["commit"])
     previous, released = github.past(on_main, Version.parse(entry["version"]))
     require(entry["previous"] == records.summary_of(previous), "another release came between. Prepare a new version")
     require(released <= set(entry["targets"]), "a target of an earlier release is missing")
+    version = Version.parse(entry["version"])
+    earlier = {old: row for old, row in on_main.items() if old < version}
+    check_never_below(git, version, entry["never_below"], earlier)
+    check_list(git, entry["commit"], earlier)
 
 
 def read_expected_tests(git, commit):
@@ -126,11 +182,15 @@ def make_record(state, git, version, commit, files, run, jobs, blockers):
         "schema": 1, "version": str(version), "channel": version.channel, "commit": commit,
         "previous": records.summary_of(previous),
         "targets": state["targets"], "not_included": state["not_included"], "player_protocol": state["player_protocol"],
-        "pairing_format": state["pairing_format"],
+        "pairing_format": state["pairing_format"], "formats": state["formats"],
+        "engines": records.engine_sums(files, version, state["targets"]),
+        "never_below": state["notes"]["never_below"]["version"],
         "hosted_tests": hosted, "run": run,
         "main_ahead": {"commit": git.main(), "commits": git.ahead(commit)},
         "checks": sorted(name for name, _ in github.CHECKS), "notes": state["notes"],
         "files": {name: {"sha256": records.sha256(data), "size": len(data)} for name, data in files.items()}}
+    if None not in entry["formats"].values():  # The next release must be able to list it.
+        blockers.attempt(lambda: records.public_engines([*approved_before(git, version), entry]))
     if not blockers:  # Otherwise it only repeats what is known.
         blockers.attempt(records.parse, records.encode(entry))
         blockers.attempt(records.check_texts, entry)
@@ -211,6 +271,8 @@ def make_draft(api, entry, files):
 def check_bytes(entry, files):
     """The recorded bytes, and from the archives themselves that they may be published."""
     records.compare_files(entry, files)
+    require(records.engine_sums(files, entry["version"], entry["targets"]) == entry["engines"],
+            "an engine is not the one of the release record")
     blockers = records.check_files(files, Version.parse(entry["version"]), entry["commit"], entry["targets"])
     require(not blockers, "; ".join(blockers))
 
@@ -224,6 +286,7 @@ def publication(api, row):
 
 def publish(api, git, merge, collect=github.evidence):
     """Publish the approved draft, or confirm that exactly it is public already."""
+    require_open()
     _, entry = github.merged_record(git, merge)
     row = find_release(api, entry["version"])
     require(row is not None, "there is no draft for this record")
@@ -345,6 +408,7 @@ def main(argv=None):
                 "this runs only on main of the original repository")
         if args.step in ("plan", "assemble"):
             blockers = Blockers(environment["REHEARSAL"] != "false")
+            blockers.attempt(require_open)
             version = parse_version(environment["VERSION"])
             # Every job of this run, also a called one, uses GITHUB_SHA. It must be the commit that was meant.
             require(environment["SOURCE"] == commit, "main has moved on, or this is not its full commit. This run would "
@@ -363,11 +427,13 @@ def main(argv=None):
                 if blockers.rehearsal:
                     text = rehearsal_text(blockers) + records.pull_request(entry, rehearsal=True)
                 write_files(args.output, {**files, RECORD: records.encode(entry), TEXT: text.encode()})
-                set_output("record", records.sha256(records.encode(entry)))
+                if not blockers.rehearsal:  # Without a checksum, nothing can be signed.
+                    set_output("record", records.sha256(records.encode(entry)))
                 summary(text)
             for reason in dict.fromkeys(blockers):
                 print(f"Would forbid publication: {reason}")
         elif args.step == "draft":
+            require_open()
             files = read_files(args.files)
             files.pop(TEXT)
             data = files.pop(RECORD)
@@ -380,6 +446,7 @@ def main(argv=None):
             make_draft(api, entry, files)
             summary(f"**{BY_WORKFLOW}**\n")
         elif args.step == "approved":
+            require_open()  # Before anything is signed.
             path, entry = github.merged_record(git, commit)
             authority.verify_approval(github.POLICY, github.evidence(api, git, commit))
             github.check_text(api, commit, entry)

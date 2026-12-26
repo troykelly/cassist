@@ -1,6 +1,10 @@
 {
   "schema": 1,
   "jobs": {
+    "going_back": {
+      "_amd64": {"name": "Debian 13 on Intel and AMD", "minimum": null},
+      "_arm64": {"name": "Debian 13 on ARM", "minimum": null}
+    },
     "installed_player": {
       "": {"name": "Debian 13", "minimum": 8}
     },
