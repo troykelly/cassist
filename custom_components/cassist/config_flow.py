@@ -262,6 +262,8 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
             finally:
                 await link.close()
             await PairingFile.get(self.hass).set_flags(self._handle, watched=True)
+        except client.NoAccessNow:
+            return "no_access"
         except client.Unavailable:
             return "connect"
         except RequestFailed as error:
@@ -281,6 +283,13 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_connect(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Paired, but the player did not open. The code is not needed again."""
+        return await self._async_try_again("connect", "still_closed", user_input)
+
+    async def async_step_no_access(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Paired, and Cassist answers, but it gives this device no access for now."""
+        return await self._async_try_again("no_access", "still_no_access", user_input)
+
+    async def _async_try_again(self, here: str, still: str, user_input: dict[str, Any] | None) -> ConfigFlowResult:
         errors = {}
         if user_input is not None:
             async with self._submitting:
@@ -288,10 +297,10 @@ class CassistConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._expect_end()
                 step = await self._async_check()
             self._raise_if_over()
-            if step != "connect":
+            if step != here:
                 return await getattr(self, f"async_step_{step}")()
-            errors["base"] = "still_closed"
-        return self.async_show_form(step_id="connect", data_schema=probatio.Schema({}), errors=errors)
+            errors["base"] = still
+        return self.async_show_form(step_id=here, data_schema=probatio.Schema({}), errors=errors)
 
     # Ends
 

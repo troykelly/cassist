@@ -181,7 +181,8 @@ def _origin(text: object) -> Origin:
     return Origin(authority, host, port, addr4)
 
 
-def _json(raw: bytes) -> dict:
+def _json(raw: bytes, *, any_number: bool = False) -> dict:
+    """Read one object. ``any_number`` is for an answer that may hold fields from the future."""
     def pairs(values):
         result = {}
         for key, value in values:
@@ -199,8 +200,8 @@ def _json(raw: bytes) -> dict:
         return int(text)
 
     value = json.loads(
-        raw.decode("utf-8"), object_pairs_hook=pairs, parse_int=integer,
-        parse_constant=unexpected, parse_float=unexpected,
+        raw.decode("utf-8"), object_pairs_hook=pairs, parse_int=int if any_number else integer,
+        parse_constant=unexpected, parse_float=float if any_number else unexpected,
     )
     if not isinstance(value, dict):
         raise _NonObjectJSON
@@ -550,7 +551,7 @@ async def _upgrade_refusal(reader, check, head, data, *, player=False):
             if len(body) > size:
                 raise ProtocolFailure
         elif isinstance(event, h11.EndOfMessage) and len(body) == size and not check.trailing_data[0]:
-            problem = _json(body)
+            problem = _json(body, any_number=head.status_code == 503)
             if (
                 head.status_code == 503 and isinstance(problem, dict)
                 and problem.get("type") == "/problems/no_access_now"

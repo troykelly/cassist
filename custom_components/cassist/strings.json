@@ -19,6 +19,11 @@
         "description": "Pairing worked, but Home Assistant could not open the player. Check that the music computer is on and the player is running. Then select **Try again**.",
         "submit": "Try again"
       },
+      "no_access": {
+        "title": "Paired, but no access now",
+        "description": "Pairing worked and Cassist answers, but it gives this device no access now. You do not need a new code. Keep this window open and select **Try again** within 30 minutes. If you close it, you need a new code.",
+        "submit": "Try again"
+      },
       "reauth_removed": {
         "title": "Access no longer works",
         "description": "Home Assistant can no longer use its pairing with {name}. It was removed or lost, or not used for 90 days. To use the player again, open a terminal on the music computer and run:\n\n`{pair_command}`\n\nEnter the new code here.\n\nOn a phone? It is easier to open Home Assistant in a browser on the computer where you see the code, and paste it there.\n\nTo stop the music without pairing, run this there:\n\n`{stop_command}`",
@@ -57,6 +62,7 @@
       "not_confirmed": "Could not confirm that this is your player, so nothing was sent to it. Check the address, and the date and time on both devices.",
       "other_player": "This code is from a different player. If you set up the player again from the start, remove it from Home Assistant and add it as new.",
       "still_closed": "Still no answer. Check the music computer, then try again.",
+      "still_no_access": "Still no access. Try again in a few minutes.",
       "address_mismatch": "This address does not belong to the code. The code was not used. Copy both from the player again."
     },
     "abort": {

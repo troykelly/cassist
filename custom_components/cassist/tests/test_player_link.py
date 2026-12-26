@@ -243,6 +243,8 @@ class PlayerLinkTest(unittest.IsolatedAsyncioTestCase):
         for answer, reason in (
             (no_access(), "limit_unknown"), (NO_ACCESS_LATER, "synthetic_word"),
             (no_access("}", ',"more":{"new":1}}'), "limit_unknown"), (no_access("limit_unknown", "Not A Word"), ""),
+            (no_access("No access now", "Another title"), "limit_unknown"),
+            (no_access("}", ',"a":-1,"b":1.5,"c":null,"d":%s}' % ("9" * 40)), "limit_unknown"),
             (no_access('"limit_unknown"', "7"), ""), (no_access(',"noAccess":"limit_unknown"', ""), ""),
         ):
             with self.subTest(answer=answer):
