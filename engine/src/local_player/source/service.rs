@@ -66,7 +66,7 @@ version than this command. Restart it.";
 /// It answered well, but in a form that only a newer player knows.
 const NEWER: Problem = "Books and music servers are not available until the next version.";
 /// The same as a name. Paired devices of this player do not know it.
-pub(in crate::local_player) const OTHER_VERSION: shelf::Refusal = "source_other_version";
+pub(crate) const OTHER_VERSION: &str = "source_other_version";
 /// A device waits for 5 seconds, and the player needs a part of them.
 const DEVICE_LIMIT: Duration = Duration::from_secs(3);
 /// The part of it for others who ask the server.
