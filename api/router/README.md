@@ -131,8 +131,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   made for mixing, so it is never busy. **Left out, it is `refuse`** (`output_busy`), so nobody is
   interrupted by accident. Temporary inputs do not make an output busy. To remove an input or bus
   that plays somewhere needs `replace` too (`in_use`).
-  - It counts for a **new** route. If the route exists already, `refuse` and `mix` change nothing
-    for the others.
+  - It counts for a **new** route. If the route exists already, also one that is silent after a
+    crash, it is never `output_busy`, and `refuse` and `mix` change nothing for the others.
   - `replace` ends all other routes to this output, except those of temporary inputs. It never
     ends the inputs or buses themselves, and nothing in other rooms.
   - If the members of a Google speaker group are known, it counts in both directions: the group is
