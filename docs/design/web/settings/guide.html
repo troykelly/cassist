@@ -12,7 +12,7 @@
 <main class="guide">
 <h1>Cassist: guide</h1>
 <p>What to do if something does not work. This page needs no internet and no pairing.</p>
-<nav aria-label="Topics"><ul><li><a href="#warning">My browser shows a warning</a></li><li><a href="#no-home-network">No other device can connect</a></li><li><a href="#address">I forgot the address of Cassist</a></li><li><a href="#lost-devices">I lost my phone or my browser</a></li><li><a href="#new-key">Somebody else may have a copy of Cassist</a></li><li><a href="#disk">The disk or the folder of Cassist is gone</a></li><li><a href="#updates">Update Cassist</a></li></ul></nav>
+<nav aria-label="Topics"><ul><li><a href="#warning">My browser shows a warning</a></li><li><a href="#no-home-network">No other device can connect</a></li><li><a href="#not-found">My devices do not find Cassist</a></li><li><a href="#address">I forgot the address of Cassist</a></li><li><a href="#lost-devices">I lost my phone or my browser</a></li><li><a href="#new-key">Somebody else may have a copy of Cassist</a></li><li><a href="#disk">The disk or the folder of Cassist is gone</a></li><li><a href="#updates">Update Cassist</a></li></ul></nav>
 <h2 id="warning">My browser shows a warning</h2>
 <p>Your browser may warn you again, for example after a week. Continue only at home and only at the address that Cassist showed after the installation. Anywhere else, go back. With an address of your own, the warning goes away.</p>
 <p><b>What this means:</b> until Cassist has a certificate of its own domain, somebody who controls your home network could take a code or a connected browser. A browser on the computer Cassist runs on is safe from that.</p>
@@ -27,10 +27,13 @@
 <p>Cassist lets devices in only from a home network. If it finds none on the computer it runs on, only that computer can connect.</p>
 <p><b>First look at the cable or the Wi-Fi</b> of the computer Cassist runs on. On a normal computer, that is usually the reason. What follows is only for special ones.</p>
 <h3>Cassist runs in a container</h3><p class="not">Read, not tried.</p><p>Let the container use the network of its computer. If it must keep a network of its own, let Cassist listen on one named address that your devices use.</p>
-<h3>The computer has only a VPN</h3><p class="not">Read, not tried.</p><p>Connect the computer to your home network. If your devices reach it only through your own VPN, let Cassist listen on its address there.</p>
+<h3>Cassist found only a VPN, or a network for virtual machines on this computer</h3><p class="not">Read, not tried.</p><p>Connect the computer to your home network by cable or Wi-Fi. If your devices reach it only through your own VPN, let Cassist listen on its address there.</p>
+<h3>The computer has only a mobile connection</h3><p class="not">Read, not tried.</p><p>Connect it to your home network by cable or Wi-Fi. Strangers use a mobile network too, so it never counts as home.</p>
 <h3>The computer has only a public address, for example a rented server</h3><p>Cassist is made for a computer at home. Do not open it to the internet. There is no step that makes this work, on purpose.</p>
 <h3>If you let Cassist listen on a named address</h3><p><b>Everybody who can reach this address can knock. Never use one that strangers reach.</b> With a named address, Cassist does not ask who is at home: only the pairing of each device protects it. Only a private address is accepted. If the address changes, nobody reaches Cassist until you name the new one.</p>
 <p>Cassist’s installation guide says how, under “Cassist finds no home network”.</p>
+<h2 id="not-found">My devices do not find Cassist</h2>
+<h3>Cassist runs in a virtual machine</h3><p class="not">Read, not tried.</p><p>The virtual machine may be in a small network of its own, inside its computer. Cassist cannot see that, and shows no notice. Give the virtual machine a bridged network card. Then it is in your home network itself.</p>
 <h2 id="address">I forgot the address of Cassist</h2>
 <p>Look here first:</p><ul><li>in the Cassist app on a phone that is paired</li><li>in Home Assistant, on the page of the device Cassist</li><li>in the bookmarks of your browser</li><li>in the list of devices in your router</li></ul>
 <h2 id="lost-devices">I lost my phone or my browser</h2>
