@@ -69,12 +69,26 @@ fn a_route(index: u32, address: &str, length: u8) -> Vec<u8> {
 }
 
 /// A reader, and what the kernel would answer.
-#[derive(Default)]
 struct World {
     reader: Reader,
     links: Vec<Vec<u8>>,
     addresses: Vec<Vec<u8>>,
     routes: Vec<Vec<u8>>,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            reader: Reader {
+                // Its cards are made up, so nothing below /sys can know them.
+                about: PLAIN,
+                ..Reader::default()
+            },
+            links: Vec::new(),
+            addresses: Vec::new(),
+            routes: Vec::new(),
+        }
+    }
 }
 
 impl World {
@@ -132,7 +146,10 @@ fn a_list_has_all_that_others_need() {
     let cards = world.list();
     assert_eq!(cards.len(), 1);
     let card = &cards[0];
-    assert_eq!((card.index, &*card.name, card.local), (3, "card3", true));
+    assert_eq!(
+        (card.index, &*card.name, card.is_local()),
+        (3, "card3", true)
+    );
     let own = card.addresses[0];
     assert_eq!((own.address, own.length), ([192, 0, 2, 10].into(), 24));
     assert!(!own.temporary && !own.deprecated);
@@ -294,38 +311,475 @@ fn only_a_real_card_or_something_on_one_is_local() {
     elsewhere.extend(part(37, &[0; 4]));
     world.links.push(elsewhere);
     for card in world.list() {
-        assert_eq!(card.local, card.index < 20, "{card:?}");
+        assert_eq!(card.is_local(), card.index < 20, "{card:?}");
     }
 }
 
 #[test]
 fn a_card_that_leads_elsewhere_is_not_at_home() {
+    let kind = |more: &str| device_of(&format!("{more}INTERFACE=net0\nIFINDEX=3\n"), 3, "net0");
     // Older kernels say so of the ports of a built-in switch.
-    assert!(!is_special("DEVTYPE=dsa\nINTERFACE=lan1\n"));
-    for kind in ["wwan", "l2tpeth", "bluetooth", "something new"] {
-        let text = format!("DEVTYPE={kind}\nINTERFACE=net0\nIFINDEX=3\n");
-        assert!(is_special(&text), "{text}");
-    }
-    for text in [
+    for ordinary in [
         "",
-        "INTERFACE=eth0\nIFINDEX=3\n",
-        "DEVTYPE=wlan\nINTERFACE=wlan0\n",
-        "INTERFACE=DEVTYPE=wwan\n",
+        "DEVTYPE=wlan\n",
+        "DEVTYPE=dsa\n",
+        "OTHER=DEVTYPE=wwan\n",
     ] {
-        assert!(!is_special(text), "{text}");
+        assert_eq!(kind(ordinary), Some(Seen::Home), "{ordinary}");
+    }
+    for (elsewhere, seen) in [
+        ("DEVTYPE=wwan\n", Seen::Mobile),
+        ("DEVTYPE=l2tpeth\n", Seen::Tunnel),
+        ("DEVTYPE=bluetooth\n", Seen::Other),
+    ] {
+        assert_eq!(kind(elsewhere), Some(seen), "{elsewhere}");
+    }
+    for new in ["DEVTYPE=something new\n", "DEVTYPE=\n"] {
+        assert_eq!(kind(new), Some(Seen::Unclear), "{new}");
+    }
+    for unknown in ["DEVTYPE=wlan\nDEVTYPE=wwan\n", "IFINDEX=4\n"] {
+        assert_eq!(kind(unknown), None, "{unknown}");
     }
     for name in ["", ".", "..", "../lo", "lo/x", "no-such-card"] {
-        assert!(!leads_elsewhere(name), "{name}");
+        assert!(device(3, name, &About::default()).is_err(), "{name}");
     }
     let mut world = home();
     let first = world.list();
     // It is asked for once, and stays known until the card is another one.
-    world.reader.elsewhere.insert(3, ("card3".to_owned(), true));
+    world
+        .reader
+        .devices
+        .insert(3, ("card3".to_owned(), Some(Seen::Mobile)));
     let second = world.list();
-    assert!(first[0].local && !second[0].local);
+    assert!(first[0].is_local() && !second[0].is_local());
     assert_eq!(first[0].up, second[0].up);
     world.change(NEW_LINK, &a_link(&REAL, true));
     assert!(!world.reader.is_old);
+}
+
+const HIDDEN: About = About(|_| Err(io::ErrorKind::PermissionDenied.into()));
+/// As the kernel does it. The made-up cards are named after their numbers.
+const PLAIN: About = About(|name| {
+    let index = name.trim_start_matches("card");
+    Ok(format!("INTERFACE={name}\nIFINDEX={index}\n"))
+});
+
+/// Number, whether it is local, and whether it is unclear.
+fn judged(cards: &[Card]) -> Vec<(u32, bool, bool)> {
+    let mut all: Vec<_> = cards
+        .iter()
+        .map(|card| (card.index, card.is_local(), (card.seen == Seen::Unclear)))
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+#[test]
+fn a_card_that_nobody_can_tell_about_is_not_at_home() {
+    let mut world = home();
+    world.reader.about = HIDDEN;
+    assert_eq!(judged(&world.list()), [(3, false, true)]);
+    assert_eq!(world.reader.unclear, Unclear::New);
+    // It is asked again with each list, so nobody stays locked out.
+    world.reader.about = PLAIN;
+    assert_eq!(judged(&world.list()), [(3, true, false)]);
+    assert_eq!(world.reader.unclear, Unclear::None);
+    // What is known already is not asked again, and does not get lost.
+    world.reader.about = HIDDEN;
+    assert_eq!(judged(&world.list()), [(3, true, false)]);
+    // One that comes later, beside it.
+    let other = Is { index: 5, ..REAL };
+    world.links.push(a_link(&other, true));
+    assert_eq!(judged(&world.list()), [(3, true, false), (5, false, true)]);
+}
+
+#[test]
+fn only_what_the_kernel_says_about_this_very_card_counts() {
+    let mut world = home();
+    for wrong in [
+        About(|_| Ok(String::new())),
+        About(|_| Ok("INTERFACE=card3\n".to_owned())),
+        About(|_| Ok("IFINDEX=3\n".to_owned())),
+        About(|_| Ok("INTERFACE=card3\nIFINDEX=33\n".to_owned())),
+        About(|_| Ok("INTERFACE=card33\nIFINDEX=3\n".to_owned())),
+        About(|_| Ok("DEVTYPE=wlan\n".to_owned())),
+    ] {
+        world.reader.about = wrong;
+        assert_eq!(judged(&world.list()), [(3, false, true)]);
+    }
+    world.reader.about = PLAIN;
+    assert_eq!(judged(&world.list()), [(3, true, false)]);
+}
+
+#[test]
+fn a_kind_that_nobody_knows_stays_unclear_and_is_not_asked_again() {
+    let mut world = home();
+    world.reader.about = About(|_| Ok("DEVTYPE=new\nINTERFACE=card3\nIFINDEX=3\n".to_owned()));
+    assert_eq!(judged(&world.list()), [(3, false, true)]);
+    // The owner is told, but asking again would bring the same answer. So there is no timer.
+    assert_eq!(world.reader.unclear, Unclear::None);
+    world.reader.about = About(|_| panic!("asked again"));
+    assert_eq!(judged(&world.list()), [(3, false, true)]);
+    // Another card with the same number is asked about.
+    world.links = vec![a_link(&Is { index: 4, ..REAL }, true)];
+    world.reader.about = PLAIN;
+    assert_eq!(judged(&world.list()), [(4, true, false)]);
+}
+
+#[test]
+fn what_stands_on_an_unclear_card_is_unclear_too() {
+    let is = |index, kind, below, above| Is {
+        index,
+        kind,
+        below,
+        above,
+        ups: 1,
+    };
+    let mut world = World {
+        links: [
+            is(1, "", 0, 0),
+            is(2, "vlan", 1, 0),
+            is(3, "bridge", 0, 0),
+            is(4, "", 0, 3),
+            is(5, "veth", 6, 3),
+            // On purpose not at home, so there is nothing to tell the owner.
+            is(7, "wireguard", 0, 0),
+            is(8, "bridge", 0, 0),
+            is(9, "veth", 10, 8),
+        ]
+        .iter()
+        .map(|is| a_link(is, true))
+        .collect(),
+        ..World::default()
+    };
+    world.reader.about = HIDDEN;
+    let unclear = |cards: &[Card]| -> Vec<u32> {
+        let all = judged(cards);
+        assert!(all.iter().all(|(_, local, _)| !local), "{all:?}");
+        all.iter().filter(|one| one.2).map(|one| one.0).collect()
+    };
+    assert_eq!(unclear(&world.list()), [1, 2, 3, 4]);
+    // One port that is surely local is enough for a bridge, whichever comes first.
+    for clear in ["card4", "card6"] {
+        world.links = [is(3, "bridge", 0, 0), is(4, "", 0, 3), is(6, "", 0, 3)]
+            .iter()
+            .map(|is| a_link(is, true))
+            .collect();
+        let known = |name: &str| {
+            let device = (name == clear).then_some(Seen::Home);
+            (name.to_owned(), device)
+        };
+        world.reader.devices = [(4, known("card4")), (6, known("card6"))].into();
+        let bridge = judged(&world.list())[0];
+        assert_eq!(bridge, (3, true, false), "only {clear} is clear");
+    }
+}
+
+#[test]
+fn the_kind_is_asked_again_ever_later_and_never_without_a_cause() {
+    let begin = Instant::now();
+    let mut again = Again::default();
+    again.after_a_list(Unclear::None, begin);
+    assert_eq!(again.at, None);
+    // Each time that it is due. 1 second in tests, 60 otherwise, and never more than 10 minutes.
+    let mut now = begin;
+    let mut waits = Vec::new();
+    for turn in 0..12 {
+        let is = if turn == 0 {
+            Unclear::New
+        } else {
+            Unclear::StillThere
+        };
+        again.after_a_list(is, now);
+        let at = again.at.unwrap();
+        waits.push((at - now).as_secs());
+        // A list in between, because something changed, does not put it off.
+        again.after_a_list(Unclear::StillThere, at - Duration::from_millis(1));
+        assert_eq!(again.at, Some(at));
+        now = at;
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 600, 600]);
+    // Another one has not waited yet.
+    again.after_a_list(Unclear::New, now);
+    assert_eq!(again.at, Some(now + UNCLEAR));
+    again.after_a_list(Unclear::None, now);
+    assert_eq!(again.at, None);
+}
+
+#[test]
+fn a_card_that_becomes_unclear_is_noticed_also_when_another_one_heals() {
+    let mut world = home();
+    world.links.push(a_link(&Is { index: 5, ..REAL }, true));
+    // One after the other is hidden, always exactly one.
+    world.reader.about = About(|name| match name {
+        "card5" => (PLAIN.0)(name),
+        _ => (HIDDEN.0)(name),
+    });
+    assert_eq!(judged(&world.list()), [(3, false, true), (5, true, false)]);
+    assert_eq!(world.reader.unclear, Unclear::New);
+    world.list();
+    assert_eq!(world.reader.unclear, Unclear::StillThere);
+    // As if card5 had come anew, at the moment when card3 can be read.
+    world.reader.devices.remove(&5);
+    world.reader.about = About(|name| match name {
+        "card3" => (PLAIN.0)(name),
+        _ => (HIDDEN.0)(name),
+    });
+    assert_eq!(judged(&world.list()), [(3, true, false), (5, false, true)]);
+    assert_eq!(world.reader.unclear, Unclear::New);
+}
+
+/// With one card more than this computer has.
+fn news(about: About) -> News {
+    let mut news = News::open().unwrap();
+    let card = a_link(
+        &Is {
+            index: 9999,
+            ..REAL
+        },
+        true,
+    );
+    news.reader.made_up = vec![link(&card).unwrap()];
+    news.reader.about = about;
+    news
+}
+
+/// How many questions the kernel got in 2.5 seconds.
+async fn questions(about: About) -> u32 {
+    let mut news = news(about);
+    let (tell, _cards) = watch::channel(None);
+    let follow = timeout(Duration::from_millis(2500), news.follow(&tell));
+    assert!(follow.await.is_err());
+    news.reader.number
+}
+
+#[tokio::test]
+async fn at_rest_nothing_is_asked_and_an_unclear_card_is_asked_again() {
+    // Cards, addresses and routes, each once. Something real can change meanwhile.
+    let mut at_rest = Vec::new();
+    for _ in 0..4 {
+        at_rest.push(questions(PLAIN).await);
+        if at_rest.ends_with(&[3]) {
+            break;
+        }
+    }
+    assert!(at_rest.ends_with(&[3]), "{at_rest:?}");
+    assert!(questions(HIDDEN).await >= 6);
+}
+
+#[tokio::test]
+async fn an_unclear_card_heals_although_nothing_changes() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    let mut news = news(About(|name| match ASKED.fetch_add(1, Ordering::Relaxed) {
+        0 => (HIDDEN.0)(name),
+        _ => (PLAIN.0)(name),
+    }));
+    let (tell, mut cards) = watch::channel(None);
+    let seen = async {
+        let mut all = Vec::new();
+        while !all.ends_with(&[Seen::Home]) {
+            cards.changed().await.unwrap();
+            let list: Cards = cards.borrow().clone();
+            let list = list.unwrap();
+            let card = list.iter().find(|card| card.index == 9999).unwrap();
+            all.push(card.seen);
+        }
+        all
+    };
+    let all = tokio::select! {
+        error = news.follow(&tell) => panic!("{error:?}"),
+        all = timeout(Duration::from_secs(10), seen) => all.unwrap(),
+    };
+    assert_eq!(all[0], Seen::Unclear);
+}
+
+/// The kernel's kinds, and who makes them. What their frames are is from Linux 6.12.
+const KINDS: &[(&str, u16, Seen)] = {
+    use Seen::{Home, Loopback, Mobile, Other, Tunnel, Unclear, Virtual};
+    &[
+        ("", ETHERNET, Home),        // A real card, Wi-Fi too
+        ("dsa", ETHERNET, Home),     // A port of a built-in switch
+        ("vlan", ETHERNET, Home),    // On a real card
+        ("macvlan", ETHERNET, Home), // The same
+        // VPNs and tunnels.
+        ("wireguard", 0xfffe, Tunnel), // WireGuard
+        ("tun", 0xfffe, Tunnel),       // Tailscale, OpenVPN with "tun"
+        ("tun", ETHERNET, Tunnel),     // ZeroTier, OpenVPN with "tap", libvirt's machines
+        ("ovpn", 0xfffe, Tunnel),      // OpenVPN inside the kernel
+        ("ppp", 0xfffe, Tunnel),
+        ("ipip", 0xfffe, Tunnel),
+        ("sit", 0xfffe, Tunnel),
+        ("gre", 0xfffe, Tunnel),
+        ("ip6tnl", 0xfffe, Tunnel),
+        ("ip6gre", 0xfffe, Tunnel),
+        ("vti", 0xfffe, Tunnel),
+        ("vti6", 0xfffe, Tunnel),
+        ("xfrm", 0xfffe, Tunnel),
+        ("gretap", ETHERNET, Tunnel),
+        ("ip6gretap", ETHERNET, Tunnel),
+        ("erspan", ETHERNET, Tunnel),
+        ("ip6erspan", ETHERNET, Tunnel),
+        ("vxlan", ETHERNET, Tunnel), // Docker over several computers
+        ("geneve", ETHERNET, Tunnel),
+        ("amt", ETHERNET, Tunnel),
+        // Containers and virtual machines.
+        ("veth", ETHERNET, Virtual), // Docker, Podman, LXC
+        ("netkit", ETHERNET, Virtual),
+        ("ipvlan", ETHERNET, Virtual), // Docker, if asked for
+        ("ipvtap", ETHERNET, Virtual),
+        ("macvtap", ETHERNET, Virtual), // libvirt, if asked for
+        ("bridge", ETHERNET, Virtual),  // docker0 and virbr0 without a port of the home
+        ("dummy", ETHERNET, Virtual),
+        ("ifb", ETHERNET, Virtual),
+        ("vrf", ETHERNET, Virtual),
+        // Modems, and what is no network of a home.
+        ("wwan", ETHERNET, Mobile),
+        ("rmnet", ETHERNET, Mobile),
+        ("rmnet", 0xfffe, Mobile), // As "rawip"
+        ("can", 0xfffe, Other),
+        ("vcan", 0xfffe, Other),
+        ("nlmon", 0xfffe, Other),
+        ("", RAW_IP, Mobile), // A modem without a kind
+        ("", LOOPBACK, Loopback),
+        // A home can stand on these, but they do not tell. So the owner is told.
+        ("openvswitch", ETHERNET, Unclear),
+        ("macsec", ETHERNET, Unclear),
+        ("batadv", ETHERNET, Unclear),
+        ("something new", ETHERNET, Unclear),
+        // But no new tunnel raises an alarm, as long as it is no Ethernet.
+        ("something new", 0xfffe, Other),
+    ]
+};
+
+#[test]
+fn each_kind_has_its_place() {
+    let below = Is { index: 1, ..REAL };
+    for &(kind, carries, wanted) in KINDS {
+        let mut link = a_link(
+            &Is {
+                index: 2,
+                kind,
+                below: 1,
+                above: 0,
+                ups: 1,
+            },
+            true,
+        );
+        link[2..4].copy_from_slice(&u16::to_ne_bytes(carries));
+        let mut world = World {
+            links: vec![a_link(&below, true), link],
+            ..World::default()
+        };
+        let list = world.list();
+        let card = list.iter().find(|card| card.index == 2).unwrap();
+        let what = format!("{kind} {carries}");
+        assert_eq!(
+            (card.seen, card.is_local()),
+            (wanted, wanted == Seen::Home),
+            "{what}"
+        );
+    }
+}
+
+/// The words are fixed here on purpose: a new kind in the table must not open a door by itself.
+#[test]
+fn nothing_else_was_ever_local() {
+    let is = |index, kind, below, above| Is {
+        index,
+        kind,
+        below,
+        above,
+        ups: 1,
+    };
+    for &(kind, carries, _) in KINDS {
+        let local = matches!(kind, "" | "dsa") && carries == ETHERNET;
+        for on in ["vlan", "macvlan", "bridge", "bond", "team"] {
+            // The kind alone, with nothing below it, and then one that stands on it.
+            let mut link = a_link(&is(1, kind, 0, 2), true);
+            link[2..4].copy_from_slice(&u16::to_ne_bytes(carries));
+            let mut world = World {
+                links: vec![link, a_link(&is(2, on, 1, 0), true)],
+                ..World::default()
+            };
+            for card in world.list() {
+                assert_eq!(card.is_local(), local, "{kind} {carries} {on} {card:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bridge_is_what_its_ports_are() {
+    let is = |index, kind, above| Is {
+        index,
+        kind,
+        below: 0,
+        above,
+        ups: 1,
+    };
+    for (kind, ports, wanted) in [
+        ("bridge", &["veth", "veth"][..], (false, false)), // Docker
+        ("bridge", &["tun"], (false, false)),              // libvirt
+        ("bridge", &["veth", "tun", ""], (true, false)),   // Proxmox, or a bridge to the home
+        ("bond", &["", ""], (true, false)),
+        ("team", &[""], (true, false)),
+        ("bond", &[], (false, false)),
+        ("bridge", &["veth", "something new"], (false, true)),
+        ("bridge", &["something new", ""], (true, false)),
+        // What is not known wins over what is known not to be at home, whichever comes first.
+        ("bridge", &["something new", "veth"], (false, true)),
+        ("bridge", &["tun", "something new"], (false, true)),
+        ("bond", &["something new", "wwan"], (false, true)),
+        ("team", &["wwan", "something new"], (false, true)),
+    ] {
+        let mut links = vec![a_link(&is(1, kind, 0), true)];
+        for (index, port) in (2..).zip(ports) {
+            links.push(a_link(&is(index, port, 1), true));
+        }
+        let mut world = World {
+            links,
+            ..World::default()
+        };
+        let (_, local, is_unclear) = judged(&world.list())[0];
+        assert_eq!((local, is_unclear), wanted, "{kind} {ports:?}");
+    }
+}
+
+/// Only what a card itself is stays known. What it stands on is judged with each list.
+#[test]
+fn a_card_follows_what_it_stands_on() {
+    let is = |index, kind, below, above| Is {
+        index,
+        kind,
+        below,
+        above,
+        ups: 1,
+    };
+    let mut world = World {
+        links: vec![
+            a_link(&is(1, "", 0, 0), true),
+            a_link(&is(2, "bridge", 0, 0), true),
+            a_link(&is(4, "macvlan", 9, 0), true),
+        ],
+        ..World::default()
+    };
+    let nothing_below = [(1, true, false), (2, false, false), (4, false, true)];
+    assert_eq!(judged(&world.list()), nothing_below);
+    // The real card becomes a port of the bridge, and the one below the macvlan comes back.
+    world.links[0] = a_link(&is(1, "", 0, 2), true);
+    world.links.push(a_link(&is(9, "", 0, 0), true));
+    let all = [
+        (1, true, false),
+        (2, true, false),
+        (4, true, false),
+        (9, true, false),
+    ];
+    assert_eq!(judged(&world.list()), all);
+    // And the way back.
+    world.links.pop();
+    world.links[0] = a_link(&is(1, "", 0, 0), true);
+    assert_eq!(judged(&world.list()), nothing_below);
 }
 
 #[test]
@@ -425,7 +879,7 @@ fn too_much_is_left_out_and_what_we_live_in_stays() {
     }
     let cards = world.list();
     assert_eq!(cards.len(), MOST_CARDS);
-    assert!(cards[0].local && cards[0].index == 3);
+    assert!(cards[0].is_local() && cards[0].index == 3);
 
     // Many that come and go for privacy, and many old ones. The lasting ones stay.
     let mut world = home();
@@ -794,7 +1248,7 @@ async fn the_first_list_is_there_at_once() {
     let cards = watch(&tokio::runtime::Handle::current());
     let list = cards.borrow().clone().unwrap();
     let loopback = named(&list, "lo").unwrap();
-    assert!(!loopback.local && loopback.index == 1);
+    assert!(!loopback.is_local() && loopback.index == 1);
 }
 
 #[tokio::test]
@@ -818,7 +1272,7 @@ async fn the_kernel_tells_every_change() {
     sleep(Duration::from_secs(3)).await;
     let before = cards.borrow_and_update().clone().unwrap();
     let card = card_of(&before, own).unwrap();
-    assert_eq!((&*card.name, card.local), ("cards-a", false));
+    assert_eq!((&*card.name, card.is_local()), ("cards-a", false));
     let up = card_of(&before, own).unwrap().addresses[0].up;
 
     // Nothing happens, nothing is told.
