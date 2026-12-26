@@ -1,0 +1,151 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Deletes only what Cassist itself has made, by its name. Never through a link, and never on
+# another disk or anything else that is mounted in our folders. What stays is named.
+set -e
+
+# What Cassist makes in its two folders with secrets, and beside them.
+IDENTITY="key.der certificate.der certificate.old web.json web.tmp backup.time backup.tmp volume volume.tmp new.tmp"
+PAIRINGS="controllers.json controllers.json.tmp restore.mark restore.new"
+SETTINGS="may-make-key router.json router.tmp"
+
+# As the service's own account, so that a program that has taken it over can lead nothing astray.
+forget() {
+    if ! id _cassist >/dev/null 2>&1; then
+        echo "The user _cassist is gone, so nothing was deleted."
+        return
+    fi
+    setpriv --reuid=_cassist --regid=_cassist --clear-groups --no-new-privs sh -s "$1" "$IDENTITY" "$PAIRINGS" "$SETTINGS" <<'SCRIPT'
+# folder PLACE NAMES...: deletes these files in it, and it, if nothing else is in it.
+folder() {
+    place=$1
+    shift
+    if [ -L "$place" ] || [ ! -d "$place" ] || mountpoint -q "$place"; then
+        return
+    fi
+    chmod u+rwx "$place"
+    for name in "$@"; do
+        if [ -f "$place/$name" ] && [ ! -L "$place/$name" ]; then
+            rm -f "$place/$name" || :
+        fi
+    done
+}
+# inside PLACE...: whether each of these is a folder of ours.
+inside() {
+    for place in "$@"; do
+        if [ -L "$place" ] || [ ! -d "$place" ] || mountpoint -q "$place"; then
+            return 1
+        fi
+    done
+}
+state=/var/lib/cassist/state
+cache=/var/cache/cassist
+if [ "$1" = purge ] && inside /var/lib/cassist "$state"; then
+    if inside "$state/engine"; then
+        chmod u+rwx "$state/engine"
+        # shellcheck disable=SC2086 # Lists of names.
+        folder "$state/engine/identity" $2
+        # shellcheck disable=SC2086
+        folder "$state/engine/pairings" $3
+        rmdir "$state/engine/identity" "$state/engine/pairings" 2>/dev/null || :
+    fi
+    # shellcheck disable=SC2086
+    folder "$state" $4
+    rmdir "$state/engine" 2>/dev/null || :
+fi
+if inside "$cache" "$cache/books"; then
+    folder "$cache/books" new.part
+    for path in "$cache/books/"*; do
+        name=${path##*/}
+        case "$name" in *[!0-9a-f]*) continue ;; esac
+        if [ ${#name} = 64 ]; then folder "$cache/books" "$name"; fi
+    done
+    rmdir "$cache/books" 2>/dev/null || :
+fi
+if inside /run/cassist /run/cassist/cassist; then
+    folder /run/cassist/cassist volume volume.tmp
+    for path in /run/cassist/cassist/player.sock /run/cassist/cassist/confirm-* /run/cassist/cassist/backup-*; do
+        if [ ! -L "$path" ] && { [ -S "$path" ] || [ -f "$path" ]; }; then rm -f "$path" || :; fi
+    done
+    rmdir /run/cassist/cassist/helpers 2>/dev/null || :
+    rmdir /run/cassist/cassist 2>/dev/null || :
+fi
+SCRIPT
+}
+
+# Others have chosen these names. Nothing in them may steer the administrator's terminal.
+# Each ends with a zero byte, and becomes one line, whatever is in it.
+plain() {
+    LC_ALL=C tr -c '[:print:]\000' '?' | tr '\000' '\n'
+}
+
+# The folder itself is in one that belongs to root.
+empty() {
+    if [ -L "$1" ]; then
+        echo "Not deleted: $1 is a link to $(readlink -z "$1" | plain). $2"
+    elif [ -d "$1" ] && ! rmdir "$1" 2>/dev/null; then
+        echo "Not deleted, because something is there that Cassist did not make, or another disk: $1. $2"
+        find "$1" -xdev -mindepth 1 \( ! -type d -o -empty \) -printf '  %p\0' | head -z -n 20 | plain
+    fi
+}
+
+# left FOLDER NAMES: whether one of these is in it.
+left() {
+    for name in $2; do
+        if [ -e "$1/$name" ] || [ -L "$1/$name" ]; then return 0; fi
+    done
+    return 1
+}
+
+# Whether anything of that kind is left. Behind a link or on another disk nobody has looked.
+key_words() {
+    for place in /var/lib/cassist /var/lib/cassist/state /var/lib/cassist/state/engine \
+        /var/lib/cassist/state/engine/identity /var/lib/cassist/state/engine/pairings; do
+        if [ -L "$place" ] || mountpoint -q "$place"; then
+            echo "Cassist's settings, paired devices and key may still be there."
+            return
+        fi
+    done
+    left /var/lib/cassist/state "$SETTINGS" || left /var/lib/cassist/state/engine/identity "$IDENTITY" ||
+        left /var/lib/cassist/state/engine/pairings "$PAIRINGS" || {
+        echo "Cassist's settings, paired devices and key are deleted."
+        return
+    }
+    echo "Cassist's settings, paired devices or key are still there."
+}
+
+# Before the purge: whether the key is somewhere else, such as on a disk that is not there now.
+away() {
+    for place in /var/lib/cassist /var/lib/cassist/state /var/lib/cassist/state/engine; do
+        if [ -L "$place" ] || mountpoint -q "$place"; then return 1; fi
+    done
+    [ ! -e /var/lib/cassist/state/engine/identity ] && [ ! -e /var/lib/cassist/state/may-make-key ]
+}
+
+case "$1" in
+remove)
+    [ ! -d /run/systemd/system ] || systemctl daemon-reload
+    forget remove
+    empty /run/cassist ""
+    empty /var/cache/cassist ""
+    rm -f /var/lib/cassist/installed
+    ;;
+purge)
+    # The user stays, so that nobody else ever gets its number.
+    AWAY=
+    if away; then AWAY=yes; fi
+    forget purge
+    KEY=$(key_words)
+    # Then nobody knows it, and the sentence at the end says so.
+    case "$AWAY$KEY" in yes*"are deleted.") KEY= ;; esac
+    empty /run/cassist ""
+    empty /var/cache/cassist ""
+    [ -L /var/lib/cassist ] || empty /var/lib/cassist/state "$KEY"
+    [ -L /var/lib/cassist ] || rm -f /var/lib/cassist/installed
+    if [ -L /var/lib/cassist ] || [ ! -e /var/lib/cassist/state ]; then empty /var/lib/cassist "$KEY"; fi
+    if [ -n "$AWAY" ]; then
+        echo "The folder with the key was not there. If it is on another disk, it is still on that disk."
+    fi
+    deb-systemd-helper purge cassist.target >/dev/null
+    ;;
+esac

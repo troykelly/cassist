@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Before each start of the engine, and after it: never a new key where there was one. Every paired
+# device would then have to be paired again, and the owner would not know why.
+set -eu
+state=/var/lib/cassist/state
+if [ ! -d "$state/engine" ]; then
+    [ "${1:-}" != after ] || exit 0  # Said before the start already.
+    echo "The folder with Cassist's key and paired devices is missing: $state/engine. Is its disk there? Or set Cassist up anew: sudo apt purge cassist, then install it again. All devices have to be paired again then, and the settings are gone." >&2
+    exit 1
+fi
+# The engine closes this folder: names can be read, but nothing in it can be opened.
+names=$(ls -A "$state/engine")
+case "
+$names
+" in
+*"
+identity
+"*) rm -f "$state/may-make-key" ;;
+*)
+    if [ ! -e "$state/may-make-key" ] && [ "${1:-}" != after ]; then
+        echo "Cassist's key is gone from $state/engine. No new one is made. Bring its files back, or set Cassist up anew: sudo apt purge cassist, then install it again. All devices have to be paired again then, and the settings are gone." >&2
+        exit 1
+    fi
+    ;;
+esac

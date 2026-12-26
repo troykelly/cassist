@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# The one command for owners. It only passes the words below on to the engine.
+set -eu
+engine=/usr/lib/cassist/cassist-engine
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+usage() {
+    cat <<'TEXT'
+Use the web page of Cassist for everything. These words are for the computer itself:
+  sudo cassist pair --browser --setup   a code for a browser
+  sudo cassist pair           a code for an app
+  sudo cassist paired         the paired devices
+  sudo cassist unpair ID      remove one
+  sudo cassist status         whether it runs, and what it plays
+Also: list, play, pause, resume, stop, next, previous, seek, repeat, shuffle, volume, source
+TEXT
+}
+
+word=${1:-}
+case "$word" in
+pair | paired | unpair) user=root ;;
+backup | restore)
+    echo "Cassist has no backup yet. If the disk dies, set Cassist up anew." >&2
+    exit 2
+    ;;
+status | list | play | pause | resume | stop | next | previous | seek | repeat | shuffle | volume | source) user=_cassist ;;
+'' | help | -h | --help) usage; exit 0 ;;
+*) usage >&2; exit 2 ;;
+esac
+if [ "$(id -u)" != 0 ]; then
+    echo "This needs the rights of an administrator. Type: sudo cassist $word" >&2
+    exit 1
+fi
+set -- "$engine" player "$@"
+if [ "$word" = status ]; then /usr/lib/cassist/start; fi
+# A decoder that a music file has taken over runs as "_cassist" too. So nobody gets a code as that
+# user, and nothing that runs as that user can type into the administrator's terminal: setsid.
+if [ "$user" = _cassist ]; then
+    # Or the program would stand in the folder that the administrator is in, perhaps that of the key.
+    cd /
+    set -- setsid --wait setpriv --reuid=_cassist --regid=_cassist --clear-groups --inh-caps=-all \
+        --bounding-set=-all --no-new-privs "$@"
+fi
+exec env -i PATH="$PATH" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR=/run/cassist "$@"
