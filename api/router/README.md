@@ -678,11 +678,22 @@ longer *lead*). The design:
 
 - Inputs, buses, outputs, groups, routes and their ids are kept over a restart, temporary inputs are
   not. A fade that ran is at its end.
-- After a restart, players are stopped, and a routed live line sounds again by itself. **A speaker
-  that somebody else uses is never taken.** A speaker that is free, but that the engine would have
-  to *take*, such as a Cast device, is not taken for a live line after a restart either: the route
-  stays, with the reason `not_taken`, until somebody plays or connects it again, also if it was
-  missing before.
+- After a restart, players are stopped, and a routed live line sounds again by itself, except after
+  a crash (below). **A speaker that somebody else uses is never taken.** A speaker that is free, but
+  that the engine would have to *take*, such as a Cast device, is not taken for a live line after a
+  restart either: the route stays, with the reason `not_taken`, until somebody plays or connects it
+  again, also if it was missing before.
+- **After a crash in which a `stop` may not have been saved,** the engine cannot know which live
+  line somebody had stopped. So every route of a live line stays, but is silent: `waiting` with the
+  reason `silent_after_crash`. Its `mute` and `gain` are as people left them, so a client never
+  shows it as muted by somebody. It says: "Cassist ended unexpectedly, and a Stop may not have been
+  saved. So this is silent until you turn it on.", with one button that sends an ordinary `route`
+  for this pair.
+  - Only a `route` for the pair or a `setRoute` with `mute: false` ends it, for this route alone;
+    the others stay silent. After a `route`, one that somebody had muted is still muted. A new
+    `gain` does not end it, and neither does another restart. A `stop` and an `unroute` do what they
+    always do.
+  - The sound then comes back slowly, never at its full level at once.
 - **A player that nobody hears:** `whenUnheard`. `pause` for files and books: `paused` with
   `no_output`, and it goes on only when somebody presses play. `continue` for inputs of the kind
   `url` and `announcement`. A `player` that plays an address has `pause`: it stops to fetch, and

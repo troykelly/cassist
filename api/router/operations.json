@@ -6252,7 +6252,8 @@
    "decoder_unavailable",
    "switched_off",
    "no_exact_sync",
-   "device_loads_nothing"
+   "device_loads_nothing",
+   "silent_after_crash"
   ],
   "sync": [
    "joining",
