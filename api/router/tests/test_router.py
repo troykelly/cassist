@@ -326,6 +326,23 @@ class Router(unittest.TestCase):
                 with self.assertRaises(ValidationError, msg=more):
                     schema(DOC['browser']['request']['request'], {**stop, **more})
 
+    def test_every_example_of_a_question_has_its_age(self):
+        """The forms do not ask for it, but the text does: without it, an engine could not order a repeat after the question."""
+        def questions(value):
+            if isinstance(value, dict):
+                if value.get('ask') is True:
+                    yield value
+                for one in value.values():
+                    yield from questions(one)
+            elif isinstance(value, list):
+                for one in value:
+                    yield from questions(one)
+        # A wrong example keeps its one fault, so it is left out here.
+        found = [one for _, _, _, cases in self.parts() for one in questions(cases['valid'])] + [one for one in questions(EXAMPLES['repeats'])]
+        self.assertGreater(len(found), 5)
+        for one in found:
+            self.assertGreater(one.get('ageMs', 0), 0, one)
+
     def test_an_age_belongs_to_an_id(self):
         id = {'requestId': 'r', 'engineInstance': 'e'}
         for operation, body in {'transport': {'input': 'i1', 'action': 'play'}, 'output': {'id': 'o1', 'percent': 1}, 'apply': {'changes': [{'kind': 'unroute', 'route': 'r1'}]}}.items():
