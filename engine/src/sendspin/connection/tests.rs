@@ -198,6 +198,15 @@ fn a_source_comes_only_if_it_was_asked() {
     assert!(server.take_audio().is_err());
     assert!(server.take(Some(&open())).is_err(), "each start opens one");
 
+    // One start for one stream, not one for each time that somebody wants it.
+    let mut server = ready();
+    assert!(server.start_source() && !server.start_source());
+    server.take(Some(&open())).unwrap();
+    assert!(!server.start_source(), "it runs");
+    server.take(Some(&close())).unwrap();
+    assert!(server.take(Some(&open())).is_err());
+    assert!(server.start_source(), "it has ended by itself");
+
     // It declines, and may not come after that.
     let mut server = ready();
     server.start_source();
@@ -272,7 +281,7 @@ fn after_a_stop_the_sound_is_thrown_away() {
 /// Found in review: a client that refuses a pairing stays as it was, and so must we.
 #[test]
 fn a_pairing_that_was_refused_changes_nothing() {
-    let pair = active(&[Activity::Pairing], &[]);
+    let pair = active(&[Activity::Pairing], ALL);
     let abort = |index, reason| {
         FromClient::PairAbort(pair::ClientAbort {
             pairing_index: index,
@@ -303,7 +312,7 @@ fn a_pairing_that_was_refused_changes_nothing() {
     assert_eq!(server.active(), playing());
 
     // The first one counts, the second one does not.
-    let other = active(&[Activity::Pairing, Activity::Playback], &[Role::Player]);
+    let other = active(&[Activity::Pairing, Activity::Playback], ALL);
     let mut server = ready();
     server.activate(other);
     server.activate(pair);
@@ -323,6 +332,50 @@ fn a_pairing_that_was_refused_changes_nothing() {
     server.activate(active(&[], ALL));
     server.take(Some(&refuse(1))).unwrap();
     assert_eq!(server.active(), active(&[], ALL));
+}
+
+/// Found in review: a refusal can come too late to be heard, after an activation or a handshake of
+/// ours. The client has lost no role then and tells nothing again, so we must still know its state.
+#[test]
+fn a_refusal_that_nobody_hears_costs_no_state() {
+    let pair = active(&[Activity::Pairing], ALL);
+    let refuse = FromClient::PairAbort(pair::ClientAbort {
+        pairing_index: 1,
+        reason: Some(pair::AbortReason::MethodNotSupported),
+    });
+    // The only way to lose one.
+    let mut server = ready();
+    assert!(!server.activate(active(&[Activity::Pairing], &[Role::Player])));
+    assert_eq!((server.active(), server.pairing_index()), (playing(), 0));
+
+    assert!(server.activate(pair) && server.activate(playing()));
+    server.take(Some(&refuse)).unwrap();
+    assert!(server.start(Stream::Player) && server.start_source());
+
+    let mut server = ready();
+    assert!(server.activate(pair) && server.begin_handshake());
+    let answer = FromClient::Handshake(handshake());
+    server.take(Some(&answer)).unwrap();
+    assert!(server.activate(playing()));
+    assert!(server.start(Stream::Player) && server.start_source());
+
+    // New keys that allow no role: it takes two activations.
+    let mut server = ready();
+    let bare = active(&[Activity::Pairing], &[]);
+    assert!(server.begin_handshake());
+    server.take(Some(&answer)).unwrap();
+    assert!(!server.activate(bare));
+    assert!(server.activate(active(&[], &[])) && server.activate(bare));
+    assert_eq!(server.pairing_index(), 1);
+
+    // A role that came with the pairing goes with it.
+    let mut server = ready();
+    let few = active(&[Activity::Playback], &[Role::Player]);
+    server.activate(few);
+    assert!(server.activate(active(&[Activity::Playback, Activity::Pairing], ALL)));
+    server.take(Some(&refuse)).unwrap();
+    assert_eq!(server.active(), few);
+    assert!(server.start(Stream::Player) && !server.start(Stream::Artwork));
 }
 
 #[test]
@@ -527,7 +580,7 @@ fn at_random_two_honest_sides_never_quarrel() {
         Sound,
     }
     let (mut opened, mut sounds, mut unwanted, mut handshakes) = (0, 0, 0, 0);
-    for _ in 0..1_000 {
+    for _ in 0..2_000 {
         let mut server = Server::new();
         let mut client = Client::new(true);
         let mut down: VecDeque<FromServer> = [hello_of_server()].into();

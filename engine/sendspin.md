@@ -24,8 +24,8 @@ order of a connection ([`connection`](src/sendspin/connection.rs)), and the stor
   that can be left out. A key that comes twice, or an eleventh level, is an error.
 - **Limits of our own,** as any device at home can send: 64 KiB for a message in JSON, checked before it is read, and
   1 MiB for any other. A number that is too large for JSON readers, such as `1e400`, closes the connection, even where the
-  specification would ignore its field. So does a time that does not fit into 64 bits. Other numbers without a range of their
-  own become the nearest that fits.
+  specification would ignore its field. So does a time that does not fit into 64 bits. Any other number without a range of
+  its own becomes the nearest that fits, so it can be at the end of the range: never add to it without a look.
 - **What has to be ignored is left out here,** without a look at what it holds: unknown messages, fields and codecs,
   objects of roles that are not active, commands that were not offered, late messages of a pairing that is over. So the
   reader is told what is active and offered (`Expect`).
@@ -87,7 +87,8 @@ somebody in between. Not tried with another program.
 - **The key leaves a device only sealed,** and only after the server has proven that it knows the code. Nobody in between
   gets it: each connection has another hash, which goes into the proof.
 - **Guessing is limited:** 20 rounds with a code that the device makes, 5 tries with one that never changes, and then only
-  after somebody opens a new window at the device.
+  after somebody opens a new window at the device. Whoever cancels at the device closes the window. A pairing never touches
+  a window that was opened after its own.
 - **Refused:** a key that everybody knows, a device that changes its part of the code after it saw ours, and answers in the
   wrong order. Late answers to an old pairing are left out.
 
@@ -96,8 +97,10 @@ somebody in between. Not tried with another program.
 Which message may come and go at which moment, for both sides: the beginning, a new handshake, streams and sources. One
 test lets two honest sides act at random, with messages that cross: neither may ever find a fault in the other.
 
-- **A source that was never asked** closes the connection. After a stop, its sound can still be on its way, so that is no
-  fault, but it is marked to be thrown away. How long a source may go on so is not decided here: that needs a clock.
+- **Each start of a source opens one stream at most,** and there is no second start while the first one counts. A stop
+  ends it. **A source that was never asked** closes the connection. After a stop, its sound can still be on its way, so
+  that is no fault, but it is marked to be thrown away. How long a source may go on so is not decided here: that needs a
+  clock.
 - **A client can refuse a pairing** and then stays as it was. The server takes back what that activation had changed.
 
 ## The store for keys
