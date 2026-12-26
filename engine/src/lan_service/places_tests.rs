@@ -33,7 +33,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const PROBES: usize = 10;
 /// The flood runs for this long before anybody else comes.
 const HEAD_START: Duration = Duration::from_secs(3);
-/// More open connections than the engine has places, and fewer than descriptors here.
+/// More than the engine has places. Only those that it has not ended take a descriptor here:
+/// these tests run together in one process, which often may have only 1024.
 const HELD: usize = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,17 +151,18 @@ fn flood(
                 };
                 let (tls, made) = (tls.clone(), Arc::clone(&made));
                 held.push_back(tokio::spawn(async move {
-                    let Ok(open) = connect(from, to).await else {
+                    let Ok(mut open) = connect(from, to).await else {
                         return;
                     };
                     made.fetch_add(1, Relaxed);
                     if attack == Attack::Speaking {
                         let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
-                        let _open = tls.connect(name, open).await;
-                        std::future::pending::<()>().await;
+                        if let Ok(mut open) = tls.connect(name, open).await {
+                            // Ends when the engine ends it.
+                            let _ = open.read(&mut [0]).await;
+                        }
                     } else if attack != Attack::Closing {
-                        std::future::pending::<()>().await;
-                        drop(open);
+                        let _ = open.read(&mut [0]).await;
                     }
                 }));
                 if held.len() > HELD {

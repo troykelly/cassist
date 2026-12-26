@@ -277,7 +277,10 @@ half:x:many:1::/:/bin/sh
             &[(SOCKET_VARIABLE, "/run/x")],
             &[(USER_VARIABLE, "7")],
         ] {
-            let scratch = Scratch::new();
+            // As the runtime folder of a user is, whatever TMPDIR and the umask are: the name of a
+            // socket has room for 107 bytes, and a folder in which others can write is refused.
+            let scratch = Scratch::in_memory();
+            std::fs::set_permissions(&scratch.0, Permissions::from_mode(0o700)).unwrap();
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.args(["--exact", "--ignored", "--nocapture"]);
             command.arg("local_player::source::place::tests::with_a_bad_name");
@@ -285,9 +288,10 @@ half:x:many:1::/:/bin/sh
             command.envs(names.iter().copied());
             let output = command.output().unwrap();
             let said = String::from_utf8_lossy(&output.stdout);
+            let why = String::from_utf8_lossy(&output.stderr);
             assert!(
                 output.status.success() && said.contains("1 passed"),
-                "{names:?} {said}"
+                "{names:?} {said} {why}"
             );
         }
     }

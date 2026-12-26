@@ -358,9 +358,18 @@ fn a_card_that_leads_elsewhere_is_not_at_home() {
 }
 
 const HIDDEN: About = About(|_| Err(io::ErrorKind::PermissionDenied.into()));
-/// As the kernel does it. The made-up cards are named after their numbers.
+/// A second made-up card for `news`, named and numbered as a real one can be. So a test that gives
+/// a wrong answer about the real cards fails also on a computer that has none.
+const BESIDE: (&str, u32) = ("ens9998", 9998);
+
+/// As the kernel does it. The made-up cards are named after their numbers. The computer with the
+/// tests can have real ones too: those answer for themselves.
 const PLAIN: About = About(|name| {
-    let index = name.trim_start_matches("card");
+    let index = match name.strip_prefix("card") {
+        Some(index) => index.to_owned(),
+        None if name == BESIDE.0 => BESIDE.1.to_string(),
+        None => return (About::default().0)(name),
+    };
     Ok(format!("INTERFACE={name}\nIFINDEX={index}\n"))
 });
 
@@ -542,17 +551,13 @@ fn a_card_that_becomes_unclear_is_noticed_also_when_another_one_heals() {
     assert_eq!(world.reader.unclear, Unclear::New);
 }
 
-/// With one card more than this computer has.
+/// With two cards more than this computer has.
 fn news(about: About) -> News {
     let mut news = News::open().unwrap();
-    let card = a_link(
-        &Is {
-            index: 9999,
-            ..REAL
-        },
-        true,
-    );
-    news.reader.made_up = vec![link(&card).unwrap()];
+    let card = |index| link(&a_link(&Is { index, ..REAL }, true)).unwrap();
+    let mut beside = card(BESIDE.1);
+    beside.name = BESIDE.0.to_owned();
+    news.reader.made_up = vec![beside, card(9999)];
     news.reader.about = about;
     news
 }
@@ -584,8 +589,9 @@ async fn at_rest_nothing_is_asked_and_an_unclear_card_is_asked_again() {
 async fn an_unclear_card_heals_although_nothing_changes() {
     use std::sync::atomic::{AtomicU32, Ordering};
     static ASKED: AtomicU32 = AtomicU32::new(0);
-    let mut news = news(About(|name| match ASKED.fetch_add(1, Ordering::Relaxed) {
-        0 => (HIDDEN.0)(name),
+    // Only the made-up card is hidden, and only once. The computer can have real ones too.
+    let mut news = news(About(|name| match name {
+        "card9999" if ASKED.fetch_add(1, Ordering::Relaxed) == 0 => (HIDDEN.0)(name),
         _ => (PLAIN.0)(name),
     }));
     let (tell, mut cards) = watch::channel(None);

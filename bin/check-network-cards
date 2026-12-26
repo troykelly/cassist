@@ -7,8 +7,8 @@ cd "$(dirname "$0")/.."
 
 names=(
   cards::tests::the_kernel_tells_every_change
-  local_player::lan::tests::everywhere::the_service_resets_strangers_and_ends_open_connections
-  local_player::lan::tests::everywhere::another_computer_gets_in_only_from_home
+  guard::lan::tests::everywhere::the_service_resets_strangers_and_ends_open_connections
+  guard::lan::tests::everywhere::another_computer_gets_in_only_from_home
 )
 if [[ ${1:-} == --inside ]]; then
   # Never touch a namespace that has real interfaces.
