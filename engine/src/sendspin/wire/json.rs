@@ -4,9 +4,9 @@
 //! Why not derived readers: here `48000.0` is an integer and `null` is never a value, not even
 //! for a field that may be left out. Derived readers have both the other way round.
 
-use super::{Result, Role, Set, Word};
+use super::{Result, Role, Set, Text, Word};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-use std::{collections::BTreeMap, ops::RangeInclusive};
+use std::ops::RangeInclusive;
 
 /// The levels that an object may have, itself included.
 const MAX_LEVELS: usize = 10;
@@ -39,14 +39,14 @@ pub enum What {
 }
 
 impl Fault {
-    pub(super) const JSON: Self = Self::new(What::Json);
-    pub(super) const ENVELOPE: Self = Self::new(What::Envelope);
-    pub(super) const TYPE: Self = Self::new(What::Type);
-    pub(super) const VALUE: Self = Self::new(What::Value);
-    pub(super) const MISSING: Self = Self::new(What::Missing);
-    pub(super) const TOO_LARGE: Self = Self::new(What::TooLarge);
-    pub(super) const SEQUENCE: Self = Self::new(What::Sequence);
-    pub(super) const BINARY: Self = Self::new(What::Binary);
+    pub(in crate::sendspin) const JSON: Self = Self::new(What::Json);
+    pub(in crate::sendspin) const ENVELOPE: Self = Self::new(What::Envelope);
+    pub(in crate::sendspin) const TYPE: Self = Self::new(What::Type);
+    pub(in crate::sendspin) const VALUE: Self = Self::new(What::Value);
+    pub(in crate::sendspin) const MISSING: Self = Self::new(What::Missing);
+    pub(in crate::sendspin) const TOO_LARGE: Self = Self::new(What::TooLarge);
+    pub(in crate::sendspin) const SEQUENCE: Self = Self::new(What::Sequence);
+    pub(in crate::sendspin) const BINARY: Self = Self::new(What::Binary);
 
     const fn new(what: What) -> Self {
         Self { what, field: "" }
@@ -62,21 +62,25 @@ impl Fault {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Without `Debug`, as it can hold a key.
+#[derive(Clone, PartialEq)]
 pub enum Json {
     Null,
     Flag(bool),
-    /// Every number without a fraction, however it is written. One that is too large becomes the
-    /// largest: no field needs more.
+    /// Every number without a fraction, however it is written.
     Integer(i64),
+    /// One that does not fit. No field has use for it, and every one refuses it.
+    Huge,
     Fraction,
     Text(String),
     List(Vec<Json>),
     Object(Object),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Object(BTreeMap<String, Json>);
+/// Sorted by the keys. A map would take more than 600 bytes for each little object, and strangers
+/// can send thousands of them in one message.
+#[derive(Clone, PartialEq)]
+pub struct Object(Vec<(String, Json)>);
 
 impl Json {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -110,10 +114,10 @@ impl Json {
 
     /// The `type` and the `payload` of a message.
     pub fn envelope(self) -> Result<(String, Object)> {
-        let Self::Object(Object(mut fields)) = self else {
+        let Self::Object(mut object) = self else {
             return Err(Fault::ENVELOPE);
         };
-        match (fields.remove("type"), fields.remove("payload")) {
+        match (object.remove("type"), object.remove("payload")) {
             (Some(Self::Text(kind)), Some(Self::Object(payload))) => Ok((kind, payload)),
             _ => Err(Fault::ENVELOPE),
         }
@@ -121,6 +125,20 @@ impl Json {
 }
 
 impl Object {
+    fn place(&self, name: &str) -> Option<usize> {
+        self.0
+            .binary_search_by(|(key, _)| key.as_str().cmp(name))
+            .ok()
+    }
+
+    fn get(&self, name: &str) -> Option<&Json> {
+        self.place(name).map(|place| &self.0[place].1)
+    }
+
+    fn remove(&mut self, name: &str) -> Option<Json> {
+        self.place(name).map(|place| self.0.remove(place).1)
+    }
+
     /// A field that must be there.
     pub fn need<T>(&self, name: &'static str, read: impl FnOnce(&Json) -> Result<T>) -> Result<T> {
         self.may(name, read)?.ok_or(Fault::MISSING.at(name))
@@ -132,8 +150,7 @@ impl Object {
         name: &'static str,
         read: impl FnOnce(&Json) -> Result<T>,
     ) -> Result<Option<T>> {
-        self.0
-            .get(name)
+        self.get(name)
             .map(|json| read(json).map_err(|fault| fault.at(name)))
             .transpose()
     }
@@ -148,7 +165,7 @@ impl Object {
     }
 
     pub fn leave_out(&mut self, name: &str) {
-        self.0.remove(name);
+        self.remove(name);
     }
 
     /// Leaves out all that belongs to roles that are not active.
@@ -161,7 +178,7 @@ impl Object {
 
     /// Leaves out an object with a command that nobody offered.
     pub fn only_offered(&mut self, name: &str, is_offered: impl Fn(&str) -> bool) {
-        if let Some(Json::Object(Self(inner))) = self.0.get(name) {
+        if let Some(Json::Object(inner)) = self.get(name) {
             if matches!(inner.get("command"), Some(Json::Text(word)) if !is_offered(word)) {
                 self.leave_out(name);
             }
@@ -170,7 +187,7 @@ impl Object {
 
     /// Whether a list has this word.
     pub fn lists(&self, name: &str, word: &str) -> bool {
-        matches!(self.0.get(name), Some(Json::List(list))
+        matches!(self.get(name), Some(Json::List(list))
             if list.iter().any(|one| matches!(one, Json::Text(text) if text == word)))
     }
 }
@@ -185,7 +202,7 @@ pub fn flag(json: &Json) -> Result<bool> {
 pub fn integer(range: RangeInclusive<i64>) -> impl Fn(&Json) -> Result<i64> {
     move |json| match json {
         Json::Integer(number) if range.contains(number) => Ok(*number),
-        Json::Integer(_) => Err(Fault::VALUE),
+        Json::Integer(_) | Json::Huge => Err(Fault::VALUE),
         _ => Err(Fault::TYPE),
     }
 }
@@ -220,13 +237,13 @@ pub fn list<T>(
 }
 
 /// A text for people, at most so many bytes long, without control characters.
-pub fn plain(most: usize) -> impl Fn(&Json) -> Result<String> {
+pub fn plain(most: usize) -> impl Fn(&Json) -> Result<Text> {
     move |json| {
         let text = json.text()?;
         if text.len() > most {
             return Err(Fault::VALUE);
         }
-        Ok(cleaned(text))
+        Ok(Text(cleaned(text)))
     }
 }
 
@@ -279,15 +296,18 @@ impl<'de> Visitor<'de> for Tree {
     }
 
     fn visit_u64<E>(self, value: u64) -> std::result::Result<Json, E> {
-        Ok(Json::Integer(value.try_into().unwrap_or(i64::MAX)))
+        Ok(value.try_into().map_or(Json::Huge, Json::Integer))
     }
 
     fn visit_f64<E>(self, value: f64) -> std::result::Result<Json, E> {
-        Ok(if value.fract() == 0.0 {
-            // Stops at the ends of the range by itself.
+        /// 2 to the power of 63. Up to there, each whole one is exactly an `i64`.
+        const END: f64 = 9_223_372_036_854_775_808.0;
+        Ok(if value.fract() != 0.0 {
+            Json::Fraction
+        } else if (-END..END).contains(&value) {
             Json::Integer(value as i64)
         } else {
-            Json::Fraction
+            Json::Huge
         })
     }
 
@@ -306,13 +326,15 @@ impl<'de> Visitor<'de> for Tree {
 
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> std::result::Result<Json, A::Error> {
         let levels = self.inner()?;
-        let mut object = BTreeMap::new();
+        let mut object = Vec::new();
         while let Some(key) = fields.next_key::<String>()? {
-            let value = fields.next_value_seed(Tree { levels })?;
-            if object.insert(key, value).is_some() {
-                return Err(A::Error::custom("a key comes twice"));
-            }
+            object.push((key, fields.next_value_seed(Tree { levels })?));
         }
+        object.sort_unstable_by(|(one, _), (other, _)| one.cmp(other));
+        if object.windows(2).any(|two| two[0].0 == two[1].0) {
+            return Err(A::Error::custom("a key comes twice"));
+        }
+        object.shrink_to_fit();
         Ok(Json::Object(Object(object)))
     }
 }

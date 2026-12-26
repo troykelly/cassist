@@ -10,8 +10,8 @@ use super::{
     envelope,
     json::{flag, integer, list, plain, small, whole, Fault, Json, Object},
     messages, object, pair, streams, words, Activity, Artwork, Codec, GroupId, Handshake, Id, Raw,
-    Result, Role, Roles, Set, Sight, Spectrum, Stream, StreamFormat, Version, Word, CLEAR,
-    MAX_NAME, MAX_TITLE,
+    Result, Role, Roles, Set, Sight, Spectrum, Stream, StreamFormat, Text, Version, Word, CLEAR,
+    MAX_JSON, MAX_NAME, MAX_TITLE,
 };
 
 object! {
@@ -90,15 +90,15 @@ pub const KEY_ANSWER: &[u8] = b"{}";
 
 /// Whether this is the inside of the second message.
 pub fn is_key_answer(text: &[u8]) -> bool {
-    matches!(Json::parse(text), Ok(Json::Object(_)))
+    text == KEY_ANSWER
 }
 
 object! {
     /// `server/hello` (§10.5)
     pub struct Hello {
-        need name: String = plain(MAX_NAME),
+        need name: Text = plain(MAX_NAME),
         /// Those that the owner understands, the best one first.
-        may languages: Vec<String> = list(1..=8, plain(35)),
+        may languages: Vec<Text> = list(1..=8, plain(35)),
         may source as "source@v1_support": SourceSupport = SourceSupport::inner,
     }
 }
@@ -118,7 +118,7 @@ object! {
 object! {
     /// `server/activate` (§10.7). Whether it is allowed is not decided here.
     pub struct Activate {
-        need activities: Set<Activity> = Set::strict,
+        need activities: Set<Activity> = Set::unique,
         /// `None` leaves them as they are.
         may active_roles: Roles = Roles::read,
         may pairing: pair::Choice = pair::Choice::inner,
@@ -153,10 +153,10 @@ object! {
     pub struct Metadata {
         /// When this begins to count, on the clock of the server.
         need timestamp: i64 = whole,
-        may title: String = plain(MAX_TITLE),
-        may artist: String = plain(MAX_TITLE),
-        may album_artist: String = plain(MAX_TITLE),
-        may album: String = plain(MAX_TITLE),
+        may title: Text = plain(MAX_TITLE),
+        may artist: Text = plain(MAX_TITLE),
+        may album_artist: Text = plain(MAX_TITLE),
+        may album: Text = plain(MAX_TITLE),
         may year: i64 = whole,
         may track: i64 = integer(1..=i64::MAX),
         may progress: Progress = Progress::inner,
@@ -244,7 +244,8 @@ object! {
 object! {
     /// §19.3
     pub struct Visualizer {
-        need types: Set<Sight> = Set::strict,
+        /// Only what the client has asked for, so nothing that is not known here (§8).
+        need types: Set<Sight> = Set::fixed,
         need rate_max: u32 = small,
         may tracks_downbeats: bool = flag,
         may spectrum: Spectrum = Spectrum::inner,
@@ -286,7 +287,7 @@ object! {
     pub struct GroupUpdate {
         need playback_state: Playback = Playback::read,
         need group_id: GroupId = GroupId::read,
-        need group_name: String = plain(MAX_NAME),
+        need group_name: Text = plain(MAX_NAME),
     }
 }
 
@@ -307,7 +308,7 @@ pub struct Expect {
     pub player_orders: Set<PlayerOrder>,
     /// Start and stop count always.
     pub source_orders: Set<SourceOrder>,
-    /// Whether messages about pairing count now.
+    /// Whether messages about pairing count now. See the same field for a server.
     pub is_pairing: bool,
 }
 

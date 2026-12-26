@@ -123,17 +123,23 @@ impl<W: Word> Set<W> {
         Ok(set)
     }
 
-    /// Refuses words that are not known here, and any that comes twice.
-    pub(super) fn strict(json: &Json) -> Result<Self> {
+    /// Refuses words that are not known here.
+    pub(super) fn fixed(json: &Json) -> Result<Self> {
         let mut set = Self::default();
         for word in json.list()? {
-            let word = W::read(word)?;
-            if set.has(word) {
-                return Err(Fault::VALUE);
-            }
-            set.add(word);
+            set.add(W::read(word)?);
         }
         Ok(set)
+    }
+
+    /// Refuses words that are not known here, and any that comes twice.
+    pub(super) fn unique(json: &Json) -> Result<Self> {
+        let set = Self::fixed(json)?;
+        if set.iter().count() == json.list()?.len() {
+            Ok(set)
+        } else {
+            Err(Fault::VALUE)
+        }
     }
 }
 

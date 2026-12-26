@@ -73,7 +73,8 @@ macro_rules! object {
 pub(super) use object;
 
 /// Commands, each with at most one value of its own, and their words, for lists of what is
-/// offered. What nobody offered must be taken out before this is read.
+/// offered. What nobody offered must be taken out before this is read. The value of another
+/// command means nothing, but if it is there, it must be a good one (§8).
 macro_rules! commands {
     ($(#[$about:meta])* pub enum $name:ident with words $word:ident {
         $($(#[$note:meta])* $one:ident = $text:literal
@@ -95,6 +96,7 @@ macro_rules! commands {
             pub fn inner(json: &$crate::sendspin::wire::json::Json) -> Result<Self> {
                 let json = json.object()?;
                 let word = json.need("command", <$word as $crate::sendspin::wire::Word>::read)?;
+                $($(json.may(stringify!($key), $read)?;)?)+
                 Ok(match word {
                     $($word::$one => Self::$one $((json.$how(stringify!($key), $read)?))?),+
                 })
@@ -141,6 +143,9 @@ macro_rules! messages {
 
             /// The body of a message of the binary type 0. `None` if it has to be ignored.
             pub fn read(body: &[u8], expect: &Expect) -> Result<Option<Self>> {
+                if body.len() > MAX_JSON {
+                    return Err(Fault::TOO_LARGE);
+                }
                 let (kind, mut payload) = $crate::sendspin::wire::Json::parse(body)?.envelope()?;
                 expect.leave_out(&kind, &mut payload);
                 match kind.as_str() {

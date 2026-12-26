@@ -2,7 +2,7 @@
 //! What is inside of an encrypted message: a byte for its type, and the rest (§8.1). Longer ones
 //! come in fragments (§8.2).
 
-use super::{Fault, Result, Role, Set};
+use super::{Fault, Result, Role, Set, MAX_JSON};
 
 /// A message of Noise has at most 65,535 bytes. 16 of them are the seal, and one is the type.
 pub const MAX_BODY: usize = 65_535 - 16 - 1;
@@ -23,7 +23,7 @@ const FIRST: u8 = 0b10;
 const LAST: u8 = 0b01;
 
 /// One piece to encrypt: these few bytes, and then a part of the message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Piece<'a> {
     head: [u8; 3],
     head_len: usize,
@@ -75,22 +75,31 @@ pub fn pieces(kind: u8, body: &[u8]) -> impl Iterator<Item = Piece<'_>> {
 pub struct Whole {
     /// The most bytes that a message may have.
     limit: usize,
-    /// The type of the message that is on its way.
-    open: Option<u8>,
+    /// The type of the message that is on its way, and whether it is of use. That is decided at
+    /// its beginning: a role can go or come before its end, and half a message is none.
+    open: Option<(u8, bool)>,
     pub(super) buffer: Vec<u8>,
 }
 
 /// More than that is given back after a large message.
 const KEPT: usize = 64 * 1024;
+/// Enough for 150 ms of sound, the longest chunk, with 8 channels of 24 bits at 192 kHz.
+const MAX_WHOLE: usize = 1024 * 1024;
 
 impl Whole {
-    /// `limit` must be large enough for every message that can rightly come.
+    /// `limit` must be large enough for every message that can rightly come. It never counts for
+    /// more than 1 MiB, nor for JSON for more than [`MAX_JSON`].
     pub fn new(limit: usize) -> Self {
         Self {
-            limit,
+            limit: limit.min(MAX_WHOLE),
             open: None,
             buffer: Vec::new(),
         }
+    }
+
+    fn limit(&self, kind: u8) -> usize {
+        self.limit
+            .min(if kind == JSON { MAX_JSON } else { MAX_WHOLE })
     }
 
     /// Takes what was decrypted. Gives a message once it is whole: its type, and the rest.
@@ -100,15 +109,23 @@ impl Whole {
         plain: &'a [u8],
         is_known: impl Fn(u8) -> bool,
     ) -> Result<Option<(u8, &'a [u8])>> {
+        if self.open.is_none() {
+            // The message before this one was used by now.
+            self.buffer.clear();
+            self.buffer.shrink_to(KEPT);
+        }
         let (&kind, rest) = plain.split_first().ok_or(Fault::BINARY)?;
         if kind != FRAGMENT {
             if self.open.is_some() {
                 return Err(Fault::SEQUENCE);
             }
-            if rest.len() > self.limit {
+            if !is_known(kind) {
+                return Ok(None);
+            }
+            if rest.len() > self.limit(kind) {
                 return Err(Fault::TOO_LARGE);
             }
-            return Ok(is_known(kind).then_some((kind, rest)));
+            return Ok(Some((kind, rest)));
         }
         let (&flags, rest) = rest.split_first().ok_or(Fault::BINARY)?;
         if flags & !(FIRST | LAST) != 0 {
@@ -118,26 +135,23 @@ impl Whole {
         if is_first == self.open.is_some() {
             return Err(Fault::SEQUENCE);
         }
-        let (kind, data) = match self.open {
-            Some(kind) => (kind, rest),
+        let (kind, is_known, data) = match self.open {
+            Some((kind, is_known)) => (kind, is_known, rest),
             None => {
                 let (&kind, data) = rest.split_first().ok_or(Fault::BINARY)?;
                 if kind == FRAGMENT {
                     return Err(Fault::BINARY);
                 }
-                self.buffer.clear();
-                self.buffer.shrink_to(KEPT);
-                (kind, data)
+                (kind, is_known(kind), data)
             }
         };
-        self.open = (flags & LAST == 0).then_some(kind);
-        let is_known = is_known(kind);
         if is_known {
-            if data.len() > self.limit - self.buffer.len() {
+            if data.len() > self.limit(kind).saturating_sub(self.buffer.len()) {
                 return Err(Fault::TOO_LARGE);
             }
             self.buffer.extend_from_slice(data);
         }
+        self.open = (flags & LAST == 0).then_some((kind, is_known));
         Ok((self.open.is_none() && is_known).then_some((kind, &self.buffer)))
     }
 }
@@ -236,21 +250,20 @@ pub enum ArtworkStep<'a> {
 pub const MAX_PART: usize = MAX_BODY - 1;
 
 impl<'a> ArtworkStep<'a> {
-    /// The body, without the type, which is [`ARTWORK`] and the channel.
-    pub fn write(&self) -> Vec<u8> {
-        match self {
+    /// The body, without the type, which is [`ARTWORK`] and the channel. Fails for a part of more
+    /// than [`MAX_PART`] bytes: pictures must not come in fragments.
+    pub fn write(&self) -> Result<Vec<u8>> {
+        Ok(match self {
             Self::Announce { timestamp, total } => {
                 let mut body = vec![0b10];
                 body.extend(timestamp.to_be_bytes());
                 body.extend(total.to_be_bytes());
                 body
             }
-            Self::Part(data) => {
-                debug_assert!(data.len() <= MAX_PART);
-                [&[0], *data].concat()
-            }
+            Self::Part(data) if data.len() > MAX_PART => return Err(Fault::TOO_LARGE),
+            Self::Part(data) => [&[0], *data].concat(),
             Self::Cancel => vec![0b01],
-        }
+        })
     }
 
     fn read(body: &'a [u8]) -> Result<Self> {
@@ -346,10 +359,17 @@ impl Sighting {
 }
 
 /// What a server gets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FromClient<'a> {
     Json(&'a [u8]),
     Audio(SourceAudio<'a>),
+}
+
+/// Without what is in it, as that can be a key.
+impl std::fmt::Debug for FromClient<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FromClient(..)")
+    }
 }
 
 impl<'a> FromClient<'a> {
@@ -371,12 +391,19 @@ impl<'a> FromClient<'a> {
 }
 
 /// What a client gets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FromServer<'a> {
     Json(&'a [u8]),
     Audio(Audio<'a>),
     Artwork { channel: u8, step: ArtworkStep<'a> },
     Sighting(Sighting),
+}
+
+/// Without what is in it, as that can be a name or a title.
+impl std::fmt::Debug for FromServer<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FromServer(..)")
+    }
 }
 
 impl<'a> FromServer<'a> {

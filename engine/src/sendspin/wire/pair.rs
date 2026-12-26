@@ -3,7 +3,7 @@
 
 use super::{
     json::{integer, plain, Fault, Json},
-    object, words, Raw, Result, Secret, Set, Word,
+    object, words, Raw, Result, Secret, Set, Text, Word,
 };
 
 words! {
@@ -101,7 +101,7 @@ object! {
     pub struct Pending {
         need pairing_index: u32 = index,
         /// What to do. Anybody can have written it: show it as words of the device.
-        may message: String = plain(200),
+        may message: Text = plain(200),
     }
 }
 

@@ -2,9 +2,8 @@
 
 [Sendspin](https://github.com/Sendspin/spec) is an open protocol of the Open Home Foundation for music in several
 rooms. Cassist is to speak it in both directions, as server and as client
-([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are its messages, in
-[`engine/src/sendspin/wire`](src/sendspin/wire.rs), and the clock of a client, in
-[`engine/src/sendspin/clock`](src/sendspin/clock.rs). Nothing in the engine uses them,** and nothing was tried with another
+([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are its messages
+([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)). Nothing in the engine uses them,** and nothing was tried with another
 program yet.
 
 **Edition:** the specification at commit `ab78a8fbfb7d55c72010c25ccbffebe814371fed`, 24 December 2026. That is
@@ -15,17 +14,21 @@ program yet.
 - **Read strictly, written exactly.** What the specification calls a protocol error is a `Fault`, and its reader closes
   the connection. It names the field and what is wrong with it, never what the other side sent.
 - **One description for each object,** in [`table.rs`](src/sendspin/wire/table.rs): its field, whether it can be missing,
-  its type and its limits. Reading and writing both come from it, so they cannot differ. The same holds for the commands
-  and for the list of messages of each side.
+  its type and its limits. Reading and writing both come from it, so names, types and what can be missing are the same.
+  The same holds for the commands and for the list of messages of each side. **Limits are checked only on reading:** whoever
+  makes a message must keep them.
 - **No derived readers.** In this protocol `48000.0` is an integer, and `null` is never a value, not even for a field
   that can be left out. A key that comes twice, or an eleventh level, is an error.
+- **Limits of our own,** as any device at home can send: 64 KiB for a message in JSON, checked before it is read, and
+  1 MiB for any other. A number that is too large for JSON readers, such as `1e400`, closes the connection, even where the
+  specification would ignore its field.
 - **What has to be ignored is left out here,** without a look at what it holds: unknown messages, fields and codecs,
   objects of roles that are not active, commands that were not offered, late messages of a pairing that is over. So the
   reader is told what is active and offered (`Expect`).
 - **A message of the wrong side** closes the connection. The specification does not say so in one sentence; it says that
   the rules on direction still hold for known messages.
 - **Text of others** loses its control characters. It is still text of a stranger.
-- **Ids, keys and secrets** are not printed by `Debug`. Nor is the hardware address in `client/hello`.
+- **Ids, keys, secrets, names and titles** are not printed by `Debug`, and what holds raw messages has none.
 
 Not checked here, because it needs what came before: whether a message may come now, whether an activation is allowed,
 whether a format is in the list of the player, and the order of the parts of a picture.
@@ -39,6 +42,8 @@ filter that the specification prescribes (its section 9.1), on `RawTime`.
   burst counts. The first five bursts begin one second apart, and later ones 9 seconds; 10 are allowed.
 - **An answer that takes longer than 2 seconds** ends its burst without a result. A burst also ends before the next one
   would be late.
+- **A new filter for each connection.** In the first 30 seconds its times can be wrong by some milliseconds, so nothing is
+  "in sync" yet.
 - **It cannot see a way that is always slower in one direction.** Such an error stays, at most half of the way there and
   back.
 - **Tests:** the numbers of an independent implementation, aiosendspin 14.0.1, for the same measurements; made-up networks

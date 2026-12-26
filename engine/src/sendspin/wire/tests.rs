@@ -342,25 +342,20 @@ fn damaged(value: &Value, path: &str, each: &mut dyn FnMut(&str, bool, Value)) {
             let mut without = fields.clone();
             without.remove(name);
             each(&path, true, without.into());
-            let mut with = |inner: Value, is_gone| {
+            let mut empty = fields.clone();
+            empty.insert(name.clone(), Value::Null);
+            each(&path, false, empty.into());
+            let mut inners = Vec::new();
+            damaged(inner, &path, &mut |path, is_gone, inner| {
+                inners.push((path.to_owned(), is_gone, inner));
+            });
+            for (path, is_gone, inner) in inners {
                 let mut fields = fields.clone();
                 fields.insert(name.clone(), inner);
-                each(&path_of(&path, is_gone), is_gone, fields.into());
-            };
-            with(Value::Null, false);
-            let mut inners = Vec::new();
-            damaged(inner, "", &mut |_, is_gone, inner| {
-                inners.push((is_gone, inner));
-            });
-            for (is_gone, inner) in inners {
-                with(inner, is_gone);
+                each(&path, is_gone, fields.into());
             }
         }
     }
-}
-
-fn path_of(path: &str, is_gone: bool) -> String {
-    format!("{path} {}", if is_gone { "less" } else { "null" })
 }
 
 /// §8: `null` is never a value, also where a field can be left out. Only what has a rule of its
@@ -370,7 +365,11 @@ fn null_is_never_a_value() {
     let mut tried = 0;
     for (kind, payload) in of_client() {
         damaged(&payload, kind, &mut |path, is_gone, payload| {
-            if !is_gone {
+            if is_gone {
+            } else if path.starts_with("client/state/player/format/") {
+                // A wish that no list can hold counts as absent, and is not checked.
+                assert!(from_client(kind, payload).is_ok(), "{path}");
+            } else {
                 tried += 1;
                 let fault = from_client(kind, payload).expect_err(path);
                 assert_eq!(fault.what, What::Type, "{path}");
@@ -441,11 +440,15 @@ fn only_what_is_optional_can_be_missing() {
         "client/pair-init commit_B",
         "client/pair-pending message",
         "client/state artwork",
+        "client/state bit_depth",
+        "client/state channels",
         "client/state client",
+        "client/state codec",
         "client/state format",
         "client/state multichannel_group",
         "client/state name",
         "client/state player",
+        "client/state sample_rate",
         "client/state source",
         "client/state supported_commands",
         "client/state visualizer",
@@ -516,9 +519,20 @@ fn json_is_as_strict_as_it_has_to_be() {
     assert_eq!(time("4.8e4"), Ok(48_000));
     assert_eq!(time("-0"), Ok(0));
     assert_eq!(time("9223372036854775807"), Ok(i64::MAX));
-    // Larger ones stop at the end. No field needs them.
-    assert_eq!(time("18446744073709551615"), Ok(i64::MAX));
-    assert_eq!(time("-1e300"), Ok(i64::MIN));
+    assert_eq!(time("-9223372036854775808.0"), Ok(i64::MIN));
+    // What does not fit is refused, never moved to the end of the range.
+    for huge in [
+        "9223372036854775808",
+        "9223372036854775808.0",
+        "18446744073709551615",
+        "1e20",
+        "-1e300",
+    ] {
+        assert_eq!(time(huge), Err(What::Value), "{huge}");
+    }
+    for none in ["NaN", "Infinity", "1e999", "01"] {
+        assert_eq!(time(none), Err(What::Json), "{none}");
+    }
     assert_eq!(time("0.5"), Err(What::Type));
     assert_eq!(time("\"1\""), Err(What::Type));
     assert_eq!(time("true"), Err(What::Type));
@@ -537,6 +551,20 @@ fn json_is_as_strict_as_it_has_to_be() {
         assert_eq!(read(broken).unwrap_err().what, What::Envelope, "{broken}");
     }
     assert_eq!(read("").unwrap_err().what, What::Json);
+    for bytes in [&b"\"\xff\""[..], b"\"\xe2\x82\"", b"\"\\ud800\""] {
+        let text = [b"{\"type\":\"a\",\"payload\":{\"b\":", bytes, b"}}"].concat();
+        let fault = Client::read(&text, &all_of_client()).unwrap_err();
+        assert_eq!(fault.what, What::Json, "{bytes:?}");
+    }
+
+    // Refused by its length alone, before anything of it is kept.
+    let long = |length: usize| {
+        let head = r#"{"type":"client/leave","payload":{"a":""#;
+        format!("{head}{}\"}}}}", "x".repeat(length - head.len() - 3))
+    };
+    assert_eq!(long(MAX_JSON).len(), MAX_JSON);
+    assert!(read(&long(MAX_JSON)).is_ok());
+    assert_eq!(read(&long(MAX_JSON + 1)).unwrap_err(), Fault::TOO_LARGE);
 
     // The message is level 1 and its payload level 2, so 8 more fit.
     for (more, is_good) in [(8, true), (9, false), (10_000, false)] {
@@ -688,12 +716,65 @@ fn a_command_that_is_not_offered_is_left_out() {
     let text = message(
         "server/command",
         json!({
-            "client": {"command": "set_name"}, "player": {"command": "volume", "volume": 500},
+            "client": {"command": "set_name"}, "player": {"command": "volume", "volume": "loud"},
             "source": {"command": "set_name"},
         }),
     );
     let read = Server::read(&text, &none);
     assert_eq!(read, Ok(Some(Server::Command(Default::default()))));
+
+    // Start and stop need no offer, and any other word is a fault (§15.3).
+    let source = |command: &str| {
+        let text = message("server/command", json!({"source": {"command": command}}));
+        match Server::read(&text, &none) {
+            Ok(Some(Server::Command(command))) => Ok(command.source),
+            Ok(other) => panic!("{other:?}"),
+            Err(fault) => Err(fault.what),
+        }
+    };
+    assert_eq!(source("start"), Ok(Some(client::SourceCommand::Start)));
+    assert_eq!(source("stop"), Ok(Some(client::SourceCommand::Stop(None))));
+    assert_eq!(source("set_name"), Ok(None));
+    assert_eq!(source("dance"), Err(What::Value));
+
+    // The value of another command means nothing, but has to be a good one.
+    let play = |volume: Value| {
+        let play = json!({"controller": {"command": "play", "volume": volume}});
+        from_client("client/command", play)
+            .map(|_| ())
+            .map_err(|fault| fault.what)
+    };
+    assert_eq!(play(json!(50)), Ok(()));
+    assert_eq!(play(json!(101)), Err(What::Value));
+    assert_eq!(play(json!("loud")), Err(What::Type));
+    assert_eq!(play(json!(null)), Err(What::Type));
+}
+
+#[test]
+fn what_belongs_to_nothing_now_is_not_looked_at() {
+    // `pairing` without the activity.
+    let activate = json!({"activities": ["playback"], "pairing": {"method": null}});
+    let read = from_server("server/activate", activate).unwrap();
+    let Some(Server::Activate(activate)) = read else {
+        panic!("not read");
+    };
+    assert_eq!(activate.pairing, None);
+    // A stream can begin after its role went: it was on its way (§15.6).
+    let text = message("client-stream/start", json!({"source": flac()}));
+    let read = Client::read(&text, &client::Expect::default()).unwrap();
+    let Some(Client::StreamStart(start)) = read else {
+        panic!("not read");
+    };
+    assert!(start.source.is_some());
+    // A header without FLAC means nothing, but it is a text.
+    let pcm = |header: Value| {
+        let source = json!({
+            "codec": "pcm", "sample_rate": 48000, "channels": 2, "bit_depth": 16,
+            "codec_header": header,
+        });
+        from_client("client-stream/start", json!({"source": source})).is_ok()
+    };
+    assert!(pcm(json!("anything")) && !pcm(json!(5)) && !pcm(json!(null)));
 }
 
 /// Changes one field of a good message, and looks what comes of it.
@@ -815,9 +896,82 @@ fn values_out_of_range_close_the_connection() {
 }
 
 #[test]
+fn the_limits_of_a_server_hold_too() {
+    let samples = of_server();
+    let change = |kind: &str, path: &str, value: Value| {
+        let good = samples
+            .iter()
+            .find(|(one, payload)| *one == kind && payload.pointer(path).is_some())
+            .expect(path);
+        from_server(kind, changed(good.1.clone(), path, value)).map_err(|fault| fault.what)
+    };
+    let text = |length: usize| json!("x".repeat(length));
+    for (kind, path, value) in [
+        ("server/hello", "/name", text(65)),
+        ("server/hello", "/languages", json!([])),
+        ("server/hello", "/languages", json!(vec!["en"; 9])),
+        ("server/hello", "/languages/0", text(36)),
+        ("server/state", "/metadata/title", text(256)),
+        ("server/state", "/metadata/artist", text(256)),
+        ("server/state", "/metadata/album_artist", text(256)),
+        ("server/state", "/metadata/album", text(256)),
+        ("server/state", "/metadata/track", json!(0)),
+        ("server/state", "/controller/volume", json!(101)),
+        ("server/state", "/controller/repeat", json!("twice")),
+        ("server/state", "/color/primary", json!([0, 0])),
+        ("server/state", "/color/primary", json!([0, 0, 256])),
+        ("server/state", "/color/primary", json!([0, 0, -1])),
+        ("group/update", "/group_name", text(65)),
+        ("group/update", "/group_id", text(42)),
+        ("group/update", "/playback_state", json!("paused")),
+        ("server/command", "/player/output_delay_ms", json!(5001)),
+        ("server/command", "/client/name", text(65)),
+        ("stream/start", "/visualizer/types", json!(["smell"])),
+    ] {
+        let found = change(kind, path, value.clone());
+        assert_eq!(found, Err(What::Value), "{kind} {path} {value}");
+    }
+    assert!(change("server/state", "/metadata/title", text(255)).is_ok());
+    // The specification wants no word twice in `activities`, but says nothing of the kind here.
+    let twice = json!(["beat", "spectrum", "beat"]);
+    assert!(change("stream/start", "/visualizer/types", twice).is_ok());
+    let pending = json!({"pairing_index": 1, "message": "x".repeat(201)});
+    let fault = from_client("client/pair-pending", pending).unwrap_err();
+    assert_eq!(fault.what, What::Value);
+}
+
+#[test]
+fn a_wish_counts_only_if_the_player_can_play_it() {
+    let Ok(Some(Client::Hello(hello))) = from_client("client/hello", hello()) else {
+        panic!("not read");
+    };
+    let support = hello.player.unwrap();
+    let wish = |format: Value| {
+        let state = changed(state(), "/player/format", format);
+        let Ok(Some(Client::State(state))) = from_client("client/state", state) else {
+            panic!("not read");
+        };
+        support.wished(&state.player.unwrap())
+    };
+    let flac =
+        |rate: u32| json!({"codec": "flac", "channels": 2, "sample_rate": rate, "bit_depth": 24});
+    assert_eq!(wish(flac(48_000)), Some(support.supported_formats[0]));
+    assert_eq!(wish(flac(44_100)), None);
+    // The depth means nothing with Opus.
+    let opus = json!({"codec": "opus", "channels": 2, "sample_rate": 48000, "bit_depth": 9});
+    assert_eq!(wish(opus).map(|format| format.codec), Some(Codec::Opus));
+}
+
+#[test]
 fn roles_and_ways_that_are_newer_are_counted_or_left_out() {
     let mut hello = hello();
-    hello["supported_roles"] = json!(["player@v2", "player@v1", "_mine@v1", "smell@v1"]);
+    hello["supported_roles"] = json!([
+        "player@v2",
+        "player@v1",
+        "_mine@v1",
+        "smell@v1",
+        "player@_experimental"
+    ]);
     hello["supported_pair_methods"] = json!({
         "pairing_psk": {}, "by_smell": null,
         "dynamic_pairing_code": {"out_channels": ["display"], "formats": ["morse"]},
@@ -828,7 +982,7 @@ fn roles_and_ways_that_are_newer_are_counted_or_left_out() {
     assert_eq!(read.supported_roles.known, Set::of(&[Role::Player]));
     assert_eq!(
         (read.supported_roles.others, read.supported_roles.newer),
-        (3, 2)
+        (4, 2)
     );
     assert!(read.supported_pair_methods.has(pair::Method::Psk));
     assert!(!read.supported_pair_methods.has(pair::Method::DynamicCode));
@@ -841,7 +995,7 @@ fn text_of_others_has_no_control_characters() {
     let Ok(Some(Client::State(state))) = from_client("client/state", bye) else {
         panic!("not read");
     };
-    assert_eq!(state.client.unwrap().name, "A[31mBC");
+    assert_eq!(state.client.unwrap().name.0, "A[31mBC");
     // The limit counts before that, and in bytes.
     let long = changed(self::state(), "/client/name", json!("ä".repeat(33)));
     assert!(from_client("client/state", long).is_err());
@@ -961,10 +1115,21 @@ fn secrets_and_ids_are_not_printed() {
     };
     assert_eq!(read.long_term_psk, Some(Secret(key().0)));
     let shown = format!("{:?}", from_client("client/hello", hello()));
-    assert!(
-        shown.contains("Private(..)") && !shown.contains("02:00"),
-        "{shown}"
+    for hidden in ["02:00", "Kitchen", "Made up"] {
+        assert!(!shown.contains(hidden), "{shown}");
+    }
+    for (kind, payload) in of_server() {
+        let shown = format!("{:?}", from_server(kind, payload));
+        assert!(!shown.contains("Ä") && !shown.contains("Bath"), "{shown}");
+    }
+    let raw = b"{\"long_term_psk\":\"secret\"}";
+    let shown = format!(
+        "{:?} {:?} {:?}",
+        FromClient::Json(raw),
+        FromServer::Json(raw),
+        Bytes(raw.to_vec())
     );
+    assert_eq!(shown, "FromClient(..) FromServer(..) Bytes(26)");
 }
 
 fn sent(kind: u8, body: &[u8]) -> Vec<Vec<u8>> {
@@ -987,7 +1152,7 @@ fn long_messages_are_cut_and_put_together_again() {
         (300_000, 5),
     ] {
         let body: Vec<u8> = (0..length).map(|index| (index % 251) as u8).collect();
-        let pieces = sent(JSON, &body);
+        let pieces = sent(AUDIO, &body);
         assert_eq!(pieces.len(), count, "{length}");
         assert!(pieces.iter().all(|piece| piece.len() <= MAX_BODY + 1));
         for (index, piece) in pieces.iter().enumerate() {
@@ -995,7 +1160,7 @@ fn long_messages_are_cut_and_put_together_again() {
             if index + 1 < count {
                 assert_eq!(taken, None);
             } else {
-                assert_eq!(taken, Some((JSON, &body[..])));
+                assert_eq!(taken, Some((AUDIO, &body[..])));
             }
         }
     }
@@ -1006,6 +1171,33 @@ fn long_messages_are_cut_and_put_together_again() {
     }
     assert!(whole.buffer.is_empty());
     assert_eq!(whole.take(&[JSON, 1], |_| true), Ok(Some((JSON, &[1][..]))));
+
+    // JSON has a lower limit, and nobody can choose one that is too high.
+    let mut whole = Whole::new(usize::MAX);
+    let pieces = sent(JSON, &vec![b' '; MAX_JSON + 1]);
+    assert_eq!(whole.take(&pieces[0], |_| true), Ok(None));
+    assert_eq!(whole.take(&pieces[1], |_| true), Err(Fault::TOO_LARGE));
+    let mut whole = Whole::new(usize::MAX);
+    let ends = sent(AUDIO, &vec![0; 2 * 1024 * 1024])
+        .iter()
+        .any(|piece| whole.take(piece, |_| true) == Err(Fault::TOO_LARGE));
+    assert!(ends && whole.buffer.len() <= 1024 * 1024);
+
+    // Whether it is of use is decided at its beginning: nobody gets half a message.
+    let pieces = sent(SOURCE_AUDIO, &vec![7; 2 * MAX_BODY]);
+    assert_eq!(pieces.len(), 3);
+    for (answers, is_whole) in [([true, false, true], true), ([false, true, true], false)] {
+        let mut whole = Whole::new(300_000);
+        let mut length = None;
+        for (piece, answer) in pieces.iter().zip(answers) {
+            let taken = whole.take(piece, |_| answer).unwrap();
+            length = taken.map(|(_, body)| body.len());
+        }
+        assert_eq!(length, is_whole.then_some(2 * MAX_BODY));
+        // The room of a long one is given back with whatever comes next.
+        assert_eq!(whole.take(&[JSON], |_| true), Ok(Some((JSON, &[][..]))));
+        assert!(whole.buffer.capacity() <= 64 * 1024);
+    }
 }
 
 #[test]
@@ -1074,7 +1266,7 @@ fn sound_and_pictures_have_their_form() {
         ArtworkStep::Part(&[]),
         ArtworkStep::Cancel,
     ] {
-        let body = step.write();
+        let body = step.write().unwrap();
         assert_eq!(sent(ARTWORK + 3, &body).len(), 1);
         let read = FromServer::read(ARTWORK + 3, &body);
         assert_eq!(read, Ok(FromServer::Artwork { channel: 3, step }));
@@ -1083,7 +1275,10 @@ fn sound_and_pictures_have_their_form() {
         timestamp: 1,
         total: 3,
     }
-    .write();
+    .write()
+    .unwrap();
+    let too_long = vec![9; MAX_PART + 1];
+    assert_eq!(ArtworkStep::Part(&too_long).write(), Err(Fault::TOO_LARGE));
     for broken in [
         &[][..],
         &[0b11],
@@ -1199,8 +1394,10 @@ fn damaged_messages_never_panic() {
             }
         }
         for kind in 0..=21 {
-            let _ = FromServer::read(kind, &text[..text.len().min(20)]);
-            let _ = FromClient::read(kind, &text[..text.len().min(20)]);
+            for end in [text.len(), text.len().min(20)] {
+                let _ = FromServer::read(kind, &text[..end]);
+                let _ = FromClient::read(kind, &text[..end]);
+            }
         }
     }
     assert!(read > 1_000, "{read}");

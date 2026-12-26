@@ -32,8 +32,12 @@ use table::{commands, messages, object};
 use words::words;
 use zeroize::Zeroize;
 
-/// The most bytes of a message in the clear, and of a `client/hello` (§8, §10.6).
+/// The most bytes of a message in the clear (§8).
 pub const MAX_CLEAR: usize = 16_384;
+/// The most bytes of any other message in JSON that is taken: a choice of ours, which §8.2 allows.
+/// The longest one that this edition knows is far shorter. Read, a message takes many times its
+/// length in memory, and whoever sent it need not be paired.
+pub const MAX_JSON: usize = 65_536;
 /// The most bytes of a name.
 pub const MAX_NAME: usize = 64;
 /// The most bytes of a title, an artist or an album.
@@ -195,6 +199,17 @@ impl Serialize for GroupId {
     }
 }
 
+/// What another device calls itself, or says. `Debug` does not print it: names of rooms and
+/// people belong into no log.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Text(pub String);
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Text(..)")
+    }
+}
+
 words! {
     /// A role with its version (§4). There is only version 1 of each.
     pub enum Role {
@@ -238,8 +253,10 @@ impl Roles {
             if let Some(role) = Role::of(role) {
                 roles.known.add(role);
             } else {
+                // Names and versions of a single maker begin with `_` (§4.3).
+                let is_private = role.split('@').any(|part| part.starts_with('_'));
                 roles.others += 1;
-                roles.newer += usize::from(!role.starts_with('_'));
+                roles.newer += usize::from(!is_private);
             }
         }
         Ok(roles)
@@ -324,11 +341,13 @@ impl PartialEq for Format {
 impl Format {
     fn read(json: &Object) -> Result<Self> {
         let codec = json.need("codec", Codec::read)?;
-        Self::with(
-            json,
+        let most = if codec == Codec::Opus { 2 } else { 8 };
+        Ok(Self {
             codec,
-            integer(1..=if codec == Codec::Opus { 2 } else { 8 }),
-        )
+            channels: json.need("channels", integer(1..=most))? as u8,
+            sample_rate: json.need("sample_rate", small)?,
+            bit_depth: json.need("bit_depth", small)?.min(255) as u8,
+        })
     }
 
     /// `None` for a codec that is not known here. Then nothing else in it counts.
@@ -340,30 +359,10 @@ impl Format {
         }
     }
 
-    /// What a player would like best. It has no range of its own: one that is not in its list
-    /// counts as absent, and whoever has the list has to look.
+    /// What a player would like best. One that is not in its list counts as absent (§12.2), and
+    /// what counts as absent is not checked (§8). So one that no list can hold is no fault.
     fn wish(json: &Json) -> Result<Option<Self>> {
-        let json = json.object()?;
-        match json.need("codec", Codec::known)? {
-            None => Ok(None),
-            Some(codec) => Self::with(json, codec, |json| {
-                small(json).map(|most| most.min(255).into())
-            })
-            .map(Some),
-        }
-    }
-
-    fn with(
-        json: &Object,
-        codec: Codec,
-        channels: impl FnOnce(&Json) -> Result<i64>,
-    ) -> Result<Self> {
-        Ok(Self {
-            codec,
-            channels: json.need("channels", channels)? as u8,
-            sample_rate: json.need("sample_rate", small)?,
-            bit_depth: json.need("bit_depth", small)?.min(255) as u8,
-        })
+        Ok(Self::read(json.object()?).ok())
     }
 }
 
@@ -396,6 +395,8 @@ impl StreamFormat {
                 }
             })?)
         } else {
+            // It means nothing here, but it still has to be a text.
+            json.may("codec_header", |header| header.text().map(|_| ()))?;
             None
         };
         Ok(Self { format, header })
@@ -523,8 +524,14 @@ impl Handshake {
 }
 
 /// Any number of bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Bytes(pub Vec<u8>);
+
+impl std::fmt::Debug for Bytes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Bytes({})", self.0.len())
+    }
+}
 
 impl Bytes {
     fn read(json: &Json) -> Result<Self> {

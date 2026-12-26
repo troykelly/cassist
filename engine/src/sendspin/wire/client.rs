@@ -5,9 +5,9 @@ use super::{
     clear, commands, envelope,
     json::{flag, from, integer, list, plain, small, whole, Fault, Json, Object},
     messages, object, pair, streams, words, Artwork, ClientStream, Format, GroupId, Handshake, Id,
-    Result, Role, Roles, Set, Sight, Spectrum, StreamFormat, Version, Word, CLEAR, MAX_NAME,
+    Result, Role, Roles, Set, Sight, Spectrum, StreamFormat, Text, Version, Word, CLEAR, MAX_JSON,
+    MAX_NAME,
 };
-use serde::{Serialize, Serializer};
 
 words! {
     /// The ciphers of a connection (§7.2). A server has to know both.
@@ -62,7 +62,7 @@ object! {
     /// `client/hello` (§10.6). A role whose support object is missing must not be activated, and
     /// one that is there without its role means nothing.
     pub struct Hello {
-        need name: String = plain(MAX_NAME),
+        need name: Text = plain(MAX_NAME),
         may device_info: Device = Device::inner,
         need supported_roles: Roles = Roles::read,
         may player as "player@v1_support": PlayerSupport = PlayerSupport::inner,
@@ -82,32 +82,10 @@ object! {
 object! {
     /// What a device says about itself.
     pub struct Device {
-        may product_name: String = plain(MAX_NAME),
-        may manufacturer: String = plain(MAX_NAME),
-        may software_version: String = plain(MAX_NAME),
-        may mac_address: Private = Private::read,
-    }
-}
-
-/// Never printed, as it names a device for ever.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Private(pub String);
-
-impl Private {
-    fn read(json: &Json) -> Result<Self> {
-        plain(MAX_NAME)(json).map(Self)
-    }
-}
-
-impl std::fmt::Debug for Private {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Private(..)")
-    }
-}
-
-impl Serialize for Private {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
+        may product_name: Text = plain(MAX_NAME),
+        may manufacturer: Text = plain(MAX_NAME),
+        may software_version: Text = plain(MAX_NAME),
+        may mac_address: Text = plain(MAX_NAME),
     }
 }
 
@@ -128,6 +106,15 @@ object! {
     pub struct VisualizerSupport {
         /// In bytes, with the type and the time of each message.
         need buffer_capacity: u32 = small,
+    }
+}
+
+impl PlayerSupport {
+    /// The wish of a player, if it is one of those that it can play. Otherwise it counts as none.
+    pub fn wished(&self, player: &Player) -> Option<Format> {
+        player
+            .format
+            .filter(|wish| self.supported_formats.contains(wish))
     }
 }
 
@@ -160,7 +147,7 @@ object! {
 commands! {
     /// What a server wants from the client as such.
     pub enum ClientCommand with words ClientOrder {
-        SetName = "set_name" (need name: String = plain(MAX_NAME)),
+        SetName = "set_name" (need name: Text = plain(MAX_NAME)),
     }
 }
 
@@ -168,7 +155,7 @@ object! {
     /// The client as such, whatever its roles.
     pub struct Itself {
         need supported_commands: Set<ClientOrder> = Set::known,
-        need name: String = plain(MAX_NAME),
+        need name: Text = plain(MAX_NAME),
     }
 }
 
@@ -216,7 +203,7 @@ object! {
     /// Players that together play one layout, such as a stereo pair (§13).
     pub struct Multichannel {
         need id: GroupId = GroupId::read,
-        may name: String = plain(MAX_NAME),
+        may name: Text = plain(MAX_NAME),
         /// In the order of the channels of its stream.
         need speakers: Vec<Speaker> = list(1..=8, Speaker::inner),
     }
@@ -226,8 +213,8 @@ object! {
     pub struct Speaker {
         /// Such as `front_left`. One that is not known has to be kept as it is, so this is not
         /// cleaned: never show it to anybody.
-        need channel: String = |channel| match channel.text()? {
-            channel if channel.len() <= 32 => Ok(channel.to_owned()),
+        need channel: Text = |channel| match channel.text()? {
+            channel if channel.len() <= 32 => Ok(Text(channel.to_owned())),
             _ => Err(Fault::VALUE),
         },
     }
@@ -247,7 +234,7 @@ commands! {
         /// With `true`, the format was the reason.
         Stop = "stop" (may unsupported_format: bool = flag),
         /// Empty takes the name away.
-        SetName = "set_name" (need name: String = plain(MAX_NAME)),
+        SetName = "set_name" (need name: Text = plain(MAX_NAME)),
     }
 }
 
@@ -258,7 +245,7 @@ object! {
         /// Besides start and stop, which every source takes.
         may supported_commands: Set<SourceOrder> = Set::known,
         /// Of the input, such as "Record player". The device has a name of its own.
-        may name: String = plain(MAX_NAME),
+        may name: Text = plain(MAX_NAME),
     }
 }
 
@@ -349,7 +336,8 @@ pub struct Expect {
     pub roles: Set<Role>,
     /// The commands of the last `server/state` with a `controller`.
     pub orders: Set<Order>,
-    /// Whether messages about pairing count now.
+    /// Whether messages about pairing count now. `false` only where late ones have to be left out
+    /// in silence (§11.3): everywhere else, one that must not come closes the connection.
     pub is_pairing: bool,
 }
 
