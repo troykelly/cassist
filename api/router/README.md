@@ -30,9 +30,9 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
 
 | List | Fields |
 | --- | --- |
-| `inputs` | `id`, `name`, `kind`, `media`, `channels`, `created`, `createdBy`, `removable`, `temporary`, `state`, `reason`, `forMs`, `waitsFor`, `startsInMs`, `can`, `whenUnheard`, `lead`, `health`, `duck`, `player` |
+| `inputs` | `id`, `name`, `kind`, `media`, `channels`, `created`, `createdBy`, `removable`, `temporary`, `state`, `reason`, `forMs`, `waitsFor`, `startsInMs`, `can`, `whenUnheard`, `pausedByStop`, `lead`, `health`, `duck`, `player` |
 | `buses` | `id`, `name`, `media`, `channels`, `createdBy`, `state`, `reason`, `revision` |
-| `outputs` | `id`, `name`, `kind`, `media`, `channels`, `available`, `connection`, `reason`, `listeners`, `members`, `volume`, `volumeUnread`, `can`, `delayMs`, `sync`, `syncInSeconds`, `exactSync`, `correctionMs`, `correctionRange`, `health`, `revision` |
+| `outputs` | `id`, `name`, `kind`, `media`, `channels`, `available`, `connection`, `reason`, `listeners`, `members`, `volume`, `volumeUnread`, `can`, `delayMs`, `sync`, `syncInSeconds`, `exactSync`, `stillHeard`, `correctionMs`, `correctionRange`, `health`, `revision` |
 | `groups` | `id`, `name`, `outputs: [ids]`, `together`, `volume`, `createdBy`, `revision` |
 | `routes` | `id`, `from`, `to`, `media`, `gain`, `mute`, `fade`, `state`, `reason` |
 
@@ -357,6 +357,11 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     | `placeMs` | a place in the whole book; `unsupported` if the lengths of its files are not known |
     | `back: true` | the place before the last far jump, exactly; `not_active` if there is none |
 
+- **`stillHeard` at an output: `{ms}`.** The stop or the pause has been carried out, but the device
+  still has old sound that cannot be taken back. A client says "Stopping" as long as it is there,
+  and only then "Stopped". `ms` is about how long, left out if nobody knows; that it runs down is no
+  news. It ends when the device says that it is silent. That is a report, not a proof. An engine
+  that cannot tell leaves it out.
 - **`starting`:** accepted, and not heard yet. The rooms begin together, as soon as all of them are
   ready, one has failed, or 15 seconds have passed. `waitsFor` names the outputs that are not ready,
   and `startsInMs` says about how long it takes, once the moment is fixed; before that nobody knows
@@ -1465,6 +1470,17 @@ here.
   else changes meanwhile.
 - `startOn`: where an input begins when its sender begins. Null, which is the default: nothing
   sounds by itself. At an output it is `invalid_request`.
+  - It never interrupts: if something plays there, it does not begin.
+  - **A `stop` in a room pauses it there,** for each line that sounds there at that moment or is on
+    its way there. The line then stays silent there, also if its sender breaks off and comes back,
+    or something else is played there meanwhile. A line that was silent at that moment, such as a
+    doorbell, is not touched: its next start is a new event.
+  - The pause ends with a `route` or `setRoutes` that brings the line there, with a new `startOn` or
+    `enabled: true` for it, or when its sender was away for 10 minutes without a break. It holds
+    over a restart of the engine, and the 10 minutes then begin anew.
+  - **Everybody with `view` sees it:** `pausedByStop` at the input names the outputs. A client says
+    "Paused by Stop" there, with one button that sends an ordinary `route` of this input to this
+    output. The end is news like any other; no client counts the 10 minutes.
 - `show` is what has to be typed into the other device. Never a secret.
 - An address at home is checked again at each connection, because a name can point somewhere else
   later.

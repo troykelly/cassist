@@ -6918,6 +6918,23 @@
       }
      ]
     },
+    "pausedByStop": {
+     "anyOf": [
+      {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/id"
+       },
+       "minItems": 1,
+       "maxItems": 200,
+       "uniqueItems": true
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "The outputs on which this input would begin by itself, and does not, because somebody pressed Stop there. A route to it ends that."
+    },
     "lead": {
      "anyOf": [
       {
@@ -7180,6 +7197,9 @@
       }
      ],
      "description": "cannot: this speaker cannot play in exact sync. not_now: it could not this time. Null: nothing known against it."
+    },
+    "stillHeard": {
+     "$ref": "#/defs/stillHeard"
     },
     "correctionMs": {
      "type": "integer",
@@ -9242,6 +9262,23 @@
       }
      ]
     },
+    "pausedByStop": {
+     "anyOf": [
+      {
+       "type": "array",
+       "items": {
+        "$ref": "#/defs/id"
+       },
+       "minItems": 1,
+       "maxItems": 200,
+       "uniqueItems": true
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "The outputs on which this input would begin by itself, and does not, because somebody pressed Stop there. A route to it ends that."
+    },
     "lead": {
      "anyOf": [
       {
@@ -9491,6 +9528,9 @@
       }
      ],
      "description": "cannot: this speaker cannot play in exact sync. not_now: it could not this time. Null: nothing known against it."
+    },
+    "stillHeard": {
+     "$ref": "#/defs/stillHeard"
     },
     "correctionMs": {
      "type": "integer",
@@ -10068,6 +10108,33 @@
     "settings",
     "revision"
    ]
+  },
+  "stillHeard": {
+   "anyOf": [
+    {
+     "type": "object",
+     "properties": {
+      "ms": {
+       "anyOf": [
+        {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 600000
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "description": "About how long still. Null: not known."
+      }
+     },
+     "required": []
+    },
+    {
+     "type": "null"
+    }
+   ],
+   "description": "After a stop or a pause: the old sound can still be heard there. Null: no."
   }
  }
 }

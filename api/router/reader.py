@@ -10,10 +10,10 @@ SOUND = {'media': ['audio'], 'channels': 2}
 USUAL = {
     'inputs': {**SOUND, 'created': False, 'createdBy': None, 'removable': False, 'temporary': False, 'reason': None, 'forMs': None,
                'waitsFor': None, 'startsInMs': None,
-               'can': [], 'whenUnheard': None, 'lead': None, 'duck': None, 'player': None},
+               'can': [], 'whenUnheard': None, 'pausedByStop': None, 'lead': None, 'duck': None, 'player': None},
     'buses': {**SOUND, 'createdBy': None, 'reason': None},
     'outputs': {**SOUND, 'available': True, 'reason': None, 'listeners': None, 'members': None, 'volume': None, 'volumeUnread': False, 'can': [], 'delayMs': None,
-                'sync': None, 'syncInSeconds': None, 'exactSync': None, 'correctionMs': 0, 'correctionRange': None},
+                'sync': None, 'syncInSeconds': None, 'exactSync': None, 'stillHeard': None, 'correctionMs': 0, 'correctionRange': None},
     'groups': {'outputs': [], 'together': False, 'volume': None, 'createdBy': None},
     'routes': {**SOUND, 'gain': 0, 'mute': False, 'fade': None, 'reason': None},
 }
@@ -21,6 +21,7 @@ del USUAL['routes']['channels']  # A route has none.
 PLAYER = {'track': None, 'queue': None, 'tags': None, 'preparing': None, 'skipped': None, 'sleep': None}
 # Objects inside an entry always come whole.
 INSIDE = {
+    'stillHeard': {'ms': None},
     'fade': {'to': None},
     'health': {'forMs': None, 'message': None},
     'track': {'positionMs': 0, 'sampleAgeMs': 0, 'durationMs': None, 'skip': 'track', 'skipSeconds': 30, 'keepsPlace': False, 'canGoBack': False, 'placeBefore': None},
