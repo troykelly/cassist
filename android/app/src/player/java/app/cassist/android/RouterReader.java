@@ -32,14 +32,14 @@ final class RouterReader {
     private static final List<Object> SOUND = List.of("audio"), NONE = List.of();
     /** What a field means that is missing in a whole entry. One that can be null, and is not here, is null. */
     private static final Map<Kind, Map<String, Object>> USUAL = new EnumMap<>(Map.of(
-            Kind.INPUTS, map("media", SOUND, "channels", TWO, "created", false, "createdBy", null, "removable", false, "temporary", false,
+            Kind.INPUTS, map("media", SOUND, "channels", TWO, "created", false, "createdBy", null, "removable", false, "temporary", false, "notOnDisk", false,
                     "reason", null, "forMs", null, "waitsFor", null, "startsInMs", null, "can", NONE, "whenUnheard", null, "pausedByStop", null, "lead", null, "duck", null, "player", null),
             Kind.BUSES, map("media", SOUND, "channels", TWO, "createdBy", null, "reason", null),
             Kind.OUTPUTS, map("media", SOUND, "channels", TWO, "available", true, "reason", null, "listeners", null, "members", null,
                     "volume", null, "volumeUnread", false, "can", NONE, "delayMs", null, "sync", null, "syncInSeconds", null, "exactSync", null, "stillHeard", null,
                     "correctionMs", ZERO, "correctionRange", null),
             Kind.GROUPS, map("outputs", NONE, "together", false, "volume", null, "createdBy", null),
-            Kind.ROUTES, map("media", SOUND, "gain", ZERO, "mute", false, "fade", null, "reason", null)));
+            Kind.ROUTES, map("media", SOUND, "gain", ZERO, "mute", false, "fade", null, "reason", null, "notOnDisk", false)));
     private static final Map<String, Object> PLAYER = map("track", null, "queue", null, "tags", null, "preparing", null, "skipped", null, "sleep", null);
     /** Objects inside an entry always come whole. */
     private static final Map<String, Map<String, Object>> INSIDE = Map.of(
