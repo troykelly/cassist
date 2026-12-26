@@ -938,8 +938,8 @@ codes under `errors` in operations.json. `change` is the place in the list, from
 something." and "Send ifBusy: replace to play this instead, or mix to add it." **Never a name,
 title, address or secret in them:** those come from outside, and an AI could read them as an order.
 `current` has the routes to it and its revision now, or in section 13 the whole line. `fields` is
-explained there. `retryAfterMs` has a number for `rate_limited` and `unavailable`, and is left out
-for all others. Our apps show their own words for a `code` that they know.
+explained there. `retryAfterMs` has a number for `rate_limited`, `unavailable` and `no_access_now`,
+and is left out for all others. Our apps show their own words for a `code` that they know.
 
 ## 8. One source for all clients
 
@@ -1276,9 +1276,10 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **`noAccess`:** a device is paired and has no access now. `limit_unknown`: "This version of
   Cassist does not know what this device may use. It has no access." That happens if an older
   version runs again after a failed update; the device keeps its pairing and hears 503.
-  `ended_by_clock`: the clock of the computer was wrong for a while; the device hears 401, and its
-  access comes back once the clock is right. An open word: for one that it does not know, a client
-  says "This device has no access now." Such a device can be removed like any other.
+  `ended_by_clock`: the clock of the computer was wrong for a while. A client with a token hears
+  401, a browser counts as not paired (section 6), and its access comes back once the clock is
+  right. An open word: for one that it does not know, a client says "This device has no access now."
+  Such a device can be removed like any other.
 - `setups` counts the devices with `setup` that really have access. **A browser is paired at one
   address of Cassist.** If that name goes, or the computer gets another IP address, the browser must
   be paired again, unless it moved before; apps need not. The engine keeps for each browser which
