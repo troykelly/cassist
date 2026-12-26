@@ -112,11 +112,13 @@ These minimum product cases do not replace normative requirements:
   that is implemented. On 26 December 2026 it is 1.0.0-rc2, not final: follow its changes
   until then. As a server, all roles that it demands: player, source, controller,
   metadata, artwork, visualizer and color; both ways to connect, both cipher suites and
-  all three ways to pair. Find clients and be found by mDNS. Test with its
-  [conformance tools](https://github.com/Sendspin/conformance) and, for each direction,
-  with an implementation that shares no code with ours. Measure the sync with other
-  kinds of outputs too, not only between Sendspin players. Passing those tools is no
-  certification.
+  all three ways to pair. As a client, player and source, one way to connect at a time,
+  and at least pairing by PSK. Find clients and be found by mDNS. Test each of these
+  roles, as server and as client, with an implementation that shares no code with ours.
+  The [conformance tools](https://github.com/Sendspin/conformance) help, but on that day
+  they do not cover source, visualizer and color, and their check of clients is for rc1.
+  Passing them is no certification. Measure the sync with other kinds of outputs too, not
+  only between Sendspin players.
 - **OSC:** [OSC 1.0](https://opensoundcontrol.stanford.edu/spec-1_0.html) messages
   and bundles with time tags, and a documented address space. It has no sign-in, so
   it is off until a person turns it on for one interface.

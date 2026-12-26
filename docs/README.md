@@ -169,7 +169,7 @@ cost](architecture.md#reliability-and-cost-gate).
 - Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
   Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
 - Require live **input and output** for Google Cast and every MVP protocol of the
-  [list](#binding-scope). All [direction gates](broadcast-mvp.md) and those of
+  [list](#binding-scope), and Sendspin. All [direction gates](broadcast-mvp.md) and those of
   [discovery](broadcast-mvp.md#discovery) are Audio MVP blockers. Generic multicast,
   a compatible subset or one working direction cannot pass another gate. These
   requirements do not imply support or certification.
