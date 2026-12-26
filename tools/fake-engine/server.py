@@ -6,6 +6,7 @@
 """
 import argparse
 import base64
+import copy
 import hashlib
 import json
 import secrets
@@ -20,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+import lines
 import schema
 from model import AGE_MS, API, LISTS, RIGHTS, Delay, Engine, Refused, call
 
@@ -119,8 +121,7 @@ class Watch:
             while rest and (size := size + len(json.dumps(rest[0][2])) + 20) < PART:
                 where, name, one = rest.pop(0)
                 part.setdefault(where, {}).setdefault(name, []).append(one)
-            if 'setupAt' in news:
-                part['setupAt'] = news.pop('setupAt')
+            part.update({name: news.pop(name) for name in ('setupAt', 'offersWaiting', 'settingsKept') if name in news})
             if rest:
                 part['more'] = True
             yield part
@@ -140,7 +141,7 @@ class Watch:
             head = {'at': engine.at(self.lists)}
             if self.sequence < 0:
                 news = engine.whole_since(self.count, self.lists)
-                news.setdefault('setupAt', engine.setup_at())
+                news = {**news, **engine.beside()}
                 if self.resumed:
                     head.update({'from': self.began, 'resumed': True})
             else:
@@ -185,6 +186,7 @@ class Watch:
         """Confirms everything up to this sequence."""
         with self.engine.lock:
             if type(sequence) is int:
+                self.behind = self.behind or self.full() and self.count != self.engine.count  # Before the other thread has seen it.
                 self.unread = [one for one in self.unread if one[0] > sequence]
                 self.engine.lock.notify_all()
 
@@ -265,6 +267,12 @@ class Stream(Watch):
         with self.engine.lock:
             self.ending = self.ending or code
             self.engine.lock.notify_all()
+
+
+def silences(operation, body):
+    """Whether something in this request is a Stop or a Pause. Its form may still be wrong."""
+    changes = body.get('changes') if operation == 'apply' else [body] if operation == 'transport' else []
+    return isinstance(changes, list) and any(isinstance(one, dict) and one.get('action') in ('stop', 'pause') for one in changes)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -447,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
     def forget(self, client):
         if client:
             with self.engine.lock:
-                self.server.leaving |= {key for key, one in self.server.sessions.items() if one == client}
+                self.server.leaving |= {key: one for key, one in self.server.sessions.items() if one == client}
                 self.server.sessions = {key: one for key, one in self.server.sessions.items() if one != client}
                 self.server.end_streams('removed', client)
             self.save()
@@ -506,12 +514,21 @@ class Handler(BaseHTTPRequestHandler):
             if self.browser() != client:
                 self.trusted = False
                 return self.error('not_paired')  # Removed a moment ago.
+            done = self.engine.requests.get((client, what.get('requestId')), (0, 0, None))[2] is not None  # Not one that somebody has only asked about.
+            old = what.get('engineInstance') not in (None, self.engine.instance)
+            fresh = not what.get('ask') and not what.get('check') and not done and not old
+            stops = fresh and silences(operation, what)
             self.engine.tick()
             before = self.engine.count
             stream = next((one for one in self.server.streams() if one.client == client and one.id == body.get('stream')), None)
             # One that has ended cannot say how long this was under way, so it counts as too old.
-            late = stream.delay.of(body['sentMs']) if stream else AGE_MS + 1 if 'stream' in body else 0
+            silent = not stream and time.monotonic() - self.server.stopped.get(client, -AGE_MS) < AGE_MS / 1000  # A Stop without a stream may have overtaken this.
+            late = stream.delay.of(body['sentMs']) if stream else AGE_MS + 1 if 'stream' in body or silent and not what.get('check') else 0
             good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'), late, (stream.id, body['sentMs']) if stream else None)
+            if stops and good and 'stream' not in body:
+                self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
+            if stops and good:
+                self.server.stopped[client] = time.monotonic()
             change = {'change': self.engine.count - self.engine.start} if self.engine.count != before or good and answer.get('repeated') else {}
         self.reply(200, {'body': answer, **change}) if good else self.problem(answer)
 
@@ -529,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == '/fake/restart':
                 self.engine.restart()
+                self.server.sessions |= self.server.leaving  # What was not saved is as before.
+                self.server.leaving.clear()
                 self.server.code, self.server.repeats = None, {}  # They live only in the engine that runs.
                 self.server.disconnect()
             elif self.path == '/fake/fail':
@@ -563,6 +582,33 @@ class Handler(BaseHTTPRequestHandler):
                 if body['what'] not in ('request', 'answer') or type(times) is not int or not 0 <= times <= 100:
                     return self.error('invalid_request')
                 self.server.lose = [body['what']] * times
+            elif self.path == '/fake/search':
+                if type(body.get('slow', 0)) is not int or not 0 <= body.get('slow', 0) <= 60:
+                    return self.error('invalid_request')
+                self.engine.search_slow, self.engine.search_many = body.get('slow', 0), body.get('many', False) is True
+            elif self.path == '/fake/sleep':
+                self.engine.sleeps = body['works'] is True
+                self.engine.tick()
+            elif self.path == '/fake/found':
+                with self.engine.lock:
+                    self.engine.offers = copy.deepcopy(lines.OFFERS) if body['works'] is True else {}
+                    if body['works'] is True and body.get('moved') is True:
+                        del self.engine.offers['of-4']
+                        self.engine.offers['of-6'] = copy.deepcopy(lines.MOVED)
+                    self.engine._new_setup()
+            elif self.path == '/fake/settings':
+                if body['kept'] is not None and schema.problem({'$ref': '#/defs/word'}, body['kept'], API['defs']):
+                    return self.error('invalid_request')
+                with self.engine.lock:
+                    self.engine.kept, self.engine.secrets_work = body['kept'], body.get('secrets', True) is True
+                    self.engine._new_setup()
+            elif self.path == '/fake/notice':
+                note = {'id': secrets.token_hex(16), 'time': int(time.time() * 1000), **{key: body[key] for key in ('kind', 'cause', 'from', 'to') if key in body}}
+                if schema.problem(API['operations']['notices']['answer'], {'notices': [note]}, API['defs']):
+                    return self.error('invalid_request')
+                with self.engine.lock:
+                    self.engine.notes.append(note)
+                    self.engine._new_setup()
             elif self.path == '/fake/pretend':
                 self.engine.pretend(**body)
             else:
@@ -653,6 +699,9 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     body = message.get('body')
                     stop = message['op'] == 'router.transport' and isinstance(body, dict) and body.get('action') == 'stop'
+                    if message['op'] == 'router.search':  # It has a place of its own; a newer one ends it.
+                        threading.Thread(target=work, args=({**message, 'body': body}, late), daemon=True).start()
+                        continue
                     if len(open_ones) >= (5 if stop else 4):
                         socket.send({'type': 'error', 'id': id, 'error': Refused('rate_limited').answer()})
                         continue
@@ -715,7 +764,7 @@ def serve(engine=None, port=0, page=None, origins=(), pairing=False, certificate
     server.engine, server.page, server.origins = engine or Engine(), page and Path(page).resolve(), set(origins)
     server.sockets, server.watches, server.sessions, server.tls = set(), set(), {}, bool(certificate)
     server.pairing, server.code, server.cookie = pairing, None, '__Host-cassist' if certificate else 'cassist'
-    server.leaving, server.disk = set(), True
+    server.leaving, server.disk, server.stopped = {}, True, {}
     server.repeats, server.times, server.names, server.lose, server.alive = {}, {}, {}, [], 15
     if certificate:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
