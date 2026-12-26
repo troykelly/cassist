@@ -32,7 +32,7 @@ import java.util.function.Supplier;
 final class Follow implements RouterConnection.Connector {
     /** New addresses in any ten minutes. */
     static final int MOST = 4;
-    private static final long SOON = seconds(15), LONG = seconds(600), PAUSE = seconds(2), PERSON = seconds(60);
+    private static final long SOON = seconds(15), LONG = seconds(600), PROVEN = seconds(1200), PAUSE = seconds(2), PERSON = seconds(60);
 
     /** What is known of a new address that was tried. */
     private static final class Tried {
@@ -64,8 +64,8 @@ final class Follow implements RouterConnection.Connector {
     private final Map<LocalOrigin, Long> asked = new HashMap<>();
     private Object listening;
     private boolean busy;
-    /** Somewhere the right key asked to wait until then, so it is there. */
-    private Long provenUntil;
+    /** Where the right key asked to wait, and when. It counts until the next answer there, and not for ever. */
+    private final Map<LocalOrigin, Long> proven = new HashMap<>();
     private Long quietUntil, person;
     private Round round;
 
@@ -232,7 +232,7 @@ final class Follow implements RouterConnection.Connector {
         private void attempt(LocalOrigin place, Supplier<DirectLocalSession.Binding> way, Where where, Consumer<NotConnected> failed) {
             RouterLink.Opening opening;
             try { opening = lines.apply(place, way).open(reader, events); }
-            catch (RuntimeException broken) { failed(where, failed, new NotConnected(Refusal.UNAVAILABLE, 0)); return; }
+            catch (RuntimeException broken) { failed(place, where, failed, new NotConnected(Refusal.UNAVAILABLE, 0)); return; }
             current = opening.cancel();
             opening.link().whenComplete((link, error) -> {
                 if (over) { // cancel() came first, so nothing is saved. Who asked closes it, because a phone has one connection.
@@ -240,7 +240,7 @@ final class Follow implements RouterConnection.Connector {
                 } else if (link != null) works(place, where, link);
                 else {
                     var cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
-                    failed(where, failed, cause instanceof NotConnected refused ? refused : new NotConnected(Refusal.UNAVAILABLE, 0));
+                    failed(place, where, failed, cause instanceof NotConnected refused ? refused : new NotConnected(Refusal.UNAVAILABLE, 0));
                 }
             });
         }
@@ -251,7 +251,7 @@ final class Follow implements RouterConnection.Connector {
             quietUntil = null;
             asked.clear();
             noAccess = null;
-            provenUntil = null;
+            proven.clear();
             if (where == Where.NEW) followed = place;
             boolean now = where != Where.TRUSTED;
             if (where == Where.NEW || now != moved) save.accept(place);
@@ -260,12 +260,10 @@ final class Follow implements RouterConnection.Connector {
             result.complete(link);
         }
 
-        private void failed(Where where, Consumer<NotConnected> then, NotConnected refused) {
+        private void failed(LocalOrigin place, Where where, Consumer<NotConnected> then, NotConnected refused) {
             if (refused.refusal != Refusal.UNAVAILABLE) said.put(where, refused.refusal);
-            if (busy(refused)) {
-                long until = now() + waits(refused);
-                if (provenUntil == null || until - provenUntil > 0) provenUntil = until;
-            }
+            if (busy(refused)) proven.put(place, now());
+            else if (refused.refusal != Refusal.UNAVAILABLE) proven.remove(place); // Silence is no answer.
             if (refused.noAccess != null) {
                 noAccess = refused.noAccess;
                 noAccessUntil = now() + waits(refused);
@@ -282,7 +280,8 @@ final class Follow implements RouterConnection.Connector {
         private void end() {
             over = true;
             boolean gone = said.get(Where.TRUSTED) == Refusal.UNAUTHORIZED && said.get(Where.FOLLOWED) == Refusal.UNAUTHORIZED;
-            boolean wrong = said.get(moved ? Where.FOLLOWED : Where.TRUSTED) == Refusal.NOT_CONFIRMED && (provenUntil == null || now() - provenUntil >= 0) && !(deaf && listening != null);
+            proven.values().removeIf(at -> now() - at >= PROVEN);
+            boolean wrong = said.get(moved ? Where.FOLLOWED : Where.TRUSTED) == Refusal.NOT_CONFIRMED && proven.isEmpty() && !(deaf && listening != null);
             // What any other device says of itself is no news for the person.
             var why = said.containsValue(Refusal.UNAUTHORIZED) ? Refusal.UNAUTHORIZED : said.containsValue(Refusal.UPDATE_NEEDED) ? Refusal.UPDATE_NEEDED
                     : wrong ? Refusal.NOT_CONFIRMED : Refusal.UNAVAILABLE;

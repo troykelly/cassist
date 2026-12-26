@@ -369,6 +369,25 @@ public final class FollowTest {
         assertEquals(Refusal.UPDATE_NEEDED, round().refusal);
     }
 
+    @Test public void aBusyAnswerDoesNotHideAChangeForEver() {
+        var next = place("192.168.77.40");
+        for (boolean silent : new boolean[]{true, false}) {
+            follow = follow(HOME, next, false);
+            ears.heard = null;
+            network.put(HOME, () -> says(Refusal.NOT_CONFIRMED));
+            network.put(next, () -> busy(30));
+            round();
+            now += 40_000_000_000L;
+            network.put(next, () -> says(silent ? Refusal.UNAVAILABLE : Refusal.NOT_CONFIRMED));
+            assertEquals("only an answer ends it early", silent ? Refusal.UNAVAILABLE : Refusal.NOT_CONFIRMED, round().refusal);
+            if (!silent) continue;
+            now += 1_159_000_000_000L;
+            assertEquals("just under 20 minutes", Refusal.UNAVAILABLE, round().refusal);
+            now += 1_000_000_000L;
+            assertEquals(Refusal.NOT_CONFIRMED, round().refusal);
+        }
+    }
+
     @Test public void whereItWorkedLastIsStored() {
         var next = place("192.168.77.40");
         follow = follow(HOME, next, true);
