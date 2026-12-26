@@ -34,8 +34,8 @@ class Rules(unittest.TestCase):
         self.now = 1000.0
         self.engine = Engine(clock=lambda: self.now)
 
-    def ask(self, operation, body, client='client-1', late=0):
-        good, answer = call(self.engine, operation, body, client, late=late)
+    def ask(self, operation, body, client='client-1', late=0, line=None):
+        good, answer = call(self.engine, operation, body, client, late=late, line=line)
         part = API['operations'][operation]['answer'] if good else {'$ref': '#/defs/error'}
         self.assertIsNone(schema.problem(part, answer, API['defs']))
         return answer
@@ -152,11 +152,13 @@ class Rules(unittest.TestCase):
                 self.now = begin + at
                 result.append(round(delay.of(int(sent * 1000)) / 1000, 1))
             return result
-        self.assertEqual(delays((0.1, 0), (10.1, 10), (20.1, 15), (21.9, 20), (30.1, 30)), [0, 0, 5, 0, 0])
-        self.assertEqual(delays((5.1, 0), (6.1, 6), (15.1, 10)), [0, 0, 5])  # The first one had been under way for long.
+        self.assertEqual(delays((0.1, 0), (10.1, 10), (20.1, 15), (21.9, 20), (30.1, 30)), [0, 0, 5.1, 0, 0])
+        self.assertEqual(delays((5.1, 0), (6.1, 6), (15.1, 10)), [5.1, 0, 5.1])  # Also the first one shows that it was stuck.
+        self.assertEqual(delays((5, 0), (5, 0.1)), [5, 4.9])
+        self.assertEqual(delays((10, 900), (20, 20), (30, 25)), [0, 0, 5])  # A false number spoils nothing.
         self.assertEqual(delays((0.1, 0), (100_020, 100_000), (100_030, 100_009)), [0, 0, 0])  # A clock that runs 0.02 % slower is no delay.
-        self.assertEqual(delays((0.1, 0), (100_025, 100_000)), [0, 4.9])  # After a day of silence it is only guessed.
-        self.assertEqual(delays((0.1, 0), (3600.1, 0.5), (3601.1, 1.5)), [0, 3598.8, 3598.8])  # A clock that slept: in doubt old.
+        self.assertEqual(delays((0.1, 0), (100_025, 100_000)), [0, 5.0])  # After a day of silence it is only guessed.
+        self.assertEqual(delays((0.1, 0), (3600.1, 0.5), (3601.1, 1.5)), [0, 3598.9, 3598.9])  # A clock that slept: in doubt old.
         delay = Delay(clock=lambda: self.now)
         for number in range(500):
             self.now += 1
@@ -298,6 +300,38 @@ class Rules(unittest.TestCase):
         self.assertEqual((self.heard('out-kitchen'), self.state()['inputs']['in-1']['state']), (['in-1'], 'playing'))
 
     def test_a_question_that_was_overtaken_lowers_nothing(self):
+        for age, ask, code in ((5000, True, 'not_received'), (2000, True, 'not_received'), (4000, None, 'cancelled'), (5000, None, 'cancelled')):
+            self.assertEqual(self.apply(play(), **{**self.old('r0'), 'ageMs': age, **({'ask': True} if ask else {})})['code'], code)
+
+    def test_in_one_connection_the_order_of_sending_counts(self):
+        self.apply(play('out-living'))
+        player, = [id for id, one in self.state()['inputs'].items() if one['player']]
+        self.now += 100
+        self.ask('transport', {'output': 'out-living', 'action': 'pause'}, line=('a', 100_000))
+        self.now += 0.7
+        self.assertNotIn('code', self.ask('transport', {'input': player, 'action': 'resume'}, late=2079, line=('a', 100_500)))
+        self.ask('transport', {'output': 'out-living', 'action': 'stop'}, line=('a', 200_000))
+        self.assertEqual(self.ask('transport', {'input': player, 'action': 'play'}, line=('a', 199_900))['code'], 'newer_command')
+        self.assertNotIn('code', self.ask('transport', {'input': player, 'action': 'play'}, line=('b', 10)))
+
+    def test_in_one_connection_a_wish_that_waited_is_older_than_it_was_sent(self):
+        self.apply(play())
+        self.now += 100
+        self.ask('transport', {'input': 'in-1', 'action': 'stop'}, line=('a', 100_000))
+        old = {'requestId': 'r1', 'engineInstance': self.engine.instance}
+        self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'play', **old, 'ageMs': 3000}, line=('a', 101_000))['code'], 'newer_command')  # Wished at 98.
+        self.assertNotIn('code', self.ask('transport', {'input': 'in-1', 'action': 'play', **old, 'requestId': 'r2', 'ageMs': 500}, line=('a', 101_000)))
+
+    def test_what_was_stuck_too_long_is_not_done_also_without_an_id(self):
+        self.apply(play())
+        self.ask('transport', {'input': 'in-1', 'action': 'stop'})
+        self.now += 100
+        for operation, body in (('output', {'id': 'out-kitchen', 'percent': 90}), ('transport', {'input': 'in-1', 'action': 'play'})):
+            self.assertEqual(self.ask(operation, body, late=11_000)['code'], 'not_received')
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 3}, late=11_000))
+        self.assertNotIn('code', self.apply(play(), check=True))
+
+    def test_a_greater_age_than_the_question_is_a_new_try(self):
         for age, ask, code in ((5000, True, 'not_received'), (2000, True, 'not_received'), (4000, None, 'cancelled'), (5000, None, 'cancelled')):
             self.assertEqual(self.apply(play(), **{**self.old('r1'), 'ageMs': age, **({'ask': True} if ask else {})})['code'], code)
         self.assertNotIn('code', self.apply(play(), **{**self.old('r1'), 'ageMs': 5001}))
@@ -1447,17 +1481,37 @@ class Wire(unittest.TestCase):
 
     def test_a_page_whose_request_was_stuck(self):
         self.begin_page()
-        self.line(stream := self.stream('a'))
+        first = self.line(stream := self.stream('a'))['stream']
         self.server.streams()[0].delay.greeted -= 60  # A minute ago.
         self.ask('apply', changes=[play()])
         self.ask('transport', output='out-kitchen', action='pause')
-        ids = {'requestId': 'r1', 'engineInstance': self.server.engine.instance}
-        body = {'output': 'out-kitchen', 'percent': 90, 'id': 'out-kitchen', **ids}
-        del body['output']
-        self.assertEqual(self.send('request', {'op': 'router.output', 'tab': 'a', 'sentMs': 60_000, 'body': {**body, 'percent': 5}})[0].status, 200)
-        self.assertEqual(self.send('request', {'op': 'router.output', 'tab': 'a', 'sentMs': 55_000, 'body': {**body, 'requestId': 'r2'}})[1], 'newer_command')
-        self.assertEqual(self.send('request', {'op': 'router.output', 'tab': 'a', 'sentMs': 60_000, 'body': {**body, 'requestId': 'r3'}})[0].status, 200)
+
+        def turn(percent, sent, line=first):
+            response, answer = self.send('request', {'op': 'router.output', 'stream': line, 'sentMs': sent, 'body': {'id': 'out-kitchen', 'percent': percent}})
+            return response.status if response.status == 200 else answer
+        self.assertEqual(turn(5, 60_000), 200)
+        self.assertEqual(turn(90, 55_000), 'newer_command')
+        self.assertEqual(turn(90, 60_100), 200)
+        self.assertEqual(turn(95, 60_050), 'newer_command')  # Overtaken in the browser: no delay, but sent before.
+        second = self.line(self.stream('a'))['stream']  # The line broke, and the same tab has a new stream.
+        self.assertNotEqual(first, second)
+        self.assertEqual(turn(95, 60_200), 'not_received')
+        self.assertEqual(turn(3, 60_200), 200)  # What makes it quieter is always done.
+        self.assertEqual(turn(40, 10, second), 200)
+        self.assertEqual(self.send('request', {'op': 'router.state', 'stream': first, 'sentMs': 1, 'body': {}})[0].status, 200)
         stream.close()
+
+    def test_the_stream_of_another_browser_says_nothing(self):
+        self.begin_page(pairing=True)
+        self.pair()
+        other = self.line(self.stream('a'))['stream']
+        self.page = {**self.page}
+        del self.page['Cookie']
+        self.pair()
+        mine = self.line(self.stream('b'))['stream']
+        louder = lambda line: self.send('request', {'op': 'router.output', 'stream': line, 'sentMs': 1, 'body': {'id': 'out-kitchen', 'percent': 90}})
+        self.assertEqual(louder(other)[1], 'not_received')
+        self.assertEqual(louder(mine)[0].status, 200)
 
     def test_pairing_again_ends_the_old_pairing(self):
         self.begin_page(pairing=True)

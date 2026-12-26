@@ -117,12 +117,13 @@ class Delay:
     """How much longer than usual the messages of one connection were under way. `sentMs` counts from the greeting, by the clock of the client."""
 
     def __init__(self, clock=time.monotonic):
-        self.clock, self.greeted, self.seen = clock, clock(), []
+        self.clock, self.greeted = clock, clock()
+        self.seen = [(0, 0)]  # The client counts from when the greeting reached it, so even the first message shows a delay.
 
     def of(self, sent):
-        """In milliseconds; what is within two seconds is none."""
+        """In milliseconds. Up to two seconds are none; more counts whole."""
         now = (self.clock() - self.greeted) * 1000
-        difference = now - sent
+        difference = max(now - sent, now * -0.0002)  # Nothing is there before it was sent: a false number spoils nothing.
         # Two clocks never run alike, so an old least difference proves less and less. Only what can still be the least is kept.
         self.seen = [(when, one) for when, one in self.seen if one < difference] + [(now, difference)]
         least = min(one + (now - when) * 0.0002 for when, one in self.seen)
@@ -612,8 +613,9 @@ class Engine:
 
     # Changing
 
-    def write(self, operation, body, client='client-1', name='Synthetic client', late=0):
-        """apply, transport and output, with the rules for a requestId. `late`: so many milliseconds longer under way than usual."""
+    def write(self, operation, body, client='client-1', name='Synthetic client', late=0, line=None):
+        """apply, transport and output, with the rules for a requestId. `late`: so many milliseconds longer under way than usual.
+        `line`: over which connection or stream it came, and when it was sent there."""
         with self.lock:
             self.tick()
             for key in [key for key, (when, *_) in self.requests.items() if self.clock() - when > KEEP_SECONDS]:
@@ -627,6 +629,7 @@ class Engine:
             ask, keep = asked['ask'] or age > AGE_MS and any(kind != 'quiet' for kind, _ in wishes), asked['requestId'] and not body.get('check')
             content, now = json.dumps([operation, body], sort_keys=True), self.clock()
             wished = now - age / 1000
+            line = line and (line[0], line[1] - told)
             if keep:
                 if asked['engineInstance'] != self.instance:
                     raise Refused('outcome_unknown')
@@ -645,15 +648,21 @@ class Engine:
                 if ask:
                     self.requests[key] = now, content, None, max(told, self.requests[key][3] if key in self.requests else 0)
                     raise Refused('not_received')
+            elif ask and not body.get('check'):
+                raise Refused('not_received')  # Too old, and nobody can ask what became of it.
             try:
-                if age and any(when > wished - (WAY_SECONDS if kind == 'loud' and who != client else 0)
-                               for kind, things in wishes if kind != 'quiet' for thing in things for who, when in self.last.get(thing, {}).items()):
+                if any(there[1] > line[1] if line and there and there[0] == line[0]  # In one connection the order of sending counts, exactly.
+                       else age and when > wished - (WAY_SECONDS if kind == 'loud' and who != client else 0)
+                       for kind, things in wishes if kind != 'quiet' for thing in things for who, (when, there) in self.last.get(thing, {}).items()):
                     raise Refused('newer_command')
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
                     for thing in {thing for _, things in wishes for thing in things}:
                         mine = self.last.setdefault(thing, {})
-                        mine[client] = max(wished, mine.get(client, wished))  # They can arrive in another order.
+                        when, there = mine.get(client, (wished, None))
+                        # They can arrive in another order.
+                        if line[1] >= there[1] if line and there and there[0] == line[0] else wished >= when:
+                            mine[client] = wished, line
             except Refused as refused:
                 answer = refused
             if keep:
@@ -1359,7 +1368,7 @@ class Batch:
         return one['id']
 
 
-def call(engine, operation, body, client='client-1', name='Synthetic client', late=0):
+def call(engine, operation, body, client='client-1', name='Synthetic client', late=0, line=None):
     """Checks the request as the engine must, and answers (True, answer) or (False, error)."""
     try:
         if engine.fail:
@@ -1371,7 +1380,7 @@ def call(engine, operation, body, client='client-1', name='Synthetic client', la
         if fault := schema.problem(API['operations'][operation]['request'], body, API['defs']):
             raise Refused(fault[0], fault[1] or None)
         if operation in ('apply', 'transport', 'output'):
-            return True, engine.write(operation, body, client, name, late)
+            return True, engine.write(operation, body, client, name, late, line)
         if operation in ('addresses', 'allow_address', 'remove_address'):
             with engine.lock:
                 return True, getattr(engine, 'addresses_' if operation == 'addresses' else operation)(body, client, name)

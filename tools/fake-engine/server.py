@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import schema
-from model import API, LISTS, RIGHTS, Delay, Engine, Refused, call
+from model import AGE_MS, API, LISTS, RIGHTS, Delay, Engine, Refused, call
 
 PROTOCOL = 'cassist.app.v1'
 LIMIT, PART = 8 * 1024, 16 * 1024
@@ -204,7 +204,7 @@ class Stream(Watch):
     def __init__(self, handler, client, body):
         super().__init__(handler.engine, handler, None, body)
         self.server, self.connection, self.client, self.tab = handler.server, handler.connection, client, body['tab']
-        self.delay = Delay()
+        self.id, self.delay = secrets.token_urlsafe(16), Delay()
         self.started, self.reached, self.ending, self.silent = time.monotonic(), 0, None, False
 
     def next(self):
@@ -218,7 +218,7 @@ class Stream(Watch):
             return None
         if not news.get('more'):
             self.reached = self.count - self.engine.start
-        return {'type': 'watch' if first else 'watchEvent', **news, 'change': self.reached, **({'aliveSeconds': self.server.alive} if first else {})}
+        return {'type': 'watch' if first else 'watchEvent', **news, 'change': self.reached, **({'stream': self.id, 'aliveSeconds': self.server.alive} if first else {})}
 
     def left(self):
         """Nothing may come after `watch`, so whatever can be read there means that the page has gone."""
@@ -508,9 +508,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error('not_paired')  # Removed a moment ago.
             self.engine.tick()
             before = self.engine.count
-            stream = next((one for one in self.server.streams() if one.client == client and one.tab == body.get('tab')), None)
-            late = stream.delay.of(body['sentMs']) if stream else 0
-            good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'), late)
+            stream = next((one for one in self.server.streams() if one.client == client and one.id == body.get('stream')), None)
+            # One that has ended cannot say how long this was under way, so it counts as too old.
+            late = stream.delay.of(body['sentMs']) if stream else AGE_MS + 1 if 'stream' in body else 0
+            good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'), late, (stream.id, body['sentMs']) if stream else None)
             change = {'change': self.engine.count - self.engine.start} if self.engine.count != before or good and answer.get('repeated') else {}
         self.reply(200, {'body': answer, **change}) if good else self.problem(answer)
 
@@ -601,11 +602,12 @@ class Handler(BaseHTTPRequestHandler):
         socket.send({'type': 'hello', 'version': 1, 'engineInstance': self.engine.instance, 'connectionId': secrets.token_urlsafe(16), 'binding': 'direct_tls', 'maxInFlight': 4})
         self.server.sockets.add(socket)
 
-        delay = Delay()
+        delay, line = Delay(), secrets.token_urlsafe(16)
 
         def work(message, late):
             with self.engine.lock:  # Answers and events come in the order of the changes.
-                good, answer = call(self.engine, message['op'].removeprefix('router.') if message['op'].startswith('router.') else '', message['body'], client, late=late)
+                good, answer = call(self.engine, message['op'].removeprefix('router.') if message['op'].startswith('router.') else '', message['body'], client, late=late,
+                                    line=(line, message['sentMs']) if 'sentMs' in message else None)
                 open_ones.discard(message['id'])
                 try:
                     socket.send({'type': 'result', 'id': message['id'], 'body': answer} if good else {'type': 'error', 'id': message['id'], 'error': answer})
