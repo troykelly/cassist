@@ -1835,6 +1835,15 @@ class Wire(unittest.TestCase):
         self.assertEqual(send('play', stream=new, sentMs=1)[0].status, 200)
         self.assertEqual(send('stop', stream=new, sentMs=2)[0].status, 200)
         self.assertEqual(len(self.server.streams()), 1)
+        engine = {'engineInstance': self.server.engine.instance}
+        for more in ({'requestId': 'r1', **engine, 'ask': True}, {'requestId': 'r2', **engine}):
+            self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', **more}})
+            self.assertEqual(len(self.server.streams()), 1 if 'ask' in more else 0)  # Whoever only asks ends nothing.
+        self.line(self.stream('a'))
+        self.assertTrue(self.send('request', {'op': 'router.transport', 'body': {'input': 'in-1', 'action': 'stop', 'requestId': 'r2', **engine}})[1]['body']['repeated'])
+        self.assertEqual(len(self.server.streams()), 1)  # Nor does a repeated one.
+        self.send('request', {'op': 'router.apply', 'body': {'changes': [{'kind': 'transport', 'input': 'in-1', 'action': 'stop'}]}})
+        self.assertEqual(len(self.server.streams()), 0)
 
     def test_the_stream_of_another_browser_says_nothing(self):
         self.begin_page(pairing=True)

@@ -508,7 +508,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.browser() != client:
                 self.trusted = False
                 return self.error('not_paired')  # Removed a moment ago.
-            if stop and 'stream' not in body:
+            stops = stop or operation == 'apply' and any(one.get('action') == 'stop' for one in what.get('changes', []) if isinstance(one, dict)) if isinstance(what.get('changes', []), list) else stop
+            if stops and 'stream' not in body and not what.get('ask') and not what.get('check') and (client, what.get('requestId')) not in self.engine.requests:
                 self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
             self.engine.tick()
             before = self.engine.count
