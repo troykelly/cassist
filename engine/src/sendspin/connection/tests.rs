@@ -320,6 +320,17 @@ fn a_pairing_that_was_refused_changes_nothing() {
     assert_eq!(server.active(), pair);
     assert!(server.start(Stream::Player));
 
+    // The same with a handshake between them: the client goes on pairing by the first one.
+    let mut server = ready();
+    server.activate(pair);
+    server.take(Some(&pending(1))).unwrap();
+    assert!(server.begin_handshake());
+    let answer = FromClient::Handshake(handshake());
+    server.take(Some(&answer)).unwrap();
+    assert!(server.activate(pair));
+    server.take(Some(&refuse(1))).unwrap();
+    assert_eq!(server.active(), pair);
+
     // Any other end is one of a pairing that was taken. And what follows is not touched.
     let mut server = ready();
     server.activate(pair);
