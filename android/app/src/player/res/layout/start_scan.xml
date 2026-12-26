@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Boards 98 and 99. One of the two is gone. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <LinearLayout
+        android:id="@+id/scan_works"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <FrameLayout
+            android:id="@+id/scan_window"
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/camera"
+            android:background="@color/camera">
+
+            <TextureView
+                android:id="@+id/camera"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:importantForAccessibility="no"
+                android:visibility="invisible" />
+
+            <View
+                android:layout_width="@dimen/finder"
+                android:layout_height="@dimen/finder"
+                android:layout_gravity="center"
+                android:background="@drawable/finder" />
+        </FrameLayout>
+
+        <TextView
+            android:id="@+id/scan_hint"
+            style="@style/Body.Strong"
+            android:layout_marginTop="16dp"
+            android:accessibilityLiveRegion="polite"
+            android:text="@string/scan_hint" />
+
+        <TextView
+            style="@style/Body.Small"
+            android:layout_marginTop="8dp"
+            android:text="@string/scan_only" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/scan_refused"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/card_tint"
+            android:orientation="horizontal"
+            android:padding="14dp">
+
+            <ImageView
+                android:id="@+id/scan_sign"
+                android:layout_width="24dp"
+                android:layout_height="24dp"
+                android:layout_marginEnd="12dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_lock"
+                android:tint="@color/ink" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/scan_refused_title"
+                    style="@style/Body.Strong"
+                    android:accessibilityHeading="true"
+                    android:accessibilityLiveRegion="polite" />
+
+                <TextView
+                    android:id="@+id/scan_refused_text"
+                    style="@style/Body"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/scan_again"
+                    style="@style/Pill.Primary"
+                    android:layout_marginTop="10dp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView
+            style="@style/Body"
+            android:layout_marginTop="16dp"
+            android:text="@string/scan_or_paste" />
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/paste"
+        style="@style/Pill"
+        android:layout_marginTop="16dp"
+        android:text="@string/start_paste" />
+
+    <Button
+        android:id="@+id/fresh"
+        style="@style/Pill.Quiet"
+        android:layout_marginTop="16dp"
+        android:text="@string/start_new" />
+</LinearLayout>

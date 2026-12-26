@@ -17,7 +17,7 @@ import java.util.function.Supplier;
 
 /** The one paired player, and what the user is doing. Everything runs on the main thread. */
 final class Home {
-    enum Page { PLAYER, PAIR, BROWSE, OPTIONS, REMOVE, SIMULATION, PRIVACY }
+    enum Page { PLAYER, PAIR, BROWSE, OPTIONS, REMOVE, SIMULATION, PRIVACY, LICENCES }
 
     /** What the user saw last of a folder. */
     private record Level(String id, int row, int offset) { }
@@ -384,6 +384,6 @@ final class Home {
         }
         else if (page == Page.BROWSE && !goingBack && !above.isEmpty() && view() != null && !view().stale() && view().folder() != null)
             open(above.getLast().id(), Move.BACK);
-        else go(page == Page.REMOVE || page == Page.PRIVACY && runtime != null ? Page.OPTIONS : Page.PLAYER);
+        else go(page == Page.REMOVE || (page == Page.PRIVACY || page == Page.LICENCES) && runtime != null ? Page.OPTIONS : Page.PLAYER);
     }
 }

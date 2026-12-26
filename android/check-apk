@@ -13,7 +13,8 @@ if [[ -n ${2-} && ${permissions%%$'\n'*} != "package: $2" ]]; then
 fi
 permissions=${permissions#*$'\n'}
 expected="uses-permission: name='android.permission.INTERNET'
-uses-permission: name='android.permission.ACCESS_NETWORK_STATE'"
+uses-permission: name='android.permission.ACCESS_NETWORK_STATE'
+uses-permission: name='android.permission.CAMERA'"
 if [[ $permissions != "$expected" ]]; then
     printf 'Unexpected permissions:\n%s\n' "$permissions" >&2
     exit 1

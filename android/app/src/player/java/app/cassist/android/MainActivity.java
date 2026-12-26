@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Point;
 import android.os.Build;
@@ -16,8 +17,12 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityManager;
 import android.widget.AdapterView;
+import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -86,7 +91,13 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    @Override public void onRequestPermissionsResult(int request, String[] names, int[] results) {
+        super.onRequestPermissionsResult(request, names, results);
+        home.start().camera(results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED ? Start.Camera.ALLOWED : Start.Camera.REFUSED);
+    }
+
     @Override protected void onStop() {
+        if (screen instanceof StartScreen starting) starting.rest();
         if (screen instanceof PlayingScreen playing) playing.visible(false);
         // A rotation must not cost the connection.
         home.hide(this, isChangingConfigurations());
@@ -154,6 +165,14 @@ public class MainActivity extends Activity {
             screen.primary(R.string.back, home::back);
             return;
         }
+        if (home.page == Home.Page.LICENCES) {
+            var screen = message("licences", R.string.licences_title, R.string.licences_text);
+            if (screen == null) return;
+            findViewById(R.id.reach).setVisibility(View.INVISIBLE);
+            this.<TextView>findViewById(R.id.text).append("\n\n" + licence());
+            screen.primary(R.string.back, home::back);
+            return;
+        }
         if (view == null && home.page == Home.Page.SIMULATION) {
             var screen = message("simulation", R.string.simulation_title, R.string.simulation_text);
             if (screen == null) return;
@@ -176,6 +195,11 @@ public class MainActivity extends Activity {
             }
             default -> player(view);
         }
+    }
+
+    private String licence() {
+        try (var file = getResources().openRawResource(R.raw.apache_2_0)) { return new String(file.readAllBytes(), StandardCharsets.UTF_8); }
+        catch (IOException broken) { throw new UncheckedIOException(broken); }
     }
 
     private void player(PlayerView view) {
@@ -228,7 +252,8 @@ public class MainActivity extends Activity {
                 .primary(R.string.back_to_player, home::back)
                 .other(R.string.pair_again, () -> home.go(Home.Page.PAIR))
                 .other(R.string.remove, () -> home.go(Home.Page.REMOVE))
-                .other(R.string.privacy_title, () -> home.go(Home.Page.PRIVACY));
+                .other(R.string.privacy_title, () -> home.go(Home.Page.PRIVACY))
+                .other(R.string.licences_title, () -> home.go(Home.Page.LICENCES));
     }
 
     /** Null if this very message is shown already. */

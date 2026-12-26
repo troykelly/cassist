@@ -18,6 +18,12 @@ an attempt to pair was not finished. It also stores marks of the last codes you 
 that no code is sent twice. All this is encrypted. Android keeps the key for that. It is
 not part of backups, and it is not copied to a new phone.
 
+## The camera
+
+The app asks for the camera only after you choose “Scan the code”, and uses it only to
+read that code. The pictures stay in the memory of the phone for a moment. They are not
+saved and not sent.
+
 ## What goes to your player
 
 The app sends the one-time code, the key for access, and what you choose: folders, tracks

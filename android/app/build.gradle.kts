@@ -78,22 +78,24 @@ tasks.withType<JavaCompile>().configureEach {
 
 // The unit tests read these files of other components.
 tasks.withType<Test>().configureEach {
-    inputs.files("../../api/app-wire/local-player.examples.json", "../../api/router/examples.json", "../../api/discovery/announcements.json", "../../api/app-wire/found-address.examples.json", "../../custom_components/cassist/tests/upgrade_denial.json")
+    inputs.files("../../api/app-wire/local-player.examples.json", "../../api/router/examples.json", "../../api/discovery/announcements.json", "../../api/app-wire/found-address.examples.json", "../../api/app-wire/follow-address.examples.json", "../../custom_components/cassist/tests/upgrade_denial.json")
         .withPropertyName("sharedExamples").withPathSensitivity(PathSensitivity.NONE)
 }
 
 dependencies {
-    // Tests only. The app itself has no library.
+    // Reads the pairing code in a picture. The app has no other library. Its notices are in values/privacy.xml.
+    implementation("com.google.zxing:core:3.6.0")
+    // Tests only.
     testImplementation("junit:junit:4.13.2")
 }
 
 // The dependency report lists only modules. This also sees a library that is a local file.
-tasks.register("checkNoLibrary") {
+tasks.register("checkLibraries") {
     val build = if (releaseName.isPresent) "release" else "debug"
     val libraries = configurations.named("${build}RuntimeClasspath").map { it.incoming.files }
     inputs.files(libraries)
     doLast {
         val names = inputs.files.map { it.name }
-        check(names.isEmpty()) { "The app must have no library: $names" }
+        check(names == listOf("core-3.6.0.jar")) { "The app may have ZXing core 3.6.0 and no other library: $names" }
     }
 }

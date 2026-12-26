@@ -130,6 +130,15 @@
     <string name="start_how">On a computer or tablet that already uses Cassist, open Cassist’s web page and choose <b>Add a phone</b>. Then scan the code with this phone.</string>
     <string name="start_scan">Scan the code</string>
     <string name="start_paste">Paste the code</string>
+    <string name="scan_hint">Hold the phone in front of the code on the other screen.</string>
+    <string name="scan_only">The app uses the camera only to read the code. It saves no pictures.</string>
+    <string name="scan_wrong">This is not a code for a phone. Choose “Add a phone” on Cassist’s web page, and scan the code shown there.</string>
+    <string name="scan_refused">This app may not use the camera</string>
+    <string name="scan_refused_text">Allow it in the settings of this phone. It is needed only to read the code.</string>
+    <string name="scan_settings">Open settings</string>
+    <string name="scan_broken">The camera does not work now</string>
+    <string name="scan_broken_text">Perhaps another app is using it. Close that app, then try again.</string>
+    <string name="scan_or_paste">Is a browser on this phone paired already? Then choose <b>Copy the code</b> there and paste it here.</string>
     <string name="start_type">Type the address</string>
     <string name="start_new">New to Cassist? Start here</string>
     <string name="start_near">In your network</string>
@@ -199,6 +208,7 @@
     <string name="another_text">You chose %1$s. The code is from %2$s. It was not used.</string>
     <string name="another_named">%1$s, %2$s</string>
     <string name="another_scan">Scan another code</string>
+    <string name="another_code">Use another code</string>
     <string name="another_pair">Pair with %1$s</string>
     <string name="refused_title">This code does not work</string>
     <string name="refused_text">Perhaps it was used already or is too old: a code works once, for 5 minutes. Choose <b>Add a phone</b> again on the web page, then scan or paste the new one.</string>

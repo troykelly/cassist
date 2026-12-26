@@ -1,9 +1,12 @@
 package app.cassist.android;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.SpannableString;
@@ -15,6 +18,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -35,6 +39,9 @@ final class StartScreen {
     private Sheet sheet;
     private Object sheetFor;
     private View tapped;
+    /** Only while the page to scan is seen. */
+    private Eye eye;
+    private String seen;
 
     StartScreen(Activity activity, Home home, boolean secret) {
         this.activity = activity;
@@ -48,8 +55,15 @@ final class StartScreen {
 
     /** The window is going, or another screen comes. */
     void leave() {
+        rest();
         if (sheet != null) sheet.close();
         sheet = null;
+    }
+
+    /** The camera must not run when nobody looks. */
+    void rest() {
+        if (eye != null) eye.close();
+        eye = null;
     }
 
     void show() {
@@ -60,18 +74,22 @@ final class StartScreen {
             case ADDRESS -> error(start.problem() == Start.Problem.ADDRESS ? R.string.address_wrong : 0, R.id.address);
             case PASTE -> error(start.problem() == Start.Problem.CODE ? R.string.paste_wrong : 0, R.id.code);
             case CONFIRM -> confirm();
-            case SCAN, NEW -> { }
+            case SCAN -> scan();
+            case NEW -> { }
         }
         sheet();
     }
 
     private void open() {
+        rest();
+        seen = null;
         shown = start.page();
         rows = null;
         content.removeAllViews();
         LayoutInflater.from(activity).inflate(switch (shown) {
             case SEARCH -> R.layout.start_search;
-            case STEPS, SCAN -> R.layout.start_steps;
+            case STEPS -> R.layout.start_steps;
+            case SCAN -> R.layout.start_scan;
             case ADDRESS -> R.layout.start_address;
             case PASTE -> R.layout.start_paste;
             case CONFIRM -> R.layout.start_confirm;
@@ -80,7 +98,8 @@ final class StartScreen {
         form.scrollTo(0, 0);
         activity.findViewById(R.id.back).setVisibility(home.canGoBack() ? View.VISIBLE : View.GONE);
         String title = switch (shown) {
-            case SEARCH, SCAN -> activity.getString(R.string.app_name);
+            case SEARCH -> activity.getString(R.string.app_name);
+            case SCAN -> activity.getString(R.string.start_scan);
             case STEPS -> activity.getString(R.string.steps_title, start.chosen() == null ? activity.getString(R.string.app_name) : start.chosen().name());
             case ADDRESS -> activity.getString(R.string.address_title);
             case PASTE -> activity.getString(R.string.paste_title);
@@ -92,8 +111,11 @@ final class StartScreen {
         click(R.id.fresh, () -> start.open(Start.Page.NEW));
         click(R.id.paste, () -> start.open(Start.Page.PASTE));
         click(R.id.why, () -> start.why(true));
-        click(R.id.scan, () -> start.open(Start.Page.PASTE)); // Until the camera is there, the page shows no such button.
-        if (activity.findViewById(R.id.scan) != null) activity.findViewById(R.id.scan).setVisibility(View.GONE);
+        click(R.id.scan, () -> start.open(Start.Page.SCAN));
+        if (activity.findViewById(R.id.scan) != null) {
+            visible(R.id.scan, Eye.there(activity));
+            icon(R.id.scan, R.drawable.ic_scan);
+        }
         switch (shown) {
             case SEARCH -> {
                 if (big()) activity.<TextView>findViewById(R.id.brand).setCompoundDrawables(null, null, null, null);
@@ -107,6 +129,7 @@ final class StartScreen {
             case NEW -> {
                 click(R.id.simulation, () -> home.go(Home.Page.SIMULATION));
                 click(R.id.privacy, () -> home.go(Home.Page.PRIVACY));
+                click(R.id.licences, () -> home.go(Home.Page.LICENCES));
             }
             case ADDRESS -> {
                 Texts.show(activity.findViewById(R.id.address_label), words(R.string.address_label));
@@ -126,6 +149,45 @@ final class StartScreen {
             }
             case STEPS, SCAN -> { }
         }
+    }
+
+    private void scan() {
+        var camera = start.camera();
+        boolean allowed = activity.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        if (allowed && (camera == Start.Camera.ASK || camera == Start.Camera.REFUSED)) { start.camera(Start.Camera.ALLOWED); return; }
+        boolean refused = camera == Start.Camera.REFUSED, stands = refused || camera == Start.Camera.BROKEN;
+        visible(R.id.scan_works, !stands);
+        visible(R.id.scan_refused, stands);
+        if (stands) {
+            rest();
+            activity.<ImageView>findViewById(R.id.scan_sign).setImageResource(refused ? R.drawable.ic_lock : R.drawable.ic_info);
+            activity.<TextView>findViewById(R.id.scan_refused_title).setText(refused ? R.string.scan_refused : R.string.scan_broken);
+            activity.<TextView>findViewById(R.id.scan_refused_text).setText(refused ? R.string.scan_refused_text : R.string.scan_broken_text);
+            activity.<Button>findViewById(R.id.scan_again).setText(refused ? R.string.scan_settings : R.string.try_again);
+            click(R.id.scan_again, refused ? this::permissions : () -> start.camera(Start.Camera.ALLOWED));
+            return;
+        }
+        activity.<TextView>findViewById(R.id.scan_hint).setText(start.problem() == Start.Problem.CODE ? R.string.scan_wrong : R.string.scan_hint);
+        // Dark, and not empty, as long as there is nothing to see.
+        activity.findViewById(R.id.camera).setVisibility(camera == Start.Camera.ALLOWED ? View.VISIBLE : View.INVISIBLE);
+        if (camera == Start.Camera.ASK) {
+            start.camera(Start.Camera.ASKED);
+            activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+        } else if (camera == Start.Camera.ALLOWED && eye == null) {
+            eye = new Eye(activity.findViewById(R.id.camera), this::read, () -> start.camera(Start.Camera.BROKEN));
+            eye.open();
+        }
+    }
+
+    /** A code that lies there is seen again and again. */
+    private void read(String text) {
+        if (text.equals(seen)) return;
+        seen = text;
+        start.code(text);
+    }
+
+    private void permissions() {
+        activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", activity.getPackageName(), null)));
     }
 
     private void click(int id, Runnable action) {
@@ -289,7 +351,10 @@ final class StartScreen {
         String host = start.read().origin.uri().toString();
         String its = start.name().equals(start.read().origin.host()) ? host : activity.getString(R.string.another_named, start.name(), host);
         return new Sheet(activity, tapped, words(R.string.another_title), words(R.string.another_text, chosen.name(), its), start::understood)
-                .primary(words(R.string.another_scan), start::understood)
+                .primary(words(Eye.there(activity) ? R.string.another_scan : R.string.another_code), () -> {
+                    start.understood();
+                    if (Eye.there(activity)) start.open(Start.Page.SCAN);
+                })
                 .other(words(R.string.another_pair, start.name()), start::takeAnother).out(words(R.string.cancel));
     }
 

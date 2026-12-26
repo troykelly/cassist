@@ -65,7 +65,7 @@ printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cda
 env -u CASSIST_UPLOAD_PASSWORD -u CASSIST_UPLOAD_KEYSTORE \
     CASSIST_ANDROID_PACKAGE="$package" CASSIST_ANDROID_VERSION_NAME="$version" CASSIST_ANDROID_VERSION_CODE="$code" \
     ./gradlew --no-daemon --console=plain --no-configuration-cache --no-build-cache --project-cache-dir "$out/gradle-state" --dependency-verification=strict \
-    :app:clean :app:checkNoLibrary :app:lintRelease :app:bundleRelease :app:packageReleaseUniversalApk \
+    :app:clean :app:checkLibraries :app:lintRelease :app:bundleRelease :app:packageReleaseUniversalApk \
     < /dev/null >> "$log" 2>&1 || fail 'The build failed. Its log is in the private folder.'
 
 # Google Play makes its APKs from the bundle. This one is made from it in the same way, for a look and for tests.

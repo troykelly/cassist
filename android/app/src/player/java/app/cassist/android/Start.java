@@ -22,6 +22,16 @@ final class Start {
         NEW
     }
 
+    /** What SCAN may do. */
+    enum Camera {
+        /** Nobody has asked for the permission since the page was opened. */
+        ASK,
+        /** Android's own question is on the screen. */
+        ASKED, ALLOWED, REFUSED,
+        /** Allowed, but another app has it, or it is broken. */
+        BROKEN
+    }
+
     enum Problem {
         ADDRESS, CODE,
         /** The code is good, but from another Cassist than the chosen one. {@link #read} is that code. */
@@ -52,6 +62,7 @@ final class Start {
     private PairingCode read;
     private Problem problem;
     private boolean why;
+    private Camera camera = Camera.ASK;
 
     /** <code>pair</code> gets the code, once for each tap. */
     Start(Nearby.Ears ears, Knock knock, PlayerRuntime.Later later, Consumer<PairingCode> pair, Runnable changed) {
@@ -128,6 +139,7 @@ final class Start {
     void open(Page next) {
         if (next == Page.CONFIRM) throw new IllegalArgumentException("Only with a code");
         if (next == Page.ADDRESS || page == Page.SEARCH) chosen = null;
+        if (next == Page.SCAN) camera = Camera.ASK;
         to(next);
     }
 
@@ -157,6 +169,15 @@ final class Start {
         read = code;
         if (chosen == null || chosen.fits(code)) to(Page.CONFIRM);
         else wrong(Problem.ANOTHER);
+    }
+
+    Camera camera() { return camera; }
+
+    /** Also when the person comes back from the settings of the phone. */
+    void camera(Camera next) {
+        if (page != Page.SCAN || next == camera) return;
+        camera = next;
+        changed.run();
     }
 
     /** "Pair with that one" after ANOTHER. */

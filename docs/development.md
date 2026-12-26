@@ -191,7 +191,7 @@ run instrumented tests from that host. Prefer real devices for discovery and
 Cast.
 
 `android/check-app` builds the app, runs lint and the JVM tests, and checks that the
-app has no library, and no permission or component that nobody asked for. It needs JDK 17 or
+app has no library but ZXing core, and no permission or component that nobody asked for. It needs JDK 17 or
 later and `ANDROID_HOME` with platform 36 and build-tools 36.0.0. The Gradle wrapper and
 every file that Gradle downloads must match a recorded SHA-256. The
 [Android app job](../.github/workflows/android-app.yml) runs the same script.

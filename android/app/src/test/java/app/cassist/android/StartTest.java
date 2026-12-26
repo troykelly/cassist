@@ -173,6 +173,23 @@ public final class StartTest {
         assertEquals(Page.STEPS, start.page());
     }
 
+    @Test public void theCameraIsAskedForAnewWhenItsPageIsOpenedAgain() {
+        start.camera(Start.Camera.ALLOWED);
+        assertEquals("only on its page", Start.Camera.ASK, start.camera());
+        start.open(Page.SCAN);
+        start.camera(Start.Camera.ASKED);
+        int before = changes;
+        start.camera(Start.Camera.ASKED);
+        assertEquals("nothing new", before, changes);
+        start.camera(Start.Camera.REFUSED);
+        assertEquals(before + 1, changes);
+        start.back();
+        start.camera(Start.Camera.ALLOWED); // An answer that comes late.
+        assertEquals(Start.Camera.REFUSED, start.camera());
+        start.open(Page.SCAN);
+        assertEquals(Start.Camera.ASK, start.camera());
+    }
+
     @Test public void aTypedAddressMustBeThatOfTheCode() {
         start.visible(true);
         start.open(Page.ADDRESS);

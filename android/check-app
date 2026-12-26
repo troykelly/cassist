@@ -10,7 +10,7 @@ printf '%s  %s\n' 621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cda
     gradle/wrapper/gradle-wrapper.jar | sha256sum -c -
 
 ./gradlew --no-daemon --console=plain --dependency-verification=strict \
-    :app:checkNoLibrary :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
+    :app:checkLibraries :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
 
 ./check-apk app/build/outputs/apk/debug/app-debug.apk example.synthetic.cassist
 # A run without any test must not look like a good one.

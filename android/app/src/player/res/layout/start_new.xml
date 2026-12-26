@@ -207,4 +207,9 @@
         android:id="@+id/privacy"
         style="@style/Pill.Quiet"
         android:text="@string/privacy_title" />
+
+    <Button
+        android:id="@+id/licences"
+        style="@style/Pill.Quiet"
+        android:text="@string/licences_title" />
 </LinearLayout>
