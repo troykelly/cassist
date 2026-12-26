@@ -212,7 +212,7 @@ class Router(unittest.TestCase):
             self.assertFalse(one['request']['additionalProperties'], name)
         # The exact fields: a page never says what it may do or where it goes, and no answer shows a secret beside the ticket.
         asked = {'pair': {'code', 'name', 'retryNonce'}, 'session': set(), 'leave': set(), 'move': {'to'}, 'arrive': {'ticket'},
-                 'watch': {'tab', 'at', 'engineInstance', 'lists', 'takeOver'}, 'request': {'op', 'body', 'tab', 'sentMs'}}
+                 'watch': {'tab', 'at', 'engineInstance', 'lists', 'takeOver'}, 'request': {'op', 'body', 'stream', 'sentMs'}}
         self.assertEqual({name: set(one['request']['properties']) for name, one in browser.items()}, asked)
         told = {'pair': {'paired', 'right'}, 'move': {'url', 'ticket', 'leftMs'}, 'arrive': {'moved'}, 'request': {'body', 'change'}}
         self.assertEqual({name: set(browser[name]['answer']['properties']) for name in told}, told)
@@ -317,7 +317,7 @@ class Router(unittest.TestCase):
             self.assertIn('sentMs', DOC['messages'][name]['properties'])
             self.assertNotIn('sentMs', DOC['messages'][name]['required'])
         stop = {'op': 'router.transport', 'body': {'output': 'o1', 'action': 'stop'}}
-        for more, good in (({}, True), ({'tab': 'a', 'sentMs': 0}, True), ({'tab': 'a'}, False), ({'sentMs': 0}, False), ({'tab': 'a', 'sentMs': -1}, False)):
+        for more, good in (({}, True), ({'stream': 'a', 'sentMs': 0}, True), ({'stream': 'a'}, False), ({'sentMs': 0}, False), ({'stream': 'a', 'sentMs': -1}, False), ({'tab': 'a'}, False)):
             if good:
                 schema(DOC['browser']['request']['request'], {**stop, **more})
             else:

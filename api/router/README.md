@@ -318,8 +318,8 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   - **One place for each book, for the whole home,** also after a restart. `play` begins there;
     after a break of more than a minute, 5 seconds earlier; `resume` goes on exactly. It is the
     place that was heard, not the one that was prepared, and moves only after 3 seconds at a new
-    place, or when it ends after a jump. A crash loses at most about 30 seconds. A book heard to
-    its last 30 seconds begins anew.
+    place, or with a `stop` or `remove` after a jump; without a room the player stays paused there.
+    A crash loses at most about 30 seconds. A book heard to its last 30 seconds begins anew.
   - If somebody listened on in another app of the library, that place counts. The library is told
     nothing.
   - **A far jump** leads more than 1 minute away from the last place where at least 1 minute was
@@ -462,8 +462,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   is wanted in the order in which they were sent,** also if the first has no answer yet: volumes,
   play, stop and routes, also for a room that is reached through a group. So all rooms to 90 and
   then the kitchen to 10 leaves the kitchen at 10. Answers can come in another order, and what is
-  heard can follow later. Over two connections the times of the wishes decide. A `stop` in an
-  `apply` does the same when the list takes effect.
+  heard can follow later. For this the engine compares, within one connection or one stream of a
+  browser, only what the client says: `sentMs` less `ageMs`. Over two connections the times of the
+  wishes decide. A `stop` in an `apply` does the same when the list takes effect.
 
 ## 4. The aim for outputs
 
@@ -690,7 +691,8 @@ the others:
      again, and saves again. Meanwhile `session` answers `{paired: false, leaving: true}` and does
      not delete it; so it does if somebody else removed this browser. Without a cookie, or with one
      that the engine does not know: `changed: false`, `saved`, and any cookie is deleted. `pair`
-     replaces such a cookie, and `arrive` treats it as unknown.
+     replaces such a cookie, and `arrive` treats it as unknown. If the engine starts again before
+     the removal is saved, the browser is paired again, and `session` says so.
 4. **The cookie is accepted only under `/v1/browser/`.** Never at `/v1/app` or under `/v1/router/`.
    A request with both `Cookie` and `Authorization` is refused. **There is no WebSocket for
    browsers:** news comes as an answer that does not end, and everything else goes as ordinary
@@ -844,13 +846,16 @@ above. `messages` in operations.json has the form of each message, and the examp
 - **`sentMs`: how a command that was stuck is noticed.** Each command and each `watchAck` says how
   long after `hello` it was sent, by a clock of the client that only runs forward and also counts
   sleep (`elapsedRealtime` on Android, `CLOCK_BOOTTIME` on Linux). The engine compares that with its
-  own time since it sent `hello`. The least difference that it has seen on this connection is no
-  delay; each one seen counts 0.02 % of its age more, because two clocks never run alike. What is
-  more than 2 seconds above that is the delay, and is added to `ageMs`; a command without a
-  `requestId`, such as a step of a slider, is then treated as if it had that `ageMs`. So after four
-  hours without a message on a connection, only a delay of more than about 5 seconds is noticed; the
-  next message makes it exact again. A client that gets `not_received` for a command that it has
-  just sent opens its connection anew. Programs over HTTP have no greeting and leave it out.
+  own time since it sent `hello`. No delay is the least difference seen on this connection,
+  beginning with 0; each one seen counts 0.02 % of its age more, because two clocks never run alike,
+  and none counts below 0 less that. What is up to 2 seconds above it is no delay either; what is
+  more counts whole and is added to `ageMs`. A command without a `requestId`, such as a step of a
+  slider, is then treated as if it had that `ageMs`. After `not_received` only the client's own
+  `ageMs` is compared, without the delay. After four hours without a message only a delay of more
+  than about 5 seconds is noticed, at worst 8; the next message that is not late makes it exact
+  again. If `hello` itself was stuck, everything on this connection looks old. So a client that gets
+  `not_received` or an unexpected `newer_command` for something that it has just sent opens its
+  connection anew. Programs over HTTP have no greeting and leave it out.
 - What this section does not name stays as in the app protocol: rising ids, `cancel`, text frames
   only, no compression, limits for the whole computer.
 
@@ -984,18 +989,23 @@ keeps others out, and is checked before anything is read from the cookie or coun
   the change,** so a request that was under way does nothing after a removal.
 - **A request:** `{op, body}`, one operation, at most 8 KiB. `router.watch`, `router.changes` and
   `router.leave` are not among them: the stream and `/v1/browser/leave` take their place. **It says
-  `tab` and `sentMs`** as over WebSocket, counted from the first line of the stream of this tab;
-  without a living stream it leaves both out. In some browsers the running clock stands still while
-  the computer sleeps. So a page that sees its running clock and the time of day drift apart by more
-  than 2 seconds begins its stream anew before it sends. **A page sends a `requestId` with every
-  `apply`, `transport` and `output`,** because a browser may send a `POST` a second time by itself
-  if a kept connection breaks. Only the steps of a slider go without: they are always absolute
-  values, never "5 more", so a repeated one does no harm. **The limits are those of WebSocket,
-  counted for each paired browser, all its tabs together:** 4 open requests and one more place for a
-  `stop`, 16 `browse` and 24 requests in any second; a `stop` is free of the last. More gets
-  `rate_limited`. The engine works on one for at most 5 seconds, then it answers
-  `deadline_exceeded`; a page waits 8 before it says that nothing came. A slider has at most one
-  step on its way. A connection for requests rests at least 60 seconds before the engine closes it.
+  `stream` and `sentMs`,** as over WebSocket: `stream` stands in the first line of each stream, and
+  the time counts from that line. Without a living stream it leaves both out. **A command that names
+  a stream which has ended, which the engine does not know or which is another browser's counts as
+  older than 10 seconds:** what makes it quieter is done, anything else gets `not_received`. Then
+  the page begins its stream anew and may repeat once, within the 10 seconds, with a greater
+  `ageMs`. Requests that only read are answered as usual. In some browsers the running clock stands
+  still while the computer sleeps. So a page that sees its running clock and the time of day drift
+  apart by more than 2 seconds begins its stream anew before it sends; a `stop` goes at once,
+  without both. **A page sends a `requestId` with every `apply`, `transport` and `output`,** because
+  a browser may send a `POST` a second time by itself if a kept connection breaks. Only the steps of
+  a slider go without: they are always absolute values, never "5 more", so a repeated one does no
+  harm. **The limits are those of WebSocket, counted for each paired browser, all its tabs
+  together:** 4 open requests and one more place for a `stop`, 16 `browse` and 24 requests in any
+  second; a `stop` is free of the last. More gets `rate_limited`. The engine works on one for at
+  most 5 seconds, then it answers `deadline_exceeded`; a page waits 8 before it says that nothing
+  came. A slider has at most one step on its way. A connection for requests rests at least 60
+  seconds before the engine closes it.
 - **Removal, `leave` and a completed move end all streams of that pairing at once,** with `watchEnd`
   and `removed` or `moved`; a changed right ends them with `right_changed`. The line can get lost,
   so a page asks `session` whenever a stream ended without one that it knows, before it begins
@@ -1140,7 +1150,10 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
   The port is the one for apps. With two networks at home, the new device may not reach it, so a
   page shows `address` too.
 
-**What the owner should know:** `notices`, `confirm_notice`.
+**What the owner should know:** `notices`, `confirm_notice`. **The first release has no backup and
+no restore, so `restored` and `--after-restore` do not occur in it.** `kind` is an open word: a
+client shows a notice that it does not know with a general text, and never fails on one, so that a
+later engine breaks no older app.
 
 - `restored`: Cassist was restored from a backup, so removed devices may have access again. Devices
   keep `view` and `control`, but nobody has `setup` until somebody uses a code made with
