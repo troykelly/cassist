@@ -34,6 +34,22 @@
                 style="@style/Body"
                 android:text="@string/steps_open" />
 
+            <Button
+                android:id="@+id/steps_help"
+                style="@style/Pill.Quiet"
+                android:layout_width="wrap_content"
+                android:layout_marginStart="-16dp"
+                android:layout_marginTop="0dp"
+                android:gravity="start|center_vertical"
+                android:text="@string/steps_not_there" />
+
+            <LinearLayout
+                android:id="@+id/steps_way"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
             <TextView
                 android:id="@+id/steps_checking"
                 style="@style/Body.Strong"
@@ -78,12 +94,6 @@
                 android:orientation="vertical">
 
                 <TextView
-                    android:id="@+id/steps_not_there"
-                    style="@style/Body"
-                    android:layout_marginTop="10dp"
-                    android:text="@string/steps_not_there" />
-
-                <TextView
                     android:id="@+id/steps_announced"
                     style="@style/Body.Strong"
                     android:layout_marginTop="10dp"
@@ -94,8 +104,7 @@
                     android:id="@+id/steps_says"
                     style="@style/Body"
                     android:layout_marginTop="10dp"
-                    android:text="@string/steps_says"
-                    android:visibility="gone" />
+                    android:text="@string/steps_says" />
 
                 <TextView
                     android:id="@+id/page_address"
@@ -119,6 +128,7 @@
                     android:gravity="start"
                     android:layout_marginTop="0dp"
                     android:text="@string/browser_why" />
+            </LinearLayout>
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>

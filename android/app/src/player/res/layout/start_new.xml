@@ -5,10 +5,22 @@
     android:layout_height="wrap_content"
     android:orientation="vertical">
 
+    <TextView
+        style="@style/Section"
+        android:text="@string/new_other_title" />
+
+    <TextView
+        style="@style/Body"
+        android:text="@string/new_other" />
+
+    <TextView
+        style="@style/Section"
+        android:text="@string/new_self_title" />
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="20dp"
+        android:layout_marginTop="8dp"
         android:orientation="horizontal">
 
         <TextView

@@ -44,6 +44,8 @@ final class StartScreen {
     private String seen;
     /** The filled button is the one that helps now. */
     private boolean scanFirst;
+    /** The way for whoever has not opened Cassist's web page yet is open. */
+    private boolean helped;
 
     StartScreen(Activity activity, Home home, boolean secret) {
         this.activity = activity;
@@ -114,6 +116,7 @@ final class StartScreen {
         click(R.id.fresh, () -> start.open(Start.Page.NEW));
         click(R.id.paste, () -> start.open(Start.Page.PASTE));
         click(R.id.why, () -> start.why(true));
+        click(R.id.steps_help, () -> { helped = !helped; help(); });
         click(R.id.scan, () -> start.open(Start.Page.SCAN));
         if (activity.findViewById(R.id.scan) != null) {
             visible(R.id.scan, Eye.there(activity));
@@ -149,7 +152,8 @@ final class StartScreen {
                 click(R.id.submit, start::confirm);
                 click(R.id.cancel, home::back);
             }
-            case STEPS, SCAN -> { }
+            case STEPS -> { helped = false; help(); }
+            case SCAN -> { }
         }
     }
 
@@ -299,6 +303,16 @@ final class StartScreen {
     /** It is no link, and nobody can turn it into one. */
     private static void address(TextView view, LocalOrigin origin) { Texts.show(view, origin.uri().toString()); }
 
+    /** Whoever has the page open already reads no warning that is not for him. The address is never seen without it. */
+    private void help() {
+        visible(R.id.steps_way, helped);
+        Button button = activity.findViewById(R.id.steps_help);
+        button.setStateDescription(activity.getString(helped ? R.string.opened : R.string.closed));
+        var arrow = Objects.requireNonNull(activity.getDrawable(R.drawable.ic_open)).mutate();
+        arrow.setTint(button.getCurrentTextColor());
+        button.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, helped ? null : arrow, null);
+    }
+
     private void steps() {
         var chosen = start.chosen();
         if (chosen == null) return;
@@ -310,8 +324,7 @@ final class StartScreen {
             address(activity.findViewById(R.id.page_address), chosen.origin());
             // Anybody at home can announce an address, also one that leads to a false page.
             visible(R.id.steps_announced, claimed());
-            visible(R.id.steps_says, claimed());
-            activity.<TextView>findViewById(R.id.steps_not_there).setText(claimed() ? R.string.steps_not_there : R.string.steps_not_there_known);
+            activity.<TextView>findViewById(R.id.steps_says).setText(claimed() ? R.string.steps_says : R.string.steps_says_known);
             activity.<TextView>findViewById(R.id.steps_if).setText(claimed() ? R.string.browser_if_new : R.string.browser_if);
         }
         if (!known && chosen.answer() != null) {
@@ -363,7 +376,7 @@ final class StartScreen {
         var chosen = start.chosen();
         String host = start.read().origin.uri().toString();
         String its = start.name().equals(start.read().origin.host()) ? host : activity.getString(R.string.another_named, start.name(), host);
-        return new Sheet(activity, tapped, words(R.string.another_title), words(R.string.another_text, chosen.name(), its), start::understood)
+        return new Sheet(activity, tapped, words(R.string.another_title), words(R.string.another_text, chosen.name(), its, start.name()), start::understood)
                 .primary(words(Eye.there(activity) ? R.string.another_scan : R.string.another_code), () -> {
                     start.understood();
                     if (Eye.there(activity)) start.open(Start.Page.SCAN);
@@ -376,7 +389,7 @@ final class StartScreen {
         String name = code == null ? "" : start.name(), host = code == null ? "" : code.origin.host();
         return switch (outcome) {
             case CODE_REFUSED, SENT_BEFORE -> sheet(R.string.refused_title, words(R.string.refused_text)).out(words(R.string.close));
-            case CANNOT_REACH, NO_LOCAL_NETWORK -> new Sheet(activity, tapped, words(R.string.unreached_title, name), words(R.string.unreached_text, host), home::understood)
+            case CANNOT_REACH, NO_LOCAL_NETWORK -> new Sheet(activity, tapped, words(R.string.unreached_title, name), words(R.string.unreached_text, host, activity.getString(R.string.address_guide)), home::understood)
                     .primary(words(R.string.try_again), start::confirm).other(words(R.string.start_wifi_settings), this::wifi).out(words(R.string.cancel));
             case NOT_CONFIRMED -> sheet(R.string.unproven_title, words(R.string.unproven_text, host)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
             case UPDATE_NEEDED -> sheet(R.string.old_title, words(R.string.old_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
