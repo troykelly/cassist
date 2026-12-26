@@ -2716,6 +2716,14 @@ os.{0} = broken
         self.assertIn(f'    {folder}/identity/photo00', said)
         self.assertIn('    and 5 more', said)
         self.assertNotIn('photo20', said)
+        # It stops counting in the middle of a huge folder, and gives no number then.
+        with unittest.mock.patch.object(private_install.Installer, 'list_limit', 30):
+            for number in range(40):
+                (folder / f'identity/photo{number:02}').write_text('mine')
+            self.assertEqual(len(self.installer().lowest(folder)), 30)
+            said, *truth = words()
+        self.assertEqual(truth, [True, False])
+        self.assertIn('    and many more', said)
         (folder / 'identity/key.der').rename(folder / 'identity/old')
         (folder / 'identity/key.der').symlink_to('old')
         said, *truth = words()
