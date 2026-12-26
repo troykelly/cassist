@@ -136,6 +136,8 @@ purge)
     if away; then AWAY=yes; fi
     forget purge
     KEY=$(key_words)
+    # Then nobody knows it, and the sentence at the end says so.
+    case "$AWAY$KEY" in yes*"are deleted.") KEY= ;; esac
     empty /run/cassist ""
     empty /var/cache/cassist ""
     [ -L /var/lib/cassist ] || empty /var/lib/cassist/state "$KEY"

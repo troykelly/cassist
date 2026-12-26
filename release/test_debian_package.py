@@ -229,6 +229,10 @@ class FileTests(unittest.TestCase):
             with self.subTest(prepare):
                 self.assertEqual(self.remove(prepare), (
                     "The folder with the key was not there. If it is on another disk, it is still on that disk.\n", []))
+        said, _ = self.remove(f"rm -r {state}/engine {state}/may-make-key; echo x >{state}/photo")
+        self.assertIn("/photo\n", said)
+        self.assertIn("The folder with the key was not there.", said)
+        self.assertNotIn("are deleted", said)
         # It never ran, so there is no key.
         self.assertEqual(self.remove(f"rm -r {state}/engine/*"), ("", []))
 
