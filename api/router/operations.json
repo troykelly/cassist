@@ -7512,7 +7512,7 @@
     },
 "temporary": {
  "type": "boolean",
- "description": "It is gone after a restart."
+ "description": "Cassist could not save this route, so it is gone after a restart. Not for the route of an input that was meant to be temporary."
 },
     "whole": {
      "const": true,

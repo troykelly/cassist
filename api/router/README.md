@@ -497,17 +497,18 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     Music, volumes and routes go on. New routes, temporary inputs such as an announcement, and the
     player that a `playHere` needs are still made, with ids that need no disk. The answer then has
     `saved: "not_on_disk"`, one word for the whole list, and so has every later `apply` that names
-    such a thing, also after the disk works again. The route or the input itself has `temporary:
-    true`, so that every client sees it, also after a reload: it holds now, and is gone after a
-    restart, also if the disk works again before that. Such a player is `temporary`, but it is not
-    removed while the engine runs only because it has ended. A client says so once, and again only
-    if saving has worked in between, so once for each time that `settingsKept` is there: "This works
-    now, but Cassist could not save it. After a restart of Cassist it is gone." After that it only
-    shows quietly at the route: "Not saved. Gone after a restart of Cassist." For an input that was
-    asked for as `temporary`, and for its routes, it says nothing. No client can see it by the form
-    of an `id`. Only lasting set-up is refused with `settings_not_kept`: a `createInput` that is not
-    temporary, `createBus`, `createGroup`, and what section 13 changes. Every client says so as long
-    as it lasts; it can come and go while the engine runs.
+    such a thing, also after the disk works again. Such a route has `temporary: true`, so that every
+    client sees it, also after a reload. **At a route this word means only that:** the route of an
+    input that somebody wanted `temporary` goes with its input and does not have it. What was made
+    so holds now, and is gone after a restart, also if the disk works again before that. Such a
+    player is `temporary`, but it is not removed while the engine runs only because it has ended. A
+    client says so once, and again only if saving has worked in between, so once for each time that
+    `settingsKept` is there: "This works now, but Cassist could not save it. After a restart of
+    Cassist it is gone." After that it only shows quietly at the route: "Not saved. Gone after a
+    restart of Cassist." For an input that somebody wanted `temporary` it says nothing. No client
+    can see it by the form of an `id`. Only lasting set-up is refused with `settings_not_kept`: a
+    `createInput` that is not temporary, `createBus`, `createGroup`, and what section 13 changes.
+    Every client says so as long as it lasts; it can come and go while the engine runs.
 - **`watch`,** for our apps: one for each connection, `{from, at, changed: {...}, removed: {...},
   more}`. A new one begins with an empty list. The first message without `more` comes when
   everything was sent that existed at its beginning; from then on, both ends of every route are
