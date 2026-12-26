@@ -77,6 +77,8 @@ A simple client needs only inputs, outputs and routes. It never has to show a bu
   what is wrong although it may play. **`unknown`, if a kind can measure nothing, such as plain
   multicast; a client never shows that as good.** An output that nobody uses is `unknown` too,
   unless it was measured. More on request: `details` in section 3.
+- **A route sounds only if its `state` is `playing`.** With any other one, also one that a client
+  does not know, it is shown as silent, whatever its `reason` says or does not say.
 - **Open words,** with those known today under `words` in operations.json (`[a-z][a-z0-9_]{0,63}`)
   in `kind`, `state`, `connection`, `reason`, `sync`, `can`, `code` and the `error` of `preparing`.
   A client shows a general text for one that it does not know.
@@ -683,17 +685,25 @@ longer *lead*). The design:
   that the engine would have to *take*, such as a Cast device, is not taken for a live line after a
   restart either: the route stays, with the reason `not_taken`, until somebody plays or connects it
   again, also if it was missing before.
-- **After a crash in which a `stop` may not have been saved,** the engine cannot know which live
-  line somebody had stopped. So every route of a live line stays, but is silent: `waiting` with the
-  reason `silent_after_crash`. Its `mute` and `gain` are as people left them, so a client never
-  shows it as muted by somebody. It says: "Cassist ended unexpectedly, and a Stop may not have been
-  saved. So this is silent until you turn it on.", with one button that sends an ordinary `route`
-  for this pair.
-  - Only a `route` for the pair or a `setRoute` with `mute: false` ends it, for this route alone;
-    the others stay silent. After a `route`, one that somebody had muted is still muted. A new
-    `gain` does not end it, and neither does another restart. A `stop` and an `unroute` do what they
-    always do.
-  - The sound then comes back slowly, never at its full level at once.
+- **After a crash in which something that makes live sound quieter was not saved yet,** such as a
+  `stop`, the engine cannot know which live line somebody had turned off. So every route that begins
+  at a live line stays, also one into a bus, but is silent: `waiting` with the reason
+  `silent_after_crash`. What else plays in that bus is heard. After any other crash nothing is
+  silent for this reason. `mute` and `gain` are as people left them, so a client never shows such a
+  route as muted by somebody. It says: "Cassist ended unexpectedly, and turning something off may
+  not have been saved. So this is silent until you turn it on.", with one button that sends an
+  ordinary `route` for this pair.
+  - **Only a new `route` for exactly this pair ends it, for this route alone,** whoever sends it: a
+    person or an automation. It must have been wished after this start of the engine, and one with
+    `mute: true` does not count. Nothing else ends it: no `setRoute`, also not with `mute: false`,
+    no `setRoutes`, no volume, no command for another line or room, and no further restart. After
+    it, a route that somebody had muted is still muted, and a client says so. If the line goes into
+    a bus, the pair is line and bus, and it comes back in every room of that bus.
+  - **No client sends a `route` by itself,** neither after a reconnect nor after a new
+    `engineInstance`: it shows what `state` says. The engine cannot tell such a `route` from the
+    wish of a person. An AI agent sends it only if the person asked for that sound in the
+    conversation.
+  - The sound comes back slowly, never at its full level at once.
 - **A player that nobody hears:** `whenUnheard`. `pause` for files and books: `paused` with
   `no_output`, and it goes on only when somebody presses play. `continue` for inputs of the kind
   `url` and `announcement`. A `player` that plays an address has `pause`: it stops to fetch, and

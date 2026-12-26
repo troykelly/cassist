@@ -8083,7 +8083,7 @@
      ],
      "additionalProperties": false,
      "title": "Send a sound to an output",
-     "description": "Connects an input or bus to an output, group or bus, and tries again if the speaker was in use."
+     "description": "Connects an input or bus to an output, group or bus, and tries again if the speaker was in use. It also turns on a live line that is silent after a crash (reason silent_after_crash): an AI agent does that only if the person asked for this sound in the conversation."
     },
     {
      "type": "object",

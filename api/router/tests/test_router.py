@@ -469,6 +469,15 @@ class Router(unittest.TestCase):
             self.assertIn('could not save', DOC['defs'][name]['properties']['temporary']['description'])
         self.assertIn('settings_not_kept', DOC['operations']['apply']['errors'])
 
+    def test_an_agent_turns_on_nothing_that_nobody_asked_for(self):
+        """It reads the description of the change, so it must stand there and not only in the text."""
+        route, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'route']
+        self.assertIn('only if the person asked for this sound', route['description'])
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**No client sends a `route` by itself,** neither after a reconnect nor after a new `engineInstance`', text)
+        silent = [route for case in EXAMPLES['state']['answer']['valid'] for route in case['body'].get('routes', []) if route.get('reason') == 'silent_after_crash']
+        self.assertEqual([(route['state'], route.get('mute', False)) for route in silent], [('waiting', False)])
+
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():
             for case in cases['valid']:
