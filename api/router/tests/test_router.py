@@ -499,6 +499,9 @@ class Router(unittest.TestCase):
             self.assertIn('expect', DOC['operations'][name]['request']['properties'])
         for name in ('apply', 'transport'):
             self.assertIn('silenced', DOC['operations'][name]['answer']['properties'])
+        schema({'$ref': '#/defs/current'}, {'state': 'playing', 'outputs': ['out-kitchen'], 'revision': 'i-2'})
+        with self.assertRaises(ValidationError):
+            schema({'$ref': '#/defs/current'}, {'state': 'playing', 'revision': 'i-2'})  # Its rooms are what the person has to see.
         for name in ('apply', 'transport', 'output'):
             self.assertIn('never put in a newer one', DOC['operations'][name]['request']['properties']['engineInstance']['description'].lower())
         for case in EXAMPLES['apply']['request']['valid']:  # No example teaches a plain Stop to carry it.
