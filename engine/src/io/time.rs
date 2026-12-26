@@ -183,6 +183,8 @@ mod tests {
         "network_time",
         "rate.rs",
         "rate",
+        "sendspin.rs",
+        "sendspin",
     ];
     /// Clocks that a time service bends or sets.
     const BENT: &[&str] = &[
