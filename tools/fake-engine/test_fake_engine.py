@@ -2356,8 +2356,15 @@ class Wire(unittest.TestCase):
         stream = self.line(self.stream('a'))['stream']
         self.assertEqual(send('play', stream=stream, sentMs=1)[0].status, 200)  # With a stream it is clear.
         self.assertEqual(send('stop', stream=stream, sentMs=2)[0].status, 200)
+        self.assertEqual(send('play')[1], 'not_received')  # Stuck since before the stream began: also after a Stop with a stream.
+        self.assertEqual(self.send('request', {'op': 'router.apply', 'body': {'changes': [play()], 'check': True}})[0].status, 200)
+        self.assertEqual(send('pause')[0].status, 200)
         self.server.stopped['browser'] -= 10
         self.assertEqual(send('play')[0].status, 200)
+        self.assertEqual(send('pause')[0].status, 200)
+        self.assertEqual(send('play')[0].status, 200)  # A pause does not begin these seconds.
+        self.assertEqual(self.send('request', {'op': 'router.transport', 'body': {'input': 'nobody', 'action': 'stop'}})[1], 'not_found')
+        self.assertEqual(send('play')[0].status, 200)  # Nor does a Stop that was refused.
 
     def test_the_stream_of_another_browser_says_nothing(self):
         self.begin_page(pairing=True)

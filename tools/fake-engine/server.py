@@ -517,19 +517,17 @@ class Handler(BaseHTTPRequestHandler):
             done = self.engine.requests.get((client, what.get('requestId')), (0, 0, None))[2] is not None  # Not one that somebody has only asked about.
             old = what.get('engineInstance') not in (None, self.engine.instance)
             fresh = not what.get('ask') and not what.get('check') and not done and not old
-            if fresh and 'stream' not in body and says_stop(operation, what):
-                ends = True
+            stops = fresh and says_stop(operation, what)
+            if stops and 'stream' not in body:
                 self.server.end_streams('resync_required', client)  # What is still under way there is older than this Stop.
-            else:
-                ends = False
             self.engine.tick()
             before = self.engine.count
             stream = next((one for one in self.server.streams() if one.client == client and one.id == body.get('stream')), None)
             # One that has ended cannot say how long this was under way, so it counts as too old.
             silent = not stream and time.monotonic() - self.server.stopped.get(client, -AGE_MS) < AGE_MS / 1000  # A Stop without a stream may have overtaken this.
-            late = stream.delay.of(body['sentMs']) if stream else AGE_MS + 1 if 'stream' in body or silent else 0
+            late = stream.delay.of(body['sentMs']) if stream else AGE_MS + 1 if 'stream' in body or silent and not what.get('check') else 0
             good, answer = call(self.engine, operation, what, client, self.server.names.get(client, 'Browser'), late, (stream.id, body['sentMs']) if stream else None)
-            if ends:
+            if stops and good:
                 self.server.stopped[client] = time.monotonic()
             change = {'change': self.engine.count - self.engine.start} if self.engine.count != before or good and answer.get('repeated') else {}
         self.reply(200, {'body': answer, **change}) if good else self.problem(answer)
