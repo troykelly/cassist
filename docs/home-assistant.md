@@ -254,7 +254,7 @@ If Status says "No access. This Cassist does not know our limits", Cassist on th
 
 If Status says "This device has no access now", Cassist gives no reason that Home Assistant knows. Ask the person who installed Cassist.
 
-In both cases your pairing is kept, so do not pair again. It still ends if it is not used for 90 days, and this time counts as not used. If Home Assistant has never been connected with this pairing, select **Reload** as described above once access is back.
+In both cases your pairing is kept, so do not pair again now. A pairing ends after 90 days without use, and the time without access counts too. If Home Assistant has never been connected with this pairing, select **Reload** as described above once access is back.
 
 ## Who can see your names and titles
 
