@@ -1435,7 +1435,8 @@
     "path_refused",
     "permission_denied",
     "file_damaged",
-    "file_changed"
+    "file_changed",
+    "file_missing"
    ],
    "agents": true
   },
@@ -1955,7 +1956,8 @@
     "path_refused",
     "permission_denied",
     "file_damaged",
-    "file_changed"
+    "file_changed",
+    "file_missing"
    ],
    "agents": true
   },
@@ -6069,6 +6071,11 @@
    "message": "This file has changed. Play it again from the start.",
    "next": "Play it from the start with play, or go on with next. Ask the person first."
   },
+  "file_missing": {
+   "status": 409,
+   "message": "This file is gone.",
+   "next": "Go on with next if there is one, or let the person choose something else."
+  },
   "not_active": {
    "status": 409,
    "message": "Nothing is playing there.",
@@ -6451,7 +6458,8 @@
    "library_changed",
    "path_refused",
    "file_damaged",
-   "file_changed"
+   "file_changed",
+   "file_missing"
   ],
   "sync": [
    "joining",

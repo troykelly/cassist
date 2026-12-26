@@ -731,12 +731,13 @@ class Router(unittest.TestCase):
 
     def test_what_cannot_be_read_is_no_end_of_a_song(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
-        for rule in ('never takes that for the end of a song', '**nothing starts by itself when the drive is back:**', '**The third in a row stops the player,**', 'nothing of it is played at the old place', 'is never skipped', '**Two reasons at once:** this one goes before `no_output`', 'It has no `reason` until somebody presses Play'):
+        for rule in ('never takes that for the end of a song', '**nothing starts by itself when the drive is back:**', '**This stop works like the Pause of a person**', '**The third in a row stops the player,**',
+                     '**No kept place counts for another file,**', 'is never skipped', '**Two reasons at once:** this one goes before `no_output`', 'It has no `reason` until somebody presses Play', 'is looked at before the old sound ends'):
             self.assertIn(rule, text)
-        words = ('library_gone', 'library_changed', 'library_io', 'path_refused', 'permission_denied', 'file_damaged', 'file_changed')
-        self.assertLessEqual({*words, 'not_found'}, set(DOC['words']['reason']))
+        words = ('library_gone', 'library_changed', 'library_io', 'path_refused', 'permission_denied', 'file_damaged', 'file_changed', 'file_missing')
+        self.assertLessEqual(set(words), set(DOC['words']['reason']))
         for operation in ('transport', 'apply'):  # `resume` with `expect` goes in an `apply`.
-            self.assertLessEqual({*words, 'not_active'}, set(DOC['operations'][operation]['errors']), operation)
+            self.assertLessEqual(set(words), set(DOC['operations'][operation]['errors']), operation)
         for word in words:  # What the player shows and what a refused Play says is one sentence.
             self.assertIn(f'| `{word}` | "{DOC["errors"][word]["message"]}" |', text)
 
