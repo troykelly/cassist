@@ -14,7 +14,8 @@ missing.
 
 1. **Text.** A normal pull request sets `release/notes.json` for the version. Keys:
    `schema` (`1`), `version`, and lists of plain sentences in `summary`, `audience`,
-   `tested`, `not_tested`, `limits` and `licences`. A text for another version is refused.
+   `tested`, `not_tested`, `limits` and `licences`, and `never_below` (see
+   [Going back at home](#going-back-at-home)). A text for another version is refused.
 2. **Rehearsal.** Start [Prepare release](../../.github/workflows/release.yml) on `main`
    with the version and the full commit at the tip of `main`. If `main` has moved on before
    the run starts, it is refused, because GitHub would build another commit. It builds and checks everything, signs nothing, keeps no draft, and
@@ -109,17 +110,40 @@ The previous release is the newest public one that has a record. **A public rele
 deleted is therefore forgotten:** the next one may say "first release" and leave out a target.
 The owner sees both in the text that he approves.
 
-## Two test jobs
+## Going back at home
 
-Two test jobs must have run on exactly the released commit. **"Did not run" counts as
+An installed Cassist keeps the engine that worked, and goes back to it by itself if an update
+fails. The release provides what that needs:
+
+- **`never_below` in `release/notes.json`:** `version`, the lowest one that this release may go
+  back to; `reason`, one plain sentence that helps no attacker; and `decided_for`, this
+  version, so that nobody copies an old answer. It must be a public release or this one, and it never
+  falls. Raise it only for a hole that somebody without a pairing, a foreign file or stream can
+  really use, by which a pairing that may only view gains more, or for a protection that the older engine
+  would undo. If it lies above the release before, the texts say that this update cannot go back.
+- **`formats` in the record:** the number of the format of each store, read from the engine's
+  source. No store disappears or goes back to an older number. `pairing_format` is something
+  else: the file of the Home Assistant integration. A new store is added to `STORES` in
+  [`record.py`](record.py).
+- **`engines` in the record:** the SHA-256 of each engine itself, not of its archive.
+- **The list of public engines,** which `public_engines` in `record.py` makes from the records
+  of all earlier releases, previews too. One line for each:
+  `<SHA-256> <processor> <version> pairings=4,web=1,router=1,book-places=1`. `0` means that this
+  engine does not have the store. A release is refused if a public release is missing in its own commit,
+  or stands there with another engine or format. **No package has the list yet.**
+
+## Three test jobs
+
+Three test jobs must have run on exactly the released commit. **"Did not run" counts as
 failed.** A rehearsal runs them too.
 
 | Job name in `release.yml` | Tests | Workflow |
 | --- | --- | --- |
 | `integration_with_player` | The Home Assistant integration against the real player, once for each listed version of Home Assistant | `ha-real-player.yml` |
 | `installed_player` | End to end with the installed player | `real-player.yml` |
+| `going_back` | Update from the release before, and going back by itself, on both processors | **Not there yet,** so no release is possible |
 
-Both build their own player from the commit, so they do not test the released files. The
+The first two build their own player from the commit, so they do not test the released files. The
 owner's text says so.
 
 [`hosted-tests.json`](hosted-tests.json) lists the expected runs of each job. The key of a

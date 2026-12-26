@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from release.flow import github, record as records, start
-from release.flow.test_flow import CLIENT, EXPECTED, ROOT, STORAGE, VERSION, WS, built, engine, notes
+from release.flow.test_flow import CLIENT, EXPECTED, FORMATS, ROOT, STORAGE, VERSION, WS, built, engine, notes
 from release.inventory import preflight as gate
 from release.inventory.preflight import Invalid
 from release.versions import Version
@@ -28,7 +28,9 @@ def example(files=None):
     return {
         "schema": 1, "version": VERSION, "channel": "preview", "commit": COMMIT, "previous": None,
         "targets": sorted(gate.ALWAYS), "not_included": sorted(gate.REQUIRED.keys() - gate.ALWAYS),
-        "player_protocol": PROTOCOL, "pairing_format": 1,
+        "player_protocol": PROTOCOL, "pairing_format": 1, "formats": FORMATS, "never_below": VERSION,
+        "engines": {"engine-linux-amd64": records.sha256(b"synthetic amd64"),
+                    "engine-linux-arm64": records.sha256(b"synthetic arm64")},
         "hosted_tests": {job: {"commit": COMMIT, "runs": {
             suffix: {**row, "tests_run": 12, "tests_skipped": 0} for suffix, row in runs.items()}}
                          for job, runs in EXPECTED.items()}, "main_ahead": {"commit": "b" * 64, "commits": 3}, "run": 77,
@@ -61,7 +63,7 @@ class RecordTest(unittest.TestCase):
                 records.parse(records.encode({**example(), key: value}))
         # Cases that another check would not catch as well.
         older = {"version": "2026.12.23.1", "commit": COMMIT,
-                 "player_protocol": {"subprotocol": "cassist.app.v0", "local_player": "1"}, "pairing_format": 1}
+                 "player_protocol": {"subprotocol": "cassist.app.v0", "local_player": "1"}, "pairing_format": 1, "formats": FORMATS}
         self.assertEqual(records.parse(records.encode({**example(), "previous": older}))["previous"], older)
         self.assertIsNone(records.summary_of(None))
         self.assertEqual(records.summary_of({**older, "x": 1}), older)
@@ -77,6 +79,12 @@ class RecordTest(unittest.TestCase):
                 ({"previous": {**older, "pairing_format": 2}}, "went back to an older one"),
                 ({"previous": {**older, "pairing_format": "1"}}, "previous pairing format: invalid number"),
                 ({"pairing_format": 0}, "pairing format: invalid number"),
+                ({"previous": {**older, "formats": {**FORMATS, "web": 2}}}, "format of web went back"),
+                ({"previous": {**older, "formats": {**FORMATS, "gone": 1}}}, "format of gone went back"),
+                ({"formats": {}}, "invalid names of stores"), ({"formats": {**FORMATS, "a=1,b": 1}}, "invalid names"),
+                ({"formats": {**FORMATS, "web": 0}}, "formats: web: invalid number"),
+                ({"engines": {}}, "engines: missing"), ({"never_below": "2026.12.23.1"}, "another never_below"),
+                ({"engines": dict.fromkeys(records.ENGINES, "x")}, "engines: invalid checksum"),
                 ({"main_ahead": {"commit": "x", "commits": 1}}, "main: the full commit"),
                 ({"main_ahead": {"commit": "b" * 64, "commits": 1, "x": 1}}, "main: unexpected keys"),
                 ({"run": 0}, "workflow run: invalid number"), ({"checks": ["check"]}, "invalid checks"),
@@ -118,6 +126,37 @@ class RecordTest(unittest.TestCase):
                        {"tested": ["<b>"]}, {"tested": ["a | b"]}, {"tested": "text"}, {"extra": ["x"]}):
             with self.subTest(change=change), self.assertRaises(Invalid):
                 records.check_notes({**notes(), **change}, VERSION)
+
+    def test_never_below_is_decided_for_each_release(self):
+        good = notes()["never_below"]
+        for change, reason in (({"decided_for": "2026.12.23.1"}, "Decide it anew"), ({"reason": ""}, "no usable reason"),
+                               ({"version": "2026.12.24.1"}, "newer than this release"), ({"version": "x"}, "invalid version"),
+                               ({"extra": 1}, "unexpected")):
+            with self.subTest(change=change), self.assertRaisesRegex(Invalid, reason):
+                records.check_notes({**notes(), "never_below": {**good, **change}}, VERSION)
+
+    def test_list_of_public_engines(self):
+        def entry(version, formats):
+            return {**example(), "version": version, "formats": formats}
+        amd64, arm64 = (example()["engines"][target] for target in sorted(records.ENGINES))
+        self.assertEqual(records.public_engines([]), b"")
+        # The order is by version, not by text, and a store that an old engine did not have is 0.
+        self.assertEqual(records.public_engines([entry("2026.12.24.10", FORMATS), entry("2026.12.24.9", {"pairings": 2})]).decode(),
+                         f"{amd64} amd64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0\n"
+                         f"{arm64} arm64 2026.12.24.9 pairings=2,web=0,router=0,book-places=0\n"
+                         f"{amd64} amd64 2026.12.24.10 pairings=3,web=1,router=1,book-places=1\n"
+                         f"{arm64} arm64 2026.12.24.10 pairings=3,web=1,router=1,book-places=1\n")
+        with self.assertRaisesRegex(Invalid, "a store that this release does not know: other"):
+            records.public_engines([entry(VERSION, {**FORMATS, "other": 1})])
+
+    def test_store_formats_of_this_repository(self):
+        for name, path in records.STORES.items():
+            if (ROOT / path).is_file():  # The router and the places in books are not on main yet.
+                with self.subTest(store=name):
+                    self.assertGreaterEqual(records.store_format(name, (ROOT / path).read_text()), 1)
+        for text in ("", "const VERSION: u64 = 0;", "// const VERSION: u64 = 1;", "const VERSION: u64 = OTHER;"):
+            with self.subTest(text=text), self.assertRaisesRegex(Invalid, "cannot read the format of the store web"):
+                records.store_format("web", text)
 
     def test_unknown_target_has_no_file(self):
         with self.assertRaisesRegex(Invalid, "android-play: no release file is known"):

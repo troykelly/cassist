@@ -95,11 +95,16 @@ def source_state(api, git, version, commit, blockers):
         for row in runs.values():
             if row["minimum"] is None:
                 blockers.add(f"{records.HOSTED[job]}, {row['name']}: no minimum number of tests is confirmed")
+    formats = {name: blockers.attempt(read_format, git, commit, name) for name in records.STORES}
+    blockers.attempt(check_list, git, commit, on_main)
     notes = blockers.attempt(read_notes, git, commit, version)
     if notes is None:
-        notes = {"schema": 1, "version": str(version), **dict.fromkeys(records.NOTES, ["Text missing."])}
+        notes = {"schema": 1, "version": str(version), **dict.fromkeys(records.NOTES, ["Text missing."]),
+                 "never_below": {"decided_for": str(version), "version": str(version), "reason": "Text missing."}}
+    blockers.attempt(records.check_never_below, version, notes["never_below"]["version"], on_main)
     return {"targets": sorted(included), "not_included": sorted(targets.keys() - included), "previous": previous,
-            "player_protocol": protocol, "pairing_format": pairing, "notes": notes, "expected_tests": expected}
+            "player_protocol": protocol, "pairing_format": pairing, "formats": formats, "notes": notes,
+            "expected_tests": expected}
 
 
 def check_workflows(git, commit):
@@ -108,12 +113,29 @@ def check_workflows(git, commit):
             "release. Prepare a new version")
 
 
+def read_format(git, commit, name):
+    source = git.file(commit, records.STORES[name], missing=True)
+    require(source is not None, f"the source of the store {name} is not where release/flow/record.py says")
+    return records.store_format(name, source.decode())
+
+
+def check_list(git, commit, on_main):
+    """The build makes the list of public engines from the records of its own commit. None may be missing there."""
+    for version, entry in sorted(on_main.items()):
+        data = git.file(commit, records.path_of(version), missing=True)
+        require(data is not None and records.public_engines([records.parse_old(data)]) == records.public_engines([entry]),
+                f"the source commit does not have the record of {version} as it is on main, so its list of public "
+                "engines would be wrong")
+
+
 def check_past(api, git, entry):
     """What the record says about earlier releases must still be true. Two may have been prepared at once."""
     _, on_main = github.published(api, git, entry["commit"])
     previous, released = github.past(on_main, Version.parse(entry["version"]))
     require(entry["previous"] == records.summary_of(previous), "another release came between. Prepare a new version")
     require(released <= set(entry["targets"]), "a target of an earlier release is missing")
+    version = Version.parse(entry["version"])
+    records.check_never_below(version, entry["never_below"], {old: row for old, row in on_main.items() if old < version})
 
 
 def read_expected_tests(git, commit):
@@ -138,7 +160,9 @@ def make_record(state, git, version, commit, files, run, jobs, blockers):
         "schema": 1, "version": str(version), "channel": version.channel, "commit": commit,
         "previous": records.summary_of(previous),
         "targets": state["targets"], "not_included": state["not_included"], "player_protocol": state["player_protocol"],
-        "pairing_format": state["pairing_format"],
+        "pairing_format": state["pairing_format"], "formats": state["formats"],
+        "engines": records.engine_sums(files, version, state["targets"]),
+        "never_below": state["notes"]["never_below"]["version"],
         "hosted_tests": hosted, "run": run,
         "main_ahead": {"commit": git.main(), "commits": git.ahead(commit)},
         "checks": sorted(name for name, _ in github.CHECKS), "notes": state["notes"],
@@ -223,6 +247,8 @@ def make_draft(api, entry, files):
 def check_bytes(entry, files):
     """The recorded bytes, and from the archives themselves that they may be published."""
     records.compare_files(entry, files)
+    require(records.engine_sums(files, entry["version"], entry["targets"]) == entry["engines"],
+            "an engine is not the one of the release record")
     blockers = records.check_files(files, Version.parse(entry["version"]), entry["commit"], entry["targets"])
     require(not blockers, "; ".join(blockers))
 
