@@ -1193,6 +1193,258 @@ def lines_of_setup():
     return [name for name in fake.lines.LOOKED if API['operations'][name]['right'] == 'setup']
 
 
+class Lists(Rules):
+    """The list of a player, search, sleep. The rules of `Rules` do not run again here."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine.right = 'control'
+        self.apply(play())  # Three songs.
+
+    def list(self):
+        return self.ask('queue', {'input': 'in-1'})
+
+    def titles(self):
+        return [one['title'] for one in self.list()['items']]
+
+    def one(self):
+        return self.state()['inputs']['in-1']
+
+    def add(self, source, at='end', **more):
+        return self.apply({'kind': 'enqueue', **({} if 'output' in more else {'input': 'in-1'}), 'source': {'id': source}, 'at': at, **more})
+
+    def do(self, action, **more):
+        return self.ask('transport', {'input': 'in-1', 'action': action, **more})
+
+    def test_where_something_is_added(self):
+        now = self.one()['player']['track']
+        self.add('n1')
+        self.add('n2', 'next')
+        self.assertEqual(self.titles(), ['1 Morning light', '2 Slow lights', '2 Harbor notes', '3 Quiet orbit', '1 First signal'])
+        self.assertEqual(self.one()['player']['track'], now)  # What plays does not notice.
+        self.now += 30
+        self.add('novel', 'now')
+        self.assertEqual((self.titles()[:2], self.one()['player']['track']['title']), (['Synthetic novel', '2 Slow lights'], 'Chapter 1'))
+        self.add('night')
+        self.assertEqual(len(self.titles()), 7)
+
+    def test_the_place_is_said_by_neighbour(self):
+        first, second, third = (one['item'] for one in self.list()['items'])
+        move = lambda item, after: self.apply({'kind': 'moveQueued', 'input': 'in-1', 'item': item, 'after': after})
+        move(third, None)
+        self.assertEqual([one['item'] for one in self.list()['items']], [first, third, second])
+        revision = self.list()['revision']
+        self.assertEqual(move(third, first)['changed'], False)
+        self.assertEqual(self.list()['revision'], revision)
+        self.assertEqual((move(first, third)['code'], move(third, 'i99')['code'], move('i99', None)['code']), ('already_begun', 'not_found', 'not_found'))
+        out = lambda *items: self.apply({'kind': 'dequeue', 'input': 'in-1', 'items': list(items)})
+        self.assertNotIn('code', out(third))
+        self.assertEqual((out(third)['changed'], out(second, first)['code'], len(self.titles())), (False, 'already_begun', 2))
+
+    def test_two_people_at_once(self):
+        seen = self.list()['revision']
+        self.assertNotIn('code', self.add('n1'))
+        clear = {'kind': 'dequeue', 'input': 'in-1', 'all': True}
+        refused = self.apply({**clear, 'revision': seen}, client='client-2')
+        self.assertEqual((refused['code'], refused['current']['revision']), ('stale', self.list()['revision']))
+        self.apply({**clear, 'revision': self.list()['revision']}, client='client-2')
+        self.assertEqual((self.titles(), self.one()['state']), (['1 Morning light'], 'playing'))
+
+    def test_what_is_prepared_stays(self):
+        second, third = (one['item'] for one in self.list()['items'][1:])
+        self.now += 175
+        self.assertEqual([one.get('begun', False) for one in self.list()['items']], [True, True, False])
+        self.assertEqual(self.apply({'kind': 'dequeue', 'input': 'in-1', 'items': [second]})['code'], 'already_begun')
+        self.add('n1', 'next')
+        self.assertEqual(self.titles(), ['1 Morning light', '2 Harbor notes', '1 First signal', '3 Quiet orbit'])
+        self.apply({'kind': 'moveQueued', 'input': 'in-1', 'item': third, 'after': self.list()['items'][0]['item']})
+        self.assertEqual(self.titles(), ['1 Morning light', '2 Harbor notes', '3 Quiet orbit', '1 First signal'])  # As near as it still can.
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': self.list()['revision']})
+        self.assertEqual(len(self.titles()), 2)
+
+    def test_play_this_one_now(self):
+        items = [one['item'] for one in self.list()['items']]
+        self.assertEqual(self.do('next', item=items[0]), {'changed': False})
+        self.assertEqual(self.do('next', item=items[2]), {})
+        self.assertEqual((self.one()['player']['track']['title'], self.do('next', item=items[1])['code']), ('3 Quiet orbit', 'not_found'))
+        self.do('pause')
+        self.do('next', item=items[2])
+        self.assertEqual(self.one()['state'], 'playing')
+
+    def test_the_next_title_is_no_change_of_the_list(self):
+        before = self.one()['player']['queue']
+        self.now += 181
+        after = self.one()['player']['queue']
+        self.assertEqual((before['revision'], before['position'] + 1), (after['revision'], after['position']))
+        self.assertEqual(after['item'], self.list()['items'][0]['item'])
+        self.do('shuffle', on=True)
+        self.assertNotEqual(self.one()['player']['queue']['revision'], after['revision'])
+        self.assertEqual(self.list()['items'][0]['item'], after['item'])
+        self.do('shuffle', on=False)
+        self.assertEqual(self.titles(), ['2 Harbor notes', '3 Quiet orbit'])
+
+    def test_stop_keeps_the_list_and_a_restart_does_not(self):
+        self.do('next')
+        self.do('stop')
+        self.assertEqual(self.titles(), ['2 Harbor notes', '3 Quiet orbit'])
+        self.add('n1')
+        self.assertEqual(self.one()['state'], 'stopped')  # Nobody wanted to hear it now.
+        self.do('play')
+        self.assertEqual(self.one()['player']['track']['title'], '2 Harbor notes')
+        self.do('stop')
+        self.add('n2', 'now')
+        self.assertEqual(self.titles(), ['2 Slow lights', '2 Harbor notes', '3 Quiet orbit', '1 First signal'])
+        self.engine.restart()
+        self.assertEqual((self.one()['player']['queue'], self.titles()), (None, []))
+
+    def test_a_stopped_list_that_somebody_empties(self):
+        self.do('next')
+        self.do('stop')
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': self.list()['revision']})
+        self.assertEqual(self.titles(), [])
+        self.add('n1')
+        self.assertEqual((self.one()['state'], self.titles()), ('playing', ['1 First signal']))
+
+    def test_a_list_that_has_run_out(self):
+        for _ in range(3):
+            self.now += 181
+            self.one()
+        self.assertEqual((self.one()['state'], self.titles()), ('stopped', []))
+        self.add('n1')
+        self.assertEqual((self.one()['state'], self.titles()), ('playing', ['1 First signal']))
+        self.do('next')
+        self.do('play')
+        self.assertEqual(self.one()['player']['track']['title'], '1 Morning light')
+
+    def test_a_book_is_one_item(self):
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': self.list()['revision']})
+        self.add('novel')
+        self.add('n1')
+        self.do('repeat', mode='one')
+        self.do('next')
+        self.assertEqual((self.one()['player']['queue']['length'], len(self.titles())), (3, 2))
+        for chapter in ('Chapter 2', 'Chapter 3'):
+            self.now += 1201
+            self.assertEqual(self.one()['player']['track']['title'], chapter)
+        self.now += 1201
+        self.assertEqual(self.one()['player']['track']['title'], '1 First signal')  # The book does not repeat.
+        self.do('previous')
+        self.assertEqual(self.one()['player']['track']['title'], 'Chapter 1')
+
+    def test_adding_to_a_room(self):
+        self.add('n1', output='out-kitchen')
+        self.assertEqual(self.titles()[-1], '1 First signal')
+        other = self.add('night', output='out-garden')['results'][0]['id']
+        self.assertEqual((self.state()['inputs'][other]['state'], self.heard('out-garden')), ('playing', [other]))
+        self.engine.right = 'setup'
+        self.apply({'kind': 'route', 'from': 'in-studio', 'to': 'out-kitchen', 'ifBusy': 'mix'})
+        self.assertEqual(self.add('n1', output='out-kitchen')['code'], 'output_busy')
+        self.assertNotIn('code', self.add('n1', output='out-kitchen', ifBusy='mix'))
+        self.assertEqual(self.heard('out-kitchen'), ['in-1', 'in-studio'])
+        self.assertNotIn('code', self.add('n1', output='out-kitchen', ifBusy='replace'))
+        self.assertEqual(self.heard('out-kitchen'), ['in-1'])
+
+    def test_a_full_list(self):
+        for _ in range(340):
+            self.add('tide')
+        self.assertEqual((self.add('tide')['code'], self.add('night')['code']), ('queue_full', 'queue_full'))  # 1,023 are there.
+        self.assertNotIn('code', self.add('t1'))
+        page, count = self.list(), 0
+        while True:
+            count += len(page['items'])
+            if 'nextCursor' not in page:
+                break
+            last, page = page['nextCursor'], self.ask('queue', {'input': 'in-1', 'cursor': page['nextCursor']})
+        self.assertEqual(count, 1024)
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': page['revision']})
+        self.assertEqual(self.ask('queue', {'input': 'in-1', 'cursor': last})['code'], 'cursor_expired')
+
+    def test_a_late_wish_does_not_come_back_after_the_list_was_emptied(self):
+        old = lambda id: {'requestId': id, 'engineInstance': self.engine.instance, 'ageMs': 5000}
+        change = {'kind': 'enqueue', 'input': 'in-1', 'source': {'id': 'n1'}, 'at': 'end'}
+        self.assertNotIn('code', self.apply({**change, 'source': {'id': 'n2'}}, client='client-2'))
+        self.assertNotIn('code', self.apply(change, **old('a')))  # Somebody else has added something: that is no reason.
+        self.apply({'kind': 'dequeue', 'input': 'in-1', 'all': True, 'revision': self.list()['revision']}, client='client-2')
+        self.assertEqual(self.apply(change, **old('b'))['code'], 'newer_command')
+
+    def test_the_sleep_timer(self):
+        self.assertIn('sleep', self.one()['can'])
+        self.do('repeat', mode='all')
+        volume = self.state()['outputs']['out-kitchen']['volume']
+        self.do('sleep', afterMs=60_000)
+        self.now += 20
+        self.assertEqual(self.one()['player']['sleep'], {'leftMs': 40_000})
+        self.do('sleep', afterMs=None)
+        self.now += 60
+        self.assertEqual((self.one()['state'], self.one()['player']['sleep']), ('playing', None))
+        self.do('sleep', afterMs=60_000)
+        self.now += 61
+        self.assertEqual((self.one()['state'], self.one()['player']['sleep'], self.state()['outputs']['out-kitchen']['volume']), ('stopped', None, volume))
+        self.assertEqual(self.do('sleep', afterMs=60_000)['code'], 'not_active')
+        for action, more in (('stop', {}), ('pause', {}), ('next', {}), ('previous', {}), ('play', {'source': {'id': 'tide'}})):
+            self.do('play')
+            self.do('sleep', afterMs=60_000)
+            self.do(action, **more)
+            self.assertIsNone(self.one()['player']['sleep'], action)
+        self.engine.sleeps = False
+        self.assertEqual(self.do('sleep', afterMs=60_000)['code'], 'unsupported')
+
+    def test_a_book_keeps_the_place_where_sleep_began(self):
+        self.do('play', source={'id': 'novel'})
+        self.do('sleep', afterMs=600_000)
+        self.now += 900
+        self.assertEqual(self.one()['state'], 'stopped')
+        self.assertEqual(self.engine.places['novel'][:2], (1, 600_000))
+
+    def search(self, text, **more):
+        return {one['source']: one for one in self.ask('search', {'text': text, **more})['sources']}
+
+    def test_the_order_of_a_search(self):
+        titles = lambda text: [(one['title'], one['match']) for one in self.search(text)['src-folders']['items']]
+        self.assertEqual(titles('  EARLY  tídé '), [('Early tide', 'exact')])
+        self.assertEqual(titles('ea'), [('Early tide', 'begins')])
+        self.assertEqual(titles('li'), [('1 Morning light', 'word'), ('2 Slow lights', 'word')])
+        self.assertEqual(titles('igh'), [('1 Morning light', 'contains'), ('2 Slow lights', 'contains'), ('Night signals', 'contains')])
+        self.assertEqual([(one['title'], one['match'], one['in']) for one in self.search('harbor')['src-server']['items']], [('Synthetic guide', 'related', 'Synthetic Ben Harbor')])
+        self.assertNotIn('Early', json.dumps(self.ask('log', {})))
+
+    def test_more_than_one_page(self):
+        self.engine.search_many = True
+        found, names = self.search('synthetic song'), []
+        self.assertEqual((found['src-server'].get('truncated'), found['src-server']['items']), (None, []))
+        page = found['src-folders']
+        while True:
+            names += [one['id'] for one in page['items']]
+            if 'nextCursor' not in page:
+                break
+            page = self.search('synthetic song', source='src-folders', cursor=page['nextCursor'])['src-folders']
+        self.assertEqual((len(names), len(set(names))), (45, 45))
+        server = self.search('synthetic')['src-server']
+        self.assertEqual((len(server['items']), server['truncated'], 'nextCursor' in server), (20, True, False))
+        self.assertNotIn('code', self.add(names[7]))
+
+    def test_a_slow_server_holds_up_nothing_and_typing_on_ends_the_old_one(self):
+        self.engine.search_slow = 1.5
+        begun = time.monotonic()
+        first = self.search('synthetic')
+        self.assertEqual((first['src-folders']['state'], first['src-server']['state']), ('done', 'searching'))
+        self.assertEqual(self.search('synthetic', source='src-server')['src-server']['state'], 'done')
+        self.assertLess(time.monotonic() - begun, 1.9)  # The first search went on; it was not begun anew.
+        self.engine.search_slow, got = 30, []
+        old = threading.Thread(target=lambda: got.append(self.ask('search', {'text': 'early'})))
+        old.start()
+        time.sleep(0.2)
+        self.assertNotIn('code', self.ask('output', {'id': 'out-kitchen', 'percent': 10}))
+        self.engine.search_slow = 0
+        self.search('early t')
+        old.join(0.5)
+        self.assertEqual([one.get('code') for one in got], ['cancelled'])
+
+
+for name in [name for name in dir(Rules) if name.startswith('test_') and name not in vars(Lists)]:
+    setattr(Lists, name, None)
+
+
 class Client:
     def __init__(self, port, headers=(), path='/v1/app'):
         self.socket = socket.create_connection(('127.0.0.1', port), timeout=5)
@@ -1314,6 +1566,23 @@ class Wire(unittest.TestCase):
         self.assertEqual(self.http('POST', '/fake/notice', {'kind': 'No word'})[0].status, 400)
         self.http('POST', '/fake/notice', {'kind': 'update_went_back', 'cause': 'restarts', 'from': '26.1.1', 'to': '26.1.0'})
         self.assertEqual(self.http('GET', '/v1/router/notices')[1]['notices'][0]['cause'], 'restarts')
+
+    def test_a_search_has_a_place_of_its_own(self):
+        self.begin()
+        self.http('POST', '/v1/router/apply', {'changes': [play()]})
+        self.http('POST', '/fake/search', {'slow': 30})
+        client = self.connect()
+        search = client.request('search', {'text': 'early'})
+        others = {client.request('changes', {'at': self.server.engine.at(), 'timeoutMs': 900}) for _ in range(4)}
+        volume = client.request('output', {'id': 'out-kitchen', 'percent': 3})
+        self.assertEqual(client.until(lambda one: one.get('id') == volume)['error']['code'], 'rate_limited')  # Four are open, without the search.
+        newer = client.request('search', {'text': 'early t'})
+        self.assertEqual(client.until(lambda one: one.get('id') == search)['error']['code'], 'cancelled')
+        self.assertNotIn(newer, others)
+        self.http('POST', '/fake/sleep', {'works': False})
+        inputs = self.http('GET', '/v1/router/state')[1]['inputs']
+        self.assertEqual([one['state'] for one in inputs], ['playing', 'playing'])
+        self.assertFalse([one['id'] for one in inputs if 'sleep' in one.get('can', [])])
 
     def test_a_slow_client_gets_only_the_end_and_whole(self):
         self.begin()

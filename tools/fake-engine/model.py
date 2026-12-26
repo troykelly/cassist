@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import lines
+import listing
 import schema
 
 sys.path.insert(0, str(Path(__file__).parents[2] / 'api/router'))
@@ -150,8 +151,8 @@ def world(name):
     return rooms
 
 
-class Engine(lines.Setup):
-    Refused, OK, done = Refused, OK, staticmethod(done)
+class Engine(lines.Setup, listing.Listing):
+    Refused, OK, done, BOOKS, LIBRARY, LENGTH_MS = Refused, OK, staticmethod(done), BOOKS, LIBRARY, LENGTH_MS
 
     def __init__(self, clock=time.monotonic, home='home', real_fades=False):
         self.real_fades = real_fades  # Without it, a fade is at its end at once.
@@ -170,6 +171,7 @@ class Engine(lines.Setup):
         if home != 'empty':
             self.data['inputs']['in-studio'] = self._input('in-studio', 'Synthetic studio', 'aes67', state='playing', lead={'ms': 200, 'setBy': 'learned'}, health=OK)
         self.begin_setup()
+        self.begin_listing()
         with self.lock:
             self._commit(copy.deepcopy(self.data), {name: {} for name in LISTS})
 
@@ -239,6 +241,8 @@ class Engine(lines.Setup):
             self.tick_setup()
             new, ended = copy.deepcopy(self.data), []
             for one in new['inputs'].values():
+                if self._sleeping(one) and one['temporary']:
+                    ended.append(one['id'])
                 track = one['player'] and one['player']['track']
                 if one['state'] == 'playing' and track:
                     now = self._position(one)
@@ -268,7 +272,9 @@ class Engine(lines.Setup):
         return track['positionMs'] + (int((self.clock() - one['_since']) * 1000) if one['state'] == 'playing' and not one.get('_waits') else 0)
 
     def _begin(self, one, place, position=0):
-        songs = one['_songs']
+        songs = self._songs(one)
+        if not one.get('_book'):
+            one['_at'] = place
         self.tracks += 1
         length = CHAPTER_MS if one.get('_book') else None if songs[place][0] == 'url' and one['kind'] != 'announcement' else LENGTH_MS
         one['player']['track'] = {**reader.INSIDE['track'], 'trackInstance': self.tracks, 'title': songs[place][2], 'positionMs': position, 'durationMs': length}
@@ -276,7 +282,7 @@ class Engine(lines.Setup):
             one['_files'] = [*one.get('_files', []), self.tracks]
             one['player']['track'].update(skip='time', keepsPlace=True)
             self._show_back(one)
-        one['player']['queue'] = {'position': place + 1, 'length': len(songs), 'truncated': False}
+        self._show_queue(one, place + 1)
         one['_since'] = self.clock()
 
     # Books: a place in the whole book is a sum, because all chapters of the fake have one length.
@@ -300,12 +306,12 @@ class Engine(lines.Setup):
     def _keep(self, one, now):
         file = one['player']['queue']['position']
         self.places[one['_book']] = file, min(now, CHAPTER_MS), self.clock()
-        if file == len(one['_songs']) and now > CHAPTER_MS - 30_000:
+        if file == len(self._songs(one)) and now > CHAPTER_MS - 30_000:
             del self.places[one['_book']]
 
     def _go(self, one, whole):
         """A jump in a book."""
-        end = len(one['_songs']) * CHAPTER_MS
+        end = len(self._songs(one)) * CHAPTER_MS
         file, ms = divmod(min(max(0, whole), end - 1), CHAPTER_MS)
         if file + 1 != one['player']['queue']['position']:
             self._begin(one, file)
@@ -321,23 +327,10 @@ class Engine(lines.Setup):
             one['_back'] = one['_anchor']
         self._show_back(one)
 
-    def _step(self, one, by, natural=False):
-        songs, place, repeat = one['_songs'], one['player']['queue']['position'] - 1, one['player']['modes']['repeat']
-        if natural and repeat == 'one':
-            return self._begin(one, place)
-        place += by
-        if len(songs) == 1 and by > 0 and not natural:
-            return self._stop(one)  # `next` on a single file always stops, also if it repeats.
-        if place >= len(songs):
-            if repeat == 'off':
-                return self._stop(one)
-            place = 0
-        self._begin(one, max(0, place))
-
     @staticmethod
     def _stop(one):
         one.update(state='stopped', reason=None, waitsFor=None, startsInMs=None)
-        one['player'].update(track=None, queue=None)
+        one['player'].update(track=None, sleep=None)
         one['_back'] = one['_anchor'] = one['_skipped'] = None
 
     def _reaches(self, data, id, seen=()):
@@ -457,6 +450,7 @@ class Engine(lines.Setup):
             group['volume'] = max((one for one in volumes if one is not None), default=None)
         for one in data['inputs'].values():
             if one['player']:
+                one['_sleeps'] = self.sleeps
                 self._able(one)
 
     @staticmethod
@@ -466,6 +460,7 @@ class Engine(lines.Setup):
             one['can'] = ['stop'] if one['state'] == 'playing' else ['play']
             return
         one['can'] = (['play'] if one['_source'] else []) + {'starting': ['pause', 'stop', 'start_now'], 'playing': ['pause', 'stop', 'next', 'previous', 'seek'], 'paused': ['resume', 'stop', 'next', 'previous', 'seek']}.get(one['state'], []) + ['repeat', 'shuffle']
+        one['can'] += ['sleep'] if one['_sleeps'] and one['state'] in ('playing', 'starting') else []
 
     @staticmethod
     def _sounds(data, route):
@@ -479,6 +474,8 @@ class Engine(lines.Setup):
         if name == 'inputs' and one['player'] and one['player']['track']:
             shown = copy.deepcopy(shown)
             shown['player']['track']['positionMs'] = self._position(one)
+            if one['player']['sleep']:
+                shown['player']['sleep'] = {'leftMs': max(0, int((one['player']['sleep']['until'] - self.clock()) * 1000))}
         if name == 'routes' and one['fade']:
             shown.update(gain=self._gain(one), fade={**one['fade'], 'leftMs': self._left(one)})
         return shown
@@ -671,7 +668,7 @@ class Engine(lines.Setup):
                     raise Refused('newer_command')
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
-                    for thing in {thing for _, things in wishes for thing in things}:
+                    for thing in {thing for kind, things in wishes if kind != 'add' for thing in things}:
                         mine = self.last.setdefault(thing, {})
                         when, there = mine.get(client, (wished, None))
                         # They can arrive in another order.
@@ -696,12 +693,14 @@ class Engine(lines.Setup):
             return made.get(id) or (groups[id]['outputs'] if id in groups else [id])
         for change in changes:
             action = change.get('action', change['kind'])
+            if action == 'dequeue' and change.get('all'):
+                wishes.append(('quiet', {('list', change['input'])}))
             ends = [route for route in routes.values() if route['id'] == change.get('route') or route['from'] == change.get('from') and route['to'] in rooms(change.get('to'))]
             values, louder = set(), False
             if action in ('output', 'setVolume') and 'percent' in change:
                 values = {('volume', id) for id in rooms(change.get('id') or change.get('output'))}
                 louder = change['percent'] > max((outputs[id]['volume'] or 0 for _, id in values if id in outputs), default=0)
-            elif action in ('repeat', 'shuffle'):
+            elif action in ('repeat', 'shuffle', 'sleep'):
                 values, louder = {(action, change.get('input'))}, True
             elif action in ('setRoute', 'fade', 'route'):
                 mute = change.get('mute', False if action == 'fade' and 'gain' in change else None)  # A fade to a gain is heard.
@@ -709,6 +708,9 @@ class Engine(lines.Setup):
                 louder = mute is False or any(route['gain'] < change.get('gain', -900) for route in ends)
             if values:
                 wishes.append(('value' if louder else 'quiet', values))
+            if action in ('enqueue', 'moveQueued'):
+                wishes.append(self._added(change, rooms))
+                continue
             if action not in COUNTED or action == 'setGroup' and not set(change.get('outputs', change.get('add', []))) - set(rooms(change['group'])):
                 continue
             found, open_ones = set(), [route['to'] for route in ends if 'route' in change] + [change[name] for name in ('input', 'output', 'to', 'id', 'from', 'group') if isinstance(change.get(name), str)]
@@ -721,9 +723,19 @@ class Engine(lines.Setup):
                         open_ones += outputs[id]['members']
             for id in found & set(outputs):
                 found.update(one['id'] for one in Batch(self, self.data, {}, '', '').sources_of(id) if one['player'])
+            if action in ('play', 'playHere') and change.get('source'):
+                wishes.append(('quiet', {('list', id) for id in found & set(self.data['inputs'])}))
             begins = action != 'setRoutes' or any(not any(route['from'] == source and route['to'] == to for route in routes.values()) for source in change['from'] for to in rooms(change['to']))
             wishes.append(('quiet' if action in QUIET or not begins else 'loud', found))
         return wishes
+
+    def _added(self, change, rooms):
+        """Adding to a list. Only what emptied the list since then is newer; what begins a sound counts as such."""
+        ids = {change['input']} if 'input' in change else {route['from'] for route in self.data['routes'].values() if route['to'] in rooms(change['output'])}
+        players = [self.data['inputs'][id] for id in ids if id in self.data['inputs'] and self.data['inputs'][id]['player']]
+        if change['kind'] == 'enqueue' and (change['at'] == 'now' or not any(one['_list'] and not one['_over'] for one in players)):
+            return 'loud', ids | set(rooms(change['output']) if 'output' in change else [route['to'] for route in self.data['routes'].values() if route['from'] in ids])
+        return 'add', {('list', id) for id in ids}
 
     def _transport(self, body, client, name):
         change = {'kind': 'transport', **body}
@@ -855,6 +867,8 @@ class Engine(lines.Setup):
                     one['player']['modes'].update(repeat='off', shuffle=False)
                     if one['state'] != 'stopped':
                         self._stop(one)
+                    one['_list'], one['_at'], one['_over'] = [], 0, False
+                    one['player']['queue'] = None
             self.searched = None
             for route in new['routes'].values():
                 route['_lost'] = True
@@ -868,7 +882,7 @@ class Engine(lines.Setup):
             self.lock.notify_all()
 
 
-class Batch:
+class Batch(listing.Changes):
     """One list of changes, on a copy."""
 
     def __init__(self, engine, data, refs, client, name):
@@ -956,8 +970,8 @@ class Batch:
     def player(self, name, **more):
         id = self.engine._new('in')
         self.data['inputs'][id] = self.engine._input(id, name, 'player', created=True, createdBy=self.name, removable=True, can=['play'], whenUnheard='pause',
-            health=OK, player={'track': None, 'queue': None, 'modes': {'repeat': 'off', 'shuffle': False, 'applies': True}, 'tags': None, 'preparing': None, 'skipped': None},
-            _songs=[], _since=0, _source=None, **more)
+            health=OK, player={'track': None, 'queue': None, 'modes': {'repeat': 'off', 'shuffle': False, 'applies': True}, 'tags': None, 'preparing': None, 'skipped': None, 'sleep': None},
+            _list=[], _at=0, _over=False, _revision='q0', _since=0, _source=None, _sleeps=True, **more)
         return self.data['inputs'][id]
 
     # One method for each kind of change
@@ -1142,6 +1156,8 @@ class Batch:
                                                               'client': self.client, 'clientName': self.name}][-8:]
                 raise Refused('host_not_allowed', 'source')
             return [('url', 'track', 'Synthetic stream')]
+        if source['id'].startswith('many-'):
+            return [(source['id'], 'track', f"Synthetic song {source['id'][5:]}")]
         if source['id'] in BOOKS:
             return BOOKS[source['id']]
         if source['id'] in LIBRARY:
@@ -1153,18 +1169,14 @@ class Batch:
         return songs
 
     def start(self, one, source):
-        one['_songs'], one['_source'] = self.source(source), {name: value for name, value in source.items() if name != 'begin'}
+        songs, one['_source'] = self.source(source), {name: value for name, value in source.items() if name != 'begin'}
         one['state'], one['reason'] = 'playing', None
         self.take(one)
         self.engine._stop(one)
-        one['state'], one['_files'] = 'playing', []
-        one['_book'] = book = source.get('id') if source.get('id') in BOOKS else None
-        file, ms, when = self.engine.places.get(book, (1, 0, 0)) if source.get('begin') != 'start' else (1, 0, 0)
-        if self.engine.clock() - when > 60:
-            ms = max(0, ms - 5000)  # After a break, a little of what was heard before.
-        self.engine._begin(one, file - 1, ms)
-        if book:
-            one['_run'], one['_jumped'] = self.engine._whole(one), False
+        one['state'], one['_list'], one['_at'], one['_book'], one['_revision'] = 'playing', self.engine.entries(source, songs), 0, None, self.engine._number('q')
+        if one['player']['modes']['shuffle']:
+            self.engine._shuffle(one, True)
+        self.engine._enter(one, 0)
 
     def take(self, one):
         """Somebody wants to hear it now: look again whether its speakers are free."""
@@ -1279,7 +1291,18 @@ class Batch:
         if one['kind'] == 'announcement' and action not in ('play', 'stop'):
             raise Refused('unsupported', 'action', one['id'])
         player = one['player']
+        if action == 'sleep':
+            self.sleep(one, change['afterMs'])
+            return one['id']
+        if action in ('stop', 'pause', 'play', 'resume', 'next', 'previous', 'seek'):
+            self.engine._wake(one)  # Whoever does something is awake.
+        if 'item' in change:
+            self.next_item(one, change['item'])
+            return one['id']
         if action == 'play' and (change.get('source') or one['state'] in ('stopped', 'failed')):
+            if not change.get('source') and one['_list'] and 'url' not in (one['_source'] or {}):
+                self.begin_with(one, 0 if one['_over'] else one['_at'])
+                return one['id']
             if not (source := change.get('source') or one['_source']):
                 raise Refused('not_active', 'source', one['id'])
             self.start(one, source)
@@ -1307,7 +1330,9 @@ class Batch:
         elif action == 'repeat':
             player['modes']['repeat'] = change['mode']
         elif action == 'shuffle':
-            player['modes']['shuffle'] = change['on']
+            if player['modes']['shuffle'] != change['on']:
+                player['modes']['shuffle'] = change['on']
+                self.engine._shuffle(one, change['on'])
         elif action == 'cancel_preparing':
             player['preparing'] = None
         elif action in ('next', 'previous'):
@@ -1329,14 +1354,14 @@ class Batch:
             if seen not in (None, now):
                 raise Refused('stale_track', 'trackInstance', one['id'])
             made = 0
-        book, whole = one.get('_book'), one.get('_book') and self.engine._whole(one)
+        book, whole = (one['_book'], one['_at']) if one.get('_book') else None, one.get('_book') and self.engine._whole(one)
         for step in range(made, wanted):
             if one['state'] == 'stopped':
                 break
             again = way < 0 and not step and self.engine._position(one) > 3000
             self.engine._step(one, 0 if again else way)
         track = one['player']['track']
-        if book and track:
+        if book and track and book == (one['_book'], one['_at']):
             self.engine._jumped(one, whole)
         one['_skipped'] = seen and (seen, way, max(made, wanted), track and track['trackInstance'])
 
@@ -1415,7 +1440,7 @@ def call(engine, operation, body, client='client-1', name='Synthetic client', la
         if operation in ('addresses', 'allow_address', 'remove_address'):
             with engine.lock:
                 return True, getattr(engine, 'addresses_' if operation == 'addresses' else operation)(body, client, name)
-        if operation in lines.LOOKED:
+        if operation in lines.LOOKED or operation in ('search', 'queue'):
             with engine.lock:
                 engine.tick()
                 return True, copy.deepcopy(getattr(engine, f'do_{operation}')(body, client, name))

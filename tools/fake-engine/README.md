@@ -30,6 +30,8 @@ Send these with `POST` and a JSON body. They are not part of the API.
 | Path | Body | What happens |
 | --- | --- | --- |
 | `/fake/pretend` | `{"id": "out-kitchen", "available": false}` | The speaker is gone. Also `other_app`, `volume`, `sync`, `syncInSeconds`, `exactSync` and `volumeUnread`; for an input, `sending`; for a player with a track, `"starting": ["out-kitchen"]` with or without `startsInMs`, and `[]` when it is heard. |
+| `/fake/search` | `{"slow": 3}` | The server answers a search after so many seconds, so the first answer has `searching`. With `"many": true`, both sources have more than 20 for "synthetic". |
+| `/fake/sleep` | `{"works": false}` | An engine without a sleep timer: `sleep` is in no `can`. |
 | `/fake/found` | `{"works": true}` | Speakers and other devices are found in the network: `offers` has them, and `offersWaiting` is true. `look` finds one more after 3 seconds. `false`: nothing is found. |
 | `/fake/settings` | `{"kept": "not_reachable"}` | Settings cannot be kept, until `null` comes. With `"secrets": false`, only secrets cannot. |
 | `/fake/notice` | `{"kind": "update_went_back", "cause": "crashed", "from": "26.1.1", "to": "26.1.0"}` | One more notice. Any other `kind` is seen only with `setup`. |
@@ -52,6 +54,7 @@ To show a speaker that joins, send `"sync": "joining", "syncInSeconds": 4`, and 
 - It checks no token: any one is a client of its own, and several connections with the same one are allowed. Without `--need-pairing`, `/v1/app` also takes a client without `Authorization` and one with `Origin`. So a forgotten token shows only at a real engine.
 - Its 401 is not the closed form of [the app protocol](../../api/app-wire/README.md).
 - Nothing is ever in `preparing`, so there is no `finding`, and nothing is slow.
+- The next item of a list counts as `begun` 10 seconds before the end of the present one. The sleep timer stops the sound without a fade, except with `--real-fades`, where it stops 20 seconds later.
 - Two made-up books, in `books`, with chapters of 20 minutes. Their places live only in memory, also over `/fake/restart`; the way back after a jump ends with a stop, unlike at the engine.
 - A request for a room does not wait 2 seconds or 10 seconds anywhere, so `still_working` never comes over the network.
 - Browsers: one address only, so `move` is always `move_not_possible` and `arrive` `code_not_valid`. All codes give the same right. Of the limits it holds the 4 streams, 32 tries for a code, 24 requests and 16 `browse` in any second; not the 4 requests at a time and not those for each address.

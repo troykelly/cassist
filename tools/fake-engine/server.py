@@ -564,6 +564,13 @@ class Handler(BaseHTTPRequestHandler):
                 if body['what'] not in ('request', 'answer') or type(times) is not int or not 0 <= times <= 100:
                     return self.error('invalid_request')
                 self.server.lose = [body['what']] * times
+            elif self.path == '/fake/search':
+                if type(body.get('slow', 0)) is not int or not 0 <= body.get('slow', 0) <= 60:
+                    return self.error('invalid_request')
+                self.engine.search_slow, self.engine.search_many = body.get('slow', 0), body.get('many', False) is True
+            elif self.path == '/fake/sleep':
+                self.engine.sleeps = body['works'] is True
+                self.engine.tick()
             elif self.path == '/fake/found':
                 with self.engine.lock:
                     self.engine.offers = copy.deepcopy(lines.OFFERS) if body['works'] is True else {}
@@ -671,6 +678,9 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     body = message.get('body')
                     stop = message['op'] == 'router.transport' and isinstance(body, dict) and body.get('action') == 'stop'
+                    if message['op'] == 'router.search':  # It has a place of its own; a newer one ends it.
+                        threading.Thread(target=work, args=({**message, 'body': body}, late), daemon=True).start()
+                        continue
                     if len(open_ones) >= (5 if stop else 4):
                         socket.send({'type': 'error', 'id': id, 'error': Refused('rate_limited').answer()})
                         continue
