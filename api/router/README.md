@@ -734,22 +734,29 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
 - **The aim: a mistake of a client can only make it quieter, never louder.** So what makes it
   quieter acts on what is there when it arrives, also if somebody wished that after it, or the same
   page did. And an older command that starts, moves or raises sound never undoes a newer Stop, mute
-  or lower level. Three limits are known. Over two connections whose clients send `sentMs`, a Play
+  or lower level. Four limits are known. Over two connections whose clients send `sentMs`, a Play
   that was sent normally up to 2 seconds before a Stop, and arrives after it, can still begin; the
   longer its connection was silent, the more, for example up to 8 seconds after four hours (section
   9); another Stop ends it. A command without `sentMs`, from a program over HTTP or a page that has
   no stream at that moment, says nothing about its delay: if it was stuck, it counts from its
   arrival, also after somebody's Stop. And an absolute volume from a client that does not know the
-  volume of now can raise it. A `mute: false` from before a `stop` begins nothing: in a stopped room
-  it changes only the mute. A `stop` in an `apply` does the same when the list takes effect. **A
-  `stop` is carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds
-  until that is saved; after that it is a success with the warning `not_saved_yet`. **If the engine
-  could not note in memory either that something is not saved,** section 5 cannot help after a
-  crash, and the word is `not_guarded_yet` in place of `not_saved_yet`. **An `apply` waits in the
-  same way** if it makes live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute:
-  true` or a smaller `gain`. If that is not on the disk in time, it has `saved: "still_saving"` for
-  the whole list: done, but after a power cut it could be as before, and after a crash too if the
-  note in memory failed. If both are true, `not_on_disk` counts. **`still_saving`, `not_saved_yet`
+  volume of now can raise it. The fourth is no mistake of a client: after a crash or a power cut, a
+  mute or a lower level that was not saved yet is lost, and whoever then turns that sound on hears
+  it as loud as before. A `mute: false` from before a `stop` begins nothing: in a stopped room it
+  changes only the mute. A `stop` in an `apply` does the same when the list takes effect. **A `stop`
+  is carried out at once, also if the disk is slow.** Its answer waits at most 2 seconds until that
+  is saved; after that it is a success with the warning `not_saved_yet`. **If the engine could not
+  note in memory either that something is not saved,** section 5 cannot help after a crash, and the
+  word is `not_guarded_yet` in place of `not_saved_yet`. **An `apply` waits in the same way** if it
+  makes live sound quieter: with `stop`, `unroute`, `setRoutes`, `remove`, `mute: true` or a smaller
+  `gain`. If that is not on the disk in time, it has `saved: "still_saving"` for the whole list:
+  done, but not on the disk yet. After a crash or a power cut the change itself can be lost. After a
+  crash live sound stays silent all the same (section 5), unless the note in memory failed too;
+  whoever then turns it on hears it as it was before the change. If something in the list is
+  `not_on_disk`, `saved` says that. **If the note in memory failed, an `apply` has the warning
+  `not_guarded_yet` too, whatever `saved` says:** at the first result that made live sound quieter
+  and has no warning that goes before it. If each of them has one, it is missing: a known gap.
+  `not_saved_yet` never comes in an `apply`; `saved` says that. **`still_saving`, `not_saved_yet`
   and `not_guarded_yet` speak of the moment of the answer.** No news says that it is saved now, and
   a client does not ask for it: it shows the sentence only together with its message about this
   change, and both go together. If saving does not work at all, `settingsKept` comes, and that is
@@ -823,10 +830,11 @@ longer *lead*). The design:
   `silent_after_crash`. What else plays in that bus is heard. After any other crash nothing is
   silent for this reason. If the engine could not even note that something is not saved
   (`not_guarded_yet`), it cannot know of it after the crash, and the line can be heard again; that
-  is why the warning says so. `mute` and `gain` are as people left them, so a client never shows
-  such a route as muted by somebody. It says: "Cassist ended unexpectedly, and turning something off
-  may not have been saved. So this is silent until you turn it on.", with one button that sends an
-  ordinary `route` for this pair.
+  is why the warning says so. `mute` and `gain` are as they were last SAVED. So what somebody muted
+  or turned down right before the crash can be missing, also with that note, which only says that
+  something was not saved, and not what. A client never shows such a route as muted by somebody. It
+  says: "Cassist ended unexpectedly, and turning something off may not have been saved. So this is
+  silent until you turn it on.", with one button that sends an ordinary `route` for this pair.
   - **Only a new command that sends exactly this line there ends it, and only with a `requestId` and
     the present `engineInstance`,** whoever sends it, a person or an automation: a `route` for this
     pair, a `route` of the line to a group with this room, for each room of the group, or a

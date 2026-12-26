@@ -363,7 +363,7 @@ class Router(unittest.TestCase):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         for rule in ('**`ageMs`, the time since the wish, goes with every `requestId`:** 0 at the first try', '**If it is missing, only what makes it quieter is done,**',
                      'is a wish of now: nothing that came before it over another connection or stream is newer,**', '**If two times are the same, the one from the last row counts as the newer one,**', 'if one of them is refused, the whole list is.**', '**The engine also compares the whole before and after:**',
-                     '**What must always act, a stop, a mute or a lower level, is sent alone.**', '**The aim: a mistake of a client can only make it quieter, never louder.**', 'Three limits are known.'):
+                     '**What must always act, a stop, a mute or a lower level, is sent alone.**', '**The aim: a mistake of a client can only make it quieter, never louder.**', 'Four limits are known.'):
             self.assertIn(rule, text)
         for gone in ('order of sending wins', 'and was wished before it'):
             self.assertNotIn(gone, text)
@@ -491,6 +491,14 @@ class Router(unittest.TestCase):
                         self.assertEqual(one['warning']['message'], DOC['warnings'][one['warning']['code']], case['note'])
                         seen.add(one['warning']['code'])
         self.assertEqual(seen, set(DOC['warnings']))
+
+    def test_a_silence_that_a_crash_can_end_is_told_by_apply_too(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        for rule in ('an `apply` has the warning `not_guarded_yet` too, whatever `saved` says:**', '`not_saved_yet` never comes in an `apply`', 'are as they were last SAVED', 'the change itself can be lost'):
+            self.assertIn(rule, text)
+        warned = [case['body'] for case in EXAMPLES['apply']['answer']['valid'] if any((one.get('warning') or {}).get('code') == 'not_guarded_yet' for one in case['body']['results'])]
+        self.assertEqual({one['saved'] for one in warned}, {'still_saving', 'not_on_disk'})
+        self.assertNotIn('not_saved_yet', json.dumps(EXAMPLES['apply']))
 
     def test_what_could_not_be_saved_is_marked(self):
         """In the answer and at the route, also as news, so that a second client and one after a reload see it."""

@@ -294,6 +294,8 @@
     {"note": "The route wanted sound, but it could be older than the crash", "body": {"changed": false, "results": [{"changed": false, "id": "rt-1", "warning": {"code": "still_silent_after_crash", "message": "This line is still silent after a crash, and nothing was turned on. If the person asked for this sound, read state and send the route again with a new requestId, its engineInstance and ageMs 0."}}]}},
     {"note": "With forUndo: what began, what ended, and what a stop silenced", "body": {"results": [{}, {"id": "rt-9"}], "began": ["rt-9"], "ended": [{"id": "rt-1", "from": "in-player-1", "to": "out-kitchen", "gain": -60, "mute": false}], "revisions": {"in-player-1": "i-2", "out-kitchen": "k-2"}, "silenced": ["out-bath"]}},
     {"note": "Quieter, but the disk has not answered in time", "body": {"results": [{}], "saved": "still_saving"}},
+    {"note": "The same, and a crash alone could bring the sound back", "body": {"results": [{"id": "in-player-1"}, {"warning": {"code": "not_guarded_yet", "message": "This is off or quieter now, but not saved yet. After a crash or a power cut it could be as it was before."}}], "saved": "still_saving"}},
+    {"note": "The same, and something else in the list is not on the disk at all", "body": {"results": [{"id": "in-player-9"}, {"warning": {"code": "not_guarded_yet", "message": "This is off or quieter now, but not saved yet. After a crash or a power cut it could be as it was before."}}], "saved": "not_on_disk"}},
     {"note": "Only checked: no route would end, but the music of a player", "body": {"changed": false, "results": [{"id": "in-player-1"}], "wouldEnd": [], "wouldInterrupt": ["in-player-1"]}}
    ],
    "invalid": [
@@ -353,7 +355,7 @@
    "valid": [
     {"note": "A Stop names the rooms that are silent now", "body": {"silenced": ["out-kitchen", "out-living"]}},
     {"note": "The sound is off, but the disk has not answered in time", "body": {"warning": {"code": "not_saved_yet", "message": "The sound is off, but this is not saved yet. After a power cut it could start again."}}},
-    {"note": "The same, and a crash could bring it back too", "body": {"warning": {"code": "not_guarded_yet", "message": "The sound is off, but this is not saved yet. After a crash or a power cut it could start again."}}},
+    {"note": "The same, and a crash could bring it back too", "body": {"warning": {"code": "not_guarded_yet", "message": "This is off or quieter now, but not saved yet. After a crash or a power cut it could be as it was before."}}},
     {"note": "Taken, not yet heard", "body": {}},
     {"note": "It was paused already", "body": {"changed": false}},
     {"note": "The music pauses, the studio line goes on", "body": {"warning": {"code": "live_goes_on", "message": "Live sound cannot be paused, and is still heard there."}}},
