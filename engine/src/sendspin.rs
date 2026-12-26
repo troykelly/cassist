@@ -7,4 +7,5 @@
 //! yet.**
 
 pub mod clock;
+pub mod rules;
 pub mod wire;

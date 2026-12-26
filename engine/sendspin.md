@@ -3,7 +3,7 @@
 [Sendspin](https://github.com/Sendspin/spec) is an open protocol of the Open Home Foundation for music in several
 rooms. Cassist is to speak it in both directions, as server and as client
 ([#383](https://github.com/troykelly/cassist/issues/383)). **So far there are its messages
-([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)). Nothing in the engine uses them,** and nothing was tried with another
+([`wire`](src/sendspin/wire.rs)), and the clock of a client ([`clock`](src/sendspin/clock.rs)), the rules about who may do what ([`rules`](src/sendspin/rules.rs)). Nothing in the engine uses them,** and nothing was tried with another
 program yet.
 
 **Edition:** the specification at commit `ab78a8fbfb7d55c72010c25ccbffebe814371fed`, 24 December 2026. That is
@@ -48,3 +48,12 @@ filter that the specification prescribes (its section 9.1), on `RawTime`.
   back.
 - **Tests:** the numbers of an independent implementation, aiosendspin 14.0.1, for the same measurements; made-up networks
   with a clock that is 60 millionths off; and numbers that no clock has. That says nothing about a real network.
+
+## Who may do what
+
+- **What a server may do** follows from the key of the connection, as the specification's table says. A client refuses
+  an activation with the reason that fits.
+- **Which server a client keeps,** if several want it: the one that plays before the one that pairs before an idle one, and
+  never one whose pairing runs right now.
+- **What Cassist uses on a device** is only what its owner allowed: nothing on an unknown one, no input without a yes of
+  its own, and nothing at all if a paired device does not know the pairing any more.
