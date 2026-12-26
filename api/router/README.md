@@ -244,8 +244,9 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   and the person can tap again. For a group, `expect` names its outputs.
   - **If one side of a crossfade ends in another way,** because it is taken off or gets a `gain` of
     its own, the other goes on alone: `in` to its target, `out` back to its gain from before.
-    **`out` does not rise if `in` got a `gain` with `onlyDown`:** it goes on to its end. Nor if the
-    command was late (section 3 says what late is): then it stays at its gain of that moment.
+    **`out` does not rise if `in` got a `gain` with `onlyDown`:** it goes on to its end. Nor if any
+    other command that ended `in` was late (section 3 says what late is): then it stays at its gain
+    of that moment.
   - A `fade` with `gain` on a muted route begins in silence and ends the mute.
   - Meanwhile, `gain` is that of the moment when the message was made. Curves: `linear` (left out:
     for `fade`) and `equal_power` (for `crossfade`). **A crossfade never fades into silence:**
@@ -447,10 +448,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   seen. It is compared only if the step would make a room louder. `setVolume` in `apply` has
   `onlyDown` and `from` too. **`setRoute` has `onlyDown` with a `gain`,** for the level of one sound
   in a room: it never raises it above that of now, never ends a mute, and does not go together with
-  `mute`. **If a `fade` runs there to a level at or below this one, it goes on:** from the lower of
-  this level and that of the moment, to its end, in the time that it has left. The `out` side of a
-  crossfade is such a one. Any other fade ends at the lower of the two. A `correctionMs` outside
-  `correctionRange` is `invalid_request`; if that range is null, `unsupported`.
+  `mute`. The level is then the lower of this one and that of the moment. **If a `fade` runs there
+  whose end is not above that level, it goes on from it,** to its end, in the time that it has left.
+  The `out` side of a crossfade is such a one. Any other fade ends at that level. A `correctionMs`
+  outside `correctionRange` is `invalid_request`; if that range is null, `unsupported`.
 - **A step up never jumps.** A volume changes no `revision`, so `expect` does not notice that
   somebody has turned a room down meanwhile. So a step up also has `from: {OUTPUT: PERCENT}`, one
   value for each output, also for a single one; for a group every output of it whose volume is
@@ -481,13 +482,14 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     answer, with the `ageMs` of the last press; of a slider only the newest position goes. As long
     as the finger is on it, that is a wish of now, without `requestId` and `ageMs`; the last
     position after the finger has left has both, with the time since then: 0 if it did not have to
-    wait. Turning down, an absolute value, mute, `pause` and `stop` never wait for a step up, and
-    they drop the steps up that still wait. After `stale`, or without an answer in time, those are
-    dropped too, and the client begins again from `current` or `state`: the person sees the volume
-    of now and presses again. **The same holds if the answer to a step down says that the loudest of
-    these outputs is quieter than was asked, by more than 2:** then somebody else has turned it
-    down. A finger that is still on the slider goes on from the volume of now, by the way that it
-    moves from there; its place on the slider does not count any more.
+    wait. Turning down, mute, `pause` and `stop` never wait. An absolute value waits for no answer
+    to a step up either; only in a page one that raises waits as said under `requestId` for what
+    makes sound. All of these drop the steps up that still wait. After `stale`, or without an answer
+    in time, those are dropped too, and the client begins again from `current` or `state`: the
+    person sees the volume of now and presses again. **The same holds if the answer to a step down
+    says that the loudest of these outputs is quieter than was asked, by more than 2:** then
+    somebody else has turned it down. A finger that is still on the slider goes on from the volume
+    of now, by the way that it moves from there; its place on the slider does not count any more.
   - **A client that gets only an absolute value,** such as an automation or a slider of Home
     Assistant, sends it as it is, without `from`, `expect` and `onlyDown`: a new wish. Said openly:
     it can make a room louder that somebody has just turned down. The same is the way for a group so
@@ -659,9 +661,12 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
       counts too,** because it may have been on its way: in doubt it is silent.
     - Its rooms are those that it reaches when it is accepted: through all buses, each room of a
       group, and the known members of a Google speaker group and that group itself.
-    - Greater and smaller: than the present value when it arrives, and while a fade runs, smaller
-      only if it is also not above the end of that fade; for a group, than the volume of the group.
-      A `route`, a `play` and a `resume` count as starting sound, also where they change nothing.
+    - Greater and smaller: than the present value when it arrives, for a group, than the volume of
+      the group. **While a newer fade there goes down, also the `out` side of a crossfade, an older
+      `gain` or `fade` for that route is never the last row and gets `newer_command`:** it could
+      only stop or delay what is getting quieter. `onlyDown`, `mute: true` and taking away are done
+      all the same. A `route`, a `play` and a `resume` count as starting sound, also where they
+      change nothing.
     - **Every change in a list, and every part of a change, is held against each row that it belongs
       to; if one of them is refused, the whole list is.** Only if all of it belongs to the last row,
       it counts as that; changes that touch no sound, such as `rename`, do not matter there. **The
@@ -672,9 +677,10 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
       here. So a late list with a Stop and a Play in it does nothing at all, and a client then says
       that nothing was stopped either. **What must always act, a stop, a mute or a lower level, is
       sent alone.**
-    - **Late** is what is above 10,000, what has no `ageMs`, and what something newer was wished
-      against. What a late command from the last row would raise elsewhere, such as the `out` side
-      of a crossfade whose `in` it takes away, stays as it is at that moment.
+    - **Late** is what is above 10,000, what has no `ageMs`, and what is older than another wish for
+      the same route, or for the crossfade that it is part of, also where that does not count in the
+      table. What a late command from the last row would raise elsewhere, such as the `out` side of
+      a crossfade whose `in` it takes away, stays as it is at that moment.
     - Above 10,000 it only asks, except for the last row. That is no leave to repeat for longer: 10
       seconds hold for a client in every row.
     - A delay in the network is added to `ageMs`, if the client says when it sent the command:
@@ -703,12 +709,14 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
     answers, **but keeps their ids** for the 10 minutes, at least 8,192: only such an id gets
     `outcome_unknown`. A new id is always taken, or gets `rate_limited` if even the ids are full; a
     `stop` is taken even then, also a repeated one, as long as the engine is sure that it has not
-    run yet. If it then has no room for the id, the next repeat is one that it can no longer judge:
-    **A `stop` whose id the engine can no longer judge, because old ids had to go, is carried out if
-    its `ageMs` is 0 or missing, and it had no delay:** then it is a new press. Otherwise it can be
-    the repeat of an old one, and gets `outcome_unknown`, so that it cannot silence new music. This
-    is only for `stop`, never with another `engineInstance`. An `ask` for such an id does nothing
-    either, and gets `outcome_unknown`.
+    run yet. **If it has no room for the id of such a `stop`,** then for the next 10 minutes it can
+    no longer judge any `stop` of this client whose id it does not know, also once there is room
+    again. For that one, "the id stays" does not hold. **A `stop` whose id the engine can no longer
+    judge, because old ids had to go, is carried out if its `ageMs` is 0 or missing, and it had no
+    delay:** then it is a new press. Otherwise it can be the repeat of an old one, and gets
+    `outcome_unknown`, so that it cannot silence new music. This is only for `stop`, never with
+    another `engineInstance`. An `ask` for such an id does nothing either, and gets
+    `outcome_unknown`.
   - A slider sends at most 10 values a second, and always the newest. Its steps need no `requestId`,
     although our apps otherwise always send one; only the last value has one; without a `requestId`,
     no `engineInstance` is needed either.
