@@ -381,7 +381,7 @@ before all of it can: if a `play` in it is dropped by a `stop`, the whole list i
   | --- | --- | --- |
   | `skip` | `track`: show Previous and Next. `time`: show Back and Forward by `skipSeconds`, which send `byMs`. A word that is not known: `track` | `track` |
   | `skipSeconds` | always 30 for now | 30 |
-    | `keepsPlace` | the engine keeps its place, and can write it down | false |
+  | `keepsPlace` | the engine keeps its place, and can write it down | false |
   | `partOf` | the title of the book, or of the podcast. `title` is that of the file, such as "Chapter 1", so a client shows `partOf` as the heading and `title` below it. Untrusted text, like every title | null: none, or not known |
   | `canGoBack` | `seek` with `back` works | false |
   | `placeBefore` | about where that is in the whole book, for "Back to 3:12:40"; null: "Back to where you were" | null |
@@ -814,11 +814,11 @@ the others:
      and with which right, and sets the cookie again. If the engine cannot tell, it answers 503,
      never `paired: false`. **`session` never deletes a cookie, also not with `paired: false`,** and
      a page sends `leave` only after a tap. A pairing can come back, for example when the clock of
-     the computer Cassist runs on was wrong for a while. So the page asks `session` again when it is
-     opened or seen, at most once a minute. The page calls it when it is loaded, once a day while it
-     stays open and has a stream, right after `arrive`, and after a `not_paired` or a stream that
-     ended without a reason. So a page that stays open for months does not lose the cookie, and a
-     tab that is seen again costs no further request.
+     the computer Cassist runs on was wrong for a while. So a page that is not paired asks `session`
+     again when it is opened or seen, at most once a minute. The page calls it when it is loaded,
+     once a day while it stays open and has a stream, right after `arrive`, and after a `not_paired`
+     or a stream that ended without a reason. So a page that stays open for months does not lose the
+     cookie, and a paired tab that is seen again costs no further request.
    - **`POST /v1/browser/leave`** ends the own pairing and all its streams at once, then answers as
      `leave` does. **Only the answer with `saved: "saved"` deletes the cookie.** With `not_on_disk`
      and `still_saving` it stays: it opens nothing any more, but the engine knows by it who asks
@@ -1419,8 +1419,9 @@ never at each key.
 | `required`, `advanced` | `advanced` stands behind "More settings" |
 | `default` | The value that counts if the field is left out |
 | `min`, `max`, `unit`, `maxBytes`, `choices` | Limits. A network card or a clock is a `choice` that the engine fills in |
+| `note` at a choice or at a word of `special` | Shown beside it, before it is taken, never only in a help page: "Not proven. In long tests, packets of this length were lost." It can be taken all the same. English, from the engine: a client without words of its own for it shows it as it is |
 | `form`, `example` | Of an address: `ip`, `ip_port` or `url` |
-| `special` | At a number: words in its place, such as `as_sender`. **No number has a secret meaning,** such as 0 for "as the sender" |
+| `special` | At a number, an address or a text: words in its place, such as `as_sender`, `any` for "any sender" or `direct` for "sent to us directly". **No number has a secret meaning,** such as 0 for "as the sender", and `null` is never such a word: it means the default |
 | `onlyIf` | The field exists only if a choice has one of these values. One level only |
 | `warnings` | To be read before this field is turned on |
 | `make` | Of a secret: the engine can make a good one |
@@ -1484,17 +1485,18 @@ here.
     off, a line still counts as sounding at a Stop. After 10 minutes without its sender, its next
     start is a new event. So a doorbell that rang 5 minutes before a Stop is heard at its next ring.
   - **A `stop` in a room pauses it there,** for each line that sounds there at that moment, also
-    through a bus, or is on its way there.  So is one whose sender broke off less than those 30
-    seconds ago. Of a group, or of several rooms at once, it is paused in every room of that Stop,
-    if it sounds in one of them. The line then stays silent there, also if its sender breaks off and
-    comes back, or something else is played there meanwhile. A line that was silent at that moment,
-    such as a doorbell, is not touched: its next start is a new event. An `unroute` pauses nothing.
+    through a bus, or is on its way there. So is one whose sender broke off less than those 30
+    seconds ago. Of a group it is paused in every room of that Stop, if it sounds in one of them;
+    two Stops in one list each count for themselves. The line then stays silent there, also if its
+    sender breaks off and comes back, or something else is played there meanwhile. A line that was
+    silent at that moment, such as a doorbell, is not touched: its next start is a new event. An
+    `unroute` pauses nothing.
   - The pause ends with whatever brings the line there, such as a `route`, also through a bus and
     also from an automation, but never one that was wished before the Stop or is the repeat of such
     a one; with `startOn` or `enabled: true` in a `change_line` for it, also if the value stays the
     same; or when its sender was away for those 10 minutes without a break. A line that is switched
     off, or has new settings and no sender yet, counts as away. It holds over a restart of the
-    engine, and the 10 minutes then begin anew.
+    engine, and the 10 minutes then begin anew, but not the 30 seconds.
   - **Everybody with `view` sees it:** `pausedByStop` at the input names the outputs. A client says
     there "Stopped here. It no longer begins by itself.", with one button that sends an ordinary
     `route` of this input to this output. The end is news like any other; no client counts the 10
