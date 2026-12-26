@@ -1277,9 +1277,10 @@ are only text to show. A page makes a link only of a `terms` or `url` that begin
 - **`noAccess`:** a device is paired and has no access now. `limit_unknown`: "This version of
   Cassist does not know what this device may use. It has no access." That happens if an older
   version runs again after a failed update; the device keeps its pairing and hears 503.
-  `ended_by_clock`: the clock of the computer was wrong for a while; the device hears 401, and its
-  access comes back once the clock is right. An open word: for one that it does not know, a client
-  says "This device has no access now." Such a device can be removed like any other.
+  `ended_by_clock`: the clock of the computer was wrong for a while. A client with a token hears
+  401, a browser counts as not paired (section 6), and its access comes back once the clock is
+  right. An open word: for one that it does not know, a client says "This device has no access now."
+  Such a device can be removed like any other.
 - `setups` counts the devices with `setup` that really have access. **A browser is paired at one
   address of Cassist.** If that name goes, or the computer gets another IP address, the browser must
   be paired again, unless it moved before; apps need not. The engine keeps for each browser which
@@ -1346,12 +1347,13 @@ later engine breaks no older app.
   addresses, but lets devices in only where it knows that they are at home. The first: it cannot
   tell what the home network is, and only the computer that it runs on gets in. The second: it has
   read its network cards, and none of them is at home, for example in a container or on a rented
-  server; again only the computer itself gets in. The third: nobody gets in over the network cards
-  in `cards`. Over the others they do, but not always if such a card is in the same network. At most
-  one of the three at a time, in this order.
+  server; again only the computer itself gets in. The third: it cannot tell what some network cards
+  are, and refuses connections over them. That can also shut out devices on another card in the same
+  network. The usual rules for networks at home hold everywhere all the same. At most one of the
+  three at a time, in this order.
   - `cards` is always there with these three kinds: the names of such cards, 0 to 64 plain texts
-    from the system, such as `eth1`. It is only to show, as text; who gets in never depends on it. A
-    card that it does not name is not proven to be fine. If the list is empty, a client names none.
+    from the system, such as `eth1`. It is only to show, as text; who gets in never depends on it,
+    and it need not name them all. If the list is empty, a client names none.
   - `saw`, only with `no_home_network`: what the cards are instead, 0 to 8 open words, each once:
     `virtual`, `tunnel`, `mobile`, `public_address`. A client leaves out a word that it does not
     know.
