@@ -2450,6 +2450,41 @@ fn the_connected_address_comes_first() {
     assert_eq!(last(&core), [8, 3, 77]);
 }
 
+/// Whoever follows the list is told only when `revision` changes. That a stream ended can
+/// change which address comes first, and nothing else would say so for a long time.
+#[test]
+fn the_list_is_told_anew_when_a_connected_stream_ends() {
+    let mut core = core("a", 1, 5);
+    let browse = core.browse("_rtsp._tcp", None, 0);
+    let mut message = offer("x", false, 4_500);
+    let second = Record {
+        data: Data::A(Ipv4Addr::new(192, 0, 2, 77)),
+        ..message.answers[3].clone()
+    };
+    message.answers.push(second);
+    core.receive(LINK, neighbour(8, 5353), message, 100, &mut Vec::new());
+    let at = |last: u8| SocketAddr::from(([192, 0, 2, last], 1));
+    for (id, last) in [(1, 77), (2, 8), (3, 8)] {
+        core.need(id, "_rtsp._tcp", "x");
+        if id < 3 {
+            core.connected(id, at(last));
+        }
+    }
+    drain(&mut core, 5_000);
+    let first = |core: &Core| core.found(browse)[0].addresses[0];
+    assert_eq!(first(&core), at(77).ip());
+    // The third one was never connected, so its end changes nothing.
+    for (id, is_news, comes_first) in [(3, false, 77), (1, true, 8), (2, true, 8)] {
+        let before = core.revision();
+        core.release(id);
+        let mut out = Vec::new();
+        core.poll(5_000, &mut out);
+        assert_eq!(core.revision() != before, is_news, "end of {id}");
+        assert_eq!(first(&core), at(comes_first).ip(), "end of {id}");
+        assert!(out.is_empty(), "no message because of it");
+    }
+}
+
 /// Two streams have the same service from two computers, such as one that took over.
 #[test]
 fn each_connected_address_protects_its_computer() {
