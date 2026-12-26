@@ -726,18 +726,26 @@ ahead for a night, the pairings end, and they come back once it is right again. 
 client keeps the credential, says that access has ended, and may try the same one again:
 
 - **By itself** one hour after the last try, plus a random 0 to 50%, and only for 14 days
-  after the first of these answers. It stores the time of that answer with the pairing,
-  so that a restart does not begin the 14 days anew.
-- **When a person opens the app or asks for it,** also after the 14 days, but at most once
-  a minute.
+  after the first of these answers. A longer `Retry-After` counts more. The client stores
+  the time of that first answer with the pairing, so that a restart does not begin the 14
+  days anew.
+- **The clock of the client can be the wrong one,** for example on the same computer. If
+  the stored time lies in the future, the client stores the present time in its place. A
+  clock that jumps ahead only at the client ends the 14 days too early; then the next point
+  still helps.
+- **When a person opens the app or asks for it, and when the client starts,** also after the
+  14 days, but at most once a minute.
 - Only for a pairing that has had a live player watch, and never while a person is
   entering a new code. An app on a phone tries only while it is in use, and never wakes up
   for this.
 - Each try makes the whole check of the certificate first, and sends nothing to an address
   with another key.
-- What the client says stays until a try works, and then goes. Any other answer than
-  success changes neither the text nor the 14 days.
-- A new pairing, or removing this one, ends the tries and deletes the stored time.
+- A try is one round of the [v1 contract](../v1/README.md#following-a-new-address) in a
+  client that may follow a new address: the known addresses, then at most one new one.
+- What the client says stays until a try works, which means a live player watch, and then
+  goes. Any other answer changes neither the text nor the 14 days.
+- A try that works, a new pairing, or removing this one ends the tries and deletes the
+  stored time.
 
 A device that was really removed stays refused. These tries cost one connection an hour.
 
