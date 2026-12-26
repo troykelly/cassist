@@ -110,7 +110,7 @@ backup_spool_failed backup_spool_not_in_memory
 restore_folder_not_empty
 address_changed identity_key_created lan_service_failed pairing_directory_in_use pairing_save_unconfirmed
 speakers_address_refused speakers_or_device speakers_unavailable
-source_cache_unavailable source_user_refused source_unavailable source_no_space
+source_cache_unavailable source_user_refused source_other_version source_unavailable source_no_space
 '''.split())
 # Found by the same search, but not error names: states, a warning from "list", an
 # instruction to serde, two words in the list of pairings, and the two kinds of helper.

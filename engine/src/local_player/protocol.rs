@@ -289,7 +289,8 @@ pub(crate) struct StatusReport {
     /// Present, and `unavailable`, if the folder after `--source-cache` cannot be used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source_cache: Option<String>,
-    /// Only if the service for books is not asked, and why: `source_user_refused`.
+    /// Only if the service for books is not asked, `source_user_refused`, or if its last answer
+    /// was one for a newer player, `source_other_version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source: Option<String>,
     /// Present only if the player was started with network control, because an

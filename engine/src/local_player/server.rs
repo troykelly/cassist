@@ -13,7 +13,7 @@ use super::{
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     remote::RemotePlayer,
-    source::place,
+    source::{place, service},
     volume::{self, Memory, Saved},
     ServeOptions,
 };
@@ -830,7 +830,9 @@ async fn execute(
                         .then(|| "unavailable".to_owned()),
                     // Asked anew, as for each copy and each question to the service: the variables
                     // cannot change while this runs, but the list of users can.
-                    source: (shared.library.has_copies().then(place::problem).flatten())
+                    source: (shared.library.has_copies())
+                        .then(|| place::problem().or_else(service::problem_of_version))
+                        .flatten()
                         .map(str::to_owned),
                     ..report(player.as_ref().ok_or("shutting_down")?)
                 }),
