@@ -239,8 +239,8 @@ pub(super) struct StatusReport {
     /// Absent at 100, because an older client refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) volume: Option<Percent>,
-    /// Present, and true, if somebody may have set a volume that could not be read, until
-    /// somebody sets one.
+    /// Present, and true, if somebody may have set a volume that the player does not know,
+    /// until somebody sets one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) volume_unread: Option<bool>,
     /// Absent if off, for the same reason.

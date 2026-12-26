@@ -178,7 +178,9 @@ pub(super) struct Percent(u8);
 impl Percent {
     /// The only one that leaves every sample as it is.
     pub(super) const FULL: Self = Self(100);
-    /// Of a player whose volume nobody ever set: 18 dB below the full one.
+    /// Of a player whose volume nobody ever set: 18 dB below the full one. This and `QUIET` are
+    /// only for sound that Cassist itself makes quieter. A device with a volume of its own keeps
+    /// that, and Cassist never raises it by itself.
     pub(super) const FIRST: Self = Self(50);
     /// If somebody set a volume that cannot be read: 27 dB below the full one. That can still be
     /// heard, so nobody turns up the amplifier in vain, and startles nobody.

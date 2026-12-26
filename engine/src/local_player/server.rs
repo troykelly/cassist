@@ -392,11 +392,10 @@ async fn serve(
     };
     let remembered = timeout(IO_LIMIT, remembered).await;
     let remembered = remembered.ok().and_then(Result::ok);
-    let remembered = remembered.unwrap_or(Saved::Unread);
-    if let Saved::Volume(found) = remembered {
-        memory.found(found);
+    let (volume, from) = remembered.unwrap_or_else(|| Saved::Unread.start());
+    if from == VolumeFrom::Choice {
+        memory.found(volume);
     }
-    let (volume, from) = remembered.start();
     if let Ok(mut set) = player.hand_over(Command::StartVolume(volume, from)) {
         let _ = timeout(COMMAND_LIMIT, set.finished()).await;
     }

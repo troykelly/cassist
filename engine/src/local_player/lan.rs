@@ -612,12 +612,7 @@ impl Lan {
                                 error.category()
                             });
                         }
-                        Err(error) => {
-                            if error == identity::Error::StateMissing {
-                                let _ = volume.set(Saved::Never);
-                            }
-                            return Err(error.category());
-                        }
+                        Err(error) => return Err(error.category()),
                     }
                 }
             };
@@ -684,7 +679,8 @@ impl Lan {
         self.claimed()?.ok()
     }
 
-    /// The volume in the state folder. Call this after `claim`.
+    /// The volume in the state folder. Call this after `claim`. A missing folder is no sign that
+    /// nobody ever set one: its disk may not be mounted.
     pub(super) fn volume(&self) -> Saved {
         self.volume.get().copied().unwrap_or(Saved::Unread)
     }

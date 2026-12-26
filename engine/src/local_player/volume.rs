@@ -85,8 +85,9 @@ impl Memory {
     }
 
     /// `state` is what the state folder says, if the player has one. What is in the runtime
-    /// directory is never older.
-    pub(super) fn load(&self, state: Saved) -> Saved {
+    /// directory is never older. So if that is there but cannot be read, a louder value in the
+    /// state folder may be the one from before somebody turned the sound down.
+    pub(super) fn load(&self, state: Saved) -> (Percent, VolumeFrom) {
         let runtime = || {
             let file = match fs::File::open(self.runtime.join(NAME)) {
                 Err(error) if error.kind() == ErrorKind::NotFound => return Saved::Never,
@@ -98,9 +99,11 @@ impl Memory {
             percent.map_or(Saved::Unread, Saved::Volume)
         };
         match (runtime(), state) {
-            (Saved::Volume(percent), _) | (_, Saved::Volume(percent)) => Saved::Volume(percent),
-            (Saved::Never, Saved::Never) => Saved::Never,
-            _ => Saved::Unread,
+            (Saved::Never, state) => state.start(),
+            (Saved::Unread, Saved::Volume(older)) if older.get() < Percent::QUIET.get() => {
+                (older, VolumeFrom::Unread)
+            }
+            (runtime, _) => runtime.start(),
         }
     }
 
@@ -130,7 +133,12 @@ impl Memory {
         if !noted {
             // Also possible when the file system is full.
             let _ = fs::remove_file(&temporary);
-            let _ = fs::remove_file(&file);
+            // Emptied, which needs no space. If it were gone, the next start would take that
+            // for a volume that nobody ever set, and could be louder. Nothing helps if there was
+            // no file and none can be made.
+            if fs::File::create(&file).is_err() {
+                let _ = fs::remove_file(&file);
+            }
         }
         noted
     }
@@ -143,8 +151,23 @@ impl Memory {
         };
         let _keeping = self.keeping.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = self.latest.load(Ordering::SeqCst);
-        if latest != NONE && state.volume() != Ok(Some(latest)) {
-            let _ = state.save_volume(latest);
+        if latest == NONE {
+            return;
+        }
+        if state.volume() != Ok(Some(latest)) && state.save_volume(latest).is_err() {
+            return;
+        }
+        self.kept(latest);
+    }
+
+    /// The state folder has this value now. So that counts again, if `note` had to empty the
+    /// file, unless there was another `note` meanwhile. That has the same lock for all it does.
+    fn kept(&self, percent: u8) {
+        let _noting = self.noting.lock().unwrap_or_else(PoisonError::into_inner);
+        let file = self.runtime.join(NAME);
+        let is_empty = fs::metadata(&file).is_ok_and(|file| file.len() == 0);
+        if is_empty && self.latest.load(Ordering::SeqCst) == percent {
+            let _ = fs::remove_file(&file);
         }
     }
 }
@@ -159,23 +182,29 @@ mod tests {
         percent.try_into().unwrap()
     }
 
+    fn chosen(value: u8) -> (Percent, VolumeFrom) {
+        (percent(value), VolumeFrom::Choice)
+    }
+
     #[test]
     fn remembers_the_volume_and_ignores_anything_else() {
         let scratch = Scratch::new();
         let memory = Memory::new(scratch.0.clone(), None);
         let load = || memory.load(Saved::Never);
-        assert_eq!(load(), Saved::Never);
+        assert_eq!(load(), Saved::Never.start());
         for value in [0, 40, 100].map(percent) {
             assert!(memory.note(value));
             memory.keep();
-            assert_eq!(load(), Saved::Volume(value));
+            assert_eq!(load(), (value, VolumeFrom::Choice));
         }
         for text in ["", "101", "-1", "loud"] {
             fs::write(scratch.0.join(NAME), text).unwrap();
-            assert_eq!(load(), Saved::Unread, "{text}");
-            // The other place still counts.
-            let saved = Saved::Volume(percent(30));
-            assert_eq!(memory.load(saved), saved);
+            assert_eq!(load(), Saved::Unread.start(), "{text}");
+            // The other place can have the value from before somebody turned it down.
+            for (older, start) in [(100, 35), (36, 35), (35, 35), (10, 10), (0, 0)] {
+                let start = (percent(start), VolumeFrom::Unread);
+                assert_eq!(memory.load(Saved::Volume(percent(older))), start, "{older}");
+            }
         }
     }
 
@@ -188,31 +217,75 @@ mod tests {
         let folder = Arc::new(folder.unwrap().settle().unwrap());
         let memory = Memory::new(runtime.0.clone(), Some(&folder));
         let load = || memory.load(folder.volume().into());
-        assert_eq!(load(), Saved::Never);
+        assert_eq!(load(), Saved::Never.start());
         memory.note(percent(20));
         memory.keep();
         memory.note(percent(40));
-        assert_eq!(load(), Saved::Volume(percent(40)));
+        assert_eq!(load(), chosen(40));
         fs::remove_file(runtime.0.join(NAME)).unwrap();
-        assert_eq!(load(), Saved::Volume(percent(20)));
+        assert_eq!(load(), chosen(20));
         // No new value can be written, as if the file system were full. The old one goes.
         memory.note(percent(90));
         fs::create_dir(runtime.0.join(TEMPORARY)).unwrap();
-        assert!(!memory.note(percent(20)));
+        assert!(!memory.note(percent(60)));
+        // Until the state folder has it, its older value may be too loud.
+        assert_eq!(load(), (percent(20), VolumeFrom::Unread));
         memory.keep();
-        assert_eq!(load(), Saved::Volume(percent(20)));
+        assert_eq!(load(), chosen(60));
+        // The state folder cannot be written either.
+        let blocked = state.0.join("identity/volume.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(!memory.note(percent(10)));
+        memory.keep();
+        assert_eq!(load(), Saved::Unread.start());
+        fs::remove_dir(&blocked).unwrap();
         fs::remove_dir(runtime.0.join(TEMPORARY)).unwrap();
+        // Without a state folder, the next start knows that there was one.
+        let alone = Memory::new(runtime.0.clone(), None);
+        fs::create_dir(runtime.0.join(TEMPORARY)).unwrap();
+        for before in [true, false] {
+            if !before {
+                fs::remove_file(runtime.0.join(NAME)).unwrap();
+            }
+            assert!(!alone.note(percent(20)));
+            assert_eq!(alone.load(Saved::Never), Saved::Unread.start());
+        }
+        fs::remove_dir(runtime.0.join(TEMPORARY)).unwrap();
+        fs::remove_file(runtime.0.join(NAME)).unwrap();
         // Whatever is wrong with the file, the player starts.
         let file = state.0.join("identity/volume");
         for text in ["", "101", "loud", &"1".repeat(20_000)] {
             fs::write(&file, text).unwrap();
-            assert_eq!(load(), Saved::Unread);
+            assert_eq!(load(), Saved::Unread.start());
         }
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
-        assert_eq!(load(), Saved::Unread);
+        assert_eq!(load(), Saved::Unread.start());
         memory.keep();
-        assert_eq!(load(), Saved::Unread);
+        assert_eq!(load(), Saved::Unread.start());
+    }
+
+    /// The disk of the state folder is slow, and the volume changes again before it has the last
+    /// one.
+    #[test]
+    fn a_late_write_to_the_state_folder_removes_no_newer_value() {
+        let runtime = Scratch::new();
+        let memory = Memory::new(runtime.0.clone(), None);
+        let older = Saved::Volume(percent(90));
+        let blocked = runtime.0.join(TEMPORARY);
+        memory.note(percent(90));
+        fs::create_dir(&blocked).unwrap();
+        assert!(!memory.note(percent(80)));
+        // This one cannot be noted either, so nobody knows it at the next start.
+        assert!(!memory.note(percent(20)));
+        memory.kept(80);
+        assert_eq!(memory.load(older), Saved::Unread.start());
+        // This one can.
+        fs::remove_dir(&blocked).unwrap();
+        assert!(memory.note(percent(10)));
+        memory.kept(20);
+        memory.kept(10);
+        assert_eq!(memory.load(older), chosen(10));
     }
 
     /// The state folder could not be used at one start, for example because the computer was
@@ -227,7 +300,7 @@ mod tests {
         folder.save_volume(30).unwrap();
         let saved = || Saved::from(folder.volume());
         let without = Memory::new(runtime.0.clone(), None);
-        let (volume, from) = without.load(Saved::Unread).start();
+        let (volume, from) = without.load(Saved::Unread);
         assert_eq!((volume, from), (Percent::QUIET, VolumeFrom::Unread));
         without.end(volume, from);
         assert!(!runtime.0.join(NAME).exists());
@@ -237,11 +310,11 @@ mod tests {
         late.keep();
         assert!(!runtime.0.join(NAME).exists());
         let memory = Memory::new(runtime.0.clone(), Some(&folder));
-        assert_eq!(memory.load(saved()), Saved::Volume(percent(30)));
+        assert_eq!(memory.load(saved()), chosen(30));
         // But what somebody chose counts, even if it is the same as the quiet one.
         for chosen in [Percent::QUIET, Percent::FIRST, Percent::FULL] {
             memory.end(chosen, VolumeFrom::Choice);
-            assert_eq!(memory.load(saved()), Saved::Volume(chosen));
+            assert_eq!(memory.load(saved()), (chosen, VolumeFrom::Choice));
             assert_eq!(saved(), Saved::Volume(chosen));
         }
     }

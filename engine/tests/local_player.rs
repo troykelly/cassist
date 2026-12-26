@@ -2288,7 +2288,7 @@ fn the_volume_outlasts_a_restart_of_the_computer_with_network_control() {
         (&shown["volume"], &shown["volumeUnread"]),
         (&json!(35), &json!(true))
     );
-    assert!(said.contains("could not read the volume you had set, so it starts quietly"));
+    assert!(said.contains("does not know the volume you had set, so it starts quietly"));
     fixture.signal_server(Signal::SIGTERM);
     assert!(!noted.exists());
     // What somebody sets counts from then on, even the same number.
@@ -2325,6 +2325,25 @@ fn a_new_player_starts_in_the_middle_until_somebody_sets_a_volume() {
     // Damaged, so somebody had set one.
     fs::write(&file, "loud").unwrap();
     fixture.start();
+    let shown = fixture.status();
+    assert_eq!(
+        (&shown["volume"], &shown["volumeUnread"]),
+        (&json!(35), &json!(true))
+    );
+}
+
+#[test]
+fn a_missing_state_folder_does_not_mean_that_nobody_set_a_volume() {
+    let (mut fixture, _) = networked();
+    fixture.signal_server(Signal::SIGTERM);
+    fs::remove_dir_all(fixture.runtime.join("cassist")).unwrap();
+    // As if its disk were not mounted.
+    let state = fixture.path("state");
+    fs::rename(&state, fixture.path("elsewhere")).unwrap();
+    fixture.start();
+    fixture.wait("the failure", |fixture| {
+        fixture.status()["lan"]["reason"] == "state_directory_missing"
+    });
     let shown = fixture.status();
     assert_eq!(
         (&shown["volume"], &shown["volumeUnread"]),

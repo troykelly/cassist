@@ -98,7 +98,7 @@ async fn read_line(
 }
 
 const VOLUME_UNREAD: &str = "\
-Cassist could not read the volume you had set, so it starts quietly.
+Cassist does not know the volume you had set, so it starts quietly.
 Set the volume again: cassist-engine player volume NUMBER, from 0 to 100.
 ";
 

@@ -45,10 +45,12 @@ forgotten then, and also after you log out, unless your services go on then. The
 sound card is not touched.
 
 A player whose volume nobody has set starts at 50. Only 100 leaves the sound exactly as it is in
-the file. If the player cannot read the volume that you had set, for example because the disk is too
-slow or the file is damaged, it starts at 35, and `status` says so until you set the volume. That is
-quiet, but not silent. The volume you had set is not overwritten, and counts again at the next start
-that can read it.
+the file. If the player does not know the volume that you had set, it starts at 35, and `status`
+says so until you set the volume. That happens if its file is damaged, if the disk is missing or too
+slow, or if you turned network control off again and then restarted the computer. 35 is quiet, but
+not silent. The volume you had set is not overwritten, and counts again at the next start that can
+read it. Both numbers are only for the player's own volume: Cassist never raises the volume of a
+device by itself.
 
 Exit status 0 means the server accepted the command. It does not mean the file
 decoded or that sound was produced: check `status`. Otherwise the client exits
@@ -63,7 +65,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `track` | Path relative to the library, or null |
 | `renderedPositionMs` | Position in the audio the engine has rendered |
 | `volume` | Only if it is not 100 |
-| `volumeUnread` | `true`, only if the volume that was set could not be read, until somebody sets one |
+| `volumeUnread` | `true`, only if the player does not know the volume that was set, until somebody sets one |
 | `repeat` | `all` or `one`, only if it is on |
 | `shuffle` | `true`, only if it is on |
 | `error` | Error category, or null |
