@@ -9222,12 +9222,22 @@
     },
     "line": {
      "$ref": "#/defs/line"
+    },
+    "state": {
+     "$ref": "#/defs/word"
+    },
+    "outputs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/defs/id"
+     },
+     "uniqueItems": true
     }
    },
    "required": [
     "revision"
    ],
-   "description": "What is there now: the routes to it and its revision, or the whole line.",
+   "description": "What is there now: the routes to it and its revision; of an input its state, the rooms that it reaches and its revision; or the whole line.",
    "anyOf": [
     {
      "required": [
@@ -9237,6 +9247,12 @@
     {
      "required": [
       "line"
+     ]
+    },
+    {
+     "required": [
+      "state",
+      "outputs"
      ]
     }
    ]
