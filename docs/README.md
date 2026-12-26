@@ -105,6 +105,19 @@ In our words:
   a bus that runs without end, sources that follow each other by a plan, and a
   programme guide must stay possible.
 
+**Added by the owner on 26 December 2026,** about [Sendspin](https://github.com/Sendspin/spec),
+in and out, word for word:
+
+> It is an absolute requirement for full support in the MVP
+
+In our words: Sendspin is an MVP item like those of the list above, in both directions,
+with [gates of its own](broadcast-mvp.md#independent-acceptance-gates). Full support
+means every role that its specification demands, not only sound to a speaker. The name
+belongs to the Open Home Foundation. By its
+[trademark rules](https://github.com/Sendspin/spec/blob/main/TRADEMARKS.md) we may say in
+plain words that Cassist implements the protocol, once that is true. The logo, and the
+name on something that is sold or in its marketing, need the foundation's permission.
+
 How we read it: Google Cast belongs to the MVP too, and every item of the list is an
 input **and** an output. An output can exist without an input, too. Several inputs
 on one output are mixed. An item is done only when each direction works against an
@@ -156,7 +169,7 @@ cost](architecture.md#reliability-and-cost-gate).
 - Standalone Rust server/service on 64-bit Linux and macOS, including Raspberry
   Pi Zero 2 W and Pi 4/5 running 64-bit Linux. Audio first; do not design out video.
 - Require live **input and output** for Google Cast and every MVP protocol of the
-  [list](#binding-scope). All [direction gates](broadcast-mvp.md) and those of
+  [list](#binding-scope), and Sendspin. All [direction gates](broadcast-mvp.md) and those of
   [discovery](broadcast-mvp.md#discovery) are Audio MVP blockers. Generic multicast,
   a compatible subset or one working direction cannot pass another gate. These
   requirements do not imply support or certification.

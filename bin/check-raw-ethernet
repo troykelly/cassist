@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 if [[ ${1:-} == --inside ]]; then
   # Never touch a namespace that has real interfaces.
   [[ $(readlink /proc/self/ns/net) != "$2" ]] || { echo 'network namespace is not private' >&2; exit 1; }
+  # Some tests change its addresses, and without this 127.0.0.1 would then be gone for the others.
+  ip link set lo up
   ip link add name raw-a type veth peer name raw-b
   ip link set raw-a up
   ip link set raw-b up

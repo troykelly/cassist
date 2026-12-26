@@ -56,6 +56,16 @@ loopback workerd fixture denies outbound traffic and checks bounded synthetic
 outcomes; CI fails if any qualification is missing. Vendor bytes are disposable
 test inputs, not cached, uploaded or bundled into a release.
 
+## What runs where
+
+`bin/check` runs the tests here that need no package. Two need `openid-client` and `jose`, so
+it does not run them. The hosted job `check` covers them in its step "Qualify native Durable
+Objects and offline portal OIDC", through [`native-run.mjs`](native-run.mjs):
+
+- `portal-composition.test.mjs` runs there itself, in Node without network.
+- `portal-oidc.test.mjs` does not. The same exercise, `exercisePortalOidc()`, runs there in
+  Cloudflare's local runtime and must give the same result.
+
 ## Portable sealed transaction binding
 
 `bindPortalTransaction` provides request-local `put` and `take` functions for

@@ -47,12 +47,13 @@ public final class RouterWireTest {
             var message = body(one);
             long seen = message.containsKey("seen") ? WatchJson.number(message.get("seen"), 0, 99) : -1;
             String sent = RouterWire.request(WatchJson.number(message.get("id"), 1, 99), ((String) message.get("op")).substring(7),
-                    message.containsKey("timeoutMs") ? WatchJson.number(message.get("timeoutMs"), 1, 5000) : 5000, seen, WatchJson.obj(message.get("body")));
+                    message.containsKey("timeoutMs") ? WatchJson.number(message.get("timeoutMs"), 1, 5000) : 5000, message.containsKey("sentMs") ? WatchJson.number(message.get("sentMs"), 0, 1L << 40) : -1, seen, WatchJson.obj(message.get("body")));
             var again = new LinkedHashMap<>(message);
             again.putIfAbsent("timeoutMs", new WatchJson.Num("5000"));
             assertEquals(again, WatchJson.parse(sent));
         }
-        assertEquals(body(valid("watchAck").get(0)), WatchJson.parse(RouterWire.ack(0)));
+        var timed = valid("watchAck").stream().filter(one -> ((Map<?, ?>) ((Map<?, ?>) one).get("body")).containsKey("sentMs")).findFirst().orElseThrow();
+        assertEquals(body(timed), WatchJson.parse(RouterWire.ack(4, 734_500)));
     }
 
     @Test public void anErrorSaysWhetherItMayHaveHappened() throws IOException {
@@ -75,10 +76,10 @@ public final class RouterWireTest {
 
     @Test public void aRequestThatIsTooLongIsNotSent() {
         // The limit counts bytes, not characters.
-        int fits = 8192 - RouterWire.request(1, "apply", 5000, -1, Map.of("name", "")).length();
-        assertEquals(8192, RouterWire.request(1, "apply", 5000, -1, Map.of("name", "x".repeat(fits))).length());
-        assertNull(RouterWire.request(1, "apply", 5000, -1, Map.of("name", "x".repeat(fits + 1))));
-        assertNull(RouterWire.request(1, "apply", 5000, -1, Map.of("name", "\u00fc".repeat(fits / 2 + 1))));
+        int fits = 8192 - RouterWire.request(1, "apply", 5000, -1, -1, Map.of("name", "")).length();
+        assertEquals(8192, RouterWire.request(1, "apply", 5000, -1, -1, Map.of("name", "x".repeat(fits))).length());
+        assertNull(RouterWire.request(1, "apply", 5000, -1, -1, Map.of("name", "x".repeat(fits + 1))));
+        assertNull(RouterWire.request(1, "apply", 5000, -1, -1, Map.of("name", "\u00fc".repeat(fits / 2 + 1))));
     }
 
     @Test public void namesSurviveTheWay() throws IOException {

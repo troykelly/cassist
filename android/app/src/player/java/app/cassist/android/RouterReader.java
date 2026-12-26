@@ -33,19 +33,22 @@ final class RouterReader {
     /** What a field means that is missing in a whole entry. One that can be null, and is not here, is null. */
     private static final Map<Kind, Map<String, Object>> USUAL = new EnumMap<>(Map.of(
             Kind.INPUTS, map("media", SOUND, "channels", TWO, "created", false, "createdBy", null, "removable", false, "temporary", false,
-                    "reason", null, "forMs", null, "can", NONE, "whenUnheard", null, "lead", null, "duck", null, "player", null),
+                    "reason", null, "forMs", null, "waitsFor", null, "startsInMs", null, "can", NONE, "whenUnheard", null, "pausedByStop", null, "lead", null, "duck", null, "player", null),
             Kind.BUSES, map("media", SOUND, "channels", TWO, "createdBy", null, "reason", null),
             Kind.OUTPUTS, map("media", SOUND, "channels", TWO, "available", true, "reason", null, "listeners", null, "members", null,
-                    "volume", null, "can", NONE, "delayMs", null, "sync", null, "syncInSeconds", null, "correctionMs", ZERO, "correctionRange", null),
+                    "volume", null, "volumeUnread", false, "can", NONE, "delayMs", null, "sync", null, "syncInSeconds", null, "exactSync", null, "stillHeard", null,
+                    "correctionMs", ZERO, "correctionRange", null),
             Kind.GROUPS, map("outputs", NONE, "together", false, "volume", null, "createdBy", null),
             Kind.ROUTES, map("media", SOUND, "gain", ZERO, "mute", false, "fade", null, "reason", null)));
-    private static final Map<String, Object> PLAYER = map("track", null, "queue", null, "tags", null, "preparing", null, "skipped", null);
+    private static final Map<String, Object> PLAYER = map("track", null, "queue", null, "tags", null, "preparing", null, "skipped", null, "sleep", null);
     /** Objects inside an entry always come whole. */
     private static final Map<String, Map<String, Object>> INSIDE = Map.of(
-            "fade", map("to", null), "health", map("forMs", null, "message", null),
-            "track", map("positionMs", ZERO, "sampleAgeMs", ZERO, "durationMs", null), "queue", map("truncated", false),
+            "stillHeard", map("ms", null), "fade", map("to", null), "health", map("forMs", null, "message", null),
+            "track", map("partOf", null, "positionMs", ZERO, "sampleAgeMs", ZERO, "durationMs", null, "skip", "track", "skipSeconds", new WatchJson.Num("30"),
+                    "keepsPlace", false, "canGoBack", false, "placeBefore", null),
+            "queue", map("truncated", false, "item", null, "revision", null),
             "modes", map("shuffle", false, "applies", false), "tags", map("title", null, "artist", null, "album", null),
-            "preparing", map("percent", null, "error", null));
+            "preparing", map("percent", null, "error", null, "heldBy", null));
 
     private Map<Kind, Map<String, Map<String, Object>>> lists = empty();
     private String at, safe, instance;
@@ -131,6 +134,10 @@ final class RouterReader {
         // An age counts from the message: without its field it is no longer known, not as before.
         if ((change.containsKey("state") || change.containsKey("reason")) && entry.containsKey("forMs") && !change.containsKey("forMs"))
             result.put("forMs", null);
+        if (change.containsKey("state") && entry.containsKey("waitsFor")) { // Both belong to `starting`.
+            result.put("waitsFor", change.get("waitsFor"));
+            result.put("startsInMs", change.get("startsInMs"));
+        }
         if (change.containsKey("sync") && !change.containsKey("syncInSeconds")) result.put("syncInSeconds", null);
         return Collections.unmodifiableMap(result);
     }

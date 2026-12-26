@@ -75,17 +75,18 @@ export async function exercisePortalCost(storage,object) {
   const billing=createBilling({all:db.all,fetch:network,now:()=>now,mode:'sandbox',secret:'sk_test_synthetic',
     prices:{month:'price_month',year:'price_year'},portal:'bpc_1',origin,elapsed:()=>elapsed+=1000});
   for (let i=0;i<200;i++) await billing.buy(fresh(),'month');
-  const account=fresh();
-  await step('buy',()=>billing.buy(account,'month'));
+  const login=fresh();
+  await step('buy',()=>billing.buy(login,'month'));
+  const account=billing.account(login);
   paid=true;
   const hint={mode:'sandbox',kind:'invoice.paid',customerId:db.all('SELECT customer FROM billing WHERE account=?',account)[0].customer};
   await step('event that changes something',()=>billing.event(hint));
   await step('event that changes nothing',()=>billing.event(hint));
   await step('access, paid',async()=>check(await billing.access(account),'access'));
-  await step('page view: billing',async()=>check(billing.view(account).state==='active','view'));
+  await step('page view: billing',async()=>check(billing.view(login).state==='active','view'));
   now+=day;
   await step('access, once a day',async()=>check(await billing.access(account),'daily access'));
-  await step('access, unknown account',async()=>check(!await billing.access(fresh()),'stranger'));
+  await step('access, unknown account',async()=>check(!await billing.access('a_'+'A'.repeat(22)),'stranger'));
   const rows=storage.sql.exec('SELECT (SELECT count(*) FROM portal_session)+(SELECT count(*) FROM login_replay)+(SELECT count(*) FROM billing) AS n').toArray()[0].n;
   return {steps:result,alarms,stored:{rows,bytes:storage.sql.databaseSize}};
 }

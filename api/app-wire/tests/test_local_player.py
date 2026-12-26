@@ -51,12 +51,14 @@ OUTCOMES = {
     'output_limits': ('never', 'never', '`output_unavailable`'),
     **dict.fromkeys((
         'malformed_request', 'request_too_large', 'request_timed_out', 'invalid_arguments',
-        'invalid_response', 'client_io', 'busy', 'not_running', 'wrong_user', 'already_running',
+        'invalid_response', 'client_io', 'busy', 'player_starting', 'not_running', 'wrong_user', 'already_running',
         'source_unavailable', 'source_no_space',
-        'library_unavailable', 'source_cache_unavailable', 'unsupported_device', 'shutdown_incomplete',
+        'library_unavailable', 'source_cache_unavailable', 'source_user_refused', 'unsupported_device', 'shutdown_incomplete',
         'runtime_directory_missing', 'runtime_directory_refused', 'socket_refused',
         'socket_unavailable', 'user_unavailable',
         'lan_address_invalid', 'lan_address_not_private', 'lan_port_refused',
+        'announce_card_unknown', 'announce_failed', 'announce_needs_ipv4', 'announce_needs_lan_address',
+        'announce_not_on_loopback', 'announce_several_addresses',
         'speakers_address_refused', 'speakers_or_device', 'speakers_unavailable',
         'lan_listener_ambiguous', 'lan_listener_missing', 'lan_listener_unknown', 'lan_unavailable',
         'lan_listener_invalid', 'lan_listener_not_passed',
@@ -70,11 +72,11 @@ OUTCOMES = {
         'lan_failed', 'lan_off', 'lan_starting',
         'pairing_store_damaged', 'pairing_store_in_use', 'pairing_store_invalid_identity', 'pairing_store_other_identity', 'pairing_store_too_large',
         'pairing_store_unavailable', 'pairing_store_unsafe_directory', 'pairing_store_unsafe_file', 'pairing_store_unsupported_version', 'pairing_stored_clock_ahead',
-        'pairing_capacity', 'pairing_clock_ahead', 'pairing_failed', 'pairing_no_place', 'pairing_save_failed',
+        'pairing_capacity', 'pairing_clock_ahead', 'pairing_failed', 'pairing_no_place', 'pairing_now', 'not_first_setup', 'pairing_save_failed',
         'pairing_save_invalid', 'pairing_save_no_space', 'pairing_save_too_large', 'pairing_save_unknown',
-        'certificate_renewing', 'clock_behind', 'clock_not_set', 'restart_needed', 'save_failed', 'storage_full',
+        'certificate_renewing', 'clock_behind', 'clock_not_set', 'no_private_address', 'home_networks_lost', 'home_network_unknown', 'network_card_unclear', 'no_home_network', 'restart_needed', 'save_failed', 'storage_full',
         'storage_slow', 'unsaved_removal', 'owner_not_confirmed', 'state_directory_not_closed', 'lan_helpers_not_protected',
-        'state_directory_entered', 'state_directory_opened', 'state_directory_unclear', 'state_directory_not_ready', 'lan_sound_not_direct',
+        'state_directory_entered', 'state_directory_opened', 'state_directory_unclear', 'state_directory_check_slow', 'state_directory_not_ready', 'lan_sound_not_direct',
         'confirmation_unavailable', 'lan_lock_unavailable',
         'decoder_limits', 'lan_helpers_slow', 'lan_helpers_unclear', 'lan_key_unprotected',
         'backup_file_damaged', 'backup_file_newer', 'backup_file_unknown', 'restore_key_exists', 'restore_other_begun', 'restore_pairings_present', 'restore_unfinished',
@@ -320,11 +322,13 @@ class LocalPlayer(unittest.TestCase):
 
     def test_every_player_error_name_is_mapped_once(self):
         used = set()
-        for path in (ROOT.parents[1] / 'engine/src/local_player').rglob('*.rs'):
+        source = ROOT.parents[1] / 'engine/src'
+        for path in [*(source / 'local_player').rglob('*.rs'), *(source / 'guard').rglob('*.rs')]:
             if path.name != 'tests.rs':
                 source = path.read_text().split('mod tests {')[0]
-                used |= set(re.findall(r'"([a-z]+(?:_[a-z]+)+|busy|internal)"', source))
-        used.remove('snake_case')  # An instruction to serde.
+                used |= set(re.findall(r'"([a-z]+(?:_[a-z0-9]+)+|busy|internal)"', source))
+        # An instruction to serde, a format of ffmpeg, and what `status` found in place of a home.
+        used -= {'snake_case', 'pcm_f32le', 'public_address'}
         stated = {}
         for names, *outcome in table('### Player error names'):
             for name in re.findall(r'`(\w+)`', names):
@@ -373,6 +377,12 @@ class LocalPlayer(unittest.TestCase):
                 for condition in ('`Cassist-Local-Player: 1`', *conditions):
                     self.assertIn(condition, exception)
         self.assertEqual(len(table('### Exceptions in older documents')), 6)
+
+        # A refused credential is no exception: only a person tries it again.
+        again = flat(ROOT / 'local-player.md').split('#### After a 401')[1].split('A connection that never had a player watch')[0]
+        for condition in ('**No timer tries the same credential again.**', 'keeps the pairing until a person removes it or pairs anew', 'at most once a minute',
+                          'whole check of the certificate first, and sends nothing to an address with another key'):
+            self.assertIn(condition, again)
 
         # The contract itself states the same conditions.
         contract = flat(ROOT / 'local-player.md')

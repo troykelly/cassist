@@ -58,8 +58,9 @@ The API runner may download locked public Python dependencies on a cold cache.
 It compiles the local TLS fixture offline with Cargo and starts only a synthetic
 loopback listener. It needs no external service, credentials or generated files
 in the checkout.
-CI also runs ShellCheck. Missing checks are errors; merge prerequisite features
-before enabling their checks on `main`.
+`bin/check-shell` runs ShellCheck on every shell script, in `bin/check` and in CI.
+Missing checks are errors; merge prerequisite features before enabling their checks
+on `main`.
 
 `bin/check-confined-ffmpeg` runs what depends on the processor. First come the tests in
 `engine/tests/confined_helper.rs`: attacks that the player's limits must refuse. Then come the
@@ -68,12 +69,12 @@ and M4A files with AAC and with ALAC, with these limits, a seek has to give the 
 decode, and the player has to start network control with it. A [hosted check](../.github/workflows/confined-ffmpeg.yml) runs it on x86-64 and
 64-bit ARM.
 
-`bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`
-in Linux CI, using the release test binary that `bin/check` built. It needs
+`bin/check-multicast` runs the ignored RTP test `joined_ipv4_loopback_arrival`, and the test of
+the network clock with a made-up master, `follows_a_master_over_real_sockets`, in Linux CI, using the release test binary that `bin/check` built. It needs
 passwordless sudo, util-linux and iproute2 to create private network, PID and
-mount namespaces with only `lo` and one multicast route. The test runs as the
+mount namespaces with only `lo` and one multicast route. Each test runs as the
 normal user without capabilities. The script fails if the namespace is not
-isolated or the test does not run. `bin/check` does not call it because the
+isolated or a test does not run. `bin/check` does not call it because the
 offline build container cannot create namespaces. This is loopback evidence,
 not LAN, timing or audible playback evidence.
 
@@ -105,6 +106,10 @@ The focused `node --test` command runs the test files directly. Node can
 report an empty file as a passing file-level test. The root check uses the
 structured Node test runner's summary for each file to require actual passing
 tests. Use the root check for the full CI gate.
+
+The root check also compares the licences of the real packages with their list in
+`release/rights`. It needs a commit and the packages of all four targets, and says
+loudly when it leaves this out because of uncommitted changes.
 
 The release tests use local fixtures, not live GitHub evidence or release
 preflight. Sync-lab tests use synthetic measurements, not physical devices.
@@ -287,8 +292,9 @@ virtual machine with Debian 13 it does what an owner does: the real installer bu
 engine and installs it, and systemd runs it with the system's `ffmpeg` and `aplay`. The
 sound goes into ALSA's loopback card, and its other end is recorded and compared with the
 source, sample by sample: four formats, a folder without gaps, the part after a jump, and
-a file after a restart of the service. After a pause of two
-seconds, more than 0.8 seconds must be silent. With network control on, `ffmpeg` and `aplay`
+a file after a restart of the service. That is at volume 100, which leaves the sound as it
+is. Before, a fresh player must say that its volume is 50, and sound an eighth as loud, again
+sample by sample. After a pause of two seconds, more than 0.8 seconds must be silent. With network control on, `ffmpeg` and `aplay`
 must run with their limits, sound the same, and `aplay` must need nothing that is refused.
 This player is started by hand. The same machine also runs the tests of the installer's
 protection that need systemd 257, which GitHub's runners do not have.
@@ -369,7 +375,7 @@ and `None` on Core 2026.11 and later. The tests supply temporary Core loader
 and migration metadata and injected volatile storage; they do not qualify a production
 config flow, manifest, persistent credential provider or Marketplace install.
 
-Each hosted profile runs four resolver checks, 27 direct-client tests, eight
+Each hosted profile runs four resolver checks, seven checks of its downloads, 27 direct-client tests, eight
 low-level lifecycle tests and two manager cases, each in a fresh interpreter.
 It also runs the tests of the [local player](home-assistant.md):
 
@@ -377,8 +383,8 @@ It also runs the tests of the [local player](home-assistant.md):
 | --- | --- | --- |
 | `test_player_wire.py`, `test_player_link.py` | 17, 96 | The connection, against a fake engine made from the contract's examples |
 | `test_texts.py` | 10 | One text for each outcome, all from `strings.json`; the brand images are whole and have the right sizes; the release can read the version of the pairing file |
-| `test_media_player.py`, `test_sensor.py` | 38, 9 | The entities on a real Core, over a synthetic runtime |
-| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 110, 58 | Reconnecting, the quiet minute, repairs and the reminder, with a clock that only the test moves |
+| `test_media_player.py`, `test_sensor.py` | 38, 8 | The entities on a real Core, over a synthetic runtime |
+| `test_guard.py`, `test_runtime.py`, `test_repairs.py` | 13, 110, 52 | Reconnecting, the quiet minute and repairs, with a clock that only the test moves |
 | `test_storage.py`, `test_config_flow.py` | 77, 58 | The pairing file and the pairing window |
 | `test_end_to_end.py` | 23 | All parts together on a real Core, from pairing to removal, against the fake engine |
 | `test_interruptions.py` | 17 | The same after a crash, and after the pairing window was closed at each step |
@@ -438,7 +444,7 @@ TLS WebSocket peer. One explicitly approved warm reload loads the sanitized
 capability snapshot through the real pinned client. The peer observes one
 authenticated upgrade, one correlated `engine.capabilities` request and the
 WebSocket close. Native unload drops the snapshot; an explicitly approved
-reload with an expired credential and an unapproved reload cannot dial.
+reload with a missing credential and an unapproved reload cannot dial.
 On a pinned stream, only a complete, well-framed v1 authentication denial
 marks the bearer rejected; truncated or malformed denials, protected-store
 failures and corrupt stored records fail verification without requesting

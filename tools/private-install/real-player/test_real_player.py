@@ -25,6 +25,8 @@ CARD_LOSES = 2400
 QUEUED = RATE // 10
 # Up to so long after the end, it also repeats a little of what is still in the recorder's buffer: aplay alone does too.
 RECORDER_BUFFER = 24000
+# A player whose volume nobody has set starts at half, so that it is not loud. That is an eighth of the level.
+FRESH, FRESH_LEVEL, FRESH_FILE = 50, .5 ** 3, '11 four.wav'
 CODECS = {'1 one.flac': ['flac'], '2 two.mp3': ['libmp3lame', '-b:a', '256k'],
           '10 three.m4a': ['aac', '-b:a', '256k'], '11 four.wav': ['pcm_s16le']}
 
@@ -48,13 +50,18 @@ def noise(path, seed, codec):
            '-i', f'{source}{seed + 1000}', '-filter_complex', '[0][1]amerge=inputs=2', '-ac', '2', '-c:a', *codec, path)
 
 
-def expected(path):
-    """What the card must get: ffmpeg's sound, rounded to 16 bits as the engine does it."""
+def expected(path, level=1):
+    """What the card must get: ffmpeg's sound at this level, rounded to 16 bits as the engine does it."""
     samples = array.array('f')
     samples.frombytes(output('ffmpeg', '-nostdin', '-loglevel', 'error', '-i', path, '-map', '0:a:0', '-ac', '2',
                              '-ar', RATE, '-c:a', 'pcm_f32le', '-f', 'f32le', '-'))
-    return array.array('h', (max(-32768, min(32767, int(math.copysign(math.floor(abs(value) * 32768 + .5), value))))
+    scale = 32768 * level
+    return array.array('h', (max(-32768, min(32767, int(math.copysign(math.floor(abs(value) * scale + .5), value))))
                              for value in samples)).tobytes()
+
+
+def loudest(sound):
+    return max(map(abs, array.array('h', sound[:len(sound) // FRAME * FRAME])), default=0)
 
 
 def place(recorded, sound, start=0):
@@ -120,6 +127,15 @@ class Recorder:
         self.errors.close()
 
 
+def heard(*play):
+    """Plays that until its end. What was heard, the last status, and what the recorder complained about."""
+    with Recorder() as recorder:
+        player('play', *play)
+        ended = until(lambda now: now['state'] != 'stopped') and until(
+            lambda now: now['state'] in ('stopped', 'failed'), 60)
+    return recorder.sound, ended, recorder.said
+
+
 class RealPlayer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -137,14 +153,18 @@ class RealPlayer(unittest.TestCase):
         if 'installed and healthy' not in said:
             raise AssertionError(said[-1500:])
         print(f'installed in {time.monotonic() - began:.0f} s', flush=True)
+        # Before anybody sets a volume. Judged in a test of its own.
+        cls.fresh_status, cls.fresh = status(), heard(f'Album/{FRESH_FILE}')
+        cls.sounds['fresh'] = expected(cls.music / 'Album' / FRESH_FILE, FRESH_LEVEL)
+        # Only 100 leaves every sample as it is in the file, and that is what all others compare.
+        player('volume', '100')
 
     def record(self, *play):
-        with Recorder() as recorder:
-            player('play', *play)
-            ended = until(lambda now: now['state'] != 'stopped') and until(
-                lambda now: now['state'] in ('stopped', 'failed'), 60)
-        self.assertEqual((ended['state'], ended['error'], recorder.said), ('stopped', None, ''))
-        return recorder.sound
+        return self.judged(*heard(*play))
+
+    def judged(self, sound, ended, said):
+        self.assertEqual((ended['state'], ended['error'], said), ('stopped', None, ''))
+        return sound
 
     def wait_for_service(self):
         end = time.monotonic() + 30
@@ -187,6 +207,14 @@ class RealPlayer(unittest.TestCase):
         self.assertEqual(Path(f'/proc/{process}/comm').read_text().strip(), 'cassist-engine')
         self.assertIn('Seccomp:\t2\n', Path(f'/proc/{process}/status').read_text())
         self.assertEqual(run(INSTALLER, 'status').returncode, 0)
+
+    def test_a_fresh_player_starts_at_half_and_is_that_quiet(self):
+        self.assertEqual((self.fresh_status.get('volume'), 'volumeUnread' in self.fresh_status), (FRESH, False))
+        sound = self.judged(*self.fresh)
+        # First in words that say what is wrong. Then every sample.
+        level = loudest(sound) / loudest(self.sounds[FRESH_FILE])
+        self.assertAlmostEqual(level, FRESH_LEVEL, 3, 'The level does not fit the volume that it says.')
+        self.assert_heard_alone(sound, 'fresh')
 
     def test_list_shows_the_music(self):
         self.assertEqual(player('list').splitlines(), ['Album/'])

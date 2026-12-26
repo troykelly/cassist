@@ -18,8 +18,9 @@ describes the player's side.
 ## What is stored
 
 One file holds at most one pairing: the address, the player's key pin, the token, the
-permission (`read` or `control`), when it ends, when it was made, and whether it has
-worked. It also holds the marks below.
+permission (`read` or `control`), when it would have ended without any use, when it was
+made, and whether it has worked. Only the player decides when it really ends: 90 days after
+its last use. It also holds the marks below.
 
 - The file is `pairing` in the folder that the caller gives. That has to be
   `getNoBackupFilesDir()`. The manifest also turns off backup and the transfer to a new
@@ -146,8 +147,8 @@ question. `android/check-app` fails if there is any other.
 
 ## Pairing again
 
-With the same player this is possible at any time, for example to renew the pairing or
-to change the permission. The old pairing stays valid until the new one is stored. It
+With the same player this is possible at any time, for example to change the
+permission. Nobody has to renew a pairing that is used. The old pairing stays valid until the new one is stored. It
 then stays in the player's list until it ends or the owner removes it. It can be gone already. So the outcome
 is `PAIRED_AGAIN`. For another player, the pairing in the app has to be removed first.
 Nothing pairs again by itself.

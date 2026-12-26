@@ -19,6 +19,8 @@ use std::{
 
 pub(in crate::local_player) const ROOT: &str = "/audiobookshelf";
 pub(in crate::local_player) const TITLE: &str = "Audiobookshelf";
+/// For what the server has no title for.
+pub(super) const UNTITLED: &str = "Untitled";
 /// As many as one folder of the library may show.
 const MAX_ROWS: usize = 1_024;
 /// Names and titles of one list. A paired device may hold 320 KiB, with more for each.
@@ -113,7 +115,7 @@ fn cut(title: Option<&str>, most: usize) -> String {
     let title = title.trim();
     let title = title[..title.floor_char_boundary(most)].trim_end();
     if title.is_empty() {
-        "Untitled".to_owned()
+        UNTITLED.to_owned()
     } else {
         title.to_owned()
     }

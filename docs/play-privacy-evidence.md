@@ -97,5 +97,7 @@ The table above describes the old baseline. The app has since got a manifest, pa
 
 For the planned sign-in to the customer portal the design is: the record of a sign-in
 holds an identifier of the account and no name or e-mail address. It ends after one day at
-most, or at once when the person signs out, and is deleted within one more day. That policy
+most, or at once when the person signs out, and is deleted within one more day.
+For a customer with a plan, Stripe also gets a random number for the customer and a
+one-way digest of that identifier, so that the plan can be found again. That policy
 must also name how people can ask for access, correction or deletion.

@@ -78,7 +78,7 @@ export async function exercisePortalStorage(storage,object) {
   await eraser.fired(()=>next);check(await storage.getAlarm()===next+20*3_600_000,'alarm for the next one');
   await storage.deleteAlarm();await eraser.fired(()=>null);check(await storage.getAlarm()===null,'no alarm without sessions');
   db.exec(billingSchema);
-  const account=fresh(), until=Math.floor(Date.now()/1000)+3600;
+  const login=fresh(), until=Math.floor(Date.now()/1000)+3600;
   const network=async(url,{method})=>{
     const path=new URL(url).pathname.slice('/v1/'.length);
     if (path==='customers') return Response.json({object:'customer',id:'cus_1',livemode:false});
@@ -92,11 +92,11 @@ export async function exercisePortalStorage(storage,object) {
   };
   const billing=createBilling({all:db.all,fetch:network,now:Date.now,mode:'sandbox',secret:'sk_test_synthetic',
     prices:{month:'price_month',year:'price_year'},portal:'bpc_1',origin});
-  check(await billing.access(account)===false,'no access before');
-  check(await billing.buy(account,'month')==='https://checkout.stripe.com/c/1','payment page');
-  check(billing.view(account).state==='started','not yet paid');
+  check(billing.account(login)===null && await billing.access(login)===false,'no access before');
+  check(await billing.buy(login,'month')==='https://checkout.stripe.com/c/1','payment page');
+  check(billing.view(login).state==='started','not yet paid');
   check(await billing.event({mode:'sandbox',kind:'invoice.paid',customerId:'cus_1'}),'event');
-  check(await billing.manage(account)==='https://billing.stripe.com/p/1','customer page');
-  check(await billing.access(account)===true && billing.view(account).until===until*1000,'paid access');
+  check(await billing.manage(login)==='https://billing.stripe.com/p/1','customer page');
+  check(await billing.access(billing.account(login))===true && billing.view(login).until===until*1000,'paid access');
   return {sessions:db.all('SELECT count(*) AS n FROM portal_session')[0].n,slots:slots(),markers:db.all('SELECT count(*) AS n FROM login_replay')[0].n};
 }

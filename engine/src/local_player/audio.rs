@@ -32,16 +32,16 @@ mod speakers;
 #[cfg(test)]
 mod tests;
 
-pub(super) struct Config {
+pub(crate) struct Config {
     /// An absolute path, as is that of `aplay`.
-    pub(super) ffmpeg: PathBuf,
-    pub(super) sink: Sink,
-    pub(super) helpers: Helpers,
+    pub(crate) ffmpeg: PathBuf,
+    pub(crate) sink: Sink,
+    pub(crate) helpers: Helpers,
 }
 
 /// Where the sound goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Sink {
+pub(crate) enum Sink {
     /// The ALSA device name is passed to `aplay -D`. Raw `hw:` devices are
     /// refused: on one without 48 kHz, `aplay` only warns and plays at the wrong
     /// speed. `plughw:` converts, and only when needed.
@@ -54,7 +54,7 @@ impl Config {
     /// Without a sound server or anything else that can load modules for its clients.
     /// Those would run without any limits. The player itself sends to speakers, so
     /// for them there is not even an `aplay`.
-    pub(super) fn is_direct(&self) -> bool {
+    pub(crate) fn is_direct(&self) -> bool {
         match &self.sink {
             Sink::Card { device, .. } => device.starts_with("plughw:"),
             Sink::Speakers(_) => true,
@@ -64,17 +64,17 @@ impl Config {
 
 /// How helper programs run. By default as without network control.
 #[derive(Default)]
-pub(super) struct Helpers {
-    pub(super) limits: Arc<Limits>,
+pub(crate) struct Helpers {
+    pub(crate) limits: Arc<Limits>,
     /// Shared locks. Every helper inherits them while this exists, with or without
     /// limits. The next player opens its state folder only once all are gone. One
     /// can come late, for the helpers from then on. None is ever taken out.
-    pub(super) lifelines: Arc<Mutex<Vec<OwnedFd>>>,
+    pub(crate) lifelines: Arc<Mutex<Vec<OwnedFd>>>,
 }
 
 /// What a trial of the limits showed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Trial {
+pub(crate) enum Trial {
     /// Every format can be decoded with them.
     Work,
     /// It ran out of time, or was given up. Nothing else went wrong until then, and none of
@@ -90,24 +90,24 @@ pub(super) enum Trial {
 /// `confine`. Only `ffmpeg` is tried out: for `aplay`, that would open the sound card.
 /// Each of these but the last only ever turns true.
 #[derive(Default)]
-pub(super) struct Limits {
+pub(crate) struct Limits {
     /// Always, once the player was started with network control.
-    pub(super) wanted: AtomicBool,
+    pub(crate) wanted: AtomicBool,
     /// A trial showed that every format can be decoded with them.
-    pub(super) work: AtomicBool,
+    pub(crate) work: AtomicBool,
     /// This system can never limit a helper. Nothing else takes the limits away: a
     /// failure can come from a busy computer, or from a helper that was taken over.
-    pub(super) refused: AtomicBool,
+    pub(crate) refused: AtomicBool,
     /// No key lies open. Only then can they be given up.
-    pub(super) shut: AtomicBool,
+    pub(crate) shut: AtomicBool,
     /// One bit for each format that was heard with them.
     heard: AtomicU8,
     /// Music is wanted but not there yet, so a trial must wait or end.
-    pub(super) opening: AtomicBool,
+    pub(crate) opening: AtomicBool,
 }
 
 impl Limits {
-    pub(super) fn apply(&self) -> bool {
+    pub(crate) fn apply(&self) -> bool {
         let given = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
         given(&self.wanted) && !(given(&self.refused) && given(&self.shut))
     }
@@ -141,6 +141,8 @@ pub(super) struct Track {
     pub(super) file: File,
     pub(super) format: Format,
     pub(super) label: String,
+    /// Only for a copy from a music server.
+    pub(super) origin: Option<Origin>,
 }
 
 /// Names of the files to play in order, at least one. They are opened only when
@@ -173,12 +175,20 @@ pub(super) enum State {
 /// The volume, from 0 to 100.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(try_from = "u8", into = "u8")]
-pub(super) struct Percent(u8);
+pub(crate) struct Percent(u8);
 
 impl Percent {
+    /// The only one that leaves every sample as it is.
     pub(super) const FULL: Self = Self(100);
+    /// Of a player whose volume nobody ever set: 18 dB below the full one. This and `QUIET` are
+    /// only for sound that Cassist itself makes quieter. A device with a volume of its own keeps
+    /// that, and Cassist never raises it by itself.
+    pub(super) const FIRST: Self = Self(50);
+    /// If somebody set a volume that cannot be read: 27 dB below the full one. That can still be
+    /// heard, so nobody turns up the amplifier in vain, and startles nobody.
+    pub(super) const QUIET: Self = Self(35);
 
-    pub(super) fn get(self) -> u8 {
+    pub(crate) fn get(self) -> u8 {
         self.0
     }
 }
@@ -200,6 +210,17 @@ impl From<Percent> for u8 {
     }
 }
 
+/// Where the volume comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VolumeFrom {
+    /// Somebody set it, in this run or before.
+    Choice,
+    /// Nobody ever did.
+    Nobody,
+    /// Somebody may have, but it could not be read.
+    Unread,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Status {
     pub(super) state: State,
@@ -215,6 +236,7 @@ pub(super) struct Status {
     /// position jumped, even if several changes were noticed as one.
     pub(super) seeks: u64,
     pub(super) volume: Percent,
+    pub(super) volume_from: VolumeFrom,
     pub(super) modes: Modes,
     /// Rises with each real pause and resume, and when the position turns out
     /// to be more than a second from where it should be by then.
@@ -310,9 +332,10 @@ impl Error {
 
 pub(super) use board::Changes;
 pub(super) use handover::{Command, Completion, Refusal};
-pub(super) use length::Tags;
+pub(super) use length::{Origin, Tags};
 pub(super) use linux::{Player, MAX_POSITION_MS};
-pub(super) use process::{have_limits, output_error, try_limits, try_limits_again};
+pub(super) use process::{have_limits, output_error};
+pub(crate) use process::{try_limits, try_limits_again};
 
 #[cfg(test)]
 mod sink_tests {

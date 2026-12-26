@@ -18,6 +18,8 @@ hmac = "=0.12.1"
 httparse = "=1.10.1"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+# Names on the network must be composed Unicode (RFC 6762, section 16). `idna` has it already.
+icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 idna = "=1.1.0"
 # The WebSocket codec can trace application payloads. Compile that out.
 log = { version = "=0.4.35", default-features = false, features = ["max_level_off"] }
@@ -51,6 +53,7 @@ zune-core = { version = "=0.5.5", default-features = false }
 zune-jpeg = { version = "=0.5.17", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+cassist-raw-ethernet = { path = "raw-ethernet" }
 # Reads answers of DNS servers. Its features must be those of the tests below.
 domain = { version = "=0.13.1", default-features = false }
 nix = { version = "=0.32.0", default-features = false, features = ["event", "fs", "process", "signal", "time"] }

@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# start PROGRAM ...: the engine and all that it starts may change files only in these folders,
+# whatever is mounted when. ProtectSystem= of the unit does not hold for a drive that is mounted
+# later: Cassist could write on it.
+# start: only tries whether this computer can do that, and says so if it cannot.
+set -eu
+change=write-file,remove-dir,remove-file,make-char,make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate
+# limited HOW ...: runs the rest within these limits. HOW is "exec" or "command".
+limited() {
+    how=$1
+    shift
+    "$how" setpriv --no-new-privs --landlock-access "fs:$change" \
+        --landlock-rule "path-beneath:$change:/var/lib/cassist/state" \
+        --landlock-rule "path-beneath:$change:/var/cache/cassist" \
+        --landlock-rule "path-beneath:$change:/run/cassist" \
+        --landlock-rule "path-beneath:$change:/tmp" \
+        --landlock-rule "path-beneath:$change:/var/tmp" \
+        --landlock-rule path-beneath:write-file:/dev "$@"
+}
+# Whether this kernel can do that at all, whatever is with our folders.
+able() {
+    setpriv --landlock-access "fs:$change" --landlock-rule "path-beneath:$change:/" true 2>/dev/null
+}
+# First exactly what is used then: an older kernel can have Landlock, but not all of these rights.
+if [ $# != 0 ]; then
+    if why=$(limited command true 2>&1); then limited exec "$@"; fi
+    echo "Cassist runs without the limit to its own folders: $why" >&2
+fi
+# Some kernels have no Landlock, such as that of Raspberry Pi OS. The music plays all the same.
+if ! able; then
+    echo "This computer's kernel cannot stop Cassist from writing on drives plugged in later. Mount them read-only." >&2
+fi
+[ $# = 0 ] || exec "$@"

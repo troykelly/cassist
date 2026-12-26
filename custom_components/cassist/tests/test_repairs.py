@@ -6,10 +6,9 @@ import logging
 import time
 import unittest
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 from unittest.mock import AsyncMock, patch
 
-from homeassistant.components.repairs import issue_handler
 from homeassistant.config_entries import (
     HANDLERS,
     ConfigEntry,
@@ -33,7 +32,6 @@ from custom_components.cassist.storage import PairingFile, Recovery, StorageFail
 from custom_components.cassist.tests.runtime_fixture import (
     DAY,
     NAME,
-    EntryVersion,
     RuntimeCase,
 )
 
@@ -59,86 +57,6 @@ class RepairsTest(RuntimeCase):
         self.assertEqual((form["type"], form["step_id"]), (FlowResultType.FORM, "confirm"))
         self.assertEqual(form["description_placeholders"], issue.translation_placeholders)
         return flow
-
-    async def test_the_reminder_comes_seven_days_before_the_end(self):
-        player = await self.live(days=30)
-        self.time.advance(23 * DAY - 1)
-        self.assertEqual(self.issues(), set())
-        self.time.advance(1)
-        self.assertEqual(self.issues(), {"approval_ending"})
-        self.time.advance(7 * DAY)
-        self.assertEqual(self.issues(), set())  # "ends soon" is not true any more
-        self.assertIs(player.access, Access.LIVE)  # the engine decides, not the date
-
-    async def test_the_reminder_follows_a_changed_clock(self):
-        await self.live(days=30)
-        self.time.wall += 24 * DAY  # corrected, or the computer was suspended
-        self.assertEqual(self.issues(), set())
-        self.time.advance(DAY)
-        self.assertEqual(self.issues(), {"approval_ending"})
-        self.time.wall += 30 * DAY  # far ahead: over
-        self.time.advance(DAY)
-        self.assertEqual(self.issues(), set())
-        self.time.wall -= 30 * DAY  # and back
-        self.time.advance(DAY)
-        self.assertEqual(self.issues(), {"approval_ending"})
-
-    async def test_the_reminder_is_there_at_setup_and_goes_with_access(self):
-        player = await self.live(days=6)
-        self.assertEqual(self.issues(), {"approval_ending"})
-        await self.engine.end_watch("not_found")
-        await self.until(lambda: player.access is Access.REMOVED)
-        self.assertEqual(self.issues(), set())
-
-    async def test_the_reminder_leads_to_the_pairing_window(self):
-        await self.live(days=6)
-        flow = await self.open_fix("approval_ending")
-        started = {"type": FlowResultType.FORM, "flow_id": "next"}
-        manager = SimpleNamespace(
-            async_init=AsyncMock(return_value=started),
-            async_get=lambda _: {"context": {"entry_id": self.entry.entry_id}},
-            async_progress_by_handler=lambda *_, **__: [],
-        )
-        with patch.object(self.hass.config_entries, "flow", manager):
-            result = await flow.async_step_confirm({})
-        manager.async_init.assert_awaited_once_with(
-            DOMAIN, context={"source": "reconfigure", "entry_id": self.entry.entry_id})
-        self.assertEqual((result["type"], result["reason"]), (FlowResultType.ABORT, "pair_again"))
-        self.assertEqual(result["next_flow"][1], "next")
-
-    async def test_cores_own_flow_managers_accept_the_windows(self):
-        await self.live(days=6)
-        self.hass.config.components.add(DOMAIN)
-        self.hass.data.setdefault("repairs", {})  # Core 2026.10 fills this one
-        issue_handler.async_setup(self.hass)
-        manager = repairs_manager(self.hass)
-        issue, = ir.async_get(self.hass).issues.values()
-        for _ in range(2):  # the second time, the pairing window is open already
-            form = await manager.async_init(DOMAIN, context={"issue_id": issue.issue_id})
-            self.assertEqual(form["step_id"], "confirm")
-            result = await manager.async_configure(form["flow_id"], {})
-            self.assertIs(result["type"], FlowResultType.ABORT)
-            window, = self.hass.config_entries.flow.async_progress()
-            self.assertEqual(window["step_id"], "reconfigure")
-            self.assertEqual(result["next_flow"][1], window["flow_id"])
-        self.assertEqual(self.issues(), {"approval_ending"})  # until paired again
-
-    async def test_two_windows_of_the_reminder_open_one_pairing_window(self):
-        await self.live(days=6)
-        gate = asyncio.Event()
-
-        async def slow(flow, _input=None):
-            await gate.wait()
-            return flow.async_show_form(step_id="reconfigure")
-
-        flows = [await self.open_fix("approval_ending") for _ in range(2)]
-        with patch.object(EntryVersion, "async_step_reconfigure", slow):
-            both = [asyncio.create_task(flow.async_step_confirm({})) for flow in flows]
-            await self.idle()
-            gate.set()
-            results = await asyncio.gather(*both)
-        window, = self.hass.config_entries.flow.async_progress()
-        self.assertEqual({result["next_flow"][1] for result in results}, {window["flow_id"]})
 
     async def not_confirmed(self, **options):
         self.entry = await self.add_entry(**options)

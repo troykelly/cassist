@@ -282,6 +282,7 @@ again."
 The player did not understand this command. It may be an older version.
 Restart the player. Then run this again."
         }
+        "player_starting" => "The player is starting. Wait a few seconds. Then run this again.",
         "busy" | "request_timed_out" | "shutting_down" => {
             "The player is busy or stopping. Wait a few seconds. Then run this again."
         }
@@ -324,6 +325,10 @@ It cannot be seen whether another program of yours is inside the state folder.
 Log out and in again, or restart the computer. If the player starts by itself
 then, stop it again. Then run this again."
             .into(),
+        "state_directory_check_slow" => "\
+The other programs of this computer could not be checked in time. Wait until the
+computer is less busy. Then run this again."
+            .into(),
         "state_directory_not_ready" | "identity_in_use" => "\
 A program of an earlier player still runs. Restart this computer, which ends it.
 If the player starts by itself then, stop it again. Then run this again."
@@ -361,6 +366,7 @@ mod tests {
             "state_directory_missing",
             "state_directory_entered",
             "state_directory_unclear",
+            "state_directory_check_slow",
             "state_directory_not_ready",
             "state_directory_not_closed",
             "runtime_directory_missing",
@@ -375,6 +381,7 @@ mod tests {
             "confirmation_unavailable",
             "malformed_request",
             "busy",
+            "player_starting",
             "something_new",
         ] {
             let text = refused(error);

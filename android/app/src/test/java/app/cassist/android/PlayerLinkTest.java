@@ -374,7 +374,7 @@ public final class PlayerLinkTest {
         PlayerRuntime runtime(boolean wasLive) throws Exception {
             var around = new PlayerRuntime.Around(() -> clock.getAsLong(), System::currentTimeMillis, () -> 0, (delay, work) -> () -> { });
             return on(() -> {
-                var runtime = new PlayerRuntime(opener(), around, () -> { }, Long.MAX_VALUE, wasLive);
+                var runtime = new PlayerRuntime(opener(), around, () -> { }, wasLive);
                 runtime.observe(views::add);
                 runtime.start();
                 return runtime;

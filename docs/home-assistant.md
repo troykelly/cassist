@@ -222,7 +222,7 @@ To let Home Assistant look but not control, run `cassist-engine player pair --vi
 
 ## Pair again
 
-Approval usually lasts 30 days. Home Assistant reminds you 7 days before it ends. To renew it, or to change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request. On **Settings > Devices & services** it appears under **Discovered**, with the player's name and a **Reconfigure** button. Select that button. If you had opened a window to pair again and left it, the request can take about 5 minutes longer.
+A pairing stays valid while it is used. It ends 90 days after the last use, or when you remove it. To change between view only and control, run `cassist-engine player pair` again (with `--view-only` for view only). Then go to **Settings > Devices & services > Cassist**, open the upper three dots beside the player's name and select **Reconfigure**. If Home Assistant already asks you to pair again, answer that request. On **Settings > Devices & services** it appears under **Discovered**, with the player's name and a **Reconfigure** button. Select that button. If you had opened a window to pair again and left it, the request can take about 5 minutes longer.
 
 Give the music computer a fixed address, for example with a reservation in your router. If the address changes anyway, see the [player's guide](local-player.md#pairing-devices) first. To go on with the new address, run `cassist-engine player pair` again, select **Reconfigure** as above, and enter the new address and code.
 
@@ -232,7 +232,7 @@ To open the player, go to **Settings > Devices & services > Cassist**, select **
 
 The volume slider sets the volume of the player, not of the sound card. 100% leaves the music as it is. If there is no slider, the player is unavailable or too old, or the pairing is view only. There is no button to mute.
 
-The player keeps its volume over updates and restarts, also of the music computer. **In rare cases it is 100% again, or an older value, and the next music is loud:** after you go back to an older version of the player, after you give it a new key or restore a backup of its key, or when network control was off while the computer restarted. Set the volume before you play music then. The slider alone does not protect your ears or speakers: turn down the amplifier too.
+The player keeps its volume over updates and restarts, also of the music computer. A player whose volume nobody has set starts at 50%. If the player does not know the volume you had set, it starts quietly, at 35%. **In rare cases the volume is an older value, and the next music can be louder than you expect:** after you go back to an older version of the player, which can also start at 100%, after you give the player a new key or restore a backup of its key, or when network control was off while the computer restarted. Set the volume before you play music then. The slider alone does not protect your ears or speakers: turn down the amplifier too.
 
 The buttons for **repeat** and **shuffle** are in the player's own window while something plays or is paused. Repeat goes from off to the whole folder, then to one track. Shuffle plays each file of the folder once, in any order. Shuffle and Repeat do nothing to a whole book or episode from a music server: it plays once, in order. The player keeps what you set and uses it for the folders and files you play afterwards, also after Stop, until you turn it off or the player restarts. Automations can set both. An older player does not have these buttons.
 
@@ -243,7 +243,6 @@ With a view-only pairing there are no buttons and no slider. The position bar is
 | Media player | What is playing, the buttons, and your folders under Browse media |
 | Status | In words, how the player is and, if something is wrong, what to do |
 | Cancel copy | A button that cancels the copy of a book or an episode from a music server |
-| Approval ends | The day the approval ends, in the time zone of Home Assistant |
 
 If you remove the pairing on the player, Status can first say that there is no connection. It says "No access. Pair again" as soon as the player has refused Home Assistant once. That usually takes a few seconds, and up to about a minute and a half if the connection was lost several times just before.
 
@@ -322,9 +321,9 @@ Backups of Home Assistant contain the key that controls your player. Keep them p
 
 There is one exception. If Home Assistant found its list of integrations damaged, it keeps a copy in its `.storage` folder, with a name that begins with `core.config_entries.corrupt`. While that copy is there, Cassist keeps all old keys, also those that you replaced by pairing again, so that your players still work if you restore the list. Cassist does not delete the copy, and you do not have to: to make an old key useless, remove its pairing on the player, as shown below. Home Assistant's own repair, "Storage corruption detected", says what you can do. If the copy is gone afterwards, restart Home Assistant: Cassist deletes the unused keys about a minute after it has connected. If no Cassist player is left, open the window to add one instead. Removing a player normally still deletes its keys at once.
 
-Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant can only clean it up after you have removed all Cassist players. Then it normally deletes the copy soon, but keeps a file from a newer version for at least 30 more days of running. That file is deleted only while Cassist stays installed. If Home Assistant restarts before that, it goes on when a Cassist player is set up or someone opens the window to add one.
+Home Assistant cannot delete the key at once if the file with it was damaged, came from a newer version or could not be read. Then a copy stays in its `.storage` folder. Home Assistant can only clean it up after you have removed all Cassist players. Then it normally deletes the copy soon, but keeps a file from a newer version for at least 90 more days of running. That file is deleted only while Cassist stays installed. If Home Assistant restarts before that, it goes on when a Cassist player is set up or someone opens the window to add one.
 
-The sure way to make a key useless is to remove its pairing on the player. The player lists an old pairing until it ends, which can take 30 days. To remove it at once, run this on the music computer, as the user who runs the player:
+The sure way to make a key useless is to remove its pairing on the player. The player lists an old pairing until it ends, 90 days after its last use. To remove it at once, run this on the music computer, as the user who runs the player:
 
 ```sh
 cassist-engine player paired      # the list, newest first, with an ID for each
@@ -368,7 +367,7 @@ Home Assistant then reports "Integration cassist not found":
   the window to add a Cassist player. You can close it without pairing. If no Cassist
   player is listed in Home Assistant, Cassist then normally deletes all its old keys, and a
   repair tells you what to check on the music computer. It keeps a file from a newer
-  version for at least 30 more days of running, and deletes it only while Cassist stays
+  version for at least 90 more days of running, and deletes it only while Cassist stays
   installed; the repair then names that file. You may still delete the folder: the file
   then stays, and removing its pairings on the player makes its keys useless. Do what the
   repair says and select **Done** first: without Cassist's files, Home Assistant cannot
