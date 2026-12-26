@@ -9787,6 +9787,10 @@
     "state": {
      "$ref": "#/defs/word"
     },
+    "temporary": {
+     "type": "boolean",
+     "description": "Cassist could not save this route, so it is gone after a restart. Not for the route of an input that was meant to be temporary."
+    },
     "reason": {
      "anyOf": [
       {

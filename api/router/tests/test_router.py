@@ -460,6 +460,15 @@ class Router(unittest.TestCase):
                         seen.add(one['warning']['code'])
         self.assertEqual(seen, set(DOC['warnings']))
 
+    def test_what_could_not_be_saved_is_marked(self):
+        """In the answer and at the route, also as news, so that a second client and one after a reload see it."""
+        saved = [case['body']['saved'] for case in EXAMPLES['apply']['answer']['valid'] if 'saved' in case['body']]
+        self.assertEqual(set(saved), {'not_on_disk', 'still_saving'})
+        self.assertLessEqual(set(saved), set(DOC['words']['saved']))
+        for name in ('route', 'routeChange'):
+            self.assertIn('could not save', DOC['defs'][name]['properties']['temporary']['description'])
+        self.assertIn('settings_not_kept', DOC['operations']['apply']['errors'])
+
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():
             for case in cases['valid']:
