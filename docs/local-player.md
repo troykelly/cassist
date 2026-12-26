@@ -79,7 +79,7 @@ non-zero and prints one short error category, such as `not_found`,
 | `skippedTracks` | Number of files in the folder that could not be played |
 | `lastSkipped` | Of those, the one tried last: its `track` and `error` |
 | `sourceCache` | `unavailable`, only if the folder after [`--source-cache`](#source-service) could not be used when it was last needed. Music plays all the same |
-| `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known |
+| `lan` | [Network control](#pairing-devices), if it is on: its `state` (`starting`, `running` or `failed`), and the `reason` and `address` if known. `running` with the `reason` `home_network_unknown` means that only this computer gets in for now, because the player cannot read its network |
 
 All fields from `queuePosition` on are absent when they do not apply. The queue fields are absent for a
 single file. `trackInstance` changes whenever a file starts, even the same one again.
@@ -141,6 +141,12 @@ Other programs cannot use that card while the player plays.
 
 If you used `default` or a sound server until now,
 [network control goes off with this version](#if-you-used-default-or-a-sound-server).
+
+With `[::]:8443` instead, the player listens on all addresses of this computer and follows
+them when they change. It then lets in only this computer and devices in your home network
+([who counts](../engine/lan-service.md#on-every-address)). It must run in the computer's own
+network, not in that of a container. This is only for a player that you start by hand: the
+installer's service cannot see the network cards, so it would let in nobody else.
 
 Use this computer's own private address, and a port from 1024 up. `ip -4 address` lists
 its addresses.

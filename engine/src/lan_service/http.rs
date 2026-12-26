@@ -3,10 +3,12 @@ use super::browser;
 use super::{keepalive::Connection, library, sessions, ws, State};
 #[cfg(target_os = "linux")]
 use crate::lan::Typist;
-use crate::lan::{AccessError, Claim, ClockSample, Introduction, PairingError, Permission, Secret};
+use crate::lan::{
+    AccessError, Claim, ClockSample, ControllerId, Introduction, PairingError, Permission, Secret,
+};
 use serde::{Deserialize, Serialize};
 use std::{io, sync::Arc};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 const MAX_HEADER: usize = 8192;
@@ -581,6 +583,14 @@ pub(super) async fn serve<'a, S: Connection>(
     }
     if let Route::App(handshake) = head.route {
         drop(bytes);
+        // Also if it cannot get a socket now, for example because its old one is still open.
+        if let Some(controller) = head
+            .bearer
+            .as_ref()
+            .and_then(|bearer| paired(state, bearer))
+        {
+            stream.proved(controller);
+        }
         let watch = handshake.1 && state.sessions.is_some();
         let commands = handshake.2 && state.sessions.is_some();
         let admission = head
@@ -652,7 +662,13 @@ async fn serve_browser<S: Connection>(
         } else {
             Typist::Network(stream.sender())
         };
-        break head.answer(state, typist, &bytes[start..end]).await;
+        // Pairing and leaving may have to wait for the disk.
+        stream.takes_time();
+        let answer = head.answer(state, typist, &bytes[start..end]).await;
+        if let Some(controller) = answer.for_whom {
+            stream.proved(controller);
+        }
+        break answer;
     };
     send(
         stream,
@@ -664,7 +680,7 @@ async fn serve_browser<S: Connection>(
     .await
 }
 
-async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
+async fn serve_http<S: Connection>(
     stream: &mut S,
     state: &Arc<State>,
     head: Head,
@@ -683,8 +699,13 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
                 Err(problem) => return problem.send(stream).await,
             };
             drop(body);
+            // From here on the code may be used, so the answer gets time of its own.
+            stream.takes_time();
             return match pairing_reply(state, payload).await {
-                Ok(reply) => send(stream, "201 Created", "application/json", "", &reply).await,
+                Ok((controller, reply)) => {
+                    stream.proved(controller);
+                    send(stream, "201 Created", "application/json", "", &reply).await
+                }
                 Err(problem) => problem.send(stream).await,
             };
         }
@@ -693,6 +714,9 @@ async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(
     let Some(bearer) = bearer else {
         return Problem::Unauthenticated.send(stream).await;
     };
+    if let Some(controller) = paired(state, &bearer) {
+        stream.proved(controller);
+    }
     if let Route::Sessions(route) = head.route {
         let mut body = Zeroizing::new(vec![0; head.length]);
         body[..buffered_body.len()].copy_from_slice(buffered_body);
@@ -774,13 +798,13 @@ pub(super) fn capabilities<'a>(
     })
 }
 
+/// Who was paired, and the answer for it.
+type Paired = (ControllerId, Zeroizing<Vec<u8>>);
+
 /// Memory first. This alone answers every request without a store, and with one
 /// every invalid grant, replay and grant that is not stored. So nobody without
 /// a valid grant can use up the few places that wait for the disk.
-async fn pairing_reply(
-    state: &Arc<State>,
-    request: PairingRequest,
-) -> Result<Zeroizing<Vec<u8>>, Problem> {
+async fn pairing_reply(state: &Arc<State>, request: PairingRequest) -> Result<Paired, Problem> {
     let reply = redeem(state, &request)?;
     #[cfg(target_os = "linux")]
     if state.pairings.is_some() && matches!(reply, Err(PairingError::Unavailable)) {
@@ -793,12 +817,24 @@ async fn pairing_reply(
     reply.map_err(Problem::from)
 }
 
+/// Only so that this address is remembered. Each route checks the token again, with the
+/// right that it needs.
+fn paired(state: &State, bearer: &Secret) -> Option<ControllerId> {
+    let mut authority = state.authority().ok()?;
+    let now = ClockSample::now().ok()?;
+    if !state.identity.valid_at(now.unix_seconds) {
+        return None;
+    }
+    let user = authority.authenticate(now, bearer).ok()?;
+    Some(user.controller_id())
+}
+
 /// Prepares the reply under the authority lock. The inner error is the
 /// authority's own answer about this request.
 fn redeem(
     state: &State,
     request: &PairingRequest,
-) -> Result<Result<Zeroizing<Vec<u8>>, PairingError>, Problem> {
+) -> Result<Result<Paired, PairingError>, Problem> {
     let mut authority = state.authority()?;
     let now = ClockSample::now()?;
     if !state.identity.valid_at(now.unix_seconds) {
@@ -820,7 +856,7 @@ fn redeem(
     // Never too small, so that growing leaves no copy of the token behind.
     let mut body = Zeroizing::new(Vec::with_capacity(512));
     serde_json::to_writer(&mut *body, &reply).expect("fixed response into Vec");
-    Ok(Ok(body))
+    Ok(Ok((receipt.controller_id, body)))
 }
 
 async fn send<S: AsyncWrite + Unpin>(

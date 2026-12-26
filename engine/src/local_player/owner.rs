@@ -794,6 +794,18 @@ This computer's clock is not set, so no device can be paired.
 Correct the date and time. Then run this again."
                 .into()
         }
+        "home_network_unknown" => {
+            return "\
+The player cannot read the network of this computer now, so no device can be paired.
+It tries again by itself. Wait a minute. Then run this again."
+                .into()
+        }
+        "no_private_address" => {
+            return "\
+This computer has no private address in your home network now, so no device can be
+paired. Connect it to your network. Then run this again."
+                .into()
+        }
         "owner_not_confirmed" => {
             return "\
 The player could not make sure that this command comes from you.
@@ -834,10 +846,19 @@ fn is_fingerprint(text: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
 }
 
+const HOME_UNKNOWN: &str = "\
+Network control of this player is on, but no other device can connect now.
+The player cannot read the network of this computer, so it does not know which
+devices are at home. It tries again by itself, at least once a minute.
+If this stays, look at the player's own messages.";
+
 /// Network control in words, for `status`.
 pub(super) fn lan_status(lan: &LanReport) -> String {
     let address = lan.address.as_deref().filter(|address| is_address(address));
     let mut text = match lan.state.as_str() {
+        "running" if lan.reason.as_deref() == Some("home_network_unknown") => {
+            HOME_UNKNOWN.to_owned()
+        }
         "running" => "Network control of this player is on.".into(),
         "starting" => "\
 Network control of this player is still starting.
@@ -1081,7 +1102,8 @@ check that the systemd socket of the player is enabled and started.",
             "The port that systemd gave the player cannot be used.",
             Restart(
                 "\
-The systemd socket needs exactly one ListenStream= with an address and a port.",
+The systemd socket needs exactly one ListenStream=, with a port from 1024 up,
+and FileDescriptorName=cassist-lan.",
             ),
         ),
         "lan_address_not_private" | "lan_port_refused" => (

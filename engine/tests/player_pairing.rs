@@ -974,6 +974,15 @@ https://192.168.1.20:8443
 ",
         ),
         (
+            json!({"state": "running", "reason": "home_network_unknown"}),
+            "\
+Network control of this player is on, but no other device can connect now.
+The player cannot read the network of this computer, so it does not know which
+devices are at home. It tries again by itself, at least once a minute.
+If this stays, look at the player's own messages.
+",
+        ),
+        (
             json!({"state": "starting"}),
             "\
 Network control of this player is still starting.

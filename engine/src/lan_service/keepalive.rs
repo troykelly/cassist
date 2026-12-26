@@ -1,6 +1,7 @@
 //! Notices a client that vanished without closing its connection. The kernel
 //! does this, so neither application wakes for it.
 
+use crate::lan::ControllerId;
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -28,6 +29,13 @@ pub(super) trait Connection: AsyncRead + AsyncWrite + Unpin {
 
     /// The address of the other side, if it has one.
     fn sender(&self) -> Option<std::net::IpAddr>;
+
+    /// The client has shown a valid token, or has just been paired.
+    fn proved(&self, _controller: ControllerId) {}
+
+    /// The whole request is there, and its answer may have to wait for the disk. So it is
+    /// not cut off with the time limit for the request, but gets `ANSWER_TIME`.
+    fn takes_time(&self) {}
 }
 
 fn from_here(socket: &TcpStream) -> bool {
@@ -48,7 +56,11 @@ impl Connection for TlsStream<TcpStream> {
     }
 
     fn sender(&self) -> Option<std::net::IpAddr> {
-        self.get_ref().0.peer_addr().ok().map(|peer| peer.ip())
+        self.get_ref()
+            .0
+            .peer_addr()
+            .ok()
+            .map(|peer| peer.ip().to_canonical())
     }
 }
 
@@ -75,7 +87,7 @@ impl Connection for TcpStream {
     }
 
     fn sender(&self) -> Option<std::net::IpAddr> {
-        self.peer_addr().ok().map(|peer| peer.ip())
+        self.peer_addr().ok().map(|peer| peer.ip().to_canonical())
     }
 }
 
@@ -126,5 +138,21 @@ async fn only_a_connection_from_this_computer_counts_as_one() {
     let client = TcpStream::connect(address);
     let (client, accepted) = tokio::join!(client, listener.accept());
     let (_client, accepted) = (client.unwrap(), accepted.unwrap().0);
+    assert!(accepted.is_from_here());
+}
+
+/// On a listener for all addresses, IPv4 comes in the form of IPv6. That must not make two
+/// senders of one.
+#[tokio::test]
+async fn a_sender_has_one_address_on_every_listener() {
+    let Ok(listener) = tokio::net::TcpListener::bind("[::]:0").await else {
+        return; // This computer has no IPv6.
+    };
+    let port = listener.local_addr().unwrap().port();
+    let client = TcpStream::connect(("127.0.0.1", port));
+    let (client, accepted) = tokio::join!(client, listener.accept());
+    let (_client, accepted) = (client.unwrap(), accepted.unwrap().0);
+    assert!(accepted.peer_addr().unwrap().is_ipv6());
+    assert_eq!(accepted.sender(), Some([127, 0, 0, 1].into()));
     assert!(accepted.is_from_here());
 }

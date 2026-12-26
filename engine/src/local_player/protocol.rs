@@ -292,7 +292,8 @@ pub(super) struct LanReport {
     /// `starting`, `running` or `failed`. `off` only if a key may be in reach of helpers
     /// although `--state` was given.
     pub(super) state: String,
-    /// Only with `failed` and `off`: the category, as with `lan_failed`.
+    /// With `failed` and `off`: the category, as with `lan_failed`. With `running` only
+    /// `home_network_unknown`: then no other device gets in for now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reason: Option<String>,
     /// Only with `state_directory_unclear`: the program that is in the way.

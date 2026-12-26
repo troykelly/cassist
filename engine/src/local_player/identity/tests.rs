@@ -10,7 +10,7 @@ use std::{
     sync::Barrier,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use x509_parser::{extensions::GeneralName, x509::X509Version};
+use x509_parser::x509::X509Version;
 
 mod restoring;
 
@@ -1551,4 +1551,148 @@ fn a_file_that_replaces_another_must_be_private_too() {
     });
     let read = read_private(&folder, "file", owner, 64);
     assert_eq!(read.map(drop), Err(Error::UnsafeFile));
+}
+
+mod for_addresses {
+    use super::*;
+
+    fn wanted(addresses: &[&str]) -> Vec<Wanted> {
+        let wanted = addresses.iter().map(|address| Wanted {
+            address: address.parse().unwrap(),
+            is_stable: true,
+        });
+        wanted.collect()
+    }
+
+    /// Checks also that each certificate names its own address, and no other.
+    fn made(folder: &Folder, addresses: &[&str], shown: &Leaves, when: When, now: i64) -> Leaves {
+        let wanted = wanted(addresses);
+        let now = u64::try_from(now).unwrap();
+        let (made, failed) = folder.certify_all(&wanted, shown, when, now).unwrap();
+        assert_eq!(failed, None);
+        assert_eq!(made.len(), wanted.len());
+        for (own, (address, der)) in wanted.iter().zip(&made) {
+            assert_eq!(own.address, *address);
+            for other in &wanted {
+                assert_eq!(is_for(der, other.address), other.address == *address);
+            }
+        }
+        made
+    }
+
+    #[test]
+    fn they_stay_until_they_are_due_and_come_back_with_the_address() {
+        let state = Synthetic::new();
+        let folder = state.open().unwrap();
+        let start = EARLIEST_CLOCK + 1000 * DAY;
+        let main: IpAddr = "192.168.1.20".parse().unwrap();
+        let first = folder.load(main, u64::try_from(start).unwrap()).unwrap();
+        let none = Vec::new();
+        let all = ["192.168.1.20", "fd00::20", "10.0.0.7"];
+        let one = made(&folder, &all, &none, When::Start, start);
+        assert_eq!(one[0].1, first.leaf, "the one that devices know already");
+        assert_eq!(made(&folder, &all, &none, When::Start, start + DAY), one);
+
+        // An address that is away for a while keeps its certificate.
+        let few = made(&folder, &all[..2], &one, When::Change, start + 2 * DAY);
+        assert_eq!(few, one[..2]);
+        // A network that comes and goes writes nothing.
+        let path = state.path("identity/addresses.der");
+        let number = || fs::metadata(&path).unwrap().ino();
+        let before = number();
+        assert_eq!(
+            made(&folder, &all, &few, When::Change, start + 3 * DAY),
+            one
+        );
+        assert_eq!(number(), before);
+
+        // A clock that jumps changes none that is in use, and a new one comes back.
+        let jumped = start + 5000 * DAY;
+        assert_eq!(made(&folder, &all, &one, When::Change, jumped), one);
+        // Only the surely right time renews.
+        let later = start + 700 * DAY;
+        folder.renew(main, u64::try_from(later).unwrap()).unwrap();
+        let renewed = made(&folder, &all, &one, When::Renewal, later);
+        assert!(one.iter().zip(&renewed).all(|(old, new)| old.1 != new.1));
+        assert_eq!(made(&folder, &all, &none, When::Start, later), renewed);
+        // Without a set clock, what is there is used.
+        assert_eq!(made(&folder, &all, &none, When::Start, 1000), renewed);
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_file_costs_only_the_certificates() {
+        let state = Synthetic::new();
+        let folder = state.open().unwrap();
+        let start = EARLIEST_CLOCK + 1000 * DAY;
+        let main: IpAddr = "192.168.1.20".parse().unwrap();
+        folder.load(main, u64::try_from(start).unwrap()).unwrap();
+        let none = Vec::new();
+        let all = ["fd00::20", "10.0.0.7"];
+        let one = made(&folder, &all, &none, When::Start, start);
+        let path = state.path("identity/addresses.der");
+        let bytes = fs::read(&path).unwrap();
+        // The second one is cut off.
+        fs::write(&path, &bytes[..bytes.len() - 9]).unwrap();
+        let two = made(&folder, &all, &none, When::Start, start);
+        assert_eq!(two[0], one[0]);
+        assert_ne!(two[1], one[1]);
+        // Made with another key.
+        let foreign = Key::generate().unwrap();
+        fs::write(&path, certify(&foreign, one[0].0, start).unwrap()).unwrap();
+        let three = made(&folder, &all, &none, When::Start, start);
+        assert_ne!(three[0], one[0]);
+        for bytes in [&b""[..], b"\0", &[0x30; 70_000]] {
+            fs::write(&path, bytes).unwrap();
+            made(&folder, &all, &none, When::Start, start);
+        }
+    }
+
+    #[test]
+    fn a_home_with_new_addresses_every_day_does_not_fill_the_disk() {
+        let state = Synthetic::new();
+        let folder = state.open().unwrap();
+        let start = EARLIEST_CLOCK + 1000 * DAY;
+        let main: IpAddr = "192.168.1.20".parse().unwrap();
+        folder.load(main, u64::try_from(start).unwrap()).unwrap();
+        let mut shown = Vec::new();
+        for day in 0..130 {
+            let address = format!("2001:db8:0:{day:x}::20");
+            let now = start + i64::from(day) * DAY;
+            shown = made(
+                &folder,
+                &["192.168.1.20", &address],
+                &shown,
+                When::Change,
+                now,
+            );
+        }
+        let bytes = fs::read(state.path("identity/addresses.der")).unwrap();
+        assert_eq!(split(&bytes).len(), MAX_STORED);
+        assert!(bytes.len() < MAX_ADDRESSES, "{}", bytes.len());
+        assert_eq!(split(&bytes)[0], shown[1].1.as_ref());
+    }
+
+    #[test]
+    fn two_files_saved_at_once_stay_two_files() {
+        let state = Synthetic::new();
+        let folder = state.open().unwrap();
+        let start = EARLIEST_CLOCK + 1000 * DAY;
+        let now = u64::try_from(start).unwrap();
+        folder.load("192.168.1.20".parse().unwrap(), now).unwrap();
+        let mut list = Networks::default();
+        list.add("10.8.0.0/24", "", 7, false).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for at in 0..300 {
+                    let address = format!("10.1.{}.{}", at / 250, at % 250 + 1);
+                    let _ =
+                        folder.certify_all(&wanted(&[&address]), &Vec::new(), When::Change, now);
+                }
+            });
+            for _ in 0..300 {
+                folder.save_networks(&list).unwrap();
+                assert_eq!(folder.networks().unwrap(), list);
+            }
+        });
+    }
 }

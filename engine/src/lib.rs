@@ -14,6 +14,8 @@ pub mod artwork;
 pub mod audiobookshelf;
 mod bounded_queue;
 pub mod broadcast_clock;
+#[cfg(target_os = "linux")]
+pub mod cards;
 pub mod cast_discovery;
 pub mod dns_sd;
 pub mod emby;
