@@ -2752,12 +2752,15 @@ os.{0} = broken
         self.load_world('with lan')
         (shut / 'inner').mkdir(parents=True)
         shut.chmod(0o400)
+        name = 'deep' * 60
         deep = os.open(folder / 'identity', os.O_RDONLY)
-        for _ in range(1200):  # Too long for one path.
-            os.mkdir('deep', dir_fd=deep)
-            deep, above = os.open('deep', os.O_RDONLY, dir_fd=deep), deep
+        for _ in range(20):  # Too long for one path. Not deeper: deleting it needs an open file for each level.
+            os.mkdir(name, dir_fd=deep)
+            deep, above = os.open(name, os.O_RDONLY, dir_fd=deep), deep
             os.close(above)
         os.close(deep)
+        with self.assertRaisesRegex(OSError, 'File name too long'):
+            os.stat(folder / 'identity' / '/'.join([name] * 20))
         try:
             tool = self.installer()
             tool.uninstall(delete_pairings=True)
@@ -5223,6 +5226,8 @@ print('all as expected')'''
 
     def test_a_release_folder_that_others_can_change_is_named(self):
         folder = self.release_folder()
+        for path in (folder, *folder.iterdir()):  # As unpacked, whatever umask this runs with.
+            path.chmod(path.stat().st_mode & ~0o022)
         folder.chmod(0o755)
         self.assertNotIn('Warning', '\n'.join(self.install(self.from_release(folder)).output))
         for path, mode in ((folder, 0o777), (folder / 'cassist-engine', 0o775), (folder / 'install', 0o757)):
