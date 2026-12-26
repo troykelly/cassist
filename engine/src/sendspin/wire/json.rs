@@ -213,21 +213,33 @@ pub fn whole(json: &Json) -> Result<i64> {
     integer(i64::MIN..=i64::MAX)(json)
 }
 
-/// Any integer, moved into the range of an `u32`. For fields to which the specification gives no
-/// range: an odd value is no fault there, but fits nothing either.
-pub fn small(json: &Json) -> Result<u32> {
-    if let Json::Huge { is_negative } = json {
-        return Ok(if *is_negative { 0 } else { u32::MAX });
+/// Any integer, or the nearest that fits. For fields to which the specification gives no range: an
+/// odd value is no fault there. Never for a time, as that would be another one then. Whoever
+/// calculates with it has to expect both ends of the range.
+pub fn nearest(json: &Json) -> Result<i64> {
+    match json {
+        Json::Huge { is_negative: true } => Ok(i64::MIN),
+        Json::Huge { is_negative: false } => Ok(i64::MAX),
+        _ => whole(json),
     }
-    whole(json).map(|number| number.clamp(0, u32::MAX.into()) as u32)
+}
+
+/// The same, moved into the range of an `u32`.
+pub fn small(json: &Json) -> Result<u32> {
+    nearest(json).map(|number| number.clamp(0, u32::MAX.into()) as u32)
 }
 
 /// At least so much. One that is too large becomes the largest.
-pub fn from(least: i64) -> impl Fn(&Json) -> Result<u32> {
-    move |json| match json {
-        Json::Huge { is_negative: false } => Ok(u32::MAX),
-        _ => integer(least..=i64::MAX)(json).map(|number| number.min(u32::MAX.into()) as u32),
+pub fn at_least(least: i64) -> impl Fn(&Json) -> Result<i64> {
+    move |json| match nearest(json)? {
+        number if number >= least => Ok(number),
+        _ => Err(Fault::VALUE),
     }
+}
+
+/// The same, moved into the range of an `u32`.
+pub fn from(least: i64) -> impl Fn(&Json) -> Result<u32> {
+    move |json| at_least(least)(json).map(|number| number.min(u32::MAX.into()) as u32)
 }
 
 /// So many of them.

@@ -25,7 +25,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-use json::{from, integer, list, small, whole, Json, Object};
+use json::{at_least, from, integer, list, nearest, small, Json, Object};
 use serde::{Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use table::{commands, messages, object};
@@ -498,8 +498,8 @@ object! {
     pub struct Spectrum {
         need n_disp_bins: u32 = from(1),
         need scale: Scale = Scale::read,
-        need f_min: i64 = integer(0..=i64::MAX),
-        need f_max: i64 = whole,
+        need f_min: i64 = at_least(0),
+        need f_max: i64 = nearest,
     } check |spectrum| spectrum.f_min < spectrum.f_max
 }
 

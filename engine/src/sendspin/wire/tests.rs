@@ -881,6 +881,16 @@ fn values_out_of_range_close_the_connection() {
         Err(What::Value)
     );
 
+    // A place in the music is no time on a clock: out of range it is to be ignored, not a fault.
+    for (sent, expected) in [(json!(1e20), i64::MAX), (json!(-1e20), i64::MIN)] {
+        let seek = json!({"controller": {"command": "seek", "position_ms": sent}});
+        let read = Client::read(&message("client/command", seek), &all_of_client());
+        let Ok(Some(Client::Command(command))) = read else {
+            panic!("not read");
+        };
+        assert_eq!(command.controller, Some(client::Control::Seek(expected)));
+    }
+
     let clear = json!({"server_transmitted": 1, "roles": ["artwork"]});
     assert_eq!(
         from_server("stream/clear", clear).unwrap_err().what,
@@ -1058,6 +1068,11 @@ fn the_first_message_is_refused_in_the_right_order() {
         read(json!({"version": 2})),
         Err(client::Refusal::UnsupportedVersion)
     );
+    // Also one that is larger than any number of ours.
+    for version in [json!(1e20), json!(-1e20)] {
+        let refusal = read(json!({"version": version})).unwrap_err();
+        assert_eq!(refusal, client::Refusal::UnsupportedVersion);
+    }
     let suite = json!({"version": 1, "suite": "448_X"});
     assert_eq!(read(suite), Err(client::Refusal::UnsupportedSuite));
     for (path, value) in [

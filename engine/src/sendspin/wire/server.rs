@@ -8,7 +8,7 @@ use super::{
         SourceCommand, SourceOrder,
     },
     envelope,
-    json::{flag, integer, list, plain, small, whole, Fault, Json, Object},
+    json::{at_least, flag, integer, list, nearest, plain, small, whole, Fault, Json, Object},
     messages, object, pair, streams, words, Activity, Artwork, Codec, GroupId, Handshake, Id, Raw,
     Result, Role, Roles, Set, Sight, Spectrum, Stream, StreamFormat, Text, Version, Word, CLEAR,
     MAX_JSON, MAX_NAME, MAX_TITLE,
@@ -157,8 +157,8 @@ object! {
         may artist: Text = plain(MAX_TITLE),
         may album_artist: Text = plain(MAX_TITLE),
         may album: Text = plain(MAX_TITLE),
-        may year: i64 = whole,
-        may track: i64 = integer(1..=i64::MAX),
+        may year: i64 = nearest,
+        may track: i64 = at_least(1),
         may progress: Progress = Progress::inner,
     }
 }
@@ -166,11 +166,11 @@ object! {
 object! {
     pub struct Progress {
         /// In milliseconds, at the `timestamp`.
-        need track_progress: i64 = whole,
+        need track_progress: i64 = nearest,
         /// In milliseconds. 0 if it has no end, or nobody knows it.
-        need track_duration: i64 = whole,
+        need track_duration: i64 = nearest,
         /// In thousandths. 0 while paused.
-        need playback_speed: i64 = whole,
+        need playback_speed: i64 = nearest,
     }
 }
 
@@ -191,7 +191,7 @@ object! {
         need muted: bool = flag,
         need repeat: Repeat = Repeat::read,
         need shuffle: bool = flag,
-        may seek_max_ms: i64 = whole,
+        may seek_max_ms: i64 = nearest,
     } needs {
         seek_max_ms: |controller| controller.supported_commands.has(Order::Seek),
     }

@@ -3,7 +3,7 @@
 
 use super::{
     clear, commands, envelope,
-    json::{flag, from, integer, list, plain, small, whole, Fault, Json, Object},
+    json::{flag, from, integer, list, nearest, plain, small, whole, Fault, Json, Object},
     messages, object, pair, streams, words, Artwork, ClientStream, Format, GroupId, Handshake, Id,
     Result, Role, Roles, Set, Sight, Spectrum, StreamFormat, Text, Version, Word, CLEAR, MAX_JSON,
     MAX_NAME,
@@ -43,7 +43,8 @@ impl Init {
         if kind != "client/init" {
             return Err(Refusal::Malformed);
         }
-        if payload.need("version", whole).map_err(malformed)? != Version::ONLY {
+        let version = payload.need("version", nearest).map_err(malformed)?;
+        if version != Version::ONLY {
             return Err(Refusal::UnsupportedVersion);
         }
         let suite = payload.need("suite", Suite::known).map_err(malformed)?;
@@ -278,8 +279,8 @@ commands! {
         Unshuffle = "unshuffle",
         Switch = "switch",
         /// Out of the range that the server named, it has to be ignored.
-        Seek = "seek" (need position_ms: i64 = whole),
-        SeekRelative = "seek_relative" (need offset_ms: i64 = whole),
+        Seek = "seek" (need position_ms: i64 = nearest),
+        SeekRelative = "seek_relative" (need offset_ms: i64 = nearest),
     }
 }
 
