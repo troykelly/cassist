@@ -240,7 +240,9 @@ public class MainActivity extends Activity {
         if (title != 0) {
             var screen = message("problem " + view.access() + again, title, text);
             if (screen == null) return;
-            if (again) screen.primary(R.string.try_again, home::retry).other(R.string.pair_again, () -> home.go(Home.Page.PAIR));
+            // After a refusal only a new pairing helps, almost always. Anything else can pass.
+            if (view.access() == PlayerView.Access.REMOVED && again) screen.primary(R.string.pair_again, () -> home.go(Home.Page.PAIR)).other(R.string.try_again, home::retry);
+            else if (again) screen.primary(R.string.try_again, home::retry).other(R.string.pair_again, () -> home.go(Home.Page.PAIR));
             screen.other(R.string.options, () -> home.go(Home.Page.OPTIONS));
         } else if (home.page == Home.Page.BROWSE) {
             if (fresh("browse", R.layout.browse, R.string.library)) screen = new BrowseScreen(findViewById(android.R.id.content), home, this::header,

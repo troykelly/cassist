@@ -243,23 +243,13 @@ public final class PairingFileTest {
         file().follow(OLD, place);
         assertEquals(1, writes);
         file().markLive(OLD); // This one does not know the address, and must not lose it.
-        stored(State.PAIRED, new Pairing(ORIGIN, PIN, BEARER, "control", 2_000_000_000L, 1_900_000_000L, true, place.uri().toString(), true, 0), true);
+        stored(State.PAIRED, new Pairing(ORIGIN, PIN, BEARER, "control", 2_000_000_000L, 1_900_000_000L, true, place.uri().toString(), true), true);
         var home = LocalOrigin.parse(java.net.URI.create(ORIGIN));
         file().follow(OLD, home);
         assertFalse("back at the old one", file().load().pairing().moved());
         assertEquals("and the other one is still known", place.uri().toString(), file().load().pairing().followed());
         file().follow(OLD, place);
         assertTrue(file().load().pairing().moved());
-        writes = 0;
-        file().refused(NEW, 1_950_000_000L);
-        assertEquals(0, writes);
-        file().refused(OLD, 1_950_000_000L);
-        file().refused(OLD, 1_950_000_000L);
-        assertEquals(1, writes);
-        assertEquals(1_950_000_000L, file().load().pairing().refusedSince());
-        assertEquals("the address stays", place.uri().toString(), file().load().pairing().followed());
-        file().refused(OLD, 0);
-        assertEquals(0, file().load().pairing().refusedSince());
         file().save(NEW, false);
         assertNull(file().load().pairing().followed());
     }

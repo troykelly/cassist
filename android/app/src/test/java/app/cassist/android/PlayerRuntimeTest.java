@@ -410,7 +410,7 @@ public final class PlayerRuntimeTest extends PlayerFixture {
             nothingLeft();
             player.retry();
             assertEquals("a person may always ask", attempts + 1, openings.size());
-            goLive(); // Also after a 401: the clock there was wrong.
+            goLive(); // Also after a 401: the removal there may not have been saved.
         }
     }
 

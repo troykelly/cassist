@@ -207,7 +207,7 @@ final class PlayerRuntime {
             switch (access) {
                 case NO_ANSWER, NOT_CONFIRMED, UPDATE_NEEDED -> askedFrom = access;
                 case REMOVED -> {
-                    // It can come from a wrong clock there, and then the same pairing works again: "After a 401" in local-player.md.
+                    // Only a person asks again. It helps if a removal there was never saved.
                     if (lastRefused != null && now() - lastRefused < REFUSED_NANOS) return;
                     askedFrom = access;
                 }

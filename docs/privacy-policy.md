@@ -49,7 +49,7 @@ you.
 
 Choose “Remove Cassist from this phone” in the app, uninstall the app, or clear its storage in the
 settings of Android. Each of these deletes what the app stored. The player keeps its side
-of the pairing until you remove it there. Without that, it ends by itself 90 days after
+of the pairing until you remove it there. Without that, it ends by itself about 90 days after
 this phone last used it.
 
 ## Changes
