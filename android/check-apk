@@ -19,6 +19,18 @@ if [[ $permissions != "$expected" ]]; then
     exit 1
 fi
 manifest=$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")
+# Of the finished app, because a build could put other texts into it than the source has.
+texts=$("$aapt2" dump strings "$apk")
+for address in https://cassist.app/install https://cassist.app/guide; do
+    if [[ $texts != *"$address"* ]]; then
+        printf 'The APK does not have the address %s\n' "$address" >&2
+        exit 1
+    fi
+done
+if grep -Eq '\.invalid|\.example\b|example\.(com|net|org)' <<< "$texts"; then
+    echo 'The APK has a placeholder in its texts' >&2
+    exit 1
+fi
 # Which windows there are, and which of them other apps can open.
 components=$(awk '/^ *E: /{ inside = / (activity|activity-alias|service|receiver|provider) /; if (inside) print $2 }
     inside && /:(name|exported)\(/{ sub(/^.*android:/, ""); sub(/\([^)]*\)/, ""); sub(/ \(Raw.*/, ""); print "  " $0 }' <<< "$manifest")

@@ -27,17 +27,32 @@
             android:text="@string/start_own"
             android:visibility="gone" />
 
-        <TextView
+        <!-- Not a drawable of the text: that one would stand in the middle of its lines. -->
+        <LinearLayout
             android:id="@+id/offer_twice"
-            style="@style/Body"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:drawablePadding="8dp"
-            android:drawableStart="@drawable/ic_warning"
-            android:drawableTint="@color/warning"
-            android:text="@string/start_same_name"
-            android:textColor="@color/warning"
-            android:textSize="14sp"
-            android:visibility="gone" />
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <ImageView
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_marginEnd="8dp"
+                android:importantForAccessibility="no"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_warning"
+                android:tint="@color/warning" />
+
+            <TextView
+                style="@style/Body"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:text="@string/start_same_name"
+                android:textColor="@color/warning"
+                android:textSize="14sp" />
+        </LinearLayout>
     </LinearLayout>
 
     <Button

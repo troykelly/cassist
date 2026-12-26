@@ -20,6 +20,10 @@ final class LocalOrigin {
     String authority() { return uri.getRawAuthority(); }
     int port() { return uri.getPort() == -1 ? 443 : uri.getPort(); }
 
+    /** Its text is canonical, so the same address is the same origin. */
+    @Override public boolean equals(Object other) { return other instanceof LocalOrigin one && uri.toString().equals(one.uri.toString()); }
+    @Override public int hashCode() { return uri.toString().hashCode(); }
+
     static LocalOrigin parse(URI uri) {
         if (uri == null) throw invalid();
         String text = uri.toString();

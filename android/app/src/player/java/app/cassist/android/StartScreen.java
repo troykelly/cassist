@@ -97,6 +97,8 @@ final class StartScreen {
         switch (shown) {
             case SEARCH -> {
                 if (big()) activity.<TextView>findViewById(R.id.brand).setCompoundDrawables(null, null, null, null);
+                // A phone held sideways needs its height for the buttons.
+                if (activity.getResources().getConfiguration().screenHeightDp < 480) visible(R.id.brand, false);
                 icon(R.id.type, R.drawable.ic_edit);
                 click(R.id.type, () -> start.open(Start.Page.ADDRESS));
                 click(R.id.again, start::lookAgain);
@@ -106,14 +108,17 @@ final class StartScreen {
                 click(R.id.simulation, () -> home.go(Home.Page.SIMULATION));
                 click(R.id.privacy, () -> home.go(Home.Page.PRIVACY));
             }
-            case ADDRESS -> field(R.id.address, () -> start.typed(text(R.id.address)));
+            case ADDRESS -> {
+                Texts.show(activity.findViewById(R.id.address_label), words(R.string.address_label));
+                field(R.id.address, () -> start.typed(text(R.id.address)));
+            }
             case PASTE -> {
                 field(R.id.code, () -> start.code(text(R.id.code)));
                 click(R.id.from_clipboard, this::paste);
             }
             case CONFIRM -> {
                 activity.<TextView>findViewById(R.id.offer_name).setText(start.name());
-                activity.<TextView>findViewById(R.id.offer_number).setText(start.read().origin.host());
+                address(activity.findViewById(R.id.offer_number), start.read().origin);
                 activity.<EditText>findViewById(R.id.own_name).setText(home.phone);
                 watch(R.id.own_name, () -> home.phone = text(R.id.own_name));
                 click(R.id.submit, start::confirm);
@@ -217,6 +222,9 @@ final class StartScreen {
     /** The address of the chosen one is only what somebody in the network said. */
     private boolean claimed() { return start.chosen().id() != null && !start.nearby().own(start.chosen().id()); }
 
+    /** It is no link, and nobody can turn it into one. */
+    private static void address(TextView view, LocalOrigin origin) { Texts.show(view, origin.uri().toString()); }
+
     private void steps() {
         var chosen = start.chosen();
         if (chosen == null) return;
@@ -225,9 +233,10 @@ final class StartScreen {
         visible(R.id.steps_checking, !known && chosen.answer() == null);
         visible(R.id.steps_silent, !known && chosen.answer() != null);
         if (known) {
-            activity.<TextView>findViewById(R.id.page_address).setText(chosen.origin().uri().toString());
+            address(activity.findViewById(R.id.page_address), chosen.origin());
             // Anybody at home can announce an address, also one that leads to a false page.
             visible(R.id.steps_announced, claimed());
+            activity.<TextView>findViewById(R.id.steps_not_there).setText(claimed() ? R.string.steps_not_there : R.string.steps_not_there_known);
             activity.<TextView>findViewById(R.id.steps_if).setText(claimed() ? R.string.browser_if_new : R.string.browser_if);
         }
         if (!known && chosen.answer() != null) {
@@ -242,7 +251,7 @@ final class StartScreen {
     private void error(int text, int field) {
         TextView view = activity.findViewById(R.id.field_error);
         view.setVisibility(text == 0 ? View.GONE : View.VISIBLE);
-        view.setText(text == 0 ? null : activity.getString(text)); // The same words after another try are spoken again.
+        Texts.show(view, text == 0 ? "" : activity.getString(text)); // The same words after another try are spoken again.
         if (text != 0) activity.findViewById(field).requestFocus();
     }
 
@@ -277,8 +286,8 @@ final class StartScreen {
 
     private Sheet another() {
         var chosen = start.chosen();
-        String host = start.read().origin.host();
-        String its = start.name().equals(host) ? host : activity.getString(R.string.another_named, start.name(), host);
+        String host = start.read().origin.uri().toString();
+        String its = start.name().equals(start.read().origin.host()) ? host : activity.getString(R.string.another_named, start.name(), host);
         return new Sheet(activity, tapped, words(R.string.another_title), words(R.string.another_text, chosen.name(), its), start::understood)
                 .primary(words(R.string.another_scan), start::understood)
                 .other(words(R.string.another_pair, start.name()), start::takeAnother).out(words(R.string.cancel));
@@ -295,7 +304,7 @@ final class StartScreen {
             case UPDATE_NEEDED -> sheet(R.string.old_title, words(R.string.old_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
             case OTHER_PLAYER -> sheet(R.string.other_title, words(R.string.other_text)).out(words(R.string.close));
             case NOT_SAVED -> sheet(R.string.unsaved_title, words(R.string.unsaved_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
-            case STORE_UNAVAILABLE -> sheet(R.string.unreadable_title, words(R.string.store_unavailable_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
+            case STORE_UNAVAILABLE -> sheet(R.string.store_title, words(R.string.store_text)).primary(words(R.string.try_again), start::confirm).out(words(R.string.cancel));
             case UNREADABLE -> sheet(R.string.unreadable_title, words(R.string.unreadable_text)).out(words(R.string.close));
             case PAIRED, PAIRED_AGAIN, CANCELLED, UNCERTAIN -> throw new IllegalArgumentException("Not a sheet");
         };

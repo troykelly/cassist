@@ -61,7 +61,7 @@ public final class RouterSessionTest {
     private final List<String> told = new ArrayList<>();
     private RouterLink.Events events;
     private RouterReader reader;
-    private int cancelled;
+    private int cancelled, rests;
     private Fake link;
     private RouterSession session;
 
@@ -71,12 +71,15 @@ public final class RouterSessionTest {
             timers.add(timer);
             return () -> timers.remove(timer);
         });
-        session = new RouterSession((known, callbacks) -> {
-            assertTrue("one attempt at a time", openings.stream().allMatch(CompletableFuture::isDone));
-            reader = known;
-            events = callbacks;
-            openings.add(new CompletableFuture<>());
-            return new RouterLink.Opening(openings.get(openings.size() - 1), () -> cancelled++);
+        session = new RouterSession(new RouterConnection.Connector() {
+            @Override public void rest() { rests++; }
+            @Override public RouterLink.Opening open(RouterReader known, RouterLink.Events callbacks) {
+                assertTrue("one attempt at a time", openings.stream().allMatch(CompletableFuture::isDone));
+                reader = known;
+                events = callbacks;
+                openings.add(new CompletableFuture<>());
+                return new RouterLink.Opening(openings.get(openings.size() - 1), () -> cancelled++);
+            }
         }, around, new RouterSession.Observer() {
             @Override public void changed() { }
             @Override public void wasLive() { told.add("live"); }
@@ -89,6 +92,43 @@ public final class RouterSessionTest {
         link = new Fake(instance, events);
         openings.get(openings.size() - 1).complete(link);
         return link;
+    }
+
+    @Test public void aPairingThatNeverWorkedDoesNotLookOn() {
+        session(false);
+        openings.get(0).completeExceptionally(new NotConnected(Refusal.UNAUTHORIZED, 0, true));
+        assertEquals(Access.UNKNOWN_PHONE, session.access());
+        assertTrue(timers.isEmpty());
+    }
+
+    /** Following: the person hears that the pairing has ended there, and the app looks on. */
+    @Test public void itLooksOnAfterItHasSaidWhy() {
+        live();
+        link.lose(false);
+        advance(2000);
+        openings.get(openings.size() - 1).completeExceptionally(new NotConnected(Refusal.UNAUTHORIZED, 0, true));
+        assertEquals(Access.UNKNOWN_PHONE, session.access());
+        int before = openings.size();
+        advance(4000);
+        assertEquals(before + 1, openings.size());
+        refuse(Refusal.UNAVAILABLE, 0);
+        assertEquals("what was said stays", Access.UNKNOWN_PHONE, session.access());
+        int listened = rests;
+        session.stop();
+        assertEquals("nobody listens in the pocket", listened + 1, rests);
+        assertTrue(timers.isEmpty());
+        session.start();
+        connect("engine-1").live();
+        assertEquals(Access.LIVE, session.access());
+        advance(60_000); // Then the pauses begin anew.
+        link.lose(false);
+        before = openings.size();
+        advance(2000);
+        assertEquals(before + 1, openings.size());
+        refuse(Refusal.UNAUTHORIZED, 0);
+        before = openings.size();
+        advance(600_000);
+        assertEquals("and without that it stops", before, openings.size());
     }
 
     private void refuse(Refusal why, long wait) { openings.get(openings.size() - 1).completeExceptionally(new NotConnected(why, wait)); }

@@ -53,6 +53,8 @@ final class RouterSession {
     private Access access = Access.CONNECTING;
     private String right;
     private boolean started, watched;
+    /** The person was told why, and it tries on by itself all the same. */
+    private boolean goesOn;
     private RouterConnection link;
     private Now events;
     private Runnable opening;
@@ -83,7 +85,7 @@ final class RouterSession {
         if (started) return;
         started = true;
         if (updateAt != null) pause = later(Math.max(0, TimeUnit.NANOSECONDS.toMillis(updateAt - now()) + 1), this::attempt);
-        else if (access == Access.CONNECTING || access == Access.WAITING) attemptWhenAllowed();
+        else if (access == Access.CONNECTING || access == Access.WAITING || goesOn) attemptWhenAllowed();
     }
 
     /** Nobody looks any more. Leaves no timer, and soon no connection. */
@@ -98,6 +100,7 @@ final class RouterSession {
             opening = null;
         }
         dropLink();
+        connector.rest();
         if (access == Access.LIVE || access == Access.WAITING) access = Access.CONNECTING;
         for (var wish : List.copyOf(wishes)) wish.end(wish.action.now(null, now()) == RouterAction.Step.SEND && !wish.sent
                 ? RouterAction.Step.NOT_DONE : RouterAction.Step.UNSURE);
@@ -110,6 +113,8 @@ final class RouterSession {
             if (lastEarly != null && now() - lastEarly < nanos(EARLY_MS)) return;
             lastEarly = now();
         } else if (access != Access.CONNECTING) access = Access.CONNECTING;
+        connector.person();
+        goesOn = false;
         attemptWhenAllowed();
         observer.changed();
     }
@@ -218,6 +223,7 @@ final class RouterSession {
 
     private void live(Map<String, Object> answer) {
         access = Access.LIVE;
+        goesOn = false;
         right = answer.get("right") instanceof String text ? text : null;
         engineNotBefore = null;
         steady.run();
@@ -232,9 +238,9 @@ final class RouterSession {
 
     private void failed(Throwable error) {
         if (error instanceof Player.NotConnected refused) switch (refused.refusal) {
-            case UNAUTHORIZED: end(Access.UNKNOWN_PHONE); return;
-            case NOT_CONFIRMED: end(Access.NOT_CONFIRMED); return;
-            case UPDATE_NEEDED: end(Access.UPDATE_NEEDED); return;
+            case UNAUTHORIZED: end(Access.UNKNOWN_PHONE, refused.goesOn); return;
+            case NOT_CONFIRMED: end(Access.NOT_CONFIRMED, refused.goesOn); return;
+            case UPDATE_NEEDED: end(Access.UPDATE_NEEDED, refused.goesOn); return;
             default: askedToWait(refused.retryAfterMs);
         }
         waitAndComeBack();
@@ -243,17 +249,22 @@ final class RouterSession {
     private void waitAndComeBack() {
         dropLink();
         steady.run();
+        if (goesOn) { comeBack(); return; } // What the person was told stays until something works.
         if (!watched) {
             access = Access.NO_ANSWER;
         } else {
             access = Access.WAITING;
-            long asked = engineNotBefore == null ? 0 : Math.max(0, TimeUnit.NANOSECONDS.toMillis(engineNotBefore - now()));
-            long wait = Math.max(PAUSES_MS[Math.min(failures, PAUSES_MS.length - 1)], asked);
-            failures++;
-            pause.run();
-            pause = later((long) (wait * (1 + around.chance().getAsDouble() * 0.5)), this::attempt);
+            comeBack();
         }
         observer.changed();
+    }
+
+    private void comeBack() {
+        long asked = engineNotBefore == null ? 0 : Math.max(0, TimeUnit.NANOSECONDS.toMillis(engineNotBefore - now()));
+        long wait = Math.max(PAUSES_MS[Math.min(failures, PAUSES_MS.length - 1)], asked);
+        failures++;
+        pause.run();
+        pause = later((long) (wait * (1 + around.chance().getAsDouble() * 0.5)), this::attempt);
     }
 
     private void askedToWait(long millis) {
@@ -279,7 +290,10 @@ final class RouterSession {
     }
 
     /** Until the person acts. Nothing of this engine is shown any more. */
-    private void end(Access why) {
+    private void end(Access why) { end(why, false); }
+
+    /** With <code>on</code> it looks on by itself: the paired engine may be at another address. */
+    private void end(Access why, boolean on) {
         pause.run();
         steady.run();
         dropLink();
@@ -287,6 +301,8 @@ final class RouterSession {
         right = null;
         access = why;
         for (var wish : List.copyOf(wishes)) wish.end(RouterAction.Step.UNSURE);
+        goesOn = on && watched;
+        if (goesOn) comeBack();
         observer.changed();
     }
 

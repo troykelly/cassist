@@ -41,7 +41,7 @@
                 android:background="@drawable/card_tint"
                 android:padding="12dp"
                 android:textDirection="ltr"
-                android:text="@string/new_get"
+                android:text="@string/address_install"
                 android:minHeight="48dp"
                 android:textIsSelectable="true" />
 
@@ -123,6 +123,7 @@
                 style="@style/Pill.Quiet"
                 android:layout_width="wrap_content"
                 android:layout_marginStart="-16dp"
+                android:gravity="start"
                 android:layout_marginTop="0dp"
                 android:text="@string/browser_why" />
 
@@ -170,6 +171,7 @@
     <Button
         android:id="@+id/paste"
         style="@style/Pill"
+        android:layout_marginTop="20dp"
         android:text="@string/start_paste" />
 
     <TextView
@@ -181,28 +183,28 @@
         android:text="@string/new_owner_text" />
 
     <TextView
-        style="@style/Body"
+        style="@style/Body.Strong"
         android:layout_marginTop="10dp"
         android:background="@drawable/card_tint"
-        android:fontFamily="monospace"
-        android:padding="12dp"
-        android:text="@string/new_command"
-        android:textDirection="ltr"
         android:minHeight="48dp"
+        android:padding="12dp"
+        android:text="@string/address_guide"
+        android:textDirection="ltr"
         android:textIsSelectable="true" />
 
     <TextView
-        style="@style/Section"
-        android:text="@string/new_more" />
+        style="@style/Body.Small"
+        android:layout_marginTop="10dp"
+        android:text="@string/new_owner_home_assistant" />
 
     <Button
         android:id="@+id/simulation"
         style="@style/Pill"
-        android:layout_marginTop="0dp"
+        android:layout_marginTop="28dp"
         android:text="@string/simulation_open" />
 
     <Button
         android:id="@+id/privacy"
-        style="@style/Pill"
+        style="@style/Pill.Quiet"
         android:text="@string/privacy_title" />
 </LinearLayout>

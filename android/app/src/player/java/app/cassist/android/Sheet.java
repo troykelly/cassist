@@ -26,7 +26,7 @@ final class Sheet {
         root = LayoutInflater.from(context).inflate(R.layout.sheet, new android.widget.FrameLayout(context), false);
         actions = root.findViewById(R.id.sheet_actions);
         root.<TextView>findViewById(R.id.sheet_title).setText(title);
-        root.<TextView>findViewById(R.id.sheet_text).setText(text);
+        Texts.show(root.findViewById(R.id.sheet_text), text);
         dialog.setContentView(root);
         dialog.setTitle(title);
         dialog.setOnCancelListener(any -> out.run());

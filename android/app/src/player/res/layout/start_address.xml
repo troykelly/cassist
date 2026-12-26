@@ -10,6 +10,7 @@
         android:text="@string/address_text" />
 
     <TextView
+        android:id="@+id/address_label"
         style="@style/Body.Strong"
         android:layout_marginTop="20dp"
         android:labelFor="@id/address"

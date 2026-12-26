@@ -74,6 +74,16 @@ public final class NearbyTest {
 
     private static List<String> places(Offer offer) { return offer.at().stream().map(one -> one.uri().toString()).toList(); }
 
+    @Test public void anAddressThatIsAnnouncedTwiceCountsOnce() throws Exception {
+        nearby.start();
+        ears.heard.says("Cassist", offer("Cassist", "192.168.7.9"));
+        int before = changes;
+        ears.heard.says("Cassist", offer("Cassist", "192.168.7.9"));
+        assertEquals("nothing new", before, changes);
+        ears.heard.says("Cassist (2)", offer("Cassist (2)", "192.168.7.9", "192.168.7.10"));
+        assertEquals(2, nearby.offers().get(0).at().size());
+    }
+
     @Test public void onlyAddressesOfHomesAreKept() throws Exception {
         assertEquals(List.of("https://192.168.7.9:8443", "https://[fd00::1:0:0:9]:8443", "https://10.0.0.3:8443"),
                 places(offer("a", "192.168.7.9", "fe80::1", "fd00::1:0:0:9", "1.1.1.1", "10.0.0.3")));

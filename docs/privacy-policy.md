@@ -41,7 +41,7 @@ you.
 
 ## How to delete it
 
-Choose “Remove this player” in the app, uninstall the app, or clear its storage in the
+Choose “Remove Cassist from this phone” in the app, uninstall the app, or clear its storage in the
 settings of Android. Each of these deletes what the app stored. The player keeps its side
 of the pairing until you remove it there. Without that, the approval ends on the date that
 the app shows.

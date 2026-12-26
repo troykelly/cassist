@@ -76,10 +76,14 @@ final class Player {
         final Refusal refusal;
         /** What the engine asked for, or 0. */
         final long retryAfterMs;
-        NotConnected(Refusal refusal, long retryAfterMs) {
+        /** The person hears of it, and the app looks on: it may be at another address. */
+        final boolean goesOn;
+        NotConnected(Refusal refusal, long retryAfterMs) { this(refusal, retryAfterMs, false); }
+        NotConnected(Refusal refusal, long retryAfterMs, boolean goesOn) {
             super("Not connected: " + refusal);
             this.refusal = refusal;
             this.retryAfterMs = retryAfterMs;
+            this.goesOn = goesOn;
         }
     }
 

@@ -1,8 +1,27 @@
 package app.cassist.android;
 
+import android.text.SpannableStringBuilder;
+import android.widget.TextView;
+import java.util.regex.Pattern;
+
 /** The text for each result. The words are in strings.xml. */
 final class Texts {
+    private static final Pattern ADDRESS = Pattern.compile("(https://)?(\\[[0-9a-f:]+\\]|[0-9]{1,3}(\\.[0-9]{1,3}){3})(:[0-9]+)?");
+
     private Texts() { }
+
+    /**
+     * An address is there to be compared with another screen, so it breaks after "https://" and nowhere else as long as
+     * it fits. What is spoken has none of the joints.
+     */
+    static void show(TextView view, CharSequence text) {
+        var whole = new SpannableStringBuilder(text);
+        var found = ADDRESS.matcher(text);
+        int more = 0;
+        while (found.find()) for (int at = found.start() + 1; at < found.end(); at++) whole.insert(at + more++, found.group(1) != null && at == found.end(1) ? "\u200b" : "\u2060");
+        view.setText(whole);
+        view.setContentDescription(more == 0 ? null : text.toString());
+    }
 
     static int command(CommandResult result) {
         return switch (result) {

@@ -78,14 +78,18 @@
                 android:orientation="vertical">
 
                 <TextView
+                    android:id="@+id/steps_not_there"
+                    style="@style/Body"
+                    android:layout_marginTop="10dp"
+                    android:text="@string/steps_not_there" />
+
+                <TextView
                     android:id="@+id/page_address"
                     style="@style/Body.Strong"
                     android:layout_marginTop="10dp"
                     android:background="@drawable/card_tint"
                     android:padding="12dp"
-                    android:textDirection="ltr"
-                    android:minHeight="48dp"
-                    android:textIsSelectable="true" />
+                    android:textDirection="ltr" />
 
                 <TextView
                     android:id="@+id/steps_announced"
@@ -105,6 +109,7 @@
                     style="@style/Pill.Quiet"
                     android:layout_width="wrap_content"
                     android:layout_marginStart="-16dp"
+                    android:gravity="start"
                     android:layout_marginTop="0dp"
                     android:text="@string/browser_why" />
             </LinearLayout>
@@ -184,6 +189,7 @@
     <Button
         android:id="@+id/paste"
         style="@style/Pill"
+        android:layout_marginTop="20dp"
         android:text="@string/start_paste" />
 
     <Button

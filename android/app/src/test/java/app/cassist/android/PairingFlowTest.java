@@ -156,6 +156,22 @@ public final class PairingFlowTest {
         assertEquals(PairingFile.State.PAIRED, file.load().state());
     }
 
+    /** It answers at the saved address with a key of its own, and has a good code for that key. Only removing the true one would help it. */
+    @Test public void aFalseCassistAtTheSavedAddressGetsNothing() throws Exception {
+        try (var player = new PairingPlayer(identity)) {
+            var mine = new PairingFile.Pairing("https://" + player.address(), secret('q'), secret('b'), "control", 1_900_000_000L, 0, true);
+            file.save(mine, false);
+            var played = player.play(PairingPlayer.receipt()); // It would gladly pair.
+            var result = pair(player.code('g'));
+            network.accept(loopback());
+            assertEquals(Outcome.OTHER_PLAYER, now(result));
+            assertEquals(List.of(), player.requests);
+            assertFalse("nobody has connected", played.isDone());
+            assertEquals(mine, file.load().pairing());
+            assertFalse(file.load().attemptOpen());
+        }
+    }
+
     @Test public void sendsNothingIfTheMarkCannotBeSaved() throws Exception {
         try (var player = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             failing = PairingFile.Step.WRITE;

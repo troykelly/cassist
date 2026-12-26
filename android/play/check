@@ -69,6 +69,19 @@ for upload in uploads["uploads"]:
     require(all(re.fullmatch("[0-9a-f]{64}", upload[f]) for f in ("commit", "sha256")), "A commit or SHA-256 is wrong")
     last = upload["versionCode"]
 
+# People type these two at a computer, and old apps keep them for years. So there is no other one, and no placeholder.
+# 192.0.2.10 is reserved for examples (RFC 5737): it shows what the address of a Cassist at home looks like.
+PUBLIC = {"address_install": "https://cassist.app/install", "address_guide": "https://cassist.app/guide"}
+shown = {s.get("name"): "".join(s.itertext()) for file in sorted(VALUES.glob("*.xml")) for s in xml.parse(file).getroot().iter("string")}
+require({name: shown.get(name) for name in PUBLIC} == PUBLIC, "The two public addresses of the app are wrong")
+for name, text in shown.items():
+    for address in re.findall(r"https?://[^\s<>\"”]+", text):
+        require(PUBLIC.get(name) == address or address.rstrip(".") == "https://192.0.2.10:8443", f"The text {name} has another address: {address}")
+    require(not re.search(r"\.(invalid|example|test)\b|\bexample\.(com|net|org)\b", text), f"The text {name} has a placeholder")
+    # The guide shows the right line for each installation. The first release has no backup of Cassist and no way to restore one.
+    require(not re.search(r"cassist-engine|\bsudo\b|\bdocker\b", text), f"The text {name} shows a command")
+    require(name == "privacy_text" or not re.search(r"\bback(ed)?[ -]?ups?\b|\brestor", text, re.I), f"The text {name} speaks of a backup")
+
 # build-release refuses wrong input before it builds anything.
 with tempfile.TemporaryDirectory() as folder:
     key = Path(folder, "key")
