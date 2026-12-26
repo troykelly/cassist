@@ -363,7 +363,7 @@ class Router(unittest.TestCase):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         for rule in ('**`ageMs`, the time since the wish, goes with every `requestId`:** 0 at the first try', '**If it is missing, only what makes it quieter is done,**',
                      'is a wish of now: nothing that came before it over another connection or stream is newer,**', '**If two times are the same, the one from the last row counts as the newer one,**', 'if one of them is refused, the whole list is.**', '**The engine also compares the whole before and after:**',
-                     '**What must always act, a stop, a mute or a lower level, is sent alone.**', '**The aim: a mistake of a client can only make it quieter, never louder.**', 'Two limits are known.'):
+                     '**What must always act, a stop, a mute or a lower level, is sent alone.**', '**The aim: a mistake of a client can only make it quieter, never louder.**', 'Three limits are known.'):
             self.assertIn(rule, text)
         for gone in ('order of sending wins', 'and was wished before it'):
             self.assertNotIn(gone, text)
@@ -560,7 +560,7 @@ class Router(unittest.TestCase):
     def test_a_step_up_never_jumps(self):
         text = ' '.join((ROOT / 'README.md').read_text().split())
         for rule in ('never the number that it asked for', 'News counts only once the client shows it to the person', 'quieter now by more than 2',
-                     'at most one step up under way for each output', 'they drop the steps up that still wait',
+                     'at most one step up under way for each output', 'All of these drop the steps up that still wait',
                      'quieter than was asked, by more than 2', 'the next press in the same direction asks for one step more than the last one did', 'An answer to an older step no longer counts', 'it then takes the quieter one as `from`', 'also the last one of a finger that has left',
                      'or what it has if the step left it as it was', 'A press in the other direction counts from what it reports'):
             self.assertIn(rule, text)
