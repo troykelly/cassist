@@ -60,14 +60,15 @@ def alternative_name(san):
         return x509.DNSName(san)
 
 
-def leaf(key, san, expired):
+def leaf(key, san, days=(-2, 1)):
+    """``days``: from when until when it is valid, counted from now."""
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
     now = datetime.now(UTC)
     return (
         x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=2))
-        .not_valid_after(now + timedelta(days=-1 if expired else 1))
+        .not_valid_before(now + timedelta(days=days[0]))
+        .not_valid_after(now + timedelta(days=days[1]))
         .add_extension(x509.SubjectAlternativeName([alternative_name(san)]), critical=False)
         .sign(key, hashes.SHA256())
     )

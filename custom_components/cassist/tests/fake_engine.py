@@ -184,7 +184,7 @@ class FakeEngine:
 
     def __init__(self) -> None:
         key = standard_key()
-        self._context = server_context(leaf(key, "127.0.0.1", False), key)
+        self._context = server_context(leaf(key, "127.0.0.1"), key)
         spki = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
         self.pin = b64(hashlib.sha256(spki).digest())
         self.instance = b64(secrets.token_bytes(16))
