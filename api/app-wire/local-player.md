@@ -729,8 +729,9 @@ opened tries once: a removal that was never saved is undone when the engine rest
 then the same credential works again. Such a try makes the whole check of the certificate
 first, and sends nothing to an address with another key.
 
-If the clock of the computer Cassist runs on is far ahead, pairings can end too early. They
-do not come back once the clock is right, and the devices have to be paired again.
+If the clock of the computer Cassist runs on is far ahead, pairings can end too early. Once
+the engine has saved that, which it does soon, they do not come back when the clock is
+right, and the devices have to be paired again.
 
 A connection that never had a player watch gives no permission to reconnect.
 Reconnecting to refresh a position, or to keep a connection busy, is polling and
