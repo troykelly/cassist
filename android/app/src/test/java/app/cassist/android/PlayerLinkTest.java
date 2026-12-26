@@ -576,8 +576,10 @@ public final class PlayerLinkTest {
         answer(engine, (String) examples.get("later"), Refusal.UNAVAILABLE, 60_000);
         answer(engine, (String) all, Refusal.UNAVAILABLE, 60_000);
         answer(engine, changed(all, "limit_unknown", "any_word_said"), Refusal.UNAVAILABLE, 60_000);
-        for (String[] change : new String[][]{{"\"noAccess\"", "\"noaccess\""}, {"\"limit_unknown\"", "123456789012345"}, {"No access now", "No access yet"},
-                {"no_access_now", "no-access-now"}, {" 503 ", " 429 "}, {"Retry-After: 60\r\n", ""}})
+        // The status and the type decide, whatever is wrong with the rest.
+        for (String[] change : new String[][]{{"\"noAccess\"", "\"noaccess\""}, {"\"limit_unknown\"", "123456789012345"}, {"No access now", "No access yet"}})
+            answer(engine, changed(all, change[0], change[1]), Refusal.UNAVAILABLE, 60_000);
+        for (String[] change : new String[][]{{"no_access_now", "no-access-now"}, {" 503 ", " 429 "}, {"Retry-After: 60\r\n", ""}, {"no-store", "no-cache"}})
             answer(engine, changed(all, change[0], change[1]), Refusal.UPDATE_NEEDED, 0);
     }
 

@@ -318,17 +318,17 @@ final class WatchSocket implements AutoCloseable {
         byte[] body = new byte[Integer.parseInt(length)];
         fill(body, 0, body.length);
         var problem = WatchJson.parse(utf8(body, 0, body.length));
-        String noAccess = null;
+        long wait = code == 401 ? 0 : Long.parseLong(value);
+        if (wait > 86_400) throw protocol();
         if (code == 503 && "/problems/no_access_now".equals(problem.get("type"))) {
-            title = "No access now";
-            noAccess = WatchJson.string(problem.get("noAccess"), "(?s).+"); // An open word, and a later engine may say more.
-        } else WatchJson.fields(problem, "type", "title", "status");
+            // The status and the type decide. To be stricter with the rest would stop this phone for good.
+            throw new Refused(code, wait * 1000, problem.get("noAccess") instanceof String word && !word.isEmpty() ? word : "unknown");
+        }
+        WatchJson.fields(problem, "type", "title", "status");
         WatchJson.number(problem.get("status"), code, code);
         if (!title.equals(problem.get("title"))
                 || !("/problems/" + title.toLowerCase(Locale.ROOT).replace(' ', '_')).equals(problem.get("type"))) throw protocol();
-        long wait = code == 401 ? 0 : Long.parseLong(value);
-        if (wait > 86_400) throw protocol();
-        throw new Refused(code, wait * 1000, noAccess);
+        throw new Refused(code, wait * 1000, null);
     }
 
     private static String acceptance(String key) throws GeneralSecurityException {
