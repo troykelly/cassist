@@ -460,6 +460,81 @@ class Router(unittest.TestCase):
                         seen.add(one['warning']['code'])
         self.assertEqual(seen, set(DOC['warnings']))
 
+    def test_what_could_not_be_saved_is_marked(self):
+        """In the answer and at the route, also as news, so that a second client and one after a reload see it."""
+        saved = [case['body']['saved'] for case in EXAMPLES['apply']['answer']['valid'] if 'saved' in case['body']]
+        self.assertEqual(set(saved), {'not_on_disk', 'still_saving'})
+        self.assertLessEqual(set(saved), set(DOC['words']['saved']))
+        for name in ('route', 'routeChange', 'input', 'inputChange'):
+            self.assertIn('could not save', DOC['defs'][name]['properties']['notOnDisk']['description'])
+        self.assertNotIn('temporary', DOC['defs']['route']['properties'])  # That word means only that somebody wanted it so.
+        self.assertIn('settings_not_kept', DOC['operations']['apply']['errors'])
+
+    def test_an_agent_turns_on_nothing_that_nobody_asked_for(self):
+        """It reads the description of the change, so it must stand there and not only in the text."""
+        route, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'route']
+        fade, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'crossfade']
+        for one in (route, fade):
+            self.assertIn('only if the person asked for this sound', one['description'])
+        # Some clients shorten a schema or load it late, so it stands at the operations too.
+        self.assertIn('turn it on only if the person asked for that sound in this conversation. Never do it to repair the silence.', DOC['operations']['apply']['description'])
+        self.assertIn('ask the person whether they want this sound', DOC['operations']['state']['description'])
+        self.assertTrue(DOC['operations']['apply']['agents'] and DOC['operations']['state']['agents'])
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**No client sends a `route` by itself,** neither after a reconnect nor after a new `engineInstance`', text)
+        rule = text[text.index('Only a new command that sends exactly this line there ends it'):text.index('and no further restart')]
+        for word in ('a `route` for this pair', 'to a group with this room', 'a `crossfade` with the line as `in`', 'no `setRoute`', 'no `setRoutes`', 'no `setGroup`'):
+            self.assertIn(word, rule)
+        silent = [route for case in EXAMPLES['state']['answer']['valid'] for route in case['body'].get('routes', []) if route.get('reason') == 'silent_after_crash']
+        self.assertEqual([(route['state'], route.get('mute', False)) for route in silent], [('waiting', False)] * 2)
+
+    def test_a_tap_carries_what_the_person_saw(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**Whatever makes sound start, move or get louder carries what the person saw:**', text)
+        self.assertIn('**A plain `stop`, turning down and muting never carry `expect`:** silence is not refused.', text)
+        for name in ('input', 'output', 'bus', 'group'):
+            self.assertIn('revision', DOC['defs'][name]['required'], name)
+        for name in ('apply', 'output'):
+            self.assertIn('stale', DOC['operations'][name]['errors'])
+            self.assertIn('expect', DOC['operations'][name]['request']['properties'])
+        for name in ('apply', 'transport'):
+            self.assertIn('silenced', DOC['operations'][name]['answer']['properties'])
+        for name in ('apply', 'transport', 'output'):
+            self.assertIn('never put in a newer one', DOC['operations'][name]['request']['properties']['engineInstance']['description'].lower())
+        for case in EXAMPLES['apply']['request']['valid']:  # No example teaches a plain Stop to carry it.
+            kinds = {(one['kind'], one.get('action')) for one in case['body']['changes']}
+            if kinds == {('transport', 'stop')}:
+                self.assertNotIn('expect', case['body'], case['note'])
+
+    def test_a_step_down_makes_nobody_louder(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('has `onlyDown: true`:** it never makes any room louder', text)
+        self.assertIn('every bus that leads to one of them, also an empty one', text)
+        self.assertIn('stays silent, unless a `route` or a `crossfade` in this list fulfils', text)
+        for case in EXAMPLES['output']['request']['valid']:
+            self.assertFalse(case['body'].get('onlyDown') and 'expect' in case['body'], case['note'])
+        volume, = [one for one in DOC['defs']['change']['oneOf'] if one['properties']['kind']['const'] == 'setVolume']
+        self.assertIn('onlyDown', volume['properties'])
+        self.assertIn('hidden_part_missing', DOC['words']['field.error'])
+        self.assertNotIn('hidden_part_missing', DOC['words']['field.confirm'])  # Nobody can say yes to it.
+
+    def test_a_secret_never_travels_without_its_destination(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('**A secret never travels without its destination.**', text)
+        self.assertIn('nothing is stored, neither the secret nor anything else', text)
+        for old in ('goes along again', 'secretFor'):
+            self.assertNotIn(old, text)
+        self.assertIn('missing', DOC['words']['field.error'])
+        self.assertIn('fields_invalid', DOC['operations']['change_line']['errors'])
+
+    def test_the_silence_after_a_crash_ends_only_by_a_command_of_now(self):
+        text = ' '.join((ROOT / 'README.md').read_text().split())
+        self.assertIn('ends it, and only with a `requestId` and the present `engineInstance`,**', text)
+        said = DOC['warnings']['still_silent_after_crash']
+        self.assertIn('If the person asked for this sound', said)
+        for word in ('requestId', 'engineInstance'):  # An own script learns from it what was missing.
+            self.assertIn(word, said)
+
     def test_a_player_that_nobody_hears_is_not_shown_playing(self):
         for _, _, _, cases in self.parts():
             for case in cases['valid']:
@@ -530,6 +605,26 @@ class Router(unittest.TestCase):
                 self.assertNotIn('SYNTHETIC-NOT-A-PASSWORD', json.dumps(body))
                 for line in [*body.get('lines', []), *([body['line']] if 'line' in body else [])]:
                     self.assertFalse(set(line['settings']) & {*line.get('secrets', []), *made}, case['note'])
+
+    def test_who_sends_is_told_only_to_setup(self):
+        details = DOC['operations']['details']['answer']['properties']
+        for name in ('hearing', 'others'):
+            self.assertIn('Only with the right setup', details[name]['description'])
+        for name, one in DOC['operations'].items():
+            if name != 'details' and one['right'] != 'setup':
+                for word in ('"hearing"', '"others"'):
+                    self.assertNotIn(word, json.dumps(one['answer']), name)
+        self.assertIn('other_sender', DOC['health'])
+        self.assertNotRegex(DOC['health']['other_sender'], r'\d')  # Everybody sees this sentence.
+
+    def test_a_setting_is_never_null(self):
+        """What nobody chose is left out, so whoever sends the settings back changes nothing."""
+        for name in LINES:
+            for case in EXAMPLES[name]['answer']['valid']:
+                for line in [*case['body'].get('lines', []), *([case['body']['line']] if 'line' in case['body'] else [])]:
+                    self.assertNotIn(None, line['settings'].values(), case['note'])
+        with self.assertRaises(ValidationError):
+            schema({'$ref': '#/defs/line'}, {'id': 'a', 'direction': 'input', 'kind': 'vban', 'name': 'A', 'settings': {'delay': None}, 'revision': 'v'})
 
     def test_only_a_person_says_yes(self):
         for name in ('add_line', 'change_line'):
