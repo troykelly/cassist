@@ -349,6 +349,16 @@ class Rules(unittest.TestCase):
             self.ask('transport', {'input': 'in-1', 'action': 'stop'}, line=('a', 500, *order))
             self.assertEqual(self.ask('transport', {'input': 'in-1', 'action': 'play'}, line=('a', 500, *order)).get('code'), code)
 
+    def test_the_real_age_keeps_two_wishes_of_one_client_in_order(self):
+        self.apply(play())
+        self.now += 100
+        send = lambda id, percent, sent, age: self.ask('output', {'id': 'out-kitchen', 'percent': percent, 'requestId': id, 'engineInstance': self.engine.instance, 'ageMs': age}, line=('a', sent, 'in order'))
+        self.assertNotIn('code', send('r1', 30, 1040, 40))  # Wished at 1000.
+        self.assertNotIn('code', send('r2', 60, 1090, 60))  # Wished at 1030, and louder.
+        self.assertEqual(self.state()['outputs']['out-kitchen']['volume'], 60)
+        self.assertNotIn('code', send('r3', 20, 2040, 0))  # Rounded: it was wished at 2000, and looks like 2040.
+        self.assertEqual(send('r4', 50, 2090, 60)['code'], 'newer_command', 'so nobody rounds')
+
     def test_a_list_that_only_seems_to_make_quieter(self):
         for more, code in (({'ageMs': 12_000}, 'not_received'), ({}, 'invalid_request'), ({'ageMs': 0}, None)):
             self.setUp()

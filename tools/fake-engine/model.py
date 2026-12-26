@@ -34,6 +34,7 @@ LENGTH_MS, CHAPTER_MS = 180_000, 1_200_000
 MINUTE = 60_000
 KEEP_SECONDS = 600
 NEAR = 2  # Percent points that are only rounding. A measurement may change it.
+NOW_MS = 100  # A client needs a moment to send what somebody taps.
 WAY_SECONDS, AGE_MS = 5, 10_000  # So long a request may be on its way, and so old a wish may still be carried out.
 COUNTED = {'play', 'pause', 'resume', 'stop', 'next', 'previous', 'seek', 'cancel_preparing', 'start_now', 'playHere', 'crossfade', 'route', 'unroute', 'setRoutes', 'setGroup', 'remove'}
 QUIET = {'pause', 'stop', 'cancel_preparing', 'unroute', 'remove'}
@@ -658,6 +659,7 @@ class Engine(lines.Setup, listing.Listing):
             told, key = asked['ageMs'] or 0, (client, asked['requestId'])
             missing = asked['requestId'] and asked['ageMs'] is None and not body.get('check')
             age = told + late
+            waited = late or told >= NOW_MS  # Otherwise it is a wish of now. Its real age still counts within its own connection.
             changes = body.get('changes', [{'kind': operation, **body}])
             wishes = self._wishes(changes)
             ask, keep = asked['ask'] or age > AGE_MS and any(kind != 'quiet' for kind, _ in wishes), asked['requestId'] and not body.get('check')
@@ -688,11 +690,11 @@ class Engine(lines.Setup, listing.Listing):
             elif ask and not body.get('check'):
                 raise Refused('not_received')  # Too old, and nobody can ask what became of it.
             try:
-                if any(self._newer(thing, client, line, age and wished - (WAY_SECONDS if kind == 'loud' else 0), wished) for kind, things in wishes if kind != 'quiet' for thing in things):
+                if any(self._newer(thing, client, line, waited and wished - (WAY_SECONDS if kind == 'loud' else 0), wished) for kind, things in wishes if kind != 'quiet' for thing in things):
                     raise Refused('newer_command')
                 # What only makes quieter is done all the same, but if it is late, it raises nothing by the way.
                 self.late = 'invalid_request' if missing else 'not_received' if age > AGE_MS else 'newer_command' if any(
-                    self._newer(thing, client, line, age and wished, wished) for _, things in wishes for thing in things) else None
+                    self._newer(thing, client, line, waited and wished, wished) for _, things in wishes for thing in things) else None
                 answer = getattr(self, f'_{operation}')(body, client, name)
                 if not body.get('check'):
                     if missing:
