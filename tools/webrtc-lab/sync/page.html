@@ -59,6 +59,7 @@ function listen(context, sides, way) {
   player.port.onmessage = ({data}) => {
     if (data.chirp) kept.chirps.push(data.chirp);
     if (data.state) kept.state = data.state;
+    if ('inSync' in data) kept.isInPlace = data.inSync;
     if ('inSync' in data) tell(`${way} sync`, data.inSync ? 'in sync' : `cannot play in sync${data.behind ? `, ${Math.round(data.behind)} ms late` : ''}`);
   };
   const peer = new RTCPeerConnection();
@@ -81,7 +82,7 @@ function listen(context, sides, way) {
       context.createMediaStreamSource(stream).connect(player);
     };
   }
-  return {way, peer, player, worker};
+  return {way, peer, player, worker, kept};
 }
 
 async function main() {
@@ -115,7 +116,8 @@ async function main() {
   report.line = line;
   // What the browser says about its output jumps by many ms on a busy computer, while the sound itself
   // runs evenly. So the middle of the last 5 seconds counts, not the last word.
-  const {Target, Watch} = await import('/player.mjs'), watch = new Watch(), target = new Target();
+  const {Said, Target, Watch} = await import('/player.mjs'), watch = new Watch(), target = new Target(), said = new Said();
+  let told = true;
   const end = performance.now() + settings.seconds * 1000;
   for (let turn = 0; performance.now() < end; turn++) {
     if (turn % 2 === 0) await clock.ask();
@@ -130,6 +132,9 @@ async function main() {
     }
     if (performanceTime > 0) target.read(engine - contextTime * 1000);
     const middle = target.value();
+    // While the target is in doubt, or the sound is not at its place yet, it is not in sync.
+    const inSync = said.now(performance.now(), target.held === null && all.every(({kept}) => kept.isInPlace !== false));
+    if (inSync !== told) tell('shown to the listener', (told = inSync) ? 'in sync' : 'not in sync');
     if (middle !== null) {
       const frame = (contextTime * 1000 + middle - line.due_ns / 1e6) * RATE / 1000 + 312;
       for (const {player} of all) player.port.postMessage({at: contextTime * RATE, frame});

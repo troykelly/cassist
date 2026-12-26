@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {Player, Target, Watch} from './player.mjs';
+import {Player, Said, Target, Watch} from './player.mjs';
 
 const RATE = 48000, PACKET = 960, BLOCK = 128;
 
@@ -162,4 +162,17 @@ test('gives no target before there are enough readings', () => {
   for (let i = 0; i < 9; i++) { target.read(1); assert.equal(target.value(), null); }
   target.read(1);
   assert.equal(target.value(), 1);
+});
+
+test('says "not in sync" at once, and "in sync" only after 10 s without a doubt', () => {
+  const said = new Said(), given = [];
+  // A doubt from 5 to 8 s and once more at 12 s.
+  for (let ms = 0; ms < 30_000; ms += 100) given.push([ms, said.now(ms, !(ms >= 5000 && ms < 8000) && ms !== 12_000)]);
+  const at = ms => given.find(([time]) => time === ms)[1];
+  assert.equal(at(0), true);
+  assert.equal(at(4900), true);
+  assert.equal(at(5000), false);
+  assert.equal(at(17_900), false);
+  assert.equal(at(21_900), false);
+  assert.equal(at(22_100), true);
 });

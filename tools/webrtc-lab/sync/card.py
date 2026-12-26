@@ -8,6 +8,7 @@ Frame n was played at `start_ns` + n / `rate`, in raw time. `left.raw` and `righ
 the browser, one way of playing each, `reference.raw` is the third channel, with a known signal of another program (reference.py). A late reader
 does not change the times, only an empty pipe does, and then the reference moves too.
 PPM makes the card too fast, as every real one is by a bit.
+STALL=SECONDS:MS lets it stand still once, so long after its start, as a real one does when it is held up.
 """
 import array, fcntl, json, os, pathlib, signal, sys, time
 
@@ -46,6 +47,8 @@ def main():
     stopped, late, empty, rest = [], [], [], b""
     signal.signal(signal.SIGTERM, lambda *_: stopped.append(1))
     start = raw()
+    held_at, held_ms = map(float, os.environ.get("STALL", "0:0").split(":"))
+    held = range(round(held_at * 1000), round(held_at * 1000) + round(held_ms))
     with open(folder / "left.raw", "wb") as left, open(folder / "right.raw", "wb") as right, open(folder / "reference.raw", "wb") as reference:
         block = 0
         while not stopped:
@@ -56,6 +59,12 @@ def main():
             behind = raw() - due
             if behind > 5e6:
                 late.append([block, behind / 1e6])
+            if block in held:
+                sound_of_nothing = bytes(BLOCK * 2)
+                for one in (left, right, reference):
+                    one.write(sound_of_nothing)
+                block += 1
+                continue
             wanted = BLOCK * 8
             while len(rest) < wanted:
                 try:

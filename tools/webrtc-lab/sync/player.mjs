@@ -37,6 +37,15 @@ export class Target {
   }
 }
 
+// What a listener is told. The worse word comes at once, the better one only after 10 s.
+export class Said {
+  constructor() { this.bad = -Infinity; }
+  now(ms, isSure) {
+    if (!isSure) this.bad = ms;
+    return isSure && ms - this.bad > 10_000;
+  }
+}
+
 // Whether the output was held up: its own count then falls back against the clock of the computer. One
 // reading is up to 25 ms off, so the middle of the last second is compared with that of the 4 s before.
 export class Watch {
@@ -98,12 +107,12 @@ export class Player {
     if (!this.aim) return;
     const wanted = this.aim.frame + (now - this.aim.at) - this.delay;
     if (this.position === null) this.position = wanted;
-    if (this.fade) return;
+    if (this.fade) { this.inSync = false; return; }
     const error = wanted - this.position;
     this.worst = Math.max(this.worst, Math.abs(error));
     const isOff = Math.abs(error) > LIMIT;
     this.jumped = this.jumped.filter(at => at > now - MINUTE);
-    this.inSync = !this.delay && !(isOff && this.jumped.length >= JUMPS);
+    this.inSync = !this.delay && !isOff;
     if (isOff && this.jumped.length < JUMPS) {
       this.fade = {done: 0, by: error};
       this.jumped.push(now); this.jumps++; this.speed = 1;
