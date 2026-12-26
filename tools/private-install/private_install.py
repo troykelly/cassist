@@ -864,7 +864,7 @@ class Mounts(list):
 
 class Installer:
     poll_seconds = 1.0
-    health_seconds = 75.0  # On a busy computer, the player can take up to 33 until it answers.
+    health_seconds = 75.0  # On a very busy computer, the player can take up to 55 until it is healthy.
     stable_seconds = 10.0
     # For network control, once the player has been healthy for stable_seconds. Its look at other programs and its
     # first trial of ffmpeg's limits are over by then. If that trial was too slow, the player waits 1 second and
@@ -3895,16 +3895,21 @@ class Installer:
             self.say(f'    and {len(found) - 20} more')
 
     def lowest(self, folder):
-        """The files in it, and the folders that are empty or cannot be read. Follows no link, and never fails."""
-        try:
-            entries = [entry.name for entry in os.scandir(folder)]
-        except OSError:
-            entries = []
-        found = []
-        for path in (folder / name for name in entries):
-            inner = self.lowest(path) if path.is_dir() and not path.is_symlink() else []
-            found += inner or [path]
-        return found
+        """The files in it, and the folders that are empty or cannot be read. Follows no link.
+
+        Only for information, so it never fails, and gives up counting in a huge folder.
+        """
+        found, folders = [], [folder]
+        while folders and len(found) + len(folders) < 10_000:
+            place = folders.pop()
+            try:
+                with os.scandir(place) as entries:
+                    inner = [(place / entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+            except OSError:
+                inner = []
+            found += [path for path, is_folder in inner if not is_folder] if inner else [place]
+            folders += [path for path, is_folder in inner if is_folder]
+        return found + folders
 
     def delete_named(self, above, folder, names):
         """Delete these files in this folder of an open one, and then the folder, if nothing else is in it."""
