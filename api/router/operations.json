@@ -1204,7 +1204,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command (with less than 100, only within this connection). What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
+      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command (with ageMs below 100 and no detected delay, only within this connection or browser stream). What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
      },
      "ask": {
       "const": true,
@@ -1541,7 +1541,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command (with less than 100, only within this connection). What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
+      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command (with ageMs below 100 and no detected delay, only within this connection or browser stream). What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
      },
      "ask": {
       "const": true,
@@ -2240,7 +2240,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 86400000,
-      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command (with less than 100, only within this connection). What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
+      "description": "Milliseconds since the wish. Always send it with a requestId, and the real one, never rounded: 0 or a few at the first try, the time that has passed when you send the request again or ask, or could not send it at once. If something else was done there since, nothing is done: newer_command (with ageMs below 100 and no detected delay, only within this connection or browser stream). What makes it quieter is always done; anything else only asks above 10000, and is refused if ageMs is missing."
      },
      "ask": {
       "const": true,
@@ -6656,7 +6656,7 @@
  },
  "warnings": {
   "live_goes_on": "Live sound cannot be paused, and is still heard there.",
-  "still_silent_after_crash": "This line is still silent after a crash, and nothing was turned on. If the person asked for this sound, read state and ask whether it is still wanted. Send the route again with a new requestId, its engineInstance and the ageMs since the answer.",
+  "still_silent_after_crash": "This line is still silent after a crash, and nothing was turned on. If the person asked for this sound, read state and ask whether it is still wanted. If so, send the route again with a new requestId, its engineInstance and the ageMs since the answer.",
   "not_saved_yet": "The sound is off, but this is not saved yet. After a power cut it could start again.",
   "not_guarded_yet": "This is off or quieter now, but not saved yet. After a crash or a power cut it could be as it was before.",
   "members_unknown": "This speaker group may contain a speaker that already plays this.",
