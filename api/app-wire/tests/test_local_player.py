@@ -53,7 +53,7 @@ OUTCOMES = {
         'malformed_request', 'request_too_large', 'request_timed_out', 'invalid_arguments',
         'invalid_response', 'client_io', 'busy', 'player_starting', 'not_running', 'wrong_user', 'already_running',
         'source_unavailable', 'source_no_space',
-        'library_unavailable', 'source_cache_unavailable', 'unsupported_device', 'shutdown_incomplete',
+        'library_unavailable', 'source_cache_unavailable', 'source_user_refused', 'unsupported_device', 'shutdown_incomplete',
         'runtime_directory_missing', 'runtime_directory_refused', 'socket_refused',
         'socket_unavailable', 'user_unavailable',
         'lan_address_invalid', 'lan_address_not_private', 'lan_port_refused',
@@ -74,7 +74,7 @@ OUTCOMES = {
         'pairing_store_unavailable', 'pairing_store_unsafe_directory', 'pairing_store_unsafe_file', 'pairing_store_unsupported_version', 'pairing_stored_clock_ahead',
         'pairing_capacity', 'pairing_clock_ahead', 'pairing_failed', 'pairing_no_place', 'pairing_now', 'not_first_setup', 'pairing_save_failed',
         'pairing_save_invalid', 'pairing_save_no_space', 'pairing_save_too_large', 'pairing_save_unknown',
-        'certificate_renewing', 'clock_behind', 'clock_not_set', 'restart_needed', 'save_failed', 'storage_full',
+        'certificate_renewing', 'clock_behind', 'clock_not_set', 'no_private_address', 'home_networks_lost', 'home_network_unknown', 'network_card_unclear', 'no_home_network', 'restart_needed', 'save_failed', 'storage_full',
         'storage_slow', 'unsaved_removal', 'owner_not_confirmed', 'state_directory_not_closed', 'lan_helpers_not_protected',
         'state_directory_entered', 'state_directory_opened', 'state_directory_unclear', 'state_directory_check_slow', 'state_directory_not_ready', 'lan_sound_not_direct',
         'confirmation_unavailable', 'lan_lock_unavailable',
@@ -322,11 +322,13 @@ class LocalPlayer(unittest.TestCase):
 
     def test_every_player_error_name_is_mapped_once(self):
         used = set()
-        for path in (ROOT.parents[1] / 'engine/src/local_player').rglob('*.rs'):
+        source = ROOT.parents[1] / 'engine/src'
+        for path in [*(source / 'local_player').rglob('*.rs'), *(source / 'guard').rglob('*.rs')]:
             if path.name != 'tests.rs':
                 source = path.read_text().split('mod tests {')[0]
                 used |= set(re.findall(r'"([a-z]+(?:_[a-z0-9]+)+|busy|internal)"', source))
-        used -= {'snake_case', 'pcm_f32le'}  # An instruction to serde, and a format of ffmpeg.
+        # An instruction to serde, a format of ffmpeg, and what `status` found in place of a home.
+        used -= {'snake_case', 'pcm_f32le', 'public_address'}
         stated = {}
         for names, *outcome in table('### Player error names'):
             for name in re.findall(r'`(\w+)`', names):

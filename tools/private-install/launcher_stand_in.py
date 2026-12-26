@@ -1,6 +1,6 @@
 #!PYTHON -IS
 # SPDX-License-Identifier: Apache-2.0
-# For the tests: stands in for the engine's launcher, engine/src/local_player/confine.rs.
+# For the tests: stands in for the engine's launcher, engine/src/guard/confine.rs.
 # The same words, list of allowed calls and exit codes, so it shows what the installer
 # makes of them. It proves nothing about the engine itself.
 import ctypes

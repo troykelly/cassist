@@ -24,7 +24,7 @@ pub(super) fn run(request: &Request) -> Result<(), Cow<'static, str>> {
 }
 
 /// The answer of the server, which can hold an error.
-pub(super) fn ask(request: &Request) -> Result<Response, &'static str> {
+pub(crate) fn ask(request: &Request) -> Result<Response, &'static str> {
     let mut line = serde_json::to_vec(request).map_err(|_| "invalid_arguments")?;
     line.push(b'\n');
     if line.len() > MAX_REQUEST {

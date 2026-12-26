@@ -353,7 +353,9 @@ fn certificates(path: &Path, limit: usize) -> Option<Vec<Vec<u8>>> {
     let found = CertificateDer::pem_slice_iter(&pem).flatten();
     // One old certificate that cannot be used must not spoil the others.
     let usable = found.filter(|der| webpki::anchor_from_trusted_cert(der).is_ok());
-    Some(usable.take(MAX_ROOTS).map(|der| der.to_vec()).collect())
+    let mut usable: Vec<_> = usable.map(|der| der.to_vec()).collect();
+    // Debian adds those of the owner at the end, so if there are too many, the first go.
+    Some(usable.split_off(usable.len().saturating_sub(MAX_ROOTS)))
 }
 
 #[cfg(test)]
@@ -393,6 +395,32 @@ mod tests {
             assert_eq!(*read.key, *account().key);
         }
         assert_eq!(Account::read(&path, owner + 1).err(), Some(MISSING));
+    }
+
+    #[test]
+    fn of_too_many_certificates_the_last_stay() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("roots");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let made: Vec<_> = (0..MAX_ROOTS + 2)
+            .map(|_| {
+                let names = vec!["books.invalid".to_owned()];
+                let params = rcgen::CertificateParams::new(names).unwrap();
+                params.self_signed(&key).unwrap()
+            })
+            .collect();
+        let text: String = made
+            .iter()
+            .map(|made| {
+                let der = STANDARD.encode(made.der());
+                format!("-----BEGIN CERTIFICATE-----\n{der}\n-----END CERTIFICATE-----\n")
+            })
+            .collect();
+        fs::write(&path, text).unwrap();
+        let found = certificates(&path, MAX_SYSTEM).unwrap();
+        assert_eq!(found.len(), MAX_ROOTS);
+        assert_eq!(found.last().unwrap(), &made.last().unwrap().der().to_vec());
+        assert_eq!(found[0], made[2].der().to_vec());
     }
 
     /// The address alone never turns encryption off, and neither does the mark.

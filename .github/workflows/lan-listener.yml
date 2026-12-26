@@ -6,7 +6,7 @@ on:
       - '.github/workflows/lan-listener.yml'
       - 'tools/private-install/**'
       # What the engine's launcher for ffmpeg depends on. Not the whole engine.
-      - 'engine/src/local_player/confine.rs'
+      - 'engine/src/guard/**'
       - 'engine/src/local_player/mod.rs'
       - 'engine/src/main.rs'
       - 'engine/Cargo.toml'
@@ -18,7 +18,7 @@ on:
       - '.github/workflows/lan-listener.yml'
       - 'tools/private-install/**'
       # What the engine's launcher for ffmpeg depends on. Not the whole engine.
-      - 'engine/src/local_player/confine.rs'
+      - 'engine/src/guard/**'
       - 'engine/src/local_player/mod.rs'
       - 'engine/src/main.rs'
       - 'engine/Cargo.toml'

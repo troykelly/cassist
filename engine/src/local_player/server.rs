@@ -13,6 +13,7 @@ use super::{
         IO_LIMIT, MAX_REQUEST, SOCKET,
     },
     remote::RemotePlayer,
+    source::place,
     volume::{self, Memory, Saved},
     ServeOptions,
 };
@@ -62,7 +63,7 @@ const SETTLES: Duration = Duration::from_secs(2);
 const LAN_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 /// Holds an answer with a pairing code without growing, which would leave a
 /// copy of the code behind.
-pub(super) const ANSWER_ROOM: usize = 4_096;
+pub(crate) const ANSWER_ROOM: usize = 4_096;
 
 pub(super) struct Shared {
     pub(super) library: Arc<Library>,
@@ -304,6 +305,10 @@ pub(super) fn run(
 ) -> Result<(), &'static str> {
     let mut library = Library::open(&options.library)?;
     if let Some(copies) = &options.copies {
+        if let Some(problem) = place::problem() {
+            // Music does not depend on it either.
+            let _ = writeln!(io::stderr(), "{problem}");
+        }
         library = library.with_copies(&options.library, copies);
         if library.copies_are_missing() {
             // Music does not depend on it.
@@ -550,14 +555,14 @@ fn opener(library: &Arc<Library>) -> Opener {
 #[cfg(test)]
 thread_local! {
     /// No thread can be started from this one while it is set.
-    pub(super) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static NO_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// For threads that call storage or serve the network part. Their stack is what
 /// Rust and Tokio give a thread by default, but not changed by the environment.
 /// It only reserves addresses: memory is used as far as the stack really grows.
 /// These calls do not recurse, and keep lists and names on the heap.
-pub(super) fn thread_builder(name: &str) -> std::thread::Builder {
+pub(crate) fn thread_builder(name: &str) -> std::thread::Builder {
     let stack = 2 * 1024 * 1024;
     // More than there are addresses, so the system refuses it.
     #[cfg(test)]
@@ -825,6 +830,10 @@ async fn execute(
                         .library
                         .copies_are_missing()
                         .then(|| "unavailable".to_owned()),
+                    // Asked anew, as for each copy and each question to the service: the variables
+                    // cannot change while this runs, but the list of users can.
+                    source: (shared.library.has_copies().then(place::problem).flatten())
+                        .map(str::to_owned),
                     ..report(player.as_ref().ok_or("shutting_down")?)
                 }),
                 ..Response::default()
@@ -988,6 +997,7 @@ fn report(player: &Player) -> StatusReport {
         }),
         lan: None,
         source_cache: None,
+        source: None,
     }
 }
 

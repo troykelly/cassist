@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Run the engine's tests that change network cards and routes, or need another computer, in a
+# network namespace of their own. It lives only as long as this process.
+# Uses a user namespace, or passwordless sudo where those are not allowed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+names=(
+  cards::tests::the_kernel_tells_every_change
+  local_player::lan::tests::everywhere::the_service_resets_strangers_and_ends_open_connections
+  local_player::lan::tests::everywhere::another_computer_gets_in_only_from_home
+)
+if [[ ${1:-} == --inside ]]; then
+  # Never touch a namespace that has real interfaces.
+  [[ $(readlink /proc/self/ns/net) != "$2" ]] || { echo 'network namespace is not private' >&2; exit 1; }
+  ip link set lo up
+  # The first test runs only where this one is.
+  ip link add name cards-here type veth peer name cards-there
+  for name in "${names[@]}"; do
+    output=$(timeout --kill-after=2 90 "$3" --exact "$name" --include-ignored 2>&1) || { echo "$output"; exit 1; }
+    echo "$output"
+    [[ $output == *'test result: ok. 1 passed; 0 failed; 0 ignored;'* ]] || { echo "$name did not run" >&2; exit 1; }
+  done
+  exit 0
+fi
+
+# Same selection as the release tests in bin/check, so Cargo reuses its output.
+program=$(cargo test --locked --offline --workspace --release --lib --no-run --message-format=json |
+  python3 -c '
+import json, sys
+found = [m["executable"] for m in map(json.loads, sys.stdin)
+         if m.get("reason") == "compiler-artifact" and m["target"]["name"] == "cassist_engine"
+         and m["profile"]["test"] and m.get("executable")]
+if len(found) != 1:
+    raise SystemExit("expected one test program of the engine")
+print(found[0])')
+host=$(readlink /proc/self/ns/net)
+if unshare --user --map-root-user --net true 2>/dev/null; then
+  enter=(unshare --user --map-root-user --net)
+else
+  enter=(sudo -n unshare --net)
+fi
+exec "${enter[@]}" bash "$PWD/bin/check-network-cards" --inside "$host" "$program"

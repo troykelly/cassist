@@ -225,6 +225,8 @@ struct Fixture {
     /// Passed to the next server as systemd does it: once for each of these
     /// names, and with this number of descriptors announced.
     passed: Cell<Option<(TcpListener, &'static str, &'static str)>>,
+    /// More variables for the server.
+    environment: Vec<(&'static str, &'static str)>,
     /// Every write of the server to standard error fails.
     reports_fail: bool,
     _serial: MutexGuard<'static, ()>,
@@ -249,6 +251,7 @@ impl Fixture {
             speakers: None,
             options: Vec::new(),
             passed: Cell::new(None),
+            environment: Vec::new(),
             reports_fail: false,
             _serial: serial,
         };
@@ -384,6 +387,7 @@ impl Fixture {
             .args(sink)
             .args(&self.options)
             .env("XDG_RUNTIME_DIR", &self.runtime)
+            .envs(self.environment.iter().copied())
             .stdin(stdin)
             .stdout(Stdio::null())
             .stderr(stderr)

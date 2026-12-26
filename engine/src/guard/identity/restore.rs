@@ -25,27 +25,27 @@ const NEW_PAIRINGS: &str = "controllers.json.tmp";
 const MAX_PAIRINGS_FILE: usize = 64 * 1024;
 
 /// What to put back.
-pub(in crate::local_player) struct Restore<'a> {
-    pub(in crate::local_player) key: &'a Zeroizing<Vec<u8>>,
+pub(crate) struct Restore<'a> {
+    pub(crate) key: &'a Zeroizing<Vec<u8>>,
     /// Can be empty.
-    pub(in crate::local_player) certificate: &'a [u8],
-    pub(in crate::local_player) pairings: Option<&'a [u8]>,
+    pub(crate) certificate: &'a [u8],
+    pub(crate) pairings: Option<&'a [u8]>,
     /// The choice of the owner.
-    pub(in crate::local_player) with_pairings: bool,
+    pub(crate) with_pairings: bool,
     /// Tells one backup from another.
-    pub(in crate::local_player) id: [u8; 32],
+    pub(crate) id: [u8; 32],
 }
 
 /// Why a restore failed, and whether it had begun to change the folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::local_player) struct Failed {
-    pub(in crate::local_player) error: Error,
-    pub(in crate::local_player) is_begun: bool,
+pub(crate) struct Failed {
+    pub(crate) error: Error,
+    pub(crate) is_begun: bool,
 }
 
 /// Whose pairings are there now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::local_player) enum Restored {
+pub(crate) enum Restored {
     /// Those of the backup, or none.
     FromBackup,
     /// Those that were there. Usually, they are newer.
@@ -85,7 +85,7 @@ pub(super) fn read_pairings(
 
 /// The pairings in `stored`, newest first, and the latest time that it names.
 /// Fails if they do not belong to `key`.
-pub(in crate::local_player) fn pairings_of(
+pub(crate) fn pairings_of(
     stored: &[u8],
     key: &Zeroizing<Vec<u8>>,
 ) -> Result<(Vec<PairedController>, u64), Error> {
@@ -106,7 +106,7 @@ impl Restore<'_> {
     }
 
     /// `state` must exist. It is closed after a success.
-    pub(in crate::local_player) fn run(
+    pub(crate) fn run(
         &self,
         _stopped: &Stopped,
         state: &Path,

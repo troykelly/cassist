@@ -974,6 +974,47 @@ https://192.168.1.20:8443
 ",
         ),
         (
+            json!({"state": "running", "reason": "home_network_unknown"}),
+            "\
+Network control of this player is on, but no other device can connect now.
+The player cannot read the network of this computer, so it does not know which
+devices are at home. It tries again by itself, at least once a minute.
+If this stays, look at the player's own messages.
+",
+        ),
+        (
+            json!({"state": "running", "reason": "no_home_network",
+                   "saw": ["public_address", "tunnel", "new_word"]}),
+            "\
+Network control of this player is on, but no other device can connect.
+Cassist finds no home network on this computer, so only this computer can connect.
+It found: a VPN or a virtual machine.
+It found: only a public address, as on a rented server.
+Cassist's guide says what to do: look for no_home_network in local-player.md.
+",
+        ),
+        (
+            json!({"state": "running", "reason": "no_private_address"}),
+            "\
+Network control of this player is on, but no new device can be paired now: this
+computer has no private address in your home network that stays. Check its cable or
+Wi-Fi, and your router. The player goes on by itself once it has one.
+",
+        ),
+        (
+            json!({"state": "running", "reason": "network_card_unclear",
+                   "cards": ["br0", "vxlan0", "eth1"], "closed": [["br0", "vxlan0"]]}),
+            "\
+Network control of this player is on.
+Cassist does not know whether everybody behind vxlan0 is at home. So the whole
+bridge br0 stays closed: no other device gets in over it.
+Cassist cannot tell whether everybody on this network card is at home, so no
+other device gets in over it: eth1.
+Devices on another card in the same network can be shut out too, for example if
+this computer uses a cable and Wi-Fi at once.
+",
+        ),
+        (
             json!({"state": "starting"}),
             "\
 Network control of this player is still starting.

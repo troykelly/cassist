@@ -7,17 +7,15 @@
 
 use super::{
     cache::{self, Cache, Label},
-    episodes, explain, items, libraries, plain,
+    episodes, explain, items, libraries,
+    place::{Meeting, Place},
+    plain,
     shelf::{self, Rows},
     Problem, INTERNAL, TOO_SLOW, USAGE,
 };
 use crate::{
     audiobookshelf::{Client, Error, Id, Originals, Target, Track},
-    local_player::{
-        owner::NO_RUNTIME,
-        protocol::{current_user, socket_directory, IO_LIMIT, MAX_REQUEST, MAX_RESPONSE},
-        server::Socket,
-    },
+    local_player::protocol::{IO_LIMIT, MAX_REQUEST, MAX_RESPONSE},
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -25,7 +23,6 @@ use std::{
     borrow::Cow,
     cell::Cell,
     ffi::OsStr,
-    fs::File,
     os::{
         linux::net::SocketAddrExt,
         unix::{
@@ -33,7 +30,6 @@ use std::{
             net::{SocketAddr, UnixDatagram},
         },
     },
-    path::PathBuf,
     sync::PoisonError,
     time::{Duration, Instant},
 };
@@ -44,12 +40,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-/// Beside the player's own socket, but in a folder that only a service locks.
-const FOLDER: &str = "source";
-const SOCKET: &str = "source.sock";
 const MAX_CONNECTIONS: usize = 8;
 
-const RUNNING: Problem = "A source service is running already.";
 pub(super) const NOT_RUNNING: Problem = "\
 No source service is running for this user. Start one with \"player source serve\",
 or name the account with --account.";
@@ -145,41 +137,9 @@ struct Service<'a> {
     user: u32,
 }
 
-fn folder() -> Result<PathBuf, Problem> {
-    Ok(socket_directory(true).map_err(|_| NO_RUNTIME)?.join(FOLDER))
-}
-
-/// The one service of this user.
-pub(super) struct Place {
-    socket: PathBuf,
-    user: u32,
-    /// The kernel drops it with the process, so a socket that is left is stale.
-    _lock: File,
-}
-
-impl Place {
-    /// Not inside a runtime: see `current_user`.
-    pub(super) fn take() -> Result<Self, Problem> {
-        let folder = folder()?;
-        match std::fs::create_dir(&folder) {
-            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(NO_RUNTIME)
-            }
-            _ => {}
-        }
-        let lock = File::open(&folder).map_err(|_| NO_RUNTIME)?;
-        lock.try_lock().map_err(|_| RUNNING)?;
-        Ok(Self {
-            socket: folder.join(SOCKET),
-            user: current_user().map_err(|_| INTERNAL)?,
-            _lock: lock,
-        })
-    }
-}
-
 /// Runs until it is dropped, which ends every copy.
 pub(super) async fn run(client: &Client, cache: Cache, place: Place) -> Result<String, Problem> {
-    let socket = Socket::bind(place.socket.clone()).map_err(|_| NO_RUNTIME)?;
+    let socket = place.open()?;
     // The key was read before, so a player may start now.
     tell_systemd();
     let (begin, mut begun) = mpsc::channel(1);
@@ -555,7 +515,7 @@ pub(super) fn ask(request: &Request) -> Result<String, Cow<'static, str>> {
     // Longer than the service itself takes for that.
     let limit = matches!(request, Request::Check {}).then_some(CHECK_LIMIT * 2);
     match exchange(request, limit)? {
-        Answer::Text(text) => Ok(text),
+        Answer::Text(text) => Ok(lines(&text)),
         answer => Err(problem(answer)),
     }
 }
@@ -570,13 +530,16 @@ pub(super) fn copy(item: String, episode: Option<String>) -> Result<Copy, Cow<'s
 
 fn problem(answer: Answer) -> Cow<'static, str> {
     match answer {
-        // Its lines are kept, and nothing else that could control a terminal.
-        Answer::Problem(problem) => {
-            let lines: Vec<_> = problem.lines().map(plain).collect();
-            lines.join("\n").into()
-        }
+        Answer::Problem(problem) => lines(problem.trim_end()).into(),
         _ => ENDED.into(),
     }
+}
+
+/// The service can be another user, and shows what a server says. Its lines are kept, and nothing
+/// else that could control a terminal.
+fn lines(text: &str) -> String {
+    let all: Vec<_> = text.split('\n').map(plain).collect();
+    all.join("\n")
 }
 
 /// One folder of the server, for a paired device. Blocks, but not for long.
@@ -610,7 +573,7 @@ pub(in crate::local_player) fn follow(
     tell: impl Fn(Option<u8>),
 ) -> Option<Result<Copy, &'static str>> {
     let lost = Some(Err(UNREACHABLE));
-    let (Ok(user), Ok(folder)) = (current_user(), folder()) else {
+    let Ok(Meeting { socket, user }) = Meeting::service() else {
         return lost;
     };
     let path = path.to_owned();
@@ -625,7 +588,7 @@ pub(in crate::local_player) fn follow(
         return lost;
     };
     let talk = async {
-        let mut stream = UnixStream::connect(folder.join(SOCKET)).await.ok()?;
+        let mut stream = UnixStream::connect(socket).await.ok()?;
         if !stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
             return None;
         }
@@ -677,8 +640,7 @@ fn known(name: &str) -> Option<&'static str> {
 
 /// Not inside a runtime: see `current_user`.
 fn exchange(request: &Request, limit: Option<Duration>) -> Result<Answer, Problem> {
-    let user = current_user().map_err(|_| INTERNAL)?;
-    let path = folder()?.join(SOCKET);
+    let Meeting { socket, user } = Meeting::service()?;
     let mut line = serde_json::to_vec(request).map_err(|_| INTERNAL)?;
     line.push(b'\n');
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -686,7 +648,7 @@ fn exchange(request: &Request, limit: Option<Duration>) -> Result<Answer, Proble
         .build()
         .map_err(|_| INTERNAL)?;
     let talk = async {
-        let mut stream = UnixStream::connect(path).await.map_err(|_| NOT_RUNNING)?;
+        let mut stream = UnixStream::connect(socket).await.map_err(|_| NOT_RUNNING)?;
         if !stream.peer_cred().is_ok_and(|peer| peer.uid() == user) {
             return Err(NOT_RUNNING);
         }

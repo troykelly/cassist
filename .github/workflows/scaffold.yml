@@ -144,6 +144,10 @@ jobs:
         # bin/check, because it has no such namespace.
         timeout-minutes: 5
         run: bin/check-raw-ethernet
+      - name: Test the reader of network cards in a private network namespace
+        # Reuses the release test program from bin/check, which cannot change cards itself.
+        timeout-minutes: 5
+        run: bin/check-network-cards
       - name: Qualify native Durable Objects and offline portal OIDC
         timeout-minutes: 5
         shell: bash
