@@ -96,6 +96,33 @@ public final class StartTest {
         assertEquals(secret('s'), paired.get(0).pin);
     }
 
+    /** Asked by lead, the same in Home Assistant: a false Cassist can announce any name, any address, and even the key of the true one. */
+    @Test public void aTrueCodeNeverGoesToAFalseCassist() throws Exception {
+        String truth = "https://" + HOUSE + ":8443";
+        for (char claimed : new char[]{'f', 'h'}) { // Its own key, or that of the true one.
+            start.visible(true);
+            heard.says("false", offer("Synthetic house", STUDIO, claimed));
+            start.choose(secret(claimed));
+            while (!knocks.isEmpty()) knocks.remove(0).run();
+            start.open(Page.PASTE);
+            start.code(code(HOUSE, 'h'));
+            if (claimed == 'f') {
+                assertEquals("refused", Problem.ANOTHER, start.problem());
+                start.confirm();
+                assertTrue("nothing is sent", paired.isEmpty());
+                start.takeAnother(); // Only if the person wants the one that the code is from.
+            }
+            assertEquals(Page.CONFIRM, start.page());
+            start.confirm();
+            assertEquals(1, paired.size());
+            var used = paired.remove(0);
+            assertEquals("to the address in the code, never to the announced one", truth, used.origin.uri().toString());
+            assertEquals("and only to the key in the code", secret('h'), used.pin);
+            start.reset();
+            heard.gone("false");
+        }
+    }
+
     @Test public void theKeyDecidesAndNotTheAddress() throws Exception {
         chooseHouse();
         start.code(code(HOUSE, 'x')); // A false one at the same address, or a false announcement.
