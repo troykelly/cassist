@@ -627,19 +627,22 @@ fn the_list_shows_when_and_how_each_controller_was_paired() {
     }
     service.shutdown().unwrap();
     let service = fixture.start().unwrap();
-    let mut again = service.paired_controllers().unwrap();
-    // Some seconds may have passed.
-    for (now, before) in again.iter_mut().zip(&list) {
-        assert!(before.ends_after_seconds - now.ends_after_seconds < 60);
-        now.ends_after_seconds = before.ends_after_seconds;
-    }
-    assert_eq!(again, list);
+    let listed = || {
+        let mut again = service.paired_controllers().unwrap();
+        // Some seconds may have passed.
+        for (now, before) in again.iter_mut().zip(&list) {
+            assert!(before.ends_after_seconds - now.ends_after_seconds < 60);
+            now.ends_after_seconds = before.ends_after_seconds;
+        }
+        again
+    };
+    assert_eq!(listed(), list);
 
     let id = list[1].controller_id;
     let revocation = service.revoke_controller_saved(id, reopen(&fixture));
     let save = revocation.unwrap().wait(LONG).unwrap();
     assert_eq!(save, RevocationSave::Saved);
-    assert_eq!(service.paired_controllers().unwrap(), list[..1]);
+    assert_eq!(listed(), list[..1]);
 }
 
 /// Leaves a revocation that is in effect, but not saved.
