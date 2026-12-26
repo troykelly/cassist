@@ -326,7 +326,8 @@ class LocalPlayer(unittest.TestCase):
             if path.name != 'tests.rs':
                 source = path.read_text().split('mod tests {')[0]
                 used |= set(re.findall(r'"([a-z]+(?:_[a-z0-9]+)+|busy|internal)"', source))
-        used -= {'snake_case', 'pcm_f32le'}  # An instruction to serde, and a format of ffmpeg.
+        # An instruction to serde, a format of ffmpeg, and what `status` found in place of a home.
+        used -= {'snake_case', 'pcm_f32le', 'public_address'}
         stated = {}
         for names, *outcome in table('### Player error names'):
             for name in re.findall(r'`(\w+)`', names):

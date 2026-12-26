@@ -126,6 +126,8 @@ NOT_ERRORS = {'stopped', 'playing', 'paused', 'failed', 'list_truncated', 'snake
               'control', 'setup', 'never',
               # Why Home Assistant's page made a code, and a user's id that is not written.
               'first', 'lost', 'unknown',
+              # What "status" found in place of a home network.
+              'virtual', 'tunnel', 'mobile', 'public_address',
               # A format of ffmpeg.
               'pcm_f32le'}
 ENGINE = r'''#!/bin/sh

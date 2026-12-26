@@ -56,8 +56,8 @@ LAN_OFFERED = True
 UNREACHABLE = {**dict.fromkeys(('127.0.0.0/8', '::1/128'), 'only this machine itself can reach it'),
                '169.254.0.0/16': 'a machine gives itself such an address, and it can change at any time'}
 LAN_FILES = {  # What the player makes in its state folder. A test compares this with its source.
-    'identity': ('key.der', 'certificate.der', 'certificate.old', 'web.json', 'web.tmp', 'backup.time', 'backup.tmp',
-                 'volume', 'volume.tmp', 'new.tmp'),
+    'identity': ('key.der', 'certificate.der', 'certificate.old', 'addresses.der', 'networks.json', 'web.json',
+                 'web.tmp', 'backup.time', 'backup.tmp', 'volume', 'volume.tmp', 'new.tmp'),
     'pairings': ('controllers.json', 'controllers.json.tmp', 'restore.mark', 'restore.new')}
 LAN_FOLDERS = set(LAN_FILES)
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
